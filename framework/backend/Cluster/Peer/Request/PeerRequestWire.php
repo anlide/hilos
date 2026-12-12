@@ -12,6 +12,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestWorkingDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -91,8 +92,8 @@ final readonly class PeerRequestWire
             return null;
         }
         if (!self::isApplicationRequest($type) && $type !== PeerSignalDTO::MESSAGE_TYPE) {
-            // The outcome reader validates the number it answers.
-            if ($hasDeadline || ($hasId && $type !== PeerRequestOutcomeDTO::MESSAGE_TYPE)) {
+            // These DTOs validate the request number they refer to.
+            if ($hasDeadline || ($hasId && $type !== PeerRequestOutcomeDTO::MESSAGE_TYPE && $type !== PeerRequestWorkingDTO::MESSAGE_TYPE)) {
                 throw new PeerTransportException('Unexpected request coordinates on a peer frame');
             }
             return null;

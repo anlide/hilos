@@ -72,11 +72,12 @@ namespace Hilos\Cluster\Peer;
  *      with numbered protected-mode enable and disable requests and nested ready (HIL-2381).
  * 51 — browser_connections carries typed orders and applied records. Connection closes, group removals
  *      and page reassessments use the topic instead of separate peer frames (HIL-2385).
+ * 52 — peer_request_working extends the sender's wait for a confirmed peer signal (HIL-2509).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 51;
+    public const int VERSION = 52;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

@@ -22,13 +22,17 @@ use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestWorkingDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Request\PeerRequests;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Request\PeerSignalDeadlines;
 use Hilos\Cluster\Placement\AgentLocation;
@@ -43,9 +47,11 @@ use Hilos\Cluster\StandaloneLeadership;
 use Hilos\Cluster\WorkerPlacement;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Daemon\AgentSignalHold;
 use Hilos\Core\Daemon\AgentSignalHolds;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\SignalDispatchPhase;
@@ -122,6 +128,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
     private SilentWorkerServer $workers;
     private SilentWorkerClient $client;
     private Socket $workerEnd;
+    private int $senderTimeMs = 100_000;
     /** @var class-string<Hilos> Application whose registry preceded this fixture */
     private string $previousApp;
 
@@ -140,7 +147,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $roster = new SilentWorkerRoster();
         $this->workers = new SilentWorkerServer('localhost', 0, 'worker.php', '.', $roster);
         $this->master = new SilentWorkerDeliveryMaster($roster, $this->loop, $this->workers);
-        $this->network->addNode('a', requestNowMs: static fn (): int => 100_000);
+        $this->network->addNode('a', requestNowMs: fn (): int => $this->senderTimeMs);
         $this->network->addNode('b', router: Hilos::$sr, requestNowMs: fn (): int => $this->workers->signalTimeMs);
         $this->network->within('b', function (): void {
             Hilos::$cluster->registerLeadership(new StandaloneLeadership());
@@ -675,6 +682,212 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         self::assertInstanceOf(DaemonAgentMessageDTO::class, $message);
         $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Refused, DeliveryRefusalReason::AgentStopped));
         self::assertEquals([new PeerRequestOutcomeDTO(86, DeliveryOutcome::Refused, DeliveryRefusalReason::AgentStopped)], $this->outcomes());
+    }
+
+    public function testWorkingUsesTheRegisteredIpcAndTheFirstWrittenByte(): void
+    {
+        $this->startHost();
+        $this->network->within('b', fn () => $this->workers->requestStart('neighbor'));
+        $this->report(new WorkerAgentStartedDTO('neighbor', 'neighbor'));
+        self::assertSame([], $this->agentMessages());
+
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        socket_set_nonblock($pair[1]);
+        $other = new SilentWorkerClient($pair[0], $this->master->getAgentManagerDaemon(), $this->workers);
+        try {
+            $this->workers->acceptWorker($other);
+            socket_write($pair[1], $this->workers->launchChild(false)->registration->toJson() . "\n");
+            $this->network->within('b', $other->read(...));
+            self::assertTrue($other->isRegistered());
+            $this->network->within('b', fn () => $this->workers->requestStart('foreign'));
+            socket_write($pair[1], new WorkerAgentStartedDTO('foreign', 'foreign')->toJson() . "\n");
+            $this->network->within('b', $other->read(...));
+            $this->request(101, 'foreign', deadline: 120_000);
+            $this->network->within('b', $other->write(...));
+            $foreignInput = socket_read($pair[1], 8192);
+            self::assertIsString($foreignInput);
+            self::assertStringContainsString('note-101', $foreignInput);
+
+            $this->request(102, deadline: 120_000);
+            $answered = $this->readAgentMessage();
+            $this->report(new WorkerAgentSignalOutcomeDTO($answered->deliveryId, DeliveryOutcome::Done));
+            $local = new SignalDTO(new SignalSource(SignalSource::AGENT, 'neighbor'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName('local'), new AgentSignalData(new SignalData()));
+            $this->network->within('b', fn () => $this->workers->sendSignalToAgent('hosted', null, new DaemonAgentMessageDTO('hosted', $local)));
+            self::assertNotNull($this->readAgentMessage()->deliveryId);
+            $this->request(103, deadline: 120_000);
+            $this->readAgentMessage();
+            $this->request(104, 'neighbor', deadline: 120_000);
+            $this->request(105, deadline: 120_000);
+            $this->client->writeLimit = 0;
+            $this->network->within('b', $this->client->write(...));
+            self::assertFalse(socket_read($this->workerEnd, 8192));
+            $this->client->writeLimit = 1;
+            $this->network->within('b', $this->client->write(...));
+            self::assertSame('{', socket_read($this->workerEnd, 8192));
+
+            $this->client->epochUs = 100_000_000;
+            $this->network->within('b', fn () => new ReflectionMethod(DaemonManager::class, 'registerClientSocket')
+                ->invoke($this->master, $this->workers, $this->client));
+            $this->report(new WorkerLongOperationDTO('hosted', 'copy', 2));
+            $this->network->within('b', $this->loop->tick(...));
+            self::assertEquals([new PeerRequestWorkingDTO(103, 102_000), new PeerRequestWorkingDTO(104, 102_000)], $this->workingNotices());
+            self::assertEquals([new PeerRequestOutcomeDTO(102, DeliveryOutcome::Done)], $this->outcomes());
+        } finally {
+            $this->client->detachEventLoop();
+            $this->network->within('b', fn () => $this->workers->dropClient($other));
+            socket_close($pair[1]);
+        }
+    }
+
+    public function testWorkingContinuationUsesEachDeclarationsOwnFirstByteTail(): void
+    {
+        $this->startHost();
+        $this->network->within('b', fn () => $this->workers->requestStart('neighbor'));
+        $this->report(new WorkerAgentStartedDTO('neighbor', 'neighbor'));
+        self::assertSame([], $this->agentMessages());
+
+        foreach (range(111, 127) as $id) {
+            $this->request($id, deadline: 130_000);
+        }
+        $started = $this->agentMessages();
+        self::assertCount(17, $started);
+
+        $this->request(128, 'neighbor', deadline: 130_000);
+        $this->request(129, deadline: 130_000);
+        $this->request(130, deadline: 130_000);
+        // The first address's guarded line returns to recovery while the other address keeps its buffered prefix.
+        $this->client->epochUs = 100_000_000;
+        $this->report(new WorkerLongOperationDTO('neighbor', 'prepare', 1));
+        $this->network->within('b', $this->client->onTick(...));
+        $this->network->within('b', $this->client->onTick(...));
+        $preparation = array_map(static fn (int $id): PeerRequestWorkingDTO => new PeerRequestWorkingDTO($id, 101_000), range(111, 127));
+        self::assertEquals($preparation, $this->workingNotices());
+        self::assertSame([], $this->agentMessages());
+        $this->report(new WorkerPongDTO());
+        $lastStarted = $this->agentMessages();
+        self::assertSame(['note-129', 'note-130'],
+            array_map(static fn (DaemonAgentMessageDTO $message): string => $message->signal->signalName->getName(), $lastStarted));
+
+        $this->report(new WorkerLongOperationDTO('hosted', 'copy', 2));
+        $this->network->within('b', $this->client->onTick(...));
+        $firstPortion = array_map(static fn (int $id): PeerRequestWorkingDTO => new PeerRequestWorkingDTO($id, 102_000), range(111, 126));
+        self::assertEquals([...$preparation, ...$firstPortion], $this->workingNotices());
+
+        $this->report(new WorkerPongDTO(), new WorkerAgentSignalOutcomeDTO($started[16]->deliveryId, DeliveryOutcome::Done));
+        $this->dispatch();
+        $late = $this->readAgentMessage();
+        self::assertSame('note-128', $late->signal->signalName->getName());
+        self::assertGreaterThan($started[16]->deliveryId, $late->deliveryId);
+        self::assertLessThan($lastStarted[0]->deliveryId, $late->deliveryId);
+        $this->client->epochUs = 101_000_000;
+        $this->report(new WorkerLongOperationDTO('neighbor', 'copy', 4));
+
+        $this->network->within('b', fn () => new ReflectionMethod(DaemonManager::class, 'registerClientSocket')
+            ->invoke($this->master, $this->workers, $this->client));
+        try {
+            $this->drainReadySignals();
+            $second = array_map(static fn (int $id): PeerRequestWorkingDTO => new PeerRequestWorkingDTO($id, 105_000),
+                [...range(111, 126), 128, 129, 130]);
+            self::assertEquals([...$preparation, ...$firstPortion,
+                new PeerRequestWorkingDTO(129, 102_000), new PeerRequestWorkingDTO(130, 102_000), ...$second], $this->workingNotices());
+            self::assertEquals([new PeerRequestOutcomeDTO(127, DeliveryOutcome::Done)], $this->outcomes());
+        } finally {
+            $this->client->detachEventLoop();
+        }
+    }
+
+    public function testWorkingOfferFailureLeavesTheTerminalAndTheRestOfThePortionRunnable(): void
+    {
+        $this->startHost();
+        $terminals = [];
+        $reply = new PeerRequestReply(
+            static function (PeerRequestOutcome $outcome) use (&$terminals): void {
+                $terminals[] = $outcome;
+            },
+            sendWorking: static fn () => throw new RuntimeException('Working offer failed'),
+        );
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('first'), new AgentSignalData(new SignalData()));
+        $this->network->within('b', fn () => $reply->handle(
+            fn () => $this->workers->sendSignalToAgent('hosted', null, new DaemonAgentMessageDTO('hosted', $signal, peerReply: $reply)),
+        ));
+        $first = $this->readAgentMessage();
+        $this->request(131, deadline: 120_000);
+        $second = $this->readAgentMessage();
+
+        $this->client->epochUs = 100_000_000;
+        $this->report(new WorkerLongOperationDTO('hosted', 'copy', 2));
+        $this->network->within('b', $this->client->onTick(...));
+
+        self::assertEquals([new PeerRequestWorkingDTO(131, 102_000)], $this->workingNotices());
+        self::assertSame([], $terminals);
+        self::assertTrue($reply->isPendingDeferred());
+        $this->report(new WorkerAgentSignalOutcomeDTO($first->deliveryId, DeliveryOutcome::Done),
+            new WorkerAgentSignalOutcomeDTO($second->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done)], $terminals);
+        self::assertEquals([new PeerRequestOutcomeDTO(131, DeliveryOutcome::Done)], $this->outcomes());
+    }
+
+    public function testWorkerWorkingKeepsTheSenderWaitingForTheReportOrWorkerLoss(): void
+    {
+        $this->startHost();
+        $outcomes = [];
+        $deliveries = [];
+        foreach (['reports', 'lost'] as $name) {
+            $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'origin'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName($name), new AgentSignalData(new SignalData()));
+            $this->network->within('a', function () use ($signal, $name, &$outcomes): void {
+                $this->network->server('a')->sendSignalToNode('b', 'hosted', null, $signal,
+                    onOutcome: static function (PeerRequestOutcome $outcome) use ($name, &$outcomes): void {
+                        $outcomes[$name][] = $outcome;
+                    });
+            });
+            $this->network->run();
+            $this->dispatch();
+            $deliveries[$name] = $this->readAgentMessage();
+        }
+        $wire = [];
+        foreach ($this->pipe->deliveredFrames('a') as $line) {
+            if (ScriptedPeerTransport::frameType($line) === PeerSignalDTO::MESSAGE_TYPE) {
+                $request = PeerRequestWire::envelopeOf(json_decode($line, true, flags: JSON_THROW_ON_ERROR));
+                self::assertNotNull($request);
+                $wire[] = $request;
+            }
+        }
+        self::assertCount(2, $wire);
+        $initialExpiry = $wire[0]->deadlineAtMs
+            + (MasterHeartbeat::STALE_SECONDS + MasterHeartbeat::STOP_GRACE_SECONDS) * TimeConstants::MS_PER_SECOND
+            + Hilos::$env[EnvConstants::CLUSTER_CLOCK_SKEW_THRESHOLD_MS]->int()
+            + Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int();
+
+        $this->client->epochUs = 100_000_000;
+        $this->report(new WorkerLongOperationDTO('hosted', 'copy', 150));
+        $this->network->within('b', $this->client->onTick(...));
+        $working = [new PeerRequestWorkingDTO($wire[0]->requestId, 250_000), new PeerRequestWorkingDTO($wire[1]->requestId, 250_000)];
+        self::assertEquals($working, $this->workingNotices());
+        $this->senderTimeMs = (int)$initialExpiry;
+        $this->network->run();
+        self::assertSame([], $outcomes);
+
+        $this->report(new WorkerAgentSignalOutcomeDTO($deliveries['reports']->deliveryId, DeliveryOutcome::Done));
+        $this->network->run();
+        self::assertEquals(['reports' => [new PeerRequestOutcome(DeliveryOutcome::Done)]], $outcomes);
+
+        $this->senderTimeMs = $this->workers->signalTimeMs = 250_001;
+        $this->network->run();
+        self::assertArrayNotHasKey('lost', $outcomes);
+        // The link is lost with another declaration still queued on it.
+        $this->client->epochUs = 250_001_000;
+        $this->report(new WorkerLongOperationDTO('hosted', 'finish', 4));
+        $this->network->within('b', fn () => $this->workers->dropClient($this->client));
+        $this->network->within('b', $this->client->onTick(...));
+        $this->dispatch();
+        self::assertEquals($working, $this->workingNotices());
+        self::assertEquals([
+            'reports' => [new PeerRequestOutcome(DeliveryOutcome::Done)], 'lost' => [new PeerRequestOutcome(DeliveryOutcome::Unknown)],
+        ], $outcomes);
     }
 
     public function testDuePeerHoldsYieldBetweenPortions(): void
@@ -3934,18 +4147,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $this->network->addNode('c', requestNowMs: static fn (): int => 100_000);
         $onward = $this->network->link('b', 'c');
         $this->network->run();
-        $this->network->registerMaster('b', $this->master);
-        $placement = new ClusterPlacement('b', new FakePlacementMesh(['b' => ['slots=10']]), new FakePlacementExecutor());
-        $this->network->within('b', function () use ($placement): void {
-            Hilos::$cluster->registerLeadership(new SnapshotTestLeadership('a', 7));
-            Hilos::$cluster->registerPlacement($placement);
-            Hilos::$cluster->registerWorkerPlacement($placement);
-            Hilos::$cluster->registerPlacementVerdictSink($this->master);
-            $order = new PlacementId('a', 7, 1);
-            PlacementTopicsFixture::recognize($placement, 'a', 7);
-            PlaceRequestFixture::receive($placement, 'a', new PeerPlaceAgentDTO('hosted', null, $order));
-            $placement->beginLocalPlacementRecovery('hosted', $order);
-        });
+        $placement = $this->beginPlacementRelay();
         $sink = $this->createMock(AgentSignalSink::class);
         $sink->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(
             static function (
@@ -3969,24 +4171,13 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $this->dispatch();
         self::assertSame(1, $this->master->agentSignalHolds()->getParkedCount());
         if ($loseOriginalSession) {
-            $this->pipe->cut();
-            $this->network->run();
-            $this->network->outlast('a', 'b');
-            $this->network->outlast('b', 'a');
-            $this->pipe = $this->network->link('a', 'b');
-            $this->network->run();
+            $this->replaceOriginalRelaySession();
         }
         $receiver = $this->network->server('b');
         $this->network->within('b', fn () => $receiver->attachEventLoop($this->loop));
         $timer = $this->peerSignalTimer();
         self::assertNotNull($timer->getDeadline());
-        $this->network->within('b', static function () use ($placement): void {
-            $record = new PlacementRecord('hosted', null, 'c', PlacementState::Started, placementId: new PlacementId('a', 7, 2), workerStarted: true);
-            PlacementTopicsFixture::receiveView($placement, 'a', new PlacementView('a', ['c' => [new PeerPlacedAgentEntry('hosted', null)]],
-                new PlacementSnapshot('a', 7, 2, [$record])));
-        });
-        $this->dispatch();
-        $this->network->run();
+        $this->movePlacementRelayToC($placement);
         self::assertInstanceOf(PeerRequestReply::class, $answer);
         self::assertNull($timer->getDeadline());
         $this->workers->signalTimeMs = 131_000;
@@ -4009,6 +4200,168 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             self::assertSame([], $this->outcomes());
         }
         self::assertSame([], $this->agentMessages());
+    }
+
+    /** @param bool $loseOriginalSession Whether A reconnects after C has accepted the signal */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testWorkingReturnsThroughThePlacementRelay(bool $loseOriginalSession): void
+    {
+        $this->workers->signalTimeMs = 110_000;
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'origin'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('note'), new AgentSignalData(new SignalData()));
+        // A's first request has no route yet, so the two live hops use different request numbers.
+        $unrouted = [];
+        $this->network->within('a', function () use ($signal, &$unrouted): void {
+            $this->network->server('a')->sendSignalToNode('c', 'hosted', null, $signal,
+                onOutcome: static function (PeerRequestOutcome $outcome) use (&$unrouted): void {
+                    $unrouted[] = $outcome;
+                });
+        });
+        $this->network->addNode('c', requestNowMs: static fn (): int => 111_000);
+        $onward = $this->network->link('b', 'c');
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $unrouted);
+        $placement = $this->beginPlacementRelay();
+        $answer = null;
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(
+            static function (
+                string $agent, ?string $index, SignalDTO $signal, bool $relay, bool $upload, PeerRequestReply $reply,
+            ) use (&$answer): void {
+                self::assertTrue($relay);
+                $reply->admitSignal();
+                $reply->finishSignalWait();
+                $answer = $reply;
+            },
+        );
+        $this->network->within('c', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $outcomes = [];
+        $this->network->within('a', function () use ($signal, &$outcomes): void {
+            $this->network->server('a')->sendSignalToNode('b', 'hosted', null, $signal,
+                onOutcome: static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                    $outcomes[] = $outcome;
+                });
+        });
+        $this->network->run();
+        $this->dispatch();
+        self::assertSame(1, $this->master->agentSignalHolds()->getParkedCount());
+        $this->movePlacementRelayToC($placement);
+        self::assertInstanceOf(PeerRequestReply::class, $answer);
+
+        [$originalSession, $originalRequest] = $this->openRelayHop('a', 'b', $this->pipe);
+        [$onwardSession, $onwardRequest] = $this->openRelayHop('b', 'c', $onward);
+        self::assertNotSame($originalSession->id, $onwardSession->id);
+        self::assertNotSame($originalRequest->id, $onwardRequest->id);
+        $originalExpiry = $originalRequest->expiresAtMs;
+        $onwardExpiry = $onwardRequest->expiresAtMs;
+        self::assertNotNull($originalExpiry);
+        self::assertNotNull($onwardExpiry);
+        $firstUntil = $originalExpiry - 65_000 + 1_000;
+        self::assertLessThan($onwardExpiry, $firstUntil + 65_000);
+        self::assertSame(PeerSendAdmission::Accepted, $this->network->within('c', fn () => $answer->working($firstUntil)));
+        self::assertEquals([new PeerRequestWorkingDTO($onwardRequest->id, $firstUntil)], $this->workingNotices($onward, 'c'));
+        self::assertSame($firstUntil, $onwardRequest->workingUntil);
+        self::assertSame($onwardExpiry, $onwardRequest->expiresAtMs);
+        $relayedFirst = new PeerRequestWorkingDTO($originalRequest->id, $firstUntil);
+        self::assertEquals([$relayedFirst], $this->workingNotices());
+        self::assertSame($firstUntil + 65_000, $originalRequest->expiresAtMs);
+
+        if ($loseOriginalSession) {
+            $this->replaceOriginalRelaySession();
+            $sessions = new ReflectionProperty(PeerServer::class, 'sessions')->getValue($this->network->server('a'));
+            self::assertNotSame($originalSession, $sessions['b']);
+        }
+        $nextUntil = $onwardExpiry - 65_000 + 2_000;
+        foreach ([$nextUntil, $nextUntil, $firstUntil] as $until) {
+            self::assertSame(PeerSendAdmission::Accepted, $this->network->within('c', fn () => $answer->working($until)));
+            $this->network->run();
+        }
+        self::assertEquals([
+            new PeerRequestWorkingDTO($onwardRequest->id, $firstUntil),
+            new PeerRequestWorkingDTO($onwardRequest->id, $nextUntil),
+            new PeerRequestWorkingDTO($onwardRequest->id, $nextUntil),
+            new PeerRequestWorkingDTO($onwardRequest->id, $firstUntil),
+        ], $this->workingNotices($onward, 'c'));
+        self::assertSame($nextUntil + 65_000, $onwardRequest->expiresAtMs);
+        self::assertEquals($loseOriginalSession ? [] : [$relayedFirst, new PeerRequestWorkingDTO($originalRequest->id, $nextUntil)],
+            $this->workingNotices());
+        self::assertSame(($loseOriginalSession ? $firstUntil : $nextUntil) + 65_000, $originalRequest->expiresAtMs);
+
+        $this->senderTimeMs = $originalExpiry;
+        $this->workers->signalTimeMs = $onwardExpiry;
+        $this->network->run();
+        $onwardRequests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($this->network->server('b'));
+        self::assertTrue($onwardRequests->isOpen($onwardSession, $onwardRequest));
+        $beforeTerminal = $loseOriginalSession ? [new PeerRequestOutcome(DeliveryOutcome::Unknown)] : [];
+        self::assertEquals($beforeTerminal, $outcomes);
+
+        $this->network->within('c', $answer->done(...));
+        self::assertEquals([new PeerRequestOutcomeDTO($onwardRequest->id, DeliveryOutcome::Done)], $this->outcomes($onward, 'c'));
+        self::assertFalse($onwardRequests->isOpen($onwardSession, $onwardRequest));
+        self::assertEquals($loseOriginalSession ? $beforeTerminal : [new PeerRequestOutcome(DeliveryOutcome::Done)], $outcomes);
+        self::assertEquals($loseOriginalSession ? [] : [new PeerRequestOutcomeDTO($originalRequest->id, DeliveryOutcome::Done)], $this->outcomes());
+    }
+
+    /** @return ClusterPlacement Placement holding the signal until its owner is known */
+    private function beginPlacementRelay(): ClusterPlacement
+    {
+        $this->network->registerMaster('b', $this->master);
+        $placement = new ClusterPlacement('b', new FakePlacementMesh(['b' => ['slots=10']]), new FakePlacementExecutor());
+        $this->network->within('b', function () use ($placement): void {
+            Hilos::$cluster->registerLeadership(new SnapshotTestLeadership('a', 7));
+            Hilos::$cluster->registerPlacement($placement);
+            Hilos::$cluster->registerWorkerPlacement($placement);
+            Hilos::$cluster->registerPlacementVerdictSink($this->master);
+            $order = new PlacementId('a', 7, 1);
+            PlacementTopicsFixture::recognize($placement, 'a', 7);
+            PlaceRequestFixture::receive($placement, 'a', new PeerPlaceAgentDTO('hosted', null, $order));
+            $placement->beginLocalPlacementRecovery('hosted', $order);
+        });
+        return $placement;
+    }
+
+    /** @param ClusterPlacement $placement Placement on B that is holding the signal */
+    private function movePlacementRelayToC(ClusterPlacement $placement): void
+    {
+        $this->network->within('b', static function () use ($placement): void {
+            $record = new PlacementRecord('hosted', null, 'c', PlacementState::Started, placementId: new PlacementId('a', 7, 2), workerStarted: true);
+            PlacementTopicsFixture::receiveView($placement, 'a', new PlacementView('a', ['c' => [new PeerPlacedAgentEntry('hosted', null)]],
+                new PlacementSnapshot('a', 7, 2, [$record])));
+        });
+        $this->dispatch();
+        $this->network->run();
+    }
+
+    private function replaceOriginalRelaySession(): void
+    {
+        $this->pipe->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $this->network->outlast('b', 'a');
+        $this->pipe = $this->network->link('a', 'b');
+        $this->network->run();
+    }
+
+    /**
+     * @param string $sender Node that opened the request
+     * @param string $recipient Address of the request on its hop
+     * @param ScriptedPeerPipe $pipe Wire carrying the request
+     * @return array{PeerNodeSession, PeerPendingRequest} Session and its open record named by the wire
+     */
+    private function openRelayHop(string $sender, string $recipient, ScriptedPeerPipe $pipe): array
+    {
+        $signals = array_values(array_filter($pipe->deliveredFrames($sender), static fn (string $line): bool =>
+            ScriptedPeerTransport::frameType($line) === PeerSignalDTO::MESSAGE_TYPE));
+        self::assertCount(1, $signals);
+        $wire = PeerRequestWire::envelopeOf(json_decode($signals[0], true, flags: JSON_THROW_ON_ERROR));
+        self::assertNotNull($wire);
+        $server = $this->network->server($sender);
+        $sessions = new ReflectionProperty(PeerServer::class, 'sessions')->getValue($server);
+        $session = $sessions[$recipient];
+        $requests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($server);
+        $open = new ReflectionProperty(PeerRequests::class, 'open')->getValue($requests);
+        return [$session, $open[spl_object_id($session)][$wire->requestId]];
     }
 
     /** @param string $node Destination observed by the sender on B */
@@ -4195,17 +4548,41 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         return $outcomes;
     }
 
-    /** @return list<PeerRequestOutcomeDTO> Outcomes actually received by the remote peer */
-    private function outcomes(): array
+    /**
+     * @param ?ScriptedPeerPipe $pipe Hop to inspect, defaulting to A's connection
+     * @param string $sender Node sending the outcomes on this hop
+     * @return list<PeerRequestOutcomeDTO> Outcomes actually received by the remote peer
+     */
+    private function outcomes(?ScriptedPeerPipe $pipe = null, string $sender = 'b'): array
     {
         $this->network->run();
         $outcomes = [];
-        foreach ($this->pipe->deliveredFrames('b') as $line) {
+        foreach (($pipe ?? $this->pipe)->deliveredFrames($sender) as $line) {
             if (ScriptedPeerTransport::frameType($line) === PeerRequestOutcomeDTO::MESSAGE_TYPE) {
                 $outcomes[] = PeerRequestOutcomeDTO::fromArray(json_decode($line, true, flags: JSON_THROW_ON_ERROR));
             }
         }
         return $outcomes;
+    }
+
+    /**
+     * @param ?ScriptedPeerPipe $pipe Hop to inspect, defaulting to A's connection
+     * @param string $sender Node offering the notices on this hop
+     * @return list<PeerRequestWorkingDTO> Numbered notices actually received on the hop
+     */
+    private function workingNotices(?ScriptedPeerPipe $pipe = null, string $sender = 'b'): array
+    {
+        $this->network->run();
+        $notices = [];
+        foreach (($pipe ?? $this->pipe)->deliveredFrames($sender) as $line) {
+            if (ScriptedPeerTransport::frameType($line) === PeerRequestWorkingDTO::MESSAGE_TYPE) {
+                $notice = PeerDTO::fromWire($line);
+                self::assertInstanceOf(PeerRequestWorkingDTO::class, $notice);
+                self::assertNotNull(PeerSessionWire::envelopeOf(json_decode($line, true, flags: JSON_THROW_ON_ERROR), $line));
+                $notices[] = $notice;
+            }
+        }
+        return $notices;
     }
 
     /** @param WorkerDTO ...$reports Frames written to the master by the registered worker */

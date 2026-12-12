@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestWorkingDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Closure;
@@ -1468,9 +1469,10 @@ final class PeerLink extends AbstractClient
                 }
                 $request = PeerRequestWire::envelopeOf($data);
                 $envelope = $this->incomingEnvelope($frame, $data, $message);
-                if (($request !== null || $frame instanceof PeerRequestOutcomeDTO || $frame instanceof PeerTopicResyncDTO)
+                if (($request !== null || $frame instanceof PeerRequestOutcomeDTO
+                    || $frame instanceof PeerRequestWorkingDTO || $frame instanceof PeerTopicResyncDTO)
                     && $envelope === null) {
-                    throw new PeerTransportException('Peer requests, outcomes and topic resync require a numbered session');
+                    throw new PeerTransportException('Peer requests, outcomes, working notices and topic resync require a numbered session');
                 }
                 $hosted = $this->hostedCoverReader($frame, $envelope, $after);
                 if ($hosted !== null && !$hosted->hasStopCoverCapacity($bytes)) {
@@ -1751,7 +1753,7 @@ final class PeerLink extends AbstractClient
             }
         }
         if ($after === null && $groups === [] && $request === null
-            && !$frame instanceof PeerRequestOutcomeDTO && !$frame instanceof PeerTopicResyncDTO) {
+            && !$frame instanceof PeerRequestOutcomeDTO && !$frame instanceof PeerRequestWorkingDTO && !$frame instanceof PeerTopicResyncDTO) {
             $accepted?->__invoke();
             $this->handleFrame($frame);
             return;

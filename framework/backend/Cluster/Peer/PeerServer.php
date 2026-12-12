@@ -10,6 +10,7 @@ use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestWorkingDTO;
 use Hilos\Cluster\Peer\Request\PeerRequests;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerSignalDeadlines;
@@ -168,6 +169,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Core\Daemon\RtCopyConfirmation;
 use Hilos\Core\Daemon\RtHolderQuery;
 use Hilos\Core\Daemon\SignalHoldIndex;
@@ -318,6 +320,9 @@ final class PeerServer extends AbstractTlsServer implements
     /** Random bytes in a new session id minted by this acceptor. */
     private const int SESSION_ID_BYTES = 8;
 
+    /** Milliseconds allowed for the worker heartbeat and stop grace. */
+    private const int REQUEST_WORKER_STOP_ALLOWANCE_MS =
+        (int)((MasterHeartbeat::STALE_SECONDS + MasterHeartbeat::STOP_GRACE_SECONDS) * TimeConstants::MS_PER_SECOND);
 
     /** @var NodeIdentity Local node identity announced to peers */
     private NodeIdentity $localIdentity;
@@ -707,7 +712,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->nodeReaderMap = new SourceReaderMap();
         $this->peerCleanup = new PeerCleanup($this->freezeTopic->queueRetirement(...));
         $this->sessionOutcomes = new PeerSessionOutcomes();
-        $this->requests = new PeerRequests();
+        $this->requests = new PeerRequests($requestNowMs);
         $this->signalDeadlines = new PeerSignalDeadlines($requestNowMs ?? TimeHelper::nowMs(...));
         $this->rtSnapshotDeadlines = new PeerRtSnapshotDeadlines($rtSnapshotNow);
     }
@@ -1112,6 +1117,9 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->sessionOutcomes->advance();
                 $this->requests->advance();
             }
+            if ($this->dialLoop === null) {
+                $this->requests->advanceDeadlines();
+            }
         } finally {
             $this->inManualTick = false;
         }
@@ -1344,6 +1352,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $this->peerOwnersRetired = true;
         $this->freezeTopic->retireDelivery();
+        $this->requests->bind(null);
         foreach ([$this->readerSessions, $this->sessions] as $sessions) {
             foreach ($sessions as $session) {
                 $this->requests->end($session, $session->session->writtenThrough());
@@ -5310,21 +5319,24 @@ final class PeerServer extends AbstractTlsServer implements
      * @param Closure(PeerRequestOutcome): void $onOutcome Called once on a later master turn
      * @param ?Closure(): bool $mayAdmit Permission checked when this request can enter its session
      * @param ?Closure(): void $positionAssigned Told once the request takes its session position
+     * @param ?Closure(int): PeerSendAdmission $onWorking Returns a fresh work declaration to an original peer request
      */
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
+        ?Closure $onWorking = null,
     ): void {
         if ($frame instanceof PeerSignalDTO && $this->probeSignalGate?->matches($frame)) {
             $this->probeSignalGate->hold(
                 $frame,
                 fn (Closure $onOpened, Closure $onSettled): ?string => $this->admitRequest(
                     $nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned, $onOpened, $onSettled,
+                    onWorking: $onWorking,
                 ),
                 $onOutcome,
             );
             return;
         }
-        $this->admitRequest($nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned);
+        $this->admitRequest($nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned, onWorking: $onWorking);
     }
 
     /**
@@ -5335,11 +5347,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(): void $positionAssigned Told once the request takes its session position
      * @param ?Closure(?string, int): void $onOpened Test probe records the session and opened request
      * @param ?Closure(PeerRequestOutcome, bool): void $onSettled Test probe records whether the original callback finished the send
+     * @param ?Closure(int): PeerSendAdmission $onWorking Returns a fresh work declaration through the original reply
      * @return ?string Id of the session chosen for admission, or null when none was available
      */
     private function admitRequest(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit, ?Closure $positionAssigned,
-        ?Closure $onOpened = null, ?Closure $onSettled = null,
+        ?Closure $onOpened = null, ?Closure $onSettled = null, ?Closure $onWorking = null,
     ): ?string {
         $session = $this->sessionForAdmission($nodeId);
         if ($this->deliveryNodeId === $nodeId && $this->deliverySession !== $session) {
@@ -5351,6 +5364,7 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->sendPackedToSession($session, $frame, $line, $mayAdmit, $request, $positionAssigned) !== PeerSendAdmission::Refused,
             $onOpened,
             $onSettled,
+            onWorking: $onWorking,
         );
         return $session?->id;
     }
@@ -5363,12 +5377,15 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(?string, int): void $onOpened Test probe observation of the opened request
      * @param ?Closure(PeerRequestOutcome, bool): void $onSettled Test probe observation of the completed callback
      * @param ?int $deadlineAtMs Caller's absolute deadline, which can only shorten the transport deadline
+     * @param ?Closure(int): PeerSendAdmission $onWorking Returns a fresh work declaration through the original reply
      */
     private function sendRequest(
         ?PeerNodeSession $session, PeerDTO $frame, Closure $onOutcome, Closure $send,
-        ?Closure $onOpened = null, ?Closure $onSettled = null, ?int $deadlineAtMs = null,
+        ?Closure $onOpened = null, ?Closure $onSettled = null, ?int $deadlineAtMs = null, ?Closure $onWorking = null,
     ): void {
         $workerSend = $frame instanceof PeerSignalDTO ? $frame->signal->localSend : null;
+        $acceptsWorking = $frame instanceof PeerSignalDTO && $frame->uploadReservation === null
+            && PeerRequestWire::confirmsSignal($frame->signal);
         if ($onSettled !== null) {
             $onOutcome = static function (PeerRequestOutcome $result) use ($onOutcome, $onSettled, $workerSend): void {
                 $unfinished = $workerSend?->finished === false;
@@ -5376,29 +5393,36 @@ final class PeerServer extends AbstractTlsServer implements
                 $onSettled($result, $unfinished && $workerSend->finished);
             };
         }
-        $request = $this->requests->open($session, $onOutcome, $workerSend);
-        $onOpened?->__invoke($session?->id, $request->id);
+        $request = $this->requests->open($session, $onOutcome, $workerSend, $acceptsWorking, onWorking: $onWorking);
         if ($session === null) {
+            $onOpened?->__invoke(null, $request->id);
             return;
         }
-        if (PeerRequestWire::isApplicationRequest($frame->getType())
-            || ($frame instanceof PeerSignalDTO && $frame->uploadReservation === null && PeerRequestWire::confirmsSignal($frame->signal))) {
+        try {
+            $wire = null;
             try {
-                $deadline = $this->requestTimeMs() + ($frame->frameDelivery()->requestDeadlineMs ?? PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
-                $line = new PeerRequestWire($request->id, min($deadline, $deadlineAtMs ?? $deadline))->line($frame);
-                if ($send($line, $request)) {
-                    return;
+                if ($acceptsWorking || PeerRequestWire::isApplicationRequest($frame->getType())) {
+                    $deadline = self::addRequestMilliseconds(
+                        $this->requestTimeMs(), $frame->frameDelivery()->requestDeadlineMs ?? PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS,
+                    );
+                    $wire = new PeerRequestWire($request->id, min($deadline, $deadlineAtMs ?? $deadline));
+                    $this->requests->watch($session, $request, $this->requestExpiryMs($wire->deadlineAtMs));
                 }
-            } catch (Throwable $failure) {
-                if ($request->sequence === null) {
-                    $this->refuseRequestAdmission($session, $request);
-                }
-                if ($failure instanceof RandomException || $request->sequence !== null) {
-                    throw $failure;
-                }
-                Logger::warning("Peer request admission failed: {$failure->getMessage()}");
+            } finally {
+                $onOpened?->__invoke($session->id, $request->id);
+            }
+            if (!$this->requests->isOpen($session, $request) || ($wire !== null && $send($wire->line($frame), $request))) {
                 return;
             }
+        } catch (Throwable $failure) {
+            if ($request->sequence === null) {
+                $this->refuseRequestAdmission($session, $request);
+            }
+            if ($failure instanceof RandomException || $request->sequence !== null) {
+                throw $failure;
+            }
+            Logger::warning("Peer request admission failed: {$failure->getMessage()}");
+            return;
         }
         $this->refuseRequestAdmission($session, $request);
     }
@@ -5410,14 +5434,43 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function refuseRequestAdmission(PeerNodeSession $session, PeerPendingRequest $request): void
     {
-        $request->workerSend?->deferRefusal();
-        $this->requests->settle($session, $request->id, new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        $this->requests->refuseAdmission($session, $request);
     }
 
     /** @return int Current UTC milliseconds on this node */
     private function requestTimeMs(): int
     {
         return $this->requestNowMs === null ? TimeHelper::nowMs() : ($this->requestNowMs)();
+    }
+
+    /**
+     * @param int $wireAtMs Effective UTC deadline already chosen for the request envelope
+     * @return int Initial sender expiry in UTC milliseconds
+     * @throws EnvException When a configured allowance cannot be read as an integer
+     */
+    private function requestExpiryMs(int $wireAtMs): int
+    {
+        $skewMs = Hilos::$env[EnvConstants::CLUSTER_CLOCK_SKEW_THRESHOLD_MS]->int();
+        $linkMs = Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int();
+        $linkAtMs = self::addRequestMilliseconds($wireAtMs, $linkMs);
+        $skewAtMs = self::addRequestMilliseconds($linkAtMs, $skewMs);
+        return self::addRequestMilliseconds($skewAtMs, self::REQUEST_WORKER_STOP_ALLOWANCE_MS);
+    }
+
+    /**
+     * @param int $at UTC basis in milliseconds
+     * @param int $offsetMs Milliseconds to add
+     * @return int Sum bounded by the range of integer milliseconds
+     */
+    private static function addRequestMilliseconds(int $at, int $offsetMs): int
+    {
+        if ($offsetMs > 0 && $at > PHP_INT_MAX - $offsetMs) {
+            return PHP_INT_MAX;
+        }
+        if ($offsetMs < 0 && $at < PHP_INT_MIN - $offsetMs) {
+            return PHP_INT_MIN;
+        }
+        return $at + $offsetMs;
     }
 
     /**
@@ -5446,6 +5499,9 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequestReceived($held, $frame, $reply),
             $frame instanceof PeerAgentRestartDTO => $this->onAgentRestartReceived($held, $frame, $reply),
             $frame instanceof PeerRequestOutcomeDTO => $this->receiveRequestOutcome($held, $frame),
+            $frame instanceof PeerRequestWorkingDTO => $this->requests->extendWorking(
+                $held, $frame->requestId, $frame->until, self::addRequestMilliseconds($frame->until, self::REQUEST_WORKER_STOP_ALLOWANCE_MS),
+            ),
             $frame instanceof PeerSignalDTO => $this->onSignalReceived($held, $frame, $reply, $bytes),
             $frame instanceof PeerSourceInterestAnsweredDTO => $this->onSourceInterestAnsweredReceived($held, $frame),
             $frame instanceof PeerRtReplicaOfferDTO => $this->onRtReplicaOfferReceived($held, $frame),
@@ -5513,7 +5569,17 @@ final class PeerServer extends AbstractTlsServer implements
             };
             return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $guard);
         };
-        return new PeerRequestReply($send, $session->deferredReplies, $wire->deadlineAtMs, $this->requestNowMs, sendPlacement: $send);
+        $sendWorking = function (int $until, Closure $mayAdmit) use ($original, $wire): PeerSendAdmission {
+            $held = $original->get();
+            if ($held === null || !$this->isCurrentPeerSession($held) || $this->sessionForAdmission($held->nodeId) !== $held) {
+                return PeerSendAdmission::Refused;
+            }
+            $frame = new PeerRequestWorkingDTO($wire->requestId, $until);
+            return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $mayAdmit);
+        };
+        return new PeerRequestReply(
+            $send, $session->deferredReplies, $wire->deadlineAtMs, $this->requestNowMs, sendPlacement: $send, sendWorking: $sendWorking,
+        );
     }
 
     /**
@@ -5550,7 +5616,16 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function receiveRequestOutcome(PeerNodeSession $session, PeerRequestOutcomeDTO $frame): void
     {
-        $this->requests->settle($session, $frame->requestId, new PeerRequestOutcome($frame->outcome, $frame->reason, $frame->reply, $frame->until));
+        $request = $this->requests->settle(
+            $session, $frame->requestId, new PeerRequestOutcome($frame->outcome, $frame->reason, $frame->reply, $frame->until),
+        );
+        if ($request === null) {
+            Logger::warning('Late or unmatched peer request outcome', [
+                'nodeId' => $session->nodeId,
+                'requestId' => $frame->requestId,
+                'outcome' => $frame->outcome->value,
+            ]);
+        }
     }
 
     /**
@@ -5734,6 +5809,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?PeerPageAdmission $pageAdmission Socket admission tied to the original destination generation
      * @param ?Closure(): bool $windowAdmissionCurrent Local verification authority for an original Maintenance subscribe
      * @param ?PageReturnAdmission $windowSubscribeReturn Exact unnumbered Maintenance subscription's return address
+     * @param ?Closure(int): PeerSendAdmission $onWorking Original peer reply's work notice path for a confirmed relay
      * @return bool True when the transport took responsibility for the request, or accepted or skipped an ordinary send
      */
     public function sendSignalToNode(
@@ -5747,6 +5823,7 @@ final class PeerServer extends AbstractTlsServer implements
         ?PeerPageAdmission $pageAdmission = null,
         ?Closure $windowAdmissionCurrent = null,
         ?PageReturnAdmission $windowSubscribeReturn = null,
+        ?Closure $onWorking = null,
     ): bool
     {
         if ($signal->data instanceof WebSocketFrameBinarySignalDTO && $this->uploadMemory?->isBudgeted($signal->data)) {
@@ -5789,7 +5866,7 @@ final class PeerServer extends AbstractTlsServer implements
             windowSubscribeReturn: $windowSubscribeReturn,
         );
         if ($onOutcome !== null && PeerRequestWire::confirmsSignal($signal)) {
-            $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit);
+            $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit, onWorking: $onWorking);
             return true;
         }
         $file = PeerUploadFileOrder::actionFile($frame);

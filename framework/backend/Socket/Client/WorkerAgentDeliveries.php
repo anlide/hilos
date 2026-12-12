@@ -6,15 +6,20 @@ namespace Hilos\Socket\Client;
 
 use Generator;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Exception\LogicException;
 use Hilos\HilosException;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Utils\Logger;
+use SplQueue;
 use Throwable;
 
 /** Outstanding agent signals on one worker connection. Its writer alone observes which frames can still be recovered. */
 final class WorkerAgentDeliveries
 {
+    private const int WORKING_VISITS_PER_PORTION = 16;
+
     /** @var array<int, DaemonAgentMessageDTO> Original envelopes in admission order, including waits behind RT */
     private array $unwritten = [];
 
@@ -35,6 +40,13 @@ final class WorkerAgentDeliveries
 
     /** @var array<int, WorkerAgentDelivery> Started signals awaiting a report from this connection */
     private array $started = [];
+
+    /** The physical first-byte order of the peer deliveries that still await this worker's report. */
+    private ?SignalHoldIndex $startedPeer = null;
+    private int $peerStarts = 0;
+
+    /** @var ?SplQueue<array{int, Generator<int, int>}> Declaration times and finite live cursors on this IPC */
+    private ?SplQueue $workingNotices = null;
 
     /** The loss walk now owns the cohort; its former writer cannot accept another byte. */
     public bool $detached = false;
@@ -124,6 +136,9 @@ final class WorkerAgentDeliveries
                     $message->deliveryId, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId,
                     $message->peerReply, $message->localSend,
                 );
+                if ($message->peerReply !== null) {
+                    ($this->startedPeer ??= new SignalHoldIndex())->add($message->deliveryId, ++$this->peerStarts);
+                }
             }
             $this->removeUnwritten($message);
             $crossed[] = $message;
@@ -142,6 +157,57 @@ final class WorkerAgentDeliveries
     }
 
     /**
+     * The IPC first-byte tail cuts out later writes whose delivery IDs may already have been assigned.
+     *
+     * @param int $until End of this fresh declaration in UTC epoch milliseconds
+     */
+    public function queueWorking(int $until): void
+    {
+        if ($this->startedPeer !== null && !$this->startedPeer->isEmpty()) {
+            ($this->workingNotices ??= new SplQueue())->enqueue([$until, $this->startedPeer->candidates(tail: $this->peerStarts)]);
+        }
+    }
+
+    /** @return bool Whether a declaration still has a cursor to advance on this IPC */
+    public function hasWorkingNotices(): bool
+    {
+        return $this->workingNotices !== null && !$this->workingNotices->isEmpty();
+    }
+
+    /**
+     * Offers a bounded portion of working notices, with each failed offer logged separately.
+     *
+     * @param WorkerClient $client Writer claiming this delivery cohort
+     */
+    public function sendWorkingPortion(WorkerClient $client): void
+    {
+        for ($visit = 0; $visit < self::WORKING_VISITS_PER_PORTION && $this->hasWorkingNotices(); ++$visit) {
+            if ($this->detached || !$client->ownsAgentDeliveries($this) || $client->isDeparting()) {
+                return;
+            }
+            [$until, $candidates] = $this->workingNotices->bottom();
+            $id = $candidates->current();
+            $candidates->next();
+            if (!$candidates->valid()) {
+                $this->workingNotices->dequeue();
+            }
+            if ($id !== null) {
+                try {
+                    ($this->started[$id] ?? null)?->peerReply?->working($until);
+                } catch (Throwable $failure) {
+                    Logger::warning("Working notice for worker delivery {$id} failed: {$failure->getMessage()}");
+                }
+            }
+        }
+    }
+
+    /** Drops the outgoing notices before the detached delivery loss walk. */
+    public function cancelWorkingNotices(): void
+    {
+        $this->workingNotices = null;
+    }
+
+    /**
      * @param int $id Delivery named in this connection's report
      * @return ?WorkerAgentDelivery Started delivery, consumed exactly once
      */
@@ -149,6 +215,9 @@ final class WorkerAgentDeliveries
     {
         $delivery = $this->started[$id] ?? null;
         unset($this->started[$id]);
+        if ($delivery?->peerReply !== null) {
+            $this->startedPeer->remove($id);
+        }
         return $delivery;
     }
 

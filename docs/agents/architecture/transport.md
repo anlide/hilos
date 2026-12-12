@@ -31,8 +31,9 @@ This page defines one rule, in three parts:
     unconfirmed when the payload implements `UnconfirmedSignalData` (see the
     [signal DTO convention](../signals/dto-convention.md#declaring-a-signal-types-delivery)).
 - A sender whose class owes it an outcome gets exactly one outcome:
-  - a node that sends a request to another node
-    by the recipient's outcome or the end of the captured session;
+  - a node that sends a request to another node receives the recipient's
+    outcome or settles the wait at session end or at its own wait limit,
+    as defined in [The Outcome A Sender Is Owed](#the-outcome-a-sender-is-owed);
   - a master that admits a confirmed signal for a worker receives the worker's
     report, `refused/busy` when the declaration prevents admission before the
     deadline, `not_delivered` if the unwritten delivery expires or recovery
@@ -327,9 +328,9 @@ effects.
 
 Protected-mode enable replies share the numbered session order. A replacement
 writer can replay an outcome from an earlier term on the same logical session.
-The follower keeps that request's reply slot reserved until its numbered answer
-is read or the exact session ends. Loss of authority can end the local wait
-while the outcome is still in flight.
+The follower keeps that request's reply slot reserved until its numbered
+answer arrives, the exact session ends, or the sender's wait limit is reached.
+Loss of authority can end the local wait while the outcome is still in flight.
 While it holds authority, the leader can cancel an enable whose reply has
 yet to take a position. It sends a refusal to the original session. If the
 ready already has a position, the session delivers its numbered tail. The
@@ -470,7 +471,8 @@ placement topics and their repair frame. Version 48 added the receiver-side
 after-write mark on marked control. Version 50 added numbered freeze parts for
 snapshots and changes, and numbered protected-mode enable and disable with an
 enable result that carries ready. Version 51 carries typed orders and applied
-records in `browser_connections`.
+records in `browser_connections`. Version 52 adds the numbered
+`peer_request_working` notification for confirmed agent signals.
 
 **The start number.**
 
@@ -1025,12 +1027,19 @@ can supply its own authority for a returning attempt.
 
 A master that relays a held signal to its new placement opens a request to
 that node and returns its outcome to the original session, preserving the
-refusal reason and the `until` of a busy worker. Delivery continues if the
-original session ends.
-The sender matches each outcome to its request in the exact `PeerNodeSession`.
+refusal reason and the `until` of a busy worker. Each hop owns its terminal
+outcome. For a relay A → B → C, B forwards each newer work declaration with
+the same `until` (T) received from C, using the original A ↔ B session and
+the original `requestId` even if B's own wait limit is already later. Ending
+the A ↔ B session leaves B's onward request and any work accepted by C in
+place.
+
+The sending master keeps the open callback and any relay return path in its
+own process, under the exact `PeerNodeSession` and `requestId` until settlement.
 Missing session or refused admission means `not_delivered`. If the session ends
-before the answer, handoff to a writer distinguishes `unknown` from
-`not_delivered` as shown below.
+before the answer and the sender's wait is still open, handoff to a writer
+distinguishes `unknown` from `not_delivered` as shown below. The sender's
+separate wait limit has its own outcome.
 
 Only a control-lane reply may be nested. The outcome travels as reliable
 control and inherits the reply's after-write declaration and order groups.
@@ -1055,32 +1064,51 @@ decides whether to send again.
 
 **The deadline.**
 
-- The recipient checks `deadlineAtMs` when it is ready to handle the request.
-  The sender sets this absolute UTC moment from its clock. If the recipient's
-  UTC clock has reached it, the recipient answers `expired`. This includes
-  time the frame spent waiting for a write or for its ordering mark.
+- Every peer request that owes an outcome has a recipient deadline and a
+  later sender wait limit. The sender calculates its local deadline from its
+  UTC clock plus the request type's deadline duration. The wire `deadlineAtMs`
+  is the earlier of that local deadline and the absolute limit supplied by
+  its caller, when supplied. If the recipient's UTC clock has reached
+  `deadlineAtMs` when it is ready to handle the request, it answers `expired`.
+  This includes time the frame spent waiting for a write or its ordering mark.
 - For a confirmed `peer_signal`, the receiving master keeps one timer for the
   earliest pending peer deadline. If the deadline arrives during dispatch, in
   a hold, or in unwritten worker IPC including recovery, it withdraws that
   exact signal and answers `expired`. Removing a reparked hold also releases
   its payload from the previous release and from suspended discovery. The
   next dispatch portion can then continue with the other holds. The first
-  accepted byte of local IPC ends this wait and the worker delivery supplies
-  the outcome. An accepted
-  relay also ends the wait and passes the next node's outcome back to the
-  original peer session.
-- In the current implementation the sender has no request-expiry timer.
-  P-1642 covers the sender's timer and deadline extension.
-- On the peer channel, an unanswered request ends when its captured session
-  ends. A dead recipient therefore ends the wait through the session's
-  five-second silence limit; a live recipient answers through the request
-  outcome.
-- The master-worker channel follows the same rule: a worker that started the
-  handler before its deadline reports its actual outcome when it returns, and
-  no master timer replaces that report.
-
-The choice depends on how far the clocks of two nodes stand apart on a stand;
-`framework/backend/Cluster/Clock/ClusterClock.php` is what measures it today.
+  accepted byte on the exact local IPC ends this guard and the worker delivery
+  supplies the outcome. Acceptance of an onward relay also ends the guard and
+  the next hop supplies the outcome for the original peer session.
+- The initial sender wait limit, in UTC epoch milliseconds, is
+  `deadlineAtMs + 1000 × (MasterHeartbeat::STALE_SECONDS + MasterHeartbeat::STOP_GRACE_SECONDS) + CLUSTER_CLOCK_SKEW_THRESHOLD_MS + CLUSTER_LINK_TIMEOUT_MS`.
+  The factor converts the heartbeat and stop grace from seconds to milliseconds.
+  Both environment values are milliseconds from the sender's configuration.
+  The wait starts before the request can take its first numbered position or be
+  handed to a writer.
+- The sending master arms one timer for the nearest open wait limit across its
+  sessions. A terminal outcome or the end of the exact node session closes the
+  wait early and cancels its deadline. A writer change within that session
+  preserves it. At the limit the sender removes the wait before invoking its
+  consumer, returns `unknown` and logs the peer, `requestId` and limit at
+  `ERROR`. Returning `not_delivered` requires proof that future delivery was
+  atomically excluded. A late outcome received on the wire is logged with
+  the peer, `requestId` and outcome. The original consumer is called only
+  once. A new request requires an application decision.
+- For an open confirmed agent signal, `peer_request_working` carries the
+  request's `requestId` and the declared end time `until` (T) in UTC epoch
+  milliseconds. Both fields are positive integers. The notification is
+  numbered reliable control with `afterWrites` disabled and empty
+  `orderGroups`. The ordinary session ACK covers only its transport position.
+  The first T and each T newer than the last accepted one update the limit to
+  `max(current limit, T + 65_000 ms)`. The original recipient deadline and the
+  terminal obligation still apply. Repeated or earlier values, closed
+  requests, other request kinds and notices from other sessions leave the
+  wait unchanged.
+- The two-deadline rule applies wherever a sender awaits a terminal transport
+  outcome, including a future sender-side wait limit for a local worker.
+  Today a started local delivery of a confirmed agent signal settles on the
+  report from that IPC or the loss of that exact connection.
 
 **When a session ends.** What the session did with a message decides the
 outcome:
@@ -1326,6 +1354,19 @@ incoming frame proves life on its first read, including a frame held for RT.
 
 The numbers are the ones the container watchdog already holds the master to:
 `MasterHeartbeat::STALE_SECONDS` and `MasterHeartbeat::STOP_GRACE_SECONDS`.
+
+At first receipt of a declaration on a registered worker connection, the
+master calculates T from its receipt time plus the declared duration and
+captures the set of confirmed peer-origin signals still awaiting a report
+whose first byte has already been accepted on that IPC. The declaration
+covers every address on the connection, including agents sharing it with
+the declaring agent. The master offers `peer_request_working` with that T
+in bounded portions. Each visit rechecks ownership of the exact connection
+and whether the delivery still owes a terminal outcome. A report removes
+its delivery from the set, and loss of that IPC cancels its notice work.
+The master logs a failure raised by an individual notice offer and preserves
+the terminal reply. It continues serving that IPC and its remaining notices
+as usual.
 
 **A busy worker.**
 
@@ -1820,6 +1861,8 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 | election timeout | 1.5–3 s | `CLUSTER_ELECTION_TIMEOUT_MIN_MS`, `CLUSTER_ELECTION_TIMEOUT_MAX_MS` | today |
 | leader heartbeat | 0.5 s | `CLUSTER_HEARTBEAT_INTERVAL_MS` | today |
 | default peer request deadline | 30 s | `PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS`, overridable by `requestDeadlineMs` | today |
+| peer request sender's initial wait limit | `deadlineAtMs + 1000 × (STALE_SECONDS + STOP_GRACE_SECONDS) + CLUSTER_CLOCK_SKEW_THRESHOLD_MS + CLUSTER_LINK_TIMEOUT_MS` in UTC epoch ms | wire deadline, `MasterHeartbeat` constants in seconds and the sender's environment allowances in ms | today |
+| peer request sender's declared-work limit | `max(current limit, T + 65_000 ms)` in UTC epoch ms | `peer_request_working.until` for T, plus `MasterHeartbeat::STALE_SECONDS` and `MasterHeartbeat::STOP_GRACE_SECONDS` converted to ms | today |
 | master's RT interest or repair attempt, from registering the obligation | 30 s, monotonic | `PeerNodeSession::RT_SNAPSHOT_ANSWER_TIMEOUT_SECONDS` | today |
 | confirmed master-to-worker signal deadline | 30 s | `WorkerServer::AGENT_DELIVERY_TIMEOUT_MS` | today |
 | worker silence allowance, then SIGTERM to SIGKILL | 60 s, then 5 s | `MasterHeartbeat::STALE_SECONDS`, `MasterHeartbeat::STOP_GRACE_SECONDS` | today |
@@ -1940,6 +1983,7 @@ The ordinary session ACK covers the numbered position.
 | `peer_agent_status` | only the typed reply to Place or Stop inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | yes | `agent` | Place and Stop handlers |
 | `peer_placement_request` | after an outcome without a valid placement reply, the address pauses for 5 s; a placement fact wakes it sooner | `request`, through the peer request mechanism | `control` | no | `agent` | today |
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
+| `peer_request_working` | carries the live signal request's `requestId` and the declared `until` while the terminal outcome is still owed | `reliable` | `control` | no | — | today |
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
 | `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. Proven non-delivery of a single-destination browser action can return `action_error`; the receiver needs `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |

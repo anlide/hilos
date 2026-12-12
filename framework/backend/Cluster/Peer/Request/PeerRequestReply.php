@@ -52,11 +52,13 @@ final class PeerRequestReply
      * @param ?int $deadlineAtMs UTC deadline of the received request
      * @param ?Closure(): int $nowMs Recipient's clock when supplied by the admitting transport
      * @param ?Closure(PeerRequestOutcome, Closure(): bool, Closure(): void): PeerSendAdmission $sendPlacement Offers a verdict for numbering
+     * @param ?Closure(int, Closure(): bool): PeerSendAdmission $sendWorking Offers a work declaration to the admitting session
      */
     public function __construct(
         Closure $send, private readonly ?WeakMap $deferredReplies = null, public readonly ?int $deadlineAtMs = null,
         private readonly ?Closure $nowMs = null,
         private readonly ?Closure $sendPlacement = null,
+        private readonly ?Closure $sendWorking = null,
     ) {
         $this->send = $send;
     }
@@ -255,6 +257,22 @@ final class PeerRequestReply
         $this->answer($outcome);
     }
 
+    /**
+     * Offers a work declaration after handoff while this reply still owes a terminal outcome.
+     *
+     * @param int $until End of the declared work in UTC epoch milliseconds
+     * @return PeerSendAdmission Transport disposition of the notice
+     * @throws PeerTransportException When the declaration is outside the wire range
+     * @throws Throwable When the session transport raises a failure
+     */
+    public function working(int $until): PeerSendAdmission
+    {
+        if ($this->sendWorking === null || !$this->maySendWorking()) {
+            return PeerSendAdmission::Refused;
+        }
+        return ($this->sendWorking)($until, $this->maySendWorking(...));
+    }
+
     /** The request reached its deadline before its first effect. */
     public function expired(): void
     {
@@ -367,6 +385,12 @@ final class PeerRequestReply
         } else {
             $this->publish($failure);
         }
+    }
+
+    /** @return bool Whether a handed-off signal still has an open terminal reply */
+    private function maySendWorking(): bool
+    {
+        return $this->signalAdmitted && !$this->signalWithdrawn && $this->signalDeadlines === null && $this->isPendingDeferred();
     }
 
     /** @param PeerRequestOutcome $outcome Terminal reason that revoked local write authority */

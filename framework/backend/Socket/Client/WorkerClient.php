@@ -902,6 +902,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $wasBusy = $this->busy() !== null;
             if ($workerDTO instanceof WorkerLongOperationDTO) {
                 $this->silence->declared($now, $workerDTO->seconds, $workerDTO->agentId, $workerDTO->what, $this->pulseEpochUs());
+                if ($this->agentDeliveries !== null && !$this->isDeparting()) {
+                    $this->agentDeliveries->queueWorking($this->silence->busy()->untilEpochMs);
+                    if ($this->agentDeliveries->hasWorkingNotices()) {
+                        $this->markReady();
+                    }
+                }
             } else {
                 $this->silence->frameReceived($now);
             }
@@ -3746,7 +3752,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
 
     /**
      * Consumes a due registration fact under the client's existing owner guard.
-     * A registered link consumes its due pulse after the same read portion.
+     * A registered link consumes its due pulse and one working-notice portion after the same read.
      *
      * @throws HilosException When the pulse cannot be armed or the process cannot be observed or signaled
      */
@@ -3758,6 +3764,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         if ($this->isRegistered) {
             if ($this->pulseDue || $this->pulseTimer === null) {
                 $this->advancePulse();
+            }
+            $this->agentDeliveries?->sendWorkingPortion($this);
+            if ($this->agentDeliveries?->hasWorkingNotices() && !$this->isDeparting()) {
+                $this->markReady();
             }
             return;
         }
@@ -3858,6 +3868,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             return null;
         }
         $this->agentDeliveries = null;
+        $lost->cancelWorkingNotices();
         return $this->workerServer->takeLostAgentDeliveries($lost);
     }
 

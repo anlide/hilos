@@ -6,6 +6,8 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Closure;
+use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
@@ -16,6 +18,8 @@ use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
+use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
 use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Peer\Topic\PlacementViewChange;
@@ -26,15 +30,22 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use Hilos\Constants\EnvConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestWorkingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -49,10 +60,16 @@ use Hilos\Cluster\PlacementVerdictSink;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\TruthSource\RtNodeSourceMap;
@@ -76,6 +93,7 @@ use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use RuntimeException;
+use stdClass;
 use WeakReference;
 
 /** Peer request decisions cross the real numbered sessions on the scripted network. */
@@ -87,6 +105,7 @@ final class PeerRequestOutcomeTest extends TestCase
 
     private ScriptedPeerNetwork $network;
     private ScriptedPeerPipe $pipe;
+    private int $senderMs = 100_000;
     private int $receiverMs = 100_000;
     /** @var list<PeerRequestOutcome> Decisions in sender callback order */
     private array $outcomes = [];
@@ -94,7 +113,7 @@ final class PeerRequestOutcomeTest extends TestCase
     protected function setUp(): void
     {
         $this->network = new ScriptedPeerNetwork();
-        $this->network->addNode('a', requestNowMs: static fn (): int => 100_000);
+        $this->network->addNode('a', requestNowMs: fn (): int => $this->senderMs);
         $this->network->addNode('b', requestNowMs: fn (): int => $this->receiverMs);
         $this->pipe = $this->network->link('a', 'b');
         $this->network->run();
@@ -114,15 +133,32 @@ final class PeerRequestOutcomeTest extends TestCase
      * @param PeerDTO $frame Request payload
      * @param string $nodeId Receiving node
      * @param string $sender Asking node
+     * @param ?Closure(int): PeerSendAdmission $onWorking Return path for work notices
      */
-    private function sendRequest(PeerDTO $frame, string $nodeId = 'b', string $sender = 'a'): void
+    private function sendRequest(PeerDTO $frame, string $nodeId = 'b', string $sender = 'a', ?Closure $onWorking = null): void
     {
         $this->network->within($sender, fn () => $this->network->server($sender)->request(
             $nodeId, $frame,
             function (PeerRequestOutcome $outcome): void {
                 $this->outcomes[] = $outcome;
             },
+            onWorking: $onWorking,
         ));
+    }
+
+    private function senderTimer(PeerServer $server): EventLoopTimer
+    {
+        $requests = new ReflectionProperty($server, 'requests')->getValue($server);
+        $timer = new ReflectionProperty($requests, 'timer')->getValue($requests);
+        self::assertInstanceOf(EventLoopTimer::class, $timer);
+        return $timer;
+    }
+
+    private function requestExpiryMs(int $wireDeadlineMs): int
+    {
+        return $wireDeadlineMs + 65_000
+            + Hilos::$env[EnvConstants::CLUSTER_CLOCK_SKEW_THRESHOLD_MS]->int()
+            + Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int();
     }
 
     private function placement(?PlacementExecutor $executor = null, string $node = 'b', ?PlacementMesh $mesh = null): ClusterPlacement
@@ -1508,6 +1544,746 @@ final class PeerRequestOutcomeTest extends TestCase
         self::assertCount(1, $this->outcomes);
         $this->network->run();
         self::assertEquals(array_fill(0, 2, new PeerRequestOutcome(DeliveryOutcome::NotDelivered)), $this->outcomes);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheSenderUsesTheEarlierWireDeadlineAndLogsTheLateAnswer(bool $native): void
+    {
+        $this->network->addNode('c', NodeRole::Slave, requestNowMs: fn (): int => $this->senderMs);
+        $pipe = $this->network->link('c', 'b');
+        $this->network->run();
+        $server = $this->network->server('c');
+        $held = $this->session('c', 'b');
+        $leadership = new MembershipLeadership();
+        $leadership->refresh(['b' => new MembershipLeadershipClaim(7, true)]);
+        new ReflectionProperty($server, 'membershipLeadership')->setValue($server, $leadership);
+        $loop = $native ? new EventLoop() : null;
+        $log = tempnam(sys_get_temp_dir(), 'peer-request');
+        self::assertIsString($log);
+        $skewKey = EnvConstants::CLUSTER_CLOCK_SKEW_THRESHOLD_MS->name;
+        $previousSkew = getenv($skewKey);
+        Logger::setLogFile($log);
+        try {
+            putenv($skewKey . '=417');
+            if ($loop !== null) {
+                $this->network->within('c', fn () => $server->attachEventLoop($loop));
+            }
+            $pipe->hold('b');
+            $callerDeadlineMs = $this->senderMs + 2_000;
+            $data = new ProtectedModeEnableSignalData('manual_maintenance', null, null, 'index', null, 'c');
+            $this->network->within('c', fn () => $server->sendEnable(
+                $held, 7, $data, function (PeerRequestOutcome $outcome): void {
+                    $this->outcomes[] = $outcome;
+                }, $callerDeadlineMs,
+            ));
+            $this->network->run();
+            $requests = array_values(array_filter($pipe->deliveredFrames('c'), static fn (string $line): bool =>
+                ScriptedPeerTransport::frameType($line) === PeerProtectedModeEnableDTO::MESSAGE_TYPE));
+            self::assertCount(1, $requests);
+            $wire = PeerRequestWire::envelopeOf(json_decode($requests[0], true, flags: JSON_THROW_ON_ERROR));
+            self::assertSame($callerDeadlineMs, $wire->deadlineAtMs);
+            self::assertSame(60_000, Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int());
+            self::assertSame(417, Hilos::$env[EnvConstants::CLUSTER_CLOCK_SKEW_THRESHOLD_MS]->int());
+            $expiresAtMs = $this->requestExpiryMs($wire->deadlineAtMs);
+            $timer = $loop === null ? null : $this->senderTimer($server);
+            $tick = $loop === null ? $server->onTick(...) : $loop->tick(...);
+
+            $this->senderMs = $expiresAtMs - 1;
+            $timer?->armAt(0.0);
+            $this->network->within('c', $tick);
+            self::assertSame([], $this->outcomes);
+            self::assertStringNotContainsString('Peer request deadline elapsed', (string)file_get_contents($log));
+
+            $this->senderMs = $expiresAtMs;
+            $timer?->armAt(0.0);
+            $this->network->within('c', $tick);
+            self::assertSame([], $this->outcomes);
+            $this->network->within('c', $tick);
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+            self::assertSame($held, $this->session('c', 'b'));
+
+            $pipe->release('b');
+            $this->network->run();
+            $this->network->within('c', $tick);
+            $terminals = array_values(array_filter($pipe->deliveredFrames('b'), static fn (string $line): bool =>
+                ScriptedPeerTransport::frameType($line) === PeerRequestOutcomeDTO::MESSAGE_TYPE));
+            self::assertCount(1, $terminals);
+            $terminal = PeerRequestOutcomeDTO::fromWire($terminals[0]);
+            self::assertSame($wire->requestId, $terminal->requestId);
+            $lines = (string)file_get_contents($log);
+            self::assertSame(1, substr_count($lines, 'Peer request deadline elapsed'));
+            self::assertMatchesRegularExpression('/(?:\[ERROR\]|ERROR:) Peer request deadline elapsed/', $lines);
+            self::assertStringContainsString('Peer request deadline elapsed ' . json_encode([
+                'nodeId' => 'b', 'requestId' => $wire->requestId, 'expiresAtMs' => $expiresAtMs,
+            ], JSON_THROW_ON_ERROR), $lines);
+            self::assertSame(1, substr_count($lines, 'Late or unmatched peer request outcome'));
+            self::assertStringContainsString('Late or unmatched peer request outcome ' . json_encode([
+                'nodeId' => 'b', 'requestId' => $wire->requestId, 'outcome' => $terminal->outcome->value,
+            ], JSON_THROW_ON_ERROR), $lines);
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+        } finally {
+            $server->detachEventLoop();
+            $loop?->close();
+            putenv($previousSkew === false ? $skewKey : $skewKey . '=' . $previousSkew);
+            Logger::resetLogFile();
+            unlink($log);
+        }
+    }
+
+    /** @param int $offsetMs Sender clock relative to the wait limit */
+    #[TestWith([-1], 'before expiry')]
+    #[TestWith([0], 'at expiry')]
+    #[TestWith([1], 'after expiry')]
+    public function testTheSenderChecksExpiryWhenItReadsTheTerminal(int $offsetMs): void
+    {
+        [$wire, $reply] = $this->openDeferredSignal();
+        $expiresAtMs = $this->requestExpiryMs($wire->deadlineAtMs);
+        $log = tempnam(sys_get_temp_dir(), 'peer-request');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        try {
+            $this->pipe->hold('b');
+            $this->network->within('b', $reply->done(...));
+            $this->network->run();
+            self::assertSame([], $this->outcomes);
+
+            $this->senderMs = $expiresAtMs + $offsetMs;
+            $this->pipe->release('b');
+            $this->network->run();
+
+            $lines = (string)file_get_contents($log);
+            if ($offsetMs < 0) {
+                self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done)], $this->outcomes);
+                self::assertStringNotContainsString('Peer request deadline elapsed', $lines);
+                self::assertStringNotContainsString('Late or unmatched peer request outcome', $lines);
+                return;
+            }
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+            self::assertSame(1, substr_count($lines, 'Peer request deadline elapsed'));
+            self::assertMatchesRegularExpression('/(?:\[ERROR\]|ERROR:) Peer request deadline elapsed/', $lines);
+            self::assertStringContainsString('Peer request deadline elapsed ' . json_encode([
+                'nodeId' => 'b', 'requestId' => $wire->requestId, 'expiresAtMs' => $expiresAtMs,
+            ], JSON_THROW_ON_ERROR), $lines);
+            self::assertSame(1, substr_count($lines, 'Late or unmatched peer request outcome'));
+            self::assertStringContainsString('Late or unmatched peer request outcome ' . json_encode([
+                'nodeId' => 'b', 'requestId' => $wire->requestId, 'outcome' => DeliveryOutcome::Done->value,
+            ], JSON_THROW_ON_ERROR), $lines);
+        } finally {
+            Logger::resetLogFile();
+            unlink($log);
+        }
+    }
+
+    /** @param bool $atExpiry Whether the work notice arrives exactly at the wait limit */
+    #[TestWith([false], 'before expiry')]
+    #[TestWith([true], 'at expiry')]
+    public function testTheSenderChecksExpiryBeforeApplyingWorking(bool $atExpiry): void
+    {
+        $relayed = [];
+        [$wire, $reply] = $this->openDeferredSignal(onWorking: static function (int $until) use (&$relayed): PeerSendAdmission {
+            $relayed[] = $until;
+            return PeerSendAdmission::Accepted;
+        });
+        $server = $this->network->server('a');
+        $held = $this->session('a', 'b');
+        $requests = new ReflectionProperty($server, 'requests')->getValue($server);
+        $open = new ReflectionProperty($requests, 'open');
+        $record = $open->getValue($requests)[spl_object_id($held)][$wire->requestId];
+        $initialExpiry = $this->requestExpiryMs($wire->deadlineAtMs);
+        $until = $initialExpiry;
+        $loop = new EventLoop();
+        try {
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            $this->pipe->hold('b');
+            self::assertSame(PeerSendAdmission::Accepted, $this->network->within('b', fn () => $reply->working($until)));
+            $this->network->run();
+            $this->senderMs = $atExpiry ? $initialExpiry : $initialExpiry - 1;
+            $this->pipe->release('b');
+            $this->network->run();
+            self::assertSame([], $this->outcomes);
+            self::assertSame(!$atExpiry, $requests->isOpen($held, $record));
+            self::assertSame($atExpiry ? null : $until, $record->workingUntil);
+            self::assertSame($atExpiry ? $initialExpiry : $until + 65_000, $record->expiresAtMs);
+            self::assertSame($atExpiry ? [] : [$until], $relayed);
+
+            $this->network->within('a', $loop->tick(...));
+            self::assertEquals($atExpiry ? [new PeerRequestOutcome(DeliveryOutcome::Unknown)] : [], $this->outcomes);
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testWorkingReordersTheSenderDeadlinesWhileRtIsStopped(): void
+    {
+        $server = $this->network->server('a');
+        $held = $this->session('a', 'b');
+        $remote = $this->session('b', 'a');
+        $requests = new ReflectionProperty($server, 'requests')->getValue($server);
+        $open = new ReflectionProperty($requests, 'open');
+        $armedAtMs = new ReflectionProperty($requests, 'armedAtMs');
+        $key = spl_object_id($held);
+        $loop = new EventLoop();
+        try {
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            [$signal, $reply] = $this->openDeferredSignal();
+            $placement = $this->placement();
+            $placement->registry()->put(new PlacementRecord('render', '9', 'host', PlacementState::Placing));
+            $this->senderMs += 10_000;
+            $this->ask();
+            $this->network->run();
+            $other = $this->outgoingRequest(PeerPlacementRequestDTO::MESSAGE_TYPE);
+            $signalRecord = $open->getValue($requests)[$key][$signal->requestId];
+            $otherRecord = $open->getValue($requests)[$key][$other->requestId];
+            $initial = $this->requestExpiryMs($signal->deadlineAtMs);
+            $otherExpiry = $this->requestExpiryMs($other->deadlineAtMs);
+            self::assertSame($initial, $armedAtMs->getValue($requests));
+
+            $this->network->server('b')->setRtSyncStreamWake(static function (): void {});
+            $remote->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'b');
+            $short = $initial - 65_000 - 1;
+            $this->sendWorking(new PeerRequestWorkingDTO($signal->requestId, $short));
+            self::assertSame($short, $signalRecord->workingUntil);
+            self::assertSame($initial, $signalRecord->expiresAtMs);
+            $this->sendWorking(new PeerRequestWorkingDTO($signal->requestId, $short - 1));
+            self::assertSame($short, $signalRecord->workingUntil);
+            self::assertSame($initial, $armedAtMs->getValue($requests));
+
+            $until = $otherExpiry - 65_000 + 1_000;
+            $working = new PeerRequestWorkingDTO($signal->requestId, $until);
+            $position = $remote->session->nextPosition();
+            $offset = count($this->pipe->deliveredFrames('b'));
+            $this->sendWorking($working);
+            $lines = array_slice($this->pipe->deliveredFrames('b'), $offset);
+            $line = array_find($lines, static fn (string $line): bool =>
+                ScriptedPeerTransport::frameType($line) === PeerRequestWorkingDTO::MESSAGE_TYPE);
+            self::assertNotNull($line);
+            self::assertEquals($working, PeerDTO::fromWire($line));
+            $fields = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame($position, PeerSessionWire::envelopeOf($fields, $line)->sequence);
+            self::assertArrayNotHasKey(PeerSessionWire::FIELD_AFTER, $fields);
+            self::assertTrue($remote->session->hasReceipt($position));
+            self::assertSame(0, $held->rtSyncStream()->incomingCompletedThrough());
+            self::assertSame($until + 65_000, $signalRecord->expiresAtMs);
+            self::assertSame($otherExpiry, $armedAtMs->getValue($requests));
+
+            $this->sendWorking($working);
+            self::assertSame($until, $signalRecord->workingUntil);
+            self::assertSame($until + 65_000, $signalRecord->expiresAtMs);
+            $this->sendWorking(new PeerRequestWorkingDTO($other->requestId, $until + 1_000));
+            self::assertNull($otherRecord->workingUntil);
+            self::assertSame($otherExpiry, $otherRecord->expiresAtMs);
+
+            $freshUntil = $until + 2_000;
+            $this->sendWorking(new PeerRequestWorkingDTO($signal->requestId, $freshUntil));
+            self::assertSame($freshUntil, $signalRecord->workingUntil);
+            self::assertSame($freshUntil + 65_000, $signalRecord->expiresAtMs);
+            self::assertSame($otherExpiry, $armedAtMs->getValue($requests));
+            $this->senderMs = $initial;
+            $this->senderTimer($server)->armAt(0.0);
+            $this->network->within('a', $loop->tick(...));
+            self::assertSame([], $this->outcomes);
+
+            $this->network->within('b', $reply->done(...));
+            $this->network->run();
+            $this->network->within('a', $loop->tick(...));
+            $terminals = array_values(array_filter($this->pipe->deliveredFrames('b'), static fn (string $line): bool =>
+                ScriptedPeerTransport::frameType($line) === PeerRequestOutcomeDTO::MESSAGE_TYPE));
+            self::assertCount(1, $terminals);
+            self::assertEquals(new PeerRequestOutcomeDTO($signal->requestId, DeliveryOutcome::Done), PeerDTO::fromWire($terminals[0]));
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done)], $this->outcomes);
+            self::assertArrayNotHasKey($signal->requestId, $open->getValue($requests)[$key]);
+            $this->sendWorking(new PeerRequestWorkingDTO($signal->requestId, $freshUntil + 1_000));
+            $this->network->within('a', $loop->tick(...));
+            self::assertArrayNotHasKey($signal->requestId, $open->getValue($requests)[$key]);
+            self::assertSame($freshUntil, $signalRecord->workingUntil);
+            self::assertSame($otherExpiry, $armedAtMs->getValue($requests));
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done)], $this->outcomes);
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testWorkingCrossesAWriterCutAndEndsWithItsSession(): void
+    {
+        [$wire] = $this->openDeferredSignal();
+        $held = $this->session('a', 'b');
+        $remote = $this->session('b', 'a');
+        $writer = $held->writer();
+        $server = $this->network->server('a');
+        $requests = new ReflectionProperty($server, 'requests')->getValue($server);
+        $open = new ReflectionProperty($requests, 'open');
+        $record = $open->getValue($requests)[spl_object_id($held)][$wire->requestId];
+        $firstUntil = $this->requestExpiryMs($wire->deadlineAtMs);
+        $this->sendWorking(new PeerRequestWorkingDTO($wire->requestId, $firstUntil));
+        self::assertSame($firstUntil + 65_000, $record->expiresAtMs);
+
+        $this->network->addNode('c');
+        $this->network->link('a', 'c');
+        $this->network->run();
+        $other = $this->session('c', 'a');
+        $otherPosition = $other->session->nextPosition();
+        $this->sendWorking(new PeerRequestWorkingDTO($wire->requestId, $firstUntil + 1_000), 'c');
+        self::assertTrue($other->session->hasReceipt($otherPosition));
+        self::assertSame($firstUntil, $record->workingUntil);
+        self::assertSame($firstUntil + 65_000, $record->expiresAtMs);
+
+        $this->pipe->cut();
+        $this->network->run();
+        self::assertNull($held->writer());
+        self::assertNull($remote->writer());
+
+        $working = new PeerRequestWorkingDTO($wire->requestId, PHP_INT_MAX);
+        $position = $remote->session->nextPosition();
+        $this->sendWorking($working);
+        self::assertSame($position, $remote->session->counters()->sent);
+        self::assertSame($firstUntil, $record->workingUntil);
+
+        $resumed = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertNotSame($writer, $held->writer());
+        self::assertTrue($remote->session->hasReceipt($position));
+        self::assertSame(PHP_INT_MAX, $record->workingUntil);
+        self::assertSame(PHP_INT_MAX, $record->expiresAtMs);
+        self::assertSame([], $this->outcomes);
+
+        $resumed->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $this->network->outlast('b', 'a');
+        $fresh = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertNotSame($held, $this->session('a', 'b'));
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+
+        $this->sendWorking($working);
+        self::assertContains(PeerRequestWorkingDTO::MESSAGE_TYPE, array_map(ScriptedPeerTransport::frameType(...), $fresh->deliveredFrames('b')));
+        self::assertSame([], $open->getValue($requests));
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+    }
+
+    /** @param bool $resume Whether the position is taken while the session awaits a replacement writer */
+    #[TestWith([false], 'current writer')]
+    #[TestWith([true], 'next writer of the same session')]
+    public function testWorkingFromTheReplyExtendsTheSignalWaitBeforeItsTerminalOutcome(bool $resume): void
+    {
+        [$wire, $reply] = $this->openDeferredSignal(started: false);
+        $held = $this->session('b', 'a');
+        $writer = $held->writer();
+        $position = $held->session->nextPosition();
+        $initialExpiry = $this->requestExpiryMs($wire->deadlineAtMs);
+        $until = $initialExpiry;
+        self::assertSame([], $this->outcomes);
+        self::assertSame(PeerSendAdmission::Refused, $this->network->within('b', fn () => $reply->working($until)));
+        self::assertSame($position, $held->session->nextPosition());
+        self::assertTrue($reply->isPendingDeferred());
+        $this->network->within('b', $reply->finishSignalWait(...));
+
+        $pipe = $this->pipe;
+        if ($resume) {
+            $pipe->cut();
+            $this->network->run();
+            self::assertNull($held->writer());
+        }
+        self::assertSame(PeerSendAdmission::Accepted, $this->network->within('b', fn () => $reply->working($until)));
+        self::assertSame($position, $held->session->counters()->sent);
+        self::assertTrue($reply->isPendingDeferred());
+        if ($resume) {
+            $pipe = $this->network->link('a', 'b');
+            $this->network->run();
+            self::assertSame($held, $this->session('b', 'a'));
+            self::assertNotSame($writer, $held->writer());
+        }
+        $this->network->run();
+        self::assertTrue($held->session->hasReceipt($position));
+
+        $this->senderMs = $initialExpiry;
+        $this->network->run();
+        self::assertSame([], $this->outcomes);
+        $this->network->within('b', $reply->done(...));
+        self::assertFalse($reply->isPendingDeferred());
+        self::assertSame(PeerSendAdmission::Refused, $this->network->within('b', fn () => $reply->working($until + 1_000)));
+        $this->network->run();
+
+        $lines = array_values(array_filter($pipe->deliveredFrames('b'), static fn (string $line): bool => in_array(
+            ScriptedPeerTransport::frameType($line), [PeerRequestWorkingDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE], true,
+        )));
+        self::assertEquals([
+            new PeerRequestWorkingDTO($wire->requestId, $until),
+            new PeerRequestOutcomeDTO($wire->requestId, DeliveryOutcome::Done),
+        ], array_map(PeerDTO::fromWire(...), $lines));
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done)], $this->outcomes);
+    }
+
+    public function testWorkingFromAnOpenReplyCannotFollowANewSession(): void
+    {
+        [$wire, $reply] = $this->openDeferredSignal();
+        $held = $this->session('b', 'a');
+        $this->pipe->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $this->network->outlast('b', 'a');
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $fresh = $this->session('b', 'a');
+        self::assertNotSame($held, $fresh);
+        self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
+        self::assertTrue($reply->isPendingDeferred());
+        $lastPosition = $fresh->session->counters()->sent;
+        $until = $this->requestExpiryMs($wire->deadlineAtMs);
+
+        self::assertSame(PeerSendAdmission::Refused, $this->network->within('b', fn () => $reply->working($until)));
+        self::assertTrue($reply->isPendingDeferred());
+        self::assertSame($lastPosition, $fresh->session->counters()->sent);
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+    }
+
+    /**
+     * @param bool $started Whether the worker's first transport byte has been written
+     * @param ?Closure(int): PeerSendAdmission $onWorking Return path for work notices
+     * @return array{PeerRequestWire, PeerRequestReply} Open confirmed signal and the receiver's deferred answer
+     */
+    private function openDeferredSignal(bool $started = true, ?Closure $onWorking = null): array
+    {
+        $reply = null;
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(
+            static function (
+                string $agent, ?string $index, SignalDTO $signal, bool $relay, bool $upload, PeerRequestReply $answer,
+            ) use (&$reply, $started): void {
+                $reply = $answer;
+                $answer->admitSignal();
+                if ($started) {
+                    $answer->finishSignalWait();
+                }
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('note'), new SignalData());
+        $this->sendRequest(new PeerSignalDTO('a', 'b', 'reader', '5', $signal), onWorking: $onWorking);
+        $this->network->run();
+        self::assertInstanceOf(PeerRequestReply::class, $reply);
+        return [$this->outgoingRequest(PeerSignalDTO::MESSAGE_TYPE), $reply];
+    }
+
+    /**
+     * @param string $type Frame being read from the original A-to-B connection
+     * @return PeerRequestWire Request number and chosen deadline from the wire
+     */
+    private function outgoingRequest(string $type): PeerRequestWire
+    {
+        $line = array_find($this->pipe->deliveredFrames('a'), static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === $type);
+        self::assertNotNull($line);
+        $request = PeerRequestWire::envelopeOf(json_decode($line, true, flags: JSON_THROW_ON_ERROR));
+        self::assertNotNull($request);
+        return $request;
+    }
+
+    /**
+     * @param PeerRequestWorkingDTO $working Notice sent over the scripted peer transport
+     * @param string $from Node whose session carries the notice
+     */
+    private function sendWorking(PeerRequestWorkingDTO $working, string $from = 'b'): void
+    {
+        self::assertTrue($this->network->within($from, fn () => $this->network->server($from)->sendToNode('a', $working)));
+        $this->network->run();
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheNextSessionKeepsItsWakeWhenTheHeadAnswersOrEnds(bool $end): void
+    {
+        $this->network->addNode('c');
+        $other = $this->network->link('a', 'c');
+        $this->network->run();
+        $server = $this->network->server('a');
+        $held = $this->session('a', 'b');
+        $loop = new EventLoop();
+        try {
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            $placement = $this->placement();
+            $placement->registry()->put(new PlacementRecord('render', '9', 'host', PlacementState::Placing));
+            $this->ask();
+            $this->network->run();
+            $waiters = new ReflectionProperty($placement, 'placementVerdictWaiters')->getValue($placement)['render:9'];
+            [, $reply] = reset($waiters);
+            $timer = $this->senderTimer($server);
+            $head = $timer->getDeadline();
+            self::assertNotNull($head);
+            $this->senderMs += 10_000;
+            $other->hold('c');
+            $this->ask('c');
+            $this->network->run();
+            self::assertSame($head, $timer->getDeadline());
+
+            if ($end) {
+                $writer = $held->writer();
+                $this->pipe->cut();
+                $this->network->run();
+                $this->network->link('a', 'b');
+                $this->network->run();
+                self::assertSame($held, $this->session('a', 'b'));
+                self::assertNotSame($writer, $held->writer());
+                self::assertSame($head, $timer->getDeadline());
+                $this->network->within('a', fn () => $held->session->end(PeerSessionEndReason::Silence));
+            } else {
+                $this->network->within('b', $reply->done(...));
+                $this->network->run();
+            }
+            self::assertGreaterThan($head, $timer->getDeadline());
+            $this->network->within('a', $loop->tick(...));
+            self::assertSame([$end ? DeliveryOutcome::Unknown : DeliveryOutcome::Done], array_column($this->outcomes, 'outcome'));
+
+            $other->release('c');
+            $this->network->run();
+            $this->network->within('a', $loop->tick(...));
+            self::assertNull($timer->getDeadline());
+            self::assertCount(2, $this->outcomes);
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testTheSenderExpiresAnAcceptedTurnBeforeItTakesASequence(): void
+    {
+        $server = $this->network->server('a');
+        $held = $this->session('a', 'b');
+        $before = $held->session->counters()->sent;
+        $publish = null;
+        $this->network->within('a', function () use ($server, $held, &$publish): void {
+            $held->writeAfterFreezePublication(
+                static function (): void {}, ['render:9'], false,
+                afterWindowInput: static function (Closure $attach) use (&$publish): void {
+                    $publish = $attach;
+                },
+            );
+            $server->request('b', new PeerPlacementRequestDTO('render', '9', 7), function (PeerRequestOutcome $outcome): void {
+                $this->outcomes[] = $outcome;
+            }, mayAdmit: static fn (): bool => false);
+        });
+        self::assertSame($before, $held->session->counters()->sent);
+        self::assertSame([], $this->outcomes);
+
+        $this->senderMs = $this->requestExpiryMs($this->senderMs + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+        $this->network->within('a', $publish);
+        $this->network->run();
+        self::assertSame($before, $held->session->counters()->sent);
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheSenderLeavesAnotherPortionAfterExpiryOrSessionEnd(bool $end): void
+    {
+        $server = $this->network->server('a');
+        $held = $this->session('a', 'b');
+        $this->pipe->cut();
+        $this->network->run();
+        $loop = new EventLoop();
+        $log = tempnam(sys_get_temp_dir(), 'peer-request');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        try {
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            for ($i = 0; $i <= PeerPayloadSpan::BLOCK_FRAMES; ++$i) {
+                $this->ask();
+            }
+            $timer = $this->senderTimer($server);
+            self::assertNotNull($timer->getDeadline());
+            if ($end) {
+                $this->network->within('a', fn () => $held->session->end(PeerSessionEndReason::Silence));
+                self::assertNull($timer->getDeadline());
+            } else {
+                $this->senderMs = $this->requestExpiryMs($this->senderMs + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
+                $timer->armAt(0.0);
+                $this->network->within('a', $loop->tick(...));
+                self::assertSame([], $this->outcomes);
+                self::assertSame(PeerPayloadSpan::BLOCK_FRAMES, substr_count((string)file_get_contents($log), 'Peer request deadline elapsed'));
+            }
+            $this->network->within('a', $loop->tick(...));
+            self::assertCount(PeerPayloadSpan::BLOCK_FRAMES, $this->outcomes);
+            $this->network->within('a', $loop->tick(...));
+            $expected = new PeerRequestOutcome($end ? DeliveryOutcome::NotDelivered : DeliveryOutcome::Unknown);
+            self::assertEquals(array_fill(0, PeerPayloadSpan::BLOCK_FRAMES + 1, $expected), $this->outcomes);
+            self::assertNull($timer->getDeadline());
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+            Logger::resetLogFile();
+            unlink($log);
+        }
+    }
+
+    /** @param bool $retire Whether retirement drains the remaining batch */
+    #[TestWith([false], 'next portion')]
+    #[TestWith([true], 'retirement')]
+    public function testEndingTheSessionReleasesWorkingRelaysInPortions(bool $retire): void
+    {
+        $server = $this->network->server('a');
+        $held = $this->session('a', 'b');
+        $count = PeerPayloadSpan::BLOCK_FRAMES + 1;
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::exactly($count))->method('deliverSignalToAgent')->willReturnCallback(
+            static function (string $agent, ?string $index, SignalDTO $signal, bool $relay, bool $upload, PeerRequestReply $answer): void {
+                $answer->admitSignal();
+                $answer->finishSignalWait();
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('note'), new SignalData());
+        $proofs = [];
+        for ($i = 0; $i < $count; ++$i) {
+            $relay = new stdClass();
+            $proofs[] = WeakReference::create($relay);
+            $this->sendRequest(
+                new PeerSignalDTO('a', 'b', 'reader', '5', $signal),
+                onWorking: static function (int $until) use ($relay): PeerSendAdmission {
+                    $relay->until = $until;
+                    return PeerSendAdmission::Accepted;
+                },
+            );
+            unset($relay);
+        }
+        $this->network->run();
+        self::assertTrue($held->session->hasReceipt($held->session->counters()->sent));
+        self::assertSame([], $this->outcomes);
+        $live = static fn (WeakReference $proof): bool => $proof->get() !== null;
+        self::assertCount($count, array_filter($proofs, $live));
+
+        $this->network->within('a', fn () => $held->session->end(PeerSessionEndReason::Silence));
+        self::assertCount($count, array_filter($proofs, $live));
+        self::assertSame([], $this->outcomes);
+        $this->network->within('a', $server->onTick(...));
+        self::assertSame([PeerPayloadSpan::BLOCK_FRAMES], array_keys(array_filter($proofs, $live)));
+        self::assertCount(PeerPayloadSpan::BLOCK_FRAMES, $this->outcomes);
+
+        $this->network->within('a', $retire ? $server->finishPeerCleanup(...) : $server->onTick(...));
+        self::assertSame([], array_filter($proofs, $live));
+        self::assertCount($retire ? PeerPayloadSpan::BLOCK_FRAMES : $count, $this->outcomes);
+    }
+
+    public function testARefusedTimerRegistrationSettlesItsHeadAndRearmsTheNextRequest(): void
+    {
+        $server = $this->network->server('a');
+        $requests = new ReflectionProperty($server, 'requests')->getValue($server);
+        $arms = 0;
+        $loop = TimerRegistrationFixture::loop(static function () use (&$arms): void {
+            if (++$arms === 1) {
+                throw new RuntimeException('Request timer temporarily unavailable');
+            }
+        });
+        $log = tempnam(sys_get_temp_dir(), 'peer-request');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        try {
+            $this->pipe->hold('b');
+            $this->ask();
+            $this->senderMs += 10_000;
+            $this->ask();
+            $requests->bind($loop);
+            $timer = $this->senderTimer($server);
+            self::assertSame(1, $arms);
+            self::assertNull($timer->getDeadline());
+            self::assertSame([], $this->outcomes);
+            $this->network->within('a', $loop->tick(...));
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+            self::assertNotNull($timer->getDeadline());
+            self::assertSame(1, substr_count((string)file_get_contents($log), 'Could not arm peer request deadline'));
+
+            $this->pipe->release('b');
+            $this->network->run();
+            $this->network->within('a', $loop->tick(...));
+            self::assertSame([DeliveryOutcome::Unknown, DeliveryOutcome::Refused], array_column($this->outcomes, 'outcome'));
+            self::assertNull($timer->getDeadline());
+        } finally {
+            $requests->bind(null);
+            $loop->close();
+            Logger::resetLogFile();
+            unlink($log);
+        }
+    }
+
+    public function testADeadlineAtTheIntegerLimitUsesABoundedNativeWake(): void
+    {
+        $server = $this->network->server('a');
+        $loop = new EventLoop();
+        $log = tempnam(sys_get_temp_dir(), 'peer-request');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        try {
+            $this->pipe->hold('b');
+            $this->senderMs = PHP_INT_MAX - 1;
+            $this->ask();
+            $this->network->run();
+            $outgoing = array_values(array_filter($this->pipe->deliveredFrames('a'), static fn (string $line): bool =>
+                ScriptedPeerTransport::frameType($line) === PeerPlacementRequestDTO::MESSAGE_TYPE));
+            self::assertCount(1, $outgoing);
+            $wire = PeerRequestWire::envelopeOf(json_decode($outgoing[0], true, flags: JSON_THROW_ON_ERROR));
+            self::assertSame(PHP_INT_MAX, $wire->deadlineAtMs);
+            $this->senderMs = $this->receiverMs;
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            $timer = $this->senderTimer($server);
+            $wake = $timer->getDeadline();
+            self::assertNotNull($wake);
+            $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+            self::assertLessThanOrEqual(TimeConstants::SECONDS_PER_DAY, $wake - $now);
+            self::assertSame([], $this->outcomes);
+
+            $this->senderMs = PHP_INT_MAX;
+            $timer->armAt(0.0);
+            $this->network->within('a', $loop->tick(...));
+            $this->network->within('a', $loop->tick(...));
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+            self::assertNull($timer->getDeadline());
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+            Logger::resetLogFile();
+            unlink($log);
+        }
+    }
+
+    public function testTheSenderCancelsTheWakeOnRefusalAndRetirementAndRearmsOnBind(): void
+    {
+        $server = $this->network->server('a');
+        $loop = new EventLoop();
+        try {
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            $timer = $this->senderTimer($server);
+            $this->network->within('a', function () use ($server): void {
+                $server->request('b', new PeerPlacementRequestDTO('render', '9', 7), function (PeerRequestOutcome $outcome): void {
+                    $this->outcomes[] = $outcome;
+                }, mayAdmit: static fn (): bool => false);
+            });
+            self::assertNull($timer->getDeadline());
+            $this->network->within('a', $loop->tick(...));
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $this->outcomes);
+
+            $this->pipe->hold('b');
+            $this->ask();
+            self::assertNotNull($timer->getDeadline());
+            $server->detachEventLoop();
+            self::assertNull($timer->getDeadline());
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            $rebound = $this->senderTimer($server);
+            self::assertNotSame($timer, $rebound);
+            self::assertNotNull($rebound->getDeadline());
+            $this->network->within('a', $server->finishPeerCleanup(...));
+            self::assertNull($rebound->getDeadline());
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $this->outcomes);
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
     }
 
     public function testNativeLoopDeliversOnlyOnePortionOfSenderCallbacksPerTurn(): void

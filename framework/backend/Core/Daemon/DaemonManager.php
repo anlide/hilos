@@ -17749,13 +17749,14 @@ abstract class DaemonManager extends BaseManager implements
             }
             $socketCurrent = $windowCurrent === null ? null : static fn (): bool =>
                 $admission->ownsWindowSubscribeReturn() && ($admission->current)();
-            $delivered = $admission === null
+            $delivered = $mesh instanceof PeerServer
                 ? $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
-                    placementRecoveryRelay: $relay, onOutcome: $onOutcome)
+                    placementRecoveryRelay: $relay, onOutcome: $onOutcome, mayAdmit: $socketCurrent,
+                    pageAdmission: $admission?->peer, windowAdmissionCurrent: $windowCurrent,
+                    windowSubscribeReturn: $windowCurrent === null ? null : $admission,
+                    onWorking: $onOutcome !== null && $dispatch->peerReply !== null ? $dispatch->peerReply->working(...) : null)
                 : $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
-                    onOutcome: $onOutcome, mayAdmit: $socketCurrent,
-                    pageAdmission: $admission->peer, windowAdmissionCurrent: $windowCurrent,
-                    windowSubscribeReturn: $windowCurrent === null ? null : $admission);
+                    placementRecoveryRelay: $relay, onOutcome: $onOutcome);
             if (!$delivered) {
                 // A position retained on overflow belongs to the session. A refused send still belongs to this dispatch.
                 if (!$reportsOutcome) {
