@@ -32,12 +32,6 @@ STYLE-INLINE framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue 1 # HIL-
 
 # WIRE-CONTRACT — one record per contract, grouped by the leaf that covers it; keep the group headers (docs/agents/testing/wire-contracts.md)
 # HIL-2571 connection frames
-WIRE-CONTRACT framework/tests/wire-contracts/frame/handshake.json 1 # HIL-2571
-WIRE-CONTRACT framework/tests/wire-contracts/frame/handshake_response.json 1 # HIL-2571
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_session_rotate.json 1 # HIL-2571
-WIRE-CONTRACT framework/tests/wire-contracts/frame/protected_mode.json 1 # HIL-2571
-WIRE-CONTRACT framework/tests/wire-contracts/frame/rt_staleness.json 1 # HIL-2571
-WIRE-CONTRACT framework/tests/wire-contracts/frame/signal_batch.json 1 # HIL-2571
 # HIL-2572 page and group subscription
 WIRE-CONTRACT framework/tests/wire-contracts/frame/group_response.json 1 # HIL-2572
 WIRE-CONTRACT framework/tests/wire-contracts/frame/page_moved.json 1 # HIL-2572

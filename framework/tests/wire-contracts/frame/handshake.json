@@ -1,0 +1,67 @@
+{
+  "cases": {
+    "free": {
+      "from": "server",
+      "frame": {
+        "type": "handshake",
+        "data": {
+          "build": "20261212090000",
+          "sessionCookieName": "hilos_session_token",
+          "sessionCookieDomain": null,
+          "projectTimeZone": "Europe/Kyiv",
+          "protectedMode": {
+            "active": false,
+            "operation": null,
+            "title": null,
+            "message": null,
+            "acceptsPass": false,
+            "passIssued": false,
+            "bannerMessage": null
+          }
+        }
+      }
+    },
+    "locked-out": {
+      "from": "server",
+      "frame": {
+        "type": "handshake",
+        "data": {
+          "build": "20261212090000",
+          "sessionCookieName": "hilos_session_token",
+          "sessionCookieDomain": "example.org",
+          "projectTimeZone": "Europe/Kyiv",
+          "protectedMode": {
+            "active": true,
+            "operation": "restore",
+            "title": "Maintenance in progress",
+            "message": "The application is briefly unavailable while a maintenance operation finishes. It will come back on its own.",
+            "acceptsPass": false,
+            "passIssued": false,
+            "bannerMessage": null
+          }
+        }
+      }
+    },
+    "admitted": {
+      "from": "server",
+      "frame": {
+        "type": "handshake",
+        "data": {
+          "build": "20261212090000",
+          "sessionCookieName": "hilos_session_token",
+          "sessionCookieDomain": null,
+          "projectTimeZone": "Europe/Kyiv",
+          "protectedMode": {
+            "active": false,
+            "operation": "restore",
+            "title": null,
+            "message": null,
+            "acceptsPass": true,
+            "passIssued": true,
+            "bannerMessage": "Maintenance has finished and is being verified. The system is still closed to everyone else."
+          }
+        }
+      }
+    }
+  }
+}

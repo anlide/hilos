@@ -10,6 +10,8 @@ use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliveryQueue;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use SplQueue;
@@ -81,6 +83,24 @@ final class DeliveryQueueTest extends TestCase
         ], $packages);
         self::assertSame(0, $remaining);
         self::assertFalse($queue->hasFrames());
+    }
+
+    /**
+     * Two prepared frames of other types, queued for one socket, leave the real queue as one package: the batch frame
+     * of the wire contract sample, each frame inside it as it was prepared.
+     */
+    public function testPacksTwoFramesIntoTheBatchFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/signal_batch.json')->prove([
+            'two-frames' => function (WireContractCase $case): void {
+                $queue = new DeliveryQueue();
+                $queue->enqueue(DeliveryFrame::fromJson('{"type":"page_resubscribe","data":{"page":"room","params":{"roomId":"42"}}}'), 0);
+                $queue->enqueue(DeliveryFrame::fromJson('{"type":"rt_staleness","data":{"stale":true,"since":1000500}}'), 0);
+                $packages = $queue->drain(0);
+                self::assertCount(1, $packages, 'Two frames due together leave as one package');
+                $case->assertSent($packages[0]);
+            },
+        ]);
     }
 
     public function testClosingAnUnfinishedPacketRetiresOriginalFramesWithoutRetainingTheQueue(): void

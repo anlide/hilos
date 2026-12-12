@@ -26,14 +26,30 @@ server half; what the browser half shares with them, and where it differs,
 stands there.
 
 The server half reads every contract the server declares off the cross-file
-index, in three kinds:
+index, in three kinds declared in four places:
 
 - **action** — a key of a page's own `ACTIONS` or an agent's own
   `AGENT_ACTIONS`;
 - **page** — the reply to a page subscription: a page whose own `BROWSER`
   carries the signal key, named by the `PAGE` its parent chain resolves;
 - **frame** — a `case` label of `WebSocketClient::onFrame`, a frame the core
-  reads off a browser socket.
+  reads off a browser socket;
+- **text frame** — a frame of the same kind that is text and not JSON, so it
+  never reaches `onFrame`: a comparison of the frame's whole payload with a class
+  constant in `WebSocketClient::handleFrame`, either operand first —
+  `$frame->payload === WebSocketConstants::KEEPALIVE_TEXT_PING` declares
+  `frame/ping.json`. The line it is reported at is the comparison's. A
+  `handleFrame` that compares no payload declares no text frame.
+
+The sample of a text frame holds a text case instead of a frame:
+`{"from": "browser", "text": "ping"}` — exactly one of `frame` and `text`, the
+text as it crosses the wire, in a `frame` sample only, and the file name is the
+text itself. Text that parses as JSON is refused (a JSON frame is written as
+`frame`), and so is `any` on a text case; the check "sends exactly this" is the
+equality of two strings. The two readers,
+`framework/tests/Fixtures/WireContract.php` and
+`framework/frontend/core/test/wireContract/wireContract.ts`, keep that format and
+its refusals in one list.
 
 A page whose own `BROWSER` carries no signal key answers its subscription with
 `page_response` all the same — every accepted subscription is answered — but the
@@ -123,11 +139,21 @@ is a string literal. A declaration read any other way — an `ACTIONS` key that 
 not such a constant, a `PAGE` that is not a string, a `BROWSER` top-level key not
 spelled `Class::CONSTANT`, a frame reader overridden outside `framework/backend`
 — is a report line at its own place. So is a name that resolves to the empty
-string, as the `PAGE` a page inherits from `AbstractPage` does, and an anchor the
-guard reads by that the index no longer holds — the page or agent base, the frame
-reader, the signal key — or an `onFrame` without a `case` label; an anchor that
-is gone has no place, so its line stands on the rule file, line 1. It is never
-passed in silence and never recorded in the baseline: fix the declaration.
+string, as the `PAGE` a page inherits from `AbstractPage` does, a payload
+compared in `handleFrame` with anything but a class constant — a string literal,
+a call, an expression — and an anchor the guard reads by that the index no longer
+holds — the page or agent base, the frame reader or its `handleFrame`, the signal
+key — or an `onFrame` without a `case` label; an anchor that is gone has no
+place, so its line stands on the rule file, line 1. It is never passed in silence
+and never recorded in the baseline: fix the declaration.
+
+A text frame is read only where the whole payload — `$<variable>->payload` or
+`$<variable>?->payload`, as in `$frame->payload` — stands as one operand of
+`===`, `!==`, `==` or `!=`. A
+payload read any other way — a `switch` or a `match` on it, `in_array`, a call
+that wraps it first — is no comparison: it declares no text frame and is no line,
+so this guard passes it in silence. Catching those forms is the strict guard's
+work, HIL-2596.
 
 ### The browser half
 

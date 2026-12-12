@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "two-frames": {
+      "from": "server",
+      "frame": {
+        "type": "signal_batch",
+        "data": {
+          "frames": [
+            {
+              "type": "page_resubscribe",
+              "data": {
+                "page": "room",
+                "params": {
+                  "roomId": "42"
+                }
+              }
+            },
+            {
+              "type": "rt_staleness",
+              "data": {
+                "stale": true,
+                "since": 1000500
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

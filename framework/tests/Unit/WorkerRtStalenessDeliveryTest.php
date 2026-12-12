@@ -37,6 +37,9 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -437,6 +440,30 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
     }
 
     /**
+     * The verdict a page is told, taken off the queue as the worker queued it and encoded by the daemon's own
+     * encoder, leaves as the frames of the wire contract sample: the moment the rows froze at in milliseconds while
+     * they are frozen, and no moment once they are kept up to date again.
+     *
+     * @throws InvalidFormatException When the frame is not the object its DTO needs
+     */
+    public function testTellsThePageTheStalenessFramesOfItsWireContractSample(): void
+    {
+        $worker = new WorkerRtStalenessDeliveryTestManager();
+        $this->pageReads(self::COLLECTION);
+
+        WireContract::read('frame/rt_staleness.json')->prove([
+            'stale' => function (WireContractCase $case) use ($worker): void {
+                $worker->handleDaemonMessage(new WorkerRtStalenessMessageDTO(self::COLLECTION, ['row-1'], self::FROZE_AT));
+                $case->assertSent(WireContractServer::frame($this->lastQueuedStalenessSignal()));
+            },
+            'fresh' => function (WireContractCase $case) use ($worker): void {
+                $worker->handleDaemonMessage(new WorkerRtStalenessMessageDTO(self::COLLECTION, ['row-1'], null));
+                $case->assertSent(WireContractServer::frame($this->lastQueuedStalenessSignal()));
+            },
+        ]);
+    }
+
+    /**
      * An agent reading the same collection is passed over: it has no connection to address, and
      * it asks {@see RtStaleness::staleSince()} where it needs the answer.
      *
@@ -657,6 +684,24 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
                 $last = $payload;
             }
         }
+
+        return $last;
+    }
+
+    /**
+     * The newest verdict waiting in the queue for the page under test, as a whole signal, for the encoder.
+     *
+     * @return SignalDTO That signal; the case fails when none was queued
+     */
+    private function lastQueuedStalenessSignal(): SignalDTO
+    {
+        $last = null;
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            if ($this->stalenessPayloadOf($signal) !== null) {
+                $last = $signal;
+            }
+        }
+        $this->assertNotNull($last, 'The worker queued a verdict for the page');
 
         return $last;
     }

@@ -621,6 +621,20 @@ describe('keepalive', () => {
     expect(socket.sent).toEqual(['ping', 'ping'])
   })
 
+  it('sends the keepalive text of its wire contract sample', async () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+
+    await readWireContract('frame/ping.json').prove({
+      keepalive: (contractCase) => {
+        vi.advanceTimersByTime(40000)
+        contractCase.expectSent(socket.sent[0] as string)
+      },
+    })
+  })
+
   it('stops pinging after close()', () => {
     const { connection } = createConnection()
     connection.connect()

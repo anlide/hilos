@@ -19,6 +19,7 @@ final class SettingsPageTest
             'action/unsampled.json',
             'action/php_only.json',
             'frame/pong.json',
+            'frame/beat.json',
             'page/users.json',
             'page/alpha_board.json',
         ];

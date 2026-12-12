@@ -32,12 +32,20 @@ import {
 } from '../../src/session/sessionScope.js'
 import { applyServerTime, offsetMs } from '../../src/session/serverClock.js'
 import { HIDDEN_VALUE } from '../../src/state/hiddenValue.js'
+import { type EntityRef } from '../../src/state/EntityStore.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../src/state/signal.js'
 import {
   type HilosConnection,
   type ProjectSignal,
 } from '../../src/base/index.js'
+import { parseSignal } from '../../src/protocol/parseSignal.js'
+import {
+  readWireContract,
+  type WireContractCase,
+  type WireJson,
+  type WireJsonObject,
+} from '../wireContract/wireContract.js'
 
 /** A browser clock parked at a known moment, so the measured drift is a chosen number. */
 const LOCAL_NOW = 1_700_000_000_000
@@ -61,16 +69,145 @@ function fakeConnection() {
       this.emit('handshake_response', payload)
     },
     emit(type: string, payload: Record<string, unknown>): void {
-      const signal = {
+      this.deliver({
         kind: 'project',
         type,
         data: payload,
         envelope: {},
-      } as unknown as ProjectSignal
+      } as unknown as ProjectSignal)
+    },
+    deliver(signal: ProjectSignal): void {
       for (const listener of projectListeners) {
         listener(signal)
       }
     },
+  }
+}
+
+/**
+ * What a bound session scope holds for each slot and key a handshake response named, in the
+ * response's own shape: an entity slot as the fields of the entity it references, or null once
+ * the response cleared it; a data key as the value stored under it. The sections are the ones
+ * the response named, so a section of its own beyond them leaves the read short of the response.
+ *
+ * @param scopes The scopes the response was ingested into.
+ * @param sent The `data` of the response, naming what to read.
+ */
+function readSessionAsSent(
+  scopes: ScopeManager,
+  sent: WireJsonObject,
+): Record<string, Record<string, unknown>> {
+  const slots = Object.keys(sent['entities'] as WireJsonObject)
+  const keys = Object.keys(sent['data'] as WireJsonObject)
+  const session = scopes.session
+
+  return {
+    entities: Object.fromEntries(
+      slots.map((slot) => {
+        const ref = session.data.signal(slot).get() as EntityRef | undefined
+
+        return [
+          slot,
+          ref === undefined ? null : session.entities.signal(ref).get()?.fields,
+        ]
+      }),
+    ),
+    data: Object.fromEntries(
+      keys.map((key) => [key, session.data.signal(key).get()]),
+    ),
+  }
+}
+
+/**
+ * What the browser reads of a bound session scope: each session selector over a slot or a key of
+ * a handshake response, under the selector's own name. A selector reads a fixed name, and some
+ * read it through a schema whose refusal falls back to a default.
+ *
+ * @param scopes The scopes the response was ingested into.
+ */
+function readSessionSelectors(scopes: ScopeManager): Record<string, unknown> {
+  return {
+    sessionUserId: sessionUserId(scopes).get(),
+    sessionUserName: sessionUserName(scopes).get(),
+    sessionUserPhoto: sessionUserPhoto(scopes).get(),
+    sessionUserIsAdmin: sessionUserIsAdmin(scopes).get(),
+    sessionImpersonating: sessionImpersonating(scopes).get(),
+    sessionImpersonatedByName: sessionImpersonatedByName(scopes).get(),
+    sessionPendingAck: sessionPendingAck(scopes).get(),
+    sessionPendingAuthStep: sessionPendingAuthStep(scopes).get(),
+    sessionCodeDelivery: sessionCodeDelivery(scopes).get(),
+    sessionAuthMethods: sessionAuthMethods(scopes).get(),
+    sessionEnabledAuthMethods: sessionEnabledAuthMethods(scopes).get(),
+    sessionPasskeyAllowsUnproven: sessionPasskeyAllowsUnproven(scopes).get(),
+    sessionAccountBlocked: sessionAccountBlocked(scopes).get(),
+    sessionAccountStanding: sessionAccountStanding(scopes).get(),
+    sessionAdminViewMode: sessionAdminViewMode(scopes).get(),
+    sessionImpersonationPolicy: sessionImpersonationPolicy(scopes).get(),
+    sessionThemeSettings: sessionThemeSettings(scopes).get(),
+  }
+}
+
+/**
+ * What a session selector should read of one field of an entity slot a handshake response sent:
+ * the selector's nobody once the response cleared the slot, and otherwise the field as sent —
+ * undefined, which no selector answers, when the response names no such slot or field.
+ *
+ * @param slot The slot as the response sent it.
+ * @param field The field of the slot's entity the selector reads.
+ * @param nobody What the selector reads while the slot holds no entity.
+ */
+function fieldOfSlot(
+  slot: WireJson | undefined,
+  field: string,
+  nobody: WireJson,
+): WireJson | undefined {
+  return slot === null ? nobody : (slot as WireJsonObject | undefined)?.[field]
+}
+
+/**
+ * What each session selector should read of a handshake response, built from the response by the
+ * selector's own rule. A slot the response cleared reads as nobody — no id, no name, no photo, not
+ * an admin, no administrator — and a slot it sent as the field the selector reads. Both method
+ * lists keep each method's key and name, the offered one only the methods the response itself
+ * marks ready, so a readiness flag sent under another name offers none.
+ * Every other key reads as the response sent it. A slot or a key the response does not carry
+ * reads as undefined, which no selector answers, so a name the browser reads and the response
+ * lacks fails, and so does a value its schema refuses for a default.
+ *
+ * @param sent The `data` of the response.
+ */
+function selectorsOfFrame(sent: WireJsonObject): Record<string, unknown> {
+  const entities = sent['entities'] as WireJsonObject
+  const data = sent['data'] as WireJsonObject
+  const user = entities['currentUser']
+  const administrator = entities['impersonatedBy']
+  const methods = data['authMethods'] as WireJsonObject[] | undefined
+  const keyAndName = (method: WireJsonObject): WireJsonObject => ({
+    key: method['key'],
+    name: method['name'],
+  })
+
+  return {
+    sessionUserId: fieldOfSlot(user, 'id', null),
+    sessionUserName: fieldOfSlot(user, 'name', ''),
+    sessionUserPhoto: fieldOfSlot(user, 'photo', null),
+    sessionUserIsAdmin: fieldOfSlot(user, 'admin', false),
+    sessionImpersonating:
+      administrator === undefined ? undefined : administrator !== null,
+    sessionImpersonatedByName: fieldOfSlot(administrator, 'name', ''),
+    sessionPendingAck: data['pendingAck'],
+    sessionPendingAuthStep: data['pendingAuthStep'],
+    sessionCodeDelivery: data['codeDelivery'],
+    sessionAuthMethods: methods
+      ?.filter((method) => method['ready'] === true)
+      .map(keyAndName),
+    sessionEnabledAuthMethods: methods?.map(keyAndName),
+    sessionPasskeyAllowsUnproven: data['passkeyAllowsUnproven'],
+    sessionAccountBlocked: data['accountBlocked'],
+    sessionAccountStanding: data['accountStanding'],
+    sessionAdminViewMode: data['adminViewMode'],
+    sessionImpersonationPolicy: data['impersonationPolicy'],
+    sessionThemeSettings: data['themeSettings'],
   }
 }
 
@@ -125,6 +262,58 @@ describe('sessionScope', () => {
 
   it('exposes the handshake_response schema keyed for projectSchemas', () => {
     expect(SESSION_SIGNAL_SCHEMAS['handshake_response']).toBeDefined()
+  })
+
+  it('reads the handshake response frames of its wire contract sample', async () => {
+    // The schema only asks that data name accessLossReason and lets any data through, so the
+    // parse holds the type and the envelope, and the reading is the scope's own: whatever it
+    // drops or narrows — a policy it cannot parse, a reason outside its words, a clock that is
+    // not a number — leaves the session short of the frame. Every value expected is the frame's.
+    // The browser then reads the session through its selectors, by fixed names and some through a
+    // schema of their own, so each selector is held to the frame as well.
+    const accept = (contractCase: WireContractCase): void => {
+      const parsed = parseSignal(contractCase.text, SESSION_SIGNAL_SCHEMAS)
+      expect(parsed).toEqual({
+        ok: true,
+        signal: {
+          kind: 'project',
+          type: 'handshake_response',
+          data: contractCase.frame.data,
+          envelope: contractCase.frame,
+        },
+      })
+      if (!parsed.ok || parsed.signal.kind !== 'project') return
+      const sent = contractCase.frame.data as WireJsonObject
+      const sentData = sent['data'] as WireJsonObject
+      vi.useFakeTimers()
+      vi.setSystemTime(LOCAL_NOW)
+      try {
+        const connection = fakeConnection()
+        const scopes = new ScopeManager()
+        bindSessionScope(connection as unknown as HilosConnection, scopes)
+
+        connection.deliver(parsed.signal)
+
+        expect(readSessionAsSent(scopes, sent)).toStrictEqual(sent)
+        expect(readSessionSelectors(scopes)).toStrictEqual(
+          selectorsOfFrame(sent),
+        )
+        expect(sessionAccessLossReason(scopes).get()).toBe(
+          sentData['accessLossReason'],
+        )
+        expect(offsetMs()).toBe(Number(sentData['serverTimeMs']) - LOCAL_NOW)
+      } finally {
+        applyServerTime(Date.now())
+        vi.useRealTimers()
+      }
+    }
+
+    await readWireContract('frame/handshake_response.json').prove({
+      guest: accept,
+      person: accept,
+      impersonated: accept,
+      admin: accept,
+    })
   })
 
   it('rejects a handshake_response that omits data', () => {

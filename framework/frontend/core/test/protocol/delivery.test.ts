@@ -5,6 +5,10 @@ import {
   parseSignalValue,
   SIGNAL_TYPE_SIGNAL_BATCH,
 } from '../../src/base/index.js'
+import {
+  readWireContract,
+  type WireJsonObject,
+} from '../wireContract/wireContract.js'
 
 const first = {
   type: 'action_success',
@@ -86,6 +90,18 @@ describe('unpackSignalFrames', () => {
       })
     },
   )
+
+  it('unpacks the batch frame of its wire contract sample', async () => {
+    await readWireContract('frame/signal_batch.json').prove({
+      'two-frames': (contractCase) => {
+        const data = contractCase.frame.data as WireJsonObject
+        expect(unpackSignalFrames(contractCase.text)).toEqual({
+          ok: true,
+          frames: data.frames,
+        })
+      },
+    })
+  })
 
   it('keeps malformed JSON and binary diagnostics', () => {
     expect(unpackSignalFrames('{')).toEqual({

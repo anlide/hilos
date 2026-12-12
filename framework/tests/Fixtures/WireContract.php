@@ -25,7 +25,8 @@ use stdClass;
  * package; a demo passes its own `demo/<name>/tests/wire-contracts/`. The name is the value off the
  * wire, written literally, and there are three kinds:
  * - `frame/<type>.json` — anything told apart by its `type`, in either direction; every case carries
- *   `frame.type` = `<type>`;
+ *   `frame.type` = `<type>`, or is a text case whose `text` is `<type>` itself: a frame that is text and
+ *   not JSON is told apart by the text alone;
  * - `action/<action>.json` — an action request and its answers, as cases of one file: a browser case is
  *   `{"type": "action", "action": "<action>", ...}`, a server case is `action_success` or `action_error`
  *   whose `data.action` is `<action>`;
@@ -34,9 +35,14 @@ use stdClass;
  *
  * File. One key, `cases`: an object of at least one named case. A case name is kebab-case starting with
  * a letter (`^[a-z][a-z0-9-]*$`). A case has `from` (`"browser"` or `"server"` — the side that sends
- * it), `frame` (an object with a non-empty string `type`: the frame exactly as it crosses the wire),
- * and an optional `any`. There is no version, contract or note key: the path says what the contract
- * is, and an old format is not read.
+ * it), exactly one of `frame` (an object with a non-empty string `type`: the frame exactly as it crosses
+ * the wire) and `text`, and an optional `any`. There is no version, contract or note key: the path says
+ * what the contract is, and an old format is not read.
+ *
+ * A text case, `{"from": "browser", "text": "ping"}`, holds a frame that is text and not JSON, exactly as
+ * it crosses the wire. Only a frame sample holds one, and its file name is the text itself. Text that
+ * parses as JSON — any JSON value, not only an object — is refused: a JSON frame is written as `frame`,
+ * so the comparison reads it key by key. A text has no pointers, so a text case has no `any`.
  *
  * `any` maps a JSON Pointer (RFC 6901) inside `frame` to a kind, `"time"` or `"id"` — the only values
  * a sample may leave open, because the sending side mints them anew every run. The value at the
@@ -52,9 +58,11 @@ use stdClass;
  * Refusals, each naming the file and, where there is one, the case: the address is not
  * `<kind>/<name>.json` or its kind is not frame, action or page; the file cannot be read, is not JSON
  * or is not a JSON object; a file key other than `cases`; `cases` absent, not an object or empty; a case
- * name off the pattern; a case that is not an object; a case key other than `from`, `frame`, `any`;
- * `from` other than the two sides; `frame` not an object or without a non-empty string `type`; `any`
- * not an object (null too), a pointer at a field the contract is told apart by, a pointer that does not
+ * name off the pattern; a case that is not an object; a case key other than `from`, `frame`, `text`,
+ * `any`; `from` other than the two sides; a case with both `frame` and `text`, or with neither; `frame`
+ * not an object or without a non-empty string `type`; `text` not a non-empty string, text that is JSON,
+ * `text` in a kind other than frame, `text` that is not the file name, `any` on a text case; `any` not
+ * an object (null too), a pointer at a field the contract is told apart by, a pointer that does not
  * resolve in `frame`, a pointed value that is not a scalar, a kind other than the two; the file name not
  * matching the wire as described under Address.
  *
@@ -62,9 +70,9 @@ use stdClass;
  * file's, naming the cases without a proof and the proofs without a case. A proof of the sending side
  * feeds the side's real code its input as literals, takes the text where it leaves for the socket —
  * the server's through {@see WireContractServer::frame()} — and hands it to
- * {@see WireContractCase::assertSent()}. A proof of the receiving side feeds {@see WireContractCase::json()}
+ * {@see WireContractCase::assertSent()}. A proof of the receiving side feeds {@see WireContractCase::text()}
  * to the side's own entry, and compares what it read with {@see WireContractCase::$frame}, not with
- * literals of its own.
+ * literals of its own; a text case has no frame, so its receiving proof checks what the side did with it.
  *
  * Nothing here writes a sample: a difference is printed as pointer, expected and sent, and a person
  * edits the file.
@@ -94,6 +102,9 @@ final class WireContract
 
     /** Case key holding the frame as it crosses the wire. */
     private const string FRAME = 'frame';
+
+    /** Case key holding a frame that is text and not JSON, as it crosses the wire. */
+    private const string TEXT = 'text';
 
     /** Case key mapping pointers inside the frame to the values they leave open. */
     private const string ANY = 'any';
@@ -263,7 +274,7 @@ final class WireContract
             self::refuse($place, 'the case is not an object');
         }
         foreach (array_keys(get_object_vars($case)) as $key) {
-            if (!in_array($key, [self::FROM, self::FRAME, self::ANY], true)) {
+            if (!in_array($key, [self::FROM, self::FRAME, self::TEXT, self::ANY], true)) {
                 self::refuse($place, "unknown case key \"{$key}\"");
             }
         }
@@ -272,7 +283,16 @@ final class WireContract
         if ($side === null) {
             self::refuse($place, 'from is not "browser" or "server"');
         }
-        $frame = $case->{self::FRAME} ?? null;
+        if (property_exists($case, self::FRAME) && property_exists($case, self::TEXT)) {
+            self::refuse($place, 'the case has both frame and text');
+        }
+        if (!property_exists($case, self::FRAME) && !property_exists($case, self::TEXT)) {
+            self::refuse($place, 'the case has neither frame nor text');
+        }
+        if (property_exists($case, self::TEXT)) {
+            return new WireContractCase($file, $caseName, $side, self::readText($place, $case, $kind, $name), []);
+        }
+        $frame = $case->{self::FRAME};
         if (!$frame instanceof stdClass) {
             self::refuse($place, 'frame is not an object');
         }
@@ -290,6 +310,37 @@ final class WireContract
         self::matchAddress($place, $frame, $type, $name, $toldApartBy);
 
         return new WireContractCase($file, $caseName, $side, $frame, $any);
+    }
+
+    /**
+     * Read the text of a text case, refusing one that is no text frame of the file it stands in.
+     *
+     * @param string $place Sample file and case, for a refusal
+     * @param stdClass $case Decoded case holding `text`
+     * @param string $kind Kind from the address
+     * @param string $name Wire value from the address
+     * @return string Text of the case, as it crosses the wire
+     */
+    private static function readText(string $place, stdClass $case, string $kind, string $name): string
+    {
+        $text = $case->{self::TEXT};
+        if (!is_string($text) || $text === '') {
+            self::refuse($place, 'text is not a non-empty string');
+        }
+        if (json_validate($text)) {
+            self::refuse($place, 'text is JSON — write it as frame');
+        }
+        if ($kind !== self::KIND_FRAME) {
+            self::refuse($place, "text in the kind \"{$kind}\": only a frame sample holds text");
+        }
+        if ($text !== $name) {
+            self::refuse($place, "text \"{$text}\" is not the file name \"{$name}\"");
+        }
+        if (property_exists($case, self::ANY)) {
+            self::refuse($place, 'any on a text case: a text has no pointers');
+        }
+
+        return $text;
     }
 
     /**

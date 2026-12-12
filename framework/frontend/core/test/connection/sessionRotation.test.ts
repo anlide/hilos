@@ -7,6 +7,11 @@ import {
   type SessionRotation,
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
+import { parseSignal } from '../../src/protocol/parseSignal.js'
+import {
+  readWireContract,
+  type WireJsonObject,
+} from '../wireContract/wireContract.js'
 
 /** Scripted WebSocket stand-in; the test drives open/message/close explicitly. */
 class MockWebSocket implements WebSocketLike {
@@ -294,6 +299,22 @@ describe('session rotation (HIL-582)', () => {
         cookieName: 'hilos_session_token_rotate',
       },
     ])
+  })
+
+  it('reads the rotation ticket frame of its wire contract sample', async () => {
+    await readWireContract('frame/hilos_session_rotate.json').prove({
+      ticket: (contractCase) => {
+        const data = contractCase.frame.data as WireJsonObject
+        expect(parseSignal(contractCase.text)).toEqual({
+          ok: true,
+          signal: {
+            kind: 'sessionRotate',
+            ticket: data.ticket,
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
   it('tracks sessionCookieDomain across welcomes and forwards it on rotation', () => {

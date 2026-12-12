@@ -4,10 +4,19 @@ import {
   parseSignal,
   parseSignalValue,
 } from '../../src/protocol/parseSignal.js'
+import {
+  toProtectedModeStatus,
+  type ProtectedModeBlock,
+} from '../../src/protocol/protectedMode.js'
+import {
+  toRtStalenessStatus,
+  type RtStalenessBlock,
+} from '../../src/protocol/rtStaleness.js'
 import { SESSION_SIGNAL_SCHEMAS } from '../../src/session/sessionScope.js'
 import {
   readWireContract,
   type WireContractCase,
+  type WireJsonObject,
 } from '../wireContract/wireContract.js'
 
 describe('parseSignal', () => {
@@ -200,6 +209,26 @@ describe('parseSignal', () => {
     }
   })
 
+  it('reads the frozen-replica frames of its wire contract sample', async () => {
+    const accept = (contractCase: WireContractCase): void => {
+      expect(parseSignal(contractCase.text)).toEqual({
+        ok: true,
+        signal: {
+          kind: 'rtStaleness',
+          state: toRtStalenessStatus(
+            contractCase.frame.data as RtStalenessBlock,
+          ),
+          envelope: contractCase.frame,
+        },
+      })
+    }
+
+    await readWireContract('frame/rt_staleness.json').prove({
+      stale: accept,
+      fresh: accept,
+    })
+  })
+
   it('parses the framework welcome', () => {
     const result = parseSignal(
       '{"type":"handshake","data":{"build":"1718000000"}}',
@@ -213,6 +242,32 @@ describe('parseSignal', () => {
         projectTimeZone: undefined,
       })
     }
+  })
+
+  it('reads the welcome frames of its wire contract sample', async () => {
+    const accept = (contractCase: WireContractCase): void => {
+      const data = contractCase.frame.data as WireJsonObject
+      expect(parseSignal(contractCase.text)).toEqual({
+        ok: true,
+        signal: {
+          kind: 'handshake',
+          build: data.build,
+          sessionCookieName: data.sessionCookieName,
+          sessionCookieDomain: data.sessionCookieDomain ?? undefined,
+          projectTimeZone: data.projectTimeZone,
+          protectedMode: toProtectedModeStatus(
+            data.protectedMode as ProtectedModeBlock,
+          ),
+          envelope: contractCase.frame,
+        },
+      })
+    }
+
+    await readWireContract('frame/handshake.json').prove({
+      free: accept,
+      'locked-out': accept,
+      admitted: accept,
+    })
   })
 
   it('reads a session cookie domain and normalizes null or unusable values to undefined', () => {

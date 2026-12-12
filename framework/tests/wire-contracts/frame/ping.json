@@ -1,0 +1,8 @@
+{
+  "cases": {
+    "keepalive": {
+      "from": "browser",
+      "text": "ping"
+    }
+  }
+}

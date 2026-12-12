@@ -1,0 +1,333 @@
+{
+  "cases": {
+    "guest": {
+      "from": "server",
+      "frame": {
+        "type": "handshake_response",
+        "data": {
+          "entities": {
+            "currentUser": null,
+            "impersonatedBy": null
+          },
+          "data": {
+            "pendingAck": null,
+            "serverTimeMs": 1765530000000,
+            "pendingAuthStep": null,
+            "codeDelivery": {
+              "email": true,
+              "phone": false
+            },
+            "authMethods": [
+              {
+                "key": "password",
+                "name": null,
+                "ready": true
+              }
+            ],
+            "passkeyAllowsUnproven": false,
+            "accountBlocked": null,
+            "accountStanding": null,
+            "accessLossReason": null,
+            "adminViewMode": false,
+            "impersonationPolicy": {
+              "viewOnly": false,
+              "carryAdmin": false,
+              "allowed": true,
+              "accountAccess": false,
+              "blocked": true,
+              "frozen": true,
+              "equal": true
+            },
+            "themeSettings": {
+              "switchingEnabled": true,
+              "defaultTheme": "system"
+            },
+            "tabLanguage": null,
+            "languageChoice": null,
+            "languageAddresses": null
+          }
+        }
+      },
+      "any": {
+        "/data/data/serverTimeMs": "time"
+      }
+    },
+    "person": {
+      "from": "server",
+      "frame": {
+        "type": "handshake_response",
+        "data": {
+          "entities": {
+            "currentUser": {
+              "id": 7,
+              "name": "Handshake person",
+              "admin": false,
+              "photo": null,
+              "themePick": "dark",
+              "themePickInitialized": true,
+              "timeZone": "Europe/Berlin"
+            },
+            "impersonatedBy": null
+          },
+          "data": {
+            "pendingAck": null,
+            "serverTimeMs": 1765530000000,
+            "pendingAuthStep": null,
+            "codeDelivery": {
+              "email": true,
+              "phone": false
+            },
+            "authMethods": [
+              {
+                "key": "password",
+                "name": null,
+                "ready": true
+              }
+            ],
+            "passkeyAllowsUnproven": false,
+            "accountBlocked": null,
+            "accountStanding": {
+              "shown": "none",
+              "blocked": false,
+              "frozen": false,
+              "deletionEffectiveAt": null,
+              "deletionGraceDays": null,
+              "lapsed": [],
+              "window": [],
+              "mergedInto": null,
+              "mergedIntoName": null
+            },
+            "accessLossReason": null,
+            "adminViewMode": false,
+            "impersonationPolicy": {
+              "viewOnly": false,
+              "carryAdmin": false,
+              "allowed": true,
+              "accountAccess": false,
+              "blocked": true,
+              "frozen": true,
+              "equal": true
+            },
+            "themeSettings": {
+              "switchingEnabled": true,
+              "defaultTheme": "system"
+            },
+            "tabLanguage": {
+              "languageId": 1,
+              "languageCode": "de",
+              "rtl": false,
+              "localeId": 1,
+              "localeCode": "de",
+              "formats": {
+                "date": "YYYY-MM-DD",
+                "time": "HH:mm:ss",
+                "number": "1,000.00",
+                "phone": "+XX-XXXX-XXXX",
+                "address": "Street, House, City, Index",
+                "measurement": "metric",
+                "collation": "und",
+                "firstWeekday": 1
+              }
+            },
+            "languageChoice": {
+              "languageId": 1,
+              "localeId": 1
+            },
+            "languageAddresses": {
+              "hosts": {
+                "de": "de.example.org"
+              },
+              "mainHost": "example.org"
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/data/serverTimeMs": "time",
+        "/data/data/tabLanguage/languageId": "id",
+        "/data/data/tabLanguage/localeId": "id",
+        "/data/data/languageChoice/languageId": "id",
+        "/data/data/languageChoice/localeId": "id"
+      }
+    },
+    "impersonated": {
+      "from": "server",
+      "frame": {
+        "type": "handshake_response",
+        "data": {
+          "entities": {
+            "currentUser": {
+              "id": 8,
+              "name": "Represented person",
+              "admin": false,
+              "photo": null,
+              "themePick": null,
+              "themePickInitialized": false,
+              "timeZone": null
+            },
+            "impersonatedBy": {
+              "id": 9,
+              "name": "Administrator"
+            }
+          },
+          "data": {
+            "pendingAck": null,
+            "serverTimeMs": 1765530000000,
+            "pendingAuthStep": null,
+            "codeDelivery": {
+              "email": true,
+              "phone": false
+            },
+            "authMethods": [
+              {
+                "key": "password",
+                "name": null,
+                "ready": true
+              }
+            ],
+            "passkeyAllowsUnproven": false,
+            "accountBlocked": null,
+            "accountStanding": {
+              "shown": "none",
+              "blocked": false,
+              "frozen": false,
+              "deletionEffectiveAt": null,
+              "deletionGraceDays": null,
+              "lapsed": [],
+              "window": [],
+              "mergedInto": null,
+              "mergedIntoName": null
+            },
+            "accessLossReason": null,
+            "adminViewMode": false,
+            "impersonationPolicy": {
+              "viewOnly": false,
+              "carryAdmin": false,
+              "allowed": true,
+              "accountAccess": false,
+              "blocked": true,
+              "frozen": true,
+              "equal": true
+            },
+            "themeSettings": {
+              "switchingEnabled": true,
+              "defaultTheme": "system"
+            },
+            "tabLanguage": {
+              "languageId": 2,
+              "languageCode": "es",
+              "rtl": false,
+              "localeId": 2,
+              "localeCode": "es",
+              "formats": {
+                "date": "YYYY-MM-DD",
+                "time": "HH:mm:ss",
+                "number": "1,000.00",
+                "phone": "+XX-XXXX-XXXX",
+                "address": "Street, House, City, Index",
+                "measurement": "metric",
+                "collation": "und",
+                "firstWeekday": 1
+              }
+            },
+            "languageChoice": null,
+            "languageAddresses": null
+          }
+        }
+      },
+      "any": {
+        "/data/data/serverTimeMs": "time",
+        "/data/data/tabLanguage/languageId": "id",
+        "/data/data/tabLanguage/localeId": "id"
+      }
+    },
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "handshake_response",
+        "data": {
+          "entities": {
+            "currentUser": {
+              "id": 9,
+              "name": "Administrator",
+              "admin": true,
+              "photo": null,
+              "themePick": null,
+              "themePickInitialized": false,
+              "timeZone": null
+            },
+            "impersonatedBy": null
+          },
+          "data": {
+            "pendingAck": null,
+            "serverTimeMs": 1765530000000,
+            "pendingAuthStep": null,
+            "codeDelivery": {
+              "email": true,
+              "phone": false
+            },
+            "authMethods": [
+              {
+                "key": "password",
+                "name": null,
+                "ready": true
+              }
+            ],
+            "passkeyAllowsUnproven": true,
+            "accountBlocked": null,
+            "accountStanding": {
+              "shown": "none",
+              "blocked": false,
+              "frozen": false,
+              "deletionEffectiveAt": null,
+              "deletionGraceDays": null,
+              "lapsed": [],
+              "window": [],
+              "mergedInto": null,
+              "mergedIntoName": null
+            },
+            "accessLossReason": null,
+            "adminViewMode": true,
+            "impersonationPolicy": {
+              "viewOnly": true,
+              "carryAdmin": true,
+              "allowed": false,
+              "accountAccess": true,
+              "blocked": false,
+              "frozen": false,
+              "equal": false
+            },
+            "themeSettings": {
+              "switchingEnabled": false,
+              "defaultTheme": "dark"
+            },
+            "tabLanguage": {
+              "languageId": 2,
+              "languageCode": "es",
+              "rtl": false,
+              "localeId": 2,
+              "localeCode": "es",
+              "formats": {
+                "date": "YYYY-MM-DD",
+                "time": "HH:mm:ss",
+                "number": "1,000.00",
+                "phone": "+XX-XXXX-XXXX",
+                "address": "Street, House, City, Index",
+                "measurement": "metric",
+                "collation": "und",
+                "firstWeekday": 1
+              }
+            },
+            "languageChoice": null,
+            "languageAddresses": null
+          }
+        }
+      },
+      "any": {
+        "/data/data/serverTimeMs": "time",
+        "/data/data/tabLanguage/languageId": "id",
+        "/data/data/tabLanguage/localeId": "id"
+      }
+    }
+  }
+}

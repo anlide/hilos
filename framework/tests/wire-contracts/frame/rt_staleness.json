@@ -1,0 +1,24 @@
+{
+  "cases": {
+    "stale": {
+      "from": "server",
+      "frame": {
+        "type": "rt_staleness",
+        "data": {
+          "stale": true,
+          "since": 1000500
+        }
+      }
+    },
+    "fresh": {
+      "from": "server",
+      "frame": {
+        "type": "rt_staleness",
+        "data": {
+          "stale": false,
+          "since": null
+        }
+      }
+    }
+  }
+}

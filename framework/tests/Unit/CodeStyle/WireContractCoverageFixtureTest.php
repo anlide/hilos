@@ -22,9 +22,10 @@ use PHPUnit\Framework\TestCase;
  * would collide with the autoloader's.
  *
  * Silent on purpose: an action proven on both sides, a demo's own action proven by the demo's
- * tests, a frame reached through a second constant, a table that looks like a page, a frame
- * reader nobody names, a demo with no declaration, and a sample with no declaration behind it.
- * Two demos subscribing to one page the framework names earn the framework one line between them.
+ * tests, a frame reached through a second constant, a text frame proven on both sides, a payload
+ * handed to a call rather than compared, a table that looks like a page, a frame reader nobody
+ * names, a demo with no declaration, and a sample with no declaration behind it. Two demos
+ * subscribing to one page the framework names earn the framework one line between them.
  *
  * An anchor the tree does not hold cannot be seeded in the tree that holds them all, so the
  * rule is built a second time over the same tree with anchors it lacks.
@@ -93,6 +94,12 @@ final class WireContractCoverageFixtureTest extends TestCase
         "WIRE-CONTRACT framework/backend/FrameReader.php:25 — FrameReader::onFrame reads a frame under a label that is not "
             . "a class constant ('raw'): the guard reads a frame type only from case Class::CONSTANT "
             . '(see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:48 — FrameReader::handleFrame compares the frame payload with '
+            . "something that is not a class constant ('hello'): the guard reads a text frame only from "
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:48 — FrameReader::handleFrame comparison with '
+            . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\WireNames::BLANK does not resolve to a '
+            . 'non-empty string literal: the name on the wire cannot be read (see docs/agents/testing/wire-contracts.md)',
         'WIRE-CONTRACT framework/backend/SettingsPage.php:11 — SettingsPage::ACTIONS key '
             . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\WireNames::BLANK does not resolve to a '
             . 'non-empty string literal: the name on the wire cannot be read (see docs/agents/testing/wire-contracts.md)',
@@ -113,9 +120,21 @@ final class WireContractCoverageFixtureTest extends TestCase
         "WIRE-CONTRACT framework/tests/wire-contracts/action/unsampled.json:1 — action 'unsampled' declared by "
             . 'SettingsPage::ACTIONS at framework/backend/SettingsPage.php:11 is not covered: no sample file '
             . '(see docs/agents/testing/wire-contracts.md)',
+        "WIRE-CONTRACT framework/tests/wire-contracts/frame/knock.json:1 — frame 'knock' declared by FrameReader::handleFrame "
+            . 'at framework/backend/FrameReader.php:46 is not covered: no sample file; '
+            . "no PHP test names 'frame/knock.json'; no browser test names 'frame/knock.json' "
+            . '(see docs/agents/testing/wire-contracts.md)',
+        "WIRE-CONTRACT framework/tests/wire-contracts/frame/nudge.json:1 — frame 'nudge' declared by FrameReader::handleFrame "
+            . 'at framework/backend/FrameReader.php:52 is not covered: no sample file; '
+            . "no PHP test names 'frame/nudge.json'; no browser test names 'frame/nudge.json' "
+            . '(see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/frame/ping.json:1 — frame 'ping' declared by FrameReader::onFrame "
             . 'at framework/backend/FrameReader.php:18 is not covered: no sample file; '
             . "no PHP test names 'frame/ping.json'; no browser test names 'frame/ping.json' "
+            . '(see docs/agents/testing/wire-contracts.md)',
+        "WIRE-CONTRACT framework/tests/wire-contracts/frame/tap.json:1 — frame 'tap' declared by FrameReader::handleFrame "
+            . 'at framework/backend/FrameReader.php:50 is not covered: no sample file; '
+            . "no PHP test names 'frame/tap.json'; no browser test names 'frame/tap.json' "
             . '(see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/page/users.json:1 — page 'users' declared by UsersPage::PAGE "
             . 'at framework/backend/UsersPage.php:10 is not covered: no sample file; '
@@ -178,14 +197,41 @@ final class WireContractCoverageFixtureTest extends TestCase
                     . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\BrowserKey::SUBSCRIBE is not in the '
                     . 'index: no BROWSER key equals it, so no page declares a reply — follow it to its new name, or restore it '
                     . '(see docs/agents/testing/wire-contracts.md)',
+                'WIRE-CONTRACT framework/tests/CodeStyle/Rule/WireContractCoverageRule.php:1 — text frame reader '
+                    . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\RoutedFrameReader::handleFrame is not '
+                    . 'in the index: no text frame a browser sends is read — follow it to its new name, or restore it '
+                    . '(see docs/agents/testing/wire-contracts.md)',
+            ],
+        ];
+        yield 'a text frame reader comparing nothing' => [
+            ['MissingPageBase', 'MissingAgentBase', 'QuietFrameReader', 'BrowserKey::SUBSCRIBE'],
+            [
+                'WIRE-CONTRACT framework/tests/CodeStyle/Rule/WireContractCoverageRule.php:1 — agent base '
+                    . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\MissingAgentBase is not in the index: '
+                    . 'no class reaches it, so no agent declares an action — follow it to its new name, or restore it '
+                    . '(see docs/agents/testing/wire-contracts.md)',
+                'WIRE-CONTRACT framework/tests/CodeStyle/Rule/WireContractCoverageRule.php:1 — page base '
+                    . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\MissingPageBase is not in the index: '
+                    . 'no class reaches it, so no page declares an action or a reply — follow it to its new name, or restore it '
+                    . '(see docs/agents/testing/wire-contracts.md)',
+                'WIRE-CONTRACT framework/tests/CodeStyle/Rule/WireContractCoverageRule.php:1 — signal key '
+                    . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\BrowserKey::SUBSCRIBE is not in the '
+                    . 'index: no BROWSER key equals it, so no page declares a reply — follow it to its new name, or restore it '
+                    . '(see docs/agents/testing/wire-contracts.md)',
+                "WIRE-CONTRACT framework/tests/wire-contracts/frame/ping.json:1 — frame 'ping' declared by QuietFrameReader::onFrame "
+                    . 'at framework/backend/QuietFrameReader.php:18 is not covered: no sample file; '
+                    . "no PHP test names 'frame/ping.json'; no browser test names 'frame/ping.json' "
+                    . '(see docs/agents/testing/wire-contracts.md)',
             ],
         ];
     }
 
     /**
      * An anchor that is gone silences a whole kind, and silence would read as every contract of it
-     * paid off; so each is a line of its own. The bases are left out of the second case too, which
-     * keeps the classes the tree declares from adding lines that are not the subject here.
+     * paid off; so each is a line of its own. The bases are left out of the other cases too, which
+     * keeps the classes the tree declares from adding lines that are not the subject here. A
+     * handleFrame that compares no payload is no gone anchor: it declares no text frame, and the
+     * last case earns only what its onFrame declares.
      *
      * @param list<string> $anchors Page base, agent base, frame reader and signal key, short under the toy framework
      * @param list<string> $expected Every line the rule must yield, in order

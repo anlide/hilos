@@ -1,0 +1,49 @@
+{
+  "cases": {
+    "lifted": {
+      "from": "server",
+      "frame": {
+        "type": "protected_mode",
+        "data": {
+          "active": false,
+          "operation": null,
+          "title": null,
+          "message": null,
+          "acceptsPass": false,
+          "passIssued": false,
+          "bannerMessage": null
+        }
+      }
+    },
+    "locked-out": {
+      "from": "server",
+      "frame": {
+        "type": "protected_mode",
+        "data": {
+          "active": true,
+          "operation": "restore",
+          "title": "Restoring a backup",
+          "message": "Back shortly.",
+          "acceptsPass": false,
+          "passIssued": false,
+          "bannerMessage": null
+        }
+      }
+    },
+    "admitted": {
+      "from": "server",
+      "frame": {
+        "type": "protected_mode",
+        "data": {
+          "active": false,
+          "operation": "restore",
+          "title": null,
+          "message": null,
+          "acceptsPass": true,
+          "passIssued": true,
+          "bannerMessage": "You are checking a restored backup."
+        }
+      }
+    }
+  }
+}

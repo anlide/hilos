@@ -7,7 +7,12 @@ import {
   isSameProtectedModeStatus,
   protectedModeBannerCopy,
   toProtectedModeStatus,
+  type ProtectedModeBlock,
 } from '../../src/protocol/protectedMode.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../wireContract/wireContract.js'
 
 /**
  * The two ways a client learns it is locked out (wire side).
@@ -120,6 +125,27 @@ describe('the pushed protected_mode frame', () => {
       operation: undefined,
       title: undefined,
       message: undefined,
+    })
+  })
+
+  it('reads the protected-mode frames of its wire contract sample', async () => {
+    const accept = (contractCase: WireContractCase): void => {
+      expect(parseSignal(contractCase.text)).toEqual({
+        ok: true,
+        signal: {
+          kind: 'protectedMode',
+          state: toProtectedModeStatus(
+            contractCase.frame.data as ProtectedModeBlock,
+          ),
+          envelope: contractCase.frame,
+        },
+      })
+    }
+
+    await readWireContract('frame/protected_mode.json').prove({
+      lifted: accept,
+      'locked-out': accept,
+      admitted: accept,
     })
   })
 

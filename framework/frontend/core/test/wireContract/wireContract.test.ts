@@ -16,6 +16,9 @@ const HOLD =
   '{"cases": {"hold": {"from": "browser", "frame": ' +
   '{"type": "table_row_focus", "page": "hilos_settings", "tableKey": "settings", "rowKey": "site.title"}}}}'
 
+/** A text case that passes the reader: the keepalive text the browser sends. */
+const BEAT = '{"cases": {"keepalive": {"from": "browser", "text": "ping"}}}'
+
 /** A server case whose moment and token the sender mints anew on every run. */
 const MADE =
   '{"cases": {"made": {"from": "server", "frame": ' +
@@ -44,6 +47,11 @@ const answer =
   'a server case of this file is not action_success or action_error with data.action "settings_save"'
 const page =
   'the case is not a server page_response with data.page "hilos_settings"'
+const beat = (contractCase: string): string =>
+  `{"cases": {"keepalive": ${contractCase}}}`
+const pingFile = 'frame/ping.json'
+const notText = 'text is not a non-empty string'
+const json = 'text is JSON — write it as frame'
 
 let home: string
 
@@ -160,7 +168,7 @@ describe('readWireContract', () => {
       'the case is not an object',
     ],
     [
-      'case key other than from, frame, any',
+      'case key other than from, frame, text, any',
       focusFile,
       HOLD.replace('"from"', '"note": "why", "from"'),
       'hold',
@@ -186,6 +194,69 @@ describe('readWireContract', () => {
       browser('[]'),
       'hold',
       'frame is not an object',
+    ],
+    [
+      'case with both frame and text',
+      pingFile,
+      beat('{"from": "browser", "frame": {"type": "ping"}, "text": "ping"}'),
+      'keepalive',
+      'the case has both frame and text',
+    ],
+    [
+      'case with neither frame nor text',
+      pingFile,
+      beat('{"from": "browser"}'),
+      'keepalive',
+      'the case has neither frame nor text',
+    ],
+    [
+      'text is not a string',
+      pingFile,
+      beat('{"from": "browser", "text": 1}'),
+      'keepalive',
+      notText,
+    ],
+    [
+      'text is empty',
+      pingFile,
+      beat('{"from": "browser", "text": ""}'),
+      'keepalive',
+      notText,
+    ],
+    [
+      'text is a JSON object',
+      pingFile,
+      beat('{"from": "browser", "text": "{\\"type\\": \\"ping\\"}"}'),
+      'keepalive',
+      json,
+    ],
+    [
+      'text is a JSON scalar',
+      'frame/true.json',
+      beat('{"from": "browser", "text": "true"}'),
+      'keepalive',
+      json,
+    ],
+    [
+      'text in a kind other than frame',
+      'action/ping.json',
+      BEAT,
+      'keepalive',
+      'text in the kind "action": only a frame sample holds text',
+    ],
+    [
+      'text is not the file name',
+      'frame/pong.json',
+      BEAT,
+      'keepalive',
+      'text "ping" is not the file name "pong"',
+    ],
+    [
+      'any on a text case',
+      pingFile,
+      beat('{"from": "browser", "text": "ping", "any": {}}'),
+      'keepalive',
+      'any on a text case: a text has no pointers',
     ],
     [
       'frame without type',
@@ -499,6 +570,47 @@ describe('WireContractCase', () => {
     expect(contractCase.frame.rowKey).toBe('a/b')
     expect(contractCase.frame.nested).toEqual({ x: [{}] })
   })
+
+  it('feeds the text of a text case unchanged and has no frame', async () => {
+    sample(pingFile, BEAT)
+
+    const contractCase = await onlyCase(pingFile, 'keepalive')
+
+    expect(contractCase.text).toBe('ping')
+    expect(contractCase.from).toBe('browser')
+    expect(refusal(() => contractCase.frame)).toContain(
+      'case "keepalive": a text case has no frame',
+    )
+  })
+
+  it.each([
+    ['the same text', 'ping', null],
+    [
+      'another text',
+      'pong',
+      'the sent text differs from the sample: expected "ping", sent "pong"',
+    ],
+    [
+      'the text as a JSON string',
+      '"ping"',
+      'the sent text differs from the sample: expected "ping", sent "\\"ping\\""',
+    ],
+  ])(
+    'compares the sent text as the very same string: %s',
+    async (_label, sent, difference) => {
+      sample(pingFile, BEAT)
+      const contractCase = await onlyCase(pingFile, 'keepalive')
+
+      if (difference === null) {
+        contractCase.expectSent(sent)
+        expect(contractCase.text).toBe(sent)
+      } else {
+        const message = refusal(() => contractCase.expectSent(sent))
+        expect(message).toContain(difference)
+        expect(message).toContain('case "keepalive"')
+      }
+    },
+  )
 
   it.each([
     [

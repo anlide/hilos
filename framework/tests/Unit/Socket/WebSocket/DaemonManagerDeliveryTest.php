@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket\WebSocket;
 
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
 use Hilos\Tests\Unit\PerInstanceNodePage;
 use Hilos\Tests\Unit\PerInstanceTestRouter;
@@ -996,6 +998,38 @@ final class DaemonManagerDeliveryTest extends TestCase
         self::assertCount(1, $future->prepared);
         self::assertSame('after', json_decode($future->prepared[0]->json, true)['type']);
         self::assertSame(2, $this->server->rosterCaptures, 'Only the two ordinary all-connected broadcasts use that entrance');
+    }
+
+    /**
+     * The state the node announces to an open tab, prepared for that tab by the ordinary path of the real broadcast,
+     * leaves as the frames of the wire contract sample: the lift with every word null, the lock-out with the title and
+     * message it is given, and the admitted verifier's banner. The portioned encoder is not reached: this harness gives
+     * its worker server no transport loop, and none of these states carries text longer than one portion.
+     */
+    public function testAnnouncesTheProtectedModeFramesOfItsWireContractSample(): void
+    {
+        $client = $this->connect(null, 'g');
+        $announce = function (WireContractCase $case, ProtectedModeStateSignalData $state) use ($client): void {
+            $sent = count($client->prepared);
+            $this->manager->notifyProtectedModeState($state, null, null);
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+            for ($portion = 0; $portion < 32 && count($client->prepared) === $sent; $portion++) {
+                $dispatch->invoke($this->manager);
+            }
+            self::assertCount($sent + 1, $client->prepared, 'The open tab is told the state once');
+            $case->assertSent($client->prepared[$sent]->json);
+        };
+
+        WireContract::read('frame/protected_mode.json')->prove([
+            'lifted' => fn(WireContractCase $case) => $announce($case, new ProtectedModeStateSignalData(active: false)),
+            'locked-out' => fn(WireContractCase $case) => $announce($case, new ProtectedModeStateSignalData(
+                active: true, operation: 'restore', title: 'Restoring a backup', message: 'Back shortly.',
+            )),
+            'admitted' => fn(WireContractCase $case) => $announce($case, new ProtectedModeStateSignalData(
+                active: false, operation: 'restore', acceptsPass: true, passIssued: true,
+                bannerMessage: 'You are checking a restored backup.',
+            )),
+        ]);
     }
 
     public function testFinalBrowserPrefixIncludesTheWholeProtectedBatchAndNotLaterNotifications(): void

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend;
 
 /**
- * Stands in for the production frame reader: every case label of onFrame is a frame a browser sends.
+ * Stands in for the production frame reader: a case label of onFrame or a payload compared in handleFrame is a frame a browser sends.
  */
 class FrameReader
 {
@@ -34,6 +34,26 @@ class FrameReader
      */
     protected function onUnknownFrame(string $type): void
     {
+    }
+
+    /**
+     * @param object $frame Frame read off the socket, its whole text in payload
+     */
+    private function handleFrame(object $frame): void
+    {
+        if ($frame->payload === WireNames::BEAT) {
+            $this->accept();
+        } elseif (WireNames::KNOCK === $frame->payload) {
+            $this->accept();
+        } elseif ($frame->payload === 'hello' || $frame->payload !== WireNames::BLANK) {
+            $this->accept();
+        } elseif ($frame?->payload == WireNames::TAP) {
+            $this->accept();
+        } elseif (WireNames::NUDGE != $frame->payload) {
+            $this->accept();
+        } else {
+            $this->onFrame($frame->payload);
+        }
     }
 
     private function accept(): void

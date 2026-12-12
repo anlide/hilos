@@ -15,17 +15,20 @@ use Hilos\Tests\CodeStyle\Violation;
  * Enforces wire-contracts.md: every contract the server declares is proven on both sides
  * of the wire, or is recorded as owed in the baseline.
  *
- * Three kinds of contract are declared on the server, and each is read off the index alone:
- * an action — a key of a page's own ACTIONS or an agent's own AGENT_ACTIONS; the reply of a
- * page subscription — a page whose own BROWSER carries the signal key, named by the PAGE its
- * parent chain resolves; and a frame the core reads off a browser socket — a `case` label of
- * the frame reader's onFrame. Every name on the wire is read the way it stands in the source:
- * a class constant whose value, followed through constants, is a string literal. Anything else
- * is a line of its own, at its place: an unreadable declaration is a contract the guard cannot
- * see, so it is never passed in silence and never recorded as debt — it is fixed. The same holds
- * for the anchors the rule reads by — the page base, the agent base, the frame reader and the
- * signal key: one that is gone would silence a whole kind, and the silence would read as every
- * contract of that kind paid off.
+ * Three kinds of contract are declared on the server, in four places, and each is read off the
+ * index alone: an action — a key of a page's own ACTIONS or an agent's own AGENT_ACTIONS; the
+ * reply of a page subscription — a page whose own BROWSER carries the signal key, named by the
+ * PAGE its parent chain resolves; and a frame the core reads off a browser socket — a `case`
+ * label of the frame reader's onFrame, or, for a text frame that is not JSON and so never reaches
+ * onFrame, a comparison of the frame's whole payload with a class constant in the reader's
+ * handleFrame, in either order of the operands. Every name on the wire is read the way it stands
+ * in the source: a class constant whose value, followed through constants, is a string literal.
+ * Anything else is a line of its own, at its place: an unreadable declaration is a contract the
+ * guard cannot see, so it is never passed in silence and never recorded as debt — it is fixed. The
+ * same holds for the anchors the rule reads by — the page base, the agent base, the frame reader
+ * with its handleFrame, and the signal key: one that is gone would silence a whole kind, and the
+ * silence would read as every contract of that kind paid off. A handleFrame that compares no
+ * payload declares no text frame; that is an empty list, not a line.
  *
  * A contract belongs to the owner whose source root holds the declaration that names it — the
  * framework or one demo — and is proven when three things hold at once: its sample
@@ -75,6 +78,33 @@ final class WireContractCoverageRule implements CrossFileRule
 
     /** The reader method a frame without a label falls through to. */
     private const string ON_UNKNOWN_FRAME = 'onUnknownFrame';
+
+    /** The reader method whose comparisons of a frame's whole payload with a constant are the text frames. */
+    private const string HANDLE_FRAME = 'handleFrame';
+
+    /** The property holding a frame's whole payload, read on whichever variable handleFrame names it by. */
+    private const string PAYLOAD = 'payload';
+
+    /**
+     * Operators that compare a payload with a name on the wire.
+     *
+     * @var list<int>
+     */
+    private const array EQUALITY = [T_IS_IDENTICAL, T_IS_NOT_IDENTICAL, T_IS_EQUAL, T_IS_NOT_EQUAL];
+
+    /**
+     * Tokens that end an operand of an equality: everything binding looser than it, and what stands
+     * between statements and arguments. What binds tighter stays inside the operand and is judged with it.
+     *
+     * @var list<int|string>
+     */
+    private const array OPERAND_END = [
+        ';', ',', '?', ':', '=', '{', '}', '|', '^', T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG, T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG,
+        T_IS_IDENTICAL, T_IS_NOT_IDENTICAL, T_IS_EQUAL, T_IS_NOT_EQUAL, T_BOOLEAN_AND, T_BOOLEAN_OR, T_LOGICAL_AND, T_LOGICAL_OR,
+        T_LOGICAL_XOR, T_COALESCE, T_DOUBLE_ARROW, T_PLUS_EQUAL, T_MINUS_EQUAL, T_MUL_EQUAL, T_DIV_EQUAL, T_CONCAT_EQUAL, T_MOD_EQUAL,
+        T_POW_EQUAL, T_AND_EQUAL, T_OR_EQUAL, T_XOR_EQUAL, T_SL_EQUAL, T_SR_EQUAL, T_COALESCE_EQUAL, T_RETURN, T_ECHO, T_PRINT,
+        T_THROW, T_YIELD, T_YIELD_FROM, T_CASE, T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE,
+    ];
 
     private const string KIND_ACTION = 'action';
 
@@ -229,7 +259,7 @@ final class WireContractCoverageRule implements CrossFileRule
      */
     public function check(SourceIndex $index): iterable
     {
-        $read = [...$this->readAnchors($index), ...$this->readFrames($index)];
+        $read = [...$this->readAnchors($index), ...$this->readFrames($index), ...$this->readTextFrames($index)];
         foreach ($index->classes() as $class) {
             $read = [
                 ...$read,
@@ -522,6 +552,46 @@ final class WireContractCoverageRule implements CrossFileRule
     }
 
     /**
+     * A text frame that is not JSON never reaches onFrame: handleFrame tells it apart by comparing
+     * the frame's whole payload with a constant, and each such comparison is a frame contract named
+     * by the constant's value. A reader the index does not hold, or one outside the owners, is a line
+     * readFrames already gives.
+     *
+     * @param SourceIndex $index Indexed source tree
+     * @return list<array<string, int|string>|Violation> A contract per payload comparison of the reader's handleFrame, a line per
+     *     unreadable one, or the line of a handleFrame that is gone
+     */
+    private function readTextFrames(SourceIndex $index): array
+    {
+        $reader = $index->find($this->frameReader);
+        $owner = $reader === null ? null : $this->ownerOf($reader->path);
+        if ($reader === null || $owner === null) {
+            return [];
+        }
+
+        $method = $reader->methods[strtolower(self::HANDLE_FRAME)] ?? null;
+        if ($method === null) {
+            return [$this->missingAnchor("text frame reader {$this->frameReader}::" . self::HANDLE_FRAME, 'no text frame a browser sends is read')];
+        }
+
+        $by = $reader->shortName() . '::' . self::HANDLE_FRAME;
+        $read = [];
+        foreach ($this->payloadComparisons($method) as [$line, $operand]) {
+            if (preg_match(self::CLASS_CONSTANT, $operand) !== 1) {
+                $read[] = $this->refusal($reader->path, $line, "{$by} compares the frame payload with something that is not a class"
+                    . " constant ({$operand}): the guard reads a text frame only from \$frame->payload === Class::CONSTANT");
+                continue;
+            }
+            $text = $this->literal($index, $reader, $operand, []);
+            $read[] = $text === null
+                ? $this->unresolved($reader->path, $line, "{$by} comparison with {$operand}")
+                : $this->contract($owner, self::KIND_FRAME, $text, $reader->path, $line, $by);
+        }
+
+        return $read;
+    }
+
+    /**
      * A frame a class reads for itself never reaches the labels the guard reads, so the
      * framework's reader is the only place the server may read one.
      *
@@ -576,6 +646,75 @@ final class WireContractCoverageRule implements CrossFileRule
         }
 
         return $labels;
+    }
+
+    /**
+     * Reads the comparisons lexically off the compact body, the way caseLabels reads the labels:
+     * each equality operator whose one operand is exactly `$variable->payload` yields the other
+     * operand's text. An operand runs from the operator to the first token that binds looser, or
+     * to the bracket that encloses the comparison; brackets inside it travel with it. A payload
+     * handed to a call first is no comparison of the payload, and is not read.
+     *
+     * @param MethodRecord $method The reader's handleFrame
+     * @return list<array{0: int, 1: string}> Source line of the operator and the other operand's text, whitespace dropped, in source order
+     */
+    private function payloadComparisons(MethodRecord $method): array
+    {
+        $tokens = $this->significantTokens($method->bodySource);
+        $comparisons = [];
+        foreach ($tokens as $at => $token) {
+            if (!in_array($token[0], self::EQUALITY, true)) {
+                continue;
+            }
+            $left = $this->operand($tokens, $at, -1);
+            $right = $this->operand($tokens, $at, 1);
+            $other = match (true) {
+                $this->isPayload($left) => $right,
+                $this->isPayload($right) => $left,
+                default => null,
+            };
+            if ($other !== null) {
+                $comparisons[] = [$method->bodyLine + $token[2] - 1, implode('', array_column($other, 1))];
+            }
+        }
+
+        return $comparisons;
+    }
+
+    /**
+     * @param list<array{0: int|string, 1: string, 2: int}> $tokens Significant tokens of a body
+     * @param int $operator Index of the equality operator
+     * @param int $step -1 for the operand before it, 1 for the one after
+     * @return list<array{0: int|string, 1: string, 2: int}> The operand's tokens in source order
+     */
+    private function operand(array $tokens, int $operator, int $step): array
+    {
+        [$opens, $closes] = $step === 1 ? [['(', '['], [')', ']']] : [[')', ']'], ['(', '[']];
+        $operand = [];
+        $depth = 0;
+        for ($at = $operator + $step; isset($tokens[$at]); $at += $step) {
+            $type = $tokens[$at][0];
+            if ($depth === 0 && (in_array($type, $closes, true) || in_array($type, self::OPERAND_END, true))) {
+                break;
+            }
+            $depth += in_array($type, $opens, true) ? 1 : (in_array($type, $closes, true) ? -1 : 0);
+            $operand[] = $tokens[$at];
+        }
+
+        return $step === 1 ? $operand : array_reverse($operand);
+    }
+
+    /**
+     * @param list<array{0: int|string, 1: string, 2: int}> $operand Tokens of one operand
+     * @return bool True when the operand is exactly a variable's payload property
+     */
+    private function isPayload(array $operand): bool
+    {
+        return count($operand) === 3
+            && $operand[0][0] === T_VARIABLE
+            && in_array($operand[1][0], [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR], true)
+            && $operand[2][0] === T_STRING
+            && $operand[2][1] === self::PAYLOAD;
     }
 
     /**

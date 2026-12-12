@@ -13,7 +13,8 @@
  * and a demo passes its own `demo/<name>/tests/wire-contracts/` as the home. The name is the value
  * off the wire, written literally, and there are three kinds:
  * - `frame/<type>.json` — anything told apart by its `type`, in either direction; every case
- *   carries `frame.type` = `<type>`;
+ *   carries `frame.type` = `<type>`, or is a text case whose `text` is `<type>` itself: a frame
+ *   that is text and not JSON is told apart by the text alone;
  * - `action/<action>.json` — an action request and its answers, as cases of one file: a browser
  *   case is `{"type": "action", "action": "<action>", ...}`, a server case is `action_success` or
  *   `action_error` whose `data.action` is `<action>`;
@@ -22,9 +23,15 @@
  *
  * File. One key, `cases`: an object of at least one named case. A case name is kebab-case starting
  * with a letter (`^[a-z][a-z0-9-]*$`). A case has `from` (`"browser"` or `"server"` — the side that
- * sends it), `frame` (an object with a non-empty string `type`: the frame exactly as it crosses the
- * wire), and an optional `any`. There is no version, contract or note key: the path says what the
- * contract is, and an old format is not read.
+ * sends it), exactly one of `frame` (an object with a non-empty string `type`: the frame exactly as
+ * it crosses the wire) and `text`, and an optional `any`. There is no version, contract or note
+ * key: the path says what the contract is, and an old format is not read.
+ *
+ * A text case, `{"from": "browser", "text": "ping"}`, holds a frame that is text and not JSON,
+ * exactly as it crosses the wire. Only a frame sample holds one, and its file name is the text
+ * itself. Text that parses as JSON — any JSON value, not only an object — is refused: a JSON frame
+ * is written as `frame`, so the comparison reads it key by key. A text has no pointers, so a text
+ * case has no `any`.
  *
  * `any` maps a JSON Pointer (RFC 6901) inside `frame` to a kind, `"time"` or `"id"` — the only
  * values a sample may leave open, because the sending side mints them anew every run. The value at
@@ -42,18 +49,22 @@
  * `<kind>/<name>.json` or its kind is not frame, action or page; the file cannot be read, is not
  * JSON or is not a JSON object; a file key other than `cases`; `cases` absent, not an object or
  * empty; a case name off the pattern; a case that is not an object; a case key other than `from`,
- * `frame`, `any`; `from` other than the two sides; `frame` not an object or without a non-empty
- * string `type`; `any` not an object (null too), a pointer at a field the contract is told apart
- * by, a pointer that does not resolve in `frame`, a pointed value that is not a scalar, a kind other
- * than the two; the file name not matching the wire as described under Address.
+ * `frame`, `text`, `any`; `from` other than the two sides; a case with both `frame` and `text`, or
+ * with neither; `frame` not an object or without a non-empty string `type`; `text` not a non-empty
+ * string, text that is JSON, `text` in a kind other than frame, `text` that is not the file name,
+ * `any` on a text case; `any` not an object (null too), a pointer at a field the contract is told
+ * apart by, a pointer that does not resolve in `frame`, a pointed value that is not a scalar, a kind
+ * other than the two; the file name not matching the wire as described under Address.
  *
  * Proof. `prove()` takes one proof per case name and refuses a set of names that differs from the
  * file's, naming the cases without a proof and the proofs without a case. A proof of the sending
  * side feeds the side's real code its input as literals, takes the text handed to the socket and
  * passes it to `expectSent()`: the sent text is decoded and compared with the frame of the case as
  * a whole — the same keys, values and JSON types, none missing and none extra; key order does not
- * count, `{}` is not `[]`, numbers compare by value. A proof of the receiving side feeds `text` to
- * the side's own entry and compares what it read with `frame`, not with literals of its own.
+ * count, `{}` is not `[]`, numbers compare by value; a text case wants the very same string. A
+ * proof of the receiving side feeds `text` to the side's own entry and compares what it read with
+ * `frame`, not with literals of its own; a text case has no frame, so its receiving proof checks
+ * what the side did with it.
  *
  * Nothing here writes a sample: a difference is printed as pointer, expected and sent, one line
  * each, and a person edits the file.
@@ -88,12 +99,19 @@ export interface WireContractCase {
   readonly name: string
   /** Sending side. */
   readonly from: WireContractSide
-  /** Frame of the case, for reading expected values; a copy of its own on every case. */
+  /**
+   * Frame of the case, for reading expected values; a copy of its own on every read. A text case
+   * has no frame, and reading it refuses.
+   */
   readonly frame: WireJsonObject
-  /** Frame text of the case, to feed the receiving side's own entry. */
+  /**
+   * The case as it crosses the wire, to feed the receiving side's own entry: the text of a text
+   * case, the frame text of any other.
+   */
   readonly text: string
   /**
-   * Fail unless the sent text is exactly the frame of the case, `any` pointers checked for key and type.
+   * Fail unless the sent text is exactly the frame of the case, `any` pointers checked for key and
+   * type; a text case wants the very same string.
    *
    * @param text Frame text as the sending side's real code handed it to the socket
    */
@@ -141,8 +159,9 @@ const ANY_KINDS: readonly string[] = ['time', 'id']
 const CASES = 'cases'
 const FROM = 'from'
 const FRAME = 'frame'
+const TEXT = 'text'
 const ANY = 'any'
-const CASE_KEYS: readonly string[] = [FROM, FRAME, ANY]
+const CASE_KEYS: readonly string[] = [FROM, FRAME, TEXT, ANY]
 const CASE_NAME = /^[a-z][a-z0-9-]*$/
 const ADDRESS = /^([^/]+)\/([^/]+)\.json$/
 const ITEM_INDEX = /^(0|[1-9][0-9]*)$/
@@ -324,6 +343,15 @@ function readCase(
   if (!isSide(from)) {
     refuse(place, 'from is not "browser" or "server"')
   }
+  if (Object.hasOwn(value, FRAME) && Object.hasOwn(value, TEXT)) {
+    refuse(place, 'the case has both frame and text')
+  }
+  if (!Object.hasOwn(value, FRAME) && !Object.hasOwn(value, TEXT)) {
+    refuse(place, 'the case has neither frame nor text')
+  }
+  if (Object.hasOwn(value, TEXT)) {
+    return textCase(place, caseName, from, readText(place, value, kind, name))
+  }
   const frame = value[FRAME]
   if (!isObject(frame)) {
     refuse(place, 'frame is not an object')
@@ -361,6 +389,72 @@ function readCase(
         refuse(
           place,
           `the sent frame differs from the sample\n${lines.join('\n')}`,
+        )
+      }
+    },
+  }
+}
+
+/**
+ * Read the text of a text case, refusing one that is no text frame of the file it stands in.
+ *
+ * @param place Sample file and case, for a refusal
+ * @param value Decoded case holding `text`
+ * @param kind Kind from the address
+ * @param name Wire value from the address
+ * @returns Text of the case, as it crosses the wire
+ */
+function readText(
+  place: string,
+  value: WireJsonObject,
+  kind: string,
+  name: string,
+): string {
+  const text = value[TEXT]
+  if (typeof text !== 'string' || text === '') {
+    refuse(place, 'text is not a non-empty string')
+  }
+  if (isJson(text)) {
+    refuse(place, 'text is JSON — write it as frame')
+  }
+  if (kind !== KIND_FRAME) {
+    refuse(place, `text in the kind "${kind}": only a frame sample holds text`)
+  }
+  if (text !== name) {
+    refuse(place, `text "${text}" is not the file name "${name}"`)
+  }
+  if (Object.hasOwn(value, ANY)) {
+    refuse(place, 'any on a text case: a text has no pointers')
+  }
+
+  return text
+}
+
+/**
+ * @param place Sample file and case, for a refusal
+ * @param caseName Case name as written in the file
+ * @param from Sending side
+ * @param text Text of the case, as it crosses the wire
+ * @returns Text case, whose check is the exact equality of two strings and which has no frame
+ */
+function textCase(
+  place: string,
+  caseName: string,
+  from: WireContractSide,
+  text: string,
+): WireContractCase {
+  return {
+    name: caseName,
+    from,
+    get frame(): WireJsonObject {
+      return refuse(place, 'a text case has no frame')
+    },
+    text,
+    expectSent(sent: string): void {
+      if (sent !== text) {
+        refuse(
+          place,
+          `the sent text differs from the sample: expected ${show(text)}, sent ${show(sent)}`,
         )
       }
     },
@@ -602,6 +696,20 @@ function jsonType(value: WireJson): string {
  */
 function show(value: WireJson): string {
   return JSON.stringify(value)
+}
+
+/**
+ * @param text Text of a case
+ * @returns Whether it parses as JSON, of any value
+ */
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text)
+  } catch {
+    return false
+  }
+
+  return true
 }
 
 /**

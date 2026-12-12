@@ -14,6 +14,10 @@ use Hilos\Constants\WebSocketConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -29,11 +33,16 @@ use ReflectionProperty;
  */
 final class WebSocketClientHandshakeWelcomeTest extends TestCase
 {
+    /** Session cookie of the browser that asked for the operation. */
+    private const string INITIATOR_SESSION_TOKEN = '0123456789abcdef0123456789abcdef';
+
     private ?SignalRouter $previousSignalRouter = null;
 
     private ?EnvAccessor $previousEnv = null;
 
     private ?ClusterContext $previousCluster = null;
+
+    private ?RtContext $previousRt = null;
 
     private string|false $previousCookieDomain = false;
 
@@ -49,6 +58,8 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         putenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name);
         $this->previousCluster = Hilos::$cluster;
         Hilos::$cluster = null;
+        $this->previousRt = Hilos::$rt;
+        Hilos::$rt = null;
     }
 
     /** Restore the facade after either standalone or clustered handshakes. */
@@ -57,6 +68,7 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$env = $this->previousEnv;
         Hilos::$cluster = $this->previousCluster;
+        Hilos::$rt = $this->previousRt;
         putenv('HILOS_BUILD_TIMESTAMP');
         putenv('HILOS_SESSION_COOKIE_NAME');
         $this->previousCookieDomain === false
@@ -159,6 +171,39 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         $this->assertSame('20260610153000', $welcome['data']['build'] ?? null);
     }
 
+    /**
+     * The welcome, read as the text of the first frame behind the 101, is the frame of the wire contract sample: a free
+     * node with a host-only cookie, a freeze holding the connection out with the maintenance surface's words, and the
+     * verification window letting its initiator in with the banner's. The build, the zone and the cookie are the test's
+     * own environment, so they are compared exactly. Each case sets the node state it needs, so the order of the cases
+     * in the sample proves nothing: the free one clears whatever freeze a case before it mounted.
+     */
+    public function testWelcomesWithTheFramesOfItsWireContractSample(): void
+    {
+        putenv('HILOS_BUILD_TIMESTAMP=20261212090000');
+        putenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name . '=Europe/Kyiv');
+        putenv('HILOS_SESSION_COOKIE_NAME=hilos_session_token');
+
+        WireContract::read('frame/handshake.json')->prove([
+            'free' => function (WireContractCase $case): void {
+                Hilos::$rt = null;
+                $case->assertSent($this->firstFrameTextAfter101($this->handshakenProbe()->outboundBytes()));
+            },
+            'locked-out' => function (WireContractCase $case): void {
+                $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE);
+                putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+                $case->assertSent($this->firstFrameTextAfter101($this->handshakenProbe(host: 'ws.example.org:8092')->outboundBytes()));
+                putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+            },
+            'admitted' => function (WireContractCase $case): void {
+                $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING, [hash('sha256', 'pass')], self::INITIATOR_SESSION_TOKEN);
+                $case->assertSent($this->firstFrameTextAfter101(
+                    $this->handshakenProbe(sessionToken: self::INITIATOR_SESSION_TOKEN)->outboundBytes(),
+                ));
+            },
+        ]);
+    }
+
     public function testAcceptKeyIsMintedNotTheRfcAcceptValue(): void
     {
         $key = base64_encode('0123456789abcdef');
@@ -204,19 +249,22 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
      *
      * @param ?string $key Sec-WebSocket-Key value; defaults to a fixed test key
      * @param ?string $host HTTP Host header value; defaults to localhost:8092
+     * @param ?string $sessionToken Session cookie the browser presents, or null for none
      * @return WebSocketClientTestProbe Probe with a completed handshake
      */
-    private function handshakenProbe(?string $key = null, ?string $host = null): WebSocketClientTestProbe
+    private function handshakenProbe(?string $key = null, ?string $host = null, ?string $sessionToken = null): WebSocketClientTestProbe
     {
         $probe = WebSocketClientTestProbe::createSocketless();
         $key ??= base64_encode('0123456789abcdef');
         $hostHeader = $host ?? 'localhost:8092';
+        $cookieHeader = $sessionToken === null ? '' : 'Cookie: ' . SessionCookieName::resolve() . '=' . $sessionToken . "\r\n";
 
         $probe->feed(
             "GET /ws HTTP/1.1\r\n"
             . "Host: {$hostHeader}\r\n"
             . "Upgrade: websocket\r\n"
             . "Connection: Upgrade\r\n"
+            . $cookieHeader
             . "Sec-WebSocket-Key: {$key}\r\n"
             . "Sec-WebSocket-Version: 13\r\n"
             . "\r\n",
@@ -227,7 +275,49 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
     }
 
     /**
+     * Mounts the freeze row of an operation in the phase the case needs.
+     *
+     * @param string $phase Freeze phase to mount
+     * @param list<string> $passHashes Hashes of the passes the window has outstanding
+     * @param ?string $initiatorSessionToken Session token of the browser that asked, or null when nothing with one did
+     */
+    private function freeze(string $phase, array $passHashes = [], ?string $initiatorSessionToken = null): void
+    {
+        Hilos::$rt = new HandshakeWelcomeTestRtContext();
+        Hilos::$rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::fromRow([
+            StateProtectedModeRuntime::phase => $phase,
+            StateProtectedModeRuntime::freezeId => null,
+            StateProtectedModeRuntime::operation => 'restore',
+            StateProtectedModeRuntime::initiatorAcceptKey => 'accept-initiator',
+            StateProtectedModeRuntime::initiatorSessionTokenHash => $initiatorSessionToken === null
+                ? null
+                : StateProtectedModeRuntime::hashSessionToken($initiatorSessionToken),
+            StateProtectedModeRuntime::initiatorAgentType => 'backup',
+            StateProtectedModeRuntime::passHashes => $passHashes,
+            StateProtectedModeRuntime::admittedSessionTokenHashes => [],
+            StateProtectedModeRuntime::circleSessionTokenHashes => [],
+            StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
+            StateProtectedModeRuntime::enteredFromBrowser => false,
+        ]));
+    }
+
+    /**
      * Decode the first WebSocket frame following the 101 response bytes.
+     *
+     * @param string $outbound Bytes queued for the client (101 response + frames)
+     * @return array<string, mixed> Decoded JSON payload of the first frame
+     */
+    private function decodeFirstFrameAfter101(string $outbound): array
+    {
+        $decoded = json_decode($this->firstFrameTextAfter101($outbound), true);
+        $this->assertIsArray($decoded);
+
+        return $decoded;
+    }
+
+    /**
+     * Read the text of the first WebSocket frame following the 101 response bytes, as the socket carries it.
      *
      * Also pins the frame shape: a single final unmasked text frame, and nothing
      * else queued behind it. Both length forms are read, because the welcome
@@ -235,9 +325,9 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
      * a frozen connection's welcome carries whole sentences.
      *
      * @param string $outbound Bytes queued for the client (101 response + frames)
-     * @return array<string, mixed> Decoded JSON payload of the first frame
+     * @return string Payload text of the first frame
      */
-    private function decodeFirstFrameAfter101(string $outbound): array
+    private function firstFrameTextAfter101(string $outbound): string
     {
         $delimiterPos = strpos($outbound, "\r\n\r\n");
         $this->assertNotFalse($delimiterPos, 'No 101 response in the outbound bytes');
@@ -256,10 +346,16 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
             'Welcome must be the only frame behind the 101',
         );
 
-        $payload = substr($frame, $headerLength, $payloadLength);
-        $decoded = json_decode($payload, true);
-        $this->assertIsArray($decoded);
+        return substr($frame, $headerLength, $payloadLength);
+    }
+}
 
-        return $decoded;
+final class HandshakeWelcomeTestRtContext extends RtContext
+{
+    /**
+     * Registers no project runtime state: the framework mount supplies the freeze row.
+     */
+    public function configure(): void
+    {
     }
 }

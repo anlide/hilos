@@ -17,52 +17,94 @@ use stdClass;
  * Key order does not count, `{}` is not `[]`, and numbers compare by value (`1` is `1.0`). At a pointer
  * the case marks in `any`, only the key and the JSON type of the example are compared. Every difference
  * is printed on its own line: the pointer inside the frame, what the sample expects, what was sent.
+ *
+ * A text case holds a frame that is text and not JSON: {@see text()} is that text, its check is the
+ * exact equality of two strings, and it has no frame to read — {@see $frame} and {@see json()} refuse.
  */
 final class WireContractCase
 {
-    /** @var array<string, mixed> Frame of the case for reading expected values; `{}` and `[]` both read as an array here */
-    public readonly array $frame;
+    /**
+     * @var array<string, mixed> Frame of the case for reading expected values, a copy of its own on every read;
+     *     `{}` and `[]` both read as an array here
+     */
+    public array $frame {
+        get => json_decode($this->json(), true, flags: JSON_THROW_ON_ERROR);
+    }
 
     /**
      * @param string $file Sample file the case was read from
      * @param string $name Case name
      * @param WireContractSide $from Sending side
-     * @param stdClass $sample Frame as decoded from the sample, objects kept apart from arrays
+     * @param stdClass|string $sample Frame as decoded from the sample, objects kept apart from arrays; the text of a text case
      * @param array<string, string> $any `any` kind by JSON Pointer inside the frame
      */
     public function __construct(
         private readonly string $file,
         public readonly string $name,
         public readonly WireContractSide $from,
-        private readonly stdClass $sample,
+        private readonly stdClass|string $sample,
         private readonly array $any,
     ) {
-        $this->frame = json_decode($this->json(), true, flags: JSON_THROW_ON_ERROR);
     }
 
     /**
-     * @return string Frame text of the case, to feed the receiving side's own entry
+     * @return string Frame text of the case, to feed the receiving side's own entry; a text case has none and refuses
      */
     public function json(): string
     {
+        if (is_string($this->sample)) {
+            $this->refuse('a text case has no frame');
+        }
+
         return json_encode($this->sample, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
     }
 
     /**
-     * Fail unless the sent text is exactly the frame of the case, `any` pointers checked for key and type.
-     *
-     * @param string $json Frame text as the sending side's real code handed it to the socket
+     * @return string The case as it crosses the wire, to feed the receiving side's own entry: the text of a text case,
+     *     the frame text of any other
      */
-    public function assertSent(string $json): void
+    public function text(): string
     {
-        $place = "Wire contract {$this->file}, case \"{$this->name}\"";
+        return is_string($this->sample) ? $this->sample : $this->json();
+    }
+
+    /**
+     * Fail unless the sent text is exactly the frame of the case, `any` pointers checked for key and type; a text case
+     * wants the very same string.
+     *
+     * @param string $text Frame text as the sending side's real code handed it to the socket
+     */
+    public function assertSent(string $text): void
+    {
+        if (is_string($this->sample)) {
+            Assert::assertSame($this->sample, $text, $this->place() . ': the sent text differs from the sample: expected '
+                . self::show($this->sample) . ', sent ' . self::show($text));
+
+            return;
+        }
         try {
-            $sent = json_decode($json, flags: JSON_THROW_ON_ERROR);
+            $sent = json_decode($text, flags: JSON_THROW_ON_ERROR);
         } catch (JsonException $error) {
-            Assert::fail("{$place}: the sent text is not JSON ({$error->getMessage()}): {$json}");
+            $this->refuse("the sent text is not JSON ({$error->getMessage()}): {$text}");
         }
         $differences = $this->differences($this->sample, $sent, '');
-        Assert::assertSame([], $differences, "{$place}: the sent frame differs from the sample\n" . implode("\n", $differences));
+        Assert::assertSame([], $differences, $this->place() . ": the sent frame differs from the sample\n" . implode("\n", $differences));
+    }
+
+    /**
+     * @return string Sample file and case, for a refusal
+     */
+    private function place(): string
+    {
+        return "Wire contract {$this->file}, case \"{$this->name}\"";
+    }
+
+    /**
+     * @param string $reason What the case cannot give, or how the sent text departs from it
+     */
+    private function refuse(string $reason): never
+    {
+        Assert::fail($this->place() . ": {$reason}");
     }
 
     /**

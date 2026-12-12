@@ -38,6 +38,9 @@ final class WireContractSampleTest extends TestCase
     private const string HOLD = '{"cases": {"hold": {"from": "browser", "frame": '
         . '{"type": "table_row_focus", "page": "hilos_settings", "tableKey": "settings", "rowKey": "site.title"}}}}';
 
+    /** A text case that passes the reader: the keepalive text the browser sends. */
+    private const string BEAT = '{"cases": {"keepalive": {"from": "browser", "text": "ping"}}}';
+
     /** A server case whose moment and token the sender mints anew on every run. */
     private const string MADE = '{"cases": {"made": {"from": "server", "frame": '
         . '{"type": "row_made", "data": {"createdAt": "2026-12-10T10:00:00Z", "token": "a1b2", "n": 1}}, '
@@ -88,6 +91,10 @@ final class WireContractSampleTest extends TestCase
         $request = 'a browser case of this file is not {"type": "action", "action": "settings_save"}';
         $answer = 'a server case of this file is not action_success or action_error with data.action "settings_save"';
         $page = 'the case is not a server page_response with data.page "hilos_settings"';
+        $beat = static fn(string $case): string => '{"cases": {"keepalive": ' . $case . '}}';
+        $pingFile = 'frame/ping.json';
+        $notText = 'text is not a non-empty string';
+        $json = 'text is JSON — write it as frame';
 
         return [
             'file is not JSON' => [$focusFile, '{"cases": ', null, 'the file is not JSON'],
@@ -100,11 +107,24 @@ final class WireContractSampleTest extends TestCase
             'case name starts with a digit' => [$focusFile, str_replace('"hold"', '"1-hold"', self::HOLD), '1-hold', $kebab],
             'case name with an underscore' => [$focusFile, str_replace('"hold"', '"hold_on"', self::HOLD), 'hold_on', $kebab],
             'case is not an object' => [$focusFile, '{"cases": {"hold": []}}', 'hold', 'the case is not an object'],
-            'case key other than from, frame, any' => [$focusFile, str_replace('"from"', '"note": "why", "from"', self::HOLD), 'hold',
+            'case key other than from, frame, text, any' => [$focusFile, str_replace('"from"', '"note": "why", "from"', self::HOLD), 'hold',
                 'unknown case key "note"'],
             'from is another side' => [$focusFile, str_replace('"browser"', '"client"', self::HOLD), 'hold', $side],
             'from is absent' => [$focusFile, str_replace('"from": "browser", ', '', self::HOLD), 'hold', $side],
             'frame is an array' => [$focusFile, $browser('[]'), 'hold', 'frame is not an object'],
+            'case with both frame and text' => [$pingFile, $beat('{"from": "browser", "frame": {"type": "ping"}, "text": "ping"}'),
+                'keepalive', 'the case has both frame and text'],
+            'case with neither frame nor text' => [$pingFile, $beat('{"from": "browser"}'), 'keepalive',
+                'the case has neither frame nor text'],
+            'text is not a string' => [$pingFile, $beat('{"from": "browser", "text": 1}'), 'keepalive', $notText],
+            'text is empty' => [$pingFile, $beat('{"from": "browser", "text": ""}'), 'keepalive', $notText],
+            'text is a JSON object' => [$pingFile, $beat('{"from": "browser", "text": "{\\"type\\": \\"ping\\"}"}'), 'keepalive', $json],
+            'text is a JSON scalar' => ['frame/true.json', $beat('{"from": "browser", "text": "true"}'), 'keepalive', $json],
+            'text in a kind other than frame' => ['action/ping.json', self::BEAT, 'keepalive',
+                'text in the kind "action": only a frame sample holds text'],
+            'text is not the file name' => ['frame/pong.json', self::BEAT, 'keepalive', 'text "ping" is not the file name "pong"'],
+            'any on a text case' => [$pingFile, $beat('{"from": "browser", "text": "ping", "any": {}}'), 'keepalive',
+                'any on a text case: a text has no pointers'],
             'frame without type' => [$focusFile, $browser('{"rowKey": "site.title"}'), 'hold', $type],
             'frame type empty' => [$focusFile, $browser('{"type": ""}'), 'hold', $type],
             'frame type not a string' => [$focusFile, $browser('{"type": 1}'), 'hold', $type],
@@ -240,9 +260,54 @@ final class WireContractSampleTest extends TestCase
         $case = $this->onlyCase('frame/table_row_focus.json', 'hold');
 
         self::assertSame($frame, $case->json());
+        self::assertSame($frame, $case->text());
         self::assertSame(WireContractSide::Browser, $case->from);
         self::assertSame('a/b', $case->frame['rowKey']);
         self::assertSame(['x' => [[]]], $case->frame['nested']);
+    }
+
+    public function testATextCaseFeedsItsTextUnchangedAndHasNoFrame(): void
+    {
+        $this->sample('frame/ping.json', self::BEAT);
+
+        $case = $this->onlyCase('frame/ping.json', 'keepalive');
+
+        self::assertSame('ping', $case->text());
+        self::assertSame(WireContractSide::Browser, $case->from);
+        self::assertStringContainsString('case "keepalive": a text case has no frame', $this->refusal(fn() => $case->frame));
+        self::assertStringContainsString('case "keepalive": a text case has no frame', $this->refusal(fn() => $case->json()));
+    }
+
+    /**
+     * @return array<string, array{string, ?string}> Sent text, and the difference expected, null when it is accepted
+     */
+    public static function sentTexts(): array
+    {
+        return [
+            'the same text' => ['ping', null],
+            'another text' => ['pong', 'the sent text differs from the sample: expected "ping", sent "pong"'],
+            'the text as a JSON string' => ['"ping"', 'the sent text differs from the sample: expected "ping", sent "\\"ping\\""'],
+        ];
+    }
+
+    /**
+     * @param string $sent Text the sending side produced
+     * @param ?string $difference Expected and sent, null when the text is the sample's
+     */
+    #[DataProvider('sentTexts')]
+    public function testSentTextIsComparedAsTheVerySameString(string $sent, ?string $difference): void
+    {
+        $this->sample('frame/ping.json', self::BEAT);
+        $case = $this->onlyCase('frame/ping.json', 'keepalive');
+
+        if ($difference === null) {
+            $case->assertSent($sent);
+            self::assertSame($sent, $case->text());
+        } else {
+            $refusal = $this->refusal(fn() => $case->assertSent($sent));
+            self::assertStringContainsString($difference, $refusal);
+            self::assertStringContainsString('case "keepalive"', $refusal);
+        }
     }
 
     /**
