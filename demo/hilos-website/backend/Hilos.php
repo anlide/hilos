@@ -54,6 +54,7 @@ use Demo\HilosWebsite\Pages\Hilos\TermsPage;
 use Demo\HilosWebsite\Pages\Hilos\TermsHistoryPage;
 use Demo\HilosWebsite\Pages\HistoryPage;
 use Demo\HilosWebsite\Pages\MainPage;
+use Demo\HilosWebsite\Pages\VideoPage;
 use Demo\HilosWebsite\Runtime\View\Context\HilosWebsiteRtContext;
 use Demo\HilosWebsite\Tables\HilosWebsiteTableContext;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgent;
@@ -120,6 +121,7 @@ final class Hilos extends HilosFacade
         ChecksPage::PAGE => ChecksPage::class,
         DarkPage::PAGE => DarkPage::class,
         DemosPage::PAGE => DemosPage::class,
+        VideoPage::PAGE => VideoPage::class,
         DashboardPage::PAGE => DashboardPage::class,
         AnalyticsPage::PAGE => AnalyticsPage::class,
         BrowserSessionsPage::PAGE => BrowserSessionsPage::class,

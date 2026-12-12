@@ -3,14 +3,14 @@
 import { HilosLink } from '@hilos/vue/base'
 
 import AuthorContacts from '../../contacts/AuthorContacts.vue'
-import { PAGE_DEMOS, PAGE_HISTORY } from '../../pages/keys.js'
+import { PAGE_DEMOS, PAGE_HISTORY, PAGE_VIDEO } from '../../pages/keys.js'
 import { router } from '../../pages/routes.js'
-import HomeVideo from './HomeVideo.vue'
 
 defineOptions({ name: 'MainPage' })
 
 const historyHref = router.path(PAGE_HISTORY) ?? ''
 const demosHref = router.path(PAGE_DEMOS) ?? ''
+const videoHref = router.path(PAGE_VIDEO) ?? ''
 </script>
 
 <template>
@@ -50,10 +50,13 @@ const demosHref = router.path(PAGE_DEMOS) ?? ''
       </p>
     </section>
 
-    <HomeVideo />
     <p class="mb-0">
       <strong><HilosLink :to="demosHref">Demos</HilosLink></strong> —
       Applications built on Hilos. Open one in two windows.
+    </p>
+    <p class="mb-0">
+      <strong><HilosLink :to="videoHref">Video</HilosLink></strong> — Hilos in
+      action.
     </p>
 
     <section aria-labelledby="home-contact-title">

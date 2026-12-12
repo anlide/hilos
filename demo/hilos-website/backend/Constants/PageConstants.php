@@ -39,4 +39,7 @@ final class PageConstants
 
     /** @var string HilosWebsite demos catalog page */
     public const string DEMOS = 'demos';
+
+    /** @var string HilosWebsite video page */
+    public const string VIDEO = 'video';
 }

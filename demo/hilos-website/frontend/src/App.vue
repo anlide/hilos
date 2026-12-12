@@ -35,6 +35,7 @@ import {
   PAGE_FACTORY_PIPELINE,
   PAGE_HISTORY,
   PAGE_MAIN,
+  PAGE_VIDEO,
 } from './pages/keys.js'
 import About from './views/About/About.vue'
 import Demos from './views/Demos/Demos.vue'
@@ -54,6 +55,7 @@ import ProfileData from './views/Profile/ProfileData.vue'
 import ProfileSignIn from './views/Profile/ProfileSignIn.vue'
 import Terms from './views/Terms/Terms.vue'
 import TermsHistory from './views/TermsHistory/TermsHistory.vue'
+import Video from './views/Video/Video.vue'
 
 // The auth gate is created in bootstrap (it needs the navigator, the current
 // user, and the connection) and passed in as a root prop; App wires it and the
@@ -61,9 +63,9 @@ import TermsHistory from './views/TermsHistory/TermsHistory.vue'
 const props = defineProps<{ authGate: AuthGate }>()
 
 // The page-key → view map HilosView renders from: the home, the site's own
-// history page, the demo catalog and the four pages of its factory section, the
-// framework admin defaults (hilosAdminViews, of which only the dashboard is
-// served by this backend), and then exactly the other pages the
+// history page, the demo catalog, the video and the four pages of its factory
+// section, the framework admin defaults (hilosAdminViews, of which only the
+// dashboard is served by this backend), and then exactly the other pages the
 // backend serves (Hilos.php PAGES): the Analytics and Settings sections and the
 // delivery journal — mapped by the site itself, because those pages need the
 // project's context and hilosAdminViews leaves them out — the profile pages, and
@@ -78,6 +80,7 @@ const pages: Record<string, PageView<Component>> = {
   [PAGE_FACTORY_CHECKS]: Checks,
   [PAGE_FACTORY_DARK]: Dark,
   [PAGE_DEMOS]: Demos,
+  [PAGE_VIDEO]: Video,
   ...hilosAdminViews(),
   [HilosPages.SETTINGS]: lazyPage(() =>
     import('./views/Hilos/Settings/Settings.vue').then((m) => m.default),

@@ -76,6 +76,7 @@ use Demo\HilosWebsite\Pages\Factory\PipelinePage;
 use Demo\HilosWebsite\Pages\FactoryPage;
 use Demo\HilosWebsite\Pages\HistoryPage;
 use Demo\HilosWebsite\Pages\MainPage;
+use Demo\HilosWebsite\Pages\VideoPage;
 use Demo\HilosWebsite\Runtime\View\Context\HilosWebsiteRtContext;
 use Demo\HilosWebsite\Tables\HilosWebsiteTableContext;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
@@ -292,6 +293,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             ChecksPage::PAGE => ChecksPage::class,
             DarkPage::PAGE => DarkPage::class,
             DemosPage::PAGE => DemosPage::class,
+            VideoPage::PAGE => VideoPage::class,
             DashboardPage::PAGE => DashboardPage::class,
             AnalyticsPage::PAGE => AnalyticsPage::class,
             BrowserSessionsPage::PAGE => BrowserSessionsPage::class,
@@ -408,6 +410,12 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         $this->assertSame(AgentType::WEBSITE, DemosPage::SUBSCRIPTION_AGENT_TYPE);
     }
 
+    public function testVideoPageIsOwnedByTheAppAgent(): void
+    {
+        $this->assertSame(VideoPage::class, Hilos::PAGES[PageConstants::VIDEO]);
+        $this->assertSame(AgentType::WEBSITE, VideoPage::SUBSCRIPTION_AGENT_TYPE);
+    }
+
     public function testFactoryPagesAreOwnedByTheAppAgent(): void
     {
         $this->assertSame(FactoryPage::class, Hilos::PAGES[PageConstants::FACTORY]);
@@ -466,6 +474,8 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         $this->assertSame([], DarkPage::SIGNALS);
         $this->assertSame([], DemosPage::ACTIONS);
         $this->assertSame([], DemosPage::SIGNALS);
+        $this->assertSame([], VideoPage::ACTIONS);
+        $this->assertSame([], VideoPage::SIGNALS);
         $this->assertSame(
             [HilosSignalConstants::HILOS_SESSION_STATE => SessionStateSignalData::class],
             HilosWebsiteAgent::AGENT_SIGNALS,

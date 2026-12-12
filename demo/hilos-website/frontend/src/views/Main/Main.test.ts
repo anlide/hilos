@@ -7,9 +7,7 @@ enableAutoUnmount(afterEach)
 
 describe('Main', () => {
   it('links the line under the heading to the history page', () => {
-    const wrapper = mount(Main, {
-      global: { stubs: { HomeVideo: true } },
-    })
+    const wrapper = mount(Main)
 
     const link = wrapper
       .findAll('a')

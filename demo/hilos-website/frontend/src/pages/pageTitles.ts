@@ -12,6 +12,7 @@ import {
   PAGE_FACTORY_PIPELINE,
   PAGE_HISTORY,
   PAGE_MAIN,
+  PAGE_VIDEO,
 } from './keys.js'
 
 /** The application name composed into every document title. */
@@ -26,4 +27,5 @@ export const pageTitles: Record<string, string> = {
   [PAGE_FACTORY_CHECKS]: 'Checks and acceptance',
   [PAGE_FACTORY_DARK]: 'Dark factory',
   [PAGE_DEMOS]: 'Demos',
+  [PAGE_VIDEO]: 'Video',
 }

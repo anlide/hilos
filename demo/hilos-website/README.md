@@ -25,7 +25,7 @@ root.
 | `/factory/checks` | "Checks and acceptance" | How work is checked and accepted: guards, tests, the pass and the full run, the shared run, flaky tests, review, acceptance, learning from mistakes | `frontend/src/views/Factory/Checks.vue` |
 | `/factory/dark` | "Dark factory" | Why the factory keeps a person in the loop: what "dark" means, the table "Where the person stays", money, subscriptions, the checks worth keeping, when Hilos is published, commercial projects | `frontend/src/views/Factory/Dark.vue` |
 | `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" | `frontend/src/views/Demos/Demos.vue`; the cards in `frontend/src/views/Demos/DemoCatalog.vue` |
-| `/video` | "Video" | The video about Hilos (not built yet: HIL-2518) | `frontend/src/views/Main/HomeVideo.vue` |
+| `/video` | "Video" | The video about Hilos under the page head; when it cannot be played, a line leading to `/demos` | `frontend/src/views/Video/Video.vue`; the player in `frontend/src/views/Video/VideoPlayer.vue` |
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab | `frontend/src/views/History/History.vue` |
 | `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; the author's contacts at the bottom (not built yet: HIL-2522) | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
 
@@ -76,8 +76,8 @@ There is no sign-in button. Static brand assets come from
 - **Video**: put `hilos.mp4` in the installation's `media/` data directory
   (`demo/hilos-website/data/media/hilos.mp4` locally). nginx serves it
   read-only at `/media/hilos.mp4`. When the file is missing, the `/video`
-  page says that the video is unavailable and leads to `/demos`
-  (not built yet: HIL-2518). The file stays out of git.
+  page says that the video is unavailable and leads to `/demos`. The file stays
+  out of git.
 - **Search engines**: `/` is prerendered into `home.html`, with a description,
   Open Graph metadata and a canonical URL. Every other page of the table, and
   Terms, Privacy and License with them, is prerendered into `<address>.html`
@@ -103,7 +103,8 @@ its test stack, and the owner accepts the visible result by hand.
 The words of each page live in its view,
 `frontend/src/views/<Page>/<Page>.vue`, in a folder named by the page key
 (`docs/agents/frontend/page-module-structure.md`); the catalog cards live in
-`frontend/src/views/Demos/DemoCatalog.vue`, and the author's contacts in
+`frontend/src/views/Demos/DemoCatalog.vue`, the video player and its fallback
+line in `frontend/src/views/Video/VideoPlayer.vue`, and the author's contacts in
 `frontend/src/contacts/authorContacts.ts`. The words are accepted by the
 maintainer: a task that builds, moves or re-lays a page carries them over
 verbatim, and changing them is the maintainer's decision.

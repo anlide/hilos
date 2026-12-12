@@ -15,6 +15,7 @@ import {
   PAGE_FACTORY_PIPELINE,
   PAGE_HISTORY,
   PAGE_MAIN,
+  PAGE_VIDEO,
 } from './keys.js'
 
 /**
@@ -30,6 +31,7 @@ const APP_ROUTES: Record<string, HilosRouteDeclaration> = {
   [PAGE_FACTORY_CHECKS]: { path: '/factory/checks', admin: false },
   [PAGE_FACTORY_DARK]: { path: '/factory/dark', admin: false },
   [PAGE_DEMOS]: { path: '/demos', admin: false },
+  [PAGE_VIDEO]: { path: '/video', admin: false },
 }
 
 /**

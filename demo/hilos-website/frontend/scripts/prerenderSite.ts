@@ -15,6 +15,7 @@ import {
   PAGE_FACTORY_PIPELINE,
   PAGE_HISTORY,
   PAGE_MAIN,
+  PAGE_VIDEO,
 } from '../src/pages/keys.js'
 import { appName, pageTitles } from '../src/pages/pageTitles.js'
 import { router } from '../src/pages/routes.js'
@@ -29,6 +30,7 @@ import License from '../src/views/License/License.vue'
 import Main from '../src/views/Main/Main.vue'
 import Privacy from '../src/views/Privacy/Privacy.vue'
 import Terms from '../src/views/Terms/Terms.vue'
+import Video from '../src/views/Video/Video.vue'
 
 const publicPages: Record<string, Component> = {
   [HilosPages.ABOUT]: About,
@@ -45,6 +47,7 @@ const projectPages: Record<string, Component> = {
   [PAGE_FACTORY_CHECKS]: Checks,
   [PAGE_FACTORY_DARK]: Dark,
   [PAGE_DEMOS]: Demos,
+  [PAGE_VIDEO]: Video,
 }
 
 /** Resolve the build-time origin used by search-engine metadata. */

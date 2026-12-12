@@ -104,6 +104,7 @@ describe('renderSite', () => {
       '<loc>https://hilos-dev.org/license</loc>',
       '<loc>https://hilos-dev.org/privacy</loc>',
       '<loc>https://hilos-dev.org/terms</loc>',
+      '<loc>https://hilos-dev.org/video</loc>',
     ])
     for (const filename of [
       'about.html',
@@ -116,12 +117,15 @@ describe('renderSite', () => {
       'factory/checks.html',
       'factory/dark.html',
       'demos.html',
+      'video.html',
     ]) {
       expect(files[filename]).toContain('<div id="app"><')
     }
     expect(files['index.html']).toBeUndefined()
     expect(document.querySelector('#app a[href="/history"]')).not.toBeNull()
     expect(document.querySelector('#app a[href="/demos"]')).not.toBeNull()
+    expect(document.querySelector('#app a[href="/video"]')).not.toBeNull()
+    expect(document.querySelector('#app video')).toBeNull()
     await window.happyDOM.close()
   })
 
@@ -165,6 +169,20 @@ describe('renderSite', () => {
       'Solar system model',
       'Tasks',
     ])
+    await window.happyDOM.close()
+  })
+
+  it('renders the video page without browser globals', async () => {
+    const files = await renderSite(TEMPLATE, 'https://hilos-dev.org')
+    const window = new Window()
+    window.document.write(files['video.html'])
+    const document = window.document
+
+    expect(document.title).toBe('Video · Hilos')
+    expect(document.querySelector('#app h1')?.textContent?.trim()).toBe('Video')
+    expect(document.querySelector('#app video')?.getAttribute('src')).toBe(
+      '/media/hilos.mp4',
+    )
     await window.happyDOM.close()
   })
 
