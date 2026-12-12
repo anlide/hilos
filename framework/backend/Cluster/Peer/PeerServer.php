@@ -5482,12 +5482,18 @@ final class PeerServer extends AbstractTlsServer implements
     public function newRequestReply(PeerNodeSession $session, PeerRequestWire $wire): PeerRequestReply
     {
         $original = WeakReference::create($session);
-        $send = function (PeerRequestOutcome $outcome, ?Closure $mayAdmit = null) use ($original, $wire): void {
+        $send = function (
+            PeerRequestOutcome $outcome, ?Closure $mayAdmit = null, ?Closure $acceptedPlacement = null,
+        ) use ($original, $wire): PeerSendAdmission {
             $held = $original->get();
             if ($held === null || !$this->isCurrentPeerSession($held) || $this->sessionForAdmission($held->nodeId) !== $held) {
-                return;
+                return PeerSendAdmission::Refused;
             }
             $frame = new PeerRequestOutcomeDTO($wire->requestId, $outcome->outcome, $outcome->reason, $outcome->reply, $outcome->until);
+            if ($acceptedPlacement !== null) {
+                // A declined placement offer leaves its original request open.
+                return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $mayAdmit, positionAssigned: $acceptedPlacement);
+            }
             $guard = $mayAdmit === null ? null : function () use ($held, $wire, $mayAdmit): bool {
                 try {
                     if ($mayAdmit()) {
@@ -5502,9 +5508,9 @@ final class PeerServer extends AbstractTlsServer implements
                 }
                 return false;
             };
-            $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $guard);
+            return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $guard);
         };
-        return new PeerRequestReply($send, $session->deferredReplies, $wire->deadlineAtMs, $this->requestNowMs);
+        return new PeerRequestReply($send, $session->deferredReplies, $wire->deadlineAtMs, $this->requestNowMs, sendPlacement: $send);
     }
 
     /**

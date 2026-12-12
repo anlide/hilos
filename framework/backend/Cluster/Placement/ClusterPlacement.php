@@ -5622,8 +5622,8 @@ final class ClusterPlacement implements WorkerPlacement
      * On a leader, a flapped node back before its grace keeps its
      * agents, so its pending failover is canceled; and since a capable node may now be
      * available, Unplaced records become eligible for the bounded retry in tick. This callback
-     * places nothing, and Failed records keep their five-second interval.
-     * A returning node can supply its current hosted picture on its exact session.
+     * places nothing, and Failed records keep their five-second interval. Waiting placement
+     * requests can use the returning host as soon as its current reservation is confirmed.
      *
      * @param string $nodeId Node id the transport just marked online
      * @param float $now Local monotonic observation in seconds
@@ -5647,6 +5647,9 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->callOffLossOf($nodeId, $departure);
         $this->holdWake?->__invoke(null);
+        if ($departure !== null && $this->hostedPlacement === null) {
+            $this->answerReturningPlacementAskers($nodeId);
+        }
         if ($this->isLeader && !isset($this->offlineDepartures[$nodeId])) {
             $this->wakeUnplaced($now, self::RETRY_NODE_ONLINE);
         }
@@ -5699,6 +5702,33 @@ final class ClusterPlacement implements WorkerPlacement
 
         if ($calledOff > 0) {
             Logger::info("Failover of {$calledOff} agent(s) on '{$nodeId}' called off: the node is back before the grace elapsed");
+        }
+    }
+
+    /**
+     * Revisit pending asks on the returning node when there is no hosted reconciliation.
+     *
+     * @param string $nodeId Host whose departure marker was cleared
+     */
+    private function answerReturningPlacementAskers(string $nodeId): void
+    {
+        $generation = $this->authorityGeneration;
+        foreach (array_keys($this->placementVerdictWaiters) as $agentId) {
+            if (!$this->isCurrentPass($generation) || !$this->ownsLocalPlacementAuthority() || isset($this->offlineDepartures[$nodeId])) {
+                return;
+            }
+            $record = $this->registry->get($agentId);
+            if ($record?->nodeId !== $nodeId || $record->state !== PlacementState::Started
+                || (($this->restartsElsewhere[$agentId]['direct'] ?? false) && !$this->restartsElsewhere[$agentId]['placing'])) {
+                continue;
+            }
+            try {
+                $this->answerPlacementAskers(
+                    $agentId, PeerPlacementVerdictDTO::placed($record->agentType, $record->agentIndex, $nodeId), livePlacement: $record,
+                );
+            } catch (PeerTransportException $failure) {
+                Logger::warning("Could not answer placement requests for '{$agentId}' after '{$nodeId}' returned: {$failure->getMessage()}");
+            }
         }
     }
 
@@ -8968,7 +8998,9 @@ final class ClusterPlacement implements WorkerPlacement
             if ($restartRejoin !== null && $workerStarted) {
                 $this->finishRestartAssignment($current);
             }
-            if (($rejoined || ($basis->inherited[$agentId] ?? null) === $current) && $state === PlacementState::Started
+            // A queued Started status can replace the inherited record before the same session returns.
+            if (($rejoined || ($basis->inherited[$agentId] ?? null) === $current
+                    || ($source !== null && !$this->canConfirmRollbackPlacement($current))) && $state === PlacementState::Started
                 && $this->registry->get($agentId) === $current && $this->hostedPlacement === $basis && $basis->source($nodeId, $agentId) === $source
                 && $this->hasLiveHostedPlacement($current)) {
                 $this->answerPlacementAskers(
@@ -9076,9 +9108,10 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * @param PlacementRecord $record Reservation whose provenance matters to routing
+     * @param bool $requireFact Whether a placement verdict needs an exact hosted fact after departure
      * @return bool Whether a registry reader can use it as an address or worker proof
      */
-    private function hasLiveHostedPlacement(PlacementRecord $record): bool
+    private function hasLiveHostedPlacement(PlacementRecord $record, bool $requireFact = false): bool
     {
         $agentId = $record->agentId();
         $basis = $this->hostedPlacement;
@@ -9087,7 +9120,7 @@ final class ClusterPlacement implements WorkerPlacement
             && ($this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId]))) {
             return false;
         }
-        if ($basis === null || ($basis->inherited[$agentId] ?? null) !== $record) {
+        if ($basis === null || (!$requireFact && ($basis->inherited[$agentId] ?? null) !== $record)) {
             return true;
         }
         if ($host === $this->selfNodeId) {
@@ -9733,7 +9766,7 @@ final class ClusterPlacement implements WorkerPlacement
         $agentId = $this->agentId($agentType, $agentIndex);
         if ($incoming !== null) {
             $onAttemptFailure = function (Throwable $failure, bool $consumed, ?PlacementSelection $diagnosis = null) use ($agentId, $incoming): void {
-                if (!$incoming->preparedReply() instanceof PeerPlacementVerdictDTO
+                if (!$incoming->hasPlacementVerdictOnReturn() && !$incoming->preparedReply() instanceof PeerPlacementVerdictDTO
                     && !($diagnosis !== null && $incoming->hasPreparedRefusal(DeliveryRefusalReason::NotLeader))
                     && !(($diagnosis?->answeredLocally || $diagnosis?->continuedDuringRecovery)
                         && $this->ownsTransferredPlacementAsker($agentId, $incoming))) {
@@ -9786,7 +9819,7 @@ final class ClusterPlacement implements WorkerPlacement
                 $agentId,
                 PeerPlacementVerdictDTO::placed($agentType, $agentIndex, $record->nodeId),
                 $immediateVerdict,
-                livePlacement: $this->hostedPlacement === null ? null : $record,
+                livePlacement: $record,
                 binding: $selection->binding,
             );
 
@@ -10187,6 +10220,42 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @param string $agentId Address being offered
+     * @param ?PlacementRecord $record Started reservation behind the verdict
+     * @param ?PlacementSelection $admission Exact status accepted on an outstanding order
+     * @return bool Whether the verdict still has a live reservation
+     */
+    private function canOfferStartedPlacement(string $agentId, ?PlacementRecord $record, ?PlacementSelection $admission): bool
+    {
+        if ($record === null || isset($this->offlineDepartures[$record->nodeId])) {
+            return false;
+        }
+        $exact = $this->registry->get($agentId) === $record;
+        if ($this->hostedPlacement === null) {
+            return $exact || $admission !== null;
+        }
+
+        return $exact && $this->ownsLocalPlacementAuthority() && !($this->peerStops[$agentId] ?? null)?->matches($record)
+            && $this->hasLiveHostedPlacement($record, requireFact: !$this->canConfirmRollbackPlacement($record));
+    }
+
+    /**
+     * @param string $agentId Address being offered
+     * @param int $key Exact placement waiter
+     * @param PlacementRecord $record Started reservation behind the verdict
+     * @param bool $current Whether the pass still owns the verdict
+     * @return bool Whether any rollback obligation has the live proof it needs
+     */
+    private function canOfferStartedPlacementToAsker(string $agentId, int $key, PlacementRecord $record, bool $current): bool
+    {
+        return !isset($this->rollbackPlacementWaiters[$agentId][$key])
+            || ($current && $this->ownsLocalPlacementAuthority() && $this->registry->get($agentId) === $record
+                && ($this->canConfirmRollbackPlacement($record) || ($this->hostedPlacement?->inherited[$agentId] ?? null) === $record)
+                && !($this->peerStops[$agentId] ?? null)?->matches($record)
+                && !(($this->restartsElsewhere[$agentId]['direct'] ?? false) && !$this->restartsElsewhere[$agentId]['placing']));
+    }
+
+    /**
      * Sends the verdict to the waiting callers. Rollback callers still need the exact live reservation.
      *
      * A remote waiter gets the frame. This node itself is told through
@@ -10196,7 +10265,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $agentId Agent id the verdict is for
      * @param PeerPlacementVerdictDTO $verdict Verdict to send
      * @param ?PlacementVerdictSink $immediateVerdict Self answer for this call only; deferred verdicts use the registered sink
-     * @param ?PlacementRecord $livePlacement Exact positive fact, when this call has one beyond a direct lookup
+     * @param ?PlacementRecord $livePlacement Reservation that supports a positive verdict
      * @param ?int $binding Current binding settling an exact order from a retired pass
      * @param ?PlacementSelection $diagnosis Exact negative fact still owed to each live waiter
      * @param ?PlacementSelection $admission Exact positive fact after a status was accepted
@@ -10222,6 +10291,10 @@ final class ClusterPlacement implements WorkerPlacement
         Logger::info("Answering the placement ask of '{$agentId}': {$verdict->state->value}{$suffix}");
 
         $generation = $diagnosis?->authority ?? $this->authorityGeneration;
+        $isCurrent = fn (): bool => $admission !== null
+            ? $livePlacement !== null && $this->ownsStartedPlacement($admission, $livePlacement)
+            : ($binding === null ? $this->isCurrentPass($generation)
+                : $this->authorityGeneration === $generation && $this->bindingGeneration === $binding);
         $basis = $diagnosis === null ? null : clone $diagnosis;
         if ($basis !== null) {
             $basis->continuation = null;
@@ -10232,29 +10305,18 @@ final class ClusterPlacement implements WorkerPlacement
             if (($this->placementVerdictWaiters[$agentId][$key] ?? null) !== $waiter) {
                 continue;
             }
-            $current = $binding === null ? $this->isCurrentPass($generation)
-                : $this->authorityGeneration === $generation && $this->bindingGeneration === $binding;
-            if ($admission !== null) {
-                $current = $this->ownsStartedPlacement($admission, $livePlacement);
-                if (!$current && $admission->authority === $this->authorityGeneration && $this->ownsLocalPlacementAuthority()) {
-                    return;
-                }
-            }
-            if ($placed && $this->hostedPlacement !== null
-                && ($livePlacement === null || $this->registry->get($agentId) !== $livePlacement || !$this->hasLiveHostedPlacement($livePlacement)
-                    || !$this->ownsLocalPlacementAuthority() || ($this->peerStops[$agentId] ?? null)?->matches($livePlacement))) {
+            $current = $isCurrent();
+            if ($admission !== null && !$current && $admission->authority === $this->authorityGeneration && $this->ownsLocalPlacementAuthority()) {
                 return;
             }
-            if ($placed && isset($this->rollbackPlacementWaiters[$agentId][$key])
-                && ($livePlacement === null || !$current || !$this->ownsLocalPlacementAuthority()
-                    || $this->registry->get($agentId) !== $livePlacement
-                    || (!$this->canConfirmRollbackPlacement($livePlacement)
-                        && ($this->hostedPlacement?->inherited[$agentId] ?? null) !== $livePlacement)
-                    || ($this->peerStops[$agentId] ?? null)?->matches($livePlacement)
-                    || (($this->restartsElsewhere[$agentId]['direct'] ?? false) && !$this->restartsElsewhere[$agentId]['placing']))) {
+            // A send can mark the host offline before the next waiter receives its verdict.
+            if ($placed && ($livePlacement === null || !$this->canOfferStartedPlacement($agentId, $livePlacement, $admission))) {
+                return;
+            }
+            if ($placed && !$this->canOfferStartedPlacementToAsker($agentId, $key, $livePlacement, $current)) {
                 continue;
             }
-            $hasAuthority = $diagnosis === null ? $this->isLeader && $current
+            $hasAuthority = $diagnosis === null ? $current && ($placed ? $this->ownsLocalPlacementAuthority() : $this->isLeader)
                 : $this->authorityGeneration === $generation && $this->ownsLocalPlacementAuthority();
             if ($hasAuthority && $basis !== null && (!$current || !$this->ownsPlacementDiagnosis($basis))) {
                 $this->queuePlacementDiagnosis($agentId, $basis);
@@ -10274,6 +10336,21 @@ final class ClusterPlacement implements WorkerPlacement
                     $this->queuePlacementDiagnosis($agentId, $basis);
                     break;
                 }
+            }
+            if ($placed && $hasAuthority && !$waiter instanceof PlacementAsk && $waiter[0] === $this->leaderTerm) {
+                [$term, $reply] = $waiter;
+                // The original session keeps the queued offer across an event-loop rebind.
+                $reply->offerPlacementVerdict(
+                    $verdict->withAuthorityTerm($term),
+                    $livePlacement,
+                    fn (): bool => ($this->placementVerdictWaiters[$agentId][$key] ?? null) === $waiter
+                        && $term === $this->leaderTerm && $this->authorityGeneration === $generation && $this->ownsLocalPlacementAuthority()
+                        && ($admission === null || $this->ownsStartedPlacement($admission, $livePlacement))
+                        && $this->canOfferStartedPlacement($agentId, $livePlacement, $admission)
+                        && $this->canOfferStartedPlacementToAsker($agentId, $key, $livePlacement, true),
+                    fn () => $this->forgetPlacementAsker($agentId, $key),
+                );
+                continue;
             }
             // The port can synchronously settle or withdraw any of the other handles.
             $this->forgetPlacementAsker($agentId, $key);

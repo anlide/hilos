@@ -7,6 +7,9 @@ namespace Hilos\Cluster\Peer\Request;
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
@@ -25,7 +28,7 @@ final class PeerRequestReply
     /** Absolute deadline while a request is held or a confirmed signal is still unwritten. */
     public private(set) ?int $signalDeadlineAtMs = null;
 
-    /** @var ?Closure(PeerRequestOutcome, ?Closure(): bool=): void Alive until the first answer */
+    /** @var ?Closure(PeerRequestOutcome, ?Closure(): bool=): (void|PeerSendAdmission) Alive until the first answer */
     private ?Closure $send;
 
     /** @var ?Closure(): bool Whether a successful reply is still valid when numbered */
@@ -38,16 +41,22 @@ final class PeerRequestReply
     private bool $deferred = false;
     private bool $handling = true;
     private ?PeerRequestOutcome $prepared = null;
+    /** @var ?Closure(): void Placement verdict to offer once the handler returns */
+    private ?Closure $placementVerdictOnReturn = null;
+    /** @var ?WeakMap<PlacementRecord, PendingPlacementVerdict> Current offer for each exact reservation */
+    private ?WeakMap $pendingPlacementOffers = null;
 
     /**
-     * @param Closure(PeerRequestOutcome, ?Closure(): bool=): void $send Delivers to the original session while it lives
+     * @param Closure(PeerRequestOutcome, ?Closure(): bool=): (void|PeerSendAdmission) $send Delivers to the original session while it lives
      * @param ?WeakMap<self, Closure(): void> $deferredReplies Withdrawals owned by the admitting session
      * @param ?int $deadlineAtMs UTC deadline of the received request
      * @param ?Closure(): int $nowMs Recipient's clock when supplied by the admitting transport
+     * @param ?Closure(PeerRequestOutcome, Closure(): bool, Closure(): void): PeerSendAdmission $sendPlacement Offers a verdict for numbering
      */
     public function __construct(
         Closure $send, private readonly ?WeakMap $deferredReplies = null, public readonly ?int $deadlineAtMs = null,
         private readonly ?Closure $nowMs = null,
+        private readonly ?Closure $sendPlacement = null,
     ) {
         $this->send = $send;
     }
@@ -143,6 +152,84 @@ final class PeerRequestReply
             $this->mayAdmitDone = $mayAdmit;
         }
         $this->answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $reply));
+    }
+
+    /**
+     * A positive placement verdict leaves the request open until the session takes it.
+     * A fresh check for the same reservation and payload keeps the existing turn.
+     *
+     * @param PeerPlacementVerdictDTO $reply Positive verdict offered to the original session
+     * @param PlacementRecord $placement Exact reservation for this offer
+     * @param Closure(): bool $isCurrent Whether the exact placement can still answer this request
+     * @param Closure(): void $accepted Retires the caller's demand before the session notifies its writer
+     * @throws PeerTransportException When the reply declares the data lane
+     */
+    public function offerPlacementVerdict(PeerPlacementVerdictDTO $reply, PlacementRecord $placement, Closure $isCurrent, Closure $accepted): void
+    {
+        $reply->frameDelivery()->requireControlReply();
+        $offer = function () use ($reply, $placement, $isCurrent, $accepted): void {
+            if (!$this->isPendingDeferred() || !$isCurrent()) {
+                return;
+            }
+            $outcome = new PeerRequestOutcome(DeliveryOutcome::Done, reply: $reply);
+            $settle = function () use ($accepted): void {
+                $this->finishReply();
+                $accepted();
+            };
+            if ($this->sendPlacement === null) {
+                // A direct reply port takes the outcome synchronously.
+                $send = $this->send;
+                $settle();
+                $send($outcome);
+                return;
+            }
+
+            $offers = $this->pendingPlacementOffers ??= new WeakMap();
+            $payload = $reply->toArray();
+            $pending = $offers[$placement] ?? null;
+            if ($pending?->payload === $payload) {
+                $pending->isCurrent = $isCurrent;
+                return;
+            }
+
+            $pending = new PendingPlacementVerdict($payload, $isCurrent);
+            $offers[$placement] = $pending;
+            $forget = static function () use ($offers, $placement, $pending): void {
+                if (($offers[$placement] ?? null) === $pending) {
+                    unset($offers[$placement]);
+                }
+            };
+            $mayAdmit = function () use ($offers, $placement, $pending, $forget): bool {
+                $admit = false;
+                try {
+                    $admit = ($offers[$placement] ?? null) === $pending && $this->isDeferredInSession() && ($pending->isCurrent)();
+                    return $admit;
+                } finally {
+                    if (!$admit) {
+                        $forget();
+                    }
+                }
+            };
+            $admission = PeerSendAdmission::Refused;
+            try {
+                $admission = ($this->sendPlacement)($outcome, $mayAdmit, $settle);
+            } finally {
+                if ($admission !== PeerSendAdmission::Accepted) {
+                    $forget();
+                }
+            }
+        };
+        if ($this->handling) {
+            $this->placementVerdictOnReturn = $offer;
+        } else {
+            $offer();
+        }
+    }
+
+    /** @return bool Whether a synchronous placement attempt has selected a positive verdict */
+    public function hasPlacementVerdictOnReturn(): bool
+    {
+        return $this->placementVerdictOnReturn !== null;
     }
 
     /**
@@ -246,12 +333,16 @@ final class PeerRequestReply
         }
     }
 
-    /** A successful synchronous handler may leave its empty answer to the transport. */
+    /** A successful handler publishes its prepared outcome or offers its current placement verdict. */
     public function returned(): void
     {
         $this->handling = false;
         if ($this->prepared !== null) {
             $this->publish($this->prepared);
+        } elseif ($this->placementVerdictOnReturn !== null) {
+            $offer = $this->placementVerdictOnReturn;
+            $this->placementVerdictOnReturn = null;
+            $offer();
         } elseif (!$this->deferred && $this->send !== null) {
             $this->answer(new PeerRequestOutcome(DeliveryOutcome::Done));
         }
@@ -322,12 +413,20 @@ final class PeerRequestReply
     {
         $send = $this->send;
         $mayAdmit = $outcome->outcome === DeliveryOutcome::Done ? $this->mayAdmitDone : null;
+        $this->finishReply();
+        $send($outcome, $mayAdmit);
+    }
+
+    /** Releases the session's deferred registration before calling its writer. */
+    private function finishReply(): void
+    {
         $this->send = null;
         $this->prepared = null;
         $this->mayAdmitDone = null;
+        $this->placementVerdictOnReturn = null;
+        $this->pendingPlacementOffers = null;
         if ($this->deferredReplies !== null) {
             unset($this->deferredReplies[$this]);
         }
-        $send($outcome, $mayAdmit);
     }
 }

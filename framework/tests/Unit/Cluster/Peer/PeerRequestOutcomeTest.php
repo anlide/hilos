@@ -15,12 +15,15 @@ use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
 use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Peer\Topic\PlacementViewChange;
 use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Core\EventLoop\EventLoop;
@@ -154,6 +157,163 @@ final class PeerRequestOutcomeTest extends TestCase
         self::assertEquals([new PeerRequestOutcome(
             DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('render', '9', 'host')->withAuthorityTerm(7),
         )], $this->outcomes);
+    }
+
+    /** A placement verdict can take its original session's position after the loop is replaced. */
+    public function testQueuedPlacementVerdictSurvivesEventLoopRebinding(): void
+    {
+        $placement = $this->placement();
+        $record = new PlacementRecord('render', '9', 'host', PlacementState::Started);
+        $placement->registry()->put($record);
+        $server = $this->network->server('b');
+        $session = $this->session('b', 'a');
+        $firstLoop = new EventLoop();
+        $nextLoop = new EventLoop();
+        try {
+            $this->network->within('b', fn () => $server->attachEventLoop($firstLoop));
+            $release = $this->holdHostedSnapshot($session);
+            $before = count($this->pipe->deliveredFrames('b'));
+            $this->ask();
+            $this->network->run();
+            self::assertSame([], $this->outcomes);
+            self::assertCount(1, $session->deferredReplies);
+            self::assertSame(1, $this->pendingHostedTurns($session));
+
+            $this->network->within('b', fn () => $server->attachEventLoop($nextLoop));
+            self::assertSame($session, $this->session('b', 'a'));
+            self::assertSame($record, $placement->registry()->get('render:9'));
+            self::assertSame(1, $this->pendingHostedTurns($session));
+            $this->network->within('b', $release);
+            $this->network->within('b', $nextLoop->tick(...));
+            $this->network->run();
+
+            self::assertEquals([new PeerRequestOutcome(
+                DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('render', '9', 'host')->withAuthorityTerm(7),
+            )], $this->outcomes);
+            self::assertCount(0, $session->deferredReplies);
+            self::assertSame(0, $this->pendingHostedTurns($session));
+            $types = array_map(ScriptedPeerTransport::frameType(...), array_slice($this->pipe->deliveredFrames('b'), $before));
+            self::assertSame([PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE], array_values(array_filter(
+                $types, static fn (?string $type): bool => in_array($type, [PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE]),
+            )));
+        } finally {
+            $this->network->within('b', $server->detachEventLoop(...));
+            $firstLoop->close();
+            $nextLoop->close();
+        }
+    }
+
+    public function testQueuedPlacementVerdictUsesTheRestoredReservation(): void
+    {
+        $mesh = new FakePlacementMesh(['host' => ['slots=10']], linked: ['host']);
+        $placement = $this->placement(mesh: $mesh);
+        $server = $this->network->server('b');
+        $session = $this->session('b', 'a');
+        $loop = new EventLoop();
+        try {
+            $this->network->within('b', fn () => $server->attachEventLoop($loop));
+            $release = $this->holdHostedSnapshot($session);
+            $before = $session->session->counters()->sent;
+            $this->network->within('b', fn () => $placement->placeAgentOnNode('render', '9', 'host'));
+            $first = $mesh->sent[0][1];
+            self::assertInstanceOf(PeerPlaceAgentDTO::class, $first);
+            $this->ask();
+            $this->network->run();
+            self::assertCount(1, $session->deferredReplies);
+            self::assertSame(0, $this->pendingHostedTurns($session));
+
+            $started = PeerAgentStatusDTO::started('render', '9', 1, $first->placementId, 7, workerStarted: true);
+            $this->network->within('b', fn () => $mesh->completeRequest($first, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $started)));
+            $record = $placement->registry()->get('render:9');
+            self::assertSame(PlacementState::Started, $record?->state);
+            self::assertSame(1, $this->pendingHostedTurns($session));
+            self::assertSame($before, $session->session->counters()->sent);
+
+            $this->network->within('b', fn () => $placement->placeAgentOnNode('render', '9', 'host'));
+            $second = $mesh->sent[1][1];
+            self::assertInstanceOf(PeerPlaceAgentDTO::class, $second);
+            self::assertSame($second->placementId, $placement->registry()->get('render:9')?->placementId);
+            $this->network->within('b', fn () => $mesh->completeRequest($second, new PeerRequestOutcome(DeliveryOutcome::Expired)));
+            self::assertSame($record, $placement->registry()->get('render:9'));
+            self::assertSame($session, $this->session('b', 'a'));
+            self::assertSame(1, $this->pendingHostedTurns($session));
+            self::assertCount(1, $session->deferredReplies);
+            self::assertSame($before, $session->session->counters()->sent);
+            self::assertSame([], $this->outcomes);
+
+            $this->network->within('b', $release);
+            $this->network->within('b', $loop->tick(...));
+            $this->network->run();
+
+            self::assertEquals([new PeerRequestOutcome(
+                DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('render', '9', 'host')->withAuthorityTerm(7),
+            )], $this->outcomes);
+            self::assertSame($before + 2, $session->session->counters()->sent);
+            self::assertSame(0, $this->pendingHostedTurns($session));
+            self::assertCount(0, $session->deferredReplies);
+        } finally {
+            $this->network->within('b', $server->detachEventLoop(...));
+            $loop->close();
+        }
+    }
+
+    /**
+     * @param bool $hostDeparts Whether numbering first rejects the offers before the host returns
+     */
+    #[TestWith([false], 'the offers are still current')]
+    #[TestWith([true], 'the host returns after the offers are declined')]
+    public function testRepeatedPlacementOffersShareOnePendingTurnPerRequest(bool $hostDeparts): void
+    {
+        $placement = $this->placement();
+        $record = new PlacementRecord('render', '9', 'host', PlacementState::Started);
+        $placement->registry()->put($record);
+        $server = $this->network->server('b');
+        $session = $this->session('b', 'a');
+        $loop = new EventLoop();
+        try {
+            $this->network->within('b', fn () => $server->attachEventLoop($loop));
+            $release = $this->holdHostedSnapshot($session);
+            $firstPosition = $session->session->counters()->sent;
+            $answers = [];
+            foreach (['first', 'second'] as $index => $request) {
+                $this->network->within('a', function () use ($request, &$answers): void {
+                    $this->network->server('a')->request('b', new PeerPlacementRequestDTO('render', '9', 7),
+                        static function (PeerRequestOutcome $outcome) use ($request, &$answers): void {
+                            $answers[$request][] = $outcome;
+                        });
+                });
+                $this->network->run();
+                self::assertSame([], $answers);
+                self::assertCount($index + 1, $session->deferredReplies);
+                self::assertSame($index + 1, $this->pendingHostedTurns($session));
+                self::assertSame($firstPosition, $session->session->counters()->sent);
+            }
+
+            if ($hostDeparts) {
+                $this->network->within('b', fn () => $placement->noteNodeOffline('host', 1001.0));
+            }
+            $this->network->within('b', $release);
+            $this->network->within('b', $loop->tick(...));
+            if ($hostDeparts) {
+                self::assertSame($firstPosition + 1, $session->session->counters()->sent);
+                self::assertSame(0, $this->pendingHostedTurns($session));
+                self::assertCount(2, $session->deferredReplies);
+                self::assertSame($record, $placement->registry()->get('render:9'));
+                $this->network->within('b', fn () => $placement->noteNodeOnline('host', 1001.2));
+            }
+            $this->network->run();
+
+            $placed = new PeerRequestOutcome(
+                DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('render', '9', 'host')->withAuthorityTerm(7),
+            );
+            self::assertEquals(['first' => [$placed], 'second' => [$placed]], $answers);
+            self::assertSame($firstPosition + 3, $session->session->counters()->sent);
+            self::assertCount(0, $session->deferredReplies);
+            self::assertSame(0, $this->pendingHostedTurns($session));
+        } finally {
+            $this->network->within('b', $server->detachEventLoop(...));
+            $loop->close();
+        }
     }
 
     #[TestWith([false])]
@@ -1742,4 +1902,39 @@ final class PeerRequestOutcomeTest extends TestCase
         }
     }
 
+    /**
+     * @param PeerNodeSession $session Requester's live session on the placement leader
+     * @return Closure(): void Releases the earlier hosted publication for the requested address
+     */
+    private function holdHostedSnapshot(PeerNodeSession $session): Closure
+    {
+        $server = $this->network->server('b');
+        $picture = new HostedAgentsPicture([new PeerPlacedAgentEntry('render', '9')], null);
+        $release = null;
+        $this->network->within('b', static function () use ($server, $session, $picture, &$release): void {
+            $server->registerPlacementTopic(
+                PeerTopicName::HostedAgents,
+                $picture,
+                static function (): void {},
+                snapshotKeys: static fn (): array => $picture->entriesByOrderKey(),
+                snapshotBarrier: static function (PeerNodeSession $recipient, Closure $send) use ($session, &$release): void {
+                    self::assertSame($session, $recipient);
+                    $release = $send;
+                },
+            );
+            $server->startPlacementTopic($session, PeerTopicName::HostedAgents);
+        });
+        self::assertInstanceOf(Closure::class, $release);
+        return $release;
+    }
+
+    /**
+     * @param PeerNodeSession $session Session whose hosted publication can hold the replies
+     * @return int Control turns awaiting a hosted position
+     */
+    private function pendingHostedTurns(PeerNodeSession $session): int
+    {
+        $topic = $session->placementTopic(PeerTopicName::HostedAgents);
+        return count(new ReflectionProperty(PeerPlacementTopicSession::class, 'dependents')->getValue($topic));
+    }
 }

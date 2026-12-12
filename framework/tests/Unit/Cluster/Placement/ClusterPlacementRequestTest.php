@@ -15,7 +15,12 @@ use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\DeliveryOutcome;
 use Closure;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\TimeConstants;
@@ -44,6 +49,8 @@ use Hilos\Core\EventLoop\EventLoop;
 use RuntimeException;
 use Hilos\Hilos;
 use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -928,6 +935,304 @@ final class ClusterPlacementRequestTest extends TestCase
         self::assertFalse($placement->registry()->get('render:9')->workerStarted);
     }
 
+    public function testTheLeaderKeepsTheStartedReservationWhileTheHostIsOffline(): void
+    {
+        $mesh = $this->mesh();
+        $placement = $this->leaderWithReservation($mesh);
+        $started = $placement->registry()->get('render:9');
+        $request = new PeerPlacementRequestDTO('render', '9', 0);
+
+        $mesh->receivePlacementRequest($placement, 'node-c', $request);
+        self::assertEquals([['node-c', self::placedOutcome('node-b')]], $mesh->outcomes);
+
+        $mesh->online = [self::SELF];
+        $placement->noteNodeOffline('node-b', 1001.0);
+        $mesh->receivePlacementRequest($placement, 'node-d', $request);
+        $placement->tick(1001.4);
+
+        self::assertEquals([['node-c', self::placedOutcome('node-b')]], $mesh->outcomes);
+        self::assertSame($started, $placement->registry()->get('render:9'));
+        self::assertSame([], $this->placeFrames($mesh));
+    }
+
+    /** @param bool $hosted Whether the return must be confirmed by an exact hosted report */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheReturningHostAnswersTheWaitingRequestOnce(bool $hosted): void
+    {
+        $mesh = $this->mesh();
+        $report = new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '9', new PlacementId('node-b', 0, 9), PlacementState::Started, workerStarted: true),
+        ], null);
+        if ($hosted) {
+            $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']), failoverGraceMs: 500);
+            $topics = new PlacementTopicsFixture(self::SELF, $placement, rejoinStops: true);
+            $placement->onBecameLeader(1000.0);
+            $topics->hosted('node-b', $report);
+            $placement->tick(1000.0);
+        } else {
+            $placement = $this->leaderWithReservation($mesh);
+        }
+        $started = $placement->registry()->get('render:9');
+        $mesh->online = [self::SELF];
+        $placement->noteNodeOffline('node-b', 1001.0);
+        $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
+        self::assertSame([], $mesh->outcomes);
+
+        $mesh->online = [self::SELF, 'node-b'];
+        $placement->noteNodeOnline('node-b', 1001.2);
+        if ($hosted) {
+            $topics->reconnect('node-b');
+            self::assertSame([], $mesh->outcomes);
+            $topics->hosted('node-b', $report);
+            $placement->tick(1001.2);
+        }
+        $expected = [['node-c', self::placedOutcome('node-b')]];
+        self::assertEquals($expected, $mesh->outcomes);
+        self::assertSame($started, $placement->registry()->get('render:9'));
+
+        $placement->noteNodeOnline('node-b', 1001.3);
+        if ($hosted) {
+            $topics->hosted('node-b', $report);
+        }
+        $placement->tick(1001.6);
+        self::assertEquals($expected, $mesh->outcomes);
+        self::assertSame([], $this->placeFrames($mesh));
+    }
+
+    public function testTheSameHostSessionConfirmsTheOrderThatStartedDuringItsDeparture(): void
+    {
+        $mesh = $this->mesh();
+        $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']), failoverGraceMs: 500);
+        $topics = new PlacementTopicsFixture(self::SELF, $placement, rejoinStops: true);
+        $placement->onBecameLeader(1000.0);
+        $empty = new HostedAgentsPicture([], null);
+        $topics->hosted('node-b', $empty);
+        $placement->tick(1000.0);
+
+        $placement->placeAgentOnBestNode('render', '9');
+        $orders = $this->placeFrames($mesh);
+        self::assertCount(1, $orders);
+        $order = $orders[0];
+        $status = PeerAgentStatusDTO::started('render', '9', 1, $order->placementId, 0);
+        $outcome = new PeerRequestOutcome(DeliveryOutcome::Done, reply: $status);
+        $host = $topics->session('node-b');
+        $host->announcedLeave = true;
+        ++$host->announcedLeaves;
+        $mesh->online = [self::SELF];
+        $placement->noteNodeOffline('node-b', 1001.0);
+        $mesh->completeRequest($order, $outcome);
+        $started = $placement->registry()->get('render:9');
+        self::assertSame(PlacementState::Started, $started->state);
+        self::assertSame($order->placementId, $started->placementId);
+        $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
+        self::assertSame([], $mesh->outcomes);
+
+        $host->announcedLeave = false;
+        $mesh->online = [self::SELF, 'node-b'];
+        $placement->noteNodeOnline('node-b', 1001.2);
+        $topics->hosted('node-b', $empty);
+        $placement->tick(1001.2);
+        self::assertSame([], $mesh->outcomes);
+        $stale = new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '9', null, PlacementState::Started),
+        ], null);
+        $topics->hosted('node-b', $stale);
+        $placement->tick(1001.3);
+        self::assertSame([], $mesh->outcomes);
+
+        $report = new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '9', $order->placementId, PlacementState::Started),
+        ], null);
+        $topics->hosted('node-b', $report);
+        $placement->tick(1001.4);
+        self::assertSame($host, $topics->session('node-b'));
+        self::assertSame($started, $placement->registry()->get('render:9'));
+        $expected = [['node-c', self::placedOutcome('node-b')]];
+        self::assertEquals($expected, $mesh->outcomes);
+
+        $topics->hosted('node-b', $report);
+        $placement->tick(1001.6);
+        self::assertEquals($expected, $mesh->outcomes);
+        self::assertSame($orders, $this->placeFrames($mesh));
+    }
+
+    public function testFailoverAnswersAWaitingRequestWhenTheReplacementStarts(): void
+    {
+        $mesh = $this->mesh();
+        $mesh->capabilities['node-c'] = ['worker', self::SLOTS];
+        $mesh->linked[] = 'node-c';
+        $mesh->online[] = 'node-c';
+        $placement = $this->leaderWithReservation($mesh);
+        $mesh->online = [self::SELF, 'node-c'];
+        $placement->noteNodeOffline('node-b', 1001.0);
+        $mesh->receivePlacementRequest($placement, 'node-d', new PeerPlacementRequestDTO('render', '9', 0));
+        self::assertSame([], $mesh->outcomes);
+
+        $placement->tick(1001.6);
+        $orders = $this->placeFrames($mesh);
+        self::assertCount(1, $orders);
+        self::assertSame(['node-c', $orders[0]], $this->lastSent($mesh));
+        self::assertSame('node-c', $placement->registry()->get('render:9')->nodeId);
+        self::assertSame([], $mesh->outcomes);
+
+        $started = PeerAgentStatusDTO::started('render', '9', 1, $orders[0]->placementId, 0, workerStarted: true);
+        $placement->onAgentStatus('node-c', $started);
+        $placement->onAgentStatus('node-c', $started);
+        $placement->tick(1002.0);
+        self::assertEquals([['node-d', self::placedOutcome('node-c')]], $mesh->outcomes);
+        self::assertSame($orders, $this->placeFrames($mesh));
+    }
+
+    public function testFailoverAnswersAWaitingRequestWithTheNoFitDiagnosis(): void
+    {
+        $mesh = $this->mesh();
+        $mesh->capabilities[self::SELF] = ['cpu=4', self::SLOTS];
+        $placement = $this->leaderWithReservation($mesh);
+        $mesh->online = [self::SELF];
+        $placement->noteNodeOffline('node-b', 1001.0);
+        $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
+        self::assertSame([], $mesh->outcomes);
+
+        $placement->tick(1001.6);
+        $placement->tick(1001.7);
+
+        self::assertCount(1, $mesh->outcomes);
+        [[$nodeId, $outcome]] = $mesh->outcomes;
+        self::assertSame('node-c', $nodeId);
+        self::assertSame(DeliveryOutcome::Done, $outcome->outcome);
+        self::assertInstanceOf(PeerPlacementVerdictDTO::class, $outcome->reply);
+        self::assertSame(PlacementState::Unplaced, $outcome->reply->state);
+        self::assertNull($outcome->reply->nodeId);
+        self::assertSame('no capable and online node fits the agent', $outcome->reply->reason);
+        self::assertCount(1, $outcome->reply->refusals);
+        self::assertSame(self::SELF, $outcome->reply->refusals[0]->nodeId);
+        self::assertSame(PlacementRefusalCode::MissingCapabilities, $outcome->reply->refusals[0]->reasonCode);
+        self::assertSame(['worker'], $outcome->reply->refusals[0]->missingCapabilities);
+        self::assertSame([], $this->placeFrames($mesh));
+    }
+
+    public function testDepartureDuringAnAnswerLeavesOnlyLiveRequestsWaiting(): void
+    {
+        $mesh = $this->mesh();
+        $placement = $this->leaderWithReservation($mesh, PlacementState::Placing);
+        $request = new PeerPlacementRequestDTO('render', '9', 0);
+        $local = NodeIdentity::of(self::SELF, 'Leader', NodeRole::Master, []);
+        $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $first = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use ($mesh, $placement): void {
+            $mesh->outcomes[] = ['node-c', $outcome];
+            $mesh->online = [self::SELF];
+            $placement->noteNodeOffline('node-b', 1001.0);
+        });
+        $first->handle(fn (PeerRequestReply $reply) => $placement->onPlacementRequest('node-c', $request, $reply));
+        $sessions = [];
+        foreach (['node-d', 'node-e'] as $nodeId) {
+            $sessions[$nodeId] = new PeerNodeSession($server, $nodeId, 'current', 'start', static function (): void {});
+            $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use ($mesh, $nodeId): void {
+                $mesh->outcomes[] = [$nodeId, $outcome];
+            }, $sessions[$nodeId]->deferredReplies);
+            $reply->handle(fn (PeerRequestReply $reply) => $placement->onPlacementRequest($nodeId, $request, $reply));
+        }
+        self::assertSame([], $mesh->outcomes);
+
+        FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
+        $placed = self::placedOutcome('node-b');
+        self::assertEquals([['node-c', $placed]], $mesh->outcomes);
+        self::assertCount(1, $sessions['node-d']->deferredReplies);
+        self::assertCount(1, $sessions['node-e']->deferredReplies);
+
+        $sessions['node-e']->releaseDeferredReplies();
+        self::assertCount(0, $sessions['node-e']->deferredReplies);
+        self::assertCount(1, $sessions['node-d']->deferredReplies);
+        self::assertEquals([['node-c', $placed]], $mesh->outcomes);
+
+        $mesh->online = [self::SELF, 'node-b'];
+        $placement->noteNodeOnline('node-b', 1001.2);
+        self::assertEquals([['node-c', $placed], ['node-d', $placed]], $mesh->outcomes);
+        self::assertCount(0, $sessions['node-d']->deferredReplies);
+        $placement->noteNodeOnline('node-b', 1001.3);
+        $placement->tick(1001.6);
+        self::assertEquals([['node-c', $placed], ['node-d', $placed]], $mesh->outcomes);
+        self::assertSame([], $this->placeFrames($mesh));
+    }
+
+    /** @param bool $loseLeadership Whether the host departure is followed by the end of the term */
+    #[TestWith([false], 'the host returns')]
+    #[TestWith([true], 'the term ends before the outer handler returns')]
+    public function testDepartureDuringAnAnswerLeavesTheOuterHandlerWaiting(bool $loseLeadership): void
+    {
+        $mesh = $this->mesh();
+        $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']), failoverGraceMs: 500);
+        $placement->onBecameLeader(1000.0);
+        $request = new PeerPlacementRequestDTO('render', '9', 0);
+        $local = NodeIdentity::of(self::SELF, 'Leader', NodeRole::Master, []);
+        $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $session = new PeerNodeSession($server, 'node-d', 'current', 'start', static function (): void {});
+        $outer = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use ($mesh): void {
+            $mesh->outcomes[] = ['node-d', $outcome];
+        }, $session->deferredReplies);
+        $inner = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use ($mesh, $placement, $loseLeadership): void {
+            $mesh->outcomes[] = ['node-c', $outcome];
+            $mesh->online = [self::SELF];
+            $placement->noteNodeOffline('node-b', 1001.0);
+            if ($loseLeadership) {
+                $placement->onLostLeadership();
+            }
+        });
+        $mesh->whenPositioned = static function (string $nodeId, PeerPlaceAgentDTO $order) use ($mesh, $placement, $request, $inner): void {
+            $inner->handle(fn (PeerRequestReply $reply) => $placement->onPlacementRequest('node-c', $request, $reply));
+            $status = PeerAgentStatusDTO::started('render', '9', 1, $order->placementId, 0);
+            $mesh->completeRequest($order, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $status));
+        };
+        $outer->handle(fn (PeerRequestReply $reply) => $placement->onPlacementRequest('node-d', $request, $reply));
+        $orders = $this->placeFrames($mesh);
+        self::assertCount(1, $orders);
+
+        $placed = self::placedOutcome('node-b');
+        $expected = [['node-c', $placed]];
+        if ($loseLeadership) {
+            $expected[] = ['node-d', new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader)];
+            self::assertCount(0, $session->deferredReplies);
+        } else {
+            self::assertTrue($outer->isDeferredInSession());
+            self::assertCount(1, $session->deferredReplies);
+        }
+        self::assertEquals($expected, $mesh->outcomes);
+
+        $mesh->online = [self::SELF, 'node-b'];
+        $placement->noteNodeOnline('node-b', 1001.2);
+        if (!$loseLeadership) {
+            $expected[] = ['node-d', $placed];
+        }
+        $placement->tick(1001.6);
+        self::assertEquals($expected, $mesh->outcomes);
+        self::assertCount(0, $session->deferredReplies);
+        self::assertSame($orders, $this->placeFrames($mesh));
+    }
+
+    public function testLosingLeadershipFinishesRequestsWaitingForTheOfflineHost(): void
+    {
+        $mesh = $this->mesh();
+        $placement = $this->leaderWithReservation($mesh);
+        $mesh->online = [self::SELF];
+        $placement->noteNodeOffline('node-b', 1001.0);
+        $request = new PeerPlacementRequestDTO('render', '9', 0);
+        $mesh->receivePlacementRequest($placement, 'node-c', $request);
+        $mesh->receivePlacementRequest($placement, 'node-d', $request);
+        self::assertSame([], $mesh->outcomes);
+
+        $placement->onLostLeadership();
+        $refused = new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader);
+        $expected = [['node-c', $refused], ['node-d', $refused]];
+        self::assertEquals($expected, $mesh->outcomes);
+
+        $mesh->online = [self::SELF, 'node-b'];
+        $placement->noteNodeOnline('node-b', 1001.2);
+        FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
+        self::assertEquals($expected, $mesh->outcomes);
+        self::assertSame([], $this->placeFrames($mesh));
+    }
+
     /** @param int $history Earlier decisions whose observers release them before the last request finishes */
     #[TestWith([3])]
     #[TestWith([63])]
@@ -1621,6 +1926,30 @@ final class ClusterPlacementRequestTest extends TestCase
         $placement->tick(1000.0);
 
         return $placement;
+    }
+
+    /**
+     * Builds a leader without hosted accounting and seeds an existing reservation.
+     *
+     * @param FakePlacementMesh $mesh Mesh the coordinator sends through
+     * @param PlacementState $state Progress of the reservation on node-b
+     * @return ClusterPlacement Coordinator under test
+     */
+    private function leaderWithReservation(FakePlacementMesh $mesh, PlacementState $state = PlacementState::Started): ClusterPlacement
+    {
+        $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']), failoverGraceMs: 500);
+        $placement->onBecameLeader(1000.0);
+        $placement->registry()->put(new PlacementRecord('render', '9', 'node-b', $state));
+        return $placement;
+    }
+
+    /**
+     * @param string $nodeId Host named in the verdict
+     * @return PeerRequestOutcome Started answer in the tests' leadership term
+     */
+    private static function placedOutcome(string $nodeId): PeerRequestOutcome
+    {
+        return new PeerRequestOutcome(DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('render', '9', $nodeId)->withAuthorityTerm(0));
     }
 
     /**
