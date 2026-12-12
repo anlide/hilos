@@ -7,6 +7,10 @@ import { renderSite, siteOrigin } from '../../scripts/prerenderSite.js'
 const TEMPLATE =
   '<!doctype html><html><head><title>Shell</title></head><body><div id="app"></div></body></html>'
 
+function normalizeText(text: string | null | undefined): string {
+  return text?.replace(/\s+/g, ' ').trim() ?? ''
+}
+
 describe('siteOrigin', () => {
   it('defaults to localhost and removes a trailing slash from the build origin', () => {
     expect(siteOrigin({})).toBe('https://localhost')
@@ -23,13 +27,45 @@ describe('renderSite', () => {
     window.document.write(files['home.html'])
     const document = window.document
 
-    expect(document.querySelector('#app h1')?.textContent?.trim()).toBeTruthy()
+    expect(document.querySelectorAll('#app h1')).toHaveLength(1)
+    expect(normalizeText(document.querySelector('#app h1')?.textContent)).toBe(
+      'Hilos',
+    )
+    expect(
+      [...document.querySelectorAll('#app header > p')].map((paragraph) =>
+        normalizeText(paragraph.textContent),
+      ),
+    ).toEqual([
+      'A real-time PHP framework, built by an AI software factory.',
+      'Hilos keeps a PHP application running as a daemon: workers do its work, and agents look after the people, data and live pages it is made of. When something changes, every open screen that shows it is updated without a reload. In the browser, an SDK brings the same model to Vue, React and Angular.',
+      'Since July 2026 Hilos has been built by an AI software factory: one person sets the goals and accepts the result; agents write, review and test the code. Software Factory is the only supported way to build with Hilos. Manual development and standalone AI coding workflows are unsupported.',
+    ])
+    expect(
+      [...document.querySelectorAll('#app header + ul > li a')].map((link) => [
+        normalizeText(link.textContent),
+        link.getAttribute('href'),
+      ]),
+    ).toEqual([
+      ['The factory', '/factory'],
+      ['Demos', '/demos'],
+      ['Video', '/video'],
+      ['History', '/history'],
+    ])
+    const contacts = document.querySelector(
+      '#app section[aria-labelledby="home-contact-title"]',
+    )
+    expect(normalizeText(contacts?.querySelector('h2')?.textContent)).toBe(
+      'Contact the author',
+    )
+    expect(contacts?.querySelectorAll('a[href]').length).toBeGreaterThan(0)
     expect(document.querySelectorAll('#app article')).toHaveLength(0)
     expect(document.title).toBe('Real-time PHP framework · Hilos')
     const description = document
       .querySelector('meta[name="description"]')
       ?.getAttribute('content')
-    expect(description?.trim()).toBeTruthy()
+    expect(description).toBe(
+      'Hilos is a real-time PHP framework, built by an AI software factory. When something changes, every open screen that shows it is updated without a reload.',
+    )
     expect(
       document
         .querySelector('meta[property="og:type"]')
@@ -122,9 +158,6 @@ describe('renderSite', () => {
       expect(files[filename]).toContain('<div id="app"><')
     }
     expect(files['index.html']).toBeUndefined()
-    expect(document.querySelector('#app a[href="/history"]')).not.toBeNull()
-    expect(document.querySelector('#app a[href="/demos"]')).not.toBeNull()
-    expect(document.querySelector('#app a[href="/video"]')).not.toBeNull()
     expect(document.querySelector('#app video')).toBeNull()
     await window.happyDOM.close()
   })

@@ -19,7 +19,7 @@ root.
 
 | Address | Heading | What the page shows | Its text lives in |
 |---|---|---|---|
-| `/` | "Hilos" | The name, one line, two paragraphs and four links, a line each — The factory, Demos, Video, History; "Contact the author" at the bottom (not built yet: HIL-2519) | `frontend/src/views/Main/Main.vue` |
+| `/` | "Hilos" | The name, one line, two paragraphs and four links, a line each — The factory, Demos, Video, History; "Contact the author" at the bottom | `frontend/src/views/Main/Main.vue` |
 | `/factory` | "The factory" | How Hilos is built: the figures as of 7 December 2026, what makes it a factory, what it does not need, four practices, four vendors, self-observation | `frontend/src/views/Factory/Factory.vue` |
 | `/factory/pipeline` | "How a task travels" | How a task travels from the plan to merged code: who leads it, the plan, the estimate, the interview in three phases, the work, Verify, Ready and Done | `frontend/src/views/Factory/Pipeline.vue` |
 | `/factory/checks` | "Checks and acceptance" | How work is checked and accepted: guards, tests, the pass and the full run, the shared run, flaky tests, review, acceptance, learning from mistakes | `frontend/src/views/Factory/Checks.vue` |

@@ -129,7 +129,7 @@ export async function renderSite(
     true,
   )
   const description =
-    'Hilos is a real-time PHP framework that keeps connected applications in sync without page reloads.'
+    'Hilos is a real-time PHP framework, built by an AI software factory. When something changes, every open screen that shows it is updated without a reload.'
   const PREVIEW_IMAGE = '/hilos-preview-512.png'
   const metadata = [
     `<meta name="description" content="${escapeAttribute(description)}">`,
