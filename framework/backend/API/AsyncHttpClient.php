@@ -131,7 +131,7 @@ class AsyncHttpClient implements TickDrivenIo
      * @param string $method HTTP method
      * @param ?string $path Override path, or null to use default path
      * @param ?string $body Request body
-     * @param array<string, string> $headers Extra headers
+     * @param array<string, string> $headers Request headers, including an optional Host value for HTTP routing
      * @return $this
      */
     public function setRequestOptions(
@@ -492,9 +492,10 @@ class AsyncHttpClient implements TickDrivenIo
             $path = '/' . ltrim($path, '/');
         }
 
+        $authority = HttpHeaderHelper::get($this->requestHeaders, HttpConstants::HEADER_HOST) ?? $this->host;
         $lines = [
             $this->requestMethod . ' ' . $path . ' ' . HttpConstants::HTTP_VERSION,
-            HttpConstants::HEADER_HOST . ': ' . $this->host,
+            HttpConstants::HEADER_HOST . ': ' . $authority,
             HttpConstants::HEADER_CONNECTION . ': close',
         ];
 
@@ -503,7 +504,9 @@ class AsyncHttpClient implements TickDrivenIo
         }
 
         foreach ($this->requestHeaders as $name => $value) {
-            $lines[] = $name . ': ' . $value;
+            if (strcasecmp((string)$name, HttpConstants::HEADER_HOST) !== 0) {
+                $lines[] = $name . ': ' . $value;
+            }
         }
 
         $body = $this->requestBody;

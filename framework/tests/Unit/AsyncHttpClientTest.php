@@ -160,6 +160,23 @@ final class AsyncHttpClientTest extends TestCase
     }
 
     /**
+     * A header name made of digits is sent alongside the default Host, even on a nonstandard port.
+     */
+    public function testSendsNumericHeaderNameWithDefaultHost(): void
+    {
+        $client = new ScriptedCryptoAsyncHttpClient('127.0.0.1', 8443, '/user', true);
+        $client->cryptoOutcomes = [true];
+        $client->setRequestOptions(headers: ['123' => 'example']);
+
+        $client->startNewRequest(microtime(true) * 1000);
+        $request = $this->servePairResponseUntilFinished($client, $this->response(200, 'granted'));
+
+        $headers = $this->headerLines($request);
+        $this->assertContains('123: example', $headers);
+        $this->assertContains(HttpConstants::HEADER_HOST . ': 127.0.0.1', $headers);
+    }
+
+    /**
      * A certificate whose name does not match the verified peer name is refused.
      */
     public function testTlsHandshakeRejectsCertificateNameMismatch(): void

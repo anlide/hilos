@@ -6,6 +6,7 @@ namespace Hilos\LLM;
 
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\LLM\Exception\LLMConfigurationException;
+use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
 use Hilos\LLM\Routing\LlmProfile;
@@ -26,18 +27,15 @@ class ClientFactory
      * Create an async chat client from a resolved LLM profile.
      *
      * @param LlmProfile $profile Resolved LLM profile
-     * @return AsyncChatLLMInterface AsyncOllamaChatProvider (ollama) or AsyncOpenAIChatProvider (openai-chat)
-     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
-     *   protocol has no client yet (claude-messages)
+     * @return AsyncChatLLMInterface AsyncOllamaChatProvider, AsyncOpenAIChatProvider, or AsyncClaudeMessagesChatProvider
+     * @throws LLMConfigurationException When a remote profile has no API key or the Claude base URL is invalid
      */
     public static function createChatClientForProfile(LlmProfile $profile): AsyncChatLLMInterface
     {
         return match ($profile->provider->protocol()) {
             LlmProtocol::OLLAMA => new AsyncOllamaChatProvider($profile->url, $profile->model),
             LlmProtocol::OPENAI_CHAT => self::openAiChatClient($profile),
-            LlmProtocol::CLAUDE_MESSAGES => throw new LLMConfigurationException(
-                "LLM profile '{$profile->key}' uses the claude-messages protocol, which has no client yet",
-            ),
+            LlmProtocol::CLAUDE_MESSAGES => new AsyncClaudeMessagesChatProvider($profile->url, $profile->apiKey, $profile->model),
         };
     }
 

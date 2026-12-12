@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\LLM;
 
 use Hilos\LLM\ClientFactory;
 use Hilos\LLM\Exception\LLMConfigurationException;
+use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
 use Hilos\LLM\Routing\LlmProfile;
@@ -14,13 +15,10 @@ use Hilos\LLM\Routing\LlmRouter;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Tests that an external profile without an API key is refused rather than signed with nothing.
+ * Tests client selection by protocol and API key requirements for manually built profiles.
  *
- * {@see LlmRouter::resolveBase()} already holds this invariant for profiles it
- * assembles itself; the factory holds it for every other route into the provider, so a profile
- * built by a project override cannot reach the API as an `Authorization: Bearer ` header
- * (HIL-544). The client follows the provider's protocol: openai shares the OpenAI chat client
- * with external, and claude has no client yet (HIL-332).
+ * {@see LlmRouter::resolveBase()} validates keys on profiles it assembles. Profiles
+ * built by project overrides also need key validation during client construction.
  */
 final class ClientFactoryTest extends TestCase
 {
@@ -50,12 +48,27 @@ final class ClientFactoryTest extends TestCase
         self::assertInstanceOf(AsyncOpenAIChatProvider::class, $client);
     }
 
-    public function testAClaudeProfileWithAKeyIsRefusedForHavingNoClientYet(): void
+    public function testAClaudeProfileBuildsTheClaudeMessagesChatClient(): void
+    {
+        $client = ClientFactory::createChatClientForProfile($this->profile(LlmProvider::CLAUDE, 'sk-claude'));
+
+        self::assertInstanceOf(AsyncClaudeMessagesChatProvider::class, $client);
+    }
+
+    public function testAClaudeProfileWithNoApiKeyIsRefused(): void
     {
         $this->expectException(LLMConfigurationException::class);
-        $this->expectExceptionMessage("LLM profile 'default' uses the claude-messages protocol, which has no client yet");
+        $this->expectExceptionMessage('An API key is required for Claude Messages');
 
-        ClientFactory::createChatClientForProfile($this->profile(LlmProvider::CLAUDE, 'sk-claude'));
+        ClientFactory::createChatClientForProfile($this->profile(LlmProvider::CLAUDE, null));
+    }
+
+    public function testAClaudeProfileWithAnEmptyApiKeyIsRefused(): void
+    {
+        $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage('An API key is required for Claude Messages');
+
+        ClientFactory::createChatClientForProfile($this->profile(LlmProvider::CLAUDE, ''));
     }
 
     /**
@@ -65,6 +78,6 @@ final class ClientFactoryTest extends TestCase
      */
     private function profile(LlmProvider $provider, ?string $apiKey): LlmProfile
     {
-        return new LlmProfile('default', $provider, 'http://llm.example.com', 'qwen2.5:3b', $apiKey, 5.0);
+        return new LlmProfile('default', $provider, 'https://llm.example.com', 'qwen2.5:3b', $apiKey, 5.0);
     }
 }

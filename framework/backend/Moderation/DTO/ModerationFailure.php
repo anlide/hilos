@@ -9,6 +9,7 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\LLM\Constants\LLMApiConstants;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\Routing\LlmProfile;
+use Hilos\LLM\Routing\LlmProvider;
 use Hilos\Moderation\ModerationFailureLog;
 use Throwable;
 
@@ -50,6 +51,7 @@ final readonly class ModerationFailure
 
     private const string EVENT_NAME = 'moderation_check_failure';
     private const string DEADLINE_REASON = 'deadline_exceeded';
+    private const string CLAUDE_MALFORMED_ANSWER_REASON = 'Claude Messages returned an invalid moderation verdict';
     private const string REDACTED = '[redacted]';
     private const string HASH_ALGORITHM = 'sha256';
     private const string UTF8_ENCODING = 'UTF-8';
@@ -69,7 +71,7 @@ final readonly class ModerationFailure
      * @param ?string $errorClass Failure type
      * @param ?string $causeClass Innermost previous failure type
      * @param ?int $httpStatus Structured HTTP status, when present
-     * @param ?string $raw Bounded parser input, only for malformed answers
+     * @param ?string $raw Bounded parser input, when retained for a malformed answer
      * @param bool $rawTruncated Whether the redacted parser input exceeded its byte budget
      * @param string $groupKey Digest of the full grouping identity, without variable messages or request ids
      */
@@ -94,6 +96,7 @@ final readonly class ModerationFailure
     /**
      * Copies only diagnostic scalars; neither the exception nor the profile survives the call.
      * A null failure denotes the moderator's own in-flight deadline.
+     * A malformed Claude verdict keeps only a fixed reason and error metadata.
      *
      * @param string $outcome One of MALFORMED_ANSWER, MODEL_FAILURE or CHECK_UNAVAILABLE
      * @param string $stage One of the STAGE_* constants
@@ -144,7 +147,9 @@ final readonly class ModerationFailure
         $provider = $profile?->provider->value;
         $model = $profile?->model;
         $secret = $profile?->apiKey;
-        $redactedRaw = $outcome === self::MALFORMED_ANSWER ? self::redact($raw, $secret) : null;
+        $isMalformedClaudeAnswer = $outcome === self::MALFORMED_ANSWER && $profile?->provider === LlmProvider::CLAUDE;
+        $reason = $isMalformedClaudeAnswer ? self::CLAUDE_MALFORMED_ANSWER_REASON : self::safeReason($failure);
+        $redactedRaw = $outcome === self::MALFORMED_ANSWER && !$isMalformedClaudeAnswer ? self::redact($raw, $secret) : null;
         $rawPrefix = $redactedRaw === null
             ? null
             : self::substituteInvalidUtf8(substr($redactedRaw, 0, ModerationFailureLog::RAW_MAX_BYTES));
@@ -157,7 +162,7 @@ final readonly class ModerationFailure
             $profileKey === null ? null : self::clip($profileKey, self::IDENTIFIER_MAX_BYTES),
             $provider,
             $model === null ? null : self::clip($model, self::IDENTIFIER_MAX_BYTES),
-            self::clip(self::redact(self::safeReason($failure), $secret), ModerationFailureLog::REASON_MAX_BYTES),
+            self::clip(self::redact($reason, $secret), ModerationFailureLog::REASON_MAX_BYTES),
             $errorClass,
             $causeClass,
             $httpStatus,

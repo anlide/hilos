@@ -151,8 +151,8 @@ class LlmRouter
      *
      * @param string $profileKey Profile key, e.g. 'default'
      * @return AsyncChatLLMInterface Async chat client configured for the profile
-     * @throws LLMConfigurationException When the profile cannot be resolved, or its protocol has no
-     *   client yet (claude-messages)
+     * @throws LLMConfigurationException When the profile cannot be resolved, a remote API key is missing,
+     *   or the Claude base URL is invalid
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting

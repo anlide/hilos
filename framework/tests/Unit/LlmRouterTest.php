@@ -11,9 +11,10 @@ use Hilos\Database\Context\DbContext;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\LLM\Exception\LLMConfigurationException;
+use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
-use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
 use Hilos\LLM\Routing\LlmProfileOverrideSource;
@@ -151,15 +152,12 @@ final class LlmRouterTest extends TestCase
         self::assertInstanceOf(AsyncOpenAIChatProvider::class, new LlmRouter()->chatClientFor('default'));
     }
 
-    public function testChatClientForClaudeIsAConfigurationErrorUntilItHasAClient(): void
+    public function testChatClientForClaudeBuildsClaudeMessagesProvider(): void
     {
         putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_CLAUDE);
         putenv('LLM_CLAUDE_API_KEY=' . self::CLAUDE_API_KEY);
 
-        $this->expectException(LLMConfigurationException::class);
-        $this->expectExceptionMessage("LLM profile 'default' uses the claude-messages protocol, which has no client yet");
-
-        new LlmRouter()->chatClientFor('default');
+        self::assertInstanceOf(AsyncClaudeMessagesChatProvider::class, new LlmRouter()->chatClientFor('default'));
     }
 
     public function testOpenAiWithoutItsOwnKeyIsRefusedByItsVariableAndDoesNotTakeTheExternalKey(): void
@@ -172,6 +170,18 @@ final class LlmRouterTest extends TestCase
         $this->expectExceptionMessage("LLM profile 'default' selects provider 'openai', but LLM_OPENAI_API_KEY is empty");
 
         new LlmRouter()->resolve('default');
+    }
+
+    public function testChatClientForClaudeRequiresItsOwnApiKey(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_CLAUDE);
+        putenv('LLM_EXTERNAL_API_KEY=' . self::API_KEY);
+        putenv('LLM_CLAUDE_API_KEY');
+
+        $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage("LLM profile 'default' selects provider 'claude', but LLM_CLAUDE_API_KEY is empty");
+
+        new LlmRouter()->chatClientFor('default');
     }
 
     public function testTwoRolesOnTwoProvidersFromEnvEachGetTheirOwnAddressProtocolAndKey(): void

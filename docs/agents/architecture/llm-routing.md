@@ -97,7 +97,7 @@ determines the protocol, the address and the API key variable, as
 [§2](#2-resolution-env-defaults-settings-override) lays out. A role takes any of
 the four from its `HILOS_MODERATION_*_PROVIDER` env variable. A saved role
 setting wins over env, and Settings saves only `local` and `external` today;
-choosing `openai` or `claude` there comes later
+choosing `openai` or `claude` in the browser settings comes later
 (not in the code yet — HIL-2538).
 
 ### 2. Resolution: env defaults, settings override
@@ -185,19 +185,21 @@ protocol carries images in its own format.
 - Named OpenAI uses the OpenAI address and its own key. A separately named
   OpenAI-compatible service uses its configured base URL and its own key.
   Both speak `openai-chat` and share that client for text and images.
-- Named Claude uses the Claude address with the Messages protocol for text and
-  images (not in the code yet — HIL-2533).
+- Named Claude uses its own key and the Anthropic Messages protocol for text
+  and images. The client posts Messages JSON to `/v1/messages` with
+  `x-api-key` and `anthropic-version: 2026-10-21`; system instructions go in the
+  top-level `system` field, while user and assistant content stays in
+  `messages`. Text and base64 images use Messages content blocks. The default
+  `max_tokens` is 1024, and the request does not send `temperature`.
 
-The Ollama and OpenAI-compatible clients implement
+The Ollama, OpenAI-compatible, and Claude Messages clients implement
 `Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface`. Its
 `consumeResultWithUsage()` returns a `Hilos\LLM\DTO\ChatGenerateResult` with
 trimmed `text` and independent `inputTokens` and `outputTokens` counts. A
 reported `0` is a known count. Each missing or invalid count is `null`, even
 when the other count is available. Both consumption methods take the same
-ready response from the buffer, so choose one per generation.
-
-Claude Messages will supply the same result using the counts available in its
-response (not in the code yet — HIL-2533).
+ready response from the buffer, so choose one per generation. Claude takes
+both counts from its response usage object independently.
 
 Use these methods on the framework's `LlmRouter` class.
 
@@ -226,12 +228,18 @@ if ($client->hasResult()) {
 ```
 
 The factory picks the client by the protocol of the profile's provider:
-`ollama` (`local`) builds `AsyncOllamaChatProvider`, and `openai-chat`
-(`external`, `openai`) builds `AsyncOpenAIChatProvider`. A `claude` profile
-resolves, but building its client raises `LLMConfigurationException`:
-`LLM profile '<key>' uses the claude-messages protocol, which has no client yet`.
-The Claude Messages client takes the place of this refusal
-(not in the code yet — HIL-2533).
+`ollama` (`local`) builds `AsyncOllamaChatProvider`, `openai-chat`
+(`external`, `openai`) builds `AsyncOpenAIChatProvider`, and `claude-messages`
+(`claude`) builds `AsyncClaudeMessagesChatProvider`. A Claude response that is
+not a completed message, contains no text, or is a provider refusal raises
+`LLMResponseException`; HTTP, TLS, and timeout failures raise
+`LLMRequestException`. The client does not expose a partial generation as a
+result.
+
+For moderation, transport or provider failures and malformed model verdicts
+become `service_unavailable`. A normal `allow: false` response with an allowed
+content reason remains a moderation decision; a Claude provider refusal is an
+availability failure, not a content verdict.
 
 In the built-in catalog, `LLM_CHAT_PROVIDER` selects the env provider for
 `default`. `HILOS_MODERATION_TEXT_PROVIDER` selects it for

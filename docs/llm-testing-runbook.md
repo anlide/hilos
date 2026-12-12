@@ -280,7 +280,7 @@ catch people out:
   figure with an empty log means storage is off for that project, not that the
   request went somewhere else.
 
-## 4. External provider — Anthropic
+## 4. OpenAI-compatible mode for Anthropic
 
 Anthropic is reachable through its OpenAI-compatibility endpoint, so the same
 client can drive it. Confirm the endpoint answers before touching the demo —
@@ -305,16 +305,18 @@ account has no access to the compatibility endpoint — use OpenAI or an
 OpenAI-compatible gateway instead.
 
 > The roles can point at different providers at the same time, because each
-> remote provider reads its own variables: `openai` takes `LLM_OPENAI_API_KEY`,
-> `external` takes `LLM_EXTERNAL_URL` and `LLM_EXTERNAL_API_KEY`, and `claude`
-> takes `LLM_CLAUDE_API_KEY`. The compatibility endpoint above is reached as
-> `external`; the `claude` provider speaks the Anthropic Messages protocol, and a
-> role on it fails until that client lands (not in the code yet — HIL-2533).
-> Settings saves only `local` and `external` for a role, with more names to come
-> (not in the code yet — HIL-2538). Select `openai` or `claude` with
-> `HILOS_MODERATION_TEXT_PROVIDER` / `HILOS_MODERATION_IMAGE_PROVIDER` in `.env`,
-> recreate the container, and set the role's model to one that provider serves. A
-> saved `moderation.*.provider` row wins over env.
+> remote providers read their own variables: `openai` takes
+> `LLM_OPENAI_API_KEY`, `external` takes `LLM_EXTERNAL_URL` and
+> `LLM_EXTERNAL_API_KEY`, and `claude` takes `LLM_CLAUDE_API_KEY`. The
+> compatibility endpoint above is reached through `external`. The standard
+> `claude` provider uses Anthropic Messages and the Claude API address; on a
+> stand, `LLM_PROVIDER_ENDPOINT_URL` routes it through the resident's
+> `/claude` endpoint, with `/v1/messages` added by the client. Select `openai`
+> or `claude` with `HILOS_MODERATION_TEXT_PROVIDER` /
+> `HILOS_MODERATION_IMAGE_PROVIDER` in `.env`, recreate the container, and set
+> the role's model to one that provider serves. Settings still save only
+> `local` and `external` for a role (more names to come — HIL-2538), so use env
+> for `openai` or `claude`. A saved `moderation.*.provider` row wins over env.
 
 ## 5. Profile photo and own name — the framework moderator
 

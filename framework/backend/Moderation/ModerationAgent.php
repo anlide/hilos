@@ -277,8 +277,7 @@ class ModerationAgent extends AbstractHilosAgent
      *
      * @param LlmProfile $profile Effective profile of the next check
      * @return AsyncChatLLMInterface Async client of the profile
-     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
-     *   protocol has no client yet (claude-messages)
+     * @throws LLMConfigurationException When a remote profile has no API key or the Claude base URL is invalid
      */
     protected function createChatClient(LlmProfile $profile): AsyncChatLLMInterface
     {
@@ -745,8 +744,7 @@ class ModerationAgent extends AbstractHilosAgent
      *
      * @param LlmProfile $profile Effective profile of the next check
      * @return AsyncChatLLMInterface Client for the next check
-     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
-     *   protocol has no client yet (claude-messages)
+     * @throws LLMConfigurationException When a remote profile has no API key or the Claude base URL is invalid
      */
     private function clientOf(LlmProfile $profile): AsyncChatLLMInterface
     {

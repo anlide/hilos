@@ -37,9 +37,8 @@ abstract class AbstractLlmChatAgent extends AbstractAgent
     /**
      * Resolves the agent's profile and builds its chat client.
      *
-     * @throws LLMConfigurationException When the profile cannot be resolved, its remote provider has
-     *                                   no API key, or its protocol has no client yet
-     *                                   (claude-messages)
+     * @throws LLMConfigurationException When the profile cannot be resolved, a remote API key is missing,
+     *                                   or the Claude base URL is invalid
      * @throws EnvException When an env variable the profile names is missing, outside the
      *                      catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting
@@ -84,8 +83,7 @@ abstract class AbstractLlmChatAgent extends AbstractAgent
      * Overridable so an agent can inject a test double (e.g. moderation tests).
      *
      * @return AsyncChatLLMInterface Async chat client for the profile
-     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
-     *                                   protocol has no client yet (claude-messages)
+     * @throws LLMConfigurationException When a remote profile has no API key or the Claude base URL is invalid
      */
     protected function createChatClient(): AsyncChatLLMInterface
     {

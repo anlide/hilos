@@ -378,10 +378,12 @@ check. Search by substring for `Moderation check failure` or
 `check_unavailable` at `prepare`, with the requested profile and the reason.
 See [reading a node log](logs.md#reading-and-following-one-file-through-its-owner-hil-757-hil-389).
 
-A provider error also results in `service_unavailable`. The failure record's
-stage and reason distinguish an error after dispatch from the missing-key
-refusal during profile resolution. A model reply that denies the content is a
-moderation verdict with a content reason.
+A provider error also results in `service_unavailable`. For Claude Messages,
+that includes a provider refusal or an incomplete/invalid response; the failure
+record's stage and reason distinguish an error after dispatch from the
+missing-key refusal during profile resolution. A normal model reply with
+`allow: false` and an allowed content reason is a moderation verdict, not a
+provider failure.
 
 For a dispatched call, open Logs Viewer on the node that made the call and
 search by substring using the profile, provider or model. The node log has

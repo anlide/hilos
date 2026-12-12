@@ -805,7 +805,7 @@ The eight directions, and where each stands. This table is also the epic's map:
 | OAuth — `framework/backend/Auth/OAuth/HttpOAuthProvider.php` | the emulator, `/oauth/<profile>`; the three demos sign in through it | — | closed (HIL-923, HIL-924) |
 | Code delivery — `framework/backend/Auth/Verification/LogVerificationDeliverer.php` | writes the code to the log, sunset | delivery through the stand | no leaf yet; leaves with whatever touches it |
 | Local model — `framework/backend/LLM/Local/Chat/AsyncOllamaChatProvider.php` | the stand gateway, `/model`; chat moderation asks it | — | closed (HIL-925 the channel, HIL-927 moderation) |
-| External model — `framework/backend/LLM/External/Chat/AsyncOpenAIChatProvider.php` | the resident stands in the stand gateway, `/external-model` ([OpenAI-compatible and Claude Messages emulation](#the-external-model-resident)); no demo profile calls it yet — HIL-332, HIL-2532 and HIL-2533 bring them to it | — | closed (HIL-263) |
+| External model — `framework/backend/LLM/External/Chat/AsyncOpenAIChatProvider.php` | the resident stands in the stand gateway, `/external-model` ([OpenAI-compatible and Claude Messages emulation](#the-external-model-resident)); demos reach it only when configured with a resident-routed profile, and the Claude integration exercises the handler on a socket pair | — | closed (HIL-263) |
 | Web Push — `framework/backend/Push/WebPushRequestFactory.php`, `Push/Delivery/PushEndpointSend.php` | nothing | does not settle by address substitution | a separate interview of HIL-918, [below](#what-the-house-cannot-house-yet) |
 
 An emulator proves the route, not the provider behind it; what only a real

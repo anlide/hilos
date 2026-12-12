@@ -5,10 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Closure;
+use GdImage;
 use Generator;
+use Hilos\API\AsyncHttpClient;
+use Hilos\API\Router\HttpRouter;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\HttpConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -61,10 +65,14 @@ use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\DTO\MessageImage;
 use Hilos\LLM\Exception\LLMException;
+use Hilos\LLM\Exception\LLMRequestException;
+use Hilos\LLM\Exception\LLMResponseException;
+use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
 use Hilos\Log\AgentLogStream;
+use Hilos\Moderation\DTO\ModerationFailure;
 use Hilos\Moderation\DTO\ModerationVerdictSignalData;
 use Hilos\Moderation\ModerationAgent;
 use Hilos\Moderation\ModerationInput;
@@ -88,11 +96,15 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosModerationCheck;
 use Hilos\Runtime\View\Item\HilosUpload;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
+use Hilos\StandGateway\ExternalModelRoutes;
+use Hilos\StandGateway\GatewayRoutes;
+use Hilos\StandGateway\StandGatewayHttpClient;
 use Hilos\Testing\IntegrationTest;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use Hilos\Utils\LogLevel;
+use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 use Throwable;
@@ -296,9 +308,9 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
  * Real: the rules table and its writer's claim, the settings table read through the ordinary
  * accessor, the LLM router with the framework's settings override, the people table, the queue
  * opened through its own actions under its initiator's set, a complete upload whose file the
- * moderator reads off disk, and the signal router the verdict is queued on. Doubled: the provider
- * alone, through the agent's own seam {@see ModerationAgent::createChatClient()} - the async client
- * the case answers by hand, which is the boundary the moderator pumps on every tick.
+ * moderator reads off disk, and the signal router the verdict is queued on. Cases answer a scripted
+ * client through the agent's client seam or use the real Claude client against the stand resident
+ * over a socket pair.
  *
  * The moderator runs under its own agent id and holds no claim, so any write of its own would be
  * refused. The rollback scope holds the queue's announcements for a commit that never comes, so
@@ -319,6 +331,9 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     private const string SAVED_URL = 'http://moderation.test:11434';
     private const float SAVED_TIMEOUT_SEC = 7.5;
     private const string EXTERNAL_KEY = 'moderation-test-key';
+    private const string CLAUDE_KEY = 'moderation-claude-test-key';
+    private const string RESIDENT_HOST = 'stand-gateway.test';
+    private const string RESIDENT_PATH = '/external-model';
 
     private ModerationAgentIntegrationAgent $agent;
 
@@ -525,6 +540,112 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         $this->assertVerdict($checked, true, ModerationReason::OK);
         self::assertCount(1, $this->diagnostics($this->agent->getId(), true));
         self::assertSame([], $this->diagnostics($this->agent->getId()));
+    }
+
+    /** @return iterable<string, array{ModerationAgentIntegrationRole, array<string, string|int>, bool, string}> Claude verdict cases */
+    public static function claudeVerdicts(): iterable
+    {
+        $roles = iterator_to_array(self::roles());
+        $text = $roles['text'][0];
+        yield 'text allowed' => [$text, ['response' => self::ALLOWED], true, ModerationReason::OK];
+        yield 'generic photo denied' => [$roles['image copy'][0], ['response' => '{"allow":false,"reason":"nudity"}'], false, 'nudity'];
+        yield 'undeclared verdict reason' => [
+            $text, ['response' => '{"allow":false,"reason":"possibly-spam"}'], false, ModerationReason::SERVICE_UNAVAILABLE,
+        ];
+        yield 'provider refusal' => [
+            $text, ['response' => self::ALLOWED, 'stopReason' => 'refusal'], false, ModerationReason::SERVICE_UNAVAILABLE,
+        ];
+        yield 'provider rate limit' => [$text, ['status' => 429], false, ModerationReason::SERVICE_UNAVAILABLE];
+    }
+
+    /**
+     * @param ModerationAgentIntegrationRole $role Kind and profile to exercise
+     * @param array<string, string|int> $dictation Answer or error for the external model resident
+     * @param bool $allow Whether the verdict permits the content
+     * @param string $reason Expected moderation reason
+     */
+    #[DataProvider('claudeVerdicts')]
+    public function testClaudeMessagesProduceTheModerationVerdict(
+        ModerationAgentIntegrationRole $role,
+        array $dictation,
+        bool $allow,
+        string $reason,
+    ): void {
+        $model = 'claude-moderation-' . $role->profileKey;
+        $provider = $role->profileKey === ModerationLlmConstants::PROFILE_IMAGE
+            ? EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER
+            : EnvConstants::HILOS_MODERATION_TEXT_PROVIDER;
+        $environment = [
+            EnvConstants::LLM_PROVIDER_ENDPOINT_URL->name => 'https://' . self::RESIDENT_HOST . self::RESIDENT_PATH,
+            EnvConstants::LLM_CLAUDE_API_KEY->name => self::CLAUDE_KEY,
+            $provider->name => LLMConstants::PROVIDER_CLAUDE,
+        ];
+        $previous = [];
+        $this->agent->useClaudeResident = true;
+        $status = $dictation['status'] ?? null;
+
+        self::forgetResidentKey();
+        try {
+            foreach ($environment as $name => $value) {
+                $previous[$name] = getenv($name);
+                putenv("{$name}={$value}");
+            }
+            $this->save($role->modelKey, $model);
+
+            $route = $status === null ? '/test/answer' : '/test/error';
+            $reply = self::residentRequest(HttpConstants::METHOD_POST, $route, ['key' => self::PERSON_NAME] + $dictation);
+            self::assertSame(['ok' => true], $reply);
+            $check = $this->openCheck($role);
+            $this->tick(); // Start the check and open the socket.
+            $this->tick(); // Connect.
+            $this->tick(); // Complete TLS.
+            $this->tick(); // Send the request and let the resident answer.
+            $this->tick(); // Consume the reply and emit the verdict.
+
+            $hashes = $role->kind === ModerationAgentIntegrationKinds::PICTURE ? [self::expectedJpegHash()] : [];
+            self::assertSame([[
+                'ordinal' => 1,
+                'key' => self::PERSON_NAME,
+                'destination' => 'claude',
+                'protocol' => 'messages',
+                'model' => $model,
+                'credential' => substr(hash('sha256', self::CLAUDE_KEY), 0, 8),
+                'imageHashes' => $hashes,
+            ]], self::residentRequest(HttpConstants::METHOD_GET, '/test/requests?key=' . rawurlencode(self::PERSON_NAME)));
+            $this->assertVerdict($check, $allow, $reason);
+
+            if ($status !== null || isset($dictation['stopReason'])) {
+                $entries = $this->diagnostics($this->agent->getId(), true);
+                self::assertCount(1, $entries);
+                self::assertSame(ModerationFailure::MODEL_FAILURE, $entries[0][ModerationFailure::outcome]);
+                self::assertSame($check->requestId, $entries[0][ModerationFailure::requestId]);
+                self::assertSame($status, $entries[0][ModerationFailure::httpStatus]);
+                self::assertSame(
+                    $status === null ? LLMResponseException::class : LLMRequestException::class,
+                    $entries[0][ModerationFailure::errorClass],
+                );
+            } elseif ($reason === ModerationReason::SERVICE_UNAVAILABLE) {
+                $entries = $this->diagnostics($this->agent->getId());
+                self::assertCount(1, $entries);
+                self::assertSame(ModerationFailure::MALFORMED_ANSWER, $entries[0][ModerationFailure::outcome]);
+                self::assertSame(ModerationFailure::STAGE_PARSE, $entries[0][ModerationFailure::stage]);
+                self::assertSame($check->requestId, $entries[0][ModerationFailure::requestId]);
+                self::assertSame($role->profileKey, $entries[0][ModerationFailure::profile]);
+                self::assertSame(LlmProvider::CLAUDE->value, $entries[0][ModerationFailure::provider]);
+                self::assertSame($model, $entries[0][ModerationFailure::model]);
+                self::assertSame(ValidationException::class, $entries[0][ModerationFailure::errorClass]);
+                self::assertSame('Claude Messages returned an invalid moderation verdict', $entries[0][ModerationFailure::reason]);
+                self::assertNull($entries[0][ModerationFailure::raw]);
+                self::assertFalse($entries[0][ModerationFailure::rawTruncated]);
+                self::assertStringNotContainsString(self::CLAUDE_KEY, json_encode($entries[0], JSON_THROW_ON_ERROR));
+                self::assertSame([], $this->diagnostics($this->agent->getId(), true));
+            }
+        } finally {
+            foreach ($previous as $name => $value) {
+                putenv($value === false ? $name : "{$name}={$value}");
+            }
+            self::forgetResidentKey();
+        }
     }
 
     #[DataProvider('roles')]
@@ -1065,12 +1186,65 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     /** @return string A real landscape PNG larger than the requested copy */
     private static function png(): string
     {
-        $image = imagecreatetruecolor(1024, 512);
-        imagefill($image, 0, 0, imagecolorallocate($image, 40, 120, 200));
         ob_start();
-        imagepng($image);
+        imagepng(self::landscape(1024, 512));
 
         return ob_get_clean();
+    }
+
+    /** @return string SHA-256 of the fixture rendered as a 512 by 256 JPEG */
+    private static function expectedJpegHash(): string
+    {
+        ob_start();
+        imagejpeg(self::landscape(512, 256), quality: 85);
+
+        return hash('sha256', ob_get_clean());
+    }
+
+    /**
+     * @param int $width Fixture width in pixels
+     * @param int $height Fixture height in pixels
+     * @return GdImage The same solid-color landscape at either size
+     */
+    private static function landscape(int $width, int $height): GdImage
+    {
+        $image = imagecreatetruecolor($width, $height);
+        imagefill($image, 0, 0, imagecolorallocate($image, 40, 120, 200));
+
+        return $image;
+    }
+
+    /** Removes the dictations and observations for this fixture's key. */
+    private static function forgetResidentKey(): void
+    {
+        self::assertSame(['ok' => true], self::residentRequest(HttpConstants::METHOD_POST, '/test/forget', ['key' => self::PERSON_NAME]));
+    }
+
+    /**
+     * @param string $method HTTP method of a resident control request
+     * @param string $path Control route with its optional query
+     * @param array<string, string|int> $fields Optional JSON request fields
+     * @return array Decoded control reply
+     */
+    private static function residentRequest(string $method, string $path, array $fields = []): array
+    {
+        foreach (['InvalidBehaviorException', 'Behavior', 'Store', 'GatewayResident', 'StandGatewayHttpClient', 'StandGatewayTlsServer',
+            'GatewayRoutes', 'InvalidExternalModelAnswerException', 'ExternalModelRoutes'] as $class) {
+            require_once dirname(__DIR__, 2) . '/docker/stand-gateway/src/' . $class . '.php';
+        }
+        $http = new ModerationAgentIntegrationResidentHttpClient(self::RESIDENT_HOST, 443, self::RESIDENT_PATH . $path, useTls: true);
+        $http->setRequestOptions(
+            $method,
+            null,
+            $fields === [] ? null : json_encode($fields, JSON_THROW_ON_ERROR),
+            [HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON],
+        );
+        $http->startNewRequest(0.0);
+        for ($step = 0; $step < 4; $step++) {
+            $http->tick(0.0);
+        }
+
+        return json_decode($http->consumeResult()->body, true, flags: JSON_THROW_ON_ERROR);
     }
 
     /**
@@ -1469,19 +1643,98 @@ final class ModerationAgentIntegrationFsContext extends FsContext
  */
 final class ModerationAgentIntegrationAgent extends ModerationAgent
 {
+    public bool $useClaudeResident = false;
+
     /** @var list<ModerationAgentIntegrationModel> Clients built, in order */
     public array $clients = [];
 
     /**
      * @param LlmProfile $profile Effective profile the moderator resolved for the next check
-     * @return AsyncChatLLMInterface A client the case answers, remembering the profile it was built from
+     * @return AsyncChatLLMInterface A scripted client or the factory's Claude client on a socket pair
      */
     protected function createChatClient(LlmProfile $profile): AsyncChatLLMInterface
     {
+        if ($this->useClaudeResident) {
+            $client = parent::createChatClient($profile);
+            Assert::assertInstanceOf(AsyncClaudeMessagesChatProvider::class, $client);
+            $transport = new ReflectionProperty(AsyncClaudeMessagesChatProvider::class, 'httpClient');
+            $http = $transport->getValue($client);
+            $transport->setValue($client, new ModerationAgentIntegrationResidentHttpClient(
+                new ReflectionProperty(AsyncHttpClient::class, 'host')->getValue($http),
+                new ReflectionProperty(AsyncHttpClient::class, 'port')->getValue($http),
+                new ReflectionProperty(AsyncHttpClient::class, 'defaultPath')->getValue($http),
+                new ReflectionProperty(AsyncHttpClient::class, 'useTls')->getValue($http),
+            ));
+
+            return $client;
+        }
         $client = new ModerationAgentIntegrationModel($profile);
         $this->clients[] = $client;
 
         return $client;
+    }
+}
+
+/** Pairs the real async HTTP state machine with one plain socket of the stand gateway. */
+final class ModerationAgentIntegrationResidentHttpClient extends AsyncHttpClient
+{
+    private const float NOW_MS = 10000.0;
+
+    private ?StandGatewayHttpClient $gateway = null;
+
+    /** @param float $currentTimeMs Caller time, replaced by the fixed transport clock */
+    public function startNewRequest(float $currentTimeMs): void
+    {
+        parent::startNewRequest(self::NOW_MS);
+    }
+
+    /** @param float $currentTimeMs Caller time, replaced by the fixed transport clock */
+    public function tick(float $currentTimeMs): void
+    {
+        parent::tick(self::NOW_MS);
+        if ($this->gateway !== null) {
+            $this->gateway->read();
+            $this->gateway->write();
+            if ($this->gateway->shouldClose()) {
+                $this->gateway->close();
+                $this->gateway = null;
+            }
+        }
+    }
+
+    /** Releases both ends if the case fails before the response drains. */
+    public function __destruct()
+    {
+        $this->gateway?->close();
+        parent::__destruct();
+    }
+
+    /** @return resource Non-blocking client socket connected to the resident */
+    protected function establishSocket()
+    {
+        $this->gateway?->close();
+        $pair = [];
+        Assert::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        $client = socket_export_stream($pair[0]);
+        Assert::assertIsResource($client);
+        Assert::assertTrue(stream_set_blocking($client, false));
+        Assert::assertTrue(socket_set_nonblock($pair[1]));
+
+        $this->gateway = new StandGatewayHttpClient($pair[1]);
+        $router = new HttpRouter();
+        $this->gateway->setRouter($router);
+        new ExternalModelRoutes()->register(new GatewayRoutes($router, $this->gateway));
+
+        return $client;
+    }
+
+    /**
+     * @param ?string $warning TLS warning output
+     * @return bool Successful handshake on the local pair
+     */
+    protected function enableCrypto(?string &$warning): int|bool
+    {
+        return true;
     }
 }
 

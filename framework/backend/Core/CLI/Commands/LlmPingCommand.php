@@ -316,8 +316,7 @@ HELP;
      *
      * @param LlmProfile $profile Effective profile to probe
      * @return int Exit code (SUCCESS, TIMEOUT, or ERROR)
-     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
-     *   protocol has no client yet (claude-messages)
+     * @throws LLMConfigurationException When a remote profile has no API key or the Claude base URL is invalid
      */
     private function probe(LlmProfile $profile): int
     {
