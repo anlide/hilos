@@ -8,6 +8,7 @@ import {
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
 import { type ProjectSignalSchemas } from '../../src/protocol/parseSignal.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../src/state/signal.js'
 import {
@@ -17,6 +18,7 @@ import {
 import { bindTableViewport } from '../../src/subscription/bindTableViewport.js'
 import { TableViewportController } from '../../src/table/TableViewportController.js'
 import { type TablePresentationChange } from '../../src/table/tableViewportGeometry.js'
+import { INTEGRATIONS_SERVICE_KEYS_TABLE } from '../../src/table/tableWindowApplication.js'
 import {
   readWireContract,
   type WireContractCase,
@@ -1345,70 +1347,127 @@ describe('table viewport send', () => {
     expect(connection.tableWindowDescriptors()).toEqual({})
   })
 
-  it('frames a table viewport with its filter and order while connected', () => {
+  it('sends the table viewport frames of its wire contract sample', async () => {
     const { connection } = createConnection()
     connection.connect()
     const socket = MockWebSocket.last
     socket.open()
 
-    const sent = connection.sendTableViewport('hilos_settings', 'settings', {
-      filter: { search: 'theme' },
-      sort: [{ field: 'key', direction: 'asc' }],
-      limit: 10,
-      anchor: { key: 'theme.dark' },
-      anchorDirection: 'before',
-      pageIndex: null,
-    })
-
-    expect(sent).toBe(true)
-    expect(JSON.parse(socket.sent.at(-1) as string)).toEqual({
-      type: 'table_viewport',
-      page: 'hilos_settings',
-      tableKey: 'settings',
-      limit: 10,
-      anchor: { key: 'theme.dark' },
-      anchorDirection: 'before',
-      filter: { search: 'theme' },
-      sort: [{ field: 'key', direction: 'asc' }],
+    await readWireContract('frame/table_viewport.json').prove({
+      'by-page': (contractCase) => {
+        const sentBefore = socket.sent.length
+        expect(
+          connection.sendTableViewport('hilos_deliveries', 'deliveries', {
+            filter: {},
+            sort: null,
+            limit: 10,
+            anchor: { id: 7 },
+            anchorDirection: 'after',
+            pageIndex: 3,
+          }),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(sentBefore + 1)
+        contractCase.expectSent(socket.sent[sentBefore] as string)
+      },
+      'by-anchor': (contractCase) => {
+        const sentBefore = socket.sent.length
+        expect(
+          connection.sendTableViewport('hilos_deliveries', 'deliveries', {
+            filter: { channel: 'email' },
+            sort: [
+              { field: 'channel', direction: 'desc' },
+              { field: 'createdAt', direction: 'asc' },
+            ],
+            limit: 10,
+            anchor: { id: 7 },
+            anchorDirection: 'before',
+            pageIndex: null,
+            rendered: ['channel', 'createdAt'],
+            requestId: 'deliveries-window-1',
+          }),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(sentBefore + 1)
+        contractCase.expectSent(socket.sent[sentBefore] as string)
+      },
+      'at-edge': (contractCase) => {
+        const sentBefore = socket.sent.length
+        expect(
+          connection.sendTableViewport('hilos_deliveries', 'deliveries', {
+            filter: {},
+            sort: [],
+            limit: 10,
+            anchor: null,
+            anchorDirection: 'after',
+            pageIndex: null,
+            rendered: [],
+          }),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(sentBefore + 1)
+        contractCase.expectSent(socket.sent[sentBefore] as string)
+      },
     })
   })
 
-  it('frames the options of a table filter to count while connected', () => {
+  it('sends the table facets frames of its wire contract sample', async () => {
     const { connection } = createConnection()
     connection.connect()
     const socket = MockWebSocket.last
     socket.open()
 
-    const sent = connection.sendTableFacets('hilos_deliveries', 'deliveries', {
-      channel: ['email', 'sms'],
-    })
-
-    expect(sent).toBe(true)
-    expect(JSON.parse(socket.sent.at(-1) as string)).toEqual({
-      type: 'table_facets',
-      page: 'hilos_deliveries',
-      tableKey: 'deliveries',
-      facets: { channel: ['email', 'sms'] },
+    await readWireContract('frame/table_facets.json').prove({
+      options: (contractCase) => {
+        const sentBefore = socket.sent.length
+        expect(
+          connection.sendTableFacets(
+            HilosPages.INTEGRATIONS_SECRETS,
+            INTEGRATIONS_SERVICE_KEYS_TABLE,
+            { source: ['here', 'env', 'none'] },
+          ),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(sentBefore + 1)
+        contractCase.expectSent(socket.sent[sentBefore] as string)
+      },
+      clear: (contractCase) => {
+        const sentBefore = socket.sent.length
+        expect(
+          connection.sendTableFacets(
+            HilosPages.INTEGRATIONS_SECRETS,
+            INTEGRATIONS_SERVICE_KEYS_TABLE,
+            {},
+          ),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(sentBefore + 1)
+        contractCase.expectSent(socket.sent[sentBefore] as string)
+      },
     })
   })
 
-  it('declares the fields a table draws in a frame of their own', () => {
+  it('sends the table rendered frames of its wire contract sample', async () => {
     const { connection } = createConnection()
     connection.connect()
     const socket = MockWebSocket.last
     socket.open()
 
-    const sent = connection.sendTableRendered('hilos_users', 'users', [
-      'name',
-      'presence',
-    ])
-
-    expect(sent).toBe(true)
-    expect(JSON.parse(socket.sent.at(-1) as string)).toEqual({
-      type: 'table_rendered',
-      page: 'hilos_users',
-      tableKey: 'users',
-      rendered: ['name', 'presence'],
+    await readWireContract('frame/table_rendered.json').prove({
+      fields: (contractCase) => {
+        const sentBefore = socket.sent.length
+        expect(
+          connection.sendTableRendered(HilosPages.USERS, 'hilosUsers', [
+            'name',
+            'presence',
+          ]),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(sentBefore + 1)
+        contractCase.expectSent(socket.sent[sentBefore] as string)
+      },
+      clear: (contractCase) => {
+        const sentBefore = socket.sent.length
+        expect(
+          connection.sendTableRendered(HilosPages.USERS, 'hilosUsers', []),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(sentBefore + 1)
+        contractCase.expectSent(socket.sent[sentBefore] as string)
+      },
     })
   })
 
@@ -1492,57 +1551,6 @@ describe('table viewport send', () => {
     ])
   })
 
-  it('a jump travels as a page index and nothing else', () => {
-    const { connection } = createConnection()
-    connection.connect()
-    const socket = MockWebSocket.last
-    socket.open()
-
-    connection.sendTableViewport('p', 't', {
-      filter: {},
-      sort: null,
-      limit: 10,
-      anchor: { id: 7 },
-      anchorDirection: 'after',
-      pageIndex: 3,
-    })
-
-    // The server refuses a frame addressed both ways, so the anchor a jump leaves
-    // behind stays off the wire rather than riding along beside the page number.
-    expect(JSON.parse(socket.sent.at(-1) as string)).toEqual({
-      type: 'table_viewport',
-      page: 'p',
-      tableKey: 't',
-      limit: 10,
-      pageIndex: 3,
-    })
-  })
-
-  it('omits an empty filter and an order with nothing in it', () => {
-    const { connection } = createConnection()
-    connection.connect()
-    const socket = MockWebSocket.last
-    socket.open()
-
-    connection.sendTableViewport('p', 't', {
-      filter: {},
-      sort: null,
-      limit: 10,
-      anchor: null,
-      anchorDirection: 'after',
-      pageIndex: null,
-    })
-
-    expect(JSON.parse(socket.sent.at(-1) as string)).toEqual({
-      type: 'table_viewport',
-      page: 'p',
-      tableKey: 't',
-      limit: 10,
-      anchor: null,
-      anchorDirection: 'after',
-    })
-  })
-
   it('carries the drawn fields when the table declares them, and omits an empty list', () => {
     const { connection } = createConnection()
     connection.connect()
@@ -1577,26 +1585,6 @@ describe('table viewport send', () => {
     expect(JSON.parse(socket.sent.at(-1) as string)).not.toHaveProperty(
       'rendered',
     )
-  })
-
-  it('omits an order that is an empty list, the same as a null one', () => {
-    const { connection } = createConnection()
-    connection.connect()
-    const socket = MockWebSocket.last
-    socket.open()
-
-    connection.sendTableViewport('p', 't', {
-      filter: {},
-      sort: [],
-      limit: 10,
-      anchor: null,
-      anchorDirection: 'after',
-      pageIndex: null,
-    })
-
-    // An empty list is no order, and the server reads it as one — but a frame that
-    // never carries the key says so without asking the other side to notice.
-    expect(JSON.parse(socket.sent.at(-1) as string)).not.toHaveProperty('sort')
   })
 
   it('sends nothing unless connected', () => {

@@ -1,0 +1,22 @@
+{
+  "cases": {
+    "options": {
+      "from": "browser",
+      "frame": {
+        "type": "table_facets",
+        "page": "hilos_integrations_secrets",
+        "tableKey": "hilosIntegrationsServiceKeys",
+        "facets": { "source": ["here", "env", "none"] }
+      }
+    },
+    "clear": {
+      "from": "browser",
+      "frame": {
+        "type": "table_facets",
+        "page": "hilos_integrations_secrets",
+        "tableKey": "hilosIntegrationsServiceKeys",
+        "facets": {}
+      }
+    }
+  }
+}

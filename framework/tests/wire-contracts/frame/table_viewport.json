@@ -1,0 +1,43 @@
+{
+  "cases": {
+    "by-page": {
+      "from": "browser",
+      "frame": {
+        "type": "table_viewport",
+        "page": "hilos_deliveries",
+        "tableKey": "deliveries",
+        "limit": 10,
+        "pageIndex": 3
+      }
+    },
+    "by-anchor": {
+      "from": "browser",
+      "frame": {
+        "type": "table_viewport",
+        "page": "hilos_deliveries",
+        "tableKey": "deliveries",
+        "limit": 10,
+        "anchor": { "id": 7 },
+        "anchorDirection": "before",
+        "requestId": "deliveries-window-1",
+        "filter": { "channel": "email" },
+        "sort": [
+          { "field": "channel", "direction": "desc" },
+          { "field": "createdAt", "direction": "asc" }
+        ],
+        "rendered": ["channel", "createdAt"]
+      }
+    },
+    "at-edge": {
+      "from": "browser",
+      "frame": {
+        "type": "table_viewport",
+        "page": "hilos_deliveries",
+        "tableKey": "deliveries",
+        "limit": 10,
+        "anchor": null,
+        "anchorDirection": "after"
+      }
+    }
+  }
+}

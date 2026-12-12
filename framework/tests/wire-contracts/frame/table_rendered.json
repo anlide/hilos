@@ -1,0 +1,22 @@
+{
+  "cases": {
+    "fields": {
+      "from": "browser",
+      "frame": {
+        "type": "table_rendered",
+        "page": "hilos_users",
+        "tableKey": "hilosUsers",
+        "rendered": ["name", "presence"]
+      }
+    },
+    "clear": {
+      "from": "browser",
+      "frame": {
+        "type": "table_rendered",
+        "page": "hilos_users",
+        "tableKey": "hilosUsers",
+        "rendered": []
+      }
+    }
+  }
+}
