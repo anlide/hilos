@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
+  SIGNAL_TYPE_GROUP_RESPONSE,
+  SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR,
+} from '../../src/protocol/constants.js'
+import { GROUP_SIGNAL_SCHEMAS } from '../../src/protocol/groupError.js'
+import {
   parseSignal,
   parseSignalValue,
 } from '../../src/protocol/parseSignal.js'
@@ -117,6 +122,60 @@ describe('parseSignal', () => {
     await readWireContract('frame/page_resubscribe.json').prove({
       'with-params': accept,
       'empty-params': accept,
+    })
+  })
+
+  it('reads the group response frames of its wire contract sample', async () => {
+    await readWireContract('frame/group_response.json').prove({
+      'with-payload': (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_RESPONSE,
+            data: { group: 'member_group:42', payload: { count: 3 } },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      'without-payload': (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_RESPONSE,
+            data: { group: 'admitting_group' },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
+  })
+
+  it('reads the group subscription error frame of its wire contract sample', async () => {
+    await readWireContract('frame/subscription_group_error.json').prove({
+      forbidden: (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR,
+            data: {
+              group: 'topology_group',
+              httpCode: 403,
+              errorCode: 'group_forbidden',
+              message: 'Group declares no admission',
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
     })
   })
 

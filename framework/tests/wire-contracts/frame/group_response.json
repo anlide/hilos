@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "with-payload": {
+      "from": "server",
+      "frame": {
+        "type": "group_response",
+        "data": {
+          "group": "member_group:42",
+          "payload": {
+            "count": 3
+          }
+        }
+      }
+    },
+    "without-payload": {
+      "from": "server",
+      "frame": {
+        "type": "group_response",
+        "data": {
+          "group": "admitting_group"
+        }
+      }
+    }
+  }
+}

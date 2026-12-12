@@ -4,14 +4,19 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableSortDTO;
 use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -88,31 +93,48 @@ final class TableWindowDescriptorDTOTest extends TestCase
         $this->assertSame(1, $restored->tableWindows['settings']->pageIndex);
     }
 
-    /** The reconnect fixture also serves as the SDK's outbound frame expectation. */
+    /** A reconnect carries the retained windows into the queued page subscription. */
     public function testTheBrowserSubscribeFrameRestoresNumberedAndAnchoredWindows(): void
     {
-        $frame = json_decode(
-            file_get_contents(dirname(__DIR__, 2) . '/frontend/core/test/connection/fixtures/page-subscribe-windows.json'),
-            associative: true,
-            flags: JSON_THROW_ON_ERROR,
-        );
-        $restored = WebSocketPageSubscribeSignalDTO::fromArray([
-            ...$frame,
-            WebSocketPageSubscribeSignalDTO::ACCEPT_KEY => 'ak-1',
-        ]);
+        $previousRouter = Hilos::$sr;
+        $previousCollector = Hilos::$ac;
+        Hilos::$sr = new SignalRouter();
+        Hilos::$ac = null;
 
-        $this->assertSame('p', $restored->page);
-        $this->assertSame(['id' => '42'], $restored->params);
-        $this->assertSame(['numbered', 'anchored'], array_keys($restored->tableWindows));
+        try {
+            WireContract::read('frame/page_subscribe.json')->prove([
+                'numbered-and-anchored' => function (WireContractCase $case): void {
+                    $client = WebSocketClientTestProbe::createSocketless();
+                    $client->acceptKey = 'subscribe-client';
+                    $client->acceptJson($case->json());
 
-        $numbered = $restored->tableWindows['numbered'];
-        $this->assertSame(2, $numbered->pageIndex);
-        $this->assertNull($numbered->anchor);
+                    $signal = Hilos::$sr->getNextQueuedSignal();
+                    $this->assertSame(SignalTypeConstants::PAGE_SUBSCRIBE, $signal?->signalType->getType());
+                    $this->assertSame('p', $signal->signalName->getName());
+                    $this->assertInstanceOf(WebSocketPageSubscribeSignalDTO::class, $signal->data);
+                    $this->assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        $anchored = $restored->tableWindows['anchored'];
-        $this->assertNull($anchored->pageIndex);
-        $this->assertSame(['id' => 1], $anchored->anchor?->toArray());
-        $this->assertSame(TableAnchorDirection::After, $anchored->anchorDirection);
+                    $restored = $signal->data;
+                    $this->assertSame($client->acceptKey, $restored->acceptKey);
+                    $this->assertSame($client->acceptKey . ':1', $restored->deliveryId);
+                    $this->assertSame('p', $restored->page);
+                    $this->assertSame(['id' => '42'], $restored->params);
+                    $this->assertSame(['numbered', 'anchored'], array_keys($restored->tableWindows));
+
+                    $numbered = $restored->tableWindows['numbered'];
+                    $this->assertSame(2, $numbered->pageIndex);
+                    $this->assertNull($numbered->anchor);
+
+                    $anchored = $restored->tableWindows['anchored'];
+                    $this->assertNull($anchored->pageIndex);
+                    $this->assertSame(['id' => 1], $anchored->anchor?->toArray());
+                    $this->assertSame(TableAnchorDirection::After, $anchored->anchorDirection);
+                },
+            ]);
+        } finally {
+            Hilos::$ac = $previousCollector;
+            Hilos::$sr = $previousRouter;
+        }
     }
 
     public function testASubscribeFrameThatReportsNoWindowCarriesNoKeyForThem(): void

@@ -51,12 +51,6 @@ COLLECTION-SQL-READ framework/backend/Database/Object/Collection/VerifierCircleM
 
 # WIRE-CONTRACT — one record per contract, grouped by the leaf that covers it; keep the group headers (docs/agents/testing/wire-contracts.md)
 # HIL-2572 page and group subscription
-WIRE-CONTRACT framework/tests/wire-contracts/frame/group_subscribe.json 1 # HIL-2572
-WIRE-CONTRACT framework/tests/wire-contracts/frame/group_unsubscribe.json 1 # HIL-2572
-WIRE-CONTRACT framework/tests/wire-contracts/frame/group_update_subscription.json 1 # HIL-2572
-WIRE-CONTRACT framework/tests/wire-contracts/frame/page_subscribe.json 1 # HIL-2572
-WIRE-CONTRACT framework/tests/wire-contracts/frame/page_unsubscribe.json 1 # HIL-2572
-WIRE-CONTRACT framework/tests/wire-contracts/frame/page_update_subscription.json 1 # HIL-2572
 # HIL-2573 action frame
 # HIL-2574 table requests
 # HIL-2576 file upload
@@ -419,3 +413,5 @@ WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/page/main.json 1 # HIL-25
 # superfan run actions: no browser speaks them yet — the superfans screen is not built (HIL-345); server halves are proven (HIL-2594)
 WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_start.json 1 # HIL-2596
 WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_stop.json 1 # HIL-2596
+WIRE-CONTRACT framework/tests/wire-contracts/frame/group_update_subscription.json 1 # HIL-2596
+WIRE-CONTRACT framework/tests/wire-contracts/frame/page_update_subscription.json 1 # HIL-2596

@@ -1,0 +1,16 @@
+{
+  "cases": {
+    "forbidden": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_group_error",
+        "data": {
+          "group": "topology_group",
+          "httpCode": 403,
+          "errorCode": "group_forbidden",
+          "message": "Group declares no admission"
+        }
+      }
+    }
+  }
+}

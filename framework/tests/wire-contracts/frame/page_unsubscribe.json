@@ -1,0 +1,11 @@
+{
+  "cases": {
+    "leave-page": {
+      "from": "browser",
+      "frame": {
+        "type": "page_unsubscribe",
+        "page": "main"
+      }
+    }
+  }
+}

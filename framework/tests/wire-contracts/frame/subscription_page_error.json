@@ -1,0 +1,17 @@
+{
+  "cases": {
+    "authentication-required": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_error",
+        "data": {
+          "page": "hilos_settings",
+          "httpCode": 401,
+          "errorCode": "unauthorized",
+          "title": "Unauthorized",
+          "message": "Authentication is required."
+        }
+      }
+    }
+  }
+}

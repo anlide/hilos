@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
@@ -828,6 +827,65 @@ describe('page subscription proof delivery', () => {
   })
 })
 
+describe('page subscription send', () => {
+  it('sends the page unsubscribe frame of its wire contract sample', async () => {
+    const { connection } = createConnection()
+    const pages = bindPageScope(connection, new ScopeManager())
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+    pages.releaseOnSession()
+
+    await readWireContract('frame/page_unsubscribe.json').prove({
+      'leave-page': (contractCase) => {
+        pages.subscribe('main')
+        expect(socket.sent).toHaveLength(1)
+        expect(JSON.parse(socket.sent[0] as string)).toEqual({
+          type: 'page_subscribe',
+          page: 'main',
+          params: {},
+        })
+
+        pages.unsubscribe()
+        expect(socket.sent).toHaveLength(2)
+        contractCase.expectSent(socket.sent[1] as string)
+      },
+    })
+    connection.close()
+  })
+})
+
+describe('group subscription send', () => {
+  it('sends the group subscribe frame of its wire contract sample', async () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+
+    await readWireContract('frame/group_subscribe.json').prove({
+      'join-group': (contractCase) => {
+        expect(connection.subscribeToGroup('hilos_languages')).toBe(true)
+        contractCase.expectSent(socket.sent.at(-1) as string)
+      },
+    })
+  })
+
+  it('sends the group unsubscribe frame of its wire contract sample', async () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+    expect(connection.subscribeToGroup('hilos_languages')).toBe(true)
+
+    await readWireContract('frame/group_unsubscribe.json').prove({
+      'leave-group': (contractCase) => {
+        expect(connection.unsubscribeFromGroup('hilos_languages')).toBe(true)
+        contractCase.expectSent(socket.sent.at(-1) as string)
+      },
+    })
+  })
+})
+
 describe('table viewport send', () => {
   it.each(
     ['immediate', 'delayed', 'none'].flatMap((unmount) =>
@@ -1228,7 +1286,7 @@ describe('table viewport send', () => {
     connection.close()
   })
 
-  it('reports numbered and anchored windows in the reconnect subscription', () => {
+  it('reports numbered and anchored windows in the reconnect subscription', async () => {
     const { connection } = createConnection({
       projectSchemas: PAGE_SIGNAL_SCHEMAS,
     })
@@ -1286,14 +1344,12 @@ describe('table viewport send', () => {
     reconnected.open()
     pages.releaseOnSession()
 
-    const expected = JSON.parse(
-      readFileSync(
-        new URL('./fixtures/page-subscribe-windows.json', import.meta.url),
-        'utf8',
-      ),
-    )
     expect(reconnected.sent).toHaveLength(1)
-    expect(JSON.parse(reconnected.sent[0] as string)).toStrictEqual(expected)
+    await readWireContract('frame/page_subscribe.json').prove({
+      'numbered-and-anchored': (contractCase) => {
+        contractCase.expectSent(reconnected.sent[0] as string)
+      },
+    })
 
     for (const { controller, unbind } of [numbered, anchored]) {
       unbind()

@@ -1,0 +1,11 @@
+{
+  "cases": {
+    "leave-group": {
+      "from": "browser",
+      "frame": {
+        "type": "group_unsubscribe",
+        "group": "hilos_languages"
+      }
+    }
+  }
+}

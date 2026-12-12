@@ -31,12 +31,17 @@ use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Socket\WebSocket\Exception\InvalidFrameException;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -343,6 +348,63 @@ final class WebSocketClientDeliveryTest extends TestCase
         $clicked->sendFrame('after grace');
         $clicked->write();
         self::assertSame([], $this->readFrames($peer));
+    }
+
+    /** The page being left is carried as the name of the queued unsubscribe signal. */
+    public function testAcceptsThePageUnsubscribeFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/page_unsubscribe.json')->prove([
+            'leave-page' => function (WireContractCase $case): void {
+                [$client] = $this->connection();
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalTypeConstants::PAGE_UNSUBSCRIBE, $signal?->signalType->getType());
+                self::assertSame('main', $signal->signalName->getName());
+                self::assertInstanceOf(WebSocketPageUnsubscribeSignalDTO::class, $signal->data);
+                self::assertSame($client->acceptKey, $signal->data->acceptKey);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
+    }
+
+    /** The queued join carries the group in both its routing name and payload. */
+    public function testAcceptsTheGroupSubscribeFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/group_subscribe.json')->prove([
+            'join-group' => function (WireContractCase $case): void {
+                [$client] = $this->connection();
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalTypeConstants::GROUP_SUBSCRIBE, $signal?->signalType->getType());
+                self::assertSame('hilos_languages', $signal->signalName->getName());
+                self::assertInstanceOf(WebSocketGroupSubscribeSignalDTO::class, $signal->data);
+                self::assertSame('hilos_languages', $signal->data->group);
+                self::assertSame($client->acceptKey, $signal->data->acceptKey);
+                self::assertSame([], $signal->data->params);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
+    }
+
+    /** The queued leave carries the group in both its routing name and payload. */
+    public function testAcceptsTheGroupUnsubscribeFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/group_unsubscribe.json')->prove([
+            'leave-group' => function (WireContractCase $case): void {
+                [$client] = $this->connection();
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalTypeConstants::GROUP_UNSUBSCRIBE, $signal?->signalType->getType());
+                self::assertSame('hilos_languages', $signal->signalName->getName());
+                self::assertInstanceOf(WebSocketGroupUnsubscribeSignalDTO::class, $signal->data);
+                self::assertSame('hilos_languages', $signal->data->group);
+                self::assertSame($client->acceptKey, $signal->data->acceptKey);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
     }
 
     public function testBrowserCannotSupplyAnInternalDeliveryToken(): void

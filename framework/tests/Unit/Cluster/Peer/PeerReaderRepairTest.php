@@ -2579,15 +2579,23 @@ final class PeerReaderRepairTest extends TestCase
             $first->cut();
             $network->run();
             $second = $network->link('a', 'b');
-            for ($round = 0; $round < 16; ++$round) {
+            $stream = $held->rtSyncStream();
+            // The peer needs another turn for each credit granted by the reader's FIFO.
+            for ($round = 0; $round < ScriptedPeerNetwork::MAX_ROUNDS; ++$round) {
                 $network->run();
-                $network->within('b', fn () => $this->phase($reader, 'dispatchSignalsWithinBudget'));
+                if (!$network->within('b', fn () => $this->phase($reader, 'hasRunnableSignalDispatch'))) {
+                    break;
+                }
+                $network->within('b', fn () => $this->drainManager($reader, refreshRtShare: true));
             }
-            $network->run();
+            self::assertLessThan(ScriptedPeerNetwork::MAX_ROUNDS, $round, 'The resumed network and reader settled');
+            self::assertSame($sequence, $stream->incomingCompletedThrough(), 'The resumed snapshot reached a closing disposition');
+            self::assertFalse($stream->isReading(), 'The reader finished staging the resumed snapshot');
             $answers = [];
             foreach ($second->deliveredFrames('b') as $wire) {
                 $frame = PeerDTO::fromWire($wire);
-                if ($frame instanceof PeerRtSyncStreamDTO && $frame->frame->isAnswer()) {
+                if ($frame instanceof PeerRtSyncStreamDTO && $frame->frame->isAnswer()
+                    && $frame->frame->streamId === $firstPart->frame->streamId && $frame->frame->sequence === $sequence) {
                     $answers[] = $frame->frame->status;
                 }
             }

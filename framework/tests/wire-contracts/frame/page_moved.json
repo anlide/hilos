@@ -1,0 +1,20 @@
+{
+  "cases": {
+    "previous-address": {
+      "from": "server",
+      "frame": {
+        "type": "page_moved",
+        "data": {
+          "page": "moved_test_page",
+          "params": {
+            "slug": "morning-meadow"
+          },
+          "targetPage": "moved_test_page",
+          "targetParams": {
+            "slug": "summer-meadow"
+          }
+        }
+      }
+    }
+  }
+}

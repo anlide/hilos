@@ -21,6 +21,7 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageErrorCode;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
@@ -29,6 +30,9 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
 
@@ -78,6 +82,20 @@ final class PageSubscriptionRefusalTextTest extends TestCase
         $this->assertArrayNotHasKey('transitionMessage', $frame->toArray());
         $this->assertArrayNotHasKey(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $frame->toArray());
         $this->assertStringNotContainsString('Authentication required', $frame->toJson());
+    }
+
+    public function testSendsThePageSubscriptionErrorFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/subscription_page_error.json')->prove([
+            'authentication-required' => function (WireContractCase $case): void {
+                $this->subscribeAnonymouslyToTheAdminPage();
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                $this->assertInstanceOf(SignalDTO::class, $signal);
+                $case->assertSent(WireContractServer::frame($signal));
+                $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
     }
 
     public function testTheRefusedWordsStayInTheJournal(): void

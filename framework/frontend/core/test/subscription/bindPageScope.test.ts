@@ -15,6 +15,7 @@ import {
   SIGNAL_TYPE_PAGE_RESPONSE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '../../src/protocol/constants.js'
+import { parseSignal } from '../../src/protocol/parseSignal.js'
 import {
   HilosConnection,
   type ConnectionState,
@@ -26,6 +27,7 @@ import { subscribeSignal } from '../../src/state/signal.js'
 import { type TableRow } from '../../src/state/TableRowsStore.js'
 import { TableViewportController } from '../../src/table/TableViewportController.js'
 import { type TableGeometryCaptureRequest } from '../../src/table/tableViewportGeometry.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /**
  * A connection double recording sent frames and replaying project signals. It
@@ -237,6 +239,51 @@ describe('bindPageScope', () => {
     expect(moved).toHaveBeenCalledWith({
       page: 'product',
       params: { slug: 'summer-meadow' },
+    })
+  })
+
+  it('reads the page moved frame of its wire contract sample', async () => {
+    await readWireContract('frame/page_moved.json').prove({
+      'previous-address': (contractCase) => {
+        const parsed = parseSignal(contractCase.text, PAGE_SIGNAL_SCHEMAS)
+
+        expect(parsed).toMatchObject({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_PAGE_MOVED,
+            data: {
+              page: 'moved_test_page',
+              params: { slug: 'morning-meadow' },
+              targetPage: 'moved_test_page',
+              targetParams: { slug: 'summer-meadow' },
+            },
+          },
+        })
+      },
+    })
+  })
+
+  it('reads the page subscription error frame of its wire contract sample', async () => {
+    await readWireContract('frame/subscription_page_error.json').prove({
+      'authentication-required': (contractCase) => {
+        const parsed = parseSignal(contractCase.text, PAGE_SIGNAL_SCHEMAS)
+
+        expect(parsed).toMatchObject({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
+            data: {
+              page: 'hilos_settings',
+              httpCode: 401,
+              errorCode: 'unauthorized',
+              title: 'Unauthorized',
+              message: 'Authentication is required.',
+            },
+          },
+        })
+      },
     })
   })
 

@@ -34,6 +34,9 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -91,14 +94,7 @@ final class PageSignalRouterMovedTest extends TestCase
 
     public function testASubscribeAtAPreviousAddressIsAnsweredWithPageMoved(): void
     {
-        $this->holdSubscription(['slug' => self::PREVIOUS_SLUG]);
-        MovedTestPage::$move = new PageMovedException(MovedTestPage::PAGE, ['slug' => self::NEW_SLUG]);
-
-        $this->router()->dispatchPageSubscribe(
-            $this->subscribeFrame(['slug' => self::PREVIOUS_SLUG]),
-            SignalSource::WORKER,
-            MovedTestPage::PAGE,
-        );
+        $this->subscribeAtPreviousAddress();
 
         $this->assertSame([MovedTestSignalRouter::RELEASED, SignalConstants::PAGE_MOVED], $this->signals->events);
         $moved = $this->onlyPageMoved();
@@ -113,6 +109,20 @@ final class PageSignalRouterMovedTest extends TestCase
             'Page moved: page=' . MovedTestPage::PAGE . ', target=' . MovedTestPage::PAGE,
             (string)file_get_contents($this->logFile),
         );
+    }
+
+    public function testSendsThePageMovedFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/page_moved.json')->prove([
+            'previous-address' => function (WireContractCase $case): void {
+                $this->subscribeAtPreviousAddress();
+
+                $signal = $this->signals->getNextQueuedSignal();
+                $this->assertInstanceOf(SignalDTO::class, $signal);
+                $case->assertSent(WireContractServer::frame($signal));
+                $this->assertNull($this->signals->getNextQueuedSignal());
+            },
+        ]);
     }
 
     public function testATrackedSubscribeIsClosedAfterThePageMovedFrame(): void
@@ -330,6 +340,19 @@ final class PageSignalRouterMovedTest extends TestCase
             $this->router()->moveRenamedResource(MovedTestPage::PAGE, '', ['slug' => self::NEW_SLUG]),
         );
         $this->assertSame([], $this->signals->events);
+    }
+
+    /** Subscribes at the previous slug after the fixture page has moved. */
+    private function subscribeAtPreviousAddress(): void
+    {
+        $this->holdSubscription(['slug' => self::PREVIOUS_SLUG]);
+        MovedTestPage::$move = new PageMovedException(MovedTestPage::PAGE, ['slug' => self::NEW_SLUG]);
+
+        $this->router()->dispatchPageSubscribe(
+            $this->subscribeFrame(['slug' => self::PREVIOUS_SLUG]),
+            SignalSource::WORKER,
+            MovedTestPage::PAGE,
+        );
     }
 
     /**

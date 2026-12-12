@@ -4,17 +4,23 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Group\AbstractGroup;
+use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Core\Group\DTO\GroupResponseSignalData;
 use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
 use Hilos\Core\Group\GroupErrorCode;
 use Hilos\Core\Group\GroupSubscriptionDispatcher;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
@@ -29,6 +35,9 @@ use Hilos\Hilos as HilosFacade;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
 
@@ -188,15 +197,86 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
         $payload = $error->data;
         self::assertInstanceOf(GroupSubscriptionErrorSignalData::class, $payload);
         self::assertSame(GroupErrorCode::FORBIDDEN, $payload->errorCode);
+
+        WireContract::read('frame/subscription_group_error.json')->prove([
+            'forbidden' => static fn(WireContractCase $case) => $case->assertSent(WireContractServer::frame($queued)),
+        ]);
     }
 
+    public function testSendsTheGroupResponseFramesOfItsWireContractSample(): void
+    {
+        $previousBrowser = Hilos::$browser;
+        $browser = $this->createStub(BrowserContext::class);
+        $browser->method('connectionIdentity')->willReturn(ConnectionIdentity::resolved(42));
+
+        try {
+            Hilos::$browser = $browser;
+            $this->withRegisteredConnection(42, function (): void {
+                WireContract::read('frame/group_response.json')->prove([
+                    'with-payload' => fn(WireContractCase $case) => $case->assertSent(
+                        WireContractServer::frame($this->groupResponseFor(SignalRouterMemberTestGroup::GROUP)),
+                    ),
+                    'without-payload' => fn(WireContractCase $case) => $case->assertSent(
+                        WireContractServer::frame($this->groupResponseFor(SignalRouterAdmittingTestGroup::GROUP)),
+                    ),
+                ]);
+            });
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
+    }
+
+    /**
+     * The notification bell rejoins after protected mode to refresh its snapshot.
+     * A join of a held group earns another answer and reuses the membership.
+     */
     public function testASecondJoinOfAHeldGroupIsAnsweredAgainAndLeavesOneMembership(): void
     {
-        // The bell joins its group again when protected mode stops holding the connection,
-        // whether or not its earlier join was answered, because nothing on the server answers a
-        // group a second time (HIL-1079). That refresh stands on this: a join of a group the
-        // connection already holds is answered with a fresh frame, not ignored as a duplicate,
-        // and the membership is written over by name rather than added twice.
+        $this->withRegisteredConnection(null, static function (int $initialMembershipGeneration): void {
+            $dispatcher = new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent());
+            $join = new WebSocketGroupSubscribeSignalDTO('accept-key', SignalRouterSnapshotTestGroup::GROUP);
+
+            $dispatcher->dispatchSubscribe($join, SignalRouterSnapshotTestGroup::GROUP);
+            $dispatcher->dispatchSubscribe($join, SignalRouterSnapshotTestGroup::GROUP);
+
+            $answers = [];
+            $joinGenerations = [];
+            while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                $name = $queued->signalName->getName();
+                self::assertNotSame(SignalConstants::SUBSCRIPTION_GROUP_ERROR, $name);
+                if ($name === SignalTypeConstants::GROUP_RESPONSE) {
+                    self::assertInstanceOf(WebSocketSignalData::class, $queued->data);
+                    $response = $queued->data->data;
+                    self::assertInstanceOf(GroupResponseSignalData::class, $response);
+                    self::assertNotNull($response->payload);
+                    $answers[] = $queued->data->targetAcceptKey;
+                }
+                if ($name === SignalTypeConstants::GROUP_JOIN) {
+                    self::assertInstanceOf(GroupJoinSignalData::class, $queued->data);
+                    $joinGenerations[] = $queued->data->membershipGeneration;
+                }
+            }
+
+            self::assertSame(['accept-key', 'accept-key'], $answers);
+            self::assertSame(
+                [$initialMembershipGeneration, $initialMembershipGeneration],
+                $joinGenerations,
+            );
+            self::assertSame(
+                SignalRouterSnapshotTestGroup::GROUP,
+                Hilos::$sr->groupSubscriptionName('accept-key', SignalRouterSnapshotTestGroup::GROUP),
+            );
+        });
+    }
+
+    /**
+     * Registers the joining connection and gives the test a router with an empty queue.
+     *
+     * @param ?int $userId User behind the connection
+     * @param Closure(int): void $exercise Test receiving the initial membership generation
+     */
+    private function withRegisteredConnection(?int $userId, Closure $exercise): void
+    {
         $previousRt = Hilos::$rt;
         $previousAgentId = ExecutionContext::currentAgentId();
 
@@ -213,43 +293,13 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
             Hilos::$sr = new SignalRouterGroupTopologyTestRouter();
             ExecutionContext::setCurrentAgentId(self::CONNECTION_OWNER);
             try {
-                $connection = Hilos::$rt->connectionsRegistry()->actions->register('accept-key', null);
+                $connection = Hilos::$rt->connectionsRegistry()->actions->register('accept-key', $userId);
             } finally {
                 ExecutionContext::setCurrentAgentId($previousAgentId);
             }
-            $initialMembershipGeneration = $connection->membershipGeneration;
 
             Hilos::$sr = new SignalRouterGroupTopologyTestRouter();
-            $dispatcher = new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent());
-            $join = new WebSocketGroupSubscribeSignalDTO('accept-key', SignalRouterAdmittingTestGroup::GROUP);
-
-            $dispatcher->dispatchSubscribe($join, SignalRouterAdmittingTestGroup::GROUP);
-            $dispatcher->dispatchSubscribe($join, SignalRouterAdmittingTestGroup::GROUP);
-
-            $answers = [];
-            $joinGenerations = [];
-            while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
-                $name = $queued->signalName->getName();
-                self::assertNotSame(SignalConstants::SUBSCRIPTION_GROUP_ERROR, $name);
-                if ($name === SignalTypeConstants::GROUP_RESPONSE) {
-                    self::assertInstanceOf(WebSocketSignalData::class, $queued->data);
-                    $answers[] = $queued->data->targetAcceptKey;
-                }
-                if ($name === SignalTypeConstants::GROUP_JOIN) {
-                    self::assertInstanceOf(GroupJoinSignalData::class, $queued->data);
-                    $joinGenerations[] = $queued->data->membershipGeneration;
-                }
-            }
-
-            self::assertSame(['accept-key', 'accept-key'], $answers);
-            self::assertSame(
-                [$initialMembershipGeneration, $initialMembershipGeneration],
-                $joinGenerations,
-            );
-            self::assertSame(
-                SignalRouterAdmittingTestGroup::GROUP,
-                Hilos::$sr->groupSubscriptionName('accept-key', SignalRouterAdmittingTestGroup::GROUP),
-            );
+            $exercise($connection->membershipGeneration);
         } finally {
             RtTruthSourceRegistry::unregister(
                 BindUserGroupsRtContext::connections,
@@ -259,6 +309,31 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
             Hilos::$rt = $previousRt;
             Hilos::$sr = $this->previousRouter;
         }
+    }
+
+    /**
+     * @param string $requestedGroup Group name sent by the client
+     * @return SignalDTO Reply queued for the joining connection
+     */
+    private function groupResponseFor(string $requestedGroup): SignalDTO
+    {
+        new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent())->dispatchSubscribe(
+            new WebSocketGroupSubscribeSignalDTO('accept-key', $requestedGroup),
+            $requestedGroup,
+        );
+
+        $join = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $join);
+        self::assertSame(SignalTypeConstants::GROUP_JOIN, $join->signalName->getName());
+
+        $response = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $response);
+        self::assertSame(SignalTypeConstants::GROUP_RESPONSE, $response->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $response->data);
+        self::assertSame('accept-key', $response->data->targetAcceptKey);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return $response;
     }
 
     /**
@@ -342,7 +417,7 @@ final class SignalRouterTopologyTestGroup extends AbstractGroup
     public const string SUBSCRIPTION_AGENT_TYPE = 'topology_agent';
 }
 
-final class SignalRouterAdmittingTestGroup extends AbstractGroup
+class SignalRouterAdmittingTestGroup extends AbstractGroup
 {
     public const string GROUP = 'admitting_group';
 
@@ -357,36 +432,35 @@ final class SignalRouterAdmittingTestGroup extends AbstractGroup
     protected function assertSubscribable(string $acceptKey, array $params): void
     {
     }
+}
+
+final class SignalRouterSnapshotTestGroup extends SignalRouterAdmittingTestGroup
+{
+    public const string GROUP = 'snapshot_group';
 
     /**
-     * Answers every join with the same fixed content.
-     *
      * @param array<string, string> $params Subscription params carried by the join frame
-     * @return SignalDataInterface Fixed content
+     * @return SignalDataInterface Snapshot object with no fields
      */
     protected function buildGroupPayload(array $params): SignalDataInterface
     {
-        return new SignalRouterAdmittingTestGroupPayload();
+        return new SignalData();
     }
 }
 
-final class SignalRouterAdmittingTestGroupPayload implements SignalDataInterface
+final class SignalRouterMemberTestGroup extends SignalRouterAdmittingTestGroup
 {
-    /**
-     * @return array<string, mixed> Wire payload, empty: the fixture carries no fields
-     */
-    public function toArray(): array
-    {
-        return [];
-    }
+    public const string GROUP = 'member_group';
+
+    public const GroupAddressSource ADDRESS = GroupAddressSource::SESSION_USER;
 
     /**
-     * @param array<string, mixed> $data Wire payload
-     * @return static Restored payload
+     * @param array<string, string> $params Subscription params carried by the join frame
+     * @return SignalDataInterface Snapshot sent on join
      */
-    public static function fromArray(array $data): static
+    protected function buildGroupPayload(array $params): SignalDataInterface
     {
-        return new static();
+        return new SignalData(['count' => 3]);
     }
 }
 
@@ -405,6 +479,8 @@ final class SignalRouterGroupTopologyTestHilos extends HilosFacade
     public const array GROUPS = [
         SignalRouterTopologyTestGroup::GROUP => SignalRouterTopologyTestGroup::class,
         SignalRouterAdmittingTestGroup::GROUP => SignalRouterAdmittingTestGroup::class,
+        SignalRouterMemberTestGroup::GROUP => SignalRouterMemberTestGroup::class,
+        SignalRouterSnapshotTestGroup::GROUP => SignalRouterSnapshotTestGroup::class,
     ];
 
     /**

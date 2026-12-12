@@ -1,0 +1,11 @@
+{
+  "cases": {
+    "join-group": {
+      "from": "browser",
+      "frame": {
+        "type": "group_subscribe",
+        "group": "hilos_languages"
+      }
+    }
+  }
+}
