@@ -8,6 +8,7 @@ import {
   type TableViewportController,
   ActionLifecycle,
   ActionError,
+  type ActionHandle,
   type ActionResult,
   applyServerTime,
   bindAdminAccess,
@@ -77,6 +78,20 @@ function router(overrides: Partial<HilosRouter> = {}): HilosRouter {
 /** The refusal a window meets when its administrator has nothing to confirm with. */
 const STEP_UP_REFUSAL =
   'Add a password, an email or a phone to your account to do this'
+
+const inFlightActions = new Map<ActionHandle, string>()
+
+afterEach(async () => {
+  await Promise.resolve()
+  try {
+    expect(
+      [...inFlightActions.values()],
+      'test left an action unanswered',
+    ).toEqual([])
+  } finally {
+    inFlightActions.clear()
+  }
+})
 
 /**
  * A window that takes something away opens on the server's word about the
@@ -322,11 +337,25 @@ function userContext(
     return on(event, listener)
   })
 
+  const actions = new ActionLifecycle(connection)
+  const dispatch = actions.dispatch.bind(actions)
+  actions.dispatch = ((action, data, dispatchOptions) => {
+    const handle = dispatch(action, data, dispatchOptions)
+    if (handle.sent !== false) {
+      inFlightActions.set(handle, `${action}#${handle.requestId}`)
+      const release = () => {
+        inFlightActions.delete(handle)
+      }
+      void handle.done.then(release, release)
+    }
+    return handle
+  }) as ActionLifecycle['dispatch']
+
   return {
     context: {
       scopes,
       connection,
-      actions: new ActionLifecycle(connection),
+      actions,
       users,
       accountMerge,
     },
@@ -633,6 +662,9 @@ describe('HilosUserPage rename modal', () => {
     mergeConfirm(fixture).click()
     await settle(fixture)
     expect(merges()).toHaveLength(1)
+
+    world.answerMerge('Merge refused')
+    await settle(fixture)
   })
 
   it('turns Merge off when the other account goes while its merge flies', async () => {
@@ -3896,8 +3928,7 @@ describe('HilosUserPage merge cancel (HIL-2011)', () => {
     ).toContain('The merge can no longer be canceled')
   })
 
-  // FIXME(F-132, 2026-11-24): leaked 30s ActionLifecycle timer from the merge test at :606 posts a toast here · foreign · attempt 1 · HIL-2290
-  it.skip('restores cancellation button on timeout without toast', async () => {
+  it('restores cancellation button on timeout without toast', async () => {
     hilosToasts.clear()
     const world = userContext(true)
     sessionReleases.push(bindAdminAccess(world.context.scopes))

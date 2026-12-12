@@ -14,6 +14,7 @@ import {
   type TableViewportController,
   ActionLifecycle,
   ActionError,
+  type ActionHandle,
   type ActionResult,
   applyServerTime,
   bindAdminAccess,
@@ -120,6 +121,8 @@ function router(
     ...overrides,
   }
 }
+
+const inFlightActions = new Map<ActionHandle, string>()
 
 /**
  * The single-user detail arrives as the one row of the `userDetail` table, its
@@ -372,11 +375,25 @@ function userContext(
     },
   } as unknown as HilosConnection
 
+  const actions = new ActionLifecycle(connection)
+  const dispatch = actions.dispatch.bind(actions)
+  actions.dispatch = ((action, data, dispatchOptions) => {
+    const handle = dispatch(action, data, dispatchOptions)
+    if (handle.sent !== false) {
+      inFlightActions.set(handle, `${action}#${handle.requestId}`)
+      const release = () => {
+        inFlightActions.delete(handle)
+      }
+      void handle.done.then(release, release)
+    }
+    return handle
+  }) as ActionLifecycle['dispatch']
+
   return {
     context: {
       scopes,
       connection,
-      actions: new ActionLifecycle(connection),
+      actions,
       users,
       accountMerge,
     },
@@ -573,13 +590,22 @@ const STEP_UP_REFUSAL =
 const mounted: ReturnType<typeof mount>[] = []
 const adminAccessReleases: (() => void)[] = []
 
-afterEach(() => {
+afterEach(async () => {
   for (const wrapper of mounted.splice(0)) {
     wrapper.unmount()
   }
   for (const release of adminAccessReleases.splice(0)) release()
   document.body.innerHTML = ''
   document.body.classList.remove('modal-open')
+  await Promise.resolve()
+  try {
+    expect(
+      [...inFlightActions.values()],
+      'test left an action unanswered',
+    ).toEqual([])
+  } finally {
+    inFlightActions.clear()
+  }
 })
 
 function modalEl(id: string): HTMLElement | null {
@@ -2509,6 +2535,8 @@ describe('HilosUserPage merge draft', () => {
         expectedLoserHasSecondFactor: true,
       },
     })
+    world.answerMerge('Merge refused')
+    await flushPromises()
   })
 
   it('preserves both choices on the same candidate and resets both on another candidate', async () => {

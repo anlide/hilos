@@ -5,6 +5,7 @@ import {
   type TableViewportController,
   ActionLifecycle,
   ActionError,
+  type ActionHandle,
   type ActionResult,
   applyServerTime,
   formatCalendarDate,
@@ -77,6 +78,20 @@ function router(overrides: Partial<HilosRouter> = {}): HilosRouter {
 /** The refusal a window meets when its administrator has nothing to confirm with. */
 const STEP_UP_REFUSAL =
   'Add a password, an email or a phone to your account to do this'
+
+const inFlightActions = new Map<ActionHandle, string>()
+
+afterEach(async () => {
+  await Promise.resolve()
+  try {
+    expect(
+      [...inFlightActions.values()],
+      'test left an action unanswered',
+    ).toEqual([])
+  } finally {
+    inFlightActions.clear()
+  }
+})
 
 /**
  * The card's context. A window that takes something away opens on the server's
@@ -313,10 +328,24 @@ function userContext(
     return on(event, listener)
   })
 
+  const actions = new ActionLifecycle(connection)
+  const dispatch = actions.dispatch.bind(actions)
+  actions.dispatch = ((action, data, dispatchOptions) => {
+    const handle = dispatch(action, data, dispatchOptions)
+    if (handle.sent !== false) {
+      inFlightActions.set(handle, `${action}#${handle.requestId}`)
+      const release = () => {
+        inFlightActions.delete(handle)
+      }
+      void handle.done.then(release, release)
+    }
+    return handle
+  }) as ActionLifecycle['dispatch']
+
   return {
     scopes,
     connection,
-    actions: new ActionLifecycle(connection),
+    actions,
     users,
     accountMerge,
     renameElsewhere(name: string): void {
@@ -708,6 +737,10 @@ describe('HilosUserPage', () => {
       fireEvent.click(mergeConfirm())
     })
     expect(merges()).toHaveLength(1)
+
+    await act(async () => {
+      context.answerMerge('Merge refused')
+    })
   })
 
   it('turns Merge off when the other account goes while its merge flies', async () => {
@@ -3741,9 +3774,7 @@ describe('HilosUserPage merge observation, draft and cancellation', () => {
     )
   })
 
-  // FIXME(F-128, 2026-11-22): the second cancel is left unanswered, and its 300 ms loading timer
-  // fires after jsdom teardown (window is not defined); foreign, parked on HIL-2203
-  it.skip('releases cancellation after a dropped reply so it can be requested again', async () => {
+  it('releases cancellation after a dropped reply so it can be requested again', async () => {
     const world = setup(true)
     renderPage(world)
     await click('hilos-user-merge-view')
@@ -3757,6 +3788,7 @@ describe('HilosUserPage merge observation, draft and cancellation', () => {
     ).toBeNull()
     await click('hilos-user-merge-operation-cancel')
     expect(world.sent).toHaveLength(2)
+    await act(async () => world.answerMergeCancel())
   })
 
   it('under StrictMode shows the merge the page answered with and opens its observation', async () => {
