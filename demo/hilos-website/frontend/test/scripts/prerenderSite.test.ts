@@ -1,14 +1,75 @@
 // @vitest-environment node
+import { HilosStaticPage } from '@hilos/vue/base'
 import { Window } from 'happy-dom'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
 
 import { renderSite, siteOrigin } from '../../scripts/prerenderSite.js'
 
 const TEMPLATE =
   '<!doctype html><html><head><title>Shell</title></head><body><div id="app"></div></body></html>'
+const HOME_DESCRIPTION =
+  'Hilos is a real-time PHP framework, built by an AI software factory. When something changes, every open screen that shows it is updated without a reload.'
+const PUBLIC_FILES = {
+  '/': 'home.html',
+  '/about': 'about.html',
+  '/terms': 'terms.html',
+  '/privacy': 'privacy.html',
+  '/license': 'license.html',
+  '/history': 'history.html',
+  '/factory': 'factory.html',
+  '/factory/pipeline': 'factory/pipeline.html',
+  '/factory/checks': 'factory/checks.html',
+  '/factory/dark': 'factory/dark.html',
+  '/demos': 'demos.html',
+  '/video': 'video.html',
+}
 
 function normalizeText(text: string | null | undefined): string {
   return text?.replace(/\s+/g, ' ').trim() ?? ''
+}
+
+function expectPreviewMetadata(
+  document: Window['document'],
+  origin: string,
+  route: string,
+  description: string,
+): void {
+  const { head, title } = document
+  const url = origin + route
+  expect(head.querySelectorAll('title'), url).toHaveLength(1)
+  expect(title, url).toBeTruthy()
+  expect(
+    [...head.querySelectorAll('link[rel="canonical"]')].map((link) =>
+      link.getAttribute('href'),
+    ),
+    url,
+  ).toEqual([url])
+
+  const descriptions = description ? [description] : []
+  for (const [selector, contents] of Object.entries({
+    '[name="description"]': descriptions,
+    '[property="og:description"]': descriptions,
+    '[property="og:url"]': [url],
+    '[property="og:title"]': [title],
+    '[property="og:type"]': ['website'],
+    '[property="og:site_name"]': ['Hilos'],
+    '[property="og:image"]': [`${origin}/hilos-preview-512.png`],
+    '[property="og:image:type"]': ['image/png'],
+    '[property="og:image:width"]': ['512'],
+    '[property="og:image:height"]': ['512'],
+    '[property="og:image:alt"]': [
+      'Hilos logo: a blue circle with a yellow lightning bolt',
+    ],
+    '[name="twitter:card"]': ['summary'],
+  })) {
+    expect(
+      [...head.querySelectorAll(`meta${selector}`)].map((meta) =>
+        meta.getAttribute('content'),
+      ),
+      `${url} meta${selector}`,
+    ).toEqual(contents)
+  }
 }
 
 describe('siteOrigin', () => {
@@ -60,71 +121,12 @@ describe('renderSite', () => {
     expect(contacts?.querySelectorAll('a[href]').length).toBeGreaterThan(0)
     expect(document.querySelectorAll('#app article')).toHaveLength(0)
     expect(document.title).toBe('Real-time PHP framework · Hilos')
-    const description = document
-      .querySelector('meta[name="description"]')
-      ?.getAttribute('content')
-    expect(description).toBe(
-      'Hilos is a real-time PHP framework, built by an AI software factory. When something changes, every open screen that shows it is updated without a reload.',
+    expectPreviewMetadata(
+      document,
+      'https://hilos-dev.org',
+      '/',
+      HOME_DESCRIPTION,
     )
-    expect(
-      document
-        .querySelector('meta[property="og:type"]')
-        ?.getAttribute('content'),
-    ).toBe('website')
-    expect(
-      document
-        .querySelector('meta[property="og:site_name"]')
-        ?.getAttribute('content'),
-    ).toBe('Hilos')
-    expect(
-      document
-        .querySelector('meta[property="og:title"]')
-        ?.getAttribute('content'),
-    ).toBe(document.title)
-    expect(
-      document
-        .querySelector('meta[property="og:description"]')
-        ?.getAttribute('content'),
-    ).toBe(description)
-    expect(
-      document
-        .querySelector('meta[property="og:url"]')
-        ?.getAttribute('content'),
-    ).toBe('https://hilos-dev.org/')
-    expect(
-      document
-        .querySelector('meta[property="og:image"]')
-        ?.getAttribute('content'),
-    ).toBe('https://hilos-dev.org/hilos-preview-512.png')
-    expect(
-      document
-        .querySelector('meta[property="og:image:type"]')
-        ?.getAttribute('content'),
-    ).toBe('image/png')
-    expect(
-      document
-        .querySelector('meta[property="og:image:width"]')
-        ?.getAttribute('content'),
-    ).toBe('512')
-    expect(
-      document
-        .querySelector('meta[property="og:image:height"]')
-        ?.getAttribute('content'),
-    ).toBe('512')
-    expect(
-      document
-        .querySelector('meta[property="og:image:alt"]')
-        ?.getAttribute('content')
-        ?.trim(),
-    ).toBeTruthy()
-    expect(
-      document
-        .querySelector('meta[name="twitter:card"]')
-        ?.getAttribute('content'),
-    ).toBe('summary')
-    expect(
-      document.querySelector('link[rel="canonical"]')?.getAttribute('href'),
-    ).toBe('https://hilos-dev.org/')
     expect(files['robots.txt']).toBe(
       'User-agent: *\nAllow: /\nSitemap: https://hilos-dev.org/sitemap.xml\n',
     )
@@ -142,25 +144,95 @@ describe('renderSite', () => {
       '<loc>https://hilos-dev.org/terms</loc>',
       '<loc>https://hilos-dev.org/video</loc>',
     ])
-    for (const filename of [
-      'about.html',
-      'terms.html',
-      'privacy.html',
-      'license.html',
-      'history.html',
-      'factory.html',
-      'factory/pipeline.html',
-      'factory/checks.html',
-      'factory/dark.html',
-      'demos.html',
-      'video.html',
-    ]) {
+    for (const filename of Object.values(PUBLIC_FILES)) {
       expect(files[filename]).toContain('<div id="app"><')
     }
     expect(files['index.html']).toBeUndefined()
     expect(document.querySelector('#app video')).toBeNull()
     await window.happyDOM.close()
   })
+
+  it('renders unique page descriptions and sitemap URLs in every public head', async () => {
+    const origin = siteOrigin({ HILOS_SITE_ORIGIN: 'https://preview.example/' })
+    const files = await renderSite(TEMPLATE, origin)
+    const canonicalUrls = new Set<string | null | undefined>()
+    const descriptions = new Set<string | null | undefined>()
+    const window = new Window()
+    try {
+      for (const [route, filename] of Object.entries(PUBLIC_FILES)) {
+        const document = new window.DOMParser().parseFromString(
+          files[filename],
+          'text/html',
+        )
+        const subtitle = document.querySelector(
+          '#app [data-id="hilos-page-head-block"] p',
+        )
+        const description =
+          route === '/'
+            ? HOME_DESCRIPTION
+            : normalizeText(subtitle?.textContent)
+        expect(description, route).toBeTruthy()
+        if (route === '/factory/dark') {
+          expect(description).toBe(
+            "A dark factory runs with nobody on the floor. Hilos's factory keeps a person in the loop, on purpose.",
+          )
+        }
+        expectPreviewMetadata(document, origin, route, description)
+        canonicalUrls.add(
+          document.head
+            .querySelector('link[rel="canonical"]')
+            ?.getAttribute('href'),
+        )
+        descriptions.add(
+          document.head
+            .querySelector('meta[name="description"]')
+            ?.getAttribute('content'),
+        )
+      }
+    } finally {
+      await window.happyDOM.close()
+    }
+    expect(canonicalUrls.size).toBe(Object.keys(PUBLIC_FILES).length)
+    expect(descriptions.size).toBe(Object.keys(PUBLIC_FILES).length)
+    expect(files['sitemap.xml'].match(/<loc>[^<]+<\/loc>/g)?.sort()).toEqual(
+      [...canonicalUrls].map((url) => `<loc>${url}</loc>`).sort(),
+    )
+  })
+
+  it.each([
+    { subtitle: undefined, description: '' },
+    { subtitle: ' \n\t ', description: '' },
+    { subtitle: '  Design &\n  "review"  ', description: 'Design & "review"' },
+  ])(
+    'uses the heading subtitle ($subtitle) as the only description source',
+    async ({ subtitle, description }) => {
+      vi.resetModules()
+      vi.doMock(import('../../src/views/History/History.vue'), () => ({
+        default: defineComponent({
+          render: () =>
+            h(HilosStaticPage, { title: 'History', subtitle }, () =>
+              h('p', { 'data-id': 'body-copy' }, 'Text in the page body.'),
+            ),
+        }),
+      }))
+
+      const window = new Window()
+      try {
+        const { renderSite } = await import('../../scripts/prerenderSite.js')
+        const origin = 'https://preview.example'
+        const files = await renderSite(TEMPLATE, origin)
+        window.document.write(files['history.html'])
+        expect(
+          window.document.querySelector('#app [data-id="body-copy"]')
+            ?.textContent,
+        ).toBe('Text in the page body.')
+        expectPreviewMetadata(window.document, origin, '/history', description)
+      } finally {
+        vi.doUnmock(import('../../src/views/History/History.vue'))
+        await window.happyDOM.close()
+      }
+    },
+  )
 
   it('renders the history text without browser globals', async () => {
     const files = await renderSite(TEMPLATE, 'https://hilos-dev.org')

@@ -39,7 +39,8 @@ public address say so.
 
 The browser tab and phone home-screen tile show the Hilos logo; the header
 shows the logo and name (on a narrow screen, only the logo); catalog entries
-show demo signs; and link previews of the home page carry the logo image.
+show demo signs. Link previews for prerendered pages use the page title and
+the Hilos logo image, with a description when one is available.
 There is no sign-in button. Static brand assets come from
 `docs/demo-brand/README.md` (see "Installed copies").
 
@@ -79,15 +80,17 @@ There is no sign-in button. Static brand assets come from
   read-only at `/media/hilos.mp4`. When the file is missing, the `/video`
   page says that the video is unavailable and leads to `/demos`. The file stays
   out of git.
-- **Search engines**: `/` is prerendered into `home.html`, with a description,
-  Open Graph metadata and a canonical URL. Every other page of the table, and
-  Terms, Privacy and License with them, is prerendered into `<address>.html`
-  and listed in `sitemap.xml`; Privacy explains visit recording. Every public
-  page carries its own description, canonical URL and link preview
-  (not built yet: HIL-2523). Deep links receive the `index.html` SPA shell.
-  `robots.txt`, `sitemap.xml` and home metadata use `HILOS_SITE_ORIGIN` from
-  the build environment: `https://localhost` by default and
-  `https://hilos-dev.org` in the production compose file.
+- **Search engines.** The build writes `/` to `home.html` and the other
+  prerendered public pages to `<address>.html`. Their canonical and Open Graph
+  URLs match the addresses in `sitemap.xml`. The home page has its own
+  description. For every other prerendered page, the build uses the visible
+  subtitle under the heading for both description tags. A page with an empty
+  or missing subtitle keeps its link preview metadata and omits the two
+  description tags. The SPA fallback for other deep links is `index.html`.
+  Privacy explains visit recording. `robots.txt`, `sitemap.xml` and the
+  prerendered metadata use `HILOS_SITE_ORIGIN` from the build environment.
+  It defaults to `https://localhost` and is set to `https://hilos-dev.org`
+  in the production compose file.
 - **Sign-in only at `/hilos`**, and registration is closed: an address without
   an account is told so, and no account is created. The one account is issued
   by a command — `admin:create <sessionToken>` makes the browser session an
@@ -135,10 +138,13 @@ History is the sample; each step names its place there.
    frame (`title`, `icon`, `subtitle`), like
    `frontend/src/views/History/History.vue`.
 9. `frontend/src/App.vue` — the import and a row of the `pages` map.
-10. `frontend/scripts/prerenderSite.ts` — a row of `projectPages`: the build
-    writes `<address>.html` and puts the address into `sitemap.xml`. The test
-    is `frontend/test/scripts/prerenderSite.test.ts`: the file and the sitemap
-    line, as for `history`.
+10. Add the page to `projectPages` in
+    [prerenderSite.ts](frontend/scripts/prerenderSite.ts). The build writes
+    `<address>.html` with preview metadata and adds the URL to `sitemap.xml`.
+    Add the route and output filename to `PUBLIC_FILES` and the expected
+    sitemap URL in [prerenderSite.test.ts](frontend/test/scripts/prerenderSite.test.ts),
+    following `/history`. Give the page's frame a subtitle for the description,
+    or assert that both description tags are omitted if the page has no subtitle.
 11. A nested address (`/factory/pipeline`) is prerendered and served as ready
     HTML too; the build writes its files in
     `frontend/scripts/prerenderEntry.ts`.
@@ -146,9 +152,7 @@ History is the sample; each step names its place there.
     `frontend/src/views/License/License.vue` does; the factory section is the
     first such section of the site, and its tab row,
     `frontend/src/views/Factory/factorySection.ts`, is the sample.
-13. The page's own description, canonical URL and link preview
-    (not built yet: HIL-2523).
-14. This README — the row of the page in the table; a task that builds what a
+13. This README — the row of the page in the table; a task that builds what a
     mark names removes that mark.
 
 ## Run it locally

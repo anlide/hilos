@@ -4,6 +4,7 @@ import {
   HilosPages,
   resolvePageTitle,
 } from '@hilos/core/base'
+import { Window } from 'happy-dom'
 import { createSSRApp, h, type Component } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 
@@ -65,22 +66,65 @@ function escapeAttribute(value: string): string {
     .replaceAll("'", '&#39;')
 }
 
-/** Render one static page into the template under its document title. */
+/** Read the paragraph directly below the heading row in the rendered page head. */
+async function readPageSubtitle(body: string): Promise<string> {
+  const window = new Window({ settings: { enableJavaScriptEvaluation: false } })
+  try {
+    const fragment = window.document.createElement('template')
+    fragment.innerHTML = body
+    const heading = fragment.content.querySelector(
+      '[data-id="hilos-page-head-block"] h1[data-id="hilos-page-head-title"]',
+    )
+    const subtitle = heading?.parentElement?.nextElementSibling
+    if (subtitle?.localName === 'p') {
+      return subtitle.textContent.replace(/\s+/g, ' ').trim()
+    }
+    return ''
+  } finally {
+    await window.happyDOM.close()
+  }
+}
+
+/** Render one static page into the template with its search and preview metadata. */
 async function renderStaticPage(
   template: string,
   page: string,
   component: Component,
+  origin: string,
+  route: string,
+  descriptionOverride?: string,
 ): Promise<string> {
   const body = await renderToString(
     createSSRApp({ render: () => h(component) }),
   )
-  const title = resolvePageTitle(page, pageTitles, appName, undefined, true)
+  const title = escapeAttribute(
+    resolvePageTitle(page, pageTitles, appName, undefined, true),
+  )
+  const description = escapeAttribute(
+    descriptionOverride ?? (await readPageSubtitle(body)),
+  )
+  const canonical = escapeAttribute(origin + route)
+  const metadata = [
+    description && `<meta name="description" content="${description}">`,
+    '<meta property="og:type" content="website">',
+    '<meta property="og:site_name" content="Hilos">',
+    `<meta property="og:title" content="${title}">`,
+    description && `<meta property="og:description" content="${description}">`,
+    `<meta property="og:url" content="${canonical}">`,
+    `<meta property="og:image" content="${escapeAttribute(origin + '/hilos-preview-512.png')}">`,
+    '<meta property="og:image:type" content="image/png">',
+    '<meta property="og:image:width" content="512">',
+    '<meta property="og:image:height" content="512">',
+    '<meta property="og:image:alt" content="Hilos logo: a blue circle with a yellow lightning bolt">',
+    '<meta name="twitter:card" content="summary">',
+    `<link rel="canonical" href="${canonical}">`,
+  ]
+    .filter(Boolean)
+    .join('\n')
   return template
     .replace('<div id="app"></div>', () => `<div id="app">${body}</div>`)
-    .replace(
-      /<title>[^<]*<\/title>/,
-      () => `<title>${escapeAttribute(title)}</title>`,
-    )
+    .replace(/<title>[^<]*<\/title>/, () => `<title>${title}</title>`)
+    .replace('</head>', () => `${metadata}\n</head>`)
 }
 
 /** Render the site's public files without browser globals or filesystem I/O. */
@@ -102,6 +146,8 @@ export async function renderSite(
       template,
       page,
       component,
+      origin,
+      route,
     )
     prerenderedRoutes.push(route)
   }
@@ -116,47 +162,25 @@ export async function renderSite(
       template,
       page,
       component,
+      origin,
+      route,
     )
     prerenderedRoutes.push(route)
   }
 
-  const body = await renderToString(createSSRApp({ render: () => h(Main) }))
-  const title = resolvePageTitle(
+  const homeRoute = '/'
+  files['home.html'] = await renderStaticPage(
+    template,
     PAGE_MAIN,
-    pageTitles,
-    appName,
-    undefined,
-    true,
+    Main,
+    origin,
+    homeRoute,
+    'Hilos is a real-time PHP framework, built by an AI software factory. When something changes, every open screen that shows it is updated without a reload.',
   )
-  const description =
-    'Hilos is a real-time PHP framework, built by an AI software factory. When something changes, every open screen that shows it is updated without a reload.'
-  const PREVIEW_IMAGE = '/hilos-preview-512.png'
-  const metadata = [
-    `<meta name="description" content="${escapeAttribute(description)}">`,
-    '<meta property="og:type" content="website">',
-    '<meta property="og:site_name" content="Hilos">',
-    `<meta property="og:title" content="${escapeAttribute(title)}">`,
-    `<meta property="og:description" content="${escapeAttribute(description)}">`,
-    `<meta property="og:url" content="${escapeAttribute(origin + '/')}">`,
-    `<meta property="og:image" content="${escapeAttribute(origin + PREVIEW_IMAGE)}">`,
-    '<meta property="og:image:type" content="image/png">',
-    '<meta property="og:image:width" content="512">',
-    '<meta property="og:image:height" content="512">',
-    '<meta property="og:image:alt" content="Hilos logo: a blue circle with a yellow lightning bolt">',
-    '<meta name="twitter:card" content="summary">',
-    `<link rel="canonical" href="${escapeAttribute(origin + '/')}">`,
-  ].join('\n')
-  files['home.html'] = template
-    .replace('<div id="app"></div>', () => `<div id="app">${body}</div>`)
-    .replace(
-      /<title>[^<]*<\/title>/,
-      () => `<title>${escapeAttribute(title)}</title>`,
-    )
-    .replace('</head>', () => `${metadata}\n</head>`)
   files['robots.txt'] =
     `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`
 
-  const urls = ['/', ...prerenderedRoutes]
+  const urls = [homeRoute, ...prerenderedRoutes]
     .map((path) => `  <url><loc>${escapeAttribute(origin + path)}</loc></url>`)
     .join('\n')
   files['sitemap.xml'] =
