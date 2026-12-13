@@ -1,0 +1,31 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "warehouse_delete",
+        "data": { "id": 21 },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "warehouse_delete", "requestId": "1", "message": "Warehouse “Kyiv” deleted." },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": { "action": "warehouse_delete", "reason": "This warehouse no longer exists", "requestId": "1" },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

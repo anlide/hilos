@@ -81,6 +81,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Closure;
 use RuntimeException;
 
@@ -92,6 +95,9 @@ final class AdminProductStockActionTest extends IntegrationTestCase
     use AdminProductsWindow;
     use CatalogFixtureRows;
     use ProjectTriggers;
+    use ShopWireContract;
+
+    private const string WIRE_REQUEST_ID = '1';
 
     private const string ACTION = EcommerceShopSignalConstants::PRODUCT_STOCK_SET_UNITS;
     private const string ADMIN_KEY = 'stock-edit-admin';
@@ -307,6 +313,19 @@ final class AdminProductStockActionTest extends IntegrationTestCase
             Hilos::$db = $writer;
             $this->releaseProjectTriggers();
         }
+    }
+
+    /** The actual writer returns both outcomes through the Stock page under the same request id. */
+    public function testStockEditAnswersItsWireContract(): void
+    {
+        $this->subscribe(AdminProductStockPage::PAGE, self::ADMIN_KEY);
+        WireContract::read('action/product_stock_set_units.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertShopClientReceives(
+                $case, self::ADMIN_KEY, ProductStockSetUnitsActionDTO::class,
+            ),
+            'success' => fn (WireContractCase $case) => $this->runEdit('  00012  ', 0, self::WIRE_REQUEST_ID, $case),
+            'refused' => fn (WireContractCase $case) => $this->runEdit('0', 0, self::WIRE_REQUEST_ID, $case),
+        ]);
     }
 
     /** Create, repeat, increase and remove stock through the admin connection, keeping its live views current. */
@@ -580,10 +599,15 @@ final class AdminProductStockActionTest extends IntegrationTestCase
      * @param string $units Submitted field text
      * @param int $expectedUnits Units when editing began
      * @param string $requestId Action correlation
+     * @param ?WireContractCase $case Full frame to compare when proving the wire contract
      * @return PageActionErrorSignalData|PageActionSuccessSignalData The tracked reply from the page
      */
-    private function runEdit(string $units, int $expectedUnits, string $requestId): PageActionErrorSignalData|PageActionSuccessSignalData
-    {
+    private function runEdit(
+        string $units,
+        int $expectedUnits,
+        string $requestId,
+        ?WireContractCase $case = null,
+    ): PageActionErrorSignalData|PageActionSuccessSignalData {
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $expectedReceipts = $this->stockActionReceipts($journal);
 
@@ -640,7 +664,7 @@ final class AdminProductStockActionTest extends IntegrationTestCase
         self::assertFalse(Database::hasOpenTransactions());
         $this->worker->deliver($this->library, $answer);
 
-        $reply = self::actionReply($requestId);
+        $reply = self::actionReply($requestId, case: $case);
         self::assertNull(self::nextFrame(), 'The page acknowledges the tracked edit once');
 
         $expectedEntries = [];
@@ -696,11 +720,15 @@ final class AdminProductStockActionTest extends IntegrationTestCase
     /**
      * @param string $requestId Expected action correlation
      * @param string $acceptKey Connection being answered
+     * @param ?WireContractCase $case Full frame to compare when proving the wire contract
      * @return PageActionErrorSignalData|PageActionSuccessSignalData Acknowledgement
      */
-    private static function actionReply(string $requestId, string $acceptKey = self::ADMIN_KEY): PageActionErrorSignalData|PageActionSuccessSignalData
-    {
-        $reply = self::browserFrame($acceptKey);
+    private static function actionReply(
+        string $requestId,
+        string $acceptKey = self::ADMIN_KEY,
+        ?WireContractCase $case = null,
+    ): PageActionErrorSignalData|PageActionSuccessSignalData {
+        $reply = self::browserFrame($acceptKey, $case);
         self::assertTrue($reply instanceof PageActionErrorSignalData || $reply instanceof PageActionSuccessSignalData);
         self::assertSame(self::ACTION, $reply->action);
         self::assertSame($requestId, $reply->requestId);
@@ -740,9 +768,10 @@ final class AdminProductStockActionTest extends IntegrationTestCase
 
     /**
      * @param string $acceptKey Expected recipient
+     * @param ?WireContractCase $case Full frame to compare when proving the wire contract
      * @return SignalDataInterface Payload of the next outgoing frame
      */
-    private static function browserFrame(string $acceptKey): SignalDataInterface
+    private static function browserFrame(string $acceptKey, ?WireContractCase $case = null): SignalDataInterface
     {
         $signal = self::nextFrame();
         self::assertNotNull($signal);
@@ -752,6 +781,9 @@ final class AdminProductStockActionTest extends IntegrationTestCase
             self::assertSame(SignalConstants::ACTION_SUCCESS, $signal->signalName->getName());
         } elseif ($signal->data->data instanceof PageActionErrorSignalData) {
             self::assertSame(SignalConstants::ACTION_ERROR, $signal->signalName->getName());
+        }
+        if ($case !== null) {
+            $case->assertSent(WireContractServer::frame($signal));
         }
 
         return $signal->data->data;

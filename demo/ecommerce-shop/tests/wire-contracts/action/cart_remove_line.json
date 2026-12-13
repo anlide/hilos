@@ -1,0 +1,35 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "cart_remove_line",
+        "data": { "lineId": 12, "ownerKind": "guest" },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "cart_remove_line", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "cart_remove_line",
+          "reason": "This cart item is no longer available.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

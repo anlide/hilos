@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   HilosConnection,
   PageSubscription,
@@ -10,6 +10,7 @@ import {
   type PageRouteMatch,
 } from '@hilos/core/base'
 
+import { scopes as shopScopes } from '../../../src/bootstrap/session.js'
 import {
   ADMIN_PRODUCT_DATA,
   createAdminProductCardSignals,
@@ -28,7 +29,83 @@ import {
 import {
   createAdminProductCartCountSignal,
   createAdminProductPageResponseMatcher,
+  createAdminProductSignals,
 } from '../../../src/views/AdminProduct/adminProductPage.js'
+import {
+  openShopWirePage,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
+
+vi.mock(
+  import('../../../src/bootstrap/connection.js'),
+  async (importOriginal) => {
+    const { shopWireConnectionExports } =
+      await import('../../wireContract/shopWireContract.js')
+    return shopWireConnectionExports(await importOriginal())
+  },
+)
+
+it('reads the full Overview card, cart count and choices from the wire', async () => {
+  await readShopWireContract('page/admin_product.json').prove({
+    admin: (contractCase) => {
+      const { pages, socket, close } = openShopWirePage(shopScopes, {
+        pageResponseMatchers: new Map([
+          [
+            PAGE_ADMIN_PRODUCT,
+            createAdminProductPageResponseMatcher(shopScopes),
+          ],
+        ]),
+      })
+      const params = { productId: '31' }
+      const currentRoute = createSignal<PageRouteMatch>({
+        page: PAGE_ADMIN_PRODUCT,
+        params,
+        admin: true,
+      })
+      const overview = createAdminProductSignals({
+        currentRoute,
+        pageError: pages.pageError,
+        pageLoading: pages.pageLoading,
+      })
+      try {
+        pages.subscribe(PAGE_ADMIN_PRODUCT, params)
+        socket.emit('message', { data: contractCase.text })
+
+        expect(pages.pageLoading.get()).toBe(false)
+        expect(pages.pageIdentity.get()?.pageTabs).toEqual([
+          { page: PAGE_ADMIN_PRODUCT, label: 'Overview' },
+          { page: PAGE_ADMIN_PRODUCT_STOCK, label: 'Stock' },
+        ])
+        expect(overview.product.get()).toEqual({
+          productId: 31,
+          name: 'Tulip bulbs',
+          slug: 'tulip-bulbs',
+          kind: 'stock',
+          price: 41000,
+          categoryId: 21,
+          description: 'Product of the case',
+          pictureFileId: 21002,
+          pictureUrl: '/_hilos/file?id=21002&variant=catalog_lg&v=c6137ebc',
+          editVersion:
+            '268d2ee54ffb9149f6901192fc0cc0e88268f1ec4c1051bd92cf24d68614be27',
+          stock: { units: 42, warehouses: 2, warehouseId: null },
+          viewerCount: 0,
+        })
+        expect(overview.cartCount.get()).toBe(0)
+        expect(overview.categories.get()).toEqual([
+          { value: 21, label: 'Garden' },
+        ])
+        expect(overview.warehouses.get()).toEqual([
+          { value: 41, label: 'Kyiv' },
+          { value: 42, label: 'Lviv' },
+          { value: 43, label: 'Odesa' },
+        ])
+      } finally {
+        close()
+      }
+    },
+  })
+})
 
 function warehousesScope(): Scope {
   const scope = new Scope('page', PAGE_ADMIN_PRODUCT)

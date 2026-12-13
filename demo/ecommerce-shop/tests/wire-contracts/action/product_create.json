@@ -1,0 +1,38 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "product_create",
+        "data": {
+          "name": "Blue vase",
+          "categoryId": 21,
+          "kind": "stock",
+          "price": "2 100,50",
+          "description": "Hand-thrown stoneware",
+          "pictureFileId": 2
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "product_create", "requestId": "1", "message": "Product “Blue vase” added." },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": { "action": "product_create", "reason": "Write at most two digits after the point", "requestId": "1" },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

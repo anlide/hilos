@@ -14,7 +14,7 @@
     "test:popup-geometry:build": "tsc --noEmit -p tests/popupGeometry/tsconfig.json && vite build --config tests/popupGeometry/vite.config.ts && node node_modules/@hilos/core/bin/theme-head.mjs dist/__popup_geometry",
     "preview": "vite preview",
     "precheck": "node ../../../framework/frontend/scripts/generate-license-inventory.mjs",
-    "check": "node ../../../framework/frontend/scripts/check-app-routes.mjs src/pages/routes.ts && tsc --noEmit -p tsconfig.json",
+    "check": "node ../../../framework/frontend/scripts/check-app-routes.mjs src/pages/routes.ts && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "test": "node ../../../framework/frontend/scripts/check-app-routes.mjs src/pages/routes.ts && vitest run",
     "lint": "eslint . --max-warnings 0",
     "lint:fix": "eslint . --fix",

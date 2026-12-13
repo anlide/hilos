@@ -114,6 +114,9 @@ abstract class ProductsTableEnvironment extends StockLibraryEnvironment
      * @param int $price Price in kopecks
      * @param int $changedAt Moment of the last edit, epoch milliseconds
      * @param string $description Description stored for this fixture
+     * @param ?string $slug Route slug, or null for a unique generated address
+     * @param ?int $pictureFileId Registry id, or null for a new file
+     * @param ?int $id Stable product id when it contributes to an edit version
      * @return int Id of the new product
      */
     protected static function productIn(
@@ -123,14 +126,17 @@ abstract class ProductsTableEnvironment extends StockLibraryEnvironment
         int $price,
         int $changedAt,
         string $description = 'Product of the case',
+        ?string $slug = null,
+        ?int $pictureFileId = null,
+        ?int $id = null,
     ): int {
-        $slug = 'product-' . RandomHelper::hex(8);
+        $slug ??= 'product-' . RandomHelper::hex(8);
         Database::sql(
-            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at, created_at) '
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [$name, $categoryId, $kind->value, $price, $description, self::pictureFile(), $slug, $changedAt, $changedAt],
+            'INSERT INTO product (id, name, category_id, kind, price, description, picture_file_id, slug, changed_at, created_at) '
+            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [$id, $name, $categoryId, $kind->value, $price, $description, $pictureFileId ?? self::pictureFile(), $slug, $changedAt, $changedAt],
         );
 
-        return Database::lastInsertId();
+        return $id ?? Database::lastInsertId();
     }
 }

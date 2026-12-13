@@ -19,6 +19,7 @@ use Demo\EcommerceShop\Pages\DTO\ProductPicturePublishActionDTO;
 use Demo\EcommerceShop\Pages\DTO\ProductUpdateActionDTO;
 use Demo\EcommerceShop\Tables\Product\ProductsTable;
 use Demo\EcommerceShop\Tables\Product\ProductTableRow;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
@@ -39,6 +40,8 @@ use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Files\DTO\FilesPublishedSignalData;
 use Hilos\Files\HilosFiles;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Testing\IntegrationTest;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -46,12 +49,39 @@ use PHPUnit\Framework\Attributes\DataProvider;
 #[IntegrationTest]
 final class AdminProductEditTest extends AdminProductsPageActionEnvironment
 {
+    use ShopWireContract;
+
+    private const string WIRE_REQUEST_ID = '1';
+
     /** Connects an administrator and a signed-in visitor on an empty catalog with one category. */
     protected function setUpInTransaction(): void
     {
         parent::setUpInTransaction();
-        $this->categoryId = self::category('Ceramics');
+        $this->categoryId = self::category('Ceramics', id: 21);
         $this->connectProductPageUsers();
+    }
+
+    /** A current edit succeeds and resubmitting its old version is refused. */
+    public function testProductUpdateAnswersItsWireContract(): void
+    {
+        $productId = self::productIn(
+            $this->categoryId, ProductKind::STOCK, 'Blue vase', 41000, 1795132800123,
+            pictureFileId: self::pictureFile(id: self::WIRE_PICTURE_FILE_ID), id: 32,
+        );
+        self::holdCatalog();
+        $payload = $this->input($this->openOverview(self::ADMIN_KEY, $productId));
+        self::assertSame([], $this->actionFrames(self::ADMIN_KEY));
+        WireContract::read('action/product_update.json', self::WIRE_SAMPLES)->prove([
+            'request' => function (WireContractCase $case) use ($payload): void {
+                self::assertSame(
+                    $payload[ProductUpdateActionDTO::expectedVersion],
+                    $case->frame[SignalPayloadConstants::FIELD_DATA][ProductUpdateActionDTO::expectedVersion],
+                );
+                $this->assertShopClientReceives($case, self::ADMIN_KEY, ProductUpdateActionDTO::class);
+            },
+            'success' => fn (WireContractCase $case) => $this->assertProductUpdateAnswer($case, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertProductUpdateAnswer($case, $payload),
+        ]);
     }
 
     /** @param ProductKind $kind Kind of product to edit */
@@ -226,6 +256,16 @@ final class AdminProductEditTest extends AdminProductsPageActionEnvironment
         $this->dispatchAction(EcommerceShopSignalConstants::PRODUCT_UPDATE, $input, 'non-admin', self::VISITOR_KEY);
         self::assertSame(ActionForbiddenException::ERROR_CODE, $this->refusal('non-admin', self::VISITOR_KEY)->errorCode);
         self::assertSame($saved, self::storedProduct($productId));
+    }
+
+    /**
+     * @param WireContractCase $case Expected tracked acknowledgement
+     * @param array<string, int|string|null> $payload Edit carrying the original version
+     */
+    private function assertProductUpdateAnswer(WireContractCase $case, array $payload): void
+    {
+        $this->dispatchAction(EcommerceShopSignalConstants::PRODUCT_UPDATE, $payload, self::WIRE_REQUEST_ID);
+        $this->assertShopActionAnswer($case, self::ADMIN_KEY);
     }
 
     /**

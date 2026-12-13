@@ -10,6 +10,7 @@ use Demo\EcommerceShop\Agents\Hilos\UserAgent;
 use Demo\EcommerceShop\Constants\AgentType;
 use Demo\EcommerceShop\Constants\EcommerceShopSignalConstants;
 use Demo\EcommerceShop\Constants\ProductKind;
+use Demo\EcommerceShop\Database\Actions\CartLineRules;
 use Demo\EcommerceShop\Database\Actions\ProductFields;
 use Demo\EcommerceShop\Database\Database;
 use Demo\EcommerceShop\Database\DTO\ProductStockTotalsCollection;
@@ -25,6 +26,8 @@ use Demo\EcommerceShop\Files\CatalogPictureUploadTarget;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\CartPage;
 use Demo\EcommerceShop\Pages\DTO\CartRemoveLineActionDTO;
+use Demo\EcommerceShop\Pages\DTO\CartSetQuantityActionDTO;
+use Demo\EcommerceShop\Pages\DTO\CartStepQuantityActionDTO;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Hilos\Auth\Session\SessionToken;
 use Hilos\Constants\HttpConstants;
@@ -37,6 +40,7 @@ use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
@@ -68,6 +72,9 @@ use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -77,6 +84,10 @@ use ReflectionProperty;
 #[IntegrationTest]
 final class CartPageTest extends CartPageEnvironment
 {
+    use ShopWireContract;
+
+    private const string WIRE_REQUEST_ID = '1';
+
     /** Two guest sessions and an account get distinct carts, and a settled empty session gets a complete answer. */
     public function testEachOwnerGetsItsOwnCartAndAnEmptyCartStillAnswers(): void
     {
@@ -585,6 +596,54 @@ final class CartPageTest extends CartPageEnvironment
         } finally {
             TruthSourceRegistry::unregisterAgent($guest->getId());
         }
+    }
+
+    /** Answers a removal and then refuses the same line after it is gone. */
+    public function testCartRemoveLineAnswersItsWireContract(): void
+    {
+        $sessionId = self::storedSession();
+        $productId = self::product(ProductKind::STOCK);
+        $lineId = self::guestLine($sessionId, $productId, 2);
+        $guest = new GuestCartsLibraryAgent();
+        try {
+            OwnershipDeclaration::claimAll($guest);
+            self::connect(self::FIRST, null, $sessionId);
+            $this->subscribe($guest, self::FIRST);
+            self::assertSame([$lineId], array_column($this->cart(self::FIRST)['lines'], 'lineId'));
+
+            $remove = function (WireContractCase $case) use ($guest, $lineId): void {
+                $this->removeLine($guest, self::FIRST, $lineId, CartRemoveLineActionDTO::GUEST, $case);
+            };
+            WireContract::read('action/cart_remove_line.json', self::WIRE_SAMPLES)->prove([
+                'request' => fn (WireContractCase $case) => $this->assertShopClientReceives($case, self::FIRST, CartRemoveLineActionDTO::class),
+                'success' => $remove,
+                'refused' => $remove,
+            ]);
+        } finally {
+            TruthSourceRegistry::unregisterAgent($guest->getId());
+        }
+    }
+
+    /** Steps down to one unit, then refuses a second decrement. */
+    public function testCartStepQuantityAnswersItsWireContract(): void
+    {
+        $this->proveGuestQuantityAction(
+            'action/cart_step_quantity.json',
+            CartStepQuantityActionDTO::class,
+            EcommerceShopSignalConstants::CART_STEP_QUANTITY,
+            ['step' => CartLineRules::STEP_DOWN],
+        );
+    }
+
+    /** Sets the typed quantity, then refuses an edit based on the previous quantity. */
+    public function testCartSetQuantityAnswersItsWireContract(): void
+    {
+        $this->proveGuestQuantityAction(
+            'action/cart_set_quantity.json',
+            CartSetQuantityActionDTO::class,
+            EcommerceShopSignalConstants::CART_SET_QUANTITY,
+            ['quantity' => ' 4 ', 'expectedQuantity' => 2],
+        );
     }
 
     /** Account Remove deletes its unavailable line while another account keeps the same product. */
@@ -1502,20 +1561,63 @@ final class CartPageTest extends CartPageEnvironment
     }
 
     /**
+     * @param string $path Wire sample address
+     * @param class-string<ActionPayloadDTO> $payloadType Registered action payload
+     * @param string $action Action applied twice to the same cart line
+     * @param array<string, int|string> $edit Quantity fields sent by the browser
+     */
+    private function proveGuestQuantityAction(string $path, string $payloadType, string $action, array $edit): void
+    {
+        $sessionId = self::storedSession();
+        $productId = self::product(ProductKind::STOCK);
+        self::stock($productId, self::warehouse(), 10);
+        $lineId = self::guestLine($sessionId, $productId, 2);
+        $guest = new GuestCartsLibraryAgent();
+        try {
+            OwnershipDeclaration::claimAll($guest);
+            self::connect(self::FIRST, null, $sessionId);
+            $this->subscribe($guest, self::FIRST);
+            self::assertSame([$lineId], array_column($this->cart(self::FIRST)['lines'], 'lineId'));
+
+            $signal = new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET),
+                new SignalType(SignalTypeConstants::ACTION),
+                new SignalName($action),
+                new WebSocketActionSignalDTO(self::FIRST, $action, [
+                    'lineId' => $lineId, 'ownerKind' => CartStepQuantityActionDTO::GUEST, ...$edit,
+                ], self::WIRE_REQUEST_ID),
+            );
+            $update = fn (WireContractCase $case) => $this->deliverTrackedCartAction($guest, $signal, $case);
+            WireContract::read($path, self::WIRE_SAMPLES)->prove([
+                'request' => fn (WireContractCase $case) => $this->assertShopClientReceives($case, self::FIRST, $payloadType),
+                'success' => $update,
+                'refused' => $update,
+            ]);
+        } finally {
+            TruthSourceRegistry::unregisterAgent($guest->getId());
+        }
+    }
+
+    /**
      * @param string $acceptKey Acting connection
      * @param int $lineId Saved cart row
      * @param string $ownerKind Cart kind the browser saw
+     * @param ?string $requestId Original request correlation if fixed by the wire example
      * @return SignalDTO Incoming WebSocket action
      */
-    private static function removeLineSignal(string $acceptKey, int $lineId, string $ownerKind): SignalDTO
-    {
+    private static function removeLineSignal(
+        string $acceptKey,
+        int $lineId,
+        string $ownerKind,
+        ?string $requestId = null,
+    ): SignalDTO {
         $action = EcommerceShopSignalConstants::CART_REMOVE_LINE;
 
         return new SignalDTO(
             new SignalSource(SignalSource::WEBSOCKET),
             new SignalType(SignalTypeConstants::ACTION),
             new SignalName($action),
-            new WebSocketActionSignalDTO($acceptKey, $action, ['lineId' => $lineId, 'ownerKind' => $ownerKind], 'remove-' . $lineId),
+            new WebSocketActionSignalDTO($acceptKey, $action, ['lineId' => $lineId, 'ownerKind' => $ownerKind], $requestId ?? 'remove-' . $lineId),
         );
     }
 
@@ -1524,6 +1626,7 @@ final class CartPageTest extends CartPageEnvironment
      * @param string $acceptKey Acting connection
      * @param int $lineId Saved cart row
      * @param string $ownerKind Cart kind the browser saw
+     * @param ?WireContractCase $wireCase Sample to compare with the reply sent by the worker
      * @return PageActionSuccessSignalData|PageActionErrorSignalData Tracked action acknowledgement
      */
     private function removeLine(
@@ -1531,8 +1634,28 @@ final class CartPageTest extends CartPageEnvironment
         string $acceptKey,
         int $lineId,
         string $ownerKind,
+        ?WireContractCase $wireCase = null,
     ): PageActionSuccessSignalData|PageActionErrorSignalData {
-        $signal = self::removeLineSignal($acceptKey, $lineId, $ownerKind);
+        return $this->deliverTrackedCartAction(
+            $owner,
+            self::removeLineSignal($acceptKey, $lineId, $ownerKind, $wireCase === null ? null : self::WIRE_REQUEST_ID),
+            $wireCase,
+        );
+    }
+
+    /**
+     * @param AgentInterface $owner Agent serving the actual subscription
+     * @param SignalDTO $signal Tracked browser request
+     * @param ?WireContractCase $wireCase Sample to compare with the reply sent by the worker
+     * @return PageActionSuccessSignalData|PageActionErrorSignalData Tracked action acknowledgement
+     */
+    private function deliverTrackedCartAction(
+        AgentInterface $owner,
+        SignalDTO $signal,
+        ?WireContractCase $wireCase,
+    ): PageActionSuccessSignalData|PageActionErrorSignalData {
+        $action = $signal->data;
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $action);
         self::assertEquals([new AgentDestination($owner->getType(), $owner->getIndex())], Hilos::$sr->getDestinations($signal));
         $this->deliverCartWorkerMessage(new DaemonAgentMessageDTO($owner->getId(), $signal));
         $replies = [];
@@ -1545,13 +1668,14 @@ final class CartPageTest extends CartPageEnvironment
             }
             self::assertNotInstanceOf(PageResponseSignalData::class, $frame->data);
             if ($frame->data instanceof PageActionSuccessSignalData || $frame->data instanceof PageActionErrorSignalData) {
-                self::assertSame($acceptKey, $frame->targetAcceptKey);
+                self::assertSame($action->acceptKey, $frame->targetAcceptKey);
+                $wireCase?->assertSent(WireContractServer::frame($queued));
                 $replies[] = $frame->data;
             }
         }
         self::assertCount(1, $replies);
-        self::assertSame('remove-' . $lineId, $replies[0]->requestId);
-        self::assertSame(EcommerceShopSignalConstants::CART_REMOVE_LINE, $replies[0]->action);
+        self::assertSame($action->requestId, $replies[0]->requestId);
+        self::assertSame($action->action, $replies[0]->action);
 
         return $replies[0];
     }

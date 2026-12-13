@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "category_update",
+        "data": {
+          "id": 11,
+          "name": "  Garden roses ",
+          "description": " Fresh cut roses ",
+          "pictureFileId": null,
+          "expectedName": "Roses",
+          "expectedDescription": "Flowers of the case",
+          "expectedPictureFileId": 1
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "category_update",
+          "requestId": "1",
+          "message": "Category “Garden roses” saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "category_update",
+          "reason": "The category changed elsewhere. Review the current values and save again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

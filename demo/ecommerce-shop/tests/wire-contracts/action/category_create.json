@@ -1,0 +1,43 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "category_create",
+        "data": {
+          "name": "  Lilies ",
+          "description": " White lilies ",
+          "pictureFileId": 2
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "category_create",
+          "requestId": "1",
+          "message": "Category “Lilies” added."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "category_create",
+          "reason": "A category with this name already exists",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

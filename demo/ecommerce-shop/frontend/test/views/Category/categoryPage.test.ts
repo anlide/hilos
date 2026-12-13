@@ -1,12 +1,27 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createSignal, ScopeManager, type PageError } from '@hilos/core/base'
 
+import {
+  openShopWirePage,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
+import { scopes as shopScopes } from '../../../src/bootstrap/session.js'
 import { PAGE_CATEGORY } from '../../../src/pages/keys.js'
 import { router } from '../../../src/pages/routes.js'
 import {
   createCategoryPage,
   resolveCategoryDetails,
 } from '../../../src/views/Category/categoryPage.js'
+import { createCategoryProductsTable } from '../../../src/views/Category/categoryProductsTable.js'
+
+vi.mock(
+  import('../../../src/bootstrap/connection.js'),
+  async (importOriginal) => {
+    const { shopWireConnectionExports } =
+      await import('../../wireContract/shopWireContract.js')
+    return shopWireConnectionExports(await importOriginal())
+  },
+)
 
 const category = {
   id: 7,
@@ -96,5 +111,51 @@ describe('createCategoryPage', () => {
     } finally {
       stop()
     }
+  })
+})
+
+it('reads the category card and product window in the category wire contract', async () => {
+  await readShopWireContract('page/category.json').prove({
+    guest: (contractCase) => {
+      const route = router.match('/category/roses')
+      const { socket, pages, close } = openShopWirePage(shopScopes)
+      const { details, watchDetails } = createCategoryPage(shopScopes, {
+        currentRoute: createSignal(route),
+        pageError: createSignal<PageError | null>(null),
+        pageLoading: createSignal(false),
+        onLeave: () => () => undefined,
+      })
+      const stop = watchDetails()
+      const table = createCategoryProductsTable(PAGE_CATEGORY, 1)
+      try {
+        pages.subscribe(PAGE_CATEGORY, route.params)
+        table.start()
+        socket.emit('message', { data: contractCase.text })
+
+        expect(details.get()).toEqual({
+          id: 1,
+          slug: 'roses',
+          name: 'Roses',
+          description: 'Flowers of the case',
+        })
+        expect(table.controller.rows.get().map(({ row }) => row)).toEqual([
+          {
+            id: 2,
+            slug: 'rose',
+            name: 'Rose',
+            pictureUrl: '/_hilos/file?id=21002&variant=catalog_tile&v=2ad0d060',
+            pictureAlt: '',
+            kind: 'stock',
+            price: 100,
+            units: 0,
+            availability: 'out_of_stock',
+          },
+        ])
+      } finally {
+        stop()
+        table.dispose()
+        close()
+      }
+    },
   })
 })

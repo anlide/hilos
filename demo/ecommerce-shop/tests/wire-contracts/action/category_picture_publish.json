@@ -1,0 +1,42 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "category_picture_publish",
+        "data": { "clientUploadId": "upload-roses" },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "category_picture_publish",
+          "requestId": "1",
+          "reply": {
+            "fileId": 21002,
+            "picture": "/_hilos/file?id=21002&variant=catalog_sm&v=c8068463"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "category_picture_publish",
+          "reason": "This file has not finished uploading",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

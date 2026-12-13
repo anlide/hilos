@@ -37,6 +37,7 @@ use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\CartPage;
 use Demo\EcommerceShop\Pages\DTO\CartRemoveLineActionDTO;
 use Demo\EcommerceShop\Pages\DTO\CartStepQuantityActionDTO;
+use Demo\EcommerceShop\Pages\DTO\CartVoucherApplyActionDTO;
 use Demo\EcommerceShop\Pages\DTO\CartVoucherRemoveActionDTO;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Hilos\Auth\Session\DTO\SessionsSweptSignalData;
@@ -60,6 +61,7 @@ use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\Destination\WebSocketDestination;
@@ -100,6 +102,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use mysqli;
@@ -117,11 +122,13 @@ use RuntimeException;
  * actions. The guest carts library and the person's agent start the way their workers start
  * them. Lines written before the library starts enter its mirror, and a line written past it
  * after startup is visible only in storage. The person's agent reads its person's lines from
- * the database. Cases use products from the seeded catalog. Teardown removes the case's lines,
- * sessions, people, and vouchers, and forgets the memory that read them.
+ * the database. The publication contract prepares its own catalog. Teardown removes the case's
+ * rows and forgets the memory that read them.
  */
 final class CartStateTest extends IntegrationTestCase
 {
+    use ShopWireContract;
+
     private const int SESSION = 101;
     private const int OTHER_SESSION = 102;
     private const string FIRST_TAB = 'cart-step-first';
@@ -133,6 +140,7 @@ final class CartStateTest extends IntegrationTestCase
     private const string VOUCHER_ACTION = EcommerceShopSignalConstants::CART_APPLY_VOUCHER;
     private const string REMOVE_VOUCHER_ACTION = EcommerceShopSignalConstants::CART_REMOVE_VOUCHER;
     private const string LINE_UNAVAILABLE = 'This cart item is no longer available.';
+    private const string WIRE_REQUEST_ID = '1';
 
     /** @var list<int> People the case created, removed after it */
     private array $userIds = [];
@@ -143,9 +151,13 @@ final class CartStateTest extends IntegrationTestCase
     /** @var list<int> Guest sessions the case created, removed after it */
     private array $guestSessionIds = [];
 
+    /** @var list<int> Cart lines the case added at fixed session addresses */
+    private array $fixedGuestLineIds = [];
+
     private ?GuestCartsLibraryAgent $carts = null;
     private ?EcommerceShopWorkerManager $cartWorker = null;
     private ?BrowserContext $previousBrowser = null;
+    private ?CartWireCatalog $wireCatalog = null;
 
     /** @var array{id: int, units: int}|null Stock row changed by an account action case */
     private ?array $previousStock = null;
@@ -167,7 +179,9 @@ final class CartStateTest extends IntegrationTestCase
                     $this->previousStock['id'],
                 ]);
             }
-            Database::sqlRun('DELETE FROM `session_product_cart` WHERE `session_id` IN (?, ?)', [self::SESSION, self::OTHER_SESSION]);
+            foreach ($this->fixedGuestLineIds as $lineId) {
+                Database::sqlRun('DELETE FROM `session_product_cart` WHERE `id` = ?', [$lineId]);
+            }
             foreach ($this->guestSessionIds as $sessionId) {
                 Database::sqlRun('DELETE FROM `session_product_cart` WHERE `session_id` = ?', [$sessionId]);
                 Database::sqlRun('DELETE FROM `session_voucher_cart` WHERE `session_id` = ?', [$sessionId]);
@@ -184,6 +198,7 @@ final class CartStateTest extends IntegrationTestCase
                 $vouchers = implode(',', $this->voucherIds);
                 Database::sqlRun("DELETE FROM `voucher` WHERE `id` IN ({$vouchers})");
             }
+            $this->wireCatalog?->remove();
             Hilos::$db->forgetLoadedDataForTest();
         } finally {
             if ($this->carts !== null) {
@@ -200,6 +215,86 @@ final class CartStateTest extends IntegrationTestCase
             Hilos::$sr = null;
             parent::tearDown();
         }
+    }
+
+    /** Applies a saved voucher and refuses an unknown code through the same subscription. */
+    public function testCartApplyVoucherAnswersItsWireContract(): void
+    {
+        $this->createVoucher('CARTWIRE25', 25);
+        $sessionId = $this->storedGuestSession();
+        $this->startCartWorker();
+        $guest = $this->guestCarts();
+        $this->connectCartTab(self::FIRST_TAB, null, $sessionId);
+        $this->subscribeCart($guest, self::FIRST_TAB);
+        $this->takeCartPage(self::FIRST_TAB);
+
+        $apply = self::cartVoucherSignal(self::WIRE_REQUEST_ID, '  CartWire25  ', CartStepQuantityActionDTO::GUEST);
+        $unknown = self::cartVoucherSignal(self::WIRE_REQUEST_ID, 'CARTWIREUNKNOWN', CartStepQuantityActionDTO::GUEST);
+        $this->proveCartAction('action/cart_apply_voucher.json', CartVoucherApplyActionDTO::class, $guest, $apply, $unknown);
+    }
+
+    /** Refuses removal of the formerly displayed voucher and accepts removal of its replacement. */
+    public function testCartRemoveVoucherAnswersItsWireContract(): void
+    {
+        $sessionId = $this->storedGuestSession();
+        $original = $this->createVoucher('CARTWIREOLD', 10);
+        $replacement = $this->createVoucher('CARTWIREREPLACE', 25);
+        $this->startCartWorker();
+        $guest = $this->guestCarts();
+        $this->underAgent($guest, static fn () => $guest->applyVoucher($sessionId, $original->code));
+        $this->drainSignals();
+        $this->connectCartTab(self::FIRST_TAB, null, $sessionId);
+        $this->subscribeCart($guest, self::FIRST_TAB, 1);
+        [$cart, $proof] = $this->takeProvenCart(self::FIRST_TAB);
+        self::assertSame($original->id, $cart['voucher']['id']);
+        $this->underAgent($guest, static fn () => $guest->applyVoucher($sessionId, $replacement->code));
+        $this->drainSignals();
+
+        $remove = self::cartVoucherRemoveSignal(self::WIRE_REQUEST_ID, $replacement->id, CartStepQuantityActionDTO::GUEST, $proof);
+        $stale = self::cartVoucherRemoveSignal(self::WIRE_REQUEST_ID, $original->id, CartStepQuantityActionDTO::GUEST, $proof);
+        $this->proveCartAction('action/cart_remove_voucher.json', CartVoucherRemoveActionDTO::class, $guest, $remove, $stale);
+    }
+
+    /** The guest library and person agent each publish the whole cart through their own group. */
+    public function testCartStatePublicationsAnswerTheirWireContract(): void
+    {
+        $this->wireCatalog = new CartWireCatalog();
+        $firstProduct = $this->wireCatalog->addProduct();
+        $secondProduct = $this->wireCatalog->addProduct();
+        $sessionId = $this->storedGuestSession();
+        self::guestLine($sessionId, $secondProduct, 2);
+        self::guestLine($sessionId, $firstProduct, 1);
+        $personId = $this->person('Cart wire shopper');
+        self::accountLine($personId, $firstProduct, 3);
+        $voucher = $this->createVoucher('CARTWIRE' . $sessionId, 15);
+        $account = $this->personAgent($personId);
+        $this->underAgent($account, static fn () => $account->applyVoucher($voucher->code));
+        $this->drainSignals();
+
+        WireContract::read('frame/cart_state.json', self::WIRE_SAMPLES)->prove([
+            'guest' => function (WireContractCase $case) use ($sessionId, $firstProduct, $secondProduct): void {
+                Database::transaction(DatabaseNames::PRIMARY, function () use ($sessionId): void {
+                    $this->askGuestCart($sessionId);
+                    self::assertSame([], $this->cartStates());
+                });
+                self::assertSame([[CartGroup::forSession($sessionId, 0), [
+                    'userId' => null,
+                    'lines' => [['productId' => $secondProduct, 'quantity' => 2], ['productId' => $firstProduct, 'quantity' => 1]],
+                    'voucherId' => null,
+                ]]], $this->cartStates($case));
+            },
+            'account' => function (WireContractCase $case) use ($personId, $firstProduct, $voucher): void {
+                Database::transaction(DatabaseNames::PRIMARY, function () use ($personId): void {
+                    $this->askAccountCart($personId);
+                    self::assertSame([], $this->cartStates());
+                });
+                self::assertSame([[CartGroup::forUser($personId), [
+                    'userId' => $personId,
+                    'lines' => [['productId' => $firstProduct, 'quantity' => 3]],
+                    'voucherId' => $voucher->id,
+                ]]], $this->cartStates($case));
+            },
+        ]);
     }
 
     public function testGuestStepsTheSavedLineAndPublishesOnlyToItsSession(): void
@@ -311,7 +406,7 @@ final class CartStateTest extends IntegrationTestCase
         $sessionId = $this->storedGuestSession();
         Hilos::$db->sessions[$sessionId]->actions->bindUser($userId);
         $lineId = self::accountLine($userId, $productId, 2);
-        $source = self::guestLine(self::SESSION, $productId, 3);
+        $source = $this->fixedGuestLine(self::SESSION, $productId, 3);
         Database::sqlRun('INSERT INTO shop_guest_cart_transfer (session_id, cart_epoch, user_id) VALUES (?, 0, ?)', [self::SESSION, $userId]);
         $transferId = (int)Database::sql(
             'SELECT id FROM shop_guest_cart_transfer WHERE session_id = ? AND cart_epoch = 0',
@@ -541,7 +636,7 @@ final class CartStateTest extends IntegrationTestCase
         $sessionId = $this->storedGuestSession();
         $userId = $this->person('Cart handoff shopper');
         $lineId = self::guestLine($sessionId, $productId, 2);
-        $foreignLineId = self::guestLine(self::OTHER_SESSION, $productId, 2);
+        $foreignLineId = $this->fixedGuestLine(self::OTHER_SESSION, $productId, 2);
         $accountLineId = self::accountLine($userId, $productId, 2);
         $this->startCartWorker();
         $guest = $this->guestCarts();
@@ -967,7 +1062,7 @@ final class CartStateTest extends IntegrationTestCase
         $sessionId = $this->storedGuestSession();
         self::guestLine($sessionId, $tulips, 2);
         self::guestLine($sessionId, $roses, 1);
-        self::guestLine(self::OTHER_SESSION, $roses, 3);
+        $this->fixedGuestLine(self::OTHER_SESSION, $roses, 3);
         $this->drainSignals();
 
         $this->askGuestCart($sessionId);
@@ -1103,7 +1198,7 @@ final class CartStateTest extends IntegrationTestCase
     public function testTheSweepTellsNoCart(): void
     {
         [$roses] = self::seededProducts();
-        self::guestLine(self::SESSION, $roses, 1);
+        $this->fixedGuestLine(self::SESSION, $roses, 1);
         $carts = $this->guestCarts();
         $this->drainSignals();
 
@@ -2919,6 +3014,40 @@ final class CartStateTest extends IntegrationTestCase
     }
 
     /**
+     * @param string $path Sample address
+     * @param class-string<ActionPayloadDTO> $payloadType Registered payload for the action
+     * @param AgentInterface $owner Cart owner serving the subscription
+     * @param SignalDTO $accepted Action on a current cart
+     * @param SignalDTO $refused Action the cart must refuse
+     */
+    private function proveCartAction(
+        string $path,
+        string $payloadType,
+        AgentInterface $owner,
+        SignalDTO $accepted,
+        SignalDTO $refused,
+    ): void {
+        WireContract::read($path, self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertShopClientReceives($case, self::FIRST_TAB, $payloadType),
+            'success' => fn (WireContractCase $case) => $this->assertCartWireReply($owner, $accepted, $case),
+            'refused' => fn (WireContractCase $case) => $this->assertCartWireReply($owner, $refused, $case),
+        ]);
+    }
+
+    /**
+     * @param AgentInterface $owner Cart owner serving the subscription
+     * @param SignalDTO $action Tracked browser action routed to the owner
+     * @param WireContractCase $case Expected frame once the worker has handled the action
+     */
+    private function assertCartWireReply(AgentInterface $owner, SignalDTO $action, WireContractCase $case): void
+    {
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $action->data);
+        self::assertSame(self::WIRE_REQUEST_ID, $action->data->requestId);
+        $this->dispatchCartAction($owner, $action);
+        $this->takeCartActionOutcome(self::WIRE_REQUEST_ID, $action->data->action, $case);
+    }
+
+    /**
      * @param string $requestId Request correlation
      * @param int $lineId Saved line PK
      * @param string $kind Owner kind captured by the caller
@@ -3010,12 +3139,16 @@ final class CartStateTest extends IntegrationTestCase
     /**
      * @param string $requestId Request expected to receive the sole personal reply
      * @param string $action Cart action expected in the reply
+     * @param ?WireContractCase $wireCase Sample for the complete personal reply
      * @return array{list<DbSyncCreatedSignalData|DbSyncUpdatedSignalData|DbSyncDeletedSignalData>,
      *     list<array{string, array<string, mixed>, list<string>}>, PageActionSuccessSignalData|PageActionErrorSignalData}
      *     Persisted facts, group delivery and ack
      */
-    private function takeCartActionOutcome(string $requestId, string $action = self::STEP_ACTION): array
-    {
+    private function takeCartActionOutcome(
+        string $requestId,
+        string $action = self::STEP_ACTION,
+        ?WireContractCase $wireCase = null,
+    ): array {
         $facts = [];
         $states = [];
         $replies = [];
@@ -3052,6 +3185,7 @@ final class CartStateTest extends IntegrationTestCase
                 self::assertSame($requestId, $frame->data->requestId);
                 self::assertSame($outcome, $frame->data->getEnvelopeOutcome());
                 self::assertSame($requestId, $frame->data->getEnvelopeRequestId());
+                $wireCase?->assertSent(WireContractServer::frame($signal));
                 $replies[] = $frame->data;
             }
             if ($frame->data instanceof CartStateSignalData) {
@@ -3216,9 +3350,10 @@ final class CartStateTest extends IntegrationTestCase
     /**
      * Drains the queue and returns every cart frame sent to a group, in order.
      *
+     * @param ?WireContractCase $wireCase Sample for the complete publication
      * @return list<array{string, array<string, mixed>}> Each frame's group and its payload as the wire carries it
      */
-    private function cartStates(): array
+    private function cartStates(?WireContractCase $wireCase = null): array
     {
         $states = [];
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
@@ -3228,6 +3363,7 @@ final class CartStateTest extends IntegrationTestCase
             self::assertSame(SignalTypeConstants::WS_GROUP, $signal->signalType->getType());
             $data = $signal->data;
             self::assertInstanceOf(WebSocketSignalData::class, $data);
+            $wireCase?->assertSent(WireContractServer::frame($signal));
             $states[] = self::cartState($data);
         }
 
@@ -3373,6 +3509,20 @@ final class CartStateTest extends IntegrationTestCase
         );
 
         return Database::lastInsertId();
+    }
+
+    /**
+     * @param int $sessionId Fixed session address used by the case
+     * @param int $productId Product of the line
+     * @param int $quantity Units the line holds
+     * @return int Saved line ID registered for cleanup
+     */
+    private function fixedGuestLine(int $sessionId, int $productId, int $quantity): int
+    {
+        $lineId = self::guestLine($sessionId, $productId, $quantity);
+        $this->fixedGuestLineIds[] = $lineId;
+
+        return $lineId;
     }
 
     /**

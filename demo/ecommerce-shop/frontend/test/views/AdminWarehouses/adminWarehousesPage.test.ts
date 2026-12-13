@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  HilosPages,
   SIGNAL_TYPE_PAGE_RESPONSE,
   Scope,
   ingest,
+  pageIdentity,
   type EntityRef,
+  type HilosConnection,
 } from '@hilos/core/base'
 
 import { scopes } from '../../../src/bootstrap/session.js'
@@ -14,10 +17,16 @@ import {
   type WarehousesTable,
 } from '../../../src/views/AdminWarehouses/adminWarehousesPage.js'
 import { type WarehouseRow } from '../../../src/views/AdminWarehouses/types/tables/WarehouseRow.js'
+import {
+  openShopWirePage,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
 
 // EcommerceShopTableContext::warehouses and WarehousesTable::ROW_SLOT.
 const WAREHOUSES_TABLE = 'warehouses'
 const WAREHOUSE_SLOT = 'warehouse'
+
+let wireConnection: HilosConnection | undefined
 
 const wire = vi.hoisted(() => {
   const listeners = new Map<string, Set<(signal: unknown) => void>>()
@@ -40,7 +49,9 @@ const wire = vi.hoisted(() => {
 })
 
 vi.mock('../../../src/bootstrap/connection.js', () => ({
-  connection: wire.connection,
+  get connection() {
+    return wireConnection ?? wire.connection
+  },
 }))
 vi.mock('../../../src/bootstrap/session.js', async () => {
   const { ScopeManager } = await import('@hilos/core/base')
@@ -121,6 +132,59 @@ const lviv: WarehouseRow = {
   productCount: 8,
   unitCount: 120,
 }
+
+it('reads the warehouses page identity and ordered stock totals from the wire', async () => {
+  await readShopWireContract('page/admin_warehouses.json').prove({
+    admin: (contractCase) => {
+      const { pages, socket, bundle, close } = openShopWirePage(scopes)
+      wireConnection = bundle.connection
+      const table = createWarehousesTable(vi.fn())
+      try {
+        pages.subscribe(PAGE_ADMIN_WAREHOUSES)
+        table.start()
+        socket.emit('message', { data: contractCase.text })
+
+        expect(pageIdentity(scopes).get()).toEqual({
+          label: 'Warehouses',
+          lead: 'Where the stock is kept.',
+          breadcrumb: [
+            { page: HilosPages.DASHBOARD, label: 'Hilos' },
+            { page: PAGE_ADMIN_WAREHOUSES, label: 'Warehouses' },
+          ],
+          children: [],
+          pageHeadOwner: {
+            page: PAGE_ADMIN_WAREHOUSES,
+            label: 'Warehouses',
+            lead: 'Where the stock is kept.',
+            icon: null,
+          },
+          pageTabs: [{ page: PAGE_ADMIN_WAREHOUSES, label: 'Overview' }],
+        })
+        expect(table.controller.loaded.get()).toBe(true)
+        expect(table.controller.rows.get().map(({ row }) => row)).toEqual([
+          {
+            id: 21,
+            name: 'Kyiv',
+            address: 'Volodymyrska St, 1',
+            productCount: 2,
+            unitCount: 19,
+          },
+          {
+            id: 22,
+            name: 'Lviv',
+            address: 'Volodymyrska St, 1',
+            productCount: 0,
+            unitCount: 0,
+          },
+        ])
+      } finally {
+        table.dispose()
+        close()
+        wireConnection = undefined
+      }
+    },
+  })
+})
 
 describe('Warehouses table rows', () => {
   // The slot bears an id, so binding files it as an entity and the row keeps

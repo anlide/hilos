@@ -52,6 +52,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableRowFocusSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -60,6 +63,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
 #[IntegrationTest]
 final class AdminProductStockPageTest extends AdminProductsPageEnvironment
 {
+    use ShopWireContract;
+
     private const string ADMIN_KEY = 'product-stock-admin';
     private const string VIEWER_KEY = 'product-stock-viewer';
     private const array OVERVIEW_TAB = [
@@ -79,10 +84,13 @@ final class AdminProductStockPageTest extends AdminProductsPageEnvironment
     {
         parent::setUpInTransaction();
 
-        $category = self::category('Garden');
+        $category = self::category('Garden', id: 21);
         $this->lviv = self::warehouse('Lviv');
         $this->kyiv = self::warehouse('Kyiv');
-        $this->bulbs = self::productIn($category, ProductKind::STOCK, 'Tulip bulbs', 41000, 1795132800123);
+        $this->bulbs = self::productIn(
+            $category, ProductKind::STOCK, 'Tulip bulbs', 41000, 1795132800123,
+            slug: 'tulip-bulbs', pictureFileId: self::pictureFile(id: self::WIRE_PICTURE_FILE_ID), id: 31,
+        );
         $this->seeds = self::productIn($category, ProductKind::STOCK, 'Seeds', 3000, 1795132800124);
         $this->vase = self::productIn($category, ProductKind::UNIQUE, 'Blue vase', 450000, 1795132800125);
         self::holdCatalog();
@@ -91,6 +99,17 @@ final class AdminProductStockPageTest extends AdminProductsPageEnvironment
         self::registerPerson(self::ADMIN_KEY, true);
         self::registerPerson(self::VIEWER_KEY, false);
         $this->pages = new PageSignalRouter(new HilosPageFactory(new ProductsLibraryAgent(), Hilos::class), new ActionRouteConfig());
+    }
+
+    /** The first Stock answer carries the shared card and the ordered warehouse window. */
+    public function testProductStockSubscriptionAnswersItsWireContract(): void
+    {
+        WireContract::read('page/admin_product_stock.json', self::WIRE_SAMPLES)->prove([
+            'admin' => function (WireContractCase $case): void {
+                $this->openStockPage(AdminProductStockPage::PAGE, $this->bulbs, [], self::ADMIN_KEY);
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::ADMIN_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
     }
 
     /** Overview and Stock have the same identity, and the Stock reply includes the card and first window. */
@@ -578,6 +597,22 @@ final class AdminProductStockPageTest extends AdminProductsPageEnvironment
         array $reported = [],
         string $acceptKey = self::ADMIN_KEY,
     ): PageResponseSignalData|PageSubscriptionErrorSignalData {
+        $this->openStockPage($page, $productId, $reported, $acceptKey);
+
+        $reply = $this->pageReply($acceptKey);
+        self::assertSame($page, $reply instanceof PageResponseSignalData ? $reply->pageKey : $reply->page);
+
+        return $reply;
+    }
+
+    /**
+     * @param string $page Page to open
+     * @param int|string $productId Product address to send
+     * @param array<string, TableWindowDescriptorDTO> $reported Windows held by the tab
+     * @param string $acceptKey Connection opening the page
+     */
+    private function openStockPage(string $page, int|string $productId, array $reported, string $acceptKey): void
+    {
         $request = new WebSocketPageSubscribeSignalDTO(
             $acceptKey,
             $page,
@@ -591,11 +626,6 @@ final class AdminProductStockPageTest extends AdminProductsPageEnvironment
             fn () => Hilos::$sr->withPageAnswerAuthority($request, fn () => $this->pages->dispatchPageSubscribe($request, 'ws', $page)),
         );
         Hilos::$sr->subscribeToPage($page, $request);
-
-        $reply = $this->pageReply($acceptKey);
-        self::assertSame($page, $reply instanceof PageResponseSignalData ? $reply->pageKey : $reply->page);
-
-        return $reply;
     }
 
     /**

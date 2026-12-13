@@ -1,0 +1,35 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "product_warehouse_place",
+        "data": { "productId": 33, "warehouseId": 41, "expectedWarehouseId": null },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "product_warehouse_place", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "product_warehouse_place",
+          "reason": "The piece changed warehouses elsewhere. Review the current warehouse and try again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

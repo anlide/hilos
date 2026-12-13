@@ -1,0 +1,68 @@
+{
+  "cases": {
+    "guest": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "category",
+          "payload": {
+            "data": {
+              "category": {
+                "id": 1,
+                "slug": "roses",
+                "name": "Roses",
+                "description": "Flowers of the case"
+              },
+              "pageLabel": "Category",
+              "pageLead": "Products in one storefront category.",
+              "pageBreadcrumb": [
+                { "page": "main", "label": "Home" },
+                { "page": "category", "label": "Category" }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "categoryProducts": {
+                "rows": [
+                  {
+                    "rowKey": 2,
+                    "slots": {
+                      "product": {
+                        "id": 2,
+                        "slug": "rose",
+                        "name": "Rose",
+                        "pictureUrl": "/_hilos/file?id=21002&variant=catalog_tile&v=2ad0d060",
+                        "pictureAlt": "",
+                        "kind": "stock",
+                        "price": 100,
+                        "units": 0,
+                        "availability": "out_of_stock"
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "price", "direction": "asc" }],
+                "filter": { "category": 1 },
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "price": 100, "id": 2 },
+                "lastAnchor": { "price": 100, "id": 2 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/data/category/id": "id",
+        "/data/payload/windows/categoryProducts/rows/0/rowKey": "id",
+        "/data/payload/windows/categoryProducts/rows/0/slots/product/id": "id",
+        "/data/payload/windows/categoryProducts/filter/category": "id",
+        "/data/payload/windows/categoryProducts/firstAnchor/id": "id",
+        "/data/payload/windows/categoryProducts/lastAnchor/id": "id"
+      }
+    }
+  }
+}

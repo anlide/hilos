@@ -100,10 +100,12 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Testing\IntegrationTest;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
-use Hilos\Utils\Helpers\RandomHelper;
 use ReflectionMethod;
 use ReflectionProperty;
 
@@ -111,6 +113,9 @@ use ReflectionProperty;
 #[IntegrationTest]
 final class AdminProductPageTest extends AdminProductsPageEnvironment
 {
+    use ShopWireContract;
+
+    private const string WIRE_REQUEST_ID = '1';
     private const string VISITOR_KEY = 'admin-product-visitor';
     private const string ADMIN_KEY = 'admin-product-admin';
     private const string WAREHOUSE_WINDOW_KEY = 'admin-product-warehouse-window';
@@ -135,16 +140,18 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
     protected function setUpInTransaction(): void
     {
         parent::setUpInTransaction();
-        $tag = RandomHelper::hex(8);
-        $this->categoryId = self::category("{$tag} Roses");
+        $this->categoryId = self::category('Garden', id: 21);
         $category = Database::sql('SELECT * FROM category WHERE id = ?', [$this->categoryId])->rows()[0];
         $this->categoryName = $category['name'];
         $this->categoryPosition = (int)$category['position'];
-        $this->kyiv = self::warehouse("{$tag} Kyiv");
-        $this->lviv = self::warehouse("{$tag} Lviv");
-        $this->odesa = self::warehouse("{$tag} Odesa");
-        $this->bulbsName = "{$tag} Tulip bulbs";
-        $this->bulbs = self::productIn($this->categoryId, ProductKind::STOCK, $this->bulbsName, 41000, 1795132800123);
+        $this->kyiv = self::warehouse('Kyiv');
+        $this->lviv = self::warehouse('Lviv');
+        $this->odesa = self::warehouse('Odesa');
+        $this->bulbsName = 'Tulip bulbs';
+        $this->bulbs = self::productIn(
+            $this->categoryId, ProductKind::STOCK, $this->bulbsName, 41000, 1795132800123,
+            slug: 'tulip-bulbs', pictureFileId: self::pictureFile(id: self::WIRE_PICTURE_FILE_ID), id: 31,
+        );
         $this->seeds = self::productIn($this->categoryId, ProductKind::STOCK, 'Seeds', 3000, 1795132800124);
         $this->vase = self::productIn($this->categoryId, ProductKind::UNIQUE, 'Blue vase', 450000, 1795132800125);
         $this->jug = self::productIn($this->categoryId, ProductKind::UNIQUE, 'Clay jug', 120000, 1795132800126);
@@ -162,6 +169,29 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
         while (Hilos::$sr->getNextQueuedSignal() !== null) {
             // Discard broadcasts from fixture setup.
         }
+    }
+
+    /** Overview delivers its full card, cart count, lists and identity in the first answer. */
+    public function testProductSubscriptionAnswersItsWireContract(): void
+    {
+        WireContract::read('page/admin_product.json', self::WIRE_SAMPLES)->prove([
+            'admin' => function (WireContractCase $case): void {
+                $this->openProductSubscription(self::ADMIN_KEY, (string)$this->bulbs);
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::ADMIN_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
+    }
+
+    /** The stock library answers a placement and a stale move with the original correlation. */
+    public function testWarehousePlacementAnswersItsWireContract(): void
+    {
+        WireContract::read('action/product_warehouse_place.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertShopClientReceives(
+                $case, self::ADMIN_KEY, ProductWarehousePlaceActionDTO::class,
+            ),
+            'success' => fn (WireContractCase $case) => $this->assertPlacementAnswer($case, $this->kyiv),
+            'refused' => fn (WireContractCase $case) => $this->assertPlacementAnswer($case, $this->lviv),
+        ]);
     }
 
     /** An administrator is sent one answer with the whole card, both lists and the head of the product's page. */
@@ -805,6 +835,17 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
     }
 
     /**
+     * @param WireContractCase $case Expected acknowledgement from the Overview page
+     * @param int $warehouseId Destination chosen from the original unplaced card
+     */
+    private function assertPlacementAnswer(WireContractCase $case, int $warehouseId): void
+    {
+        $page = self::dispatchPlacement(self::ADMIN_KEY, self::placement($this->jug, $warehouseId, null), self::WIRE_REQUEST_ID);
+        self::completePlacement($page);
+        $this->assertShopActionAnswer($case, self::ADMIN_KEY);
+    }
+
+    /**
      * @param int $productId Piece to place
      * @param int $warehouseId Requested destination
      * @param ?int $expectedWarehouseId Last warehouse seen on the card
@@ -1114,6 +1155,19 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
      */
     private function subscribeTo(string $acceptKey, string $productId): PageResponseSignalData
     {
+        $this->openProductSubscription($acceptKey, $productId);
+        $responses = $this->drainResponses($acceptKey);
+        self::assertCount(1, $responses);
+
+        return $responses[0];
+    }
+
+    /**
+     * @param string $acceptKey Subscribing connection
+     * @param string $productId Raw product id route param
+     */
+    private function openProductSubscription(string $acceptKey, string $productId): void
+    {
         while (Hilos::$sr->getNextQueuedSignal() !== null) {
         }
         $routeParams = ['productId' => $productId];
@@ -1124,11 +1178,6 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
         ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), static function () use ($acceptKey, $routeParams): void {
             new AdminProductPage(new ProductsLibraryAgent())->onSubscribe($acceptKey, new PageRouteParams($routeParams));
         });
-
-        $responses = $this->drainResponses($acceptKey);
-        self::assertCount(1, $responses);
-
-        return $responses[0];
     }
 
     /**

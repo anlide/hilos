@@ -5,6 +5,7 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "customConditions": ["development"],
+    "types": [],
     "jsx": "react-jsx",
     "strict": true,
     "isolatedModules": true,
@@ -13,5 +14,5 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["src", "test", "env.d.ts"]
+  "include": ["src", "env.d.ts"]
 }

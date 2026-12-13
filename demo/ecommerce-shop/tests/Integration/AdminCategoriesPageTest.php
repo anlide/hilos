@@ -15,6 +15,9 @@ use Demo\EcommerceShop\Database\Object\Item\Category as ObjectCategory;
 use Demo\EcommerceShop\Files\CatalogPictureUploadTarget;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\AdminCategoriesPage;
+use Demo\EcommerceShop\Pages\DTO\CategoryCreateActionDTO;
+use Demo\EcommerceShop\Pages\DTO\CategoryDeleteActionDTO;
+use Demo\EcommerceShop\Pages\DTO\CategoryMoveUpActionDTO;
 use Demo\EcommerceShop\Pages\DTO\CategoryPicturePublishActionDTO;
 use Demo\EcommerceShop\Pages\DTO\CategoryUpdateActionDTO;
 use Demo\EcommerceShop\Tables\Category\CategoriesTable;
@@ -37,7 +40,8 @@ use Hilos\Core\Page\Exception\PageForbiddenException;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\AgentSignalData;
-use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
@@ -50,6 +54,9 @@ use Hilos\Files\HilosFiles;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Utils\Helpers\RandomHelper;
 
@@ -68,6 +75,105 @@ use Hilos\Utils\Helpers\RandomHelper;
 #[IntegrationTest]
 final class AdminCategoriesPageTest extends AdminCategoriesPageEnvironment
 {
+    use ShopWireContract;
+
+    private const string WIRE_REQUEST_ID = '1';
+
+    /** The initial admin reply carries both rows in catalog order, with picture variants and product counts. */
+    public function testAdminCategoriesSubscriptionAnswersItsWireContract(): void
+    {
+        WireContract::read('page/admin_categories.json', self::WIRE_SAMPLES)->prove([
+            'admin' => function (WireContractCase $case): void {
+                Hilos::$db->categories[$this->categoryId]->actions->delete();
+                $roses = self::category('Roses', 'roses', self::pictureFile(id: self::WIRE_PICTURE_FILE_ID));
+                self::category('Lilies', 'lilies', self::pictureFile(id: self::WIRE_SECOND_PICTURE_FILE_ID));
+                self::product(ProductKind::UNIQUE, $roses);
+
+                $this->openCategoriesSubscription(self::ADMIN_KEY);
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::ADMIN_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
+    }
+
+    /** Creating a category answers with its name or refuses an already occupied name. */
+    public function testCategoryCreateAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::CATEGORY_CREATE;
+        WireContract::read('action/category_create.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertCategoryRequest($case, CategoryCreateActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, [
+                ObjectCategory::name => '  Lilies ',
+                ObjectCategory::description => ' White lilies ',
+                ObjectCategory::pictureFileId => $this->ownPictureFile($this->adminId, false),
+            ]),
+            'refused' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, [
+                ObjectCategory::name => $this->categoryName,
+                ObjectCategory::description => ' White lilies ',
+                ObjectCategory::pictureFileId => $this->ownPictureFile($this->adminId, false),
+            ]),
+        ]);
+    }
+
+    /** Deleting an empty category succeeds, and a category with a product is refused. */
+    public function testCategoryDeleteAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::CATEGORY_DELETE;
+        $lilies = Hilos::$db->categories->actions->create('Lilies', 'White lilies', self::pictureFile());
+        self::product(ProductKind::UNIQUE, $lilies->id);
+        WireContract::read('action/category_delete.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertCategoryRequest($case, CategoryDeleteActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, [
+                ObjectCategory::id => $this->categoryId,
+            ]),
+            'refused' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, [
+                ObjectCategory::id => $lilies->id,
+            ]),
+        ]);
+    }
+
+    /** Moving a category up succeeds once, then the first category cannot move further. */
+    public function testCategoryMoveUpAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::CATEGORY_MOVE_UP;
+        $lilies = Hilos::$db->categories->actions->create('Lilies', 'White lilies', self::pictureFile());
+        $payload = [ObjectCategory::id => $lilies->id];
+        WireContract::read('action/category_move_up.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertCategoryRequest($case, CategoryMoveUpActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, $payload),
+        ]);
+    }
+
+    /** Both publication outcomes are acknowledged only after the files door answers. */
+    public function testCategoryPicturePublishAnswersItsWireContract(): void
+    {
+        $uploadId = 'upload-roses';
+        WireContract::read('action/category_picture_publish.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertCategoryRequest($case, CategoryPicturePublishActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertCategoryPictureAnswer(
+                $case,
+                $uploadId,
+                self::pictureFile(id: self::WIRE_PICTURE_FILE_ID),
+            ),
+            'refused' => fn (WireContractCase $case) => $this->assertCategoryPictureAnswer($case, $uploadId, null),
+        ]);
+    }
+
+    /** Updating with a matching baseline succeeds, and submitting the now stale baseline is refused. */
+    public function testCategoryUpdateAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::CATEGORY_UPDATE;
+        $payload = $this->updatePayload([
+            ObjectCategory::name => '  Garden roses ',
+            ObjectCategory::description => ' Fresh cut roses ',
+        ]);
+        WireContract::read('action/category_update.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertCategoryRequest($case, CategoryUpdateActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertCategoryActionAnswer($case, $action, $payload),
+        ]);
+    }
+
     /** A viewer receives the categories window in the first answer with every field of the category shown. */
     public function testAViewerSeesTheCategoryWithEveryFieldShown(): void
     {
@@ -582,8 +688,9 @@ final class AdminCategoriesPageTest extends AdminCategoriesPageEnvironment
      * Delivers a publication answer of the files door to the case's library under its frame.
      *
      * @param FilesPublishedSignalData $answer Answer of the files door
+     * @param string $replySignal Signal named in the publication request
      */
-    private function answer(FilesPublishedSignalData $answer): void
+    private function answer(FilesPublishedSignalData $answer, string $replySignal = EcommerceShopSignalConstants::CATEGORY_PICTURE_PUBLISHED): void
     {
         $library = $this->library;
         ExecutionContext::run(
@@ -591,7 +698,7 @@ final class AdminCategoriesPageTest extends AdminCategoriesPageEnvironment
             static fn () => $library->onSignalAgent(
                 new AgentSignalData($answer),
                 'agent',
-                EcommerceShopSignalConstants::CATEGORY_PICTURE_PUBLISHED,
+                $replySignal,
             ),
         );
     }
@@ -599,19 +706,76 @@ final class AdminCategoriesPageTest extends AdminCategoriesPageEnvironment
     /**
      * Drains the queue and keeps the action acknowledgements in it.
      *
-     * @return list<SignalDataInterface> Action success and error payloads, in queue order
+     * @return list<SignalDTO> Action success and error signals, in queue order
      */
     private function actionFrames(): array
     {
         $frames = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
             if (in_array($signal->signalName->getName(), [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR], true)) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                $frames[] = $signal->data->data;
+                $frames[] = $signal;
             }
         }
 
         return $frames;
+    }
+
+    /**
+     * @param WireContractCase $case Browser request after fixture signals are drained
+     * @param class-string<ActionPayloadDTO> $payloadType Registered DTO for the action
+     */
+    private function assertCategoryRequest(WireContractCase $case, string $payloadType): void
+    {
+        while (Hilos::$sr->getNextQueuedSignal() !== null) {
+        }
+        $this->assertShopClientReceives($case, self::ADMIN_KEY, $payloadType);
+    }
+
+    /**
+     * @param WireContractCase $case Expected server answer
+     * @param string $action Action to dispatch
+     * @param array<string, mixed> $payload Request adapted to the case's database ids
+     */
+    private function assertCategoryActionAnswer(WireContractCase $case, string $action, array $payload): void
+    {
+        $this->dispatchAction(self::ADMIN_KEY, $action, $payload, self::WIRE_REQUEST_ID);
+        $this->assertCategoryAnswer($case);
+    }
+
+    /**
+     * @param WireContractCase $case Expected server answer after publication
+     * @param string $uploadId Upload named by the browser
+     * @param ?int $fileId Published file, or null when the files door refuses
+     */
+    private function assertCategoryPictureAnswer(WireContractCase $case, string $uploadId, ?int $fileId): void
+    {
+        $before = count($this->recorder->published);
+        $this->dispatchAction(self::ADMIN_KEY, EcommerceShopSignalConstants::CATEGORY_PICTURE_PUBLISH, [
+            CategoryPicturePublishActionDTO::clientUploadId => $uploadId,
+        ], self::WIRE_REQUEST_ID);
+        $requests = array_slice($this->recorder->published, $before);
+        self::assertSame([
+            [self::ADMIN_KEY, CatalogPictureUploadTarget::NAME, [$uploadId], EcommerceShopSignalConstants::CATEGORY_PICTURE_PUBLISHED],
+        ], $requests);
+        self::assertSame([], $this->actionFrames(), 'Publication waits for the files door');
+
+        [[$acceptKey, , $uploadIds, $replySignal]] = $requests;
+        $answer = $fileId === null
+            ? FilesPublishedSignalData::refused($acceptKey, $uploadIds, 'This file has not finished uploading')
+            : new FilesPublishedSignalData($acceptKey, $uploadIds, [$fileId], null);
+        $this->answer($answer, $replySignal);
+        $this->assertCategoryAnswer($case);
+    }
+
+    /** @param WireContractCase $case Expected full frame for the administrator */
+    private function assertCategoryAnswer(WireContractCase $case): void
+    {
+        $frames = $this->actionFrames();
+        self::assertCount(1, $frames);
+        [$signal] = $frames;
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame(self::ADMIN_KEY, $signal->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($signal));
     }
 
     /**
@@ -655,6 +819,17 @@ final class AdminCategoriesPageTest extends AdminCategoriesPageEnvironment
      */
     private function subscribe(string $acceptKey): array
     {
+        $this->openCategoriesSubscription($acceptKey);
+        $signal = $this->takeShopPageSignal($acceptKey, SignalTypeConstants::PAGE_RESPONSE);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+
+        return [$signal->data->data->toArray()];
+    }
+
+    /** @param string $acceptKey Connection opening the categories window */
+    private function openCategoriesSubscription(string $acceptKey): void
+    {
         while (Hilos::$sr->getNextQueuedSignal() !== null) {
         }
         $windows = [EcommerceShopTableContext::categories => new TableWindowDescriptorDTO(limit: TableConstants::NO_LIMIT)];
@@ -666,18 +841,6 @@ final class AdminCategoriesPageTest extends AdminCategoriesPageEnvironment
         ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), static function () use ($acceptKey): void {
             new AdminCategoriesPage(new CategoriesLibraryAgent())->onSubscribe($acceptKey, new PageRouteParams([]));
         });
-
-        $payloads = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $payloads[] = $signal->data->data->toArray();
-            }
-        }
-        self::assertCount(1, $payloads);
-
-        return $payloads;
     }
 
     /**

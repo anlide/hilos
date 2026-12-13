@@ -1,0 +1,71 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "admin_product",
+          "payload": {
+            "data": {
+              "pageLabel": "Product",
+              "pageLead": "One product of the catalog: its kind, picture, category, price and stock.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "admin_products", "label": "Products" },
+                { "page": "admin_product", "label": "Product" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "admin_product",
+                "label": "Product",
+                "lead": "One product of the catalog: its kind, picture, category, price and stock."
+              },
+              "pageTabs": [
+                { "page": "admin_product", "label": "Overview" },
+                { "page": "admin_product_stock", "label": "Stock" }
+              ],
+              "adminProduct": {
+                "productId": 31,
+                "name": "Tulip bulbs",
+                "slug": "tulip-bulbs",
+                "kind": "stock",
+                "price": 41000,
+                "categoryId": 21,
+                "description": "Product of the case",
+                "pictureFileId": 21002,
+                "pictureUrl": "/_hilos/file?id=21002&variant=catalog_lg&v=c6137ebc",
+                "editVersion": "268d2ee54ffb9149f6901192fc0cc0e88268f1ec4c1051bd92cf24d68614be27",
+                "stock": { "units": 42, "warehouses": 2, "warehouseId": null },
+                "viewerCount": 0
+              },
+              "productCarts": { "productId": 31, "cartCount": 0 }
+            },
+            "lists": {
+              "adminProductCategories": {
+                "items": [
+                  { "itemKey": 21, "slots": { "categories": { "id": 21, "name": "Garden", "position": 1 } } }
+                ]
+              },
+              "adminProductWarehouses": {
+                "items": [
+                  { "itemKey": 41, "slots": { "warehouses": { "id": 41, "name": "Kyiv" } } },
+                  { "itemKey": 42, "slots": { "warehouses": { "id": 42, "name": "Lviv" } } },
+                  { "itemKey": 43, "slots": { "warehouses": { "id": 43, "name": "Odesa" } } }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/lists/adminProductWarehouses/items/0/itemKey": "id",
+        "/data/payload/lists/adminProductWarehouses/items/0/slots/warehouses/id": "id",
+        "/data/payload/lists/adminProductWarehouses/items/1/itemKey": "id",
+        "/data/payload/lists/adminProductWarehouses/items/1/slots/warehouses/id": "id",
+        "/data/payload/lists/adminProductWarehouses/items/2/itemKey": "id",
+        "/data/payload/lists/adminProductWarehouses/items/2/slots/warehouses/id": "id"
+      }
+    }
+  }
+}

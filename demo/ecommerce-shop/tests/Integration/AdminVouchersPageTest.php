@@ -13,6 +13,8 @@ use Demo\EcommerceShop\Database\Entity\Item\Voucher as EntityVoucher;
 use Demo\EcommerceShop\Database\Object\Item\Voucher as ObjectVoucher;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\AdminVouchersPage;
+use Demo\EcommerceShop\Pages\DTO\VoucherCreateActionDTO;
+use Demo\EcommerceShop\Pages\DTO\VoucherToggleActiveActionDTO;
 use Demo\EcommerceShop\Pages\DTO\VoucherUpdateActionDTO;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Demo\EcommerceShop\Tables\EcommerceShopTableContext;
@@ -35,6 +37,7 @@ use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
@@ -56,6 +59,9 @@ use Hilos\Database\DbSyncApplicator;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Testing\IntegrationTest;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
@@ -144,9 +150,12 @@ abstract class AdminVouchersPageEnvironment extends VouchersLibraryEnvironment
 #[IntegrationTest]
 final class AdminVouchersPageTest extends AdminVouchersPageEnvironment
 {
+    use ShopWireContract;
+
     private const string GUEST_KEY = 'admin-vouchers-guest';
     private const string VISITOR_KEY = 'admin-vouchers-visitor';
     private const string ADMIN_KEY = 'admin-vouchers-admin';
+    private const string WIRE_REQUEST_ID = '1';
 
     private int $activeId;
     private string $activeCode;
@@ -178,6 +187,63 @@ final class AdminVouchersPageTest extends AdminVouchersPageEnvironment
             Hilos::$rt->connections->actions->register(self::VISITOR_KEY, $visitorId);
             Hilos::$rt->connections->actions->register(self::ADMIN_KEY, $adminId);
         });
+    }
+
+    /** The initial answer carries the active and inactive fixture vouchers in code order. */
+    public function testVouchersSubscriptionAnswersItsWireContract(): void
+    {
+        Hilos::$db->vouchers[$this->activeId]->actions->update('HIL2595SPRING', 15, true);
+        Hilos::$db->vouchers[$this->inactiveId]->actions->update('HIL2595QUIET', 40, false);
+        WireContract::read('page/admin_vouchers.json', self::WIRE_SAMPLES)->prove([
+            'admin' => function (WireContractCase $case): void {
+                $this->openVouchersSubscription(self::ADMIN_KEY, new TableWindowDescriptorDTO(
+                    filter: [TableConstants::FILTER_KEY_SEARCH => 'HIL2595'],
+                    sort: TableSortOrderDTO::of(new TableSortDTO(VoucherTableRow::code)),
+                    limit: TableConstants::NO_LIMIT,
+                ));
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::ADMIN_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
+    }
+
+    /** Creating a voucher names its normalized code and refuses the duplicate submission. */
+    public function testVoucherCreateAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::VOUCHER_CREATE;
+        $payload = new VoucherCreateActionDTO('  hil2595new ', ' 025 ', true)->toArray();
+        WireContract::read('action/voucher_create.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertVoucherRequest($case, VoucherCreateActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertVoucherActionAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertVoucherActionAnswer($case, $action, $payload),
+        ]);
+    }
+
+    /** Switching a voucher off succeeds, and an unavailable voucher is refused. */
+    public function testVoucherToggleActiveAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::VOUCHER_TOGGLE_ACTIVE;
+        $departed = Hilos::$db->vouchers->actions->create('ZZE2EV000000000000000000002595', 15, true);
+        $departedId = $departed->id;
+        self::assertIsInt($departedId);
+        $departed->actions->deleteFixture();
+        WireContract::read('action/voucher_toggle_active.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertVoucherRequest($case, VoucherToggleActiveActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertVoucherActionAnswer($case, $action, [ObjectVoucher::id => $this->activeId]),
+            'refused' => fn (WireContractCase $case) => $this->assertVoucherActionAnswer($case, $action, [ObjectVoucher::id => $departedId]),
+        ]);
+    }
+
+    /** An update succeeds against the current row and is refused once its expected values are stale. */
+    public function testVoucherUpdateAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::VOUCHER_UPDATE;
+        Hilos::$db->vouchers[$this->activeId]->actions->update('HIL2595SPRING', 15, true);
+        $payload = new VoucherUpdateActionDTO($this->activeId, '  hil2595bonus ', ' 055 ', false, 'HIL2595SPRING', 15, true)->toArray();
+        WireContract::read('action/voucher_update.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertVoucherRequest($case, VoucherUpdateActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertVoucherActionAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertVoucherActionAnswer($case, $action, $payload),
+        ]);
     }
 
     /**
@@ -669,16 +735,7 @@ final class AdminVouchersPageTest extends AdminVouchersPageEnvironment
      */
     private function dispatchAction(WebSocketActionSignalDTO $frame): PageActionSuccessSignalData|PageActionErrorSignalData
     {
-        $agent = new VouchersLibraryAgent();
-        $router = new PageSignalRouter(
-            new HilosPageFactory($agent, Hilos::class),
-            new ActionRouteConfig(Hilos::getPageActionRoutes()),
-        );
-        ExecutionContext::run(
-            new ExecutionFrame(agentId: $agent->getId(), acceptKey: $frame->acceptKey),
-            static fn () => $router->dispatchAction($frame, 'websocket'),
-        );
-
+        $this->routeAction($frame);
         $replies = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
             if (in_array($signal->signalName->getName(), [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR], true)) {
@@ -690,6 +747,42 @@ final class AdminVouchersPageTest extends AdminVouchersPageEnvironment
         self::assertCount(1, $replies);
 
         return $replies[0];
+    }
+
+    /**
+     * @param WireContractCase $case Browser case from the sample
+     * @param class-string<ActionPayloadDTO> $payloadType Registered voucher DTO
+     */
+    private function assertVoucherRequest(WireContractCase $case, string $payloadType): void
+    {
+        while (Hilos::$sr->getNextQueuedSignal() !== null) {
+        }
+        $this->assertShopClientReceives($case, self::ADMIN_KEY, $payloadType);
+    }
+
+    /**
+     * @param WireContractCase $case Expected acknowledgement
+     * @param string $action Action routed to the voucher handler
+     * @param array<string, mixed> $payload Browser action payload
+     */
+    private function assertVoucherActionAnswer(WireContractCase $case, string $action, array $payload): void
+    {
+        $this->routeAction(new WebSocketActionSignalDTO(self::ADMIN_KEY, $action, $payload, self::WIRE_REQUEST_ID));
+        $this->assertShopActionAnswer($case, self::ADMIN_KEY);
+    }
+
+    /** @param WebSocketActionSignalDTO $frame Action routed under the vouchers library's claim */
+    private function routeAction(WebSocketActionSignalDTO $frame): void
+    {
+        $agent = $this->vouchersLibrary();
+        $router = new PageSignalRouter(
+            new HilosPageFactory($agent, Hilos::class),
+            new ActionRouteConfig(Hilos::getPageActionRoutes()),
+        );
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $agent->getId(), acceptKey: $frame->acceptKey),
+            static fn () => $router->dispatchAction($frame, 'websocket'),
+        );
     }
 
     /**
@@ -745,9 +838,23 @@ final class AdminVouchersPageTest extends AdminVouchersPageEnvironment
      */
     private function subscribe(string $acceptKey, ?TableSortOrderDTO $sort = null): array
     {
+        $this->openVouchersSubscription($acceptKey, new TableWindowDescriptorDTO(sort: $sort, limit: TableConstants::NO_LIMIT));
+        $signal = $this->takeShopPageSignal($acceptKey, SignalTypeConstants::PAGE_RESPONSE);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+
+        return [$signal->data->data->toArray()];
+    }
+
+    /**
+     * @param string $acceptKey Subscribing connection
+     * @param TableWindowDescriptorDTO $window Requested voucher window
+     */
+    private function openVouchersSubscription(string $acceptKey, TableWindowDescriptorDTO $window): void
+    {
         while (Hilos::$sr->getNextQueuedSignal() !== null) {
         }
-        $windows = [EcommerceShopTableContext::vouchers => new TableWindowDescriptorDTO(sort: $sort, limit: TableConstants::NO_LIMIT)];
+        $windows = [EcommerceShopTableContext::vouchers => $window];
         Hilos::$sr->subscribeToPage(
             AdminVouchersPage::PAGE,
             new WebSocketPageSubscribeSignalDTO($acceptKey, AdminVouchersPage::PAGE, [], $windows),
@@ -756,18 +863,6 @@ final class AdminVouchersPageTest extends AdminVouchersPageEnvironment
         ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), static function () use ($acceptKey): void {
             new AdminVouchersPage(new VouchersLibraryAgent())->onSubscribe($acceptKey, new PageRouteParams([]));
         });
-
-        $payloads = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $payloads[] = $signal->data->data->toArray();
-            }
-        }
-        self::assertCount(1, $payloads);
-
-        return $payloads;
     }
 
     /**

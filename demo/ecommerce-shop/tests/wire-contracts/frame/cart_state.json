@@ -1,0 +1,38 @@
+{
+  "cases": {
+    "guest": {
+      "from": "server",
+      "frame": {
+        "type": "cart_state",
+        "data": {
+          "userId": null,
+          "lines": [
+            { "productId": 5, "quantity": 2 },
+            { "productId": 4, "quantity": 1 }
+          ],
+          "voucherId": null
+        }
+      },
+      "any": {
+        "/data/lines/0/productId": "id",
+        "/data/lines/1/productId": "id"
+      }
+    },
+    "account": {
+      "from": "server",
+      "frame": {
+        "type": "cart_state",
+        "data": {
+          "userId": 17,
+          "lines": [{ "productId": 4, "quantity": 3 }],
+          "voucherId": 23
+        }
+      },
+      "any": {
+        "/data/userId": "id",
+        "/data/lines/0/productId": "id",
+        "/data/voucherId": "id"
+      }
+    }
+  }
+}

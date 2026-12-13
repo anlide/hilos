@@ -34,7 +34,6 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\TableViewportSubscription;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Table\DTO\TableSortDTO;
@@ -47,6 +46,9 @@ use Hilos\Database\DbSyncApplicator;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Testing\IntegrationTest;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /** Mounts page dispatch and the connections it reads over the rollback-scoped catalog. */
@@ -106,6 +108,8 @@ abstract class CategoryPageEnvironment extends CategoryProductsTableEnvironment
 #[IntegrationTest]
 final class CategoryPageTest extends CategoryPageEnvironment
 {
+    use ShopWireContract;
+
     private Category $roses;
     private Category $tulips;
     private Category $empty;
@@ -122,6 +126,17 @@ final class CategoryPageTest extends CategoryPageEnvironment
 
         $this->subscribe(self::GUEST_KEY, $this->empty->slug);
         $this->assertColdWindow(self::GUEST_KEY, $this->empty, []);
+    }
+
+    /** The category subscription sends its card and first product window together. */
+    public function testCategorySubscriptionAnswersItsWireContract(): void
+    {
+        WireContract::read('page/category.json', self::WIRE_SAMPLES)->prove([
+            'guest' => function (WireContractCase $case): void {
+                $this->subscribe(self::GUEST_KEY, $this->roses->slug);
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::GUEST_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
     }
 
     public function testNavigationDiscardsBothTheReportedAndHeldWindowsOfTheOldCategory(): void
@@ -260,13 +275,21 @@ final class CategoryPageTest extends CategoryPageEnvironment
     protected function setUpInTransaction(): void
     {
         parent::setUpInTransaction();
-        $roses = self::category('Roses');
+        $roses = self::category('Roses', 'roses');
         $tulips = self::category('Tulips');
         $empty = self::category('Lilies');
         $this->roses = Hilos::$db->categories[$roses];
         $this->tulips = Hilos::$db->categories[$tulips];
         $this->empty = Hilos::$db->categories[$empty];
-        $this->rose = self::productIn($this->roses->id, ProductKind::STOCK, 'Rose', 100, 1795132800123);
+        $this->rose = self::productIn(
+            $this->roses->id,
+            ProductKind::STOCK,
+            'Rose',
+            100,
+            1795132800123,
+            slug: 'rose',
+            pictureFileId: self::pictureFile(id: self::WIRE_PICTURE_FILE_ID),
+        );
         $this->tulip = self::productIn($this->tulips->id, ProductKind::STOCK, 'Tulip', 200, 1795132800124);
         $this->tulipBundle = self::productIn($this->tulips->id, ProductKind::STOCK, 'Tulip bundle', 400, 1795132800125);
         Database::sql('INSERT INTO hilos_user (name, admin, block) VALUES (?, 0, 0)', ['Category visitor']);
@@ -303,22 +326,7 @@ final class CategoryPageTest extends CategoryPageEnvironment
      */
     private function takePageFrame(string $acceptKey, string $name): PageResponseSignalData|PageSubscriptionErrorSignalData|PageMovedSignalData
     {
-        $frames = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if (
-                $signal->data instanceof WebSocketSignalData
-                && ($signal->data->data instanceof PageResponseSignalData
-                    || $signal->data->data instanceof PageSubscriptionErrorSignalData
-                    || $signal->data->data instanceof PageMovedSignalData)
-            ) {
-                $frames[] = $signal;
-            }
-        }
-        self::assertCount(1, $frames);
-        self::assertSame($acceptKey, $frames[0]->data->targetAcceptKey);
-        self::assertSame($name, $frames[0]->signalName->getName());
-
-        return $frames[0]->data->data;
+        return $this->takeShopPageSignal($acceptKey, $name)->data->data;
     }
 
     /**

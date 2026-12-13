@@ -1,0 +1,31 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "warehouse_create",
+        "data": { "name": "  Lviv ", "address": "\tRynok Sq, 14 \n" },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "warehouse_create", "requestId": "1", "message": "Warehouse “Lviv” added." },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": { "action": "warehouse_create", "reason": "A warehouse with this name already exists", "requestId": "1" },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

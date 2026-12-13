@@ -9,14 +9,40 @@ import {
   type HilosConnection,
   type HilosConnectionEventMap,
 } from '@hilos/core/base'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
+import { Socket } from '../../../../../framework/frontend/core/test/status/fixtures.js'
 import {
   CART_SIGNAL_SCHEMAS,
   CART_STATE_SIGNAL,
   cartStateSignalSchema,
   createCart,
+  type CartState,
 } from '../../src/bootstrap/cart.js'
+import { connection } from '../../src/bootstrap/connection.js'
+import { readShopWireContract } from '../wireContract/shopWireContract.js'
+
+/** Receive the frame through the shop's registered schemas and cart listener. */
+function expectCartStateFrame(text: string, expected: CartState): void {
+  const socket = new Socket()
+  vi.stubGlobal('WebSocket', function () {
+    return socket
+  })
+  const { state, cart, bind } = createCart(createSignal(expected.userId))
+  const unbind = bind(connection)
+  try {
+    connection.connect()
+    socket.emit('open')
+    expect(state.get()).toBeNull()
+    socket.emit('message', { data: text })
+    expect(state.get()).toStrictEqual(expected)
+    expect(cart.get()).toStrictEqual(expected.lines)
+  } finally {
+    unbind()
+    connection.close()
+    vi.unstubAllGlobals()
+  }
+}
 
 /** A connection that feeds the cart's wire signals and lifecycle events. */
 function stubConnection() {
@@ -97,6 +123,26 @@ function mountCartWithSession() {
 }
 
 describe('cart store', () => {
+  it('accepts guest and account publications by the cart_state wire contract', async () => {
+    await readShopWireContract('frame/cart_state.json').prove({
+      guest: ({ text }) =>
+        expectCartStateFrame(text, {
+          userId: null,
+          lines: [
+            { productId: 5, quantity: 2 },
+            { productId: 4, quantity: 1 },
+          ],
+          voucherId: null,
+        }),
+      account: ({ text }) =>
+        expectCartStateFrame(text, {
+          userId: 17,
+          lines: [{ productId: 4, quantity: 3 }],
+          voucherId: 23,
+        }),
+    })
+  })
+
   it('knows nothing before the first message', () => {
     const { cart } = mountCart(null)
 

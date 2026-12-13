@@ -122,7 +122,7 @@ abstract class AdminCategoriesPageEnvironment extends CategoriesLibraryEnvironme
     {
         parent::setUpInTransaction();
         $this->pictureFileId = self::pictureFile();
-        $this->categoryName = 'Category ' . RandomHelper::hex(8);
+        $this->categoryName = 'Roses';
         $category = Hilos::$db->categories->actions->create($this->categoryName, self::CATEGORY_DESCRIPTION, $this->pictureFileId);
         $this->categoryId = $category->id;
         $this->categoryPosition = $category->position;
@@ -282,23 +282,6 @@ abstract class AdminCategoriesPageEnvironment extends CategoriesLibraryEnvironme
         self::assertNotNull($row);
 
         return [$row[EntityCategory::name], $row[EntityCategory::description], (int)$row[EntityCategory::picture_file_id]];
-    }
-
-    /**
-     * Writes a registry row a category may show, with no file on disk behind it.
-     *
-     * @return int Id of the new registry row
-     */
-    protected static function pictureFile(): int
-    {
-        $storedName = RandomHelper::hex(16) . '.webp';
-        Database::sql(
-            'INSERT INTO hilos_file (stored_name, filename, mime_type, size, content_hash, visibility, created_at) '
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [$storedName, 'roses.webp', 'image/webp', 4, hash('sha256', $storedName), FileVisibility::PUBLIC->value, 1000],
-        );
-
-        return Database::lastInsertId();
     }
 
     /**

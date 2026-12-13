@@ -73,7 +73,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_created.json 1 #
 WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_preferences_changed.json 1 # HIL-2591
 WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_read.json 1 # HIL-2591
 # HIL-2595 ecommerce-shop
-WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/frame/cart_state.json 1 # HIL-2595
 # HIL-2596 strict guard
 WIRE-CONTRACT demo/polls/tests/wire-contracts/frame/guest_identity.json 1 # HIL-2596
 WIRE-CONTRACT demo/tasks/tests/wire-contracts/frame/guest_identity.json 1 # HIL-2596

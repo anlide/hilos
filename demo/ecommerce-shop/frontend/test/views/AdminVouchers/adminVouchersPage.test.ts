@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SIGNAL_TYPE_PAGE_RESPONSE } from '@hilos/core/base'
+import {
+  HilosPages,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+  pageIdentity,
+  type HilosConnection,
+} from '@hilos/core/base'
 
 import { scopes } from '../../../src/bootstrap/session.js'
 import { PAGE_ADMIN_VOUCHERS } from '../../../src/pages/keys.js'
@@ -12,6 +17,12 @@ import {
   createVouchersTable,
   type VouchersTable,
 } from '../../../src/views/AdminVouchers/adminVouchersPage.js'
+import {
+  openShopWirePage,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
+
+let wireConnection: HilosConnection | undefined
 
 const wire = vi.hoisted(() => {
   const listeners = new Map<string, Set<(signal: unknown) => void>>()
@@ -35,7 +46,9 @@ const wire = vi.hoisted(() => {
 })
 
 vi.mock('../../../src/bootstrap/connection.js', () => ({
-  connection: wire.connection,
+  get connection() {
+    return wireConnection ?? wire.connection
+  },
 }))
 vi.mock('../../../src/bootstrap/session.js', async () => {
   const { ScopeManager } = await import('@hilos/core/base')
@@ -86,6 +99,48 @@ function deliver(rows: readonly unknown[]): void {
     })
   }
 }
+
+it('reads the vouchers page identity and ordered table window from the wire', async () => {
+  await readShopWireContract('page/admin_vouchers.json').prove({
+    admin: (contractCase) => {
+      const { pages, socket, bundle, close } = openShopWirePage(scopes)
+      wireConnection = bundle.connection
+      const table = createVouchersTable(vi.fn())
+      try {
+        table.controller.initializeFilter({ search: 'HIL2595' })
+        pages.subscribe(PAGE_ADMIN_VOUCHERS)
+        table.start()
+        socket.emit('message', { data: contractCase.text })
+
+        expect(pageIdentity(scopes).get()).toEqual({
+          label: 'Vouchers',
+          lead: 'Discount codes buyers enter in the cart.',
+          breadcrumb: [
+            { page: HilosPages.DASHBOARD, label: 'Hilos' },
+            { page: PAGE_ADMIN_VOUCHERS, label: 'Vouchers' },
+          ],
+          children: [],
+          pageHeadOwner: {
+            page: PAGE_ADMIN_VOUCHERS,
+            label: 'Vouchers',
+            lead: 'Discount codes buyers enter in the cart.',
+            icon: null,
+          },
+          pageTabs: [{ page: PAGE_ADMIN_VOUCHERS, label: 'Overview' }],
+        })
+        expect(table.controller.loaded.get()).toBe(true)
+        expect(table.controller.rows.get().map(({ row }) => row)).toEqual([
+          { id: 12, code: 'HIL2595QUIET', discountPercent: 40, active: false },
+          { id: 11, code: 'HIL2595SPRING', discountPercent: 15, active: true },
+        ])
+      } finally {
+        table.dispose()
+        close()
+        wireConnection = undefined
+      }
+    },
+  })
+})
 
 describe('Vouchers table', () => {
   it('matches the vouchers route both ways and keeps it administrative', () => {

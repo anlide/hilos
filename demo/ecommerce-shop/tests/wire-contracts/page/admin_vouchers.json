@@ -1,0 +1,64 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "admin_vouchers",
+          "payload": {
+            "data": {
+              "pageLabel": "Vouchers",
+              "pageLead": "Discount codes buyers enter in the cart.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "admin_vouchers", "label": "Vouchers" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "admin_vouchers",
+                "label": "Vouchers",
+                "lead": "Discount codes buyers enter in the cart."
+              },
+              "pageTabs": [{ "page": "admin_vouchers", "label": "Overview" }]
+            },
+            "windows": {
+              "vouchers": {
+                "rows": [
+                  {
+                    "rowKey": 12,
+                    "slots": {
+                      "voucher": { "id": 12, "code": "HIL2595QUIET", "discountPercent": 40, "active": false }
+                    }
+                  },
+                  {
+                    "rowKey": 11,
+                    "slots": {
+                      "voucher": { "id": 11, "code": "HIL2595SPRING", "discountPercent": 15, "active": true }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "code", "direction": "asc" }],
+                "filter": { "search": "HIL2595" },
+                "limit": 0,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": { "code": "HIL2595QUIET", "id": 12 },
+                "lastAnchor": { "code": "HIL2595SPRING", "id": 11 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/windows/vouchers/rows/0/rowKey": "id",
+        "/data/payload/windows/vouchers/rows/0/slots/voucher/id": "id",
+        "/data/payload/windows/vouchers/rows/1/rowKey": "id",
+        "/data/payload/windows/vouchers/rows/1/slots/voucher/id": "id",
+        "/data/payload/windows/vouchers/firstAnchor/id": "id",
+        "/data/payload/windows/vouchers/lastAnchor/id": "id"
+      }
+    }
+  }
+}

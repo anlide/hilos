@@ -1,0 +1,60 @@
+{
+  "cases": {
+    "guest": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "main",
+          "payload": {
+            "data": {
+              "pageLabel": "Home",
+              "pageLead": "Storefront home page with featured products and categories.",
+              "pageBreadcrumb": [{ "page": "main", "label": "Home" }],
+              "pageChildren": [
+                { "page": "category", "label": "Category", "lead": "Products in one storefront category." },
+                { "page": "product", "label": "Product", "lead": "One product on the storefront with its price, picture, and stock." },
+                { "page": "cart", "label": "Cart", "lead": "Items the visitor has gathered before checkout." }
+              ]
+            },
+            "lists": {
+              "mainCategories": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "categories": {
+                        "id": 1,
+                        "name": "Roses",
+                        "description": "Flowers of the case",
+                        "slug": "roses",
+                        "position": 1,
+                        "tilePicture": "/_hilos/file?id=21002&variant=catalog_tile&v=2ad0d060"
+                      }
+                    }
+                  }
+                ]
+              },
+              "mainProducts": {
+                "items": [
+                  { "itemKey": 2, "slots": { "products": { "id": 2, "categoryId": 1, "onShopFront": true } } },
+                  { "itemKey": 3, "slots": { "products": { "id": 3, "categoryId": 1, "onShopFront": false } } }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/lists/mainCategories/items/0/itemKey": "id",
+        "/data/payload/lists/mainCategories/items/0/slots/categories/id": "id",
+        "/data/payload/lists/mainProducts/items/0/itemKey": "id",
+        "/data/payload/lists/mainProducts/items/0/slots/products/id": "id",
+        "/data/payload/lists/mainProducts/items/0/slots/products/categoryId": "id",
+        "/data/payload/lists/mainProducts/items/1/itemKey": "id",
+        "/data/payload/lists/mainProducts/items/1/slots/products/id": "id",
+        "/data/payload/lists/mainProducts/items/1/slots/products/categoryId": "id"
+      }
+    }
+  }
+}

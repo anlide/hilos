@@ -1,0 +1,78 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "admin_products",
+          "payload": {
+            "data": {
+              "pageLabel": "Products",
+              "pageLead": "Products, prices, and stock by warehouse.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "admin_products", "label": "Products" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "admin_products",
+                "label": "Products",
+                "lead": "Products, prices, and stock by warehouse."
+              },
+              "pageTabs": [{ "page": "admin_products", "label": "Overview" }]
+            },
+            "lists": {
+              "adminProductCategories": {
+                "items": [
+                  { "itemKey": 21, "slots": { "categories": { "id": 21, "name": "Ceramics", "position": 1 } } }
+                ]
+              }
+            },
+            "windows": {
+              "products": {
+                "rows": [
+                  {
+                    "rowKey": 31,
+                    "slots": {
+                      "product": {
+                        "id": 31,
+                        "name": "Clay pot",
+                        "pictureUrl": "/_hilos/file?id=21002&variant=catalog_xs&v=61817294",
+                        "categoryId": 21,
+                        "categoryName": "Ceramics",
+                        "kind": "stock",
+                        "price": 41000,
+                        "units": 0,
+                        "warehouseName": null,
+                        "availability": "out_of_stock",
+                        "changedAt": 1795132800123
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 0,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "id": 31 },
+                "lastAnchor": { "id": 31 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/lists/adminProductCategories/items/0/itemKey": "id",
+        "/data/payload/lists/adminProductCategories/items/0/slots/categories/id": "id",
+        "/data/payload/windows/products/rows/0/rowKey": "id",
+        "/data/payload/windows/products/rows/0/slots/product/id": "id",
+        "/data/payload/windows/products/rows/0/slots/product/categoryId": "id",
+        "/data/payload/windows/products/firstAnchor/id": "id",
+        "/data/payload/windows/products/lastAnchor/id": "id"
+      }
+    }
+  }
+}

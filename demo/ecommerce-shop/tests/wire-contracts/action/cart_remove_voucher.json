@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "cart_remove_voucher",
+        "data": { "expectedVoucherId": 23, "ownerKind": "guest" },
+        "requestId": "1",
+        "pageSubscriptionProof": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "cart_remove_voucher",
+          "reason": "This voucher is no longer applied to your cart.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "cart_remove_voucher", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

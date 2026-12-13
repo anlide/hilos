@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest'
 import { Scope, ingest, type ListItemFragment } from '@hilos/core/base'
 
 import {
+  openShopWirePage,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
+import { scopes } from '../../../src/bootstrap/session.js'
+import { PAGE_MAIN } from '../../../src/pages/keys.js'
+import { homeTiles } from '../../../src/views/Main/mainPage.js'
+
+import {
   MAIN_CATEGORIES_LIST,
   MAIN_PRODUCTS_LIST,
   buildHomeTiles,
@@ -144,5 +152,30 @@ describe('productCountLabel', () => {
   it('says zero and many products in the plural', () => {
     expect(productCountLabel(0)).toBe('0 products')
     expect(productCountLabel(2)).toBe('2 products')
+  })
+})
+
+it('reads the storefront lists in the home wire contract', async () => {
+  await readShopWireContract('page/main.json').prove({
+    guest: (contractCase) => {
+      const { pages, socket, close } = openShopWirePage(scopes)
+      try {
+        pages.subscribe(PAGE_MAIN)
+        socket.emit('message', { data: contractCase.text })
+
+        expect(homeTiles.get()).toEqual([
+          {
+            key: '1',
+            name: 'Roses',
+            description: 'Flowers of the case',
+            slug: 'roses',
+            picture: '/_hilos/file?id=21002&variant=catalog_tile&v=2ad0d060',
+            productCount: 1,
+          },
+        ])
+      } finally {
+        close()
+      }
+    },
   })
 })

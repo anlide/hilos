@@ -18,6 +18,7 @@ use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Database\Entity\Item\Product as EntityProduct;
 use Demo\EcommerceShop\Groups\CartGroup;
 use Demo\EcommerceShop\Hilos;
+use Demo\EcommerceShop\Pages\DTO\ProductAddToCartActionDTO;
 use Demo\EcommerceShop\Pages\DTO\ProductPageSubscribeParams;
 use Demo\EcommerceShop\Pages\ProductPage;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
@@ -63,6 +64,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use mysqli;
@@ -75,6 +79,8 @@ use ReflectionProperty;
  */
 final class ProductCartActionTest extends IntegrationTestCase
 {
+    use ShopWireContract;
+
     private const string CLICKER = 'cart-add-clicker';
     private const string OTHER_TAB = 'cart-add-other';
     private const string CONNECTIONS_OWNER = 'cart-add-connections';
@@ -87,6 +93,7 @@ final class ProductCartActionTest extends IntegrationTestCase
     private ?BrowserContext $previousBrowser = null;
     private ?GuestCartsLibraryAgent $guestOwner = null;
     private ?int $voucherId = null;
+    private ?CartWireCatalog $wireCatalog = null;
 
     /** @var list<string> Product agents started by this worker */
     private array $productAgentIds = [];
@@ -142,6 +149,7 @@ final class ProductCartActionTest extends IntegrationTestCase
             if ($this->voucherId !== null) {
                 Database::sqlRun('DELETE FROM voucher WHERE id = ?', [$this->voucherId]);
             }
+            $this->wireCatalog?->remove();
             Hilos::$db->forgetLoadedDataForTest();
             Hilos::$db->forgetHoldingForTest(EcommerceShopDbContext::sessionProductCarts, EcommerceShopDbContext::userProductCarts);
         } finally {
@@ -186,6 +194,35 @@ final class ProductCartActionTest extends IntegrationTestCase
                 $this->assertOrigin($facts[0], $ask, $guestOwner, $requestId);
             }
         }
+    }
+
+    /** The product action sends its tracked result after the cart owner finishes the add. */
+    public function testProductAddToCartAnswersItsWireContract(): void
+    {
+        $this->wireCatalog = new CartWireCatalog();
+        $stock = 18;
+        $productId = $this->wireCatalog->addProduct($stock);
+        $sessionId = $this->session();
+        $this->connect(self::CLICKER, $sessionId);
+        self::assertSame($productId, $this->subscribe(self::CLICKER, Hilos::$db->products[$productId]->slug));
+        Database::sqlRun(
+            'INSERT INTO session_product_cart (session_id, product_id, quantity) VALUES (?, ?, ?)',
+            [$sessionId, $productId, $stock - 1],
+        );
+        $owner = $this->guestOwner();
+        $this->drainSignals();
+
+        WireContract::read('action/product_add_to_cart.json', self::WIRE_SAMPLES)->prove([
+            'request' => function (WireContractCase $case): void {
+                $this->assertShopClientReceives($case, self::CLICKER, ProductAddToCartActionDTO::class);
+            },
+            'added' => function (WireContractCase $case) use ($productId, $owner): void {
+                $this->complete($this->submit($productId, '1'), $owner, wireCase: $case);
+            },
+            'refused' => function (WireContractCase $case) use ($productId, $owner): void {
+                $this->complete($this->submit($productId, '1'), $owner, wireCase: $case);
+            },
+        ]);
     }
 
     public function testAccountAddsOneUnitWithoutReservingStockAndReceivesTheReplyAfterNavigation(): void
@@ -682,10 +719,15 @@ final class ProductCartActionTest extends IntegrationTestCase
      * @param SignalDTO $ask Deferred owner request
      * @param AgentInterface $owner Actual cart writer
      * @param ?Closure $beforeAnswer Optional navigation while the answer is in transit
+     * @param ?WireContractCase $wireCase Optional comparison against the full browser frame
      * @return array{list<array{?string, array<string, mixed>}>, WebSocketSignalData, list<DbSyncCreatedSignalData|DbSyncUpdatedSignalData>}
      */
-    private function complete(SignalDTO $ask, AgentInterface $owner, ?Closure $beforeAnswer = null): array
-    {
+    private function complete(
+        SignalDTO $ask,
+        AgentInterface $owner,
+        ?Closure $beforeAnswer = null,
+        ?WireContractCase $wireCase = null,
+    ): array {
         self::assertEquals([new AgentDestination($owner->getType(), $owner->getIndex())], Hilos::$sr->getDestinations($ask));
         $this->deliver($owner, $ask);
         self::assertFalse(Database::hasOpenTransactions());
@@ -724,7 +766,7 @@ final class ProductCartActionTest extends IntegrationTestCase
         self::assertEquals([new AgentDestination($origin->getType(), $origin->getIndex())], Hilos::$sr->getDestinations($answers[0]));
         $this->deliver($origin, $answers[0]);
 
-        return [$states, $this->onlyReply(), $facts];
+        return [$states, $this->onlyReply($wireCase), $facts];
     }
 
     private function deliver(AgentInterface $agent, SignalDTO $signal): void
@@ -741,13 +783,14 @@ final class ProductCartActionTest extends IntegrationTestCase
         );
     }
 
-    private function onlyReply(): WebSocketSignalData
+    private function onlyReply(?WireContractCase $wireCase = null): WebSocketSignalData
     {
-        $replies = $this->browserReplies();
+        $replies = $this->browserSignals();
         self::assertCount(1, $replies);
-        self::assertSame(self::CLICKER, $replies[0]->targetAcceptKey);
+        self::assertSame(self::CLICKER, $replies[0]->data->targetAcceptKey);
+        $wireCase?->assertSent(WireContractServer::frame($replies[0]));
 
-        return $replies[0];
+        return $replies[0]->data;
     }
 
     /**
@@ -755,6 +798,15 @@ final class ProductCartActionTest extends IntegrationTestCase
      * @return list<WebSocketSignalData> Addressed browser frames queued without a cart handover or write
      */
     private function browserReplies(?string $name = null): array
+    {
+        return array_map(static fn (SignalDTO $signal): WebSocketSignalData => $signal->data, $this->browserSignals($name));
+    }
+
+    /**
+     * @param ?string $name Expected name when collecting a single kind of browser frame
+     * @return list<SignalDTO> Addressed browser signals queued without a cart handover or write
+     */
+    private function browserSignals(?string $name = null): array
     {
         $replies = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
@@ -769,7 +821,7 @@ final class ProductCartActionTest extends IntegrationTestCase
                 if ($name !== null) {
                     self::assertSame($name, $signal->signalName->getName());
                 }
-                $replies[] = $signal->data;
+                $replies[] = $signal;
             }
         }
 

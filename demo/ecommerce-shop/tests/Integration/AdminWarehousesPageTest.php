@@ -13,6 +13,8 @@ use Demo\EcommerceShop\Database\Database;
 use Demo\EcommerceShop\Database\Object\Item\Warehouse as ObjectWarehouse;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\AdminWarehousesPage;
+use Demo\EcommerceShop\Pages\DTO\WarehouseCreateActionDTO;
+use Demo\EcommerceShop\Pages\DTO\WarehouseDeleteActionDTO;
 use Demo\EcommerceShop\Pages\DTO\WarehouseUpdateActionDTO;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Demo\EcommerceShop\Tables\EcommerceShopTableContext;
@@ -34,9 +36,12 @@ use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Table\DTO\TableSortDTO;
+use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
@@ -50,6 +55,9 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Testing\IntegrationTest;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
@@ -143,9 +151,12 @@ abstract class AdminWarehousesPageEnvironment extends WarehousesTableEnvironment
 #[IntegrationTest]
 final class AdminWarehousesPageTest extends AdminWarehousesPageEnvironment
 {
+    use ShopWireContract;
+
     private const string GUEST_KEY = 'admin-warehouses-guest';
     private const string VISITOR_KEY = 'admin-warehouses-visitor';
     private const string ADMIN_KEY = 'admin-warehouses-admin';
+    private const string WIRE_REQUEST_ID = '1';
 
     private int $warehouseId;
     private string $warehouseName;
@@ -154,7 +165,7 @@ final class AdminWarehousesPageTest extends AdminWarehousesPageEnvironment
     protected function setUpInTransaction(): void
     {
         parent::setUpInTransaction();
-        $this->warehouseName = 'Warehouse ' . RandomHelper::hex(8);
+        $this->warehouseName = 'Kyiv';
         $this->warehouseId = self::warehouse($this->warehouseName);
         $visitorId = self::person('Warehouses visitor', false);
         $adminId = self::person('Warehouses admin', true);
@@ -163,6 +174,65 @@ final class AdminWarehousesPageTest extends AdminWarehousesPageEnvironment
             Hilos::$rt->connections->actions->register(self::VISITOR_KEY, $visitorId);
             Hilos::$rt->connections->actions->register(self::ADMIN_KEY, $adminId);
         });
+    }
+
+    /** The initial answer carries an ordered warehouse window with stock totals. */
+    public function testWarehousesSubscriptionAnswersItsWireContract(): void
+    {
+        self::warehouse('Lviv');
+        self::stock(self::product(ProductKind::STOCK), $this->warehouseId, 12);
+        self::stock(self::product(ProductKind::STOCK), $this->warehouseId, 7);
+        WireContract::read('page/admin_warehouses.json', self::WIRE_SAMPLES)->prove([
+            'admin' => function (WireContractCase $case): void {
+                $this->openWarehousesSubscription(self::ADMIN_KEY, new TableWindowDescriptorDTO(
+                    sort: TableSortOrderDTO::of(new TableSortDTO(WarehouseTableRow::name)),
+                    limit: TableConstants::NO_LIMIT,
+                ));
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::ADMIN_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
+    }
+
+    /** Creating a warehouse names it and refuses a duplicate submission. */
+    public function testWarehouseCreateAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::WAREHOUSE_CREATE;
+        $payload = new WarehouseCreateActionDTO('  Lviv ', "\tRynok Sq, 14 \n")->toArray();
+        WireContract::read('action/warehouse_create.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertWarehouseRequest($case, WarehouseCreateActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertWarehouseActionAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertWarehouseActionAnswer($case, $action, $payload),
+        ]);
+    }
+
+    /** Deleting an empty warehouse names it, and repeating the deletion is refused. */
+    public function testWarehouseDeleteAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::WAREHOUSE_DELETE;
+        $payload = [ObjectWarehouse::id => $this->warehouseId];
+        WireContract::read('action/warehouse_delete.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertWarehouseRequest($case, WarehouseDeleteActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertWarehouseActionAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertWarehouseActionAnswer($case, $action, $payload),
+        ]);
+    }
+
+    /** Saving a warehouse names it, and a second save with the stale values is refused. */
+    public function testWarehouseUpdateAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::WAREHOUSE_UPDATE;
+        $payload = new WarehouseUpdateActionDTO(
+            $this->warehouseId,
+            '  Kyiv Podil ',
+            "\tKhreshchatyk St, 22 \n",
+            $this->warehouseName,
+            self::WAREHOUSE_ADDRESS,
+        )->toArray();
+        WireContract::read('action/warehouse_update.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertWarehouseRequest($case, WarehouseUpdateActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertWarehouseActionAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertWarehouseActionAnswer($case, $action, $payload),
+        ]);
     }
 
     /** A viewer receives the warehouses window in the first answer, and the case's warehouse with all five fields shown. */
@@ -479,9 +549,23 @@ final class AdminWarehousesPageTest extends AdminWarehousesPageEnvironment
      */
     private function subscribe(string $acceptKey): array
     {
+        $this->openWarehousesSubscription($acceptKey, new TableWindowDescriptorDTO(limit: TableConstants::NO_LIMIT));
+        $signal = $this->takeShopPageSignal($acceptKey, SignalTypeConstants::PAGE_RESPONSE);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+
+        return [$signal->data->data->toArray()];
+    }
+
+    /**
+     * @param string $acceptKey Subscribing connection
+     * @param TableWindowDescriptorDTO $window Requested warehouse window
+     */
+    private function openWarehousesSubscription(string $acceptKey, TableWindowDescriptorDTO $window): void
+    {
         while (Hilos::$sr->getNextQueuedSignal() !== null) {
         }
-        $windows = [EcommerceShopTableContext::warehouses => new TableWindowDescriptorDTO(limit: TableConstants::NO_LIMIT)];
+        $windows = [EcommerceShopTableContext::warehouses => $window];
         Hilos::$sr->subscribeToPage(
             AdminWarehousesPage::PAGE,
             new WebSocketPageSubscribeSignalDTO($acceptKey, AdminWarehousesPage::PAGE, [], $windows),
@@ -490,18 +574,28 @@ final class AdminWarehousesPageTest extends AdminWarehousesPageEnvironment
         ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), static function () use ($acceptKey): void {
             new AdminWarehousesPage(new WarehousesLibraryAgent())->onSubscribe($acceptKey, new PageRouteParams([]));
         });
+    }
 
-        $payloads = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $payloads[] = $signal->data->data->toArray();
-            }
+    /**
+     * @param WireContractCase $case Browser case from the sample
+     * @param class-string<ActionPayloadDTO> $payloadType Registered warehouse DTO
+     */
+    private function assertWarehouseRequest(WireContractCase $case, string $payloadType): void
+    {
+        while (Hilos::$sr->getNextQueuedSignal() !== null) {
         }
-        self::assertCount(1, $payloads);
+        $this->assertShopClientReceives($case, self::ADMIN_KEY, $payloadType);
+    }
 
-        return $payloads;
+    /**
+     * @param WireContractCase $case Expected acknowledgement
+     * @param string $action Action routed to the warehouse handler
+     * @param array<string, mixed> $payload Browser action payload
+     */
+    private function assertWarehouseActionAnswer(WireContractCase $case, string $action, array $payload): void
+    {
+        $this->dispatchAction(self::ADMIN_KEY, $action, $payload, self::WIRE_REQUEST_ID);
+        $this->assertShopActionAnswer($case, self::ADMIN_KEY);
     }
 
     /**

@@ -1,0 +1,43 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "voucher_update",
+        "data": {
+          "id": 11,
+          "code": "  hil2595bonus ",
+          "discountPercent": " 055 ",
+          "active": false,
+          "expectedCode": "HIL2595SPRING",
+          "expectedDiscountPercent": 15,
+          "expectedActive": true
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "voucher_update", "requestId": "1", "message": "Voucher “HIL2595BONUS” saved." },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "voucher_update",
+          "reason": "The voucher changed elsewhere. Review the current values and save again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

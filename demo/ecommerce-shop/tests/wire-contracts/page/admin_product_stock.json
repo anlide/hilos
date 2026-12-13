@@ -1,0 +1,72 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "admin_product_stock",
+          "payload": {
+            "data": {
+              "pageLabel": "Stock",
+              "pageLead": "Units of this product by warehouse.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "admin_products", "label": "Products" },
+                { "page": "admin_product", "label": "Product" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "admin_product",
+                "label": "Product",
+                "lead": "One product of the catalog: its kind, picture, category, price and stock."
+              },
+              "pageTabs": [
+                { "page": "admin_product", "label": "Overview" },
+                { "page": "admin_product_stock", "label": "Stock" }
+              ],
+              "adminProduct": {
+                "productId": 31,
+                "name": "Tulip bulbs",
+                "slug": "tulip-bulbs",
+                "kind": "stock",
+                "price": 41000,
+                "categoryId": 21,
+                "description": "Product of the case",
+                "pictureFileId": 21002,
+                "pictureUrl": "/_hilos/file?id=21002&variant=catalog_lg&v=c6137ebc",
+                "editVersion": "268d2ee54ffb9149f6901192fc0cc0e88268f1ec4c1051bd92cf24d68614be27",
+                "stock": { "units": 30, "warehouses": 1, "warehouseId": null },
+                "viewerCount": 0
+              }
+            },
+            "windows": {
+              "productStock": {
+                "rows": [
+                  { "rowKey": 41, "slots": { "stock": { "warehouseId": 41, "warehouseName": "Kyiv", "units": 30 } } },
+                  { "rowKey": 42, "slots": { "stock": { "warehouseId": 42, "warehouseName": "Lviv", "units": 0 } } }
+                ],
+                "sort": [{ "field": "warehouseName", "direction": "asc" }],
+                "filter": { "product": 31 },
+                "limit": 25,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": { "warehouseName": "Kyiv", "warehouseId": 41 },
+                "lastAnchor": { "warehouseName": "Lviv", "warehouseId": 42 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/windows/productStock/rows/0/rowKey": "id",
+        "/data/payload/windows/productStock/rows/0/slots/stock/warehouseId": "id",
+        "/data/payload/windows/productStock/rows/1/rowKey": "id",
+        "/data/payload/windows/productStock/rows/1/slots/stock/warehouseId": "id",
+        "/data/payload/windows/productStock/firstAnchor/warehouseId": "id",
+        "/data/payload/windows/productStock/lastAnchor/warehouseId": "id"
+      }
+    }
+  }
+}

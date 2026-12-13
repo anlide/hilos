@@ -10,10 +10,24 @@ import {
 } from '@hilos/core/base'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import {
+  addToCartWireProofs,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
 import { type CartLine } from '../../../src/bootstrap/cart.js'
 import { actions } from '../../../src/bootstrap/connection.js'
 import { ProductContent } from '../../../src/views/Product/Product.js'
+import { sendProductAddToCart } from '../../../src/views/Product/productCartActions.js'
 import { type ProductDetails } from '../../../src/views/Product/types/ProductDetails.js'
+
+vi.mock(
+  import('../../../src/bootstrap/connection.js'),
+  async (importOriginal) => {
+    const { shopWireConnectionExports } =
+      await import('../../wireContract/shopWireContract.js')
+    return shopWireConnectionExports(await importOriginal())
+  },
+)
 
 const stock: ProductDetails = {
   id: 12,
@@ -199,4 +213,14 @@ describe('product cart action', () => {
     expect(dispatch).toHaveBeenLastCalledWith(action, { productId: stock.id })
     expect(hilosToasts.toasts.get()).toHaveLength(1)
   })
+})
+
+it('sends and settles product add to cart by its wire contract', async () => {
+  await readShopWireContract('action/product_add_to_cart.json').prove(
+    addToCartWireProofs('product_add_to_cart', () => {
+      const handle = sendProductAddToCart(4)
+      if (!handle) throw new Error('Expected a tracked add to cart')
+      return handle
+    }),
+  )
 })

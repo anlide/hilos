@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "warehouse_update",
+        "data": {
+          "id": 21,
+          "name": "  Kyiv Podil ",
+          "address": "\tKhreshchatyk St, 22 \n",
+          "expectedName": "Kyiv",
+          "expectedAddress": "Volodymyrska St, 1"
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "warehouse_update", "requestId": "1", "message": "Warehouse “Kyiv Podil” saved." },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "warehouse_update",
+          "reason": "The warehouse changed elsewhere. Review the current values and save again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

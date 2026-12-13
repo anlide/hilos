@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\EcommerceShop\Tests\Integration;
 
+use Demo\EcommerceShop\Agents\EcommerceShopAgent;
 use Demo\EcommerceShop\Browser\EcommerceShopBrowserList;
 use Demo\EcommerceShop\Browser\List\MainCategoriesBrowserList;
 use Demo\EcommerceShop\Browser\List\MainProductsBrowserList;
@@ -24,10 +25,14 @@ use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
@@ -37,6 +42,9 @@ use Hilos\Database\DbSyncApplicator;
 use Hilos\Files\HilosFiles;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Testing\IntegrationTest;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Utils\Helpers\RandomHelper;
@@ -112,6 +120,8 @@ abstract class MainPageEnvironment extends ProductStockTableEnvironment
 #[IntegrationTest]
 final class MainPageListsTest extends MainPageEnvironment
 {
+    use ShopWireContract;
+
     private const string GUEST_KEY = 'main-page-guest';
     private const string VISITOR_KEY = 'main-page-visitor';
 
@@ -157,6 +167,28 @@ final class MainPageListsTest extends MainPageEnvironment
                 EcommerceShopDbContext::productWarehouseStocks => [ObjectProductWarehouseStock::productId => $placed],
             ],
         ], self::itemsByKey($lists[EcommerceShopBrowserList::MAIN_PRODUCTS][PagePayload::items]));
+    }
+
+    /** The home subscription sends both complete storefront lists in its first frame. */
+    public function testHomeSubscriptionAnswersItsWireContract(): void
+    {
+        WireContract::read('page/main.json', self::WIRE_SAMPLES)->prove([
+            'guest' => function (WireContractCase $case): void {
+                $roses = self::category('Roses', 'roses', self::pictureFile(id: self::WIRE_PICTURE_FILE_ID));
+                self::productIn($roses, ProductKind::STOCK);
+                self::productIn($roses, ProductKind::UNIQUE);
+
+                $router = new PageSignalRouter(new HilosPageFactory(new EcommerceShopAgent(), Hilos::class), new ActionRouteConfig());
+                $request = new WebSocketPageSubscribeSignalDTO(self::GUEST_KEY, MainPage::PAGE, []);
+                Hilos::$sr->withPageAnswerAuthority(
+                    $request,
+                    fn () => $router->dispatchPageSubscribe($request, SignalSource::WORKER, MainPage::PAGE),
+                );
+                Hilos::$sr->subscribeToPage(MainPage::PAGE, $request);
+
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::GUEST_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
     }
 
     /** A guest, with nobody on the connection, is sent the same first answer as a signed-in person. */

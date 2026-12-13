@@ -1,0 +1,84 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "admin_categories",
+          "payload": {
+            "data": {
+              "pageLabel": "Categories",
+              "pageLead": "How the catalog is grouped on the shop front.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "admin_categories", "label": "Categories" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "admin_categories",
+                "label": "Categories",
+                "lead": "How the catalog is grouped on the shop front."
+              },
+              "pageTabs": [{ "page": "admin_categories", "label": "Overview" }]
+            },
+            "windows": {
+              "categories": {
+                "rows": [
+                  {
+                    "rowKey": 11,
+                    "slots": {
+                      "category": {
+                        "id": 11,
+                        "name": "Roses",
+                        "description": "Flowers of the case",
+                        "position": 1,
+                        "picture": "/_hilos/file?id=21002&variant=catalog_xs&v=61817294",
+                        "pictureFileId": 21002,
+                        "picturePreview": "/_hilos/file?id=21002&variant=catalog_sm&v=c8068463",
+                        "productCount": 1,
+                        "first": true
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": 12,
+                    "slots": {
+                      "category": {
+                        "id": 12,
+                        "name": "Lilies",
+                        "description": "Flowers of the case",
+                        "position": 2,
+                        "picture": "/_hilos/file?id=21001&variant=catalog_xs&v=61817294",
+                        "pictureFileId": 21001,
+                        "picturePreview": "/_hilos/file?id=21001&variant=catalog_sm&v=c8068463",
+                        "productCount": 0,
+                        "first": false
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 0,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": { "id": 11 },
+                "lastAnchor": { "id": 12 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/windows/categories/rows/0/rowKey": "id",
+        "/data/payload/windows/categories/rows/0/slots/category/id": "id",
+        "/data/payload/windows/categories/rows/1/rowKey": "id",
+        "/data/payload/windows/categories/rows/1/slots/category/id": "id",
+        "/data/payload/windows/categories/firstAnchor/id": "id",
+        "/data/payload/windows/categories/lastAnchor/id": "id"
+      }
+    }
+  }
+}

@@ -1,42 +1,36 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Scope, ingest, type EntityRef } from '@hilos/core/base'
+import {
+  HilosPages,
+  Scope,
+  ingest,
+  pageIdentity,
+  type EntityRef,
+} from '@hilos/core/base'
 
+import { scopes } from '../../../src/bootstrap/session.js'
 import { PAGE_ADMIN_CATEGORIES } from '../../../src/pages/keys.js'
-import { resolveCategoryRow } from '../../../src/views/AdminCategories/adminCategoriesPage.js'
+import {
+  createCategoriesTable,
+  resolveCategoryRow,
+} from '../../../src/views/AdminCategories/adminCategoriesPage.js'
 import { type CategoryRow } from '../../../src/views/AdminCategories/types/tables/CategoryRow.js'
+import {
+  openShopWirePage,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
 
 // EcommerceShopTableContext::categories and CategoriesTable::ROW_SLOT.
 const CATEGORIES_TABLE = 'categories'
 const CATEGORY_SLOT = 'category'
 
-const wire = vi.hoisted(() => {
-  const listeners = new Map<string, Set<(signal: unknown) => void>>()
-  return {
-    listeners,
-    connection: {
-      on: vi.fn((name: string, listener: (signal: unknown) => void) => {
-        const current = listeners.get(name) ?? new Set()
-        current.add(listener)
-        listeners.set(name, current)
-        return () => current.delete(listener)
-      }),
-      registerTableWindow: vi.fn(),
-      unregisterTableWindow: vi.fn(),
-      sendTableViewport: vi.fn(),
-      sendTableRendered: vi.fn(),
-      sendTableRowFocus: vi.fn(),
-      sendTableFacets: vi.fn(),
-    },
-  }
-})
-
-vi.mock('../../../src/bootstrap/connection.js', () => ({
-  connection: wire.connection,
-}))
-vi.mock('../../../src/bootstrap/session.js', async () => {
-  const { ScopeManager } = await import('@hilos/core/base')
-  return { scopes: new ScopeManager() }
-})
+vi.mock(
+  import('../../../src/bootstrap/connection.js'),
+  async (importOriginal) => {
+    const { shopWireConnectionExports } =
+      await import('../../wireContract/shopWireContract.js')
+    return shopWireConnectionExports(await importOriginal())
+  },
+)
 
 const bouquets: CategoryRow = {
   id: 2,
@@ -61,6 +55,68 @@ const pots: CategoryRow = {
   productCount: 5,
   first: false,
 }
+
+it('reads the categories page identity and ordered table window from the wire', async () => {
+  await readShopWireContract('page/admin_categories.json').prove({
+    admin: (contractCase) => {
+      const { pages, socket, close } = openShopWirePage(scopes)
+      const identity = pageIdentity(scopes)
+      const table = createCategoriesTable(() => {})
+      try {
+        pages.subscribe(PAGE_ADMIN_CATEGORIES)
+        table.start()
+        socket.emit('message', { data: contractCase.text })
+
+        expect(identity.get()).toEqual({
+          label: 'Categories',
+          lead: 'How the catalog is grouped on the shop front.',
+          breadcrumb: [
+            { page: HilosPages.DASHBOARD, label: 'Hilos' },
+            { page: PAGE_ADMIN_CATEGORIES, label: 'Categories' },
+          ],
+          children: [],
+          pageHeadOwner: {
+            page: PAGE_ADMIN_CATEGORIES,
+            label: 'Categories',
+            lead: 'How the catalog is grouped on the shop front.',
+            icon: null,
+          },
+          pageTabs: [{ page: PAGE_ADMIN_CATEGORIES, label: 'Overview' }],
+        })
+        expect(table.controller.loaded.get()).toBe(true)
+        expect(table.controller.rows.get().map(({ row }) => row)).toEqual([
+          {
+            id: 11,
+            name: 'Roses',
+            description: 'Flowers of the case',
+            position: 1,
+            picture: '/_hilos/file?id=21002&variant=catalog_xs&v=61817294',
+            pictureFileId: 21002,
+            picturePreview:
+              '/_hilos/file?id=21002&variant=catalog_sm&v=c8068463',
+            productCount: 1,
+            first: true,
+          },
+          {
+            id: 12,
+            name: 'Lilies',
+            description: 'Flowers of the case',
+            position: 2,
+            picture: '/_hilos/file?id=21001&variant=catalog_xs&v=61817294',
+            pictureFileId: 21001,
+            picturePreview:
+              '/_hilos/file?id=21001&variant=catalog_sm&v=c8068463',
+            productCount: 0,
+            first: false,
+          },
+        ])
+      } finally {
+        table.dispose()
+        close()
+      }
+    },
+  })
+})
 
 describe('Categories table rows', () => {
   it('resolves a snapshot of two rows into every field of CategoryRow', () => {

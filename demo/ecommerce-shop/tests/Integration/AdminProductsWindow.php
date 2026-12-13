@@ -31,17 +31,7 @@ trait AdminProductsWindow
      */
     private function subscribeProductsWindow(string $acceptKey): array
     {
-        while (Hilos::$sr->getNextQueuedSignal() !== null) {
-        }
-        $windows = [EcommerceShopTableContext::products => new TableWindowDescriptorDTO(limit: TableConstants::NO_LIMIT)];
-        Hilos::$sr->subscribeToPage(
-            AdminProductsPage::PAGE,
-            new WebSocketPageSubscribeSignalDTO($acceptKey, AdminProductsPage::PAGE, [], $windows),
-        );
-        Hilos::$sr->reportTableWindows($acceptKey, $windows);
-        ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), function () use ($acceptKey): void {
-            new AdminProductsPage($this->library)->onSubscribe($acceptKey, new PageRouteParams([]));
-        });
+        $this->openProductsWindow($acceptKey);
 
         $payloads = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
@@ -54,6 +44,22 @@ trait AdminProductsWindow
         self::assertCount(1, $payloads);
 
         return $payloads;
+    }
+
+    /** @param string $acceptKey Subscribing connection */
+    private function openProductsWindow(string $acceptKey): void
+    {
+        while (Hilos::$sr->getNextQueuedSignal() !== null) {
+        }
+        $windows = [EcommerceShopTableContext::products => new TableWindowDescriptorDTO(limit: TableConstants::NO_LIMIT)];
+        Hilos::$sr->subscribeToPage(
+            AdminProductsPage::PAGE,
+            new WebSocketPageSubscribeSignalDTO($acceptKey, AdminProductsPage::PAGE, [], $windows),
+        );
+        Hilos::$sr->reportTableWindows($acceptKey, $windows);
+        ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), function () use ($acceptKey): void {
+            new AdminProductsPage($this->library)->onSubscribe($acceptKey, new PageRouteParams([]));
+        });
     }
 
     /**

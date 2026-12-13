@@ -12,10 +12,15 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import {
+  addToCartWireProofs,
+  readShopWireContract,
+} from '../../wireContract/shopWireContract.js'
 import { type CartLine } from '../../../src/bootstrap/cart.js'
 import { actions } from '../../../src/bootstrap/connection.js'
 import { PAGE_CATEGORY } from '../../../src/pages/keys.js'
 import CategoryProductsTable from '../../../src/views/Category/CategoryProductsTable.js'
+import { sendCategoryAddToCart } from '../../../src/views/Category/categoryCartActions.js'
 import {
   CATEGORY_PRODUCTS_FRAME,
   FILTER_CATEGORY,
@@ -23,6 +28,15 @@ import {
 } from '../../../src/views/Category/categoryProducts.js'
 import { createCategoryProductsTable } from '../../../src/views/Category/categoryProductsTable.js'
 import { type CategoryProductRow } from '../../../src/views/Category/types/tables/CategoryProductRow.js'
+
+vi.mock(
+  import('../../../src/bootstrap/connection.js'),
+  async (importOriginal) => {
+    const { shopWireConnectionExports } =
+      await import('../../wireContract/shopWireContract.js')
+    return shopWireConnectionExports(await importOriginal())
+  },
+)
 
 vi.mock(import('../../../src/bootstrap/cart.js'), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -257,4 +271,10 @@ describe('category cart action', () => {
       productId: unique.id,
     })
   })
+})
+
+it('sends and settles category add to cart by its wire contract', async () => {
+  await readShopWireContract('action/category_add_to_cart.json').prove(
+    addToCartWireProofs('category_add_to_cart', () => sendCategoryAddToCart(4)),
+  )
 })

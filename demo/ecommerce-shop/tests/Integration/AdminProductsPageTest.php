@@ -20,6 +20,7 @@ use Demo\EcommerceShop\Database\Object\Item\ProductWarehouseStock as ObjectProdu
 use Demo\EcommerceShop\Files\CatalogPictureUploadTarget;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\AdminProductsPage;
+use Demo\EcommerceShop\Pages\DTO\ProductCreateActionDTO;
 use Demo\EcommerceShop\Pages\DTO\ProductPicturePublishActionDTO;
 use Demo\EcommerceShop\Tables\EcommerceShopTableContext;
 use Demo\EcommerceShop\Tables\Product\ProductTableRow;
@@ -35,6 +36,7 @@ use Hilos\Core\Page\Exception\ActionViewModeException;
 use Hilos\Core\Page\Exception\PageForbiddenException;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
@@ -47,6 +49,9 @@ use Hilos\Files\DTO\FilesPublishedSignalData;
 use Hilos\Files\HilosFiles;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Utils\Helpers\RandomHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -57,6 +62,9 @@ use PHPUnit\Framework\Attributes\TestWith;
 final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
 {
     use AdminProductsWindow;
+    use ShopWireContract;
+
+    private const string WIRE_REQUEST_ID = '1';
 
     private const string GUEST_KEY = 'admin-products-guest';
 
@@ -70,19 +78,56 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
     protected function setUpInTransaction(): void
     {
         parent::setUpInTransaction();
-        $this->categoryId = self::category();
+        $this->categoryId = self::category('Ceramics');
         $category = Database::sql('SELECT * FROM category WHERE id = ?', [$this->categoryId])->rows()[0];
         $this->categoryName = $category['name'];
         $this->categoryPosition = (int)$category['position'];
-        $this->productName = 'Product ' . RandomHelper::hex(8);
-        $this->productId = self::productIn($this->categoryId, ProductKind::STOCK, $this->productName, 41000, 1795132800123);
-        $this->pictureFileId = (int)Database::sql('SELECT picture_file_id FROM product WHERE id = ?', [$this->productId])
-            ->field('picture_file_id');
+        $this->productName = 'Clay pot';
+        $this->pictureFileId = self::pictureFile(id: self::WIRE_PICTURE_FILE_ID);
+        $this->productId = self::productIn(
+            $this->categoryId, ProductKind::STOCK, $this->productName, 41000, 1795132800123, pictureFileId: $this->pictureFileId,
+        );
         self::holdCatalog();
         self::unattended(static function (): void {
             Hilos::$rt->connections->actions->register(self::GUEST_KEY, null);
         });
         $this->connectProductPageUsers();
+    }
+
+    /** The initial Products reply contains the full product window and category choices. */
+    public function testProductsSubscriptionAnswersItsWireContract(): void
+    {
+        WireContract::read('page/admin_products.json', self::WIRE_SAMPLES)->prove([
+            'admin' => function (WireContractCase $case): void {
+                $this->openProductsWindow(self::ADMIN_KEY);
+                $case->assertSent(WireContractServer::frame($this->takeShopPageSignal(self::ADMIN_KEY, SignalTypeConstants::PAGE_RESPONSE)));
+            },
+        ]);
+    }
+
+    /** The create handler confirms the added product or explains an invalid price. */
+    public function testProductCreateAnswersItsWireContract(): void
+    {
+        $action = EcommerceShopSignalConstants::PRODUCT_CREATE;
+        $payload = $this->productInput('Blue vase');
+        WireContract::read('action/product_create.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertProductRequest($case, ProductCreateActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertCreateAnswer($case, $action, $payload),
+            'refused' => fn (WireContractCase $case) => $this->assertCreateAnswer($case, $action, [
+                ...$payload, ObjectProduct::price => '2,100', ObjectProduct::pictureFileId => self::ownPictureFile($this->adminId),
+            ]),
+        ]);
+    }
+
+    /** Both picture outcomes are acknowledged after the files door answers. */
+    public function testProductPicturePublishAnswersItsWireContract(): void
+    {
+        $uploadId = 'upload-vase';
+        WireContract::read('action/product_picture_publish.json', self::WIRE_SAMPLES)->prove([
+            'request' => fn (WireContractCase $case) => $this->assertProductRequest($case, ProductPicturePublishActionDTO::class),
+            'success' => fn (WireContractCase $case) => $this->assertPictureAnswer($case, $uploadId, $this->pictureFileId),
+            'refused' => fn (WireContractCase $case) => $this->assertPictureAnswer($case, $uploadId, null),
+        ]);
     }
 
     /** A viewer receives the product and category options together in the first answer, with every field shown. */
@@ -516,14 +561,61 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
 
     /**
      * @param FilesPublishedSignalData $answer Files door reply
+     * @param string $replySignal Signal named in the publication request
      */
-    private function answer(FilesPublishedSignalData $answer): void
+    private function answer(FilesPublishedSignalData $answer, string $replySignal = EcommerceShopSignalConstants::PRODUCT_PICTURE_PUBLISHED): void
     {
         $this->asProductsLibrary(fn () => $this->library->onSignalAgent(
             new AgentSignalData($answer),
             'agent',
-            EcommerceShopSignalConstants::PRODUCT_PICTURE_PUBLISHED,
+            $replySignal,
         ));
+    }
+
+    /**
+     * @param WireContractCase $case Browser request after fixture signals are drained
+     * @param class-string<ActionPayloadDTO> $payloadType Registered DTO selected by the socket
+     */
+    private function assertProductRequest(WireContractCase $case, string $payloadType): void
+    {
+        self::assertSame([], $this->actionFrames(self::ADMIN_KEY));
+        $this->assertShopClientReceives($case, self::ADMIN_KEY, $payloadType);
+    }
+
+    /**
+     * @param WireContractCase $case Expected tracked acknowledgement
+     * @param string $action Action dispatched by the Products page
+     * @param array<string, int|string> $payload Valid or refused create fields
+     */
+    private function assertCreateAnswer(WireContractCase $case, string $action, array $payload): void
+    {
+        $this->dispatchAction($action, $payload, self::WIRE_REQUEST_ID);
+        $this->assertShopActionAnswer($case, self::ADMIN_KEY);
+    }
+
+    /**
+     * @param WireContractCase $case Expected tracked acknowledgement after publication
+     * @param string $uploadId Upload named by the browser
+     * @param ?int $fileId Published file, or null when the files door refuses
+     */
+    private function assertPictureAnswer(WireContractCase $case, string $uploadId, ?int $fileId): void
+    {
+        $before = count($this->recorder->published);
+        $this->dispatchAction(EcommerceShopSignalConstants::PRODUCT_PICTURE_PUBLISH, [
+            ProductPicturePublishActionDTO::clientUploadId => $uploadId,
+        ], self::WIRE_REQUEST_ID);
+        $requests = array_slice($this->recorder->published, $before);
+        self::assertSame([
+            [self::ADMIN_KEY, CatalogPictureUploadTarget::NAME, [$uploadId], EcommerceShopSignalConstants::PRODUCT_PICTURE_PUBLISHED],
+        ], $requests);
+        self::assertSame([], $this->actionFrames(self::ADMIN_KEY));
+
+        [[$acceptKey, , $uploadIds, $replySignal]] = $requests;
+        $answer = $fileId === null
+            ? FilesPublishedSignalData::refused($acceptKey, $uploadIds, 'This file has not finished uploading')
+            : new FilesPublishedSignalData($acceptKey, $uploadIds, [$fileId], null);
+        $this->answer($answer, $replySignal);
+        $this->assertShopActionAnswer($case, self::ADMIN_KEY);
     }
 
     /**

@@ -1,0 +1,76 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "admin_warehouses",
+          "payload": {
+            "data": {
+              "pageLabel": "Warehouses",
+              "pageLead": "Where the stock is kept.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "admin_warehouses", "label": "Warehouses" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "admin_warehouses",
+                "label": "Warehouses",
+                "lead": "Where the stock is kept."
+              },
+              "pageTabs": [{ "page": "admin_warehouses", "label": "Overview" }]
+            },
+            "windows": {
+              "warehouses": {
+                "rows": [
+                  {
+                    "rowKey": 21,
+                    "slots": {
+                      "warehouse": {
+                        "id": 21,
+                        "name": "Kyiv",
+                        "address": "Volodymyrska St, 1",
+                        "productCount": 2,
+                        "unitCount": 19
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": 22,
+                    "slots": {
+                      "warehouse": {
+                        "id": 22,
+                        "name": "Lviv",
+                        "address": "Volodymyrska St, 1",
+                        "productCount": 0,
+                        "unitCount": 0
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "name", "direction": "asc" }],
+                "filter": {},
+                "limit": 0,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": { "name": "Kyiv", "id": 21 },
+                "lastAnchor": { "name": "Lviv", "id": 22 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/windows/warehouses/rows/0/rowKey": "id",
+        "/data/payload/windows/warehouses/rows/0/slots/warehouse/id": "id",
+        "/data/payload/windows/warehouses/rows/1/rowKey": "id",
+        "/data/payload/windows/warehouses/rows/1/slots/warehouse/id": "id",
+        "/data/payload/windows/warehouses/firstAnchor/id": "id",
+        "/data/payload/windows/warehouses/lastAnchor/id": "id"
+      }
+    }
+  }
+}
