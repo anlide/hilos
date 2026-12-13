@@ -1,0 +1,32 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_cancel_registration",
+        "data": {},
+        "requestId": "1"
+      }
+    },
+    "canceled": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_cancel_registration",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "identifier",
+              "intent": "register"
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

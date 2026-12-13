@@ -1,0 +1,99 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_request_phone_code",
+        "data": {
+          "phone": "+14155552671",
+          "channel": "sms",
+          "acceptedRevisions": {
+            "terms": "current-terms"
+          }
+        },
+        "requestId": "1"
+      }
+    },
+    "invalid-phone": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_request_phone_code",
+          "reason": "Enter a valid phone number",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "unavailable-channel": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_request_phone_code",
+          "reason": "That code channel is not available",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "ordered": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_phone_code",
+          "requestId": "1",
+          "reply": {
+            "ticket": "a1b2c3d4e5f60718"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/ticket": "id"
+      }
+    },
+    "cooldown": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_phone_code",
+          "requestId": "1",
+          "reply": {
+            "ticket": "a1b2c3d4e5f60718"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/ticket": "id"
+      }
+    },
+    "send-cap-reached": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_phone_code",
+          "requestId": "1",
+          "reply": {
+            "ticket": "a1b2c3d4e5f60718"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/ticket": "id"
+      }
+    }
+  }
+}

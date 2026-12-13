@@ -1,0 +1,152 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_request_magic_link",
+        "data": {
+          "email": "ada@example.test",
+          "acceptedRevisions": {
+            "terms": "current-terms"
+          }
+        },
+        "requestId": "1"
+      }
+    },
+    "terms-unpublished": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_magic_link",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "consent",
+              "intent": "register"
+            },
+            "code": "terms_unpublished",
+            "message": "This project has not published its terms yet, so an account cannot be created here."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "empty-email": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_request_magic_link",
+          "reason": "Email is required",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "consent-required": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_magic_link",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "consent",
+              "intent": "register"
+            },
+            "code": "consent_required"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "consent-revised": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_magic_link",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "consent",
+              "intent": "register"
+            },
+            "code": "consent_revised",
+            "message": "The terms were updated while you were reading. Review the differences and accept again."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "link-sent": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_magic_link",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "resendAt": 1788254130000,
+            "expiresAt": 1788255000000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/resendAt": "time",
+        "/data/reply/expiresAt": "time"
+      }
+    },
+    "cooldown": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_magic_link",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "resendAt": 1788254130000,
+            "expiresAt": 1788255000000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/resendAt": "time",
+        "/data/reply/expiresAt": "time"
+      }
+    },
+    "send-cap-reached": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_magic_link",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "code": "send_cap_reached",
+            "message": "Too many codes have been sent to this address. Please try again later."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

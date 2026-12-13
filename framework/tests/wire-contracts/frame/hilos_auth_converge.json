@@ -1,0 +1,31 @@
+{
+  "cases": {
+    "with-message": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_auth_converge",
+        "data": {
+          "acceptKey": "waiting-tab",
+          "identifier": "ada@example.com",
+          "step": "identifier",
+          "intent": "login",
+          "message": "A notice chosen by the server, including Unicode: déjà vu.",
+          "code": "identifier_taken"
+        }
+      }
+    },
+    "quiet-move": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_auth_converge",
+        "data": {
+          "acceptKey": "waiting-tab",
+          "identifier": "ada@example.com",
+          "step": "done",
+          "intent": "register",
+          "message": null
+        }
+      }
+    }
+  }
+}

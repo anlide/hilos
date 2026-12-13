@@ -155,8 +155,8 @@ trait SessionActionWireProof
         string $payloadClass,
     ): void {
         self::assertInstanceOf(stdClass::class, json_decode($case->json(), flags: JSON_THROW_ON_ERROR)->data);
-        self::assertSame($request->data, $case->frame[SignalPayloadConstants::FIELD_DATA]);
         $this->assertWireRequest($case, $owner, $request->acceptKey, $request->action, $payloadClass, $request->requestId, $request->data);
+        self::assertSame($request->data, $case->frame[SignalPayloadConstants::FIELD_DATA]);
     }
 
     /**

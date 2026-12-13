@@ -1,0 +1,111 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_confirm_register",
+        "data": {
+          "email": "ada@example.test",
+          "code": "123456"
+        },
+        "requestId": "1"
+      }
+    },
+    "reservation-expired": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_register",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "code_expired",
+              "intent": "register"
+            },
+            "code": "reservation_expired",
+            "message": "That registration expired, please start again"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "registration-moved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_register",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "register"
+            },
+            "code": "registration_moved",
+            "message": "You started another registration in another tab, so this one was closed."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "wrong-code": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_confirm_register",
+          "reason": "Invalid or expired code",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "code-proven": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_register",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "set_password",
+              "intent": "register"
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "identifier-taken": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_register",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "login"
+            },
+            "code": "identifier_taken",
+            "message": "This email already has an account"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

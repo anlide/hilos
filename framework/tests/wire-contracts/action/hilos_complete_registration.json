@@ -1,0 +1,127 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_complete_registration",
+        "data": {
+          "password": " fixture password ",
+          "themePick": "dark"
+        },
+        "requestId": "1"
+      }
+    },
+    "reservation-expired": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_complete_registration",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "register"
+            },
+            "code": "reservation_expired",
+            "message": "That registration expired, please start again"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "consent-required": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_complete_registration",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "consent",
+              "intent": "register"
+            },
+            "code": "consent_required"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "password-too-short": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_complete_registration",
+          "reason": "Password must be at least 8 characters",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "password-too-common": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_complete_registration",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "code": "password_too_common",
+            "message": "That password is too common and easy to guess, choose a different one"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "identifier-taken": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_complete_registration",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "login"
+            },
+            "code": "identifier_taken",
+            "message": "This email already has an account"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "registered": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_complete_registration",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "done",
+              "intent": "register"
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

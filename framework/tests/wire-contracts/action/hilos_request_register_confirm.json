@@ -1,0 +1,145 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_request_register_confirm",
+        "data": {
+          "email": "ada@example.test"
+        },
+        "requestId": "1"
+      }
+    },
+    "reservation-expired": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_register_confirm",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "code_expired",
+              "intent": "register"
+            },
+            "code": "reservation_expired",
+            "message": "That registration expired, please start again"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "registration-moved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_register_confirm",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "register"
+            },
+            "code": "registration_moved",
+            "message": "You started another registration in another tab, so this one was closed."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "code-sent": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_register_confirm",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "code",
+              "intent": "register"
+            },
+            "resendAt": 1788254130000,
+            "expiresAt": 1788255000000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/resendAt": "time",
+        "/data/reply/expiresAt": "time"
+      }
+    },
+    "cooldown": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_register_confirm",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "code",
+              "intent": "register"
+            },
+            "resendAt": 1788254130000,
+            "expiresAt": 1788255000000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/resendAt": "time",
+        "/data/reply/expiresAt": "time"
+      }
+    },
+    "send-cap-reached": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_register_confirm",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "code": "send_cap_reached",
+            "message": "Too many codes have been sent to this address. Please try again later."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "identifier-taken": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_request_register_confirm",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "login"
+            },
+            "code": "identifier_taken",
+            "message": "This email already has an account"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

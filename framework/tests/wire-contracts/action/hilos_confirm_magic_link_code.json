@@ -1,0 +1,140 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_confirm_magic_link_code",
+        "data": {
+          "email": "ada@example.test",
+          "code": "123456",
+          "themePick": "dark"
+        },
+        "requestId": "1"
+      }
+    },
+    "invalid": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_magic_link_code",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "code": "magic_link_invalid",
+            "message": "This sign-in link is invalid or expired"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "consent-required": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_magic_link_code",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "consent",
+              "intent": "register"
+            },
+            "code": "consent_required"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "registered": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_magic_link_code",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "done",
+              "intent": "register"
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "signed-in": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_magic_link_code",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "done",
+              "intent": "login"
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "account-blocked": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_magic_link_code",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "login"
+            },
+            "code": "account_blocked",
+            "message": "This account has been blocked by the project administration."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "second-factor": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_magic_link_code",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "second_factor",
+              "intent": "login"
+            },
+            "expiresAt": 1788255000000,
+            "secondFactor": {
+              "trustDeviceDays": 30,
+              "resetEffectiveAt": null
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/expiresAt": "time"
+      }
+    }
+  }
+}

@@ -1,0 +1,122 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_detect_identifier",
+        "data": {
+          "identifier": "  Ada@Example.TEST  "
+        },
+        "requestId": "1"
+      }
+    },
+    "free-without-channel": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_detect_identifier",
+          "requestId": "1",
+          "reply": {
+            "identifier": "  Ada@Example.TEST  ",
+            "normalized": "ada@example.test",
+            "kind": "email",
+            "status": "none",
+            "methods": [],
+            "registerable": [],
+            "registrationBlock": "no_channel",
+            "signInBlock": null,
+            "message": "No account for this, and there is nothing to send a code with."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "pending": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_detect_identifier",
+          "requestId": "1",
+          "reply": {
+            "identifier": "  Ada@Example.TEST  ",
+            "normalized": "ada@example.test",
+            "kind": "email",
+            "status": "pending",
+            "methods": [],
+            "registerable": [],
+            "registrationBlock": null,
+            "signInBlock": null,
+            "message": null
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "proven": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_detect_identifier",
+          "requestId": "1",
+          "reply": {
+            "identifier": "  Ada@Example.TEST  ",
+            "normalized": "ada@example.test",
+            "kind": "email",
+            "status": "proven",
+            "methods": [],
+            "registerable": [],
+            "registrationBlock": null,
+            "signInBlock": null,
+            "message": null
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "active": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_detect_identifier",
+          "requestId": "1",
+          "reply": {
+            "identifier": "  Ada@Example.TEST  ",
+            "normalized": "ada@example.test",
+            "kind": "email",
+            "status": "active",
+            "methods": [
+              "password"
+            ],
+            "registerable": [],
+            "registrationBlock": null,
+            "signInBlock": null,
+            "message": null
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "invalid-identifier": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_detect_identifier",
+          "reason": "Enter an email address or a phone number",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

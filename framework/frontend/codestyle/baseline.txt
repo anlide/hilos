@@ -39,7 +39,6 @@ STYLE-INLINE framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue 1 # HIL-
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_credit.json 1 # HIL-2576
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_state.json 1 # HIL-2576
 # HIL-2577 sign-in and registration
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_auth_converge.json 1 # HIL-2577
 # HIL-2578 OAuth and passkey
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_oauth_authorize.json 1 # HIL-2578
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_oauth_result.json 1 # HIL-2578
