@@ -9,6 +9,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
+use Hilos\Contacts\DTO\ContactsBlockDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
@@ -67,6 +68,7 @@ final class ContactsLibraryAgentTest extends TestCase
     {
         self::assertSame([
             HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
+            HilosSignalConstants::CONTACTS_BLOCK_DELETE => ContactsBlockDeleteSignalData::class,
             HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
             HilosSignalConstants::CONTACTS_CONTACT_DELETE => ContactsContactDeleteSignalData::class,
         ], ContactsLibraryAgent::AGENT_SIGNALS);

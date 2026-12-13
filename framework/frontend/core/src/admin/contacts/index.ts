@@ -30,6 +30,13 @@ export {
   type HilosContactsBlockAdd,
 } from './hilosContactsBlockAdd.js'
 export {
+  HILOS_CONTACTS_BLOCK_DELETE_ACTION,
+  HILOS_CONTACTS_BLOCK_DELETE_COPY,
+  createHilosContactsBlockDelete,
+  type HilosContactsBlockDelete,
+  type HilosContactsBlockDeleteTarget,
+} from './hilosContactsBlockDelete.js'
+export {
   HILOS_CONTACTS_CONTACT_DELETE_ACTION,
   HILOS_CONTACT_DELETE_COPY,
   createHilosContactDelete,

@@ -39,11 +39,11 @@ declared in `ContactsFeature::requirements()->requiredPages`
   (`hilosAdminContacts`).
 
 Edit text and membership through modal dialogs only: adding blocks
-(`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`), adding
-contacts (`HilosContactModal.vue` over `createHilosContactAdd`), and deleting
-contacts (`HilosContactDelete` over `createHilosContactDelete`) are live, while
-editing and deleting blocks (not in the code yet — HIL-2493)
-(not in the code yet — HIL-2494), editing contacts
+(`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`), deleting
+blocks (`HilosContactsBlockDelete.vue` over `createHilosContactsBlockDelete`),
+adding contacts (`HilosContactModal.vue` over `createHilosContactAdd`), and
+deleting contacts (`HilosContactDelete` over `createHilosContactDelete`) are
+live, while editing blocks (not in the code yet — HIL-2493), editing contacts
 (not in the code yet — HIL-2496), and editing the intro line
 (not in the code yet — HIL-2500) stay marked. Reorder blocks and contacts with
 inline `↑` and `↓` row buttons without a modal and without drag-and-drop
@@ -146,17 +146,21 @@ reply signal `HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE`
 (`hilos_contacts_block_add` / `HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD`,
 `HilosContactsBlockAddActionDTO` → `contacts_block_add` /
 `HilosSignalConstants::CONTACTS_BLOCK_ADD`, `ContactsBlockAddSignalData`),
-contact add (`hilos_contact_add` / `HilosSignalConstants::HILOS_CONTACT_ADD`,
-`HilosContactAddActionDTO` → `contacts_contact_add` /
-`HilosSignalConstants::CONTACTS_CONTACT_ADD`, `ContactsContactAddSignalData`),
-and contact delete (`hilos_contacts_contact_delete` /
+block delete (`hilos_contacts_block_delete` /
+`HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE`,
+`HilosContactsBlockDeleteActionDTO` → `contacts_block_delete` /
+`HilosSignalConstants::CONTACTS_BLOCK_DELETE`,
+`ContactsBlockDeleteSignalData`), contact add (`hilos_contact_add` /
+`HilosSignalConstants::HILOS_CONTACT_ADD`, `HilosContactAddActionDTO` →
+`contacts_contact_add` / `HilosSignalConstants::CONTACTS_CONTACT_ADD`,
+`ContactsContactAddSignalData`), and contact delete
+(`hilos_contacts_contact_delete` /
 `HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE`,
 `HilosContactsContactDeleteActionDTO` → `contacts_contact_delete` /
 `HilosSignalConstants::CONTACTS_CONTACT_DELETE`,
-`ContactsContactDeleteSignalData`, answering `'Contact deleted.'` on success or
-refusing with `'This contact no longer exists.'` when the row is gone) are live,
-while block edit and delete (not in the code yet — HIL-2493)
-(not in the code yet — HIL-2494), contact edit
+`ContactsContactDeleteSignalData`, answering `'Contact deleted.'` on success
+or refusing with `'This contact no longer exists.'` when the row is gone) are
+live, while block edit (not in the code yet — HIL-2493), contact edit
 (not in the code yet — HIL-2496), inline ordering and visibility toggles
 (not in the code yet — HIL-2498) (not in the code yet — HIL-2499), and
 intro-line editing (not in the code yet — HIL-2500) stay marked. Neither the
@@ -233,9 +237,20 @@ The section provides nine actions:
    merge (not in the code yet — HIL-2493).
 3. **Delete block:** `ContactBlockActions::delete()` removes all contacts in
    the block and then the block itself inside a transaction (`fk_contact_block`
-   uses `ON DELETE RESTRICT`). The `/hilos/contacts` action opens a confirmation
-   modal naming the block and the count of its contacts and forwards deletion to
-   the library (not in the code yet — HIL-2494).
+   uses `ON DELETE RESTRICT`). `HilosContactsPage.vue` exposes a trash button
+   per block card (`@hilos/core/admin/contacts` extends
+   `HilosContactsAdminContext` with `actions: ActionLifecycle` and exports
+   `createHilosContactsBlockDelete`, mounted in Vue by
+   `HilosContactsBlockDelete` / `HilosContactsBlockDelete.vue`) that opens a
+   confirmation modal naming the block and the total count of all its contacts
+   (visible and hidden) and dispatches
+   `HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE`
+   (`'hilos_contacts_block_delete'`, `HilosContactsBlockDeleteActionDTO`),
+   which `AbstractHilosContactsPage` forwards through gatekeeper handover as
+   `HilosSignalConstants::CONTACTS_BLOCK_DELETE` (`'contacts_block_delete'`,
+   `ContactsBlockDeleteSignalData`) to `ContactsLibraryAgent` and completes on
+   `HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE`
+   (`'hilos_contacts_write_done'`).
 4. **Add contact:** Modal taking the type, optional label, value and owning
    block; places the contact last in that block in the shown state. Driven by
    `createHilosContactAdd` from `@hilos/core/admin/contacts` and the internal
@@ -268,13 +283,17 @@ Hold up the [admin view mode](admin-view-mode.md): because every field is
 non-personal, a viewer in `/hilos/contacts` sees the intro line, every block
 and every contact (including hidden ones), while view-mode controls block
 browser submission and the server `ADMIN` gate refuses every mutation before
-forwarding it to the owner: block creation (`hilos_contacts_block_add`),
-contact creation (`hilos_contact_add` /
-`HilosSignalConstants::HILOS_CONTACT_ADD`), and contact deletion
-(`hilos_contacts_contact_delete`) are gated in the code, while block edit and
-delete (not in the code yet — HIL-2493) (not in the code yet — HIL-2494),
-contact edit (not in the code yet — HIL-2496), inline ordering and visibility
-toggles (not in the code yet — HIL-2498) (not in the code yet — HIL-2499), and
+forwarding it to the owner: block creation
+(`HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD` /
+`hilos_contacts_block_add`), block deletion
+(`HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE` /
+`hilos_contacts_block_delete`), contact creation
+(`HilosSignalConstants::HILOS_CONTACT_ADD` / `hilos_contact_add`), and contact
+deletion (`HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE` /
+`hilos_contacts_contact_delete`) are gated in the code, while block edit
+(not in the code yet — HIL-2493), contact edit
+(not in the code yet — HIL-2496), inline ordering and visibility toggles
+(not in the code yet — HIL-2498) (not in the code yet — HIL-2499), and
 intro-line writes (not in the code yet — HIL-2500) stay marked.
 
 ## Switching It On, Front Rollout And Carriers
@@ -302,12 +321,14 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   React and Angular (`HILOS_UNBUILT_PAGES[HilosPages.CONTACTS] = ['react', 'angular']`
   and `HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS] = ['react', 'angular']`):
   both `/contacts` and `/hilos/contacts` with `Add block`
-  (`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`), `Add contact`
-  (`HilosContactModal.vue` over `createHilosContactAdd`, exempt from
-  `SHELL-PARITY` via `HILOS_UNBUILT_PAGES`), and contact deletion
-  (`HilosContactDelete` over `createHilosContactDelete`) are live, while the
-  remaining six admin actions stay marked (not in the code yet — HIL-2493)
-  (not in the code yet — HIL-2494) (not in the code yet — HIL-2496)
+  (`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`), block
+  deletion (`HilosContactsBlockDelete.vue` over
+  `createHilosContactsBlockDelete`), `Add contact` (`HilosContactModal.vue`
+  over `createHilosContactAdd`, exempt from `SHELL-PARITY` via
+  `HILOS_UNBUILT_PAGES`), and contact deletion (`HilosContactDelete` over
+  `createHilosContactDelete`) are live, while the remaining five admin actions
+  stay marked (not in the code yet — HIL-2493)
+  (not in the code yet — HIL-2496)
   (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
   (not in the code yet — HIL-2500).
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,

@@ -219,6 +219,8 @@ const typeSource = `
   const missingContext: StatusProps = {}
   // @ts-expect-error A Moderation page requires the project's typed context.
   const missingModerationContext: ModerationProps = {}
+  const validAdminContactsContext: AdminContactsProps['context'] = { scopes, actions }
+  void validAdminContactsContext
   const adminContactsScopes: Same<HilosContactsAdminContext['scopes'], ScopeManager> = true
   const validAdminContacts: AdminContactsProps = { context: { scopes, actions } }
   // @ts-expect-error Admin Contacts requires the project's typed context.

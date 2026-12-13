@@ -113,6 +113,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_change_log_retention_set',
         'hilos_contact_add',
         'hilos_contacts_block_add',
+        'hilos_contacts_block_delete',
         'hilos_contacts_contact_delete',
         'hilos_daemon_agent_restart',
         'hilos_i18n_country_add',
@@ -497,6 +498,40 @@ final class AdminViewModeGateTest extends IntegrationTestCase
                     $expectedCode = $viewMode ? 'view_mode' : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden');
                     self::assertSame($requestId === null && $expectedCode === 'forbidden' ? null : $expectedCode,
                         $frames[0]->data->data->errorCode);
+                    self::assertNull($frames[0]->data->data->errorType);
+                    self::assertNull($frames[0]->data->data->errorDetail);
+                }
+            }
+        }
+    }
+
+    public function testContactsBlockDeleteIsRefusedBeforeTheWriterForGuestAndNonAdmin(): void
+    {
+        foreach ([true, false] as $viewMode) {
+            $this->switchMode($viewMode);
+            foreach ([self::ANONYMOUS_KEY, self::VISITOR_KEY] as $acceptKey) {
+                foreach ([null, 'contacts-block-delete'] as $requestId) {
+                    $this->drainSignals();
+                    $this->dispatch(
+                        HilosPageConstants::HILOS_CONTACTS,
+                        $acceptKey,
+                        HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE,
+                        ['id' => 1, 'expectedTitle' => 'General', 'expectedContactCount' => 2],
+                        $requestId,
+                    );
+                    $frames = [];
+                    while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                        $frames[] = $frame;
+                    }
+                    self::assertCount(1, $frames, 'Only a gate refusal; no ask forwarded to ContactsLibraryAgent');
+                    self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
+                    self::assertSame($requestId, $frames[0]->data->data->requestId);
+                    self::assertSame(HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE, $frames[0]->data->data->action);
+                    $expectedCode = $viewMode ? 'view_mode' : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden');
+                    self::assertSame(
+                        $requestId === null && $expectedCode === 'forbidden' ? null : $expectedCode,
+                        $frames[0]->data->data->errorCode,
+                    );
                     self::assertNull($frames[0]->data->data->errorType);
                     self::assertNull($frames[0]->data->data->errorDetail);
                 }

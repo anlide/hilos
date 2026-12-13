@@ -1,21 +1,27 @@
 <!-- Admin /hilos/contacts page: section view rendering the intro line, every
 contact block and contact (including empty blocks and hidden contacts) in
 `(position, id)` order under the shared section head, modal block and contact
-creation, and contact deletion confirmation. Styling is Bootstrap classes only,
-no CSS of its own (styling-rules.md). -->
+creation, and block and contact deletion confirmation. Styling is Bootstrap
+classes only, no CSS of its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
   createHilosContactAdd,
   createHilosContactDelete,
   createHilosContactsAdmin,
   createHilosContactsBlockAdd,
+  createHilosContactsBlockDelete,
   HILOS_CONTACT_ADD_COPY,
   HILOS_CONTACT_DELETE_COPY,
   HILOS_CONTACTS_BLOCK_ADD_COPY,
+  HILOS_CONTACTS_BLOCK_DELETE_COPY,
   type HilosContactsAdminContext,
 } from '@hilos/core/admin/contacts'
-import { computedSignal, HilosPages } from '@hilos/core/base'
-import { onMounted, onUnmounted } from 'vue'
+import {
+  computedSignal,
+  HilosPages,
+  registerFocusReturnFallback,
+} from '@hilos/core/base'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosSkeleton from '../../HilosSkeleton.vue'
@@ -23,6 +29,7 @@ import { useSignal } from '../../useSignal.js'
 import HilosContactDelete from './HilosContactDelete.vue'
 import HilosContactModal from './HilosContactModal.vue'
 import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
+import HilosContactsBlockDelete from './HilosContactsBlockDelete.vue'
 
 const props = defineProps<{
   /** The project's current page scopes and action lifecycle. */
@@ -36,25 +43,75 @@ const blockAdd = createHilosContactsBlockAdd(
   computedSignal(() => stateSignal.get().loading),
 )
 const addContact = createHilosContactAdd(props.context, stateSignal)
-const remove = createHilosContactDelete(props.context, stateSignal)
+const blockDelete = createHilosContactsBlockDelete(props.context, stateSignal)
+const contactDelete = createHilosContactDelete(props.context, stateSignal)
+const contentRoot = ref<HTMLElement | null>(null)
+
+watch(
+  contentRoot,
+  (root, _previous, onCleanup) => {
+    if (root !== null) {
+      onCleanup(registerFocusReturnFallback(root, () => root))
+    }
+  },
+  { flush: 'post' },
+)
+
+// A deleted block's list delta and action_success can arrive in either order:
+// when action_success closes the modal first, focus returns to the block's
+// delete button, which disappears on the delta redraw; keep focus in the root.
+watch(
+  () => state.value.blocks,
+  () => {
+    const root = contentRoot.value
+    const held = root?.ownerDocument.activeElement
+    if (
+      !root ||
+      !(held instanceof HTMLElement) ||
+      held === root ||
+      !root.contains(held)
+    ) {
+      return
+    }
+    void nextTick(() => {
+      if (contentRoot.value !== root || !root.isConnected) {
+        return
+      }
+      const active = root.ownerDocument.activeElement
+      const lost =
+        active === null ||
+        active === root.ownerDocument.body ||
+        (active === held && !held.isConnected)
+      if (lost) {
+        root.focus({ preventScroll: true })
+      }
+    })
+  },
+)
 
 onMounted(() => {
   blockAdd.start()
   addContact.start()
-  remove.start()
+  blockDelete.start()
+  contactDelete.start()
 })
-
 onUnmounted(() => {
   blockAdd.dispose()
   addContact.dispose()
-  remove.dispose()
+  blockDelete.dispose()
+  contactDelete.dispose()
 })
 </script>
 
 <template>
   <HilosAdminPage :page="HilosPages.CONTACTS" head-kind="section">
     <HilosSkeleton v-if="state.loading" />
-    <div v-else data-id="contacts-admin-content">
+    <div
+      v-else
+      ref="contentRoot"
+      tabindex="-1"
+      data-id="contacts-admin-content"
+    >
       <section class="border rounded-3 p-3 mb-4" data-id="contacts-admin-intro">
         <h2 class="h6 text-uppercase text-body-secondary mb-1">Intro line</h2>
         <p
@@ -114,15 +171,34 @@ onUnmounted(() => {
                 {{ block.description }}
               </p>
             </div>
-            <button
-              type="button"
-              class="btn btn-sm btn-outline-primary flex-shrink-0"
-              :data-id="`contacts-admin-add-contact-${block.id}`"
-              @click="addContact.open(block.id)"
+            <div
+              class="d-flex flex-wrap align-items-center gap-2 flex-shrink-0"
             >
-              <i class="bi bi-plus-lg me-1" aria-hidden="true"></i
-              >{{ HILOS_CONTACT_ADD_COPY.openLabel }}
-            </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-primary"
+                :data-id="`contacts-admin-add-contact-${block.id}`"
+                @click="addContact.open(block.id)"
+              >
+                <i class="bi bi-plus-lg me-1" aria-hidden="true"></i
+                >{{ HILOS_CONTACT_ADD_COPY.openLabel }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-danger"
+                :title="HILOS_CONTACTS_BLOCK_DELETE_COPY.open"
+                :aria-label="
+                  HILOS_CONTACTS_BLOCK_DELETE_COPY.openForBlock(block.title)
+                "
+                :data-id="`contacts-block-delete-open-${block.id}`"
+                @click="blockDelete.open(block.id)"
+              >
+                <i class="bi bi-trash" aria-hidden="true"></i>
+                <span class="d-md-none ms-1">{{
+                  HILOS_CONTACTS_BLOCK_DELETE_COPY.confirm
+                }}</span>
+              </button>
+            </div>
           </div>
           <div v-if="block.contacts.length === 0" class="card-body">
             <p
@@ -176,7 +252,7 @@ onUnmounted(() => {
                     HILOS_CONTACT_DELETE_COPY.openFor(contact.displayText)
                   "
                   :data-id="`contacts-admin-contact-delete-${contact.id}`"
-                  @click="remove.open(contact.id)"
+                  @click="contactDelete.open(contact.id)"
                 >
                   <i class="bi bi-trash" aria-hidden="true"></i>
                   <span class="d-md-none ms-1">{{
@@ -190,11 +266,12 @@ onUnmounted(() => {
       </template>
     </div>
     <HilosContactsBlockAdd :add="blockAdd" />
+    <HilosContactsBlockDelete :remove="blockDelete" />
     <HilosContactModal
       :add="addContact"
       :blocks="state.blocks"
       :contact-types="state.contactTypes"
     />
-    <HilosContactDelete :remove="remove" />
+    <HilosContactDelete :remove="contactDelete" />
   </HilosAdminPage>
 </template>

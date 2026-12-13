@@ -936,12 +936,14 @@ For the section's rules, read [service-keys.md](service-keys.md).
 ### contacts — the Contacts section
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
-full rules live in [contacts.md](contacts.md). Steps 1 to 4 and both Vue
-mounts of step 5 (including `Add block`, `Add contact`, and contact deletion)
-are in the code (`ContactsFeature::requirements()->requiredPages` enforces
-`AbstractHilosPublicContactsPage::class` and `AbstractHilosContactsPage::class`
-in `Hilos::PAGES`); the remaining six admin actions and the React and Angular
-mounts of step 5 stay with their marked leaves. Activate it in five steps:
+full rules live in [contacts.md](contacts.md). Steps 1 to 4, both Vue mounts
+of step 5, and block creation (`Add block`), block deletion (`Delete block`),
+contact creation (`Add contact`), and contact deletion (`Delete contact`) are
+in the code (`ContactsFeature::requirements()->requiredPages` enforces
+`AbstractHilosPublicContactsPage::class` and
+`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the remaining five
+admin actions and the React and Angular mounts of step 5 stay with their
+marked leaves. Activate it in five steps:
 
 1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
    `ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, and run
@@ -977,11 +979,11 @@ mounts of step 5 stay with their marked leaves. Activate it in five steps:
    under `HilosPages.PUBLIC_CONTACTS`, passing `:scopes="scopes"`) and Vue
    `/hilos/contacts` (`HilosContactsPage` from `@hilos/vue/admin/contacts` over
    `@hilos/core/admin/contacts` under `HilosPages.CONTACTS`, mounted outside
-   `hilosAdminViews()` via a lazy project wrapper passing
+   `hilosAdminViews()` via a lazy project wrapper `Contacts.vue` passing
    `:context="{ scopes, actions }"`, already mounted in `chat`,
    `binance-btc-tracker`, `pmd` and `roblox-game-server`, with `Add block`,
-   `Add contact`, and contact deletion live and the remaining six actions
-   (not in the code yet — HIL-2493) (not in the code yet — HIL-2494)
+   block deletion, `Add contact`, and contact deletion live and the remaining
+   five actions (not in the code yet — HIL-2493)
    (not in the code yet — HIL-2496) (not in the code yet — HIL-2498)
    (not in the code yet — HIL-2499) (not in the code yet — HIL-2500)), React
    (not in the code yet — HIL-2501) (not in the code yet — HIL-2502), and

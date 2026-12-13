@@ -3734,6 +3734,12 @@ final class HilosSignalConstants
     /** Contacts gatekeeper → Contacts library: create a contact block and report its outcome. */
     public const string CONTACTS_BLOCK_ADD = 'contacts_block_add';
 
+    /** Remove a contact block and its contacts through the ADMIN Contacts page. */
+    public const string HILOS_CONTACTS_BLOCK_DELETE = 'hilos_contacts_block_delete';
+
+    /** Internal confirmed contact block removal for the single contacts writer. */
+    public const string CONTACTS_BLOCK_DELETE = 'contacts_block_delete';
+
     /** Browser → Contacts page: add a contact to an existing block. */
     public const string HILOS_CONTACT_ADD = 'hilos_contact_add';
 
