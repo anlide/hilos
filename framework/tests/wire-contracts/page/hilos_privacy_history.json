@@ -1,0 +1,164 @@
+{
+  "cases": {
+    "published": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_privacy_history",
+          "payload": {
+            "data": {
+              "legalPrivacy": {
+                "current": {
+                  "revisionId": "2020-02-01",
+                  "publishedOn": "2020-02-01",
+                  "effectiveOn": "2020-02-01",
+                  "significance": "substantial",
+                  "setVersion": 1,
+                  "deviationCount": 1
+                },
+                "clauses": [
+                  {
+                    "clauseKey": "standard.no_sale",
+                    "standardStatement": "Your data is not sold.",
+                    "source": "standard",
+                    "statement": "Your data is not sold.",
+                    "text": "Your personal data is not sold, rented or traded to anyone.\n\nThe service uses what it holds about you only to run the service for you. It does not hand your data to advertisers, data brokers or any other party in exchange for money or any other benefit.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.deletion",
+                    "standardStatement": "Your account is deleted on request.",
+                    "source": "standard",
+                    "statement": "Your account is deleted on request.",
+                    "text": "You can ask for your account to be deleted, and it will be.\n\nDeleting an account removes your profile and the personal data attached to it. Records the service is required to keep by law are kept only for as long as that requirement lasts, and are not used for anything else.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.export",
+                    "standardStatement": "You can export your data at any time.",
+                    "source": "standard",
+                    "statement": "You can export your data at any time.",
+                    "text": "You can export your data at any time.\n\nAn export gives you a copy of the personal data your account holds, in a form you can read and take elsewhere. Asking for an export does not change or remove anything in your account.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.passwords",
+                    "standardStatement": "Passwords are never stored in readable form.",
+                    "source": "standard",
+                    "statement": "Passwords are never stored in readable form.",
+                    "text": "Passwords are never stored in readable form.\n\nWhen you set a password, the service keeps only a one-way hash of it. Nobody operating the service can read your password back, and the service will never send it to you. If you forget it, you set a new one.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.access_log",
+                    "standardStatement": "Access logs are kept for 12 months.",
+                    "source": "deviation",
+                    "statement": "Project wording",
+                    "text": "The current revision has project wording.",
+                    "direction": "looser"
+                  },
+                  {
+                    "clauseKey": "standard.session_data",
+                    "standardStatement": "What a sign-in session records about you.",
+                    "source": "standard",
+                    "statement": "What a sign-in session records about you.",
+                    "text": "A sign-in session records what it needs to keep you signed in, and nothing more.\n\nFor each session the service records when it started, when it was last active, the network address it came from and a description of the browser or device. You can see your active sessions and end any of them. An ended session stops working at once.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.breach_notice",
+                    "standardStatement": "You are told if your data leaks.",
+                    "source": "standard",
+                    "statement": "You are told if your data leaks.",
+                    "text": "You are told if your data leaks.\n\nIf personal data held by the service is exposed to someone who should not have it, every affected person is told without undue delay: what was exposed, when, and what they can do about it.",
+                    "direction": null
+                  }
+                ],
+                "revisions": [
+                  {
+                    "revisionId": "2020-01-01",
+                    "publishedOn": "2020-01-01",
+                    "effectiveOn": "2020-01-01",
+                    "significance": "substantial",
+                    "setVersion": 1,
+                    "deviationCount": 0,
+                    "origin": "first",
+                    "previousSetVersion": null
+                  },
+                  {
+                    "revisionId": "2020-02-01",
+                    "publishedOn": "2020-02-01",
+                    "effectiveOn": "2020-02-01",
+                    "significance": "substantial",
+                    "setVersion": 1,
+                    "deviationCount": 1,
+                    "origin": "project",
+                    "previousSetVersion": 1
+                  }
+                ],
+                "changes": null
+              },
+              "pageCopyright": {
+                "holder": "Legal Copyright Project",
+                "notice": "year",
+                "createdOn": "2020-01-01",
+                "modifiedOn": "2020-02-01"
+              }
+            },
+            "windows": {
+              "hilosPrivacyHistory": {
+                "rows": [
+                  {
+                    "rowKey": "2020-02-01",
+                    "slots": {
+                      "revision": {
+                        "rowKey": "2020-02-01",
+                        "revisionId": "2020-02-01",
+                        "publishedOn": "2020-02-01",
+                        "effectiveOn": "2020-02-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 1,
+                        "origin": "project",
+                        "previousSetVersion": 1
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "2020-01-01",
+                    "slots": {
+                      "revision": {
+                        "rowKey": "2020-01-01",
+                        "revisionId": "2020-01-01",
+                        "publishedOn": "2020-01-01",
+                        "effectiveOn": "2020-01-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 0,
+                        "origin": "first",
+                        "previousSetVersion": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": {
+                  "rowKey": "2020-02-01"
+                },
+                "lastAnchor": {
+                  "rowKey": "2020-01-01"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

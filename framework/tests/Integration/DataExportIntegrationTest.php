@@ -13,8 +13,26 @@ use Hilos\Auth\WebAuthn\PasskeyAlgorithm;
 use Hilos\DataExport\DataExportHttp;
 use Hilos\DataExport\DataExportNotificationType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\Destination\AgentDestination;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\DataExport\DataExportGroup;
+use Hilos\DataExport\DTO\DataExportOrderActionDTO;
+use Hilos\DataExport\DTO\DataExportStateSignalData;
 use Hilos\Notification\DTO\NotificationEmitSignalData;
 use Hilos\Notification\HilosNotifier;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
@@ -38,6 +56,14 @@ use Hilos\Fs\FsException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Legal\LegalCatalogStub;
+use Hilos\Pages\AbstractHilosProfileDataPage;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Utils\Helpers\TimeHelper;
 use PharData;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -55,6 +81,12 @@ final class DataExportIntegrationTest extends HilosSessionIntegrationTestCase
     private const int OCTOBER_ORDERED_AT = 1792710000000;
     private const int MINUTE = TimeConstants::SECONDS_PER_MINUTE * TimeConstants::MS_PER_SECOND;
     private const int DAY = TimeConstants::SECONDS_PER_DAY * TimeConstants::MS_PER_SECOND;
+
+    private const int WIRE_USER_ID = 7;
+    private const string WIRE_ACCEPT_KEY = 'export-tab';
+    private const int WIRE_FINISHED_AT = self::ORDERED_AT + self::MINUTE + 123;
+    private const int WIRE_EXPIRES_AT = self::WIRE_FINISHED_AT + self::DAY;
+    private const int WIRE_SIZE_BYTES = 456;
 
     private const array EXTRA_TABLES = [
         'hilos_passkey_credential', 'hilos_push_subscription', 'hilos_notification', 'hilos_notification_preference',
@@ -524,6 +556,127 @@ final class DataExportIntegrationTest extends HilosSessionIntegrationTestCase
         ], DataExportStateProjector::stateFor(7)->dataExport);
     }
 
+    /** The browser's order is handled by the registered agent and replies to the issuing tab. */
+    public function testAnswersDataExportOrderWireContract(): void
+    {
+        $userId = ProfileIntegrationTestCase::USER_ID;
+        $acceptKey = ProfileIntegrationTestCase::ACCEPT_KEY;
+        self::seedSession(ProfileIntegrationTestCase::SESSION_TOKEN, $userId, self::SESSION_CREATED_AT, null);
+
+        $previousRt = Hilos::$rt;
+        $rt = new ProfileIntegrationRtContext();
+        $rt->configure();
+        $rt->bindStateCollectionNames();
+        Hilos::$rt = $rt;
+        try {
+            $agent = new DataExportWireAgent();
+            $agent->onStart();
+            DataExportWireHilos::initBrowser(new IdentityTestBrowser($userId, false));
+            Hilos::$sr = new DataExportWireRouter();
+            $router = new PageSignalRouter(new HilosPageFactory($agent, DataExportWireHilos::class), new ActionRouteConfig());
+            $request = null;
+            WireContract::read('action/hilos_data_export_order.json')->prove([
+                'request' => function (WireContractCase $case) use ($agent, $acceptKey, &$request): void {
+                    $client = WebSocketClientTestProbe::createSocketless();
+                    $client->acceptKey = $acceptKey;
+                    $client->acceptedActions = array_keys($agent::AGENT_ACTIONS);
+                    $client->acceptJson($case->json());
+
+                    $signal = Hilos::$sr->getNextQueuedSignal();
+                    self::assertNotNull($signal);
+                    self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+                    self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+                    $request = $signal->data;
+                    self::assertSame($acceptKey, $request->acceptKey);
+                    self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $request->action);
+                    self::assertSame('1', $request->requestId);
+
+                    $destinations = Hilos::$sr->getDestinations($signal);
+                    self::assertCount(1, $destinations);
+                    self::assertInstanceOf(AgentDestination::class, $destinations[0]);
+                    self::assertSame($agent->getType(), $destinations[0]->agentType);
+                    $dto = Hilos::$sr->createAgentActionPayloadDTO($request->action, $request->data, $destinations[0]->agentType);
+                    self::assertInstanceOf(DataExportOrderActionDTO::class, $dto);
+                    self::assertSame($case->frame[SignalPayloadConstants::FIELD_DATA], $dto->toArray());
+                },
+                'success' => function (WireContractCase $case) use ($router, $userId, &$request): void {
+                    self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+                    $router->dispatchAction($request, SignalSource::WEBSOCKET);
+                    self::assertSame(DataExportState::PREPARING, Hilos::$db->dataExports->ofUser($userId)?->state);
+                    $this->assertWireOrderReply($case, $request->acceptKey);
+                },
+                'refused' => function (WireContractCase $case) use ($router, &$request): void {
+                    self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+                    Hilos::$rt = null;
+                    DataExportWireHilos::initBrowser(new IdentityTestBrowser(null, false));
+                    $router->dispatchAction($request, SignalSource::WEBSOCKET);
+                    $this->assertWireOrderReply($case, $request->acceptKey);
+                },
+            ]);
+        } finally {
+            Hilos::$rt = $previousRt;
+        }
+    }
+
+    /** The signed-in page subscription sends the existing copy together with the common profile snapshot and head. */
+    public function testAnswersProfileDataPageWireContract(): void
+    {
+        DataExportWireHilos::initBrowser(new IdentityTestBrowser(self::WIRE_USER_ID, false));
+        Hilos::$sr = new DataExportWireRouter();
+        $order = Hilos::$db->dataExports->actions->order(self::WIRE_USER_ID, self::ORDERED_AT);
+        self::assertTrue($order->actions->finishReady('copy.zip', self::WIRE_SIZE_BYTES, self::WIRE_FINISHED_AT, self::WIRE_EXPIRES_AT, 'UTC'));
+
+        WireContract::read('page/hilos_profile_data.json')->prove([
+            'ready' => function (WireContractCase $case): void {
+                $page = new DataExportWireProfilePage(new DataExportWireAgent());
+                Hilos::$sr->subscribeToPage($page::PAGE, new WebSocketPageSubscribeSignalDTO(self::WIRE_ACCEPT_KEY, $page::PAGE));
+                ExecutionContext::run(
+                    new ExecutionFrame(acceptKey: self::WIRE_ACCEPT_KEY),
+                    fn () => $page->onSubscribe(self::WIRE_ACCEPT_KEY, new PageRouteParams([])),
+                );
+
+                $signal = $this->takeWireSignal(SignalTypeConstants::PAGE_RESPONSE);
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertSame(self::WIRE_ACCEPT_KEY, $signal->data->targetAcceptKey);
+                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
+    }
+
+    /** The same group carries the three persisted states and the absence published when a copy expires. */
+    public function testPublishesDataExportStateWireContract(): void
+    {
+        $agent = new DataExportWireAgent();
+        WireContract::read('frame/hilos_data_export_state.json')->prove([
+            'preparing' => function (WireContractCase $case) use ($agent): void {
+                Hilos::$db->dataExports->actions->order(self::WIRE_USER_ID, self::ORDERED_AT);
+                $agent->publishState(self::WIRE_USER_ID);
+                $this->assertWireExportState($case);
+            },
+            'ready' => function (WireContractCase $case) use ($agent): void {
+                $order = Hilos::$db->dataExports->ofUser(self::WIRE_USER_ID);
+                self::assertNotNull($order);
+                self::assertTrue(
+                    $order->actions->finishReady('copy.zip', self::WIRE_SIZE_BYTES, self::WIRE_FINISHED_AT, self::WIRE_EXPIRES_AT, 'UTC'),
+                );
+                $agent->publishState(self::WIRE_USER_ID);
+                $this->assertWireExportState($case);
+            },
+            'failed' => function (WireContractCase $case) use ($agent): void {
+                $order = Hilos::$db->dataExports->actions->order(self::WIRE_USER_ID, self::ORDERED_AT);
+                self::assertTrue($order->actions->finishFailed(self::WIRE_FINISHED_AT, self::WIRE_EXPIRES_AT));
+                $agent->publishState(self::WIRE_USER_ID);
+                $this->assertWireExportState($case);
+            },
+            'absent' => function (WireContractCase $case) use ($agent): void {
+                $agent->onStart();
+                self::assertNull(Hilos::$db->dataExports->ofUser(self::WIRE_USER_ID));
+                $this->assertWireExportState($case);
+            },
+        ]);
+    }
+
     /**
      * The download is named by the zone saved with the ready file, never by the person's or the
      * policy's zone of the moment, and a ready file older than the saved zone is named in UTC.
@@ -947,6 +1100,45 @@ final class DataExportIntegrationTest extends HilosSessionIntegrationTestCase
     }
 
     /**
+     * @param WireContractCase $case Success or refusal to compare with the correlated reply
+     * @param string $acceptKey Order's issuing tab
+     */
+    private function assertWireOrderReply(WireContractCase $case, string $acceptKey): void
+    {
+        $signal = $this->takeWireSignal(SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($signal));
+    }
+
+    /** @param WireContractCase $case State publication expected by the person's tabs */
+    private function assertWireExportState(WireContractCase $case): void
+    {
+        $signal = $this->takeWireSignal(HilosSignalConstants::HILOS_DATA_EXPORT_STATE);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame(DataExportGroup::forUser(self::WIRE_USER_ID), $signal->data->targetGroup);
+        self::assertInstanceOf(DataExportStateSignalData::class, $signal->data->data);
+        $case->assertSent(WireContractServer::frame($signal));
+    }
+
+    /**
+     * @param string ...$names Signal names of interest alongside DB syncs and group joins
+     * @return SignalDTO The single matching queued signal
+     */
+    private function takeWireSignal(string ...$names): SignalDTO
+    {
+        $matching = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if (in_array($signal->signalName->getName(), $names, true)) {
+                $matching[] = $signal;
+            }
+        }
+        self::assertCount(1, $matching);
+
+        return $matching[0];
+    }
+
+    /**
      * @param string $mode Exact server text policy for the call
      * @param string $project Project zone for the call
      * @param Closure(): void $assertions Work done under that policy
@@ -1044,6 +1236,37 @@ final class DataExportPhotoTestHilos extends DataExportTestHilos
 final class DataExportWithoutNotificationsTestHilos extends DataExportTestHilos
 {
     protected const array FEATURES = [];
+}
+
+/** Mounts the export agent's inherited action and the profile data page. */
+abstract class DataExportWireHilos extends DataExportTestHilos
+{
+    public const array AGENTS = [DataExportWireAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => DataExportWireAgent::class]];
+    public const array PAGES = [DataExportWireProfilePage::PAGE => DataExportWireProfilePage::class];
+}
+
+final class DataExportWireRouter extends SignalRouter
+{
+    /** @return class-string<Hilos> Fixture project serving the data export contracts */
+    protected function hilosClass(): string
+    {
+        return DataExportWireHilos::class;
+    }
+}
+
+final class DataExportWireProfilePage extends AbstractHilosProfileDataPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = DataExportWireAgent::AGENT_TYPE;
+}
+
+/** Allows a persisted export state to be published through its real group route. */
+final class DataExportWireAgent extends AbstractDataExportAgent
+{
+    /** @param int $userId Owner whose persisted state to publish */
+    public function publishState(int $userId): void
+    {
+        parent::publishState($userId);
+    }
 }
 
 final class DataExportTestAgent extends AbstractDataExportAgent

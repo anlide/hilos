@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
-use Hilos\Auth\Code\DTO\CodeSendReplyDTO;
-use Hilos\Auth\Session\DTO\ProfileFlowsSignalData;
+use Demo\SolarSystemModel\Agents\SolarSystemModelAgent;
+use Demo\SolarSystemModel\Runtime\View\Context\SolarSystemModelRtContext;
 use Hilos\Auth\AccountDeletion\AccountDeletionGroup;
 use Hilos\Auth\AccountDeletion\AccountDeletionMessages;
 use Hilos\Auth\AccountDeletion\DTO\AccountDeletionCancelActionDTO;
@@ -14,8 +14,10 @@ use Hilos\Auth\AccountDeletion\DTO\AccountDeletionOpenActionDTO;
 use Hilos\Auth\AccountDeletion\DTO\AccountDeletionOpeningReplyDTO;
 use Hilos\Auth\AccountDeletion\DTO\AccountDeletionStartActionDTO;
 use Hilos\Auth\AccountDeletion\DTO\AccountDeletionStateSignalData;
+use Hilos\Auth\Code\DTO\CodeSendReplyDTO;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\Command\AuthMessages;
+use Hilos\Auth\Session\DTO\ProfileFlowsSignalData;
 use Hilos\Auth\StepUp\DTO\StepUpConfirmActionDTO;
 use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Auth\StepUp\StepUpMethod;
@@ -29,43 +31,52 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
+use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Page\SignalRouteConfig;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
-use Hilos\Core\Router\AgentSignalData;
-use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
-use Hilos\Users\DTO\AccountDeletionSetSignalData;
+use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Database\Database;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Database\Verification\VerificationType;
+use Hilos\Database\View\Item\AccountDeletion;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Mail\Template\MailTemplateCatalogConstants;
 use Hilos\Pages\Users\AbstractHilosUserPage;
+use Hilos\Runtime\State\Item\HilosProfileFlow;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Tests\Unit\WebSocketClientTestProbe;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\Agent\AbstractUserAgent;
+use Hilos\Users\DTO\AccountDeletionSetSignalData;
 use Hilos\Users\DTO\HilosUserAdminSetActionDTO;
 use Hilos\Users\DTO\HilosUserBlockSetActionDTO;
 use Hilos\Users\DTO\HilosUserDeletionSetActionDTO;
 use Hilos\Users\DTO\HilosUserUpdateActionDTO;
-use Hilos\Mail\Template\MailTemplateCatalogConstants;
-use Hilos\Runtime\State\Item\HilosProfileFlow;
-use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -79,6 +90,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
 {
+    use LoadsSolarSystemModel;
+
     private const string EMAIL = 'leaving@example.test';
     private const string PASSWORD = 'a-long-enough-secret';
     private const string CODE = '302302';
@@ -107,6 +120,83 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
     {
         $this->previousAppClass::initBrowser();
         parent::tearDown();
+    }
+
+    /** Opens the window on the sole mailbox, then refuses after another tab schedules deletion. */
+    public function testOpenActionWireContract(): void
+    {
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+
+        $this->proveDeletionAction(
+            WireContract::read('action/hilos_account_deletion_open.json'),
+            fn () => $this->seedScheduledDeletion(),
+        );
+    }
+
+    /** Sends the code to the mailbox, then refuses another send once deletion is scheduled. */
+    public function testCodeActionWireContract(): void
+    {
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+
+        $this->proveDeletionAction(
+            WireContract::read('action/hilos_account_deletion_code.json'),
+            fn () => $this->seedScheduledDeletion(),
+            expectsSessionState: true,
+        );
+
+        self::assertSame(
+            [[self::EMAIL, MailTemplateCatalogConstants::AUTH_ACCOUNT_DELETION]],
+            $this->mailer->sentTo(MailTemplateCatalogConstants::AUTH_ACCOUNT_DELETION),
+        );
+    }
+
+    /** Starts deletion with the delivered code, then refuses a second start. */
+    public function testStartActionWireContract(): void
+    {
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+        $this->seedCode(VerificationType::ACCOUNT_DELETION, self::EMAIL, self::USER_ID, self::CODE);
+
+        $this->proveDeletionAction(
+            WireContract::read('action/hilos_account_deletion_start.json'),
+            static function (): void {
+                self::assertNotNull(Hilos::$db->accountDeletions->liveOf(self::USER_ID));
+            },
+            expectsSessionState: true,
+        );
+    }
+
+    /** Acknowledges the person's cancel, then refuses once erasure has begun. */
+    public function testCancelActionWireContract(): void
+    {
+        $this->seedScheduledDeletion();
+
+        $this->proveDeletionAction(
+            WireContract::read('action/hilos_account_deletion_cancel.json'),
+            function (): void {
+                self::assertNull(Hilos::$db->accountDeletions->liveOf(self::USER_ID));
+                self::assertTrue($this->seedScheduledDeletion()->actions->start());
+            },
+        );
+    }
+
+    /** Serializes the two state frames queued for the person's group by starting and canceling deletion. */
+    public function testDeletionStateWireContract(): void
+    {
+        $this->mountDeletionWireTopology();
+        WireContract::read('frame/hilos_account_deletion_state.json')->prove([
+            'scheduled' => function (WireContractCase $case): void {
+                self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+                $this->seedCode(VerificationType::ACCOUNT_DELETION, self::EMAIL, self::USER_ID, self::CODE);
+                $this->submit(HilosSignalConstants::HILOS_ACCOUNT_DELETION_START, new AccountDeletionStartActionDTO(self::CODE));
+
+                $this->assertDeletionStateFrame($case);
+            },
+            'canceled' => function (WireContractCase $case): void {
+                $this->submit(HilosSignalConstants::HILOS_ACCOUNT_DELETION_CANCEL, new AccountDeletionCancelActionDTO());
+
+                $this->assertDeletionStateFrame($case);
+            },
+        ]);
     }
 
     public function testTheCardRenamesThePersonThroughItsUntrackedWireRequest(): void
@@ -1076,6 +1166,204 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
         self::assertSame([], $this->profileFlowFrames()[0]->flows);
     }
 
+    /** Mounts the action and direct signal registrations used by the deletion wire cases. */
+    private function mountDeletionWireTopology(): void
+    {
+        Hilos::$sr = new class extends SignalRouter {
+            /** @return class-string<Hilos> Fixture project that mounts the agents in the deletion flow */
+            protected function hilosClass(): string
+            {
+                return AccountDeletionWireHilos::class;
+            }
+        };
+        AccountDeletionWireHilos::initBrowser(new IdentityTestBrowser(self::USER_ID, false));
+    }
+
+    /**
+     * @param WireContract $contract Action request and its two answers
+     * @param callable(): mixed $prepareRefusal Fixture step between the successful submit and the refused repeat
+     * @param bool $expectsSessionState Whether success comes from the session-state recipient
+     */
+    private function proveDeletionAction(WireContract $contract, callable $prepareRefusal, bool $expectsSessionState = false): void
+    {
+        $this->mountDeletionWireTopology();
+        $router = new PageSignalRouter(new HilosPageFactory($this->library, AccountDeletionWireHilos::class), new ActionRouteConfig());
+        $request = null;
+        $contract->prove([
+            'request' => function (WireContractCase $case) use ($router, &$request): void {
+                $client = WebSocketClientTestProbe::createSocketless();
+                $client->acceptKey = self::ACCEPT_KEY;
+                $client->acceptedActions = array_keys($this->library::AGENT_ACTIONS);
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($signal);
+                self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+                $request = $signal->data;
+                self::assertSame(self::ACCEPT_KEY, $request->acceptKey);
+                self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $request->action);
+                self::assertSame('1', $request->requestId);
+
+                $destinations = Hilos::$sr->getDestinations($signal);
+                self::assertCount(1, $destinations);
+                self::assertInstanceOf(AgentDestination::class, $destinations[0]);
+                self::assertSame($this->library->getType(), $destinations[0]->agentType);
+                $dto = Hilos::$sr->createAgentActionPayloadDTO($request->action, $request->data, $destinations[0]->agentType);
+                self::assertNotNull($dto);
+                self::assertSame($case->frame[SignalPayloadConstants::FIELD_DATA], $dto->toArray());
+
+                $router->dispatchAction($request, SignalSource::describe($signal->signalSource));
+            },
+            'success' => fn (WireContractCase $case) => $this->assertDeletionActionReply($case, $expectsSessionState),
+            'refused' => function (WireContractCase $case) use ($prepareRefusal, $router, &$request): void {
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+                $prepareRefusal();
+                $router->dispatchAction($request, SignalSource::WEBSOCKET);
+
+                $this->assertDeletionActionReply($case);
+            },
+        ]);
+    }
+
+    /**
+     * @param WireContractCase $case Success or refusal to compare with the one frame sent to the acting tab
+     * @param bool $expectsSessionState Whether the reply must follow delivery to the project agent
+     */
+    private function assertDeletionActionReply(WireContractCase $case, bool $expectsSessionState = false): void
+    {
+        $signals = $this->drainDeletionWireSignals();
+        $states = array_filter(
+            $signals,
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_SESSION_STATE,
+        );
+        if ($expectsSessionState) {
+            self::assertCount(1, $states, 'Deferred deletion success requires one session-state publication');
+        }
+        $recipient = null;
+        foreach ($states as $state) {
+            $recipient = $this->deliverDeletionSessionState($state);
+        }
+
+        $afterDelivery = $this->drainDeletionWireSignals();
+        $replies = [];
+        foreach ([...$signals, ...$afterDelivery] as $signal) {
+            if (in_array($signal->signalName->getName(), [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR], true)) {
+                $replies[] = $signal;
+            }
+        }
+        self::assertCount(1, $replies);
+        self::assertInstanceOf(WebSocketSignalData::class, $replies[0]->data);
+        self::assertSame(self::ACCEPT_KEY, $replies[0]->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($replies[0]));
+        if ($expectsSessionState) {
+            self::assertContains($replies[0], $afterDelivery, 'Deferred deletion success must be queued after session-state delivery');
+            self::assertSame($recipient, SignalSource::describe($replies[0]->signalSource));
+        }
+    }
+
+    /**
+     * Settles the deletion flow while recording the original publications in queue order.
+     *
+     * @return list<SignalDTO> All signals taken off the queue, including the delivered messages
+     */
+    private function drainDeletionWireSignals(): array
+    {
+        $signals = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $signals[] = $signal;
+            match ($signal->signalName->getName()) {
+                HilosSignalConstants::HILOS_PROFILE_FLOW_STEP,
+                HilosSignalConstants::HILOS_CODE_SEND_STEP => $this->deliverDeletionWireSignal($signal, $this->holder),
+                HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL => $this->asPerson(
+                    self::USER_ID,
+                    fn (AbstractUserAgent $agent) => $this->deliverDeletionWireSignal($signal, $agent),
+                ),
+                HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL_DONE => $this->deliverDeletionWireSignal($signal, $this->library),
+                default => null,
+            };
+        }
+
+        return $signals;
+    }
+
+    /**
+     * Lets the registered signal name select the inner DTO for the addressed fixture agent.
+     *
+     * @param SignalDTO $signal Original publication from the queue
+     * @param AbstractAgent $agent Fixture instance expected to receive the signal
+     */
+    private function deliverDeletionWireSignal(SignalDTO $signal, AbstractAgent $agent): void
+    {
+        $name = $signal->signalName->getName();
+        self::assertSame(SignalTypeConstants::AGENT_SIGNAL, $signal->signalType->getType(), $name);
+        $destinations = Hilos::$sr->getDestinations($signal);
+        self::assertCount(1, $destinations, $name);
+        self::assertInstanceOf(AgentDestination::class, $destinations[0]);
+        self::assertSame($agent->getType(), $destinations[0]->agentType, "Recipient type for {$name}");
+        self::assertSame($agent->getIndex(), $destinations[0]->agentIndex, "Recipient index for {$name}");
+        self::assertInstanceOf(AgentSignalData::class, $signal->data);
+        $envelope = $signal->data->toArray();
+        unset($envelope[SignalPayloadConstants::FIELD_DATA_TYPE]);
+        $payload = Hilos::$sr->createAgentSignalPayloadDTO($name, AgentSignalData::fromArray($envelope));
+        $agent->onSignalAgent($payload, SignalSource::describe($signal->signalSource), $name);
+    }
+
+    /**
+     * Delivers the holder's queued state on the project worker's connection runtime.
+     *
+     * @param SignalDTO $queued Session state published by the holder
+     * @return string Signal source of the agent that received the state
+     */
+    private function deliverDeletionSessionState(SignalDTO $queued): string
+    {
+        $host = new SolarSystemModelAgent();
+        $runtime = new SolarSystemModelRtContext();
+        $runtime->configure();
+        $runtime->bindStateCollectionNames();
+        $previousRuntime = Hilos::$rt;
+        Hilos::$rt = $runtime;
+        try {
+            OwnershipDeclaration::claimAll($host);
+            ExecutionContext::run(
+                new ExecutionFrame(agentId: $host->getId()),
+                function () use ($host, $runtime, $queued): void {
+                    $session = Hilos::$db->sessions->findByToken(self::SESSION_TOKEN);
+                    self::assertNotNull($session);
+                    $runtime->connections->actions->register(self::ACCEPT_KEY, self::USER_ID, self::SESSION_TOKEN, (int) $session->id);
+                    $this->deliverDeletionWireSignal($queued, $host);
+                },
+            );
+        } finally {
+            RtTruthSourceRegistry::unregisterAgent($host->getId());
+            Hilos::$rt = $previousRuntime;
+        }
+
+        return SignalSource::describe($host->getAgentSignalSource());
+    }
+
+    /** @param WireContractCase $case The state published to every tab after the operation */
+    private function assertDeletionStateFrame(WireContractCase $case): void
+    {
+        $frames = array_values(array_filter(
+            $this->drainDeletionWireSignals(),
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_ACCOUNT_DELETION_STATE,
+        ));
+        self::assertCount(1, $frames);
+        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+        self::assertSame(AccountDeletionGroup::forUser(self::USER_ID), $frames[0]->data->targetGroup);
+        $case->assertSent(WireContractServer::frame($frames[0]));
+    }
+
+    /** @return AccountDeletion A standing deletion still in its grace period */
+    private function seedScheduledDeletion(): AccountDeletion
+    {
+        return Hilos::$db->accountDeletions->actions->request(
+            self::USER_ID,
+            TimeHelper::nowMs() + TimeConstants::SECONDS_PER_DAY * TimeConstants::MS_PER_SECOND,
+        );
+    }
+
     /**
      * Opens the window on behalf of the first tab.
      *
@@ -1165,6 +1453,20 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
         self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
         Hilos::$db->identities->createPasswordIdentity(self::USER_ID, self::EMAIL, self::PASSWORD)->markVerified();
     }
+}
+
+/** Mounts the production actions and direct signal declarations for the deletion wire cases. */
+abstract class AccountDeletionWireHilos extends ProfileIntegrationAdminHilos
+{
+    public const array AGENTS = [
+        ProfileIntegrationLibrary::AGENT_TYPE => [AgentRegistryKey::WORKER => ProfileIntegrationLibrary::class],
+        ProfileIntegrationHolder::AGENT_TYPE => [AgentRegistryKey::WORKER => ProfileIntegrationHolder::class],
+        IntegrationUserAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => IntegrationUserAgent::class,
+            AgentRegistryKey::INDEXED => true,
+        ],
+        SolarSystemModelAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => SolarSystemModelAgent::class],
+    ];
 }
 
 /** Project with the Users card mounted for wire-contract proofs. */

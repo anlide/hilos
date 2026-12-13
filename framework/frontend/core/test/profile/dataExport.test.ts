@@ -2,8 +2,10 @@ import { hilosTimeZone } from '../../src/timeZone/timeZoneState.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ActionError,
+  type ActionHandle,
   type ActionLifecycle,
 } from '../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import {
   bindStepUpConfirmed,
@@ -22,8 +24,65 @@ import {
   profileDataExportNode,
   createHilosDataExportStore,
   dataExportNodeSchema,
+  HILOS_DATA_EXPORT_ORDER_ACTION,
+  PROFILE_DATA_EXPORT_SECTION,
   type DataExportNode,
 } from '../../src/profile/dataExport.js'
+import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
+import { bindPageScope } from '../../src/subscription/bindPageScope.js'
+import { Socket } from '../status/fixtures.js'
+import {
+  readWireContract,
+  type WireContractCase,
+  type WireJsonObject,
+} from '../wireContract/wireContract.js'
+
+function openExportWireSocket() {
+  const socket = new Socket()
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  connection.connect()
+  socket.emit('open')
+
+  return { socket, connection, actions }
+}
+
+async function proveOrderCase(
+  proof: (handle: ActionHandle, socket: Socket) => void | Promise<void>,
+) {
+  const { socket, connection, actions } = openExportWireSocket()
+  const store = createHilosDataExportStore(connection, createSignal(null))
+  const flow = createHilosDataExportFlow(actions, store)
+  // The confirmation belongs to another contract. The order is action 1 on this socket.
+  vi.spyOn(flow.stepUp, 'open').mockResolvedValue('skip')
+  const dispatch = vi.spyOn(actions, 'dispatch')
+  const pending = flow.prepare()
+
+  try {
+    await Promise.resolve()
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+      HILOS_DATA_EXPORT_ORDER_ACTION,
+      {},
+    )
+    await proof(dispatch.mock.results[0].value, socket)
+  } finally {
+    connection.close()
+    await pending
+    flow.dispose()
+  }
+}
+
+function receiveOrderReply(
+  handle: ActionHandle,
+  socket: Socket,
+  contractCase: WireContractCase,
+) {
+  socket.emit('message', { data: contractCase.text })
+  return Promise.race([handle.done, 'the order remained pending'])
+}
 
 function world(answers: Record<string, unknown> = {}) {
   const listeners = new Set<(frame: ProjectSignal) => void>()
@@ -96,6 +155,105 @@ const ready = {
 afterEach(() => {
   vi.useRealTimers()
   applyServerTime(Date.now())
+})
+
+describe('data export wire contracts', () => {
+  it('sends the order and settles its success and refusal', async () => {
+    await readWireContract('action/hilos_data_export_order.json').prove({
+      request: (contractCase) =>
+        proveOrderCase((_, socket) => {
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+        }),
+      success: (contractCase) =>
+        proveOrderCase(async (handle, socket) => {
+          const data = contractCase.frame.data as WireJsonObject
+          await expect(
+            receiveOrderReply(handle, socket, contractCase),
+          ).resolves.toStrictEqual({ message: data.message, reply: data.reply })
+        }),
+      refused: (contractCase) =>
+        proveOrderCase(async (handle, socket) => {
+          const data = contractCase.frame.data as WireJsonObject
+          const result = receiveOrderReply(handle, socket, contractCase)
+          await expect(result).rejects.toBeInstanceOf(ActionError)
+          await expect(result).rejects.toMatchObject({
+            action: data.action,
+            outcome: contractCase.frame.outcome,
+            message: data.reason,
+            errorType: data.errorType,
+            errorDetail: data.errorDetail,
+            errorCode: data.errorCode,
+          })
+        }),
+    })
+  })
+
+  it('applies the Profile Data subscription to the copy and page head', async () => {
+    await readWireContract('page/hilos_profile_data.json').prove({
+      ready: (contractCase) => {
+        const { socket, connection, actions } = openExportWireSocket()
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const { flow, store } = createHilosProfileDataExport({
+          connection,
+          scopes,
+          actions,
+        })
+        const answer = contractCase.frame.data as WireJsonObject
+        const data = (answer.payload as WireJsonObject).data as WireJsonObject
+
+        try {
+          store.start()
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.PROFILE_DATA)
+          socket.emit('message', { data: contractCase.text })
+
+          expect(store.state.get()).toStrictEqual(
+            data[PROFILE_DATA_EXPORT_SECTION],
+          )
+          expect(pageIdentity(scopes).get()).toStrictEqual({
+            label: data.pageLabel,
+            lead: data.pageLead,
+            breadcrumb: data.pageBreadcrumb,
+            children: data.pageChildren,
+            pageHeadOwner: {
+              ...(data.pageHeadOwner as WireJsonObject),
+              icon: null,
+            },
+            pageTabs: data.pageTabs,
+          })
+        } finally {
+          flow.dispose()
+          store.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
+  it('reads the group state frames through the registered schema', async () => {
+    const { socket, connection } = openExportWireSocket()
+    const store = createHilosDataExportStore(connection, createSignal(null))
+    function receive(contractCase: WireContractCase) {
+      socket.emit('message', { data: contractCase.text })
+      const data = contractCase.frame.data as WireJsonObject
+      expect(store.state.get()).toStrictEqual(data[PROFILE_DATA_EXPORT_SECTION])
+    }
+
+    try {
+      store.start()
+      await readWireContract('frame/hilos_data_export_state.json').prove({
+        preparing: receive,
+        ready: receive,
+        failed: receive,
+        absent: receive,
+      })
+    } finally {
+      store.dispose()
+      connection.close()
+    }
+  })
 })
 
 describe('data export', () => {

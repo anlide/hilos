@@ -1,0 +1,29 @@
+{
+  "cases": {
+    "scheduled": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_account_deletion_state",
+        "data": {
+          "deletion": {
+            "requestedAt": 1700000000000,
+            "effectiveAt": 1702592000000
+          }
+        }
+      },
+      "any": {
+        "/data/deletion/requestedAt": "time",
+        "/data/deletion/effectiveAt": "time"
+      }
+    },
+    "canceled": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_account_deletion_state",
+        "data": {
+          "deletion": null
+        }
+      }
+    }
+  }
+}

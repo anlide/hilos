@@ -142,6 +142,7 @@ export interface WireContract {
   prove(proofs: Readonly<Record<string, WireContractProof>>): Promise<void>
 }
 
+// Keep the fixture path out of Vite's browser asset URL transform.
 const DEFAULT_HOME = new NodeURL(
   '../../../../tests/wire-contracts/',
   import.meta.url,
@@ -237,7 +238,7 @@ export function readWireContract(
   path: string,
   home: URL = DEFAULT_HOME,
 ): WireContract {
-  const base = home.href.endsWith('/') ? home : new NodeURL(`${home.href}/`)
+  const base = home.href.endsWith('/') ? home.href : `${home.href}/`
   const file = fileURLToPath(new NodeURL(path, base))
   const place = `Wire contract ${file}`
   const address = ADDRESS.exec(path)

@@ -1,0 +1,172 @@
+{
+  "cases": {
+    "held": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_profile_agreements_history",
+          "payload": {
+            "data": {
+              "profilePhoto": false,
+              "secondFactor": {
+                "enabled": true,
+                "authenticators": [],
+                "backupCodesLeft": 0,
+                "backupCodesTotal": 0,
+                "required": false,
+                "resetWait": {
+                  "days": 8,
+                  "pendingDays": null,
+                  "pendingFrom": null,
+                  "defaultDays": 8,
+                  "minDays": 1,
+                  "maxDays": 30
+                },
+                "reset": null
+              },
+              "legalAgreements": {
+                "documents": [
+                  {
+                    "document": "terms",
+                    "current": {
+                      "revisionId": "terms-2",
+                      "publishedOn": "2026-02-01",
+                      "effectiveOn": "2026-03-01",
+                      "significance": "substantial",
+                      "setVersion": 1,
+                      "deviationCount": 0
+                    },
+                    "held": {
+                      "revisionId": "terms-1",
+                      "publishedOn": "2026-01-01",
+                      "effectiveOn": "2026-01-01",
+                      "significance": "substantial",
+                      "setVersion": 1,
+                      "deviationCount": 0
+                    },
+                    "acceptedAt": 1767312000000,
+                    "accepted": [
+                      {
+                        "revisionId": "terms-1",
+                        "acceptedAt": 1767312000000
+                      }
+                    ],
+                    "standing": "lapsed",
+                    "deadline": "2026-03-01"
+                  },
+                  {
+                    "document": "privacy",
+                    "current": {
+                      "revisionId": "privacy-2",
+                      "publishedOn": "2026-02-01",
+                      "effectiveOn": "2999-01-01",
+                      "significance": "substantial",
+                      "setVersion": 1,
+                      "deviationCount": 0
+                    },
+                    "held": {
+                      "revisionId": "privacy-2",
+                      "publishedOn": "2026-02-01",
+                      "effectiveOn": "2999-01-01",
+                      "significance": "substantial",
+                      "setVersion": 1,
+                      "deviationCount": 0
+                    },
+                    "acceptedAt": 1770206400000,
+                    "accepted": [
+                      {
+                        "revisionId": "privacy-2",
+                        "acceptedAt": 1770206400000
+                      }
+                    ],
+                    "standing": "covered",
+                    "deadline": null
+                  }
+                ]
+              },
+              "legalRevisions": {
+                "documents": [
+                  {
+                    "document": "terms",
+                    "revisions": [
+                      {
+                        "revisionId": "terms-1",
+                        "publishedOn": "2026-01-01",
+                        "effectiveOn": "2026-01-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 0,
+                        "origin": "first",
+                        "previousSetVersion": null
+                      },
+                      {
+                        "revisionId": "terms-2",
+                        "publishedOn": "2026-02-01",
+                        "effectiveOn": "2026-03-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 0,
+                        "origin": "project",
+                        "previousSetVersion": 1
+                      }
+                    ]
+                  },
+                  {
+                    "document": "privacy",
+                    "revisions": [
+                      {
+                        "revisionId": "privacy-1",
+                        "publishedOn": "2026-01-01",
+                        "effectiveOn": "2026-01-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 0,
+                        "origin": "first",
+                        "previousSetVersion": null
+                      },
+                      {
+                        "revisionId": "privacy-2",
+                        "publishedOn": "2026-02-01",
+                        "effectiveOn": "2999-01-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 0,
+                        "origin": "project",
+                        "previousSetVersion": 1
+                      }
+                    ]
+                  }
+                ]
+              },
+              "pageLabel": "Revision history",
+              "pageLead": "Every revision of the terms and the privacy policy, including those before you registered.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos_profile",
+                  "label": "Profile"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_profile",
+                "label": "Profile",
+                "lead": "Your account and everything that belongs to it."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_profile_agreements",
+                  "label": "Agreements"
+                },
+                {
+                  "page": "hilos_profile_agreements_history",
+                  "label": "Revision history"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

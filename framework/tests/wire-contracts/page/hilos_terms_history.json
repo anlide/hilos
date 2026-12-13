@@ -1,0 +1,156 @@
+{
+  "cases": {
+    "published": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_terms_history",
+          "payload": {
+            "data": {
+              "legalTerms": {
+                "current": {
+                  "revisionId": "2020-02-01",
+                  "publishedOn": "2020-02-01",
+                  "effectiveOn": "2020-02-01",
+                  "significance": "substantial",
+                  "setVersion": 1,
+                  "deviationCount": 1
+                },
+                "clauses": [
+                  {
+                    "clauseKey": "standard.file_access",
+                    "standardStatement": "Files are reachable only by their owner.",
+                    "source": "standard",
+                    "statement": "Files are reachable only by their owner.",
+                    "text": "Files you upload are reachable only by you.\n\nA file is served only to the account that uploaded it. Nobody else can open it, including by guessing or sharing its address.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.retention",
+                    "standardStatement": "Content is kept for 12 months.",
+                    "source": "deviation",
+                    "statement": "Project wording",
+                    "text": "The current revision has project wording.",
+                    "direction": "looser"
+                  },
+                  {
+                    "clauseKey": "standard.moderation",
+                    "standardStatement": "Content is read by automation only.",
+                    "source": "standard",
+                    "statement": "Content is read by automation only.",
+                    "text": "Content is read by automation only.\n\nThe service may check content automatically to stop spam and abuse. No person reads your content as part of that check.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.availability",
+                    "standardStatement": "The service is provided as is, with no uptime promise.",
+                    "source": "standard",
+                    "statement": "The service is provided as is, with no uptime promise.",
+                    "text": "The service is provided as is, with no promise of uptime.\n\nThe service is run with care, but it may be unavailable at times, for maintenance or because something failed. No particular level of availability is promised, and no compensation is owed for time it was unavailable.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.account_rules",
+                    "standardStatement": "What gets an account blocked.",
+                    "source": "standard",
+                    "statement": "What gets an account blocked.",
+                    "text": "An account can be blocked for breaking the rules of the service.\n\nAn account is blocked for abuse of the service or of other people: sending spam, attacking the service, impersonating someone, or publishing content that is unlawful. A blocked account cannot sign in. Blocking is decided by the people operating the service.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.ownership",
+                    "standardStatement": "What you write stays yours.",
+                    "source": "standard",
+                    "statement": "What you write stays yours.",
+                    "text": "What you write stays yours.\n\nContent you create remains your own. By putting it into the service you let the service store it and show it to the people you shared it with, for as long as the content exists - and nothing beyond that.",
+                    "direction": null
+                  }
+                ],
+                "revisions": [
+                  {
+                    "revisionId": "2020-01-01",
+                    "publishedOn": "2020-01-01",
+                    "effectiveOn": "2020-01-01",
+                    "significance": "substantial",
+                    "setVersion": 1,
+                    "deviationCount": 0,
+                    "origin": "first",
+                    "previousSetVersion": null
+                  },
+                  {
+                    "revisionId": "2020-02-01",
+                    "publishedOn": "2020-02-01",
+                    "effectiveOn": "2020-02-01",
+                    "significance": "substantial",
+                    "setVersion": 1,
+                    "deviationCount": 1,
+                    "origin": "project",
+                    "previousSetVersion": 1
+                  }
+                ],
+                "changes": null
+              },
+              "pageCopyright": {
+                "holder": "Legal Copyright Project",
+                "notice": "year",
+                "createdOn": "2020-01-01",
+                "modifiedOn": "2020-02-01"
+              }
+            },
+            "windows": {
+              "hilosTermsHistory": {
+                "rows": [
+                  {
+                    "rowKey": "2020-02-01",
+                    "slots": {
+                      "revision": {
+                        "rowKey": "2020-02-01",
+                        "revisionId": "2020-02-01",
+                        "publishedOn": "2020-02-01",
+                        "effectiveOn": "2020-02-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 1,
+                        "origin": "project",
+                        "previousSetVersion": 1
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "2020-01-01",
+                    "slots": {
+                      "revision": {
+                        "rowKey": "2020-01-01",
+                        "revisionId": "2020-01-01",
+                        "publishedOn": "2020-01-01",
+                        "effectiveOn": "2020-01-01",
+                        "significance": "substantial",
+                        "setVersion": 1,
+                        "deviationCount": 0,
+                        "origin": "first",
+                        "previousSetVersion": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": {
+                  "rowKey": "2020-02-01"
+                },
+                "lastAnchor": {
+                  "rowKey": "2020-01-01"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

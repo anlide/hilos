@@ -20,11 +20,14 @@ import {
   formatAccountDeletionDays,
   readHilosAccountDeletionState,
   SIGNAL_ACCOUNT_DELETION_STATE,
+  type HilosAccountDeletionActions,
 } from '../../src/profile/accountDeletion.js'
 import {
   ActionError,
+  type ActionHandle,
   type ActionLifecycle,
 } from '../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
@@ -34,6 +37,13 @@ import {
   profileFlowsSchema,
   SIGNAL_PROFILE_FLOWS,
 } from '../../src/profile/profileFlows.js'
+import { Socket } from '../status/fixtures.js'
+import {
+  readWireContract,
+  type WireContract,
+  type WireContractCase,
+  type WireJsonObject,
+} from '../wireContract/wireContract.js'
 
 /** A browser clock parked at a known moment. */
 const LOCAL_NOW = 1_700_000_000_000
@@ -235,6 +245,74 @@ function pendingSend() {
   return { done, answer, reject }
 }
 
+function openDeletionWireSocket() {
+  const socket = new Socket()
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  connection.connect()
+  socket.emit('open')
+
+  return { socket, connection, actions }
+}
+
+function proveDeletionAction(
+  contract: WireContract,
+  submit: (actions: HilosAccountDeletionActions) => ActionHandle,
+) {
+  async function run(
+    proof: (handle: ActionHandle, socket: Socket) => void | Promise<void>,
+  ) {
+    const { socket, connection, actions } = openDeletionWireSocket()
+    const handle = submit(createHilosAccountDeletionActions({ actions }))
+    try {
+      await proof(handle, socket)
+    } finally {
+      connection.close()
+      await handle.done.catch(() => undefined)
+    }
+  }
+
+  function answer(
+    handle: ActionHandle,
+    socket: Socket,
+    contractCase: WireContractCase,
+  ) {
+    socket.emit('message', { data: contractCase.text })
+    // Socket delivery settles correlated replies synchronously, before the next microtask.
+    return Promise.race([handle.done, 'the action remained pending'])
+  }
+
+  return contract.prove({
+    request: (contractCase) =>
+      run((_, socket) => {
+        contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+      }),
+    success: (contractCase) =>
+      run(async (handle, socket) => {
+        const data = contractCase.frame.data as WireJsonObject
+        await expect(
+          answer(handle, socket, contractCase),
+        ).resolves.toStrictEqual({ message: data.message, reply: data.reply })
+      }),
+    refused: (contractCase) =>
+      run(async (handle, socket) => {
+        const data = contractCase.frame.data as WireJsonObject
+        const result = answer(handle, socket, contractCase)
+        await expect(result).rejects.toBeInstanceOf(ActionError)
+        await expect(result).rejects.toMatchObject({
+          action: data.action,
+          outcome: contractCase.frame.outcome,
+          message: data.reason,
+          errorType: data.errorType,
+          errorDetail: data.errorDetail,
+          errorCode: data.errorCode,
+        })
+      }),
+  })
+}
+
 describe('readHilosAccountDeletionState', () => {
   it('preserves both absolute server moments', () => {
     vi.useFakeTimers()
@@ -312,6 +390,55 @@ describe('the four actions', () => {
       { name: 'hilos_account_deletion_start', payload: { code: '302302' } },
       { name: 'hilos_account_deletion_cancel', payload: {} },
     ])
+  })
+})
+
+describe('account deletion wire contracts', () => {
+  it('sends the open request and reads the opening reply and refusal', () =>
+    proveDeletionAction(
+      readWireContract('action/hilos_account_deletion_open.json'),
+      (deletion) => deletion.open(),
+    ))
+
+  it('sends the code request and reads the delivery reply and refusal', () =>
+    proveDeletionAction(
+      readWireContract('action/hilos_account_deletion_code.json'),
+      (deletion) => deletion.sendCode(),
+    ))
+
+  it('sends the start request and reads the acknowledgement and refusal', () =>
+    proveDeletionAction(
+      readWireContract('action/hilos_account_deletion_start.json'),
+      (deletion) => deletion.start('302302'),
+    ))
+
+  it('sends the cancel request and reads the acknowledgement and refusal', () =>
+    proveDeletionAction(
+      readWireContract('action/hilos_account_deletion_cancel.json'),
+      (deletion) => deletion.cancel(),
+    ))
+
+  it('applies the scheduled and canceled group states to the store', async () => {
+    const { socket, connection } = openDeletionWireSocket()
+    const store = createHilosAccountDeletionStore({
+      connection,
+      scopes: new ScopeManager(),
+    })
+    const consume = (contractCase: WireContractCase) => {
+      socket.emit('message', { data: contractCase.text })
+      expect(store.state.get()).toStrictEqual(contractCase.frame.data)
+    }
+
+    try {
+      store.start()
+      await readWireContract('frame/hilos_account_deletion_state.json').prove({
+        scheduled: consume,
+        canceled: consume,
+      })
+    } finally {
+      store.dispose()
+      connection.close()
+    }
   })
 })
 

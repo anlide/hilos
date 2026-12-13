@@ -94,27 +94,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_security.json 1 
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_sign_in.json 1 # HIL-2580
 # HIL-2581 session
 # HIL-2582 account deletion, data export, agreements
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_account_deletion_cancel.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_account_deletion_code.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_account_deletion_open.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_account_deletion_start.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_browser_erase.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_data_export_order.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_legal_accept.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_legal_consent.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_legal_reconsent.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_legal_reconsent_preview.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_legal_revision_changes.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_legal_revision_text.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_privacy_revision_text.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_terms_revision_text.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_privacy.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_privacy_history.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_agreements.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_agreements_history.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_data.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_terms.json 1 # HIL-2582
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_terms_history.json 1 # HIL-2582
 # HIL-2583 Users and Security
 # HIL-2584 I18n languages and locales
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_add.json 1 # HIL-2584

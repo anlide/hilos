@@ -1,0 +1,77 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_legal_revision_changes",
+        "data": {
+          "document": "terms",
+          "revisionId": "2020-02-01"
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_legal_revision_changes",
+          "requestId": "1",
+          "reply": {
+            "document": "terms",
+            "fromRevisionId": "2020-01-01",
+            "toRevisionId": "2020-02-01",
+            "changes": [
+              {
+                "clauseKey": "standard.retention",
+                "title": "Content is kept for 12 months.",
+                "kind": "changed",
+                "before": {
+                  "source": "standard",
+                  "statement": "Content is kept for 12 months.",
+                  "text": "Content is kept for 12 months.\n\nMessages and other content you create are kept for 12 months and then deleted. Deleting your account deletes your content sooner.",
+                  "direction": null
+                },
+                "after": {
+                  "source": "deviation",
+                  "statement": "Project wording",
+                  "text": "The current revision has project wording.",
+                  "direction": "looser"
+                }
+              }
+            ]
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_legal_revision_changes",
+        "data": {
+          "document": "terms",
+          "revisionId": "2020-01-01"
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_legal_revision_changes",
+          "reason": "The first revision has nothing to compare with",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

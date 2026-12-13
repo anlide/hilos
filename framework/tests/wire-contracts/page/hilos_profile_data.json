@@ -1,0 +1,51 @@
+{
+  "cases": {
+    "ready": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_profile_data",
+          "payload": {
+            "data": {
+              "profilePhoto": false,
+              "secondFactor": {
+                "enabled": true,
+                "authenticators": [],
+                "backupCodesLeft": 0,
+                "backupCodesTotal": 0,
+                "required": false,
+                "resetWait": {
+                  "days": 8,
+                  "pendingDays": null,
+                  "pendingFrom": null,
+                  "defaultDays": 8,
+                  "minDays": 1,
+                  "maxDays": 30
+                },
+                "reset": null
+              },
+              "dataExport": {
+                "state": "ready",
+                "requestedAt": 1767225600000,
+                "finishedAt": 1767225660123,
+                "expiresAt": 1767312060123,
+                "sizeBytes": 456
+              },
+              "pageLabel": "Your data",
+              "pageLead": "Download a copy of what your account holds.",
+              "pageBreadcrumb": [{ "page": "hilos_profile", "label": "Profile" }],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_profile",
+                "label": "Profile",
+                "lead": "Your account and everything that belongs to it."
+              },
+              "pageTabs": [{ "page": "hilos_profile_data", "label": "Your data" }]
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -29,6 +29,8 @@ import {
   privacySectionBehind,
   privacyAgreement,
 } from '../../core/test/legal/fixtures.js'
+import { proveBrowserErase } from '../../core/test/legal/browserEraseWireContract.js'
+import { readWireContract } from '../../core/test/wireContract/wireContract.js'
 
 import { HilosPrivacyPage } from '../src/public/HilosPrivacyPage.js'
 
@@ -171,6 +173,23 @@ describe('HilosPrivacyPage', () => {
     expect(listed).toHaveLength(HILOS_BROWSER_VALUES.length + 1)
     expect(listed.at(-1)).toBe('The theme this browser was last set to')
   })
+
+  it('sends the browser erase and settles its wire replies', () =>
+    proveBrowserErase(
+      readWireContract('action/hilos_browser_erase.json'),
+      (connection, actions) => {
+        const fixture = mountPage(connection, actions)
+        return {
+          confirm: () => erase(fixture),
+          update: async (run) => {
+            run()
+            await flush(fixture)
+          },
+          find: (id) => byId(fixture, id),
+          unmount: () => fixture.destroy(),
+        }
+      },
+    ))
 
   it('sweeps the browser and drops the live pass before the action goes out', async () => {
     const connection = fakeConnection()

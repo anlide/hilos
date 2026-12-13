@@ -1,0 +1,78 @@
+{
+  "cases": {
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_legal_agreements_state",
+        "data": {
+          "documents": [
+            {
+              "document": "terms",
+              "current": {
+                "revisionId": "terms-2",
+                "publishedOn": "2026-02-01",
+                "effectiveOn": "2026-03-01",
+                "significance": "substantial",
+                "setVersion": 1,
+                "deviationCount": 0
+              },
+              "held": {
+                "revisionId": "terms-2",
+                "publishedOn": "2026-02-01",
+                "effectiveOn": "2026-03-01",
+                "significance": "substantial",
+                "setVersion": 1,
+                "deviationCount": 0
+              },
+              "acceptedAt": 1775304000123,
+              "accepted": [
+                {
+                  "revisionId": "terms-1",
+                  "acceptedAt": 1767312000000
+                },
+                {
+                  "revisionId": "terms-2",
+                  "acceptedAt": 1775304000123
+                }
+              ],
+              "standing": "covered",
+              "deadline": null
+            },
+            {
+              "document": "privacy",
+              "current": {
+                "revisionId": "privacy-2",
+                "publishedOn": "2026-02-01",
+                "effectiveOn": "2999-01-01",
+                "significance": "substantial",
+                "setVersion": 1,
+                "deviationCount": 0
+              },
+              "held": {
+                "revisionId": "privacy-1",
+                "publishedOn": "2026-01-01",
+                "effectiveOn": "2026-01-01",
+                "significance": "substantial",
+                "setVersion": 1,
+                "deviationCount": 0
+              },
+              "acceptedAt": 1767312000000,
+              "accepted": [
+                {
+                  "revisionId": "privacy-1",
+                  "acceptedAt": 1767312000000
+                }
+              ],
+              "standing": "window",
+              "deadline": "2999-01-01"
+            }
+          ]
+        }
+      },
+      "any": {
+        "/data/documents/0/acceptedAt": "time",
+        "/data/documents/0/accepted/1/acceptedAt": "time"
+      }
+    }
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_legal_revision_text",
+        "data": {
+          "document": "terms",
+          "revisionId": "2020-02-01"
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_legal_revision_text",
+          "requestId": "1",
+          "reply": {
+            "document": "terms",
+            "revisionId": "2020-02-01",
+            "clauses": [
+              {
+                "clauseKey": "standard.file_access",
+                "standardStatement": "Files are reachable only by their owner.",
+                "source": "standard",
+                "statement": "Files are reachable only by their owner.",
+                "text": "Files you upload are reachable only by you.\n\nA file is served only to the account that uploaded it. Nobody else can open it, including by guessing or sharing its address.",
+                "direction": null
+              },
+              {
+                "clauseKey": "standard.retention",
+                "standardStatement": "Content is kept for 12 months.",
+                "source": "deviation",
+                "statement": "Project wording",
+                "text": "The current revision has project wording.",
+                "direction": "looser"
+              },
+              {
+                "clauseKey": "standard.moderation",
+                "standardStatement": "Content is read by automation only.",
+                "source": "standard",
+                "statement": "Content is read by automation only.",
+                "text": "Content is read by automation only.\n\nThe service may check content automatically to stop spam and abuse. No person reads your content as part of that check.",
+                "direction": null
+              },
+              {
+                "clauseKey": "standard.availability",
+                "standardStatement": "The service is provided as is, with no uptime promise.",
+                "source": "standard",
+                "statement": "The service is provided as is, with no uptime promise.",
+                "text": "The service is provided as is, with no promise of uptime.\n\nThe service is run with care, but it may be unavailable at times, for maintenance or because something failed. No particular level of availability is promised, and no compensation is owed for time it was unavailable.",
+                "direction": null
+              },
+              {
+                "clauseKey": "standard.account_rules",
+                "standardStatement": "What gets an account blocked.",
+                "source": "standard",
+                "statement": "What gets an account blocked.",
+                "text": "An account can be blocked for breaking the rules of the service.\n\nAn account is blocked for abuse of the service or of other people: sending spam, attacking the service, impersonating someone, or publishing content that is unlawful. A blocked account cannot sign in. Blocking is decided by the people operating the service.",
+                "direction": null
+              },
+              {
+                "clauseKey": "standard.ownership",
+                "standardStatement": "What you write stays yours.",
+                "source": "standard",
+                "statement": "What you write stays yours.",
+                "text": "What you write stays yours.\n\nContent you create remains your own. By putting it into the service you let the service store it and show it to the people you shared it with, for as long as the content exists - and nothing beyond that.",
+                "direction": null
+              }
+            ]
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_legal_revision_text",
+        "data": {
+          "document": "terms",
+          "revisionId": "2019-12-01"
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_legal_revision_text",
+          "reason": "Unknown legal revision",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

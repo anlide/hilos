@@ -1,0 +1,43 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_legal_accept",
+        "data": {
+          "acceptedRevisions": {
+            "terms": "terms-2",
+            "privacy": "privacy-2"
+          }
+        },
+        "requestId": "2"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_legal_accept",
+          "requestId": "2"
+        },
+        "outcome": "success",
+        "requestId": "2"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_legal_accept",
+          "reason": "The terms were updated while you were reading. Review the differences and accept again.",
+          "requestId": "2"
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    }
+  }
+}
