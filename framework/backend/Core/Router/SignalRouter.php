@@ -371,6 +371,15 @@ class SignalRouter
     }
 
     /**
+     * @param string $action Action declared by a page or an agent
+     * @return ?string Declaring page from this router's project topology
+     */
+    public function pageOwningAction(string $action): ?string
+    {
+        return $this->hilosClass()::getPageActionRoutes()[$action] ?? null;
+    }
+
+    /**
      * Returns the fallback owner for page subscriptions to unregistered pages.
      *
      * Return null when unknown pages should not route to an agent.
@@ -3190,8 +3199,8 @@ class SignalRouter
         // subscribed to, and to nothing else: with no live subscription there is no
         // instance to name, and acting on a page one is not subscribed to has never
         // meant anything anyway (HIL-627).
-        $ownerPage = $this->hilosClass()::getPageActionRoutes()[$actionName] ?? null;
-        if (is_string($ownerPage) && $this->pageAgentIndexRoute($ownerPage) !== null) {
+        $ownerPage = $this->pageOwningAction($actionName);
+        if ($ownerPage !== null && $this->pageAgentIndexRoute($ownerPage) !== null) {
             $boundDestination = $this->boundPageAgentDestination($signal, $ownerPage);
             if ($boundDestination === null) {
                 Logger::error(

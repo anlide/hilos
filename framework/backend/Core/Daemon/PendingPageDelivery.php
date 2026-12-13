@@ -23,6 +23,9 @@ final class PendingPageDelivery
     /** @var array<string, mixed> Original subscription parameters while recovery remains possible */
     public private(set) array $params;
 
+    /** Shared decision for actions waiting behind this serving attempt. */
+    private ?ActionPageDelivery $actionPageDelivery = null;
+
     /**
      * @param string $acceptKey Browser connection, local or addressed over the mesh
      * @param string $page Requested page
@@ -48,6 +51,18 @@ final class PendingPageDelivery
         public readonly ?PeerPageAdmission $pageAdmission = null,
     ) {
         $this->params = $params;
+    }
+
+    /** @return ActionPageDelivery Same compact decision before and after the request leaves the pending index */
+    public function actionPageDelivery(): ActionPageDelivery
+    {
+        return $this->actionPageDelivery ??= new ActionPageDelivery($this->page, $this->deliveryId);
+    }
+
+    /** @param PendingPageDelivery $original Prior admission of this exact attempt at the same address */
+    public function retainActionPageDelivery(PendingPageDelivery $original): void
+    {
+        $this->actionPageDelivery = $original->actionPageDelivery;
     }
 
     /** Keep only the address needed to return the terminal refusal. */

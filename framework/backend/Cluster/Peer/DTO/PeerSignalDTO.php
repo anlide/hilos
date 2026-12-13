@@ -10,12 +10,14 @@ use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\PageDeliveryRefusal;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PageReturnAdmission;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDelivery;
+use Hilos\Core\Router\SignalSource;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
@@ -65,6 +67,9 @@ final class PeerSignalDTO extends PeerDTO
     /** @var string Peer-only permission for an ordinary browser action's known refusal */
     public const string FIELD_ACTION_REFUSAL_ALLOWED = 'actionRefusalAllowed';
 
+    /** @var string Peer-only token of the ordinary page attempt preceding an action */
+    public const string FIELD_ACTION_PAGE_DELIVERY_ID = 'actionPageDeliveryId';
+
     /**
      * @param string $originNodeId Reported id of the node that resolved and sent the signal
      * @param string $targetNodeId Id of the node the signal is addressed to
@@ -78,6 +83,7 @@ final class PeerSignalDTO extends PeerDTO
      * @param bool $actionRefusalAllowed Original route's permission for a synthetic action refusal
      * @param ?Closure(): bool $windowAdmissionCurrent Local window and authority of a Maintenance request, omitted from the wire
      * @param ?PageReturnAdmission $windowSubscribeReturn Original local return address of that subscription, omitted from the wire
+     * @param ?string $actionPageDeliveryId Ordinary page attempt in flight on the original peer hop
      */
     public function __construct(
         public readonly string $originNodeId,
@@ -92,6 +98,7 @@ final class PeerSignalDTO extends PeerDTO
         public readonly bool $actionRefusalAllowed = false,
         public readonly ?Closure $windowAdmissionCurrent = null,
         public readonly ?PageReturnAdmission $windowSubscribeReturn = null,
+        public readonly ?string $actionPageDeliveryId = null,
     ) {
     }
 
@@ -164,6 +171,7 @@ final class PeerSignalDTO extends PeerDTO
             ...($this->placementRecoveryRelay ? [self::FIELD_PLACEMENT_RECOVERY_RELAY => true] : []),
             ...($this->pageAdmissionId === null ? [] : [self::FIELD_PAGE_ADMISSION_ID => $this->pageAdmissionId]),
             ...($this->actionRefusalAllowed ? [self::FIELD_ACTION_REFUSAL_ALLOWED => true] : []),
+            ...($this->actionPageDeliveryId === null ? [] : [self::FIELD_ACTION_PAGE_DELIVERY_ID => $this->actionPageDeliveryId]),
         ];
     }
 
@@ -227,6 +235,20 @@ final class PeerSignalDTO extends PeerDTO
                 throw new PeerTransportException('Peer signal has invalid page admission metadata');
             }
         }
+        $actionPageDeliveryId = null;
+        if (array_key_exists(self::FIELD_ACTION_PAGE_DELIVERY_ID, $data)) {
+            try {
+                $actionPageDeliveryId = self::requireString($data, self::FIELD_ACTION_PAGE_DELIVERY_ID);
+            } catch (InvalidFormatException $e) {
+                throw new PeerTransportException('Peer signal has invalid action page delivery metadata: ' . $e->getMessage());
+            }
+            if ($actionPageDeliveryId === '' || $pageAdmissionId !== null
+                || $uploadReservation !== null || $placementRecoveryRelay
+                || !$signal->data instanceof WebSocketActionSignalDTO || $signal->signalType->getType() !== SignalTypeConstants::ACTION
+                || $signal->signalSource->getSource() !== SignalSource::WEBSOCKET) {
+                throw new PeerTransportException('Peer signal has invalid action page delivery metadata');
+            }
+        }
         $agentIndex = $data[self::FIELD_AGENT_INDEX] ?? null;
 
         return new static(
@@ -239,6 +261,7 @@ final class PeerSignalDTO extends PeerDTO
             placementRecoveryRelay: $placementRecoveryRelay,
             pageAdmissionId: $pageAdmissionId,
             actionRefusalAllowed: $actionRefusalAllowed,
+            actionPageDeliveryId: $actionPageDeliveryId,
         );
     }
 

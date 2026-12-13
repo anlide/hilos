@@ -116,11 +116,20 @@ final class PendingPageIndex
     /** @var array<string, array<string, SignalHoldIndex>> Deferred effects owned by each original page */
     private array $recoveryScopes = [];
 
+    /** @var array<string, array<string, array{int, string}>> Latest canceled recovery waiting for earlier requests on the page */
+    private array $completionRecoveryEffects = [];
+
     /** @var array<int, SignalHoldIndex> Page effects waiting on freeze boundaries */
     private array $registrationRecoveries = [];
 
     /** @var array<string, SignalHoldIndex> Original stop effects still waiting on a refused return route */
     private array $peerRecoveryEffects = [];
+
+    /** @var array<string, SignalHoldIndex> Exact returns waiting on each agent's placement confirmation */
+    private array $placementRecoveryEffects = [];
+
+    /** @var array<int, int> One waiting return per original selected-address generation */
+    private array $placementEffectsBySource = [];
 
     private ?SignalHoldIndex $unlocatedRecoveryEffects = null;
 
@@ -370,6 +379,11 @@ final class PendingPageIndex
             $bucket->identities->add($entry->id);
             $connection->setPageTail($entry->page, $entry->id);
         } else {
+            $original = $this->get($delivery->acceptKey, $delivery->deliveryId);
+            if ($delivery->pageAdmission !== null && $original?->pageAdmission?->session === $delivery->pageAdmission->session
+                && $original->agentId === $delivery->agentId && $original->nodeId === $delivery->nodeId) {
+                $delivery->retainActionPageDelivery($original);
+            }
             $this->retireRecoveryAddress($this->recoveryAddresses[$entry->sourceId]);
             $this->forgetSource($entry);
             $entry->agentId = $delivery->agentId;
@@ -438,6 +452,22 @@ final class PendingPageIndex
         $id = ($this->connections[$acceptKey] ?? null)?->lastIdentity();
         $entry = $id === null ? null : $this->entries[$id];
         return $entry === null ? null : $this->get($acceptKey, $entry->deliveryId);
+    }
+
+    /**
+     * @param string $acceptKey Original connection
+     * @param string $deliveryId Exact attempt from the source action
+     * @return ?PendingPageDelivery Pending request or its retained ordinary return registration
+     */
+    public function actionPageAttempt(string $acceptKey, string $deliveryId): ?PendingPageDelivery
+    {
+        $pending = $this->get($acceptKey, $deliveryId);
+        if ($pending !== null) {
+            return $pending;
+        }
+        $returned = $this->trackedReturnRegistrations[$acceptKey][1] ?? null;
+
+        return $returned?->deliveryId === $deliveryId && $returned->actionPageDelivery()->returningAgent() !== null ? $returned : null;
     }
 
     /**
@@ -760,6 +790,64 @@ final class PendingPageIndex
     }
 
     /**
+     * @param int $sourceId Original selected-address generation
+     * @param PeerNodeSession $session Live session that delivered the exact control
+     * @param Closure(SignalDispatch): Generator<int, void> $resume Original return to retry on a placement fact
+     */
+    public function deferRecoveryUntilPlacement(int $sourceId, PeerNodeSession $session, Closure $resume): void
+    {
+        $pending = $this->candidate($sourceId);
+        if ($pending === null || isset($this->placementEffectsBySource[$sourceId])) {
+            return;
+        }
+        $batch = $this->placementRecoveryEffects[$pending->agentId] ??= new SignalHoldIndex();
+        $this->placementEffectsBySource[$sourceId] = $this->recordRecoveryEffect(
+            $batch, $pending->acceptKey, $pending->page, $resume, $session, $sourceId, $pending->agentId,
+        );
+    }
+
+    /**
+     * @param string $agentId Agent whose placement evidence changed
+     * @return ?Generator<int, ?Closure(SignalDispatch): Generator<int, void>> Bounded work from the existing recovery queue
+     */
+    public function releasePlacementRecoveryEffects(string $agentId): ?Generator
+    {
+        $batch = $this->placementRecoveryEffects[$agentId] ?? null;
+        if ($batch === null) {
+            return null;
+        }
+        unset($this->placementRecoveryEffects[$agentId]);
+        $this->releaseRecoveryBatch($batch);
+        return $this->releasedRegistrationRecoveries();
+    }
+
+    /** @return ?Generator<int, ?Closure(SignalDispatch): Generator<int, void>> Indexed waits woken by a change of mirror authority */
+    public function releasePlacementMirrorRecoveryEffects(): ?Generator
+    {
+        if ($this->placementRecoveryEffects === []) {
+            return null;
+        }
+        $batches = $this->placementRecoveryEffects;
+        $this->placementRecoveryEffects = [];
+
+        return $this->walkPlacementMirrorRecoveryEffects($batches);
+    }
+
+    /**
+     * @param array<string, SignalHoldIndex> $batches Only waits present when authority changed
+     * @return Generator<int, ?Closure(SignalDispatch): Generator<int, void>> One indexed effect per step
+     */
+    private function walkPlacementMirrorRecoveryEffects(array $batches): Generator
+    {
+        foreach ($batches as $batch) {
+            while (($id = $batch->successor(null)) !== null) {
+                yield $this->takeRecoveryEffect($id)?->resume;
+            }
+            yield null;
+        }
+    }
+
+    /**
      * @param string $acceptKey Original socket
      * @param string $page Original registration
      * @param Closure(SignalDispatch): Generator<int, void> $resume Effect after the exact cancellation
@@ -767,6 +855,38 @@ final class PendingPageIndex
     public function deferSocketRecoveryEffect(string $acceptKey, string $page, Closure $resume): void
     {
         $this->recordRecoveryEffect($this->socketRecoveryEffects ??= new SignalHoldIndex(), $acceptKey, $page, $resume);
+    }
+
+    /**
+     * @param string $acceptKey Original socket
+     * @param string $page Original open page
+     * @param string $scope Opening token for a shared control or exact request token for an individual effect
+     * @param Closure(SignalDispatch): Generator<int, void> $resume Control owed once the earlier requests settle
+     * @param ?PeerNodeSession $session Session owning an individual effect
+     */
+    public function deferRecoveryUntilCompletion(
+        string $acceptKey, string $page, string $scope, Closure $resume, ?PeerNodeSession $session,
+    ): void {
+        $existing = $this->completionRecoveryEffects[$acceptKey][$page] ?? null;
+        if ($existing !== null) {
+            if ($existing[1] === $scope) {
+                return;
+            }
+            $this->takeRecoveryEffect($existing[0]);
+        }
+        $id = $this->recordRecoveryEffect(new SignalHoldIndex(), $acceptKey, $page, $resume, $session);
+        $this->completionRecoveryEffects[$acceptKey][$page] = [$id, $scope];
+    }
+
+    /**
+     * @param string $acceptKey Socket whose earlier request just ended
+     * @param string $page Page of the ended request
+     * @return ?Closure(SignalDispatch): Generator<int, void> Recovery now eligible for another admission check
+     */
+    public function takeCompletionRecovery(string $acceptKey, string $page): ?Closure
+    {
+        $waiting = $this->completionRecoveryEffects[$acceptKey][$page] ?? null;
+        return $waiting === null ? null : $this->takeRecoveryEffect($waiting[0])?->resume;
     }
 
     /** Makes the effects from a previous socket refusal eligible on the next recovery fact. */
@@ -790,14 +910,19 @@ final class PendingPageIndex
      * @param string $page Original open page
      * @param Closure(SignalDispatch): Generator<int, void> $recover Work still owed by the original fact
      * @param ?PeerNodeSession $trackedSession Original session whose end also retires this phase
+     * @param ?int $placementSourceId Pending address waiting for a successor's start
+     * @param ?string $placementAgentId Agent whose placement change releases the effect
      * @return int Exact parked effect identity
      */
     private function recordRecoveryEffect(
         SignalHoldIndex $batch, string $acceptKey, string $page, Closure $recover, ?PeerNodeSession $trackedSession = null,
+        ?int $placementSourceId = null, ?string $placementAgentId = null,
     ): int {
         $id = ++$this->recoveryEffectSequence;
         $scope = $this->recoveryScopes[$acceptKey][$page] ??= new SignalHoldIndex();
-        $this->recoveryEffects[$id] = new PendingPageRecoveryEffect($acceptKey, $page, $scope, $batch, $recover);
+        $this->recoveryEffects[$id] = new PendingPageRecoveryEffect(
+            $acceptKey, $page, $scope, $batch, $recover, $placementSourceId, $placementAgentId,
+        );
         $batch->add($id);
         $scope->add($id);
         if ($trackedSession !== null) {
@@ -847,6 +972,12 @@ final class PendingPageIndex
         if (($this->syntheticRecoveryEffects[$effect->acceptKey] ?? null) === $id) {
             unset($this->syntheticRecoveryEffects[$effect->acceptKey]);
         }
+        if (($this->completionRecoveryEffects[$effect->acceptKey][$effect->page][0] ?? null) === $id) {
+            unset($this->completionRecoveryEffects[$effect->acceptKey][$effect->page]);
+            if ($this->completionRecoveryEffects[$effect->acceptKey] === []) {
+                unset($this->completionRecoveryEffects[$effect->acceptKey]);
+            }
+        }
         $session = $this->trackedEffectSessions[$id] ?? null;
         if ($session !== null) {
             unset($this->trackedEffectSessions[$id]);
@@ -857,6 +988,12 @@ final class PendingPageIndex
             }
         }
         $effect->batch->remove($id);
+        if ($effect->placementSourceId !== null) {
+            unset($this->placementEffectsBySource[$effect->placementSourceId]);
+            if (($this->placementRecoveryEffects[$effect->placementAgentId] ?? null) === $effect->batch && $effect->batch->isEmpty()) {
+                unset($this->placementRecoveryEffects[$effect->placementAgentId]);
+            }
+        }
         $effect->scope->remove($id);
         if ($effect->scope->isEmpty() && ($this->recoveryScopes[$effect->acceptKey][$effect->page] ?? null) === $effect->scope) {
             unset($this->recoveryScopes[$effect->acceptKey][$effect->page]);
@@ -1174,6 +1311,10 @@ final class PendingPageIndex
         $maintenance = $this->maintenanceSubscribes[$entry->acceptKey] ?? null;
         if ($maintenance !== null && $maintenance[0] === $entry->sourceId) {
             $maintenance[1]->cancel();
+        }
+        $placementEffect = $this->placementEffectsBySource[$entry->sourceId] ?? null;
+        if ($placementEffect !== null) {
+            $this->takeRecoveryEffect($placementEffect);
         }
         unset($this->sources[$entry->sourceId], $this->nodeRefusals[$entry->sourceId], $this->pageOutcomes[$entry->sourceId]);
         $session = $this->trackedReturnSessions[$entry->sourceId] ?? null;

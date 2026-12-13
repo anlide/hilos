@@ -18,6 +18,7 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -138,6 +139,57 @@ final class PeerSignalDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerSignalDTO::fromArray($frame->toArray() + ['actionRefusalAllowed' => $value]);
+    }
+
+    public function testActionPageDeliveryIsOptionalAndStaysOnThePeerEnvelope(): void
+    {
+        $frame = $this->browserActionFrame();
+        $wire = $frame->toArray();
+        self::assertSame($wire, PeerDTO::fromWire($frame->toJson())->toArray());
+        self::assertArrayNotHasKey('actionPageDeliveryId', $wire);
+
+        $bound = new PeerSignalDTO('node-A', 'node-B', 'project_agent', null, $frame->signal, actionPageDeliveryId: 'browser-key:1');
+        $parsed = PeerDTO::fromWire($bound->toJson());
+
+        self::assertInstanceOf(PeerSignalDTO::class, $parsed);
+        self::assertSame('browser-key:1', $parsed->actionPageDeliveryId);
+        self::assertSame($wire + ['actionPageDeliveryId' => 'browser-key:1'], $parsed->toArray());
+    }
+
+    #[TestWith([null])]
+    #[TestWith([''])]
+    #[TestWith([1])]
+    #[TestWith(['browser-key:1', 'agent signal'])]
+    #[TestWith(['browser-key:1', 'recovery relay'])]
+    #[TestWith(['browser-key:1', 'page admission'])]
+    #[TestWith(['browser-key:1', 'upload reservation'])]
+    public function testRejectsMisfilledActionPageDelivery(mixed $value, ?string $frameType = null): void
+    {
+        $frame = match ($frameType) {
+            'agent signal' => new PeerSignalDTO('node-A', 'node-B', 'chat_agent', '42', $this->signal()),
+            'page admission' => new PeerSignalDTO('node-A', 'node-B', 'project_agent', null, new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE), new SignalName('products'),
+                new WebSocketPageSubscribeSignalDTO('browser-key', 'products', deliveryId: 'browser-key:1'),
+            ), pageAdmissionId: 'opening-1'),
+            default => $this->browserActionFrame($frameType === 'recovery relay'),
+        };
+        $fields = $frame->toArray() + ['actionPageDeliveryId' => $value];
+        if ($frameType === 'upload reservation') {
+            $fields['uploadReservation'] = new UploadMemoryReservationData('window-1', 'portion-1', 17)->toArray();
+        }
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage('Peer signal has invalid action page delivery metadata');
+
+        PeerSignalDTO::fromArray($fields);
+    }
+
+    private function browserActionFrame(bool $relay = false): PeerSignalDTO
+    {
+        $action = new WebSocketActionSignalDTO('browser-key', 'project_action', []);
+        $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::ACTION),
+            new SignalName($action->action), $action);
+
+        return new PeerSignalDTO('node-A', 'node-B', 'project_agent', null, $signal, placementRecoveryRelay: $relay);
     }
 
     public function testPlacementRecoveryRelayIsOptionalAndRoundTripsOnlyWhenTrue(): void

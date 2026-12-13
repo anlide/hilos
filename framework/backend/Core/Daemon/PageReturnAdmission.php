@@ -6,6 +6,7 @@ namespace Hilos\Core\Daemon;
 
 use Closure;
 use Hilos\Cluster\Peer\PeerPageAdmission;
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Socket\Client\WebSocketClient;
 use WeakReference;
@@ -35,8 +36,9 @@ final class PageReturnAdmission
      * @param array<string, mixed> $params Original request parameters
      * @param PageConnectionIdentity $identity Connection identity observed when the effect was addressed
      * @param WeakReference<WebSocketClient> $socket Physical connection from that opening
-     * @param Closure(): bool $current Original serving registration and certified identity
+     * @param Closure(bool=, bool=): bool $current Original address checked under the requested placement evidence
      * @param ?RtRowFreshness $freshness Local witness of continuous RT confirmation, when there is a source row
+     * @param ?PlacementId $placementOrder Placement that confirmed the original remote worker
      */
     public function __construct(
         public readonly PeerPageAdmission $peer,
@@ -48,6 +50,7 @@ final class PageReturnAdmission
         private readonly WeakReference $socket,
         public readonly Closure $current,
         private readonly ?RtRowFreshness $freshness,
+        public readonly ?PlacementId $placementOrder = null,
     ) {
     }
 
@@ -60,6 +63,18 @@ final class PageReturnAdmission
         $socket = $this->socket->get();
         return $socket?->acceptKey === $acceptKey && $this->identity->browser?->pending !== true
             && ($this->freshness?->isCurrent() ?? true) && $this->identity === $socket->pageConnectionIdentity();
+    }
+
+    /**
+     * @param bool $pendingOrdinary Whether the return belongs to an unfinished ordinary request
+     * @param bool $openingOnly Whether placement was already established separately and only the opening must be checked
+     * @return bool Whether the original socket address has the requested placement evidence
+     */
+    public function admitsRecovery(bool $pendingOrdinary, bool $openingOnly = false): bool
+    {
+        $socket = $this->socket->get();
+        return $this->deliveryId !== null && $socket !== null && $socket->pageReturnAdmission($this->deliveryId) === $this
+            && ($this->current)($pendingOrdinary, $openingOnly);
     }
 
     /** @return bool Whether the socket still stores this exact return address */

@@ -176,6 +176,7 @@ use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
+use Hilos\Socket\WebSocket\Delivery\PageOpeningRecoveryBasis;
 use Hilos\Files\Upload\UploadMemoryTestDoor;
 use Hilos\Files\Upload\UploadMemoryTestDelivery;
 use Hilos\Files\Upload\DTO\UploadMemoryTestRequest;
@@ -415,6 +416,8 @@ abstract class DaemonManager extends BaseManager implements
     DbSyncSink,
     ClientSignalSink
 {
+    use TerminalPageRecoveryTrait;
+
     /** Explicit opt-in to a project's atomic updateSubscriptions() override during retained dispatch. */
     protected const bool USE_SUBSCRIPTION_CALLBACK = false;
 
@@ -438,9 +441,6 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var string Refusal an operator is answered with when nothing placed the agent owning the command: command */
     private const string COMMAND_UNPLACED_MESSAGE = 'No node of this cluster runs the agent that answers %s';
-
-    /** Browser text for an action whose delivery was refused before handoff. */
-    private const string ACTION_UNDELIVERED_REASON = 'Сейчас это действие недоступно, попробуйте позже';
 
     /** @var string Refusal an operator is answered with when the peer transport refuses the command */
     private const string COMMAND_NODE_UNREACHABLE_MESSAGE = 'The node running the agent for %s is unreachable';
@@ -1292,10 +1292,17 @@ abstract class DaemonManager extends BaseManager implements
         if ($protectedMode instanceof ClusterProtectedMode) {
             $protectedMode->onWindowInitiatorPlacementChanged($agentId);
         }
+        $pages = $this->pendingPageIndex();
+        $recoveries = $agentId === null
+            ? $pages->releasePlacementMirrorRecoveryEffects() : $pages->releasePlacementRecoveryEffects($agentId);
+        if ($recoveries !== null) {
+            $this->queueSignalEffectInDispatch(fn (SignalDispatch $dispatch): Generator =>
+                $this->walkReleasedPageRecoveries($dispatch, $recoveries), null, defer: true);
+        }
         if ($agentId === null) {
             $this->noteSlaveSyncAuthorityChanged();
         } else {
-            $this->recoverRefusedPageHandoffs($this->pendingPageIndex()->handoffCandidates($agentId));
+            $this->recoverRefusedPageHandoffs($pages->handoffCandidates($agentId));
         }
     }
 
@@ -5165,9 +5172,9 @@ abstract class DaemonManager extends BaseManager implements
         if ($dispatch->placementRecoveryRelay
             && (($signalType === SignalTypeConstants::PAGE_SUBSCRIBE && $request instanceof WebSocketPageSubscribeSignalDTO)
                 || ($signalType === SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION && $request instanceof WebSocketPageUpdateSubscriptionSignalDTO))
-            && $request->deliveryId !== null) {
+            && $request->deliveryId !== null && PageDeliveryRefusal::forSignal($signal)?->identity === null) {
             // The socket's leave can already have reached this node. Only its owner can tell
-            // whether this relayed token still describes the page the browser wants.
+            // whether an ordinary relayed token still describes the page the browser wants.
             $this->dispatchSourceWork(fn (SignalDispatch $effect): Generator => $this->returnRelayedPageDelivery(
                 $effect, $request->acceptKey, $request->page ?? $signalName, $request->params, $request->deliveryId,
             ), $dispatch);
@@ -7069,6 +7076,7 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         if ($this->refusePageInstanceMove($signal)) {
+            $this->finishPageUpdatePreparation($dispatch, $signal, accepted: false);
             return SignalDispatchPhase::Terminal;
         }
 
@@ -7448,7 +7456,9 @@ abstract class DaemonManager extends BaseManager implements
                 Logger::error('Accept key is missing in WebSocket destination');
                 return;
             }
-            yield from $this->clientFrameDelivery($dispatch, $server, $dispatch->frame,
+            $message = ActionRequestSource::isUndeliveredRefusal($signal, $destination->acceptKey)
+                ? $dispatch->frame->withSubscriptionIndependentRefusal() : $dispatch->frame;
+            yield from $this->clientFrameDelivery($dispatch, $server, $message,
                 acceptKey: $destination->acceptKey, subscriptionDestination: $destination);
         } elseif ($destination instanceof AllClientsDestination) {
             yield from $this->clientFrameDelivery($dispatch, $server, $dispatch->frame,
@@ -12522,6 +12532,7 @@ abstract class DaemonManager extends BaseManager implements
         $this->queueSignalEffectInDispatch(function () use ($pages, $session, $synthetic): Generator {
             yield from $synthetic ?? [];
             yield from $pages->retireTrackedPageReturns($session, $this->settlePendingPageDelivery(...));
+            yield from $this->agentSignalHolds()->retireActionSession($session);
         }, null, defer: true);
     }
 
@@ -12627,18 +12638,19 @@ abstract class DaemonManager extends BaseManager implements
             $requestId = $pageRecoveryDeliveryId ?? $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
             $admission = $client->pageReturnAdmission(is_string($requestId) ? $requestId : null, $pageAdmissionId);
             if ($pageAdmissionId !== null) {
-                if ($admission?->peer->id !== $pageAdmissionId || $admission->peer->session !== $sender
-                    || !($admission->current)() || !$admission->matchesIdentity($acceptKey)) {
+                if ($admission?->peer->id !== $pageAdmissionId || $admission->peer->session !== $sender) {
                     return;
                 }
-                if ($target->data instanceof PageResubscribeSignalData && $admission->deliveryId !== null) {
+                if ($target->data instanceof PageResubscribeSignalData && $admission->deliveryId !== null
+                    && $target->targetAcceptKey === $acceptKey) {
                     $this->acceptTerminalPageRecovery(
                         $dispatch, $client, $target->data->page, $target->data->params, $admission->deliveryId,
-                        $admission, $pageRecoveryDeliveryId !== null,
+                        $admission, $pageRecoveryDeliveryId !== null, addressedPlacementReturn: $pageRecoveryDeliveryId !== null,
                     );
                     return;
                 }
-                if (!$target->data instanceof PageSubscriptionErrorSignalData || $target->data->page !== $admission->page) {
+                if (!$target->data instanceof PageSubscriptionErrorSignalData || $target->data->page !== $admission->page
+                    || !($admission->current)() || !$admission->matchesIdentity($acceptKey)) {
                     return;
                 }
                 if (!$admission->refusalReceived) {
@@ -12658,6 +12670,13 @@ abstract class DaemonManager extends BaseManager implements
             } elseif ($target->data instanceof PageSubscriptionErrorSignalData && ($admission !== null
                 || in_array($target->data->errorCode, [self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE, self::SUBSCRIPTION_NODE_UNREACHABLE_CODE], true))) {
                 return;
+            } elseif ($sender !== null && $sender->session->endReason() === null
+                && ActionRequestSource::isUndeliveredRefusal($signal, $acceptKey)) {
+                $frame = $this->prepareSignalFrame($signal);
+                if ($frame !== null) {
+                    $this->sendToClient($dispatch, $webSocketServer, $acceptKey, $frame->withSubscriptionIndependentRefusal());
+                }
+                return;
             }
         }
         if ($pageRecoveryDeliveryId !== null) {
@@ -12666,7 +12685,10 @@ abstract class DaemonManager extends BaseManager implements
                 && $target->data instanceof PageResubscribeSignalData) {
                 $client = $this->deliveryClient($dispatch, $acceptKey);
                 if ($client !== null) {
-                    $this->acceptTerminalPageRecovery($dispatch, $client, $target->data->page, $target->data->params, $pageRecoveryDeliveryId);
+                    $this->acceptTerminalPageRecovery(
+                        $dispatch, $client, $target->data->page, $target->data->params, $pageRecoveryDeliveryId,
+                        relayedOrdinary: $sender === null,
+                    );
                 }
             }
             return;
@@ -13929,6 +13951,114 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param SignalDispatch $dispatch Current action at its first admission or on release
+     * @param SignalDTO $signal Original application command
+     * @param AgentAddressedDestination $destination Selected worker or peer address
+     * @param string $agentId Exact agent address of this delivery
+     * @return ?AgentDeliveryOutcome Terminal settlement when this action cannot be admitted
+     * @throws InvalidArgumentException When a correlated refusal or exact page return cannot be named
+     * @throws Throwable When the original page recovery fails to settle
+     */
+    private function pageActionAdmissionOutcome(
+        SignalDispatch $dispatch, SignalDTO $signal, AgentAddressedDestination $destination, string $agentId,
+    ): ?AgentDeliveryOutcome {
+        $source = $signal->signalSource;
+        $action = $signal->data;
+        if (!$source instanceof ActionRequestSource || !$action instanceof WebSocketActionSignalDTO) {
+            return null;
+        }
+        if ($source instanceof PeerActionRequestSource) {
+            if ($source->pageDelivery === null && $source->actionPageDeliveryId !== null && $source->pageSession !== null
+                && $source->pageSession->session->endReason() === null) {
+                $attempt = $this->pendingPageIndex()->actionPageAttempt($action->acceptKey, $source->actionPageDeliveryId);
+                $source->bindMatchingPage($attempt, $action, $agentId);
+            }
+        } elseif ($source->pageDelivery !== null && !$destination instanceof UnknownAgentDestination) {
+            $delivery = $source->pageDelivery;
+            if ($delivery->opening !== null) {
+                $this->returnPageBeforeAction($dispatch, $action, $delivery->opening, $destination, $agentId);
+            }
+            $this->returnPageBeforeAction($dispatch, $action, $delivery, $destination, $agentId);
+        }
+
+        return $this->settleReturnedPageAction($signal, $agentId);
+    }
+
+    /**
+     * @internal A returned action is terminal even when the FIFO cannot yet select a replacement.
+     *
+     * @param SignalDTO $signal Original action envelope
+     * @param string $agentId Address of this particular destination
+     * @return ?AgentDeliveryOutcome Terminal settlement when this action's page attempt has returned
+     * @throws InvalidArgumentException When a correlated refusal cannot be named
+     */
+    public function settleReturnedPageAction(SignalDTO $signal, string $agentId): ?AgentDeliveryOutcome
+    {
+        $source = $signal->signalSource;
+        if (!$source instanceof ActionRequestSource) {
+            return null;
+        }
+        if ($source instanceof PeerActionRequestSource && $source->pageSession?->session->endReason() !== null
+            && ($source->pageDelivery !== null || $source->actionPageDeliveryId !== null)) {
+            return AgentDeliveryOutcome::Delivered;
+        }
+        $returningAgent = $source->pageDelivery?->returningAgent();
+        if ($returningAgent === null || ($returningAgent !== $agentId
+            && ($source instanceof PeerActionRequestSource || !$source->refusalAllowed))) {
+            return null;
+        }
+        // A single-route action still belongs to the old opening if routing now names another instance.
+        $this->prepareUndeliveredAction($signal)?->__invoke();
+
+        return AgentDeliveryOutcome::Delivered;
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Dispatch owning the original browser lookup
+     * @param WebSocketActionSignalDTO $action Action whose parsed opening is still pending
+     * @param ActionPageDelivery $delivery Token retained from frame parsing
+     * @param AgentAddressedDestination $destination Newly selected worker or peer
+     * @param string $agentId Exact agent being addressed
+     * @throws InvalidArgumentException When the exact page return cannot be named
+     * @throws Throwable When the exact page recovery fails to settle
+     */
+    private function returnPageBeforeAction(
+        SignalDispatch $dispatch, WebSocketActionSignalDTO $action, ActionPageDelivery $delivery,
+        AgentAddressedDestination $destination, string $agentId,
+    ): void {
+        if ($delivery->returningAgent() !== null || ($placement = self::pageHandoffPlacement($destination->agentType)) === null) {
+            return;
+        }
+        $client = $this->deliveryClient($dispatch, $action->acceptKey);
+        $admission = $client?->pageReturnAdmission($delivery->deliveryId);
+        $pending = $this->pendingPageIndex()->get($action->acceptKey, $delivery->deliveryId);
+        if ($admission?->placementOrder === null || $pending?->handoff !== false || $pending->nodeId === null
+            || $pending->agentId !== $agentId || $pending->page !== $delivery->page || $admission->agentId !== $agentId
+            || $pending->nodeId !== $admission->peer->session->nodeId
+            || !$delivery->wasSentTo($admission->peer->session, $agentId)
+            || !$client->isDeliveryPending($delivery->page, $delivery->deliveryId)) {
+            return;
+        }
+        $replacement = $destination instanceof RemoteAgentDestination
+            ? $placement->confirmedWorkerOrder($agentId, $destination->nodeId)
+            : $placement->confirmedLocalWorkerOrder($agentId);
+        $opening = $client->pageOpeningRecovery($delivery->page);
+        $afterOpeningControl = $opening?->started && $opening->openingReturned && $client->pageOpeningId($delivery->page) === null;
+        if ($replacement !== null && $admission->placementOrder->precedes($replacement)
+            && $placement->hasConfirmedWorkerReplacement($agentId, $pending->nodeId, $admission->placementOrder)
+            && $admission->admitsRecovery(true, openingOnly: $afterOpeningControl)) {
+            try {
+                $this->acceptTerminalPageRecovery(
+                    $dispatch, $client, $delivery->page, $admission->params, $delivery->deliveryId, $admission,
+                    afterOpeningControl: $afterOpeningControl,
+                );
+            } catch (InvalidStateException $failure) {
+                Logger::error('Exact page recovery failed with ' . $failure::class);
+            }
+        }
+    }
+
+    /**
      * Keeps the correlation for a delivery refusal without retaining the action body.
      * Upload actions have their own delivery failure owner.
      *
@@ -13969,7 +14099,7 @@ abstract class DaemonManager extends BaseManager implements
         $type = new SignalType(SignalTypeConstants::WS_USER);
         $name = new SignalName(SignalConstants::ACTION_ERROR);
         $data = new WebSocketSignalData(
-            new PageActionErrorSignalData($action, self::ACTION_UNDELIVERED_REASON, $requestId),
+            new PageActionErrorSignalData($action, ActionRequestSource::UNDELIVERED_REASON, $requestId),
             targetAcceptKey: $acceptKey,
         );
         if ($origin !== null) {
@@ -15305,16 +15435,24 @@ abstract class DaemonManager extends BaseManager implements
         $placement = Hilos::$cluster?->placement();
         $order = $placement?->confirmedWorkerOrder($agentId, $destination->nodeId);
         $socket = WeakReference::create($client);
-        $current = static function () use (
+        $current = static function (bool $pendingOrdinary = false, bool $openingOnly = false) use (
             $acceptKey, $page, $opening, $registration, $identity, $socket, $session, $placement, $agentId, $order,
         ): bool {
             $client = $socket->get();
             $live = Hilos::$sr?->pageSubscription($acceptKey);
-            return $client?->getSocket() !== null && !$client->shouldClose() && $client->isCurrentPageSubscription($page, $opening)
-                && $live !== null && $registration->isSamePageReturnRegistration($live) && $live->admitsPageAnswer($acceptKey)
-                && $session->session->endReason() === null
-                && ($order === null || $order->equals($placement?->confirmedWorkerOrder($agentId, $session->nodeId)))
-                && $client->hasCurrentPageDeliveryIdentity($identity);
+            if ($client?->getSocket() === null || $client->shouldClose()
+                || !($openingOnly ? $client->ownsPageRecoveryOpening($page, $opening) : $client->isCurrentPageSubscription($page, $opening))
+                || $live === null || !$registration->isSamePageReturnRegistration($live) || !$live->admitsPageAnswer($acceptKey)
+                || $session->session->endReason() !== null || !$client->hasCurrentPageDeliveryIdentity($identity)) {
+                return false;
+            }
+            if ($openingOnly) {
+                return $pendingOrdinary && ($order === null || Hilos::$cluster?->placement() === $placement);
+            }
+
+            return $order === null || $order->equals($placement?->confirmedWorkerOrder($agentId, $session->nodeId))
+                || ($pendingOrdinary && Hilos::$cluster?->placement() === $placement
+                    && $placement?->hasConfirmedWorkerReplacement($agentId, $session->nodeId, $order) === true);
         };
         $admission = new PageReturnAdmission(
             new PeerPageAdmission(RandomHelper::secureHex(PageReturnAdmission::ID_BYTES), $session),
@@ -15322,6 +15460,7 @@ abstract class DaemonManager extends BaseManager implements
             $identity === null ? null : RtStaleness::retainFreshness(
                 $identity->collectionKey, $acceptKey, $this->agentManagerDaemon->rtReplicaOriginMap(),
             ),
+            placementOrder: $order,
         );
         $client->rememberPageReturnAdmission($admission);
 
@@ -15435,6 +15574,9 @@ abstract class DaemonManager extends BaseManager implements
             if ($pending?->page === $target->data->page) {
                 $this->pendingPageIndex()->remove($pending->acceptKey, $pending->deliveryId);
             }
+            if ($localSocketSettled) {
+                $this->wakeCanceledPageRecovery($dispatch, $target->targetAcceptKey, $target->data->page);
+            }
         } elseif (($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::PROBE
             && $signal->signalName->getName() === SignalTypeConstants::PAGE_ACCESS_REASSESS
             && $signal->signalSource->getSource() === SignalSource::AGENT && $target->data instanceof WebSocketPageSubscribeSignalDTO
@@ -15453,162 +15595,6 @@ abstract class DaemonManager extends BaseManager implements
             && $target->data instanceof PageResubscribeSignalData && !isset($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])
             && !$this->isStalePageRecovery($dispatch, $signal)) {
             $this->cancelPendingPageDeliveries($dispatch, $target->targetAcceptKey, $target->data->page);
-        }
-    }
-
-    /**
-     * The socket's admission remains current after completion removes a newer token. Check it
-     * at the effect, with no yield between the verdict, exact cancellation and browser send.
-     *
-     * @param SignalDispatch $dispatch Original recovery lifetime
-     * @param WebSocketClient $client Live socket holding the exact attempt
-     * @param string $page Original request page
-     * @param array<string, mixed> $params Original request params
-     * @param string $deliveryId Socket token that the serving master is recovering
-     * @param ?PageReturnAdmission $admission Proven return to the original opening
-     * @param bool $requiresRequest Whether the frame explicitly requires its original request to be pending
-     * @throws InvalidFormatException When the recovery parameters are malformed
-     * @throws InvalidArgumentException When the recovery signal cannot be named
-     * @throws Throwable When the exact abandoned hold fails to dispose
-     */
-    private function acceptTerminalPageRecovery(
-        SignalDispatch $dispatch, WebSocketClient $client, string $page, array $params, string $deliveryId,
-        ?PageReturnAdmission $admission = null, bool $requiresRequest = true,
-    ): void {
-        $request = $client->pendingPageDeliveryRequest($page, $deliveryId);
-        if ($admission !== null && ($admission->page !== $page || !($admission->current)()
-            || !$admission->matchesIdentity($client->acceptKey) || $client->pageReturnAdmission($deliveryId) !== $admission)) {
-            return;
-        }
-        if ($request !== null ? !self::samePageParams($request->params, $params)
-            : ($requiresRequest || $admission === null || !$client->isLatestPageDelivery($deliveryId)
-                || !self::samePageParams($admission->params, $params))) {
-            return;
-        }
-        $acceptKey = $client->acceptKey;
-        $pages = $this->pendingPageIndex();
-        $pending = $pages->get($acceptKey, $deliveryId);
-        $sourceId = $pending === null ? null : $pages->sourceId($pending);
-        $boundary = $sourceId === null ? null : $pages->blockingNodeAddress($pending->nodeId, $sourceId);
-        if ($boundary !== null) {
-            $socket = WeakReference::create($client);
-            $pages->deferRecoveryEffect($boundary, $acceptKey, $page,
-                function (SignalDispatch $retry) use (
-                    $pages, $sourceId, $acceptKey, $socket, $page, $params, $deliveryId, $admission, $requiresRequest,
-                ): Generator {
-                    yield from $this->resolveSignalEffectClient($retry, $acceptKey);
-                    $client = $this->deliveryClient($retry, $acceptKey);
-                    if (($pages->candidate($sourceId) !== null || (!$requiresRequest && $admission !== null))
-                        && $client !== null && $client === $socket->get()) {
-                        $this->acceptTerminalPageRecovery($retry, $client, $page, $params, $deliveryId, $admission, $requiresRequest);
-                    }
-                });
-            return;
-        }
-        $router = Hilos::$sr;
-        $registration = $router?->pageSubscription($acceptKey);
-        $original = $registration?->page === $page ? new PageSubscriptionContext($router, $acceptKey, $registration) : null;
-        $current = $admission === null ? ($original === null ? null : $this->pageRegistrationRecoveryGuard($original, $client))
-            : static fn (): bool => ($admission->current)() && $admission->matchesIdentity($acceptKey);
-        $recover = $client->isLatestPageDelivery($deliveryId);
-        if ($request !== null) {
-            $client->cancelDelivery($page, $deliveryId);
-        }
-        if ($pending?->page === $page && $sourceId !== null && $pages->candidate($sourceId) === $pending) {
-            $this->settlePendingPageDelivery($pending);
-        }
-        if (!$recover) {
-            return;
-        }
-        if (!$pages->hasPage($acceptKey, $page) && !$client->hasPendingDeliveries($page)) {
-            $this->cancelPendingPageDeliveries($dispatch, $acceptKey, $page);
-        }
-        try {
-            $this->sendCanceledPageRecovery($client, $page, $original?->currentRecoveryRegistration()?->params ?? $params, $deliveryId);
-        } catch (InvalidFormatException) {
-            $socket = WeakReference::create($client);
-            $resume = fn (SignalDispatch $retry): Generator => $this->resumeCanceledPageRecovery(
-                $retry, $socket, $acceptKey, $page, $params, $deliveryId, $sourceId, $pending?->nodeId, $original, $current,
-            );
-            $this->queueSignalEffectInDispatch($resume, $dispatch, defer: true);
-        }
-    }
-
-    /**
-     * @param SignalDispatch $dispatch Fact waking the original effect
-     * @param WeakReference<WebSocketClient> $socket Original physical connection
-     * @param string $acceptKey Socket address
-     * @param string $page Original request page
-     * @param array<string, mixed> $params Original request params
-     * @param string $deliveryId Exact request removed by the partial cancellation
-     * @param ?int $sourceId Original selected address
-     * @param ?string $nodeId Node of the original selected address
-     * @param ?PageSubscriptionContext $original Registration at cancellation
-     * @param ?Closure(): bool $current Admission of that original registration
-     * @return Generator<int, void> Bounded exact-socket lookup and control
-     * @throws InvalidFormatException When the recovery parameters are malformed
-     * @throws InvalidArgumentException When the recovery signal cannot be named
-     * @throws InvalidStateException When the matched socket cannot accept application frames before its handshake
-     */
-    private function resumeCanceledPageRecovery(
-        SignalDispatch $dispatch,
-        WeakReference $socket,
-        string $acceptKey,
-        string $page,
-        array $params,
-        string $deliveryId,
-        ?int $sourceId,
-        ?string $nodeId,
-        ?PageSubscriptionContext $original,
-        ?Closure $current,
-    ): Generator {
-        yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
-        $client = $this->deliveryClient($dispatch, $acceptKey);
-        if ($client === null || $client !== $socket->get() || !$client->isLatestPageDelivery($deliveryId)
-            || ($current !== null && !$current())) {
-            return;
-        }
-        $pages = $this->pendingPageIndex();
-        if ($pages->get($acceptKey, $deliveryId) !== null || $client->isDeliveryPending($page, $deliveryId)) {
-            return;
-        }
-        $resume = fn (SignalDispatch $retry): Generator => $this->resumeCanceledPageRecovery(
-            $retry, $socket, $acceptKey, $page, $params, $deliveryId, $sourceId, $nodeId, $original, $current,
-        );
-        $boundary = $sourceId === null ? null : $pages->blockingNodeAddress($nodeId, $sourceId);
-        if ($boundary !== null) {
-            $pages->deferRecoveryEffect($boundary, $acceptKey, $page, $resume);
-            return;
-        }
-        try {
-            $this->sendCanceledPageRecovery($client, $page, $original?->currentRecoveryRegistration()?->params ?? $params, $deliveryId);
-        } catch (InvalidFormatException $failure) {
-            Logger::error("Failed to prepare recovery for acceptKey {$acceptKey}: " . $failure->getMessage());
-            $this->queueSignalEffectInDispatch($resume, $dispatch, defer: true);
-        }
-    }
-
-    /**
-     * @param WebSocketClient $client Socket of the canceled request
-     * @param string $page Original request page
-     * @param array<string, mixed> $params Full route when the registration is known
-     * @param string $deliveryId Original authority for the control
-     * @throws InvalidFormatException When the recovery parameters are malformed
-     * @throws InvalidArgumentException When the recovery signal cannot be named
-     * @throws InvalidStateException When the matched socket cannot accept application frames before its handshake
-     */
-    private function sendCanceledPageRecovery(
-        WebSocketClient $client, string $page, array $params, string $deliveryId,
-    ): void {
-        $acceptKey = $client->acceptKey;
-        if (!$client->isLatestPageDelivery($deliveryId) || $this->pendingPageIndex()->hasPage($acceptKey, $page)
-            || $client->hasPendingDeliveries($page)) {
-            return;
-        }
-
-        $message = $this->prepareSignalFrame(self::terminalPageRecoverySignal($acceptKey, $page, $params));
-        if ($message !== null) {
-            $client->sendPageRecovery($page, $deliveryId, $message);
         }
     }
 
@@ -16047,23 +16033,41 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * @param PendingPageIndex $pages Original ledger of the unstarted return
      * @param int $sourceId Exact selected address of the lost page attempt
+     * @param bool $beforePageActions Whether this return precedes refusals of actions in the same placement FIFO
      * @throws InvalidFormatException When the original recovery parameters are malformed
      * @throws InvalidArgumentException When the recovery signal cannot be named
      */
-    private function queueOrdinaryPageRecoveryReturn(PendingPageIndex $pages, int $sourceId): void
+    private function queueOrdinaryPageRecoveryReturn(PendingPageIndex $pages, int $sourceId, bool $beforePageActions = false): void
     {
         $pending = $pages->candidate($sourceId);
         if ($pending === null) {
             return;
         }
+        if ($beforePageActions) {
+            $pending->actionPageDelivery()->markReturned($pending->agentId);
+        }
         $source = new PendingPageRecoverySource($pages, $sourceId, $this->settlePendingPageDelivery(...),
-            function () use ($pages, $sourceId): Generator {
+            function () use ($pages, $sourceId, $beforePageActions): Generator {
                 yield;
-                $this->queueOrdinaryPageRecoveryReturn($pages, $sourceId);
+                $this->queueOrdinaryPageRecoveryReturn($pages, $sourceId, $beforePageActions);
             });
-        Hilos::$sr->queueSignalEnvelope(self::terminalPageRecoverySignal(
-            $pending->acceptKey, $pending->page, $pending->params, $pending->deliveryId, $source,
-        ));
+        $acceptKey = $pending->acceptKey;
+        $addressedPlacement = $beforePageActions && $pending->pageAdmission !== null;
+        $signal = self::terminalPageRecoverySignal(
+            $acceptKey, $pending->page, $pending->params, $addressedPlacement ? null : $pending->deliveryId, $source,
+        );
+        if (!$beforePageActions) {
+            Hilos::$sr->queueSignalEnvelope($signal);
+            return;
+        }
+
+        // The socket cancels the incomplete packet when it sees this control.
+        // Put it on the same effect queue as the action refusals that must follow it.
+        $deliveryId = $addressedPlacement ? $pending->deliveryId : null;
+        $this->queueSignalEffectInDispatch(function () use ($acceptKey, $signal, $source, $deliveryId): Generator {
+            yield from $this->signalDispatcher()->terminalPageRecoveryDelivery($this->findPeerServer(), $signal, $acceptKey, $deliveryId);
+            $source->finishDispatch();
+        }, null, workerLifecycle: true, defer: true);
     }
 
     /**
@@ -16083,9 +16087,12 @@ abstract class DaemonManager extends BaseManager implements
     {
         if ($client !== null) {
             if ($client->isDeliveryPending($pending->page, $pending->deliveryId)) {
-                $this->acceptTerminalPageRecovery($dispatch, $client, $pending->page, $pending->params, $pending->deliveryId);
+                $this->acceptTerminalPageRecovery(
+                    $dispatch, $client, $pending->page, $pending->params, $pending->deliveryId, localLoss: true,
+                );
             } else {
                 $this->settlePendingPageDelivery($pending);
+                $this->wakeCanceledPageRecovery($dispatch, $pending->acceptKey, $pending->page);
             }
             return;
         }
@@ -16128,7 +16135,7 @@ abstract class DaemonManager extends BaseManager implements
         yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
         $client = $this->deliveryClient($dispatch, $acceptKey);
         if ($client !== null) {
-            $this->acceptTerminalPageRecovery($dispatch, $client, $page, $params, $deliveryId);
+            $this->acceptTerminalPageRecovery($dispatch, $client, $page, $params, $deliveryId, relayedOrdinary: true);
             return;
         }
         yield from $this->returnStandalonePageOutcome(
@@ -16665,8 +16672,10 @@ abstract class DaemonManager extends BaseManager implements
                     Hilos::$sr->updatePageSubscription($updatedPage, $signal->data);
                 } catch (PageSubscriptionMismatchException | PageSubscriptionNotFoundException $e) {
                     Logger::error("Dropped {$signalType} for page '{$updatedPage}': {$e->getMessage()}");
+                    $this->finishPageUpdatePreparation($dispatch, $signal, accepted: false);
                     return;
                 }
+                $this->finishPageUpdatePreparation($dispatch, $signal, accepted: true);
                 break;
 
             case SignalTypeConstants::PAGE_UNSUBSCRIBE:
@@ -17168,6 +17177,30 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param SignalDispatch $dispatch Local update whose registry decision is known
+     * @param SignalDTO $signal Original update envelope
+     * @param bool $accepted Whether the registry applied the update
+     */
+    private function finishPageUpdatePreparation(SignalDispatch $dispatch, SignalDTO $signal, bool $accepted): void
+    {
+        $update = $signal->data;
+        if (!$update instanceof WebSocketPageUpdateSubscriptionSignalDTO || $update->deliveryId === null) {
+            return;
+        }
+        $client = $this->deliveryClient($dispatch, $update->acceptKey);
+        if ($client === null) {
+            return;
+        }
+        if ($accepted) {
+            $client->finishPageUpdatePreparation($update->deliveryId, accepted: true);
+        } else {
+            $page = $update->page ?? $signal->signalName->getName();
+            $client->cancelDelivery($page, $update->deliveryId);
+            $this->wakeCanceledPageRecovery($dispatch, $update->acceptKey, $page);
+        }
+    }
+
+    /**
      * Notifies the original page owner before forgetting the subscription. A page bound to an
      * instance keeps that address; a page served by type keeps its declared fallback owner.
      * Already addressed lifecycle destinations are skipped to avoid a duplicate close.
@@ -17641,6 +17674,14 @@ abstract class DaemonManager extends BaseManager implements
         $signalType = $signal->signalType->getType();
         $signalName = $signal->signalName->getName();
 
+        $agentId = $this->agentManagerDaemon->buildAgentId($destination->agentType, $destination->agentIndex);
+        if (!$destination instanceof AgentDestination) {
+            $actionOutcome = $this->pageActionAdmissionOutcome($dispatch, $signal, $destination, $agentId);
+            if ($actionOutcome !== null) {
+                return $actionOutcome;
+            }
+        }
+
         $subscription = $this->pageHandoffReleaseSubscription($signal);
         if ($subscription !== null) {
             $this->sendPageHandoffRelease(
@@ -17669,14 +17710,18 @@ abstract class DaemonManager extends BaseManager implements
             if ($relay && $signal->signalSource instanceof PeerPageRequestSource) {
                 $request = PageDeliveryRefusal::forSignal($signal);
                 $pages = $this->pendingPageIndex();
-                $original = $request?->deliveryId === null ? null : $pages->get($request->acceptKey, $request->deliveryId);
+                $original = $request?->deliveryId === null || $request->identity !== null
+                    ? null : $pages->get($request->acceptKey, $request->deliveryId);
                 if ($original?->pageAdmission === $signal->signalSource->admission && $original->nodeId === null) {
                     // The addressed relay would only ask the socket to recover. The original serving registration owns that return.
                     $sourceId = $pages->sourceId($original);
                     if ($sourceId !== null) {
-                        $this->queueOrdinaryPageRecoveryReturn($pages, $sourceId);
+                        $this->queueOrdinaryPageRecoveryReturn($pages, $sourceId, beforePageActions: true);
                         return AgentDeliveryOutcome::Delivered;
                     }
+                }
+                if ($request?->deliveryId !== null && $request->identity === null && $dispatch->heldId !== null) {
+                    $this->agentSignalHolds()->get($dispatch->heldId)?->ordinaryPageAttempt?->markReturned($agentId);
                 }
             }
             $pending = $this->trackPageDelivery($dispatch, $signal, $destination);
@@ -17708,7 +17753,10 @@ abstract class DaemonManager extends BaseManager implements
             if ($dispatch->peerReply?->withdrawSignalIfDue()) {
                 return AgentDeliveryOutcome::Delivered;
             }
-            $agentId = $this->agentManagerDaemon->buildAgentId($destination->agentType, $destination->agentIndex);
+            $actionOutcome = $this->pageActionAdmissionOutcome($dispatch, $outbound, $destination, $agentId);
+            if ($actionOutcome !== null) {
+                return $actionOutcome;
+            }
             $outbound = Hilos::$sr->offerAgentSend($outbound, $agentId);
             $onOutcome = !$dispatch->linkBoundUpload && PeerRequestWire::confirmsSignal($outbound)
                 ? $this->peerSignalOutcome($dispatch, $destination, $outbound) : null;
@@ -17767,6 +17815,9 @@ abstract class DaemonManager extends BaseManager implements
                 return AgentDeliveryOutcome::RemoteUnreachable;
             }
 
+            if ($admission !== null && $pending?->handoff === false) {
+                $this->deliveryClient($dispatch, $pending->acceptKey)?->markActionPageSent($admission);
+            }
             if ($onOutcome !== null) {
                 $outbound->localSend?->admit();
                 $dispatch->peerReply?->admitSignal();
@@ -17854,7 +17905,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param bool $localOnly Whether the frame arrived already addressed over the peer mesh
      * @return AgentDeliveryOutcome Delivered, Held while the agent's start is under way or while a connection's
      *     close waits for the protected-mode lift or placement awaits the leader, or a terminal failure
-     * @throws InvalidArgumentException When a local report-now refusal cannot be named
+     * @throws InvalidArgumentException When a local refusal or exact page return cannot be named
      */
     private function sendSignalToAgentDestination(
         SignalDispatch $dispatch,
@@ -17871,6 +17922,10 @@ abstract class DaemonManager extends BaseManager implements
         // An agent destination names its agent type, so the id is always
         // built; there is nothing here for a fallback to stand in for.
         $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
+        $actionOutcome = $this->pageActionAdmissionOutcome($dispatch, $signal, $destination, $agentId);
+        if ($actionOutcome !== null) {
+            return $actionOutcome;
+        }
         $agentLabel = $agentIndex !== null ? "{$agentType} (index: {$agentIndex})" : $agentType;
         $signalType = $signal->signalType->getType();
         $signalName = $signal->signalName->getName();
@@ -19102,6 +19157,7 @@ abstract class DaemonManager extends BaseManager implements
         }
         $pages = $this->pendingPageIndex();
         $latest = null;
+        $policyStop = null;
         foreach ($addresses as $address) {
             yield;
             if (!(yield from $admits())) {
@@ -19117,9 +19173,18 @@ abstract class DaemonManager extends BaseManager implements
             $request = $client->pendingPageDeliveryRequest($registration->page, $address->deliveryId);
             if ($request !== null && self::samePageParams($request->params, $pending->params)) {
                 $client->cancelDelivery($registration->page, $address->deliveryId);
+                if ($stopped && $bind === null && !$pending->handoff && $address->nodeId === null
+                    && AgentRegistry::placement(Hilos::appClass()::AGENTS[AgentId::fromId($pending->agentId)->type] ?? null)
+                        === AgentPlacement::POLICY
+                    && ($policyStop === null || $address->deliveryId === $registration->socketDeliveryId)) {
+                    $policyStop = $address;
+                }
             }
             if ($pages->candidate($address->sourceId) === $pending) {
                 $this->settlePendingPageDelivery($pending);
+                if ($policyStop !== null) {
+                    $this->wakeCanceledPageRecovery($dispatch, $original->acceptKey, $registration->page);
+                }
             }
         }
         if (!(yield from $admits())) {
@@ -19140,6 +19205,20 @@ abstract class DaemonManager extends BaseManager implements
         }
         $bound = $original->router->pageSubscription($original->acceptKey);
         $target = new PageSubscriptionContext($original->router, $original->acceptKey, $bound);
+        if ($policyStop !== null && $current($target)) {
+            $params = $this->canceledPageRecoveryParams($client, $registration->page, null, null, sharedOpening: true);
+            if ($params !== null) {
+                $recovery = $client->rememberPageOpeningRecovery(
+                    $registration->page,
+                    new PageOpeningRecoveryBasis($policyStop->deliveryId, null, null, $policyStop->sourceId, $params, null),
+                    ready: true,
+                );
+                if ($recovery !== null) {
+                    $this->admitOpeningRecovery($dispatch, $client, $recovery);
+                }
+            }
+            return;
+        }
         yield from $this->admitRegistrationRecoveryControl(
             $target, WeakReference::create($client), static fn (): bool => $current($target), $addresses, $latest, $bind, $stopped,
         );

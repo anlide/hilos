@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Daemon;
 
 use Closure;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -20,6 +21,12 @@ use WeakReference;
 final class AgentSignalHold
 {
     public ?ParkedAgentSignal $parked;
+
+    /** Original socket session for a held action bound to a page attempt. */
+    public readonly ?PeerNodeSession $actionSession;
+
+    /** Shared decision of the ordinary page itself, including if its ledger entry was retired. */
+    public ?ActionPageDelivery $ordinaryPageAttempt = null;
 
     /** Original membership retained by an overlapping direct send after physical settlement. */
     public readonly SignalHoldPresence $presence;
@@ -86,6 +93,9 @@ final class AgentSignalHold
         $this->parked = $parked;
         $this->agentId = $parked->agentId;
         $this->agentSignal = $parked->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL;
+        $source = $parked->signal->signalSource;
+        $this->actionSession = $source instanceof PeerActionRequestSource
+            && ($source->pageDelivery !== null || $source->actionPageDeliveryId !== null) ? $source->pageSession : null;
         $payload = $parked->signal->data;
         $this->correlationId = $payload instanceof CommandRequestDTO || $payload instanceof HttpRequestDTO ? $payload->correlationId : null;
         $this->parkingKey = $parked->signal->parkingKey();

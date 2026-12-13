@@ -406,6 +406,36 @@ final class DeliveryQueueTest extends TestCase
         self::assertSame([], $queue->drain(6001));
     }
 
+    public function testSettledPeerRefusalsSurviveRepeatedSubscriptionCancellationOnce(): void
+    {
+        $queue = new DeliveryQueue();
+        $first = DeliveryFrame::fromJson('{"type":"action_error","data":{"requestId":"first"},"requestId":"first"}')
+            ->withSubscriptionIndependentRefusal();
+        $second = DeliveryFrame::fromJson('{"type":"action_error","data":{"requestId":"second"},"requestId":"second"}')
+            ->withSubscriptionIndependentRefusal();
+        $ordinary = self::event(1);
+        $queue->beginSubscription('old', 0);
+        $queue->enqueue($first, 0);
+        $queue->enqueue($ordinary, 0);
+        $queue->beginSubscription('newer', 0);
+        $queue->enqueue($ordinary, 0);
+        $queue->enqueue($second, 0);
+        self::assertSame([], $queue->drain(0, force: true));
+        $queue->cancelDelivery('newer');
+
+        $packages = [$first->json, $second->json];
+        self::assertSame(self::framedBytes($packages), $queue->getPendingBytes());
+        self::assertSame($packages, $queue->drain(0));
+        self::assertSame(0, $queue->getPendingBytes());
+        self::assertSame([], $queue->drain(0, force: true));
+
+        $queue->beginSubscription('completed', 0);
+        $queue->enqueue($ordinary, 0);
+        $queue->enqueue($first, 0);
+        $queue->completeDelivery('completed', 0);
+        self::assertSame([$ordinary->json, $first->json], $queue->drain(0));
+    }
+
     public function testCloseClearsFramesClocksAndTokens(): void
     {
         $queue = new DeliveryQueue();

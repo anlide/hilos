@@ -15,6 +15,7 @@ final readonly class DeliveryPacket
      * @param ?string $unscopedText Alternate JSON containing just the unscoped neighbors
      * @param bool $recovery Whether the token authorizes an already accepted recovery control
      * @param ?PageRerouteRefusalSource $reroute Registration to check before writing a reroute refusal
+     * @param bool $subscriptionIndependentRefusal Whether an accepted peer refusal can pass a frozen page control
      */
     public function __construct(
         public string $text,
@@ -22,6 +23,7 @@ final readonly class DeliveryPacket
         public ?string $unscopedText = null,
         public bool $recovery = false,
         public ?PageRerouteRefusalSource $reroute = null,
+        public bool $subscriptionIndependentRefusal = false,
     ) {
     }
 }

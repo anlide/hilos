@@ -29,6 +29,7 @@ final class DeliveryFrame
      * @param ?string $pageDeliveryId Exact subscription token, when stamped by the page producer
      * @param bool $recovery Whether the socket accepted this control under a recovery lifetime
      * @param ?PageRerouteRefusalSource $reroute Registration owed a refusal while the frame waits for the socket
+     * @param bool $subscriptionIndependentRefusal Whether a master already proved this correlated refusal
      */
     private function __construct(
         public readonly string $json,
@@ -38,6 +39,7 @@ final class DeliveryFrame
         public readonly ?string $pageDeliveryId,
         public readonly bool $recovery = false,
         public readonly ?PageRerouteRefusalSource $reroute = null,
+        public readonly bool $subscriptionIndependentRefusal = false,
     ) {
     }
 
@@ -117,6 +119,12 @@ final class DeliveryFrame
     public function withRecoveryScope(string $deliveryId): self
     {
         return new self($this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, $deliveryId, recovery: true);
+    }
+
+    /** @return self Correlated transport refusal that remains owed if a held subscription is canceled */
+    public function withSubscriptionIndependentRefusal(): self
+    {
+        return new self($this->json, $this->envelope, false, $this->urgent, null, subscriptionIndependentRefusal: true);
     }
 
     /** @return ?string Signal name, or null for opaque text */

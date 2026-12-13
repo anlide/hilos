@@ -1970,7 +1970,7 @@ class SignalDispatcher
         } elseif ($parked->localOnly) {
             yield from $this->agentSignalPredecessors($dispatch, $workerServer, new AgentDestination($agent->type, $agent->index));
             $this->guardGroupOperation($dispatch);
-            if (!$dispatch->hasWork()) {
+            if (!$dispatch->hasWork() || $this->host->settleReturnedPageAction($signal, $parked->agentId) !== null) {
                 return;
             }
             $destination = Hilos::$sr->placeAgentDestination(new AgentDestination($agent->type, $agent->index));
@@ -2046,9 +2046,10 @@ class SignalDispatcher
             return AgentDeliveryOutcome::Delivered;
         }
 
-        $pageOutcome = $this->placementPageRecoveryOutcome($dispatch, $parked, $pageSourceId);
-        if ($pageOutcome !== null) {
-            return $pageOutcome;
+        $outcome = $this->host->settleReturnedPageAction($parked->signal, $parked->agentId)
+            ?? $this->placementPageRecoveryOutcome($dispatch, $parked, $pageSourceId);
+        if ($outcome !== null) {
+            return $outcome;
         }
         if ($this->signalHoldPlacement?->isPlacementRecoveryCanceled($parked->agentId, $parked->recovery) ?? false) {
             return AgentDeliveryOutcome::StartRefused;
@@ -2082,9 +2083,10 @@ class SignalDispatcher
                 if (!$dispatch->hasWork()) {
                     return;
                 }
-                $pageOutcome = $this->placementPageRecoveryOutcome($dispatch, $parked, $pageSourceId);
-                if ($pageOutcome !== null) {
-                    $outcome = $pageOutcome;
+                $terminal = $this->host->settleReturnedPageAction($parked->signal, $parked->agentId)
+                    ?? $this->placementPageRecoveryOutcome($dispatch, $parked, $pageSourceId);
+                if ($terminal !== null) {
+                    $outcome = $terminal;
                     return;
                 }
                 if ($this->signalHoldPlacement?->isPlacementRecoveryCanceled($parked->agentId, $parked->recovery) ?? false) {
@@ -3222,6 +3224,16 @@ class SignalDispatcher
         }
         $recovery = $dispatch?->linkBoundUpload ? null
             : ($dispatch?->release?->recovery ?? $recovery ?? Hilos::$cluster?->placement()?->placementRecovery($agentId));
+        $source = $signal->signalSource;
+        if ($localOnly && $payload instanceof WebSocketActionSignalDTO && $source instanceof PeerActionRequestSource
+            && $source->pageSession !== null && $source->actionPageDeliveryId === null && $source->pageDelivery === null && $holdId === null) {
+            $prior = $this->pendingPageIndex()->last($payload->acceptKey);
+            $predecessor = $prior === null ? null : $holds->pageDeliveryHold($prior);
+            $precedingWait = $predecessor?->parked ?? $predecessor?->dispatch?->release;
+            if ($precedingWait?->localOnly && $precedingWait->recovery === $recovery && !$holds->isCanceled($predecessor)) {
+                $source->bindMatchingPage($prior, $payload, $agentId);
+            }
+        }
         $parked = new ParkedAgentSignal(
             Hilos::$sr->offerAgentSend($signal, $agentId),
             $agentId,
@@ -3263,6 +3275,9 @@ class SignalDispatcher
             }
             if ($selectedPage !== null) {
                 $hold->remotePageSourceId = $selectedPage->nodeId === null ? null : $this->pendingPageIndex()->sourceId($selectedPage);
+                if ($selectedPage->pageAdmission !== null && !$selectedPage->handoff) {
+                    $hold->ordinaryPageAttempt = $selectedPage->actionPageDelivery();
+                }
             }
             if ($holds->awaitsWorkerLoss($hold)) {
                 return AgentDeliveryOutcome::Held;

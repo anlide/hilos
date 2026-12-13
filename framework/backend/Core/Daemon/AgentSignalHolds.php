@@ -6,6 +6,7 @@ namespace Hilos\Core\Daemon;
 
 use Closure;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Generator;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Constants\SignalTypeConstants;
@@ -31,6 +32,9 @@ final class AgentSignalHolds
     private int $sequence = 0;
 
     private int $parkedCount = 0;
+
+    /** @var ?WeakMap<PeerNodeSession, SignalHoldIndex> Page action holds by their original logical session */
+    private ?WeakMap $byActionSession = null;
 
     /** @var array<string, int> Places tracked at each address, including cohorts awaiting capacity reconciliation */
     private array $heldByAgent = [];
@@ -222,6 +226,10 @@ final class AgentSignalHolds
         $hold->browserPrefixId = $browserPrefixId;
         $this->entries[$hold->id] = $hold;
         $this->pending->add($hold->id);
+        if ($hold->actionSession !== null) {
+            $this->byActionSession ??= new WeakMap();
+            ($this->byActionSession[$hold->actionSession] ??= new SignalHoldIndex())->add($hold->id);
+        }
         foreach ([$stopPrefixId, $browserPrefixId] as $prefixId) {
             if ($prefixId !== null) {
                 ($this->byPrefix[$prefixId] ??= new SignalHoldIndex())->add($hold->id);
@@ -302,7 +310,8 @@ final class AgentSignalHolds
      */
     public function isCanceled(AgentSignalHold $hold): bool
     {
-        return ($hold->parkingKey !== null && $hold->id <= ($this->canceledCorrelations[$hold->parkingKey] ?? 0))
+        return $hold->actionSession?->session->endReason() !== null
+            || ($hold->parkingKey !== null && $hold->id <= ($this->canceledCorrelations[$hold->parkingKey] ?? 0))
             || ($hold->acceptKey !== null && ($hold->id <= ($this->canceledConnections[$hold->acceptKey] ?? 0)
                 || $hold->id <= ($this->canceledPages[$hold->acceptKey][$hold->page] ?? 0)));
     }
@@ -535,6 +544,19 @@ final class AgentSignalHolds
     }
 
     /**
+     * @param PeerNodeSession $session Ended session of the original socket master
+     * @return Generator<int, void> Bounded retirement of its still-held page actions
+     * @throws Throwable When settling an abandoned action fails during cleanup
+     */
+    public function retireActionSession(PeerNodeSession $session): Generator
+    {
+        foreach (($this->byActionSession[$session] ?? null)?->candidates() ?? [] as $id) {
+            $this->settle($id);
+            yield;
+        }
+    }
+
+    /**
      * @param int $id Obligation delivered, refused or canceled
      * @param ?Closure(): bool $unarmed Whether the same failed registration still owns this settlement
      * @throws Throwable First disposal or change-hook failure, after the original indexes have settled
@@ -559,6 +581,13 @@ final class AgentSignalHolds
         }
         unset($this->entries[$id], $this->released[$id]);
         $this->pending->remove($id);
+        if ($hold->actionSession !== null) {
+            $sessionHolds = $this->byActionSession[$hold->actionSession];
+            $sessionHolds->remove($id);
+            if ($sessionHolds->isEmpty()) {
+                unset($this->byActionSession[$hold->actionSession]);
+            }
+        }
         foreach ([$hold->stopPrefixId, $hold->browserPrefixId] as $prefixId) {
             if ($prefixId !== null && isset($this->byPrefix[$prefixId])) {
                 $this->byPrefix[$prefixId]->remove($id);

@@ -3188,6 +3188,40 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @param string $agentId Addressed agent
+     * @param string $previousNode Original request's serving node
+     * @param PlacementId $previousOrder Order under which that worker started
+     * @param bool $returnedFromFifo Whether the original worker has already returned the request
+     * @return bool Whether a later order confirms a worker eligible to serve the request
+     */
+    public function hasConfirmedWorkerReplacement(
+        string $agentId, string $previousNode, PlacementId $previousOrder, bool $returnedFromFifo = false,
+    ): bool {
+        $local = !$returnedFromFifo && $previousNode === $this->selfNodeId ? null : $this->confirmedLocalWorkerOrder($agentId);
+        if ($local !== null && $previousOrder->precedes($local)) {
+            return true;
+        }
+
+        $record = $this->confirmedPlacementRecord($agentId);
+        return $record?->nodeId !== null && ($returnedFromFifo || $record->nodeId !== $previousNode) && $record->state === PlacementState::Started
+            && $record->workerStarted && $record->placementId !== null && $previousOrder->precedes($record->placementId);
+    }
+
+    /**
+     * @param string $agentId Addressed agent
+     * @param string $previousNode Original request's serving node
+     * @param PlacementId $previousOrder Order under which that worker started
+     * @return bool Whether a later view names a successor whose start can still arrive
+     */
+    public function hasWorkerReplacementCandidate(string $agentId, string $previousNode, PlacementId $previousOrder): bool
+    {
+        $record = $this->confirmedPlacementRecord($agentId);
+
+        return $record?->nodeId !== null && $record->nodeId !== $previousNode && $record->state->hostsAgent()
+            && !$record->workerStarted && $record->placementId !== null && $previousOrder->precedes($record->placementId);
+    }
+
+    /**
      * The authenticated previous holder can relay on a newer order before the socket sees it.
      *
      * @param string $agentId Addressed agent

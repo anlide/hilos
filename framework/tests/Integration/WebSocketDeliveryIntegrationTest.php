@@ -85,6 +85,7 @@ use Hilos\Core\Browser\Config\BrowserPageConfig;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
+use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\AgentSignalHolds;
 use Hilos\Core\Daemon\BrowserDeliveryAdmission;
@@ -126,7 +127,10 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\Destination\RemoteAgentDestination;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
+use Hilos\Core\Router\DTO\ActionReplyDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\DTO\UnknownActionPayloadDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
@@ -191,8 +195,12 @@ use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\Transport\SocketTransportInterface;
+use Hilos\Socket\Transport\SocketWriteRetention;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
+use Hilos\Socket\WebSocket\Delivery\DeliveryPacket;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
+use Hilos\Socket\WebSocket\Delivery\PageOpeningRecovery;
+use Hilos\Socket\WebSocket\Delivery\RelayedPageRecovery;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
@@ -2083,12 +2091,12 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
      * @param string $requestId Browser correlation carried by the transport refusal
      * @return array<string, mixed> Complete browser envelope for an undelivered action
      */
-    private function transportActionError(string $requestId): array
+    private function transportActionError(string $requestId, string $action = DeliveryFlowClient::PROOF_ACTION): array
     {
         return [
             'type' => SignalConstants::ACTION_ERROR,
             'data' => [
-                'action' => DeliveryFlowClient::PROOF_ACTION,
+                'action' => $action,
                 'reason' => 'Сейчас это действие недоступно, попробуйте позже',
                 'requestId' => $requestId,
             ],
@@ -2191,11 +2199,107 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             new WebSocketSignalData(new PageResubscribeSignalData('delivery', $params), targetAcceptKey: $client->acceptKey));
     }
 
-    /** @return iterable<string, array{bool, bool, bool, bool}> Socket intent and queue capacity when the relay is released */
+    /**
+     * @param DeliveryFlowClient $client Socket parsing an ordinary update
+     * @param string $filter Refinement applied by the local router before dispatch
+     * @return SignalDTO Prepared update whose completion can still be controlled
+     */
+    private function prepareRelayRefinement(DeliveryFlowClient $client, string $filter): SignalDTO
+    {
+        $request = $this->acceptUpdate($client, ['filter' => $filter]);
+        foreach ($this->master->prepareSignalDispatch(
+            SignalDispatcherFixture::direct($request), false, $this->worker, $this->server, null,
+        ) as $_) {
+        }
+
+        return $request;
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Socket with an answered opening
+     * @param Socket $socket Browser's end of the writer
+     * @param DeliveryFlowRouter $router Socket master's live registration
+     * @param ?Closure(): void $beforeStop Socket work to admit before the worker stop arrives
+     * @return PeerNodeSession Session supporting the packed browser-only control
+     */
+    private function packOrdinaryWorkerStop(
+        DeliveryFlowClient $client, Socket $socket, DeliveryFlowRouter $router, ?Closure $beforeStop = null,
+    ): PeerNodeSession {
+        [$socketPeer, $outgoing, $sent] = $this->connectPeer('socket', 'stop', logicalSession: true);
+        [$stopPeer, $returning, $returns] = $this->connectPeer('stop', 'socket', logicalSession: true);
+        $cluster = Hilos::$cluster;
+        try {
+            $socketCluster = Hilos::$cluster = new ClusterContext();
+            $socketCluster->registerClientSignalSink($this->master);
+            $this->master->registerServer($socketPeer);
+            $request = $this->prepareRelayRefinement($client, 'before-stop');
+            $deliveryId = $request->data->deliveryId;
+            $this->master->route($request, new RemoteAgentDestination('stop', 'owner'), $this->worker, $socketPeer);
+            $admission = $client->pageReturnAdmission($deliveryId);
+            self::assertNotNull($admission);
+
+            $serving = new DeliveryFlowMaster();
+            $worker = new DeliveryFlowWorkerServer();
+            $serving->registerServer($worker);
+            $serving->registerServer($stopPeer);
+            Hilos::$cluster = new ClusterContext();
+            $this->registerPagePeer(Hilos::$cluster, $serving, 'stop', $client->acceptKey);
+            $this->feedPeerWire($returning, $returns, PeerTestSession::drainWriter($outgoing, $sent));
+            $serving->drain();
+            self::assertCount(1, $worker->requests);
+            $serving->onAgentStopped('owner');
+            $serving->drain();
+            $lines = $this->takePeerClientSignalLines($returning, $returns);
+            self::assertCount(1, $lines);
+            $stop = PeerDTO::fromWire($lines[0]);
+            self::assertInstanceOf(PeerClientSignalDTO::class, $stop);
+            self::assertSame($admission->peer->id, $stop->pageAdmissionId);
+            self::assertNull($stop->pageRecoveryDeliveryId);
+
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            $beforeStop?->__invoke();
+            $this->feedPeerWire($outgoing, $sent, $lines[0] . "\n");
+            $this->master->drain();
+            self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+            $client->holdBrowserWrite = true;
+            $client->write();
+            $client->holdBrowserWrite = false;
+            self::assertTrue($client->hasPendingWrite());
+            self::assertSame([], $this->read($socket));
+
+            return $admission->peer->session;
+        } finally {
+            Hilos::$sr = $router;
+            Hilos::$cluster = $cluster;
+            $outgoing->close();
+            $returning->close();
+            socket_close($sent);
+            socket_close($returns);
+        }
+    }
+
+    /** @return iterable<string, array{bool, bool, bool, bool, 4?: string}> Socket intent and queue capacity when the relay is released */
     public static function relayLinkOutcomes(): iterable
     {
         yield 'relay queue refuses admission' => [false, false, false, true];
         yield 'current attempt returns to the socket' => [false, false, false, false];
+        yield 'residual relay before a local identity change' => [false, false, false, false, 'identity'];
+        yield 'local veto after residual relay enqueue' => [false, false, false, false, 'queued veto'];
+        yield 'local veto after residual relay packing' => [false, false, false, false, 'packed veto'];
+        yield 'local veto before residual relay loses authority' => [false, false, false, false, 'veto then identity'];
+        yield 'local veto while residual relay waits for completion' => [false, false, false, false, 'waiting veto'];
+        yield 'waiting residual relay loses authority after veto' => [false, false, false, false, 'waiting veto then identity'];
+        yield 'first residual relay waits for accepted refinement' => [false, false, false, false, 'first refine'];
+        yield 'first residual relay waits for vetoed refinement' => [false, false, false, false, 'first veto'];
+        yield 'first residual relay is discarded on reopen' => [false, false, false, false, 'first reopen'];
+        yield 'residual relay takes over a packed worker stop' => [false, false, false, false, 'worker stop'];
+        yield 'older residual relay supports a packed stop with a completed refinement' => [false, false, false, false, 'older relay'];
+        yield 'older residual relay follows a completed refinement without a control' => [false, false, false, false, 'obsolete relay'];
+        yield 'residual relay follows a local veto' => [false, false, false, false, 'early veto'];
+        yield 'residual relay arrives while a newer local verdict is pending' => [false, false, false, false, 'pending verdict'];
+        yield 'local loss waits for the proof-only relay' => [false, false, false, false, 'loss first'];
+        yield 'proof-only relay precedes local loss' => [false, false, false, false, 'relay first'];
         yield 'outbound link lost after completion' => [true, false, false, false];
         yield 'earlier leave has reached the successor' => [false, true, false, false];
         yield 'earlier leave followed by a new attempt' => [false, true, true, false];
@@ -2206,6 +2310,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
      * @param bool $leave Whether the old page's unsubscribe reaches the successor before the relay
      * @param bool $reenter Whether the same socket opens the same page with a new token
      * @param bool $full Whether the local relay has exhausted its waiting window
+     * @param ?string $browserIntent Local update verdict or identity change before the browser writer
      */
     #[DataProvider('relayLinkOutcomes')]
     public function testRecoveryRelaySettlesItsOwnSubscriptionWhenItsPeerQueueAcceptsIt(
@@ -2213,14 +2318,41 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         bool $leave,
         bool $reenter,
         bool $full,
+        ?string $browserIntent = null,
     ): void
     {
-        [$client, $socket] = $this->connect();
+        $workerStop = in_array($browserIntent, ['worker stop', 'older relay'], true);
+        [$client, $socket] = $this->connect($workerStop
+            ? ClusterAcceptKey::compose('socket', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH)) : null);
         $acceptKey = $client->acceptKey;
-        $request = $this->subscribe($client, params: ['id' => 23]);
-        $deliveryId = $request->data->deliveryId;
         $socketRouter = Hilos::$sr;
         $previousCluster = Hilos::$cluster;
+        $waitsForCompletion = in_array($browserIntent, ['waiting veto', 'waiting veto then identity'], true);
+        $vetoBeforeRelay = $browserIntent === 'early veto';
+        $verdictPending = $browserIntent === 'pending verdict';
+        $refinementCompleted = in_array($browserIntent, ['older relay', 'obsolete relay'], true);
+        $localLoss = in_array($browserIntent, ['loss first', 'relay first'], true);
+        $firstRefinement = in_array($browserIntent, ['first refine', 'first veto', 'first reopen'], true);
+        $veto = $waitsForCompletion || in_array($browserIntent, ['queued veto', 'packed veto', 'veto then identity'], true);
+        $identityChanges = in_array($browserIntent, ['identity', 'veto then identity', 'waiting veto then identity'], true);
+        $initialParams = $firstRefinement ? ['id' => 23, 'filter' => 'all'] : ['id' => 23];
+        $request = $this->subscribe($client, params: $initialParams);
+        $older = null;
+        $stopSession = null;
+        if ($veto || $workerStop || $vetoBeforeRelay || $verdictPending || $refinementCompleted) {
+            $this->deliver($this->addressedPageReply($request->data, false, 'opened'), $client);
+            $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $request->data->deliveryId), $client);
+            $client->write();
+            self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($this->unpackActionPageFrames($this->read($socket)), 'type'));
+            if ($waitsForCompletion) {
+                $older = $this->prepareRelayRefinement($client, 'older');
+                $this->master->route($older, new RemoteAgentDestination('relay', 'owner'), $this->worker);
+            } elseif ($workerStop) {
+                $stopSession = $this->packOrdinaryWorkerStop($client, $socket, $socketRouter);
+            }
+            $request = $this->prepareRelayRefinement($client, 'current');
+        }
+        $deliveryId = $request->data->deliveryId;
         $this->master->route($request, new RemoteAgentDestination('relay', 'owner'), $this->worker);
         $relay = new DeliveryFlowMaster();
         $relayRouter = Hilos::$sr;
@@ -2339,11 +2471,207 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
 
             Hilos::$sr = $socketRouter;
             Hilos::$cluster = $previousCluster;
-            $this->master->deliverSignalToClient($acceptKey, $recovery->signal, $recovery->pageRecoveryDeliveryId);
+            $params = match (true) {
+                $refinementCompleted => ['id' => 23, 'filter' => 'applied'],
+                $veto || $workerStop || $vetoBeforeRelay || $verdictPending || $localLoss || $browserIntent === 'first refine'
+                    => ['id' => 23, 'filter' => 'current'],
+                default => $initialParams,
+            };
+            $frames = $leave || $browserIntent === 'obsolete relay'
+                ? [] : [['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => $params]]];
+            $checkAction = !$leave && !$loseLink;
+            $app = new ReflectionProperty(Hilos::class, 'appClass');
+            $previousApp = Hilos::appClass();
+            try {
+                if ($checkAction) {
+                    $app->setValue(null, DeliveryFlowActionHilos::class);
+                }
+                if ($workerStop) {
+                    $beforeRelay = $this->parsePageRecoveryAction($client, 'after-worker-stop');
+                    self::assertInstanceOf(ActionRequestSource::class, $beforeRelay->signalSource);
+                    self::assertSame($deliveryId, $beforeRelay->signalSource->pageDelivery?->deliveryId);
+                    self::assertNull($beforeRelay->signalSource->pageDelivery->returningAgent());
+                }
+                if ($localLoss) {
+                    $lost = $this->prepareRelayRefinement($client, 'current');
+                    $this->master->route($lost, new RemoteAgentDestination('lost', 'owner'), $this->worker);
+                    if ($browserIntent === 'loss first') {
+                        $this->master->noteNodeUnreachable('lost', microtime(true));
+                        $this->master->drain();
+                        self::assertFalse($client->isDeliveryPending('delivery', $lost->data->deliveryId));
+                        self::assertTrue($client->isDeliveryPending('delivery', $deliveryId));
+                        $client->write();
+                        self::assertSame([], $this->read($socket));
+                    }
+                }
+                if ($vetoBeforeRelay || $verdictPending) {
+                    $socketRouter->deliveryPageUsesInstanceParam = true;
+                    $refused = $this->acceptUpdate($client, ['id' => 24]);
+                    if ($vetoBeforeRelay) {
+                        $socketRouter->queueSignalEnvelope($refused);
+                        $this->master->drain();
+                        self::assertFalse($client->isDeliveryPending('delivery', $refused->data->deliveryId));
+                    }
+                }
+                if ($vetoBeforeRelay || $refinementCompleted) {
+                    $captured = $this->parsePageRecoveryAction($client, 'before-residual-return');
+                    self::assertInstanceOf(ActionRequestSource::class, $captured->signalSource);
+                    self::assertSame($deliveryId, $captured->signalSource->pageDelivery?->deliveryId);
+                }
+                if ($refinementCompleted) {
+                    $next = $this->prepareRelayRefinement($client, 'applied');
+                    $this->master->route($next, new RemoteAgentDestination('relay', 'owner'), $this->worker);
+                    $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $next->data->deliveryId), $client);
+                    self::assertFalse($client->isDeliveryPending('delivery', $next->data->deliveryId));
+                }
+                $this->master->deliverSignalToClient($acceptKey, $recovery->signal, $recovery->pageRecoveryDeliveryId);
+                $this->master->drain();
+                if ($browserIntent === 'relay first') {
+                    self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+                    self::assertTrue($client->isDeliveryPending('delivery', $lost->data->deliveryId));
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                    $this->master->noteNodeUnreachable('lost', microtime(true));
+                    $this->master->drain();
+                    self::assertFalse($client->isDeliveryPending('delivery', $lost->data->deliveryId));
+                }
+                if ($verdictPending) {
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                    $socketRouter->queueSignalEnvelope($refused);
+                    $this->master->drain();
+                    self::assertFalse($client->isDeliveryPending('delivery', $refused->data->deliveryId));
+                }
+                if ($vetoBeforeRelay || $verdictPending) {
+                    $socketRouter->deliveryPageUsesInstanceParam = false;
+                    self::assertSame($params, $socketRouter->pageSubscription($acceptKey)->params);
+                }
+                if ($veto) {
+                    self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+                    if ($older !== null) {
+                        self::assertTrue($client->isDeliveryPending('delivery', $older->data->deliveryId));
+                    } elseif ($browserIntent !== 'queued veto') {
+                        $client->holdBrowserWrite = true;
+                        $client->write();
+                        $client->holdBrowserWrite = false;
+                        self::assertTrue($client->hasPendingWrite());
+                    }
+                    $socketRouter->deliveryPageUsesInstanceParam = true;
+                    $refused = $this->acceptUpdate($client, ['id' => 24]);
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                    $socketRouter->queueSignalEnvelope($refused);
+                    $this->master->drain();
+                    $socketRouter->deliveryPageUsesInstanceParam = false;
+                    self::assertFalse($client->isDeliveryPending('delivery', $refused->data->deliveryId));
+                    self::assertSame($params, $socketRouter->pageSubscription($acceptKey)->params);
+                }
+                if ($firstRefinement) {
+                    self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+                    $client->holdBrowserWrite = true;
+                    $client->write();
+                    $client->holdBrowserWrite = false;
+                    self::assertTrue($client->hasPendingWrite());
+                    self::assertNull($client->pageOpeningId('delivery'));
+                    if ($browserIntent === 'first reopen') {
+                        $client->acceptJson('{"type":"page_unsubscribe","page":"delivery"}');
+                        $this->master->drain();
+                        $freshOpening = $this->subscribe($client, params: ['id' => 23, 'filter' => 'fresh']);
+                        $this->deliver($this->addressedPageReply($freshOpening->data, false, 'reopened'), $client);
+                        $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $freshOpening->data->deliveryId), $client);
+                        $client->write();
+                        self::assertSame(
+                            [SignalTypeConstants::PAGE_RESPONSE], array_column($this->unpackActionPageFrames($this->read($socket)), 'type'),
+                        );
+                        $fresh = $this->parsePageRecoveryAction($client, 'after-reopen');
+                        self::assertNotInstanceOf(ActionRequestSource::class, $fresh->signalSource);
+                        self::assertSame([], $this->pending());
+                        return;
+                    }
+                    $vetoesFirstRefinement = $browserIntent === 'first veto';
+                    $socketRouter->deliveryPageUsesInstanceParam = $vetoesFirstRefinement;
+                    $refinement = $this->acceptUpdate($client, $vetoesFirstRefinement ? ['id' => 24] : ['filter' => 'current']);
+                    $client->write();
+                    self::assertSame([], $this->read($socket), 'The packed control must wait for the local registry verdict');
+                    $socketRouter->queueSignalEnvelope($refinement);
+                    $this->master->drain();
+                    $socketRouter->deliveryPageUsesInstanceParam = false;
+                    self::assertSame($params, $socketRouter->pageSubscription($acceptKey)->params);
+                    if (!$vetoesFirstRefinement) {
+                        self::assertTrue($client->isDeliveryPending('delivery', $refinement->data->deliveryId));
+                        self::assertCount(1, $this->worker->requests);
+                        self::assertSame($refinement->data->deliveryId, array_pop($this->worker->requests)->signal->data->deliveryId);
+                        $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $refinement->data->deliveryId), $client);
+                    }
+                    self::assertFalse($client->isDeliveryPending('delivery', $refinement->data->deliveryId));
+                }
+                if ($stopSession !== null) {
+                    self::assertNull($stopSession->session->endReason());
+                    $stopSession->session->end(PeerSessionEndReason::Left);
+                    $this->master->retirePeerPageReturns($stopSession);
+                    self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+                }
+                if ($identityChanges) {
+                    $captured = $this->parsePageRecoveryAction($client, 'before-identity-change');
+                    self::assertInstanceOf(ActionRequestSource::class, $captured->signalSource);
+                    self::assertSame($deliveryId, $captured->signalSource->pageDelivery?->deliveryId);
+                    $this->browser->identity = ConnectionIdentity::resolved(41);
+                    if ($older !== null) {
+                        $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $older->data->deliveryId), $client);
+                        $this->master->drain();
+                        self::assertFalse($client->isDeliveryPending('delivery', $older->data->deliveryId));
+                    }
+                    $fresh = $this->parsePageRecoveryAction($client, 'after-identity-change');
+                    $socketRouter->queueSignalEnvelope($captured);
+                    if ($veto) {
+                        $socketRouter->queueSignalEnvelope($fresh);
+                    }
+                    $this->master->drain();
+                    $client->write();
+                    self::assertSame([
+                        [$this->transportActionError('before-identity-change', DeliveryFlowPage::CHANGE)],
+                        null,
+                    ], [
+                        $this->unpackActionPageFrames($this->read($socket)),
+                        $fresh->signalSource instanceof ActionRequestSource ? $fresh->signalSource->pageDelivery : null,
+                    ]);
+                    return;
+                }
+                if ($older !== null) {
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                    $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $older->data->deliveryId), $client);
+                    $this->master->drain();
+                    self::assertFalse($client->isDeliveryPending('delivery', $older->data->deliveryId));
+                }
+                if ($checkAction) {
+                    $action = $this->parsePageRecoveryAction($client, 'after-residual-return');
+                    $freshDelivery = $action->signalSource instanceof ActionRequestSource ? $action->signalSource->pageDelivery : null;
+                    self::assertSame([
+                        $browserIntent === 'obsolete relay' ? null : $deliveryId,
+                        isset($captured) ? 'owner' : null,
+                    ], [$freshDelivery?->deliveryId, ($captured ?? null)?->signalSource->pageDelivery?->returningAgent()]);
+                    if (isset($captured)) {
+                        $socketRouter->queueSignalEnvelope($captured);
+                        $frames[] = $this->transportActionError('before-residual-return', DeliveryFlowPage::CHANGE);
+                    }
+                    if ($freshDelivery !== null) {
+                        $socketRouter->queueSignalEnvelope($action);
+                        $frames[] = $this->transportActionError('after-residual-return', DeliveryFlowPage::CHANGE);
+                    }
+                    $this->master->drain();
+                    self::assertSame([], $this->worker->requests);
+                }
+            } finally {
+                $app->setValue(null, $previousApp);
+            }
             $client->write();
-            self::assertSame($leave ? [] : [['type' => 'page_resubscribe', 'data' => ['page' => 'delivery', 'params' => ['id' => 23]]]],
-                $this->read($socket));
+            self::assertSame($frames, $this->unpackActionPageFrames($this->read($socket)));
             self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+            if ($veto || $workerStop || $firstRefinement || $vetoBeforeRelay || $verdictPending || $refinementCompleted || $localLoss) {
+                self::assertSame([], $this->pending());
+                return;
+            }
             if ($leave && !$reenter) {
                 self::assertSame([], $this->pending());
                 return;
@@ -2477,6 +2805,1539 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         }
     }
 
+    /** @return iterable<string, array{bool, bool, ?string, ?string, 4?: ?string, 5?: string}> Arrival order and opening lifetime */
+    public static function ordinaryPageReturnArrivals(): iterable
+    {
+        yield 'patch before replacement confirmation' => [false, false, null, null];
+        yield 'patch after replacement confirmation' => [true, false, null, null];
+        yield 'decimal patch after older completion' => [true, true, 'before', null];
+        yield 'decimal patch before older completion' => [false, true, 'after', null];
+        yield 'decimal patch after leaving' => [true, true, null, 'leave'];
+        yield 'decimal patch after reopening the same page' => [false, true, null, 'reopen'];
+        yield 'patch between candidate and worker start' => [false, false, null, null, 'candidate'];
+        yield 'candidate goes unplaced before the next start' => [false, false, null, null, 'unplaced'];
+        yield 'returned attempt sees a newer worker on its original node' => [false, false, null, null, 'back to relay'];
+        yield 'same confirmed successor after mirror reconnect' => [false, false, null, null, 'mirror reconnect'];
+        yield 'leaves while waiting for worker start' => [false, false, null, 'leave', 'candidate'];
+        yield 'reopens while waiting for worker start' => [false, false, null, 'reopen', 'candidate'];
+        yield 'session ends while waiting for worker start' => [false, false, null, 'session ended', 'candidate'];
+        yield 'first subscribe returns after update completion' => [true, false, null, null, 'update first'];
+        yield 'first subscribe returns before update completion' => [true, false, null, null, 'return first'];
+        yield 'full answer held without completion' => [true, false, null, null, 'answered opening'];
+        yield 'actions around first subscribe return' => [true, false, null, null, 'actions'];
+        yield 'another update before control is written' => [true, false, null, null, 'refine control'];
+        yield 'another update after control is packed' => [true, false, null, 'packed', 'refine control'];
+        yield 'update return keeps its opening through another update' => [true, false, null, 'packed', 'refine update control'];
+        yield 'same peer session with a replaced socket writer' => [true, false, null, 'replaced writer', 'refine update control'];
+        yield 'instance update refused after control is packed' => [true, false, null, 'packed veto', 'refine update control'];
+        yield 'return awaits a pending update that is refused' => [true, false, null, 'waiting veto', 'refine update control'];
+        yield 'legacy return uses the accepted refinement' => [false, false, null, 'packed', 'legacy return'];
+        yield 'legacy return keeps the address after a local veto' => [false, false, null, 'packed veto', 'legacy return'];
+        yield 'ordinary stop joins a packed return before the first session ends' => [true, false, null, 'packed', 'ordinary stop'];
+        yield 'ordinary stop follows a discarded return' => [true, false, null, 'discarded', 'ordinary stop'];
+        yield 'completed refinement precedes the older placement return' => [true, false, null, null, 'completed refinement'];
+        yield 'local veto precedes the exact ordinary return' => [true, false, null, 'early veto', 'veto before return'];
+        yield 'local veto leaves a newer update awaiting its verdict' => [true, false, null, 'veto chain', 'veto before return'];
+        yield 'ordinary stop after completion and local veto' => [true, false, null, null, 'stop after veto'];
+        yield 'same-session worker stop follows a FIFO return' => [true, false, null, null, 'same-session stop'];
+        yield 'first browser byte precedes the exact FIFO wake' => [true, false, null, 'partial write', 'waiting FIFO'];
+        yield 'browser TLS retention precedes the exact FIFO wake' => [true, false, null, 'retained write', 'waiting FIFO'];
+        yield 'FIFO first arrives after a browser byte' => [true, false, null, 'partial write', 'late FIFO'];
+        yield 'FIFO first arrives after browser TLS retention' => [true, false, null, 'retained write', 'late FIFO'];
+        yield 'FIFO follows the first subscribe control after a browser byte' => [true, false, null, 'partial write', 'late opening FIFO'];
+        yield 'FIFO follows the first subscribe control after TLS retention' => [true, false, null, 'retained write', 'late opening FIFO'];
+        yield 'action parsed after the first subscribe control byte' => [true, false, null, 'partial write', 'late opening FIFO', 'late'];
+        yield 'action parsed after first subscribe control retention' => [true, false, null, 'retained write', 'late opening FIFO', 'late'];
+        yield 'parsed action dispatched after first subscribe control byte' => [true, false, null, 'partial write', 'late opening FIFO', 'queued'];
+        yield 'queued action dispatched after first control retention' => [true, false, null, 'retained write', 'late opening FIFO', 'queued'];
+        yield 'action after first control with only a candidate' => [true, false, null, 'partial write', 'late opening FIFO', 'candidate'];
+        yield 'action after first control and update completion' => [true, false, null, 'retained write', 'late opening FIFO', 'completed'];
+        yield 'FIFO wakes after the first subscribe control starts' => [true, false, null, 'partial write', 'waiting opening FIFO'];
+        yield 'FIFO follows a local loss control after a browser byte' => [true, false, null, 'partial write', 'late loss FIFO'];
+        yield 'FIFO follows a local loss control after TLS retention' => [true, false, null, 'retained write', 'late loss FIFO'];
+        yield 'second return owns a packed update control' => [true, false, null, 'packed', 'second return'];
+        yield 'second return can replace a control after a zero write' => [true, false, null, 'zero write', 'second return'];
+        yield 'second return arrives after a plain prefix' => [true, false, null, 'partial write', 'second return'];
+        yield 'second return arrives after TLS retention' => [true, false, null, 'retained write', 'second return'];
+        yield 'update returns before the first subscribe' => [true, false, null, null, 'second before subscribe'];
+        yield 'update returns after the first subscribe' => [true, false, null, null, 'second after subscribe'];
+        yield 'identity changes before control is written' => [true, false, null, 'identity changed', 'refine control'];
+        yield 'leaves before control is written' => [true, false, null, 'leave', 'refine control'];
+        yield 'reopens before control is written' => [true, false, null, 'reopen', 'refine control'];
+    }
+
+    /**
+     * @param bool $placementFirst Whether the socket master learns the new order before the return
+     * @param bool $decimal Whether browser JSON carries an integral decimal
+     * @param ?string $olderCompletion When the older worker completion reaches the socket
+     * @param ?string $browserIntent Change to the original opening or session before recovery
+     * @param ?string $stage Candidate without a start or completion of an update to the first subscribe
+     * @param ?string $openingAction Action admission around the writer of the first subscribe's control
+     */
+    #[DataProvider('ordinaryPageReturnArrivals')]
+    public function testOrdinaryPageReturnAfterPlacementRecovery(
+        bool $placementFirst, bool $decimal, ?string $olderCompletion, ?string $browserIntent, ?string $stage = null, ?string $openingAction = null,
+    ): void {
+        $startsWrite = in_array($browserIntent, ['partial write', 'retained write'], true);
+        $offersControl = $startsWrite || $browserIntent === 'zero write';
+        $transport = $offersControl
+            ? $this->createMockForIntersectionOfInterfaces([SocketTransportInterface::class, SocketWriteRetention::class]) : null;
+        [$client, $socket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH)), $transport);
+        $openingFifo = in_array($stage, ['late opening FIFO', 'waiting opening FIFO'], true);
+        $lateLossFifo = $stage === 'late loss FIFO';
+        $lateFifo = in_array($stage, ['late FIFO', 'late opening FIFO', 'late loss FIFO'], true);
+        $observeControlWrite = !$lateFifo || $openingFifo;
+        $firstOffer = null;
+        if ($transport !== null) {
+            $retained = 0;
+            $retains = $browserIntent === 'retained write';
+            $zeroWrite = $browserIntent === 'zero write';
+            $native = $client->getSocket();
+            $transport->method('close')->willReturnCallback(static fn () => socket_close($native));
+            $transport->method('pendingWriteBytes')->willReturnCallback(static function () use (&$retained): int {
+                return $retained;
+            });
+            $transport->method('write')->willReturnCallback(static function (string $bytes) use (
+                $native, $retains, $zeroWrite, &$retained, &$firstOffer, &$observeControlWrite,
+            ): int {
+                if ($observeControlWrite && $firstOffer === null) {
+                    $firstOffer = $bytes;
+                    if ($retains) {
+                        $retained = strlen($bytes);
+                        return 0;
+                    }
+                    return $zeroWrite ? 0 : socket_write($native, $bytes, 1);
+                }
+                if ($retained > 0) {
+                    self::assertStringStartsWith($firstOffer, $bytes);
+                    $retained = 0;
+                }
+                return socket_write($native, $bytes);
+            });
+            $browserIntent = null;
+        }
+        $acceptKey = $client->acceptKey;
+        $twoSubscribeReturns = in_array($stage, ['second before subscribe', 'second after subscribe'], true);
+        $firstSubscribe = $twoSubscribeReturns || $openingFifo
+            || in_array($stage, ['update first', 'return first', 'answered opening', 'actions', 'refine control'], true);
+        $waitsForPlacement = in_array($stage, ['candidate', 'unplaced', 'back to relay', 'mirror reconnect'], true);
+        $legacyReturn = $stage === 'legacy return';
+        $ordinaryStop = $stage === 'ordinary stop';
+        $completedRefinement = $stage === 'completed refinement';
+        $earlyVeto = $stage === 'veto before return';
+        $sameSessionStop = $stage === 'same-session stop';
+        $waitingFifo = $stage === 'waiting FIFO' || $stage === 'waiting opening FIFO';
+        $stopAfterVeto = $stage === 'stop after veto';
+        $firstStop = $waitingFifo || $lateFifo || $stopAfterVeto;
+        $refinesControl = $legacyReturn || $ordinaryStop || in_array($stage, ['refine control', 'refine update control', 'second return'], true);
+        $vetoesUpdate = in_array($browserIntent, ['packed veto', 'waiting veto'], true);
+        $actionsAroundBasisChange = $stage === 'second return' && !$offersControl;
+        if (!$firstSubscribe) {
+            $opening = $this->subscribe($client, params: ['id' => 23, 'filter' => 'all']);
+            if ($completedRefinement || $lateFifo) {
+                $this->deliver($this->addressedPageReply($opening->data, false, 'opened'), $client);
+            }
+            $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $opening->data->deliveryId), $client);
+            if ($completedRefinement || $lateFifo) {
+                $client->write();
+                self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($this->unpackActionPageFrames($this->read($socket)), 'type'));
+                $observeControlWrite = true;
+            }
+        }
+        $router = Hilos::$sr;
+        $previousCluster = Hilos::$cluster;
+
+        [$socketPeer, $socketToRelay, $outgoing] = $this->connectPeer('socket', 'relay', logicalSession: true);
+        [$relayPeer, $relayToSocket, $returns] = $this->connectPeer('relay', 'socket', logicalSession: true);
+        [, $socketToSuccessor, $retryOutput] = $this->connectPeer('socket', 'remote', $socketPeer, logicalSession: true);
+        [$successorPeer, $successorToSocket, $retryInput] = $this->connectPeer('remote', 'socket', logicalSession: true);
+        $app = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        try {
+            $app->setValue(null, $stage === 'actions' || $actionsAroundBasisChange || $legacyReturn || $ordinaryStop || $completedRefinement
+                || $earlyVeto || $sameSessionStop || $waitingFifo || $lateFifo ? DeliveryFlowActionHilos::class : DeliveryFlowPlacementHilos::class);
+            $this->master->registerServer($socketPeer);
+            if (!$firstSubscribe) {
+                $router->bindPageAgent($acceptKey, 'delivery', 'owner', null, 'relay');
+            }
+            $socketCluster = new ClusterContext();
+            Hilos::$cluster = $socketCluster;
+            $socketCluster->registerLeadership(new SnapshotTestLeadership('socket', 1));
+            $socketCluster->registerClientSignalSink($this->master);
+            $executor = $this->createStub(PlacementExecutor::class);
+            $mesh = $this->createStub(PlacementMesh::class);
+            if ($openingAction !== null) {
+                $executor->method('placementProfile')->willReturn(ResourceProfile::none());
+                $executor->method('executePlacement')->willReturn(1);
+                $executor->method('placedWorkerId')->willReturn(1);
+                $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+            }
+            $socketPlacement = new ClusterPlacement('socket', $mesh, $executor);
+            $socketCluster->registerPlacement($socketPlacement);
+            if ($legacyReturn || $ordinaryStop || $completedRefinement || $sameSessionStop || $waitingFifo || $lateFifo) {
+                $socketCluster->registerWorkerPlacement($socketPlacement);
+            }
+            $previous = $this->confirmOrdinaryPageWorker($socketPlacement, 'relay', 1);
+            self::assertTrue($previous->equals($socketPlacement->confirmedWorkerOrder('owner', 'relay')));
+
+            $relay = new DeliveryFlowMaster();
+            $relayRouter = Hilos::$sr;
+            $relayWorker = new DeliveryFlowWorkerServer();
+            $relay->registerServer($relayWorker);
+            $relay->registerServer($relayPeer);
+            $relayCluster = new ClusterContext();
+            $this->registerPagePeer($relayCluster, $relay, 'relay', $acceptKey);
+
+            $successor = new DeliveryFlowMaster();
+            $successorRouter = Hilos::$sr;
+            $successorWorker = new DeliveryFlowWorkerServer();
+            $successor->registerServer($successorWorker);
+            $successor->registerServer($successorPeer);
+            if ($stage === 'second return' || $twoSubscribeReturns || $ordinaryStop || $waitingFifo || $lateFifo) {
+                $successorPlacement = $this->beginRelayRecovery(
+                    localWorker: $ordinaryStop || $openingAction === 'completed' ? 1 : null,
+                    nodeId: 'remote', sequence: $ordinaryStop ? 1 : 2,
+                );
+                if ($ordinaryStop) {
+                    $order = new PlacementId('socket', 1, 2);
+                    PlaceRequestFixture::receive($successorPlacement, 'socket', new PeerPlaceAgentDTO('owner', null, $order));
+                    $this->confirmOrdinaryPageWorker($successorPlacement, 'remote', 2);
+                    $successorPlacement->noteAgentStarted('owner', null, placementId: $order);
+                    $successor->drain();
+                }
+                $successorCluster = Hilos::$cluster;
+            } else {
+                $successorCluster = new ClusterContext();
+            }
+            $this->registerPagePeer($successorCluster, $successor, 'remote', $acceptKey);
+            $successorCluster->registerClientSignalSink($successor);
+
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            $older = $olderCompletion === null ? null : $this->acceptUpdate($client, ['filter' => 'older']);
+            if ($older !== null) {
+                $router->updatePageSubscription('delivery', $older->data);
+                $this->master->route($older, new RemoteAgentDestination('relay', 'owner'), $this->worker, $socketPeer);
+                $bytes = PeerTestSession::drainWriter($socketToRelay, $outgoing);
+                Hilos::$sr = $relayRouter;
+                Hilos::$cluster = $relayCluster;
+                $this->feedPeerWire($relayToSocket, $returns, $bytes);
+                $relay->drain();
+                self::assertCount(1, $relayWorker->requests);
+            }
+
+            Hilos::$sr = $relayRouter;
+            Hilos::$cluster = $relayCluster;
+            if (!$firstStop) {
+                $relayPlacement = $this->beginRelayRecovery();
+                $relayCluster = Hilos::$cluster;
+                $this->registerPagePeer($relayCluster, $relay, 'relay', $acceptKey);
+            }
+
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            $client->acceptJson(match (true) {
+                $firstSubscribe => '{"type":"page_subscribe","page":"delivery","params":{"id":23,"filter":"all"}}',
+                $decimal => '{"type":"page_update_subscription","page":"delivery","params":{"filter":23.0}}',
+                default => '{"type":"page_update_subscription","page":"delivery","params":{"filter":"current"}}',
+            });
+            $request = $router->getNextQueuedSignal();
+            if ($firstSubscribe) {
+                self::assertInstanceOf(WebSocketPageSubscribeSignalDTO::class, $request?->data);
+                $router->subscribeToPage('delivery', $request->data);
+                $router->bindPageAgent($acceptKey, 'delivery', 'owner', null, 'relay');
+            } else {
+                self::assertInstanceOf(WebSocketPageUpdateSubscriptionSignalDTO::class, $request?->data);
+                self::assertSame(['filter' => $decimal ? 23.0 : 'current'], $request->data->params);
+            }
+            $deliveryId = $request->data->deliveryId;
+            if ($firstSubscribe) {
+                $this->master->route($request, new RemoteAgentDestination('relay', 'owner'), $this->worker, $socketPeer);
+            } else {
+                $this->routeOrdinaryPageRefinement($router, $request, 'relay');
+            }
+            $admission = $client->pageReturnAdmission($deliveryId);
+            self::assertNotNull($admission);
+            $bytes = PeerTestSession::drainWriter($socketToRelay, $outgoing);
+
+            Hilos::$sr = $relayRouter;
+            Hilos::$cluster = $relayCluster;
+            $this->feedPeerWire($relayToSocket, $returns, $bytes);
+            $relay->drain();
+            self::assertCount($firstStop ? 0 : 1, $this->heldAgentFrames($relay));
+            self::assertCount($older === null && !$firstStop ? 0 : 1, $relayWorker->requests);
+
+            $queueCompletion = function () use ($relay, $acceptKey, $older, $relayToSocket, $returns): string {
+                $completion = $this->ordinaryPeerPageCompletion($acceptKey, $older->data->deliveryId);
+                Hilos::$sr->queueSignalEnvelope($completion);
+                $relay->drain();
+                [$line] = $this->takePeerClientSignalLines($relayToSocket, $returns);
+                return $line . "\n";
+            };
+            $completionWire = $olderCompletion === 'before' ? $queueCompletion() : null;
+            $answerWire = null;
+            if ($stage === 'answered opening') {
+                $relayRouter->queueSignalEnvelope($this->addressedPageReply($request->data, false, 'current opening'));
+                $relay->drain();
+                $answerWire = PeerTestSession::drainWriter($relayToSocket, $returns);
+            }
+            if ($stopAfterVeto) {
+                $relayRouter->queueSignalEnvelope($this->ordinaryPeerPageCompletion($acceptKey, $deliveryId));
+                $relay->drain();
+                $completionWire = PeerTestSession::drainWriter($relayToSocket, $returns);
+            }
+            if ($firstStop) {
+                $relay->onAgentStopped('owner');
+            } else {
+                $this->confirmOrdinaryPageWorker($relayPlacement, $stage === 'unplaced' ? 'intermediate' : 'remote', 2);
+            }
+            $relay->drain();
+            self::assertSame([], $this->heldAgentFrames($relay));
+            $lines = $this->takePeerClientSignalLines($relayToSocket, $returns);
+            self::assertCount(1, $lines);
+            $return = PeerDTO::fromWire($lines[0]);
+            self::assertInstanceOf(PeerClientSignalDTO::class, $return);
+            self::assertSame($admission->peer->id, $return->pageAdmissionId);
+            self::assertSame($firstStop ? null : $deliveryId, $return->pageRecoveryDeliveryId);
+            self::assertSame($firstSubscribe ? ['id' => 23, 'filter' => 'all'] : ['filter' => $decimal ? 23 : 'current'],
+                $return->signal->data->data->params);
+            $recoveryWire = $lines[0] . "\n";
+            if ($legacyReturn) {
+                $frame = json_decode($recoveryWire, true, flags: JSON_THROW_ON_ERROR);
+                unset($frame[PeerClientSignalDTO::FIELD_PAGE_RECOVERY_DELIVERY_ID]);
+                $recoveryWire = json_encode($frame, JSON_THROW_ON_ERROR) . "\n";
+            }
+            if ($olderCompletion === 'after') {
+                $completionWire = $queueCompletion();
+            }
+
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            if (($placementFirst || $waitsForPlacement) && !$firstStop) {
+                $this->confirmOrdinaryPageWorker($socketPlacement, $stage === 'unplaced' ? 'intermediate' : 'remote', 2,
+                    workerStarted: $placementFirst || $stage === 'mirror reconnect');
+            }
+            if ($stage === 'mirror reconnect') {
+                $topics = PlacementTopicsFixture::forPlacement($socketPlacement);
+                $topics->retire('socket');
+                $socketPlacement->onMembershipLeadershipChanged();
+                self::assertNull($socketPlacement->confirmedWorkerOrder('owner', 'remote'));
+            }
+            $updateCompletion = null;
+            if ($completedRefinement) {
+                $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                    'requestId' => 'before-newer-update'], JSON_THROW_ON_ERROR));
+                $captured = $router->getNextQueuedSignal();
+                self::assertInstanceOf(ActionRequestSource::class, $captured?->signalSource);
+                self::assertSame($deliveryId, $captured->signalSource->pageDelivery?->deliveryId);
+            }
+            if (($firstSubscribe && !$openingFifo) || $completedRefinement) {
+                $update = $this->acceptUpdate($client, ['filter' => $completedRefinement ? 'applied' : 'current']);
+                $this->routeOrdinaryPageRefinement($router, $update, 'remote');
+                $bytes = PeerTestSession::drainWriter($socketToSuccessor, $retryOutput);
+
+                Hilos::$sr = $successorRouter;
+                Hilos::$cluster = $successorCluster;
+                $this->feedPeerWire($successorToSocket, $retryInput, $bytes);
+                $successor->drain();
+                if ($twoSubscribeReturns) {
+                    self::assertSame([], $successorWorker->requests);
+                    self::assertCount(1, $this->heldAgentFrames($successor));
+                    $this->confirmOrdinaryPageWorker($successorPlacement, 'socket', 3);
+                    $successor->drain();
+                } else {
+                    self::assertCount(1, $successorWorker->requests);
+                    $this->handle(array_pop($successorWorker->requests)->signal);
+                    $successor->drain();
+                }
+                $lines = $this->takePeerClientSignalLines($successorToSocket, $retryInput);
+                self::assertCount(1, $lines);
+                $completion = PeerDTO::fromWire($lines[0]);
+                self::assertInstanceOf(PeerClientSignalDTO::class, $completion);
+                if ($twoSubscribeReturns) {
+                    self::assertSame(SignalConstants::PAGE_RESUBSCRIBE, $completion->signal->signalName->getName());
+                    self::assertSame($update->data->deliveryId, $completion->pageRecoveryDeliveryId);
+                } else {
+                    self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion->signal->signalName->getName());
+                    self::assertSame($update->data->deliveryId, $completion->signal->data->data->deliveryId);
+                }
+                $updateCompletion = $lines[0] . "\n";
+
+                Hilos::$sr = $router;
+                Hilos::$cluster = $socketCluster;
+                if (!in_array($stage, ['return first', 'actions', 'second after subscribe'], true)) {
+                    $this->feedPeerWire($socketToSuccessor, $retryOutput, $updateCompletion);
+                    $this->master->drain();
+                    self::assertFalse($client->isDeliveryPending('delivery', $update->data->deliveryId));
+                }
+            }
+            if ($stopAfterVeto) {
+                $this->feedPeerWire($socketToRelay, $outgoing, $completionWire);
+                $this->master->drain();
+                self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+            }
+            if ($earlyVeto || $stopAfterVeto) {
+                $router->deliveryPageUsesInstanceParam = true;
+                $veto = $this->acceptUpdate($client, ['id' => 24]);
+                $later = $browserIntent === 'veto chain' ? $this->acceptUpdate($client, ['id' => 25]) : null;
+                $router->queueSignalEnvelope($veto);
+                $this->master->drain();
+                self::assertFalse($client->isDeliveryPending('delivery', $veto->data->deliveryId));
+                if ($later === null && !$stopAfterVeto) {
+                    $captured = $this->parsePageRecoveryAction($client, 'after-local-veto');
+                    self::assertInstanceOf(ActionRequestSource::class, $captured->signalSource);
+                    self::assertSame($deliveryId, $captured->signalSource->pageDelivery?->deliveryId);
+                }
+            }
+            if ($stage === 'actions') {
+                $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                    'requestId' => 'parsed-before-return'], JSON_THROW_ON_ERROR));
+                $parsed = $router->getNextQueuedSignal();
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $parsed?->data);
+            }
+            if ($answerWire !== null) {
+                $this->feedPeerWire($socketToRelay, $outgoing, $answerWire);
+                $this->master->drain();
+                self::assertTrue($client->hasPendingWrite());
+                self::assertTrue($client->isDeliveryPending('delivery', $deliveryId));
+                $client->write();
+                self::assertSame([], $this->read($socket));
+            }
+            if (!$waitsForPlacement && !$refinesControl && !$earlyVeto && $browserIntent !== null) {
+                $client->acceptJson('{"type":"page_unsubscribe","page":"delivery"}');
+                $this->master->drain();
+                if ($browserIntent === 'reopen') {
+                    $client->acceptJson('{"type":"page_subscribe","page":"delivery","params":{"id":23,"filter":23.0}}');
+                    $this->master->drain();
+                    $reopened = array_pop($this->worker->requests)->signal;
+                }
+            }
+            if ($olderCompletion === 'before') {
+                $this->feedPeerWire($socketToRelay, $outgoing, $completionWire);
+                $client->refuseRecoveryAdmission = true;
+            }
+            if ($browserIntent === 'waiting veto') {
+                $refused = $this->acceptUpdate($client, ['id' => 24]);
+            }
+            if ($lateLossFifo) {
+                $this->master->noteNodeUnreachable('relay', microtime(true));
+            } else {
+                $this->feedPeerWire($socketToRelay, $outgoing, $recoveryWire);
+            }
+            $this->master->drain();
+            if ($earlyVeto || $stopAfterVeto) {
+                if ($later !== null) {
+                    self::assertTrue($client->isDeliveryPending('delivery', $later->data->deliveryId));
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                    $router->queueSignalEnvelope($later);
+                } elseif (!$stopAfterVeto) {
+                    $router->queueSignalEnvelope($captured);
+                }
+                $this->master->drain();
+                $client->write();
+                $frames = [['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => [
+                    'page' => 'delivery', 'params' => ['id' => 23, 'filter' => 'current'],
+                ]]];
+                if ($later === null && !$stopAfterVeto) {
+                    $frames[] = $this->transportActionError('after-local-veto', DeliveryFlowPage::CHANGE);
+                }
+                self::assertSame($frames, $this->unpackActionPageFrames($this->read($socket)));
+                self::assertSame([], $this->pending());
+                return;
+            }
+            if ($completedRefinement) {
+                self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+                self::assertNull($client->pageReturnAdmission($deliveryId));
+                self::assertSame('owner', $captured->signalSource->pageDelivery->returningAgent());
+                $router->queueSignalEnvelope($captured);
+                $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                    'requestId' => 'after-newer-update'], JSON_THROW_ON_ERROR));
+                $this->master->drain();
+
+                $publication = DeliveryFrame::fromJson('{"type":"toast","data":"current opening"}');
+                self::assertSame(BrowserDeliveryAdmission::Accepted,
+                    $client->admitDeliveryFrame($publication->withPageScope($client->pageOpeningId('delivery'))));
+                $client->write();
+                self::assertSame([
+                    $this->transportActionError('before-newer-update', DeliveryFlowPage::CHANGE),
+                    ['type' => 'toast', 'data' => 'current opening'],
+                ], $this->unpackActionPageFrames($this->read($socket)));
+                $action = $this->takePeerPageAction($socketToSuccessor, $retryOutput);
+                self::assertSame('after-newer-update', $action->signal->data->requestId);
+                self::assertNull($action->actionPageDeliveryId);
+                self::assertSame([], $this->pending());
+                return;
+            }
+            if ($waitsForPlacement) {
+                self::assertTrue($client->isDeliveryPending('delivery', $deliveryId));
+                $client->write();
+                self::assertSame([], $this->read($socket));
+                $this->feedPeerWire($socketToRelay, $outgoing, $recoveryWire);
+                if ($browserIntent === 'session ended') {
+                    $admission->peer->session->session->end(PeerSessionEndReason::Left);
+                    $this->master->retirePeerPageReturns($admission->peer->session);
+                } elseif ($browserIntent !== null) {
+                    $client->acceptJson('{"type":"page_unsubscribe","page":"delivery"}');
+                    $this->master->drain();
+                    if ($browserIntent === 'reopen') {
+                        $reopened = $this->subscribe($client, params: ['id' => 23, 'filter' => 'fresh']);
+                    }
+                }
+                if ($stage === 'unplaced') {
+                    $record = new PlacementRecord('owner', null, null, PlacementState::Unplaced, placementId: new PlacementId('socket', 1, 2));
+                    PlacementTopicsFixture::receiveView($socketPlacement, 'socket', new PlacementView(
+                        'socket', [], new PlacementSnapshot('socket', 1, 3, [$record]),
+                    ));
+                    $this->master->drain();
+                    self::assertTrue($client->isDeliveryPending('delivery', $deliveryId));
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                }
+                $this->confirmOrdinaryPageWorker(
+                    $socketPlacement,
+                    $stage === 'back to relay' ? 'relay' : 'remote',
+                    in_array($stage, ['unplaced', 'back to relay'], true) ? 3 : 2,
+                    revision: $stage === 'mirror reconnect' ? 2 : 4,
+                );
+                $this->master->drain();
+            } elseif (in_array($stage, ['return first', 'actions', 'second after subscribe'], true)) {
+                self::assertTrue($client->isDeliveryPending('delivery', $update->data->deliveryId));
+                $client->write();
+                self::assertSame([], $this->read($socket));
+                if ($stage === 'actions') {
+                    $router->queueSignalEnvelope($parsed);
+                    $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                        'requestId' => 'parsed-after-return'], JSON_THROW_ON_ERROR));
+                    $this->master->drain();
+                    self::assertSame('', PeerTestSession::drainWriter($socketToSuccessor, $retryOutput));
+                    self::assertSame([], $this->worker->requests);
+                }
+                $this->feedPeerWire($socketToSuccessor, $retryOutput, $updateCompletion);
+                $this->master->drain();
+            }
+            if ($olderCompletion === 'after') {
+                $this->feedPeerWire($socketToRelay, $outgoing, $recoveryWire);
+                $this->master->drain();
+            }
+            if ($olderCompletion === 'after') {
+                $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 2);
+                self::assertTrue($client->isDeliveryPending('delivery', $older->data->deliveryId));
+                $client->write();
+                self::assertSame([], $this->read($socket));
+                self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+                $this->feedPeerWire($socketToRelay, $outgoing, $completionWire);
+                $this->master->drain();
+            }
+            if ($sameSessionStop || $waitingFifo || $lateFifo) {
+                $client->holdBrowserWrite = true;
+                $client->write();
+                $client->holdBrowserWrite = false;
+                self::assertTrue($client->hasPendingWrite());
+                self::assertSame([], $this->read($socket));
+
+                $nextOrder = $this->confirmOrdinaryPageWorker($socketPlacement, $sameSessionStop ? 'relay' : 'remote', $sameSessionStop ? 3 : 2);
+                $next = $this->acceptUpdate($client, ['filter' => 'refined-before-writer']);
+                $this->routeOrdinaryPageRefinement($router, $next, $sameSessionStop ? 'relay' : 'remote');
+                $nextId = $next->data->deliveryId;
+                $nextAdmission = $client->pageReturnAdmission($nextId);
+                $completionWire = null;
+                if ($sameSessionStop) {
+                    self::assertSame($admission->peer->session, $client->pageReturnAdmission($nextId)?->peer->session);
+                    $bytes = PeerTestSession::drainWriter($socketToRelay, $outgoing);
+                    Hilos::$sr = $relayRouter;
+                    Hilos::$cluster = $relayCluster;
+                    PlaceRequestFixture::receive($relayPlacement, 'socket', new PeerPlaceAgentDTO('owner', null, $nextOrder));
+                    $this->confirmOrdinaryPageWorker($relayPlacement, 'relay', 3);
+                    $relayPlacement->noteAgentStarted('owner', null, placementId: $nextOrder);
+                    $relay->drain();
+                    $this->feedPeerWire($relayToSocket, $returns, $bytes);
+                    $relay->drain();
+                    self::assertCount(1, $relayWorker->requests);
+                    $relay->onAgentStopped('owner');
+                    $relay->drain();
+                    $lines = $this->takePeerClientSignalLines($relayToSocket, $returns);
+                    $fifoId = $deliveryId;
+                } else {
+                    $bytes = PeerTestSession::drainWriter($socketToSuccessor, $retryOutput);
+                    Hilos::$sr = $successorRouter;
+                    Hilos::$cluster = $successorCluster;
+                    $this->feedPeerWire($successorToSocket, $retryInput, $bytes);
+                    $successor->drain();
+                    self::assertCount(1, $this->heldAgentFrames($successor));
+                    if ($openingAction === 'completed') {
+                        $successorPlacement->noteAgentStarted('owner', null, placementId: $nextOrder);
+                        $successor->drain();
+                        self::assertCount(1, $successorWorker->requests);
+                        $successorRouter->queueSignalEnvelope($this->ordinaryPeerPageCompletion($acceptKey, $nextId));
+                        $successor->drain();
+                        $completionWire = PeerTestSession::drainWriter($successorToSocket, $retryInput);
+                    }
+                    $this->confirmOrdinaryPageWorker($successorPlacement, 'socket', 3);
+                    $successor->drain();
+                    $lines = $this->takePeerClientSignalLines($successorToSocket, $retryInput);
+                    $fifoId = $nextId;
+                }
+                self::assertCount($completionWire === null ? 1 : 0, $lines);
+                if ($completionWire === null) {
+                    $nextReturn = PeerDTO::fromWire($lines[0]);
+                    self::assertInstanceOf(PeerClientSignalDTO::class, $nextReturn);
+                    self::assertNotNull($nextReturn->pageAdmissionId);
+                    self::assertSame($sameSessionStop ? null : $nextId, $nextReturn->pageRecoveryDeliveryId);
+                }
+
+                Hilos::$sr = $router;
+                Hilos::$cluster = $socketCluster;
+                if ($waitingFifo || $lateFifo) {
+                    $localOrder = $this->confirmOrdinaryPageWorker(
+                        $socketPlacement, 'socket', 3, workerStarted: $lateFifo && $openingAction === null,
+                    );
+                    if ($openingAction !== null && $openingAction !== 'candidate') {
+                        PlaceRequestFixture::receive($socketPlacement, 'socket', new PeerPlaceAgentDTO('owner', null, $localOrder));
+                        $socketPlacement->noteAgentStarted('owner', null, placementId: $localOrder);
+                        self::assertTrue($localOrder->equals($socketPlacement->confirmedLocalWorkerOrder('owner')));
+                    }
+                }
+                $earlyAction = $openingAction === 'queued' ? $this->parsePageRecoveryAction($client, 'before-fifo') : null;
+                if ($lateFifo) {
+                    self::assertTrue($client->isDeliveryPending('delivery', $nextId));
+                    $client->write();
+                    self::assertNotNull($firstOffer);
+                }
+                if ($openingAction !== null) {
+                    self::assertNull($client->pageOpeningId('delivery'));
+                    if ($completionWire !== null) {
+                        $this->feedPeerWire($socketToSuccessor, $retryOutput, $completionWire);
+                        $this->master->drain();
+                        self::assertFalse($client->isDeliveryPending('delivery', $nextId));
+                    }
+                    $earlyAction ??= $this->parsePageRecoveryAction($client, 'before-fifo');
+                    $router->queueSignalEnvelope($earlyAction);
+                    $this->master->drain();
+                    $ordinary = $openingAction === 'candidate' || $openingAction === 'completed';
+                    self::assertSame($ordinary ? ['before-fifo'] : [], array_map(
+                        static fn (DaemonAgentMessageDTO $message): ?string => $message->signal->data->requestId, $this->worker->requests,
+                    ), 'The first local worker admission must respect the exact pending return');
+                    self::assertSame($openingAction === 'candidate', $client->isDeliveryPending('delivery', $nextId));
+                    if ($openingAction !== 'completed') {
+                        $this->feedPeerWire($socketToSuccessor, $retryOutput, $lines[0] . "\n");
+                        $this->master->drain();
+                    }
+                    $client->write();
+                    $expected = [['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => [
+                        'page' => 'delivery', 'params' => ['id' => 23, 'filter' => 'refined-before-writer'],
+                    ]]];
+                    if (!$ordinary) {
+                        $expected[] = $this->transportActionError('before-fifo', DeliveryFlowPage::CHANGE);
+                    }
+                    self::assertSame($expected, $this->unpackActionPageFrames($this->read($socket)));
+                    self::assertSame([], $this->read($socket));
+                    return;
+                }
+                $this->feedPeerWire(
+                    $sameSessionStop ? $socketToRelay : $socketToSuccessor,
+                    $sameSessionStop ? $outgoing : $retryOutput,
+                    $lines[0] . "\n",
+                );
+                $this->master->drain();
+                self::assertSame($waitingFifo, $client->isDeliveryPending('delivery', $nextId));
+                if ($lateFifo) {
+                    PeerTestSession::drainWriter($socketToSuccessor, $retryOutput); // Acknowledge the received return.
+                    $action = $this->parsePageRecoveryAction($client, 'after-late-fifo');
+                    self::assertInstanceOf(ActionRequestSource::class, $action->signalSource);
+                    self::assertSame($nextId, $action->signalSource->pageDelivery?->deliveryId);
+                    if ($openingFifo) {
+                        self::assertNull($client->pageOpeningId('delivery'));
+                        $proofSession = $nextAdmission?->peer->session;
+                        self::assertNotNull($proofSession);
+                        $proofSession->session->end(PeerSessionEndReason::Left);
+                        $this->master->retirePeerPageReturns($proofSession);
+                        $fresh = $this->parsePageRecoveryAction($client, 'after-fifo-session-ended');
+                        self::assertNotInstanceOf(ActionRequestSource::class, $fresh->signalSource);
+                    }
+                    $router->queueSignalEnvelope($action);
+                    $this->master->drain();
+                    self::assertSame([], $this->worker->requests);
+                    self::assertSame('', PeerTestSession::drainWriter($socketToSuccessor, $retryOutput));
+                    $client->write();
+                    self::assertSame([
+                        ['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => [
+                            'page' => 'delivery', 'params' => ['id' => 23, 'filter' => 'refined-before-writer'],
+                        ]],
+                        $this->transportActionError('after-late-fifo', DeliveryFlowPage::CHANGE),
+                    ], $this->unpackActionPageFrames($this->read($socket)));
+                    self::assertSame([], $this->pending());
+                    return;
+                }
+                if ($waitingFifo) {
+                    $client->write();
+                    self::assertNotNull($firstOffer);
+                }
+                $before = $this->parsePageRecoveryAction($client, 'before-fifo-wake');
+                self::assertInstanceOf(ActionRequestSource::class, $before->signalSource);
+                self::assertSame($fifoId, $before->signalSource->pageDelivery?->deliveryId);
+                self::assertSame('owner', $before->signalSource->pageDelivery->returningAgent());
+                if ($waitingFifo) {
+                    if ($openingFifo) {
+                        self::assertNull($client->pageOpeningId('delivery'));
+                    }
+                    $this->confirmOrdinaryPageWorker($socketPlacement, 'socket', 3, revision: 4);
+                    $this->master->drain();
+                    self::assertFalse($client->isDeliveryPending('delivery', $nextId));
+                } else {
+                    $client->write();
+                }
+                $after = $this->parsePageRecoveryAction($client, 'after-fifo-wake');
+                self::assertInstanceOf(ActionRequestSource::class, $after->signalSource);
+                self::assertSame($before->signalSource->pageDelivery, $after->signalSource->pageDelivery);
+                if ($sameSessionStop) {
+                    $admission->peer->session->session->end(PeerSessionEndReason::Left);
+                    $this->master->retirePeerPageReturns($admission->peer->session);
+                    $fresh = $this->parsePageRecoveryAction($client, 'after-original-session-ended');
+                    self::assertNotInstanceOf(ActionRequestSource::class, $fresh->signalSource);
+                }
+                $router->queueSignalEnvelope($before);
+                $router->queueSignalEnvelope($after);
+                $this->master->drain();
+                $client->write();
+                self::assertSame([
+                    ['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => [
+                        'page' => 'delivery', 'params' => ['id' => 23, 'filter' => 'refined-before-writer'],
+                    ]],
+                    $this->transportActionError('before-fifo-wake', DeliveryFlowPage::CHANGE),
+                    $this->transportActionError('after-fifo-wake', DeliveryFlowPage::CHANGE),
+                ], $this->unpackActionPageFrames($this->read($socket)));
+                self::assertSame([], $this->pending());
+                return;
+            }
+            if ($refinesControl) {
+                if (in_array($browserIntent, ['packed', 'packed veto', 'replaced writer', 'discarded'], true)) {
+                    $client->holdBrowserWrite = true;
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                    self::assertTrue($client->hasPendingWrite());
+                    $client->holdBrowserWrite = false;
+                    if ($browserIntent === 'replaced writer') {
+                        $socketToRelay->close();
+                        socket_close($outgoing);
+                        [, $socketToRelay, $outgoing] = $this->connectPeer('socket', 'relay', $socketPeer);
+                        self::assertTrue($admission->peer->session->attachTo($socketToRelay, 0));
+                    }
+                    if ($ordinaryStop) {
+                        $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                            'requestId' => 'captured-by-first-return'], JSON_THROW_ON_ERROR));
+                        $captured = $router->getNextQueuedSignal();
+                        self::assertInstanceOf(ActionRequestSource::class, $captured?->signalSource);
+                        self::assertSame($deliveryId, $captured->signalSource->pageDelivery?->deliveryId);
+                        if ($browserIntent === 'discarded') {
+                            $admission->peer->session->session->end(PeerSessionEndReason::Left);
+                            $this->master->retirePeerPageReturns($admission->peer->session);
+                            $client->write();
+                            self::assertSame([], $this->read($socket));
+                        }
+                    }
+                    $browserIntent = null;
+                }
+                if ($vetoesUpdate) {
+                    $router->deliveryPageUsesInstanceParam = true;
+                    $refused ??= $this->acceptUpdate($client, ['id' => 24]);
+                    $client->write();
+                    self::assertSame([], $this->read($socket));
+                    $router->queueSignalEnvelope($refused);
+                    $this->master->drain();
+                    $browserIntent = null;
+                    self::assertFalse($client->isDeliveryPending('delivery', $refused->data->deliveryId));
+                    self::assertSame(['id' => 23, 'filter' => 'current'], $router->pageSubscription($acceptKey)->params);
+                    $router->deliveryPageUsesInstanceParam = false;
+                } else {
+                    if ($offersControl) {
+                        $client->write();
+                        self::assertNotNull($firstOffer);
+                        $client->sendFrame('{"type":"toast","data":"after the control"}');
+                    }
+                    $refined = $this->acceptUpdate($client, ['filter' => 'refined-before-writer']);
+                    if (!$offersControl) {
+                        $client->write();
+                        self::assertSame([], $this->read($socket));
+                    }
+                    $this->routeOrdinaryPageRefinement($router, $refined, 'remote');
+                    $bytes = PeerTestSession::drainWriter($socketToSuccessor, $retryOutput);
+                    Hilos::$sr = $successorRouter;
+                    Hilos::$cluster = $successorCluster;
+                    $this->feedPeerWire($successorToSocket, $retryInput, $bytes);
+                    $successor->drain();
+                    if ($stage === 'second return') {
+                        self::assertSame([], $successorWorker->requests);
+                        self::assertCount(1, $this->heldAgentFrames($successor));
+                        $this->confirmOrdinaryPageWorker($successorPlacement, 'socket', 3);
+                        $successor->drain();
+                    } elseif ($ordinaryStop) {
+                        self::assertCount(1, $successorWorker->requests);
+                        $successor->onAgentStopped('owner');
+                        $successor->drain();
+                    } else {
+                        self::assertCount(1, $successorWorker->requests);
+                        $this->handle(array_pop($successorWorker->requests)->signal);
+                        $successor->drain();
+                    }
+                    if ($ordinaryStop) {
+                        $stopLines = $this->takePeerClientSignalLines($successorToSocket, $retryInput);
+                        self::assertCount(1, $stopLines);
+                        $stop = PeerDTO::fromWire($stopLines[0]);
+                        self::assertInstanceOf(PeerClientSignalDTO::class, $stop);
+                        self::assertSame(SignalConstants::PAGE_RESUBSCRIBE, $stop->signal->signalName->getName());
+                        self::assertNotNull($stop->pageAdmissionId);
+                        self::assertNull($stop->pageRecoveryDeliveryId);
+                        $bytes = $stopLines[0] . "\n";
+                    } else {
+                        $bytes = PeerTestSession::drainWriter($successorToSocket, $retryInput);
+                    }
+                    Hilos::$sr = $router;
+                    Hilos::$cluster = $socketCluster;
+                    $this->feedPeerWire($socketToSuccessor, $retryOutput, $bytes);
+                    $this->master->drain();
+                    self::assertFalse($client->isDeliveryPending('delivery', $refined->data->deliveryId));
+                    if ($stage === 'second return') {
+                        if ($actionsAroundBasisChange) {
+                            $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                                'requestId' => 'first-basis'], JSON_THROW_ON_ERROR));
+                            $this->master->drain();
+                        }
+                        $admission->peer->session->session->end(PeerSessionEndReason::Left);
+                        $this->master->retirePeerPageReturns($admission->peer->session);
+                        if ($actionsAroundBasisChange) {
+                            $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                                'requestId' => 'second-basis'], JSON_THROW_ON_ERROR));
+                            $this->master->drain();
+                            $outbound = PeerTestSession::drainWriter($socketToSuccessor, $retryOutput);
+                            foreach (explode("\n", trim($outbound)) as $line) {
+                                if ($line !== '') {
+                                    self::assertNotInstanceOf(PeerSignalDTO::class, PeerDTO::fromWire($line));
+                                }
+                            }
+                            self::assertSame([], $this->worker->requests);
+                        }
+                    }
+                    if ($ordinaryStop && $admission->peer->session->session->endReason() === null) {
+                        $admission->peer->session->session->end(PeerSessionEndReason::Left);
+                        $this->master->retirePeerPageReturns($admission->peer->session);
+                    }
+                    if ($browserIntent === 'identity changed') {
+                        $this->browser->identity = ConnectionIdentity::resolved(41);
+                    } elseif ($browserIntent !== null) {
+                        $client->acceptJson('{"type":"page_unsubscribe","page":"delivery"}');
+                        $this->master->drain();
+                        if ($browserIntent === 'reopen') {
+                            $reopened = $this->subscribe($client, params: ['id' => 23, 'filter' => 'fresh']);
+                        }
+                    }
+                }
+            }
+            if ($twoSubscribeReturns) {
+                $client->holdBrowserWrite = true;
+                $client->write();
+                $client->holdBrowserWrite = false;
+                $admission->peer->session->session->end(PeerSessionEndReason::Left);
+                $this->master->retirePeerPageReturns($admission->peer->session);
+            }
+            if ($browserIntent !== 'session ended') {
+                self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+            }
+            self::assertFalse($client->refuseRecoveryAdmission);
+            $client->write();
+            if ($offersControl) {
+                $client->write();
+            }
+            $frames = $this->read($socket);
+            if ($browserIntent !== 'session ended') {
+                self::assertNull($client->pageReturnAdmission($deliveryId));
+                $this->feedPeerWire($socketToRelay, $outgoing, $recoveryWire);
+                $this->master->drain();
+                $client->write();
+                self::assertSame([], $this->read($socket));
+            }
+            if (!$placementFirst && !$waitsForPlacement && $olderCompletion !== 'after' && !$legacyReturn) {
+                $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 2);
+            }
+            if ($browserIntent !== null) {
+                self::assertSame([], $frames);
+                if (isset($reopened)) {
+                    self::assertTrue($client->isDeliveryPending('delivery', $reopened->data->deliveryId));
+                }
+                return;
+            }
+
+            $fullParams = [
+                'id' => 23,
+                'filter' => $refinesControl && !$vetoesUpdate && !$startsWrite ? 'refined-before-writer' : ($decimal ? 23 : 'current'),
+            ];
+            $control = ['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => $fullParams]];
+            if ($stage === 'actions') {
+                self::assertSame([
+                    $this->transportActionError('parsed-before-return', DeliveryFlowPage::CHANGE),
+                    $this->transportActionError('parsed-after-return', DeliveryFlowPage::CHANGE),
+                    $control,
+                ], $this->unpackActionPageFrames($frames));
+            } elseif ($actionsAroundBasisChange) {
+                self::assertSame([
+                    $control,
+                    $this->transportActionError('first-basis', DeliveryFlowPage::CHANGE),
+                    $this->transportActionError('second-basis', DeliveryFlowPage::CHANGE),
+                ], $this->unpackActionPageFrames($frames));
+            } elseif ($offersControl) {
+                self::assertSame([$control, ['type' => 'toast', 'data' => 'after the control']], $this->unpackActionPageFrames($frames));
+            } else {
+                self::assertSame([$control], $frames);
+            }
+            self::assertSame([], $this->pending());
+            if ($legacyReturn || $ordinaryStop) {
+                if ($ordinaryStop) {
+                    $router->queueSignalEnvelope($captured);
+                }
+                $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE,
+                    'requestId' => 'after-ordinary-return'], JSON_THROW_ON_ERROR));
+                $this->master->drain();
+                $client->write();
+                self::assertSame($ordinaryStop ? [$this->transportActionError('captured-by-first-return', DeliveryFlowPage::CHANGE)] : [],
+                    $this->unpackActionPageFrames($this->read($socket)));
+                $action = $ordinaryStop ? $this->takePeerPageAction($socketToSuccessor, $retryOutput)
+                    : $this->takePeerPageAction($socketToRelay, $outgoing);
+                self::assertSame('after-ordinary-return', $action->signal->data->requestId);
+                self::assertNull($action->actionPageDeliveryId);
+                return;
+            }
+            if ($firstSubscribe) {
+                self::assertNull($client->pageOpeningId('delivery'));
+            }
+            if ($stage === 'second return' || $twoSubscribeReturns) {
+                return;
+            }
+
+            $client->acceptJson(json_encode(['type' => 'page_subscribe', 'page' => 'delivery', 'params' => $control['data']['params']],
+                JSON_THROW_ON_ERROR));
+            $retry = $router->getNextQueuedSignal();
+            self::assertInstanceOf(WebSocketPageSubscribeSignalDTO::class, $retry?->data);
+            $router->subscribeToPage('delivery', $retry->data);
+            $router->bindPageAgent($acceptKey, 'delivery', 'owner', null, 'remote');
+            $this->master->route($retry, new RemoteAgentDestination('remote', 'owner'), $this->worker, $socketPeer);
+            $bytes = PeerTestSession::drainWriter($socketToSuccessor, $retryOutput);
+            Hilos::$sr = $successorRouter;
+            Hilos::$cluster = $successorCluster;
+            $this->feedPeerWire($successorToSocket, $retryInput, $bytes);
+            $successor->drain();
+            self::assertCount(1, $successorWorker->requests);
+            self::assertSame($fullParams, $successorWorker->requests[0]->signal->data->params);
+            self::assertNotSame($deliveryId, $successorWorker->requests[0]->signal->data->deliveryId);
+        } finally {
+            foreach ([[$socketToRelay, $outgoing], [$relayToSocket, $returns], [$socketToSuccessor, $retryOutput],
+                [$successorToSocket, $retryInput]] as [$link, $reader]) {
+                $link->close();
+                socket_close($reader);
+            }
+            Hilos::$cluster = $previousCluster;
+            Hilos::$sr = $router;
+            $app->setValue(null, $previousApp);
+        }
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Socket parsing the action in browser order
+     * @param string $requestId Original browser correlation
+     * @return SignalDTO Action captured before its first dispatch
+     */
+    private function parsePageRecoveryAction(DeliveryFlowClient $client, string $requestId): SignalDTO
+    {
+        $client->acceptJson(json_encode([
+            'type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE, 'requestId' => $requestId,
+        ], JSON_THROW_ON_ERROR));
+        $action = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $action?->data);
+
+        return $action;
+    }
+
+    /**
+     * @param DeliveryFlowRouter $router Socket master's registry and routing fixture
+     * @param SignalDTO $update Update parsed from the browser
+     * @param string $nodeId Serving peer chosen for this revision
+     */
+    private function routeOrdinaryPageRefinement(DeliveryFlowRouter $router, SignalDTO $update, string $nodeId): void
+    {
+        $router->deliveryUpdateDestination = new RemoteAgentDestination($nodeId, 'owner');
+        try {
+            $router->queueSignalEnvelope($update);
+            $this->master->drain();
+        } finally {
+            $router->deliveryUpdateDestination = null;
+        }
+    }
+
+    /**
+     * @param PeerLink $link Socket master's peer writer
+     * @param Socket $reader Receiver of the peer wire
+     * @return PeerSignalDTO The one forwarded action among transport acknowledgments
+     */
+    private function takePeerPageAction(PeerLink $link, Socket $reader): PeerSignalDTO
+    {
+        $wire = PeerTestSession::drainWriter($link, $reader);
+        $frames = $wire === '' ? [] : array_map(PeerDTO::fromWire(...), explode("\n", trim($wire)));
+        $actions = array_values(array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerSignalDTO
+            && $frame->signal->data instanceof WebSocketActionSignalDTO));
+        self::assertCount(1, $actions);
+        return $actions[0];
+    }
+
+    /** @param string $stage Delivery boundary at which the action follows the page request */
+    #[TestWith(['fifo'])]
+    #[TestWith(['update fifo'])]
+    #[TestWith(['refusal before placement proof'])]
+    #[TestWith(['policy restart on relay'])]
+    #[TestWith(['worker already received action'])]
+    #[TestWith(['legacy peer'])]
+    #[TestWith(['late at relay'])]
+    #[TestWith(['writer replaced'])]
+    #[TestWith(['session ended'])]
+    #[TestWith(['starts on relay'])]
+    #[TestWith(['socket sees return first'])]
+    #[TestWith(['socket sees placement first'])]
+    #[TestWith(['old return before confirmation'])]
+    #[TestWith(['old return after confirmation'])]
+    #[TestWith(['socket loses last return basis'])]
+    #[TestWith(['socket loses return during update'])]
+    #[TestWith(['local replacement report'])]
+    #[TestWith(['route candidate without worker proof'])]
+    #[TestWith(['resubscribes before action dispatch'])]
+    #[TestWith(['no request id'])]
+    public function testPageActionCannotOvertakeItsOrdinaryPageReturn(string $stage): void
+    {
+        $app = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        $app->setValue(null, DeliveryFlowActionHilos::class);
+        $this->pages = new PageSignalRouter($this->factory, new ActionRouteConfig(DeliveryFlowActionHilos::getPageActionRoutes()));
+        $router = Hilos::$sr;
+        $previousCluster = Hilos::$cluster;
+        [$client, $socket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH)));
+        [$neighbor, $neighborSocket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH)));
+        [$socketPeer, $toRelay, $outgoing] = $this->connectPeer('socket', 'relay', logicalSession: true);
+        [$relayPeer, $toSocket, $returns] = $this->connectPeer('relay', 'socket', logicalSession: $stage !== 'session ended');
+        [, $direct, $directOutput] = $this->connectPeer('socket', 'remote', $socketPeer, logicalSession: true);
+        [$remotePeer, $fromSocket, $directInput] = $this->connectPeer('remote', 'socket', logicalSession: true);
+        [, $relayed, $relayOutput] = $this->connectPeer('relay', 'remote', $relayPeer, logicalSession: true);
+        [, $fromRelay, $relayInput] = $this->connectPeer('remote', 'relay', $remotePeer, logicalSession: true);
+        $links = [[$toRelay, $outgoing], [$toSocket, $returns], [$direct, $directOutput], [$fromSocket, $directInput],
+            [$relayed, $relayOutput], [$fromRelay, $relayInput]];
+        $workerAlreadyReceivedAction = $stage === 'worker already received action';
+        $losesBasis = in_array($stage, ['socket loses last return basis', 'socket loses return during update'], true);
+        $sendAction = static function (DeliveryFlowClient $tab, ?string $requestId, string $action = DeliveryFlowPage::CHANGE): void {
+            $tab->acceptJson(json_encode(array_filter([
+                'type' => SignalTypeConstants::ACTION, 'action' => $action, 'requestId' => $requestId,
+            ], static fn (?string $value): bool => $value !== null), JSON_THROW_ON_ERROR));
+        };
+        try {
+            if ($stage === 'update fifo') {
+                Hilos::$cluster = null;
+                $opening = $this->subscribe($client, params: ['id' => 23, 'filter' => 'all']);
+                $this->deliver($this->ordinaryPeerPageCompletion($client->acceptKey, $opening->data->deliveryId), $client);
+            }
+            $this->master->registerServer($socketPeer);
+            $socketCluster = new ClusterContext();
+            Hilos::$cluster = $socketCluster;
+            $socketCluster->registerLeadership(new SnapshotTestLeadership('socket', 1));
+            $socketCluster->registerClientSignalSink($this->master);
+            $executor = $this->createStub(PlacementExecutor::class);
+            $executor->method('placementProfile')->willReturn(ResourceProfile::none());
+            $executor->method('executePlacement')->willReturn(1);
+            $executor->method('placedWorkerId')->willReturn(1);
+            $mesh = $this->createStub(PlacementMesh::class);
+            $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+            $socketPlacement = new ClusterPlacement('socket', $mesh, $executor);
+            $socketCluster->registerPlacement($socketPlacement);
+            $socketCluster->registerWorkerPlacement($socketPlacement);
+            $this->confirmOrdinaryPageWorker(
+                $socketPlacement, 'relay', $stage === 'policy restart on relay' || $workerAlreadyReceivedAction ? 2 : 1,
+            );
+
+            $relay = new DeliveryFlowMaster();
+            $relayRouter = Hilos::$sr;
+            $relayWorker = new DeliveryFlowWorkerServer($workerAlreadyReceivedAction ? $relay->getAgentManagerDaemon() : null);
+            $relay->registerServer($relayWorker);
+            $relay->registerServer($relayPeer);
+            $localStart = $workerAlreadyReceivedAction || in_array($stage, ['starts on relay', 'policy restart on relay'], true);
+            $relayPlacement = $this->beginRelayRecovery(localWorker: $localStart ? 1 : null);
+            $relayCluster = Hilos::$cluster;
+            $this->registerPagePeer($relayCluster, $relay, 'relay', $client->acceptKey);
+            $relayCluster->registerClientSignalSink($relay);
+            $origin = $stage === 'session ended'
+                ? $this->installPeerSession($relayPeer, $toSocket, 'socket') : $toSocket->nodeSession();
+            self::assertNotNull($origin);
+
+            $remote = new DeliveryFlowMaster();
+            $remoteRouter = Hilos::$sr;
+            $remoteWorker = new DeliveryFlowWorkerServer();
+            $remote->registerServer($remoteWorker);
+            $remote->registerServer($remotePeer);
+            $remoteCluster = new ClusterContext();
+            $this->registerPagePeer($remoteCluster, $remote, 'remote', $client->acceptKey);
+
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            $client->acceptJson($stage === 'update fifo'
+                ? '{"type":"page_update_subscription","page":"delivery","params":{"filter":"current"}}'
+                : '{"type":"page_subscribe","page":"delivery","params":{"id":23}}');
+            $this->master->drain();
+            self::assertTrue($toRelay->hasPendingWrite());
+            $behind = $workerAlreadyReceivedAction || in_array($stage, [
+                'fifo', 'update fifo', 'legacy peer', 'writer replaced', 'session ended', 'starts on relay',
+                'no request id', 'refusal before placement proof', 'old return before confirmation', 'old return after confirmation',
+            ], true);
+            if ($behind) {
+                $sendAction($client, $stage === 'no request id' ? null : 'before-return');
+                if ($stage === 'fifo') {
+                    $sendAction($neighbor, 'neighbor');
+                    $sendAction($client, 'agent', DeliveryFlowAgent::CHANGE);
+                }
+                $this->master->drain();
+            }
+            $wire = PeerTestSession::drainWriter($toRelay, $outgoing);
+            $fields = array_map(static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR), explode("\n", trim($wire)));
+            if ($behind) {
+                self::assertSame($fields[0][PeerSignalDTO::FIELD_SIGNAL]['data']['deliveryId'], $fields[1]['actionPageDeliveryId']);
+                self::assertArrayNotHasKey('actionPageDeliveryId', $fields[1][PeerSignalDTO::FIELD_SIGNAL]);
+                self::assertArrayNotHasKey('actionPageDeliveryId', $fields[1][PeerSignalDTO::FIELD_SIGNAL]['data']);
+            }
+            if ($stage === 'fifo') {
+                self::assertArrayNotHasKey('actionPageDeliveryId', $fields[2]);
+                self::assertArrayNotHasKey('actionPageDeliveryId', $fields[3]);
+            }
+            if ($stage === 'legacy peer') {
+                unset($fields[1]['actionPageDeliveryId']);
+                $wire = implode("\n", array_map(static fn (array $frame): string => json_encode($frame, JSON_THROW_ON_ERROR), $fields)) . "\n";
+            }
+            Hilos::$sr = $relayRouter;
+            Hilos::$cluster = $relayCluster;
+            $this->feedPeerWire($toSocket, $returns, $wire);
+            $relay->drain();
+            self::assertCount($stage === 'fifo' ? 4 : ($behind ? 2 : 1), $this->heldAgentFrames($relay));
+            self::assertSame([], $relayWorker->requests);
+            if ($stage === 'writer replaced') {
+                PeerTestSession::drainWriter($toSocket, $returns);
+                $toSocket->close();
+                [, $toSocket, $returns] = $this->connectPeer('relay', 'socket', $relayPeer);
+                $links[] = [$toSocket, $returns];
+                self::assertTrue($origin->attachTo($toSocket, 0));
+            }
+            if ($stage === 'session ended') {
+                $origin->session->end(PeerSessionEndReason::Left);
+                $relay->drain();
+                self::assertSame([], $this->heldAgentFrames($relay));
+                self::assertSame([], $this->pending($relay));
+                self::assertFalse($origin->hasKnownActionRefusal());
+                $this->confirmOrdinaryPageWorker($relayPlacement, 'remote', 2);
+                $relay->drain();
+                self::assertFalse($relayed->hasPendingWrite());
+                self::assertSame([], $relayWorker->requests);
+                return;
+            }
+            if ($localStart) {
+                if ($workerAlreadyReceivedAction) {
+                    [$workerLink, $workerReader] = $this->connectSharedWorker($relayWorker, $relay->getAgentManagerDaemon(), new DeliveryFlowAgent());
+                    $relayWorker->useWorkerAdmission = true;
+                }
+                $order = new PlacementId('socket', 1, 2);
+                PlaceRequestFixture::receive($relayPlacement, 'socket', new PeerPlaceAgentDTO('owner', null, $order));
+                $this->confirmOrdinaryPageWorker($relayPlacement, 'relay', 2);
+                $relayPlacement->noteAgentStarted('owner', null, placementId: $order);
+                $relay->drain();
+                self::assertSame([], $this->heldAgentFrames($relay));
+                if ($workerAlreadyReceivedAction) {
+                    $workerLink->write();
+                    $workerFrames = explode("\n", trim($this->readBytes($workerReader)));
+                    self::assertCount(2, $workerFrames);
+                    $offered = WorkerDTO::factoryWorkerDTO($workerFrames[1]);
+                    self::assertInstanceOf(DaemonAgentMessageDTO::class, $offered);
+                    self::assertInstanceOf(WebSocketActionSignalDTO::class, $offered->signal->data);
+                    self::assertSame('before-return', $offered->signal->data->requestId);
+                    $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 3);
+                    $relay->onAgentStopped('owner');
+                    $relay->drain();
+
+                    $wire = PeerTestSession::drainWriter($toSocket, $returns);
+                    Hilos::$sr = $router;
+                    Hilos::$cluster = $socketCluster;
+                    $this->feedPeerWire($toRelay, $outgoing, $wire);
+                    $this->master->drain();
+                    $client->write();
+                    self::assertSame([['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => ['id' => 23]]]],
+                        $this->unpackActionPageFrames($this->read($socket)));
+                    self::assertFalse($direct->hasPendingWrite());
+                    self::assertFalse($relayed->hasPendingWrite());
+                    return;
+                }
+                self::assertCount($behind ? 2 : 1, $relayWorker->requests);
+                self::assertFalse($relayed->hasPendingWrite());
+                self::assertSame([], $this->takePeerClientSignalLines($toSocket, $returns));
+                if ($stage === 'starts on relay') {
+                    self::assertSame('before-return', $relayWorker->requests[1]->signal->data->requestId);
+                    return;
+                }
+                $relay->onAgentStopped('owner');
+                $relay->drain();
+                [$stopLine] = $this->takePeerClientSignalLines($toSocket, $returns);
+                $stop = PeerDTO::fromWire($stopLine);
+                self::assertInstanceOf(PeerClientSignalDTO::class, $stop);
+                self::assertNotNull($stop->pageAdmissionId);
+                self::assertNull($stop->pageRecoveryDeliveryId);
+                $stopWire = $stopLine . "\n";
+                Hilos::$sr = $router;
+                Hilos::$cluster = $socketCluster;
+                $this->feedPeerWire($toRelay, $outgoing, $stopWire);
+                $this->master->drain();
+                $sendAction($client, 'after-restart');
+                $this->master->drain();
+                $client->write();
+                self::assertSame([['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => ['id' => 23]]]],
+                    $this->unpackActionPageFrames($this->read($socket)));
+                $nextWire = PeerTestSession::drainWriter($toRelay, $outgoing);
+                Hilos::$sr = $relayRouter;
+                Hilos::$cluster = $relayCluster;
+                $relayPlacement->noteAgentStarted('owner', null, placementId: $order);
+                $this->feedPeerWire($toSocket, $returns, $nextWire);
+                $relay->drain();
+                self::assertCount(2, $relayWorker->requests);
+                self::assertSame('after-restart', $relayWorker->requests[1]->signal->data->requestId);
+                return;
+            }
+            $this->confirmOrdinaryPageWorker($relayPlacement, 'remote', 2);
+            $relay->drain();
+            self::assertSame([], $this->heldAgentFrames($relay));
+            if ($stage === 'late at relay') {
+                Hilos::$sr = $router;
+                Hilos::$cluster = $socketCluster;
+                $sendAction($client, 'before-return');
+                $this->master->drain();
+                $late = PeerTestSession::drainWriter($toRelay, $outgoing);
+                Hilos::$sr = $relayRouter;
+                Hilos::$cluster = $relayCluster;
+                $this->feedPeerWire($toSocket, $returns, $late);
+                $relay->drain();
+            }
+            $forwarded = PeerTestSession::drainWriter($relayed, $relayOutput);
+            if ($forwarded !== '') {
+                foreach (explode("\n", trim($forwarded)) as $line) {
+                    self::assertArrayNotHasKey('actionPageDeliveryId', json_decode($line, true, flags: JSON_THROW_ON_ERROR));
+                }
+                Hilos::$sr = $remoteRouter;
+                Hilos::$cluster = $remoteCluster;
+                $this->feedPeerWire($fromRelay, $relayInput, $forwarded);
+                $remote->drain();
+            }
+            self::assertSame($stage === 'fifo' ? ['neighbor', 'agent'] : [],
+                array_map(static fn (DaemonAgentMessageDTO $message): ?string => $message->signal->data->requestId, $remoteWorker->requests),
+                'Only independent actions may reach the replacement worker after the return');
+            $remoteWorker->requests = [];
+            $wire = PeerTestSession::drainWriter($toSocket, $returns);
+            if (in_array($stage, ['old return before confirmation', 'old return after confirmation'], true)) {
+                $wire = implode("\n", array_map(static function (string $line): string {
+                    $frame = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                    unset($frame[PeerClientSignalDTO::FIELD_PAGE_RECOVERY_DELIVERY_ID]);
+                    return json_encode($frame, JSON_THROW_ON_ERROR);
+                }, explode("\n", trim($wire)))) . "\n";
+            }
+
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            if ($stage === 'local replacement report') {
+                $order = $this->confirmOrdinaryPageWorker($socketPlacement, 'socket', 2, workerStarted: false);
+                PlaceRequestFixture::receive($socketPlacement, 'socket', new PeerPlaceAgentDTO('owner', null, $order));
+                self::assertNull($socketPlacement->confirmedLocalWorkerOrder('owner'));
+                $socketPlacement->noteAgentStarted('owner', null, placementId: $order);
+                self::assertTrue($order->equals($socketPlacement->confirmedLocalWorkerOrder('owner')));
+                self::assertNull($socketPlacement->confirmedWorkerOrder('owner', 'socket'));
+
+                $sendAction($client, 'before-return');
+                $this->master->drain();
+                self::assertSame([], $this->worker->requests, 'The first local worker admission must wait for the page to reopen');
+                $this->feedPeerWire($toRelay, $outgoing, $wire);
+                $this->master->drain();
+                $client->write();
+                self::assertSame([
+                    ['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => ['id' => 23]]],
+                    $this->transportActionError('before-return', DeliveryFlowPage::CHANGE),
+                ], $this->unpackActionPageFrames($this->read($socket)));
+                $client->acceptJson('{"type":"page_subscribe","page":"delivery","params":{"id":23}}');
+                $this->master->drain();
+                $sendAction($client, 'new-opening');
+                $this->master->drain();
+                self::assertCount(2, $this->worker->requests);
+                self::assertSame('new-opening', $this->worker->requests[1]->signal->data->requestId);
+                return;
+            }
+            $early = $stage === 'socket sees placement first';
+            if ($stage === 'route candidate without worker proof') {
+                $order = new PlacementId('socket', 1, 2);
+                $record = new PlacementRecord('owner', null, 'remote', PlacementState::Started, placementId: $order, workerStarted: false);
+                PlacementTopicsFixture::receiveView($socketPlacement, 'socket', new PlacementView(
+                    'socket', ['remote' => [new PeerPlacedAgentEntry('owner', null)]], new PlacementSnapshot('socket', 1, 2, [$record]),
+                ));
+                $sendAction($client, 'unconfirmed-candidate');
+                $this->master->drain();
+                $candidateWire = PeerTestSession::drainWriter($direct, $directOutput);
+                $ordinary = PeerDTO::fromWire(trim($candidateWire));
+                self::assertInstanceOf(PeerSignalDTO::class, $ordinary);
+                self::assertSame('unconfirmed-candidate', $ordinary->signal->data->requestId);
+                self::assertNull($ordinary->actionPageDeliveryId);
+                $client->write();
+                self::assertSame([], $this->read($socket));
+                Hilos::$sr = $remoteRouter;
+                Hilos::$cluster = $remoteCluster;
+                $this->feedPeerWire($fromSocket, $directInput, $candidateWire);
+                $remote->drain();
+                self::assertCount(1, $remoteWorker->requests);
+                $remoteWorker->requests = [];
+                Hilos::$sr = $router;
+                Hilos::$cluster = $socketCluster;
+                $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 3);
+            }
+            if ($early) {
+                $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 2);
+                $sendAction($client, 'before-return');
+                $this->master->drain();
+                self::assertFalse($direct->hasPendingWrite(), 'The replacement cannot overtake the exact page return');
+            }
+            if ($stage === 'old return after confirmation') {
+                $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 2);
+            }
+            if ($stage === 'refusal before placement proof') {
+                $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 2, workerStarted: false);
+            }
+            if ($stage === 'socket loses return during update') {
+                $refinement = $this->acceptUpdate($client, ['filter' => 'current']);
+                $sendAction($client, 'captured-before-expiry');
+                $captured = $router->getNextQueuedSignal();
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $captured?->data);
+            }
+            $this->feedPeerWire($toRelay, $outgoing, $wire);
+            $this->master->drain();
+            if ($stage === 'refusal before placement proof') {
+                $client->write();
+                self::assertSame([], $this->read($socket));
+                self::assertNotNull($client->pendingPageSubscribe());
+                self::assertTrue($client->hasReturnedPageOpening());
+                $sendAction($client, 'while-awaiting-placement');
+                $this->master->drain();
+                foreach ([[$direct, $directOutput], [$toRelay, $outgoing]] as [$link, $reader]) {
+                    $outbound = PeerTestSession::drainWriter($link, $reader);
+                    foreach (explode("\n", trim($outbound)) as $line) {
+                        if ($line !== '') {
+                            self::assertNotInstanceOf(PeerSignalDTO::class, PeerDTO::fromWire($line));
+                        }
+                    }
+                }
+            }
+            if (!$early && $stage !== 'route candidate without worker proof') {
+                $this->confirmOrdinaryPageWorker($socketPlacement, 'remote', 2, revision: $stage === 'refusal before placement proof' ? 3 : null);
+                $this->master->drain();
+            }
+            if ($losesBasis) {
+                $client->holdBrowserWrite = true;
+                $client->write();
+                $client->holdBrowserWrite = false;
+                if (!isset($captured)) {
+                    $sendAction($client, 'captured-before-expiry');
+                    $captured = $router->getNextQueuedSignal();
+                    self::assertInstanceOf(WebSocketActionSignalDTO::class, $captured?->data);
+                }
+                $session = $toRelay->nodeSession();
+                $session->session->end(PeerSessionEndReason::Left);
+                $this->master->retirePeerPageReturns($session);
+                $router->queueSignalEnvelope($captured);
+            }
+            $sendAction($client, 'after-return');
+            if ($stage === 'old return before confirmation' || $losesBasis) {
+                $this->master->drain();
+                $action = PeerTestSession::drainWriter($direct, $directOutput);
+                self::assertNotSame('', $action);
+                if ($losesBasis) {
+                    $frame = DeliveryFrame::fromJson('{"type":"toast","data":"live scoped publication"}');
+                    self::assertSame(BrowserDeliveryAdmission::Accepted,
+                        $client->admitDeliveryFrame($frame->withPageScope($client->pageOpeningId('delivery'))));
+                }
+                $client->write();
+                $signals = $this->unpackActionPageFrames($this->read($socket));
+                if ($losesBasis) {
+                    self::assertSame([
+                        $this->transportActionError('captured-before-expiry', DeliveryFlowPage::CHANGE),
+                        ['type' => 'toast', 'data' => 'live scoped publication'],
+                    ], $signals);
+                } else {
+                    self::assertEqualsCanonicalizing([
+                        ['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => ['id' => 23]]],
+                        $this->transportActionError('before-return', DeliveryFlowPage::CHANGE),
+                    ], $signals);
+                }
+                Hilos::$sr = $remoteRouter;
+                Hilos::$cluster = $remoteCluster;
+                $this->feedPeerWire($fromSocket, $directInput, $action);
+                $remote->drain();
+                self::assertCount(1, $remoteWorker->requests);
+                self::assertSame('after-return', $remoteWorker->requests[0]->signal->data->requestId);
+                if (isset($refinement)) {
+                    self::assertTrue($client->isDeliveryPending('delivery', $refinement->data->deliveryId));
+                }
+                return;
+            }
+            $reopened = $stage === 'resubscribes before action dispatch';
+            if ($reopened) {
+                $client->acceptJson('{"type":"page_subscribe","page":"delivery","params":{"id":23}}');
+            }
+            $this->master->drain();
+            self::assertSame($reopened, $direct->hasPendingWrite());
+
+            $client->write();
+            $neighbor->write();
+            $frames = $this->read($socket);
+            self::assertSame([], $this->read($neighborSocket));
+            $errors = [];
+            if (($behind && $stage !== 'no request id') || $early || $stage === 'late at relay') {
+                $errors[] = 'before-return';
+            }
+            if ($stage === 'refusal before placement proof') {
+                $errors[] = 'while-awaiting-placement';
+            }
+            $errors[] = 'after-return';
+            $params = $stage === 'update fifo' ? ['id' => 23, 'filter' => 'current'] : ['id' => 23];
+            $browserFrames = $this->unpackActionPageFrames($frames);
+            if (!$reopened) {
+                $recoveries = array_values(array_filter(
+                    $browserFrames, static fn (array $frame): bool => $frame['type'] === SignalConstants::PAGE_RESUBSCRIBE,
+                ));
+                self::assertSame([['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => $params]]], $recoveries);
+            }
+            $expected = array_map(fn (string $id): array => $this->transportActionError($id, DeliveryFlowPage::CHANGE), $errors);
+            if (!$reopened) {
+                self::assertSame($expected, array_values(array_filter(
+                    $browserFrames, static fn (array $frame): bool => $frame['type'] === SignalConstants::ACTION_ERROR,
+                )));
+            }
+
+            if (!$reopened) {
+                $client->acceptJson(json_encode(['type' => 'page_subscribe', 'page' => 'delivery', 'params' => $params], JSON_THROW_ON_ERROR));
+                $this->master->drain();
+            }
+            $retry = PeerTestSession::drainWriter($direct, $directOutput);
+            Hilos::$sr = $remoteRouter;
+            Hilos::$cluster = $remoteCluster;
+            $this->feedPeerWire($fromSocket, $directInput, $retry);
+            $remote->drain();
+            self::assertCount(1, $remoteWorker->requests);
+            $this->handle($remoteWorker->requests[0]->signal);
+            $remote->drain();
+            $answer = PeerTestSession::drainWriter($fromSocket, $directInput);
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            $this->feedPeerWire($direct, $directOutput, $answer);
+            $this->master->drain();
+            $client->write();
+            $answerFrames = $this->unpackActionPageFrames($this->read($socket));
+            self::assertContains(SignalTypeConstants::PAGE_RESPONSE, array_column($answerFrames, 'type'));
+            if ($reopened) {
+                $combined = [...$browserFrames, ...$answerFrames];
+                self::assertSame($expected, array_values(array_filter(
+                    $combined, static fn (array $frame): bool => $frame['type'] === SignalConstants::ACTION_ERROR,
+                )));
+                self::assertNotContains(SignalConstants::PAGE_RESUBSCRIBE, array_column($combined, 'type'));
+            } else {
+                self::assertNotContains(SignalConstants::ACTION_ERROR, array_column($answerFrames, 'type'));
+            }
+
+            $sendAction($client, 'new-opening');
+            $this->master->drain();
+            $action = PeerTestSession::drainWriter($direct, $directOutput);
+            foreach (explode("\n", trim($action)) as $line) {
+                self::assertArrayNotHasKey('actionPageDeliveryId', json_decode($line, true, flags: JSON_THROW_ON_ERROR));
+            }
+            Hilos::$sr = $remoteRouter;
+            Hilos::$cluster = $remoteCluster;
+            $this->feedPeerWire($fromSocket, $directInput, $action);
+            $remote->drain();
+            self::assertCount(2, $remoteWorker->requests);
+            $command = $remoteWorker->requests[1]->signal->data;
+            self::assertInstanceOf(WebSocketActionSignalDTO::class, $command);
+            self::assertSame('new-opening', $command->requestId);
+            self::assertSame([], $this->factory->page()->actionCalls);
+            $this->pages->dispatchAction($command, SignalSource::WEBSOCKET);
+            self::assertSame([$client->acceptKey], $this->factory->page()->actionCalls);
+            $remote->drain();
+            $reply = PeerTestSession::drainWriter($fromSocket, $directInput);
+            Hilos::$sr = $router;
+            Hilos::$cluster = $socketCluster;
+            $this->feedPeerWire($direct, $directOutput, $reply);
+            $this->master->drain();
+            $client->write();
+            $signals = $this->unpackActionPageFrames($this->read($socket));
+            self::assertSame([SignalConstants::ACTION_SUCCESS], array_column($signals, 'type'));
+            self::assertSame(['new-opening'], array_column($signals, 'requestId'));
+        } finally {
+            if (isset($workerLink, $workerReader)) {
+                $workerLink->close();
+                socket_close($workerReader);
+            }
+            Hilos::$cluster = $previousCluster;
+            Hilos::$sr = $router;
+            $app->setValue(null, $previousApp);
+            foreach ($links as [$link, $reader]) {
+                $link->close();
+                socket_close($reader);
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string, mixed>> $frames Physical socket messages
+     * @return list<array<string, mixed>> Browser signals within or outside a delivery packet
+     */
+    private function unpackActionPageFrames(array $frames): array
+    {
+        $signals = [];
+        foreach ($frames as $frame) {
+            array_push($signals, ...($frame['data']['frames'] ?? [$frame]));
+        }
+        return $signals;
+    }
+
+    /**
+     * @param ClusterPlacement $placement Master observing the start
+     * @param string $nodeId Confirmed worker's node
+     * @param int $sequence Position of the placement
+     * @param bool $workerStarted Whether the view includes the worker's start
+     * @param ?int $revision New snapshot revision for a second view of the same order
+     * @return PlacementId Order published for this worker
+     */
+    private function confirmOrdinaryPageWorker(
+        ClusterPlacement $placement, string $nodeId, int $sequence, bool $workerStarted = true, ?int $revision = null,
+    ): PlacementId {
+        $order = new PlacementId('socket', 1, $sequence);
+        $record = new PlacementRecord('owner', null, $nodeId, PlacementState::Started, placementId: $order, workerStarted: $workerStarted);
+        PlacementTopicsFixture::receiveView($placement, 'socket', new PlacementView(
+            'socket', [$nodeId => [new PeerPlacedAgentEntry('owner', null)]], new PlacementSnapshot('socket', 1, $revision ?? $sequence, [$record]),
+        ));
+        return $order;
+    }
+
+    /**
+     * @param ClusterContext $cluster Context private to the receiver
+     * @param DeliveryFlowMaster $master Receiver of addressed page signals
+     * @param string $nodeId Receiver's node
+     * @param string $acceptKey Browser advertised by the socket master
+     */
+    private function registerPagePeer(ClusterContext $cluster, DeliveryFlowMaster $master, string $nodeId, string $acceptKey): void
+    {
+        $cluster->registerAgentSignalSink($master);
+        $locations = new ClusterClientLocation($nodeId);
+        $locations->applySnapshot('socket', [$acceptKey]);
+        $cluster->registerClientLocation($locations);
+    }
+
     /** @return iterable<string, array{bool, ?bool}> Original operation and newer update's state on arrival */
     public static function terminalRecoveryArrivals(): iterable
     {
@@ -2491,6 +4352,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     #[TestWith(['completed'])]
     #[TestWith(['completed before stop'])]
     #[TestWith(['completed before worker loss'])]
+    #[TestWith(['pending during leader worker loss'])]
     #[TestWith(['all completed before stop visit'])]
     #[TestWith(['all completed before worker loss visit'])]
     #[TestWith(['completed while stop was parked'])]
@@ -2519,6 +4381,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $router = Hilos::$sr;
         $cluster = Hilos::$cluster;
         $runtime = Hilos::$rt;
+        $app = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        $leaderWorkerLoss = $change === 'pending during leader worker loss';
         if (in_array($change, ['identity held and thawed', 'other identity scope published'], true)) {
             Hilos::$rt = $this->restartHandoffRuntime($client->acceptKey);
             $this->browser->identity = ConnectionIdentity::resolved(7);
@@ -2531,26 +4396,39 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             'completed while stop was parked', 'socket master left while stop was parked', 'socket master changed writer while stop was parked',
         ], true);
         $older = $early ? $this->acceptUpdate($client, ['filter' => 'older']) : null;
-        if ($older !== null) {
-            $router->updatePageSubscription('delivery', $older->data);
-        }
         $update = $this->acceptUpdate($client, ['filter' => 'current']);
-        $router->updatePageSubscription('delivery', $update->data);
         [$socketPeer, $socketLink, $outgoing] = $this->connectPeer('socket', 'remote', logicalSession: true);
         [$servingPeer, $servingLink, $incoming] = $this->connectPeer('remote', 'socket', logicalSession: true);
+        $prepareUpdate = function (SignalDTO $signal) use ($socketPeer): void {
+            $dispatch = SignalDispatcherFixture::direct($signal);
+            foreach ($this->master->prepareSignalDispatch($dispatch, false, $this->worker, $this->server, $socketPeer) as $_) {
+            }
+        };
         $serving = null;
         $stopAttached = false;
         try {
+            if ($leaderWorkerLoss) {
+                $app->setValue(null, DeliveryFlowLeaderActionHilos::class);
+            }
             if ($older !== null) {
+                $prepareUpdate($older);
                 $this->master->route($older, new RemoteAgentDestination('remote', 'owner'), $this->worker, $socketPeer);
                 [$olderForwarded] = $this->takePeerFrames($socketLink, $outgoing, 1);
                 self::assertInstanceOf(PeerSignalDTO::class, $olderForwarded);
             }
+            $prepareUpdate($update);
             $this->master->route($update, new RemoteAgentDestination('remote', 'owner'), $this->worker, $socketPeer);
-            [$forwarded] = $this->takePeerFrames($socketLink, $outgoing, 1);
+            $updateWire = null;
+            if ($leaderWorkerLoss) {
+                $updateWire = PeerTestSession::drainWriter($socketLink, $outgoing);
+                $forwarded = PeerDTO::fromWire(trim($updateWire));
+            } else {
+                [$forwarded] = $this->takePeerFrames($socketLink, $outgoing, 1);
+            }
             self::assertInstanceOf(PeerSignalDTO::class, $forwarded);
             self::assertNotNull($forwarded->pageAdmissionId);
             $serving = new DeliveryFlowMaster();
+            $servingRouter = Hilos::$sr;
             $servingWorkers = new DeliveryFlowWorkerServer();
             $serving->registerServer($servingWorkers);
             $serving->registerServer($servingPeer);
@@ -2564,7 +4442,12 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             if ($older !== null) {
                 $servingPeer->onSignalReceived($servingLink, $olderForwarded);
             }
-            $servingPeer->onSignalReceived($servingLink, $forwarded);
+            if ($updateWire !== null) {
+                $this->feedPeerWire($servingLink, $incoming, $updateWire);
+                $serving->drain();
+            } else {
+                $servingPeer->onSignalReceived($servingLink, $forwarded);
+            }
             $accepted = SignalDispatcherFixture::owner($serving)->pendingPageIndex()->get($client->acceptKey, $update->data->deliveryId);
             self::assertSame($forwarded->pageAdmissionId, $accepted?->pageAdmission?->id);
             self::assertSame($servingLink->nodeSession(), $accepted?->pageAdmission?->session);
@@ -2642,14 +4525,23 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             }
             match ($change) {
                 'all completed before stop visit', 'all completed before worker loss visit' => null,
-                'completed before worker loss' => $serving->reportAgentsLostWithWorker(4, false, ['owner']),
+                'completed before worker loss', 'pending during leader worker loss' => $serving->reportAgentsLostWithWorker(4, false, ['owner']),
                 'completed while stop was parked', 'socket master changed writer while stop was parked'
                     => $serving->recoverPeerPageReturns('socket'),
                 default => $serving->onAgentStopped('owner'),
             };
             $serving->drain();
+            $servingCluster = Hilos::$cluster;
             self::assertTrue($servingLink->hasPendingWrite(), 'The current serving registration still needs one stop control');
-            $returns = $this->takePeerFrames($servingLink, $incoming, $older !== null && !$allCompleted ? 2 : 1);
+            $returnWire = null;
+            if ($leaderWorkerLoss) {
+                $lines = $this->takePeerClientSignalLines($servingLink, $incoming);
+                self::assertCount(1, $lines);
+                $returns = [PeerDTO::fromWire($lines[0])];
+                $returnWire = $lines[0] . "\n";
+            } else {
+                $returns = $this->takePeerFrames($servingLink, $incoming, $older !== null && !$allCompleted ? 2 : 1);
+            }
             if ($older !== null && !$allCompleted) {
                 $olderCompletion = $returns[0];
                 self::assertInstanceOf(PeerClientSignalDTO::class, $olderCompletion);
@@ -2666,16 +4558,22 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             Hilos::$cluster->registerClientSignalSink($this->master);
             $deliveryId = $update->data->deliveryId;
             if ($early) {
+                self::assertNotNull($client->pageReturnAdmission($older->data->deliveryId));
                 $socketPeer->onClientSignalReceived($socketLink, $earlyCompletion);
                 $socketPeer->onClientSignalReceived($socketLink, $olderCompletion);
                 self::assertFalse($client->isDeliveryPending('delivery', $older->data->deliveryId));
-            } elseif (!in_array($change, ['pending', 'pending update followed by a newer update'], true)) {
+                self::assertNull($client->pageReturnAdmission($older->data->deliveryId));
+            } elseif (!$leaderWorkerLoss && !in_array($change, ['pending', 'pending update followed by a newer update'], true)) {
                 $this->assertUpdateAnswer($client, $socket, $update);
             }
             $newer = null;
             if (in_array($change, ['updated', 'pending update followed by a newer update'], true)) {
                 $newer = $this->acceptUpdate($client, ['filter' => 'next']);
-                $router->updatePageSubscription('delivery', $newer->data);
+                self::assertNotNull($client->pageReturnAdmission($deliveryId));
+                $prepareUpdate($newer);
+                if ($change === 'updated') {
+                    self::assertNull($client->pageReturnAdmission($deliveryId));
+                }
             } elseif ($change === 'reopened') {
                 $newer = $this->subscribe($client, params: ['id' => 23, 'filter' => 'current']);
             } elseif ($change === 'rebound') {
@@ -2705,11 +4603,15 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             if ($change === 'ended session') {
                 $socketLink->nodeSession()->session->end(PeerSessionEndReason::Left);
             }
-            $socketPeer->onClientSignalReceived($socketLink, $return);
+            if ($returnWire !== null) {
+                $this->feedPeerWire($socketLink, $outgoing, $returnWire);
+            } else {
+                $socketPeer->onClientSignalReceived($socketLink, $return);
+            }
             $this->master->drain();
             $client->now += 5000;
             $client->write();
-            $recover = $early || in_array($change, [
+            $recover = $leaderWorkerLoss || $early || in_array($change, [
                 'pending', 'completed', 'socket master changed writer while stop was parked', 'other identity scope published',
             ], true);
             self::assertSame($recover ? [[
@@ -2717,6 +4619,27 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 'data' => ['page' => 'delivery', 'params' => ['id' => 23, 'filter' => 'current']],
             ]] : [], $this->read($socket));
             self::assertFalse($client->isDeliveryPending('delivery', $deliveryId));
+            if ($leaderWorkerLoss) {
+                $this->master->registerServer($socketPeer);
+                Hilos::$cluster->registerLeadership(new SnapshotTestLeadership('remote', 1));
+                Hilos::$cluster->registerWorkerPlacement(new ClusterPlacement(
+                    'socket', $this->createStub(PlacementMesh::class), $this->createStub(PlacementExecutor::class),
+                ));
+                $client->acceptJson(json_encode([
+                    'type' => SignalTypeConstants::ACTION, 'action' => DeliveryFlowPage::CHANGE, 'requestId' => 'after-worker-loss',
+                ], JSON_THROW_ON_ERROR));
+                $this->master->drain();
+                self::assertTrue($socketLink->hasPendingWrite(), 'The same leader can still serve the action with its replacement worker');
+                $bytes = PeerTestSession::drainWriter($socketLink, $outgoing);
+                Hilos::$sr = $servingRouter;
+                Hilos::$cluster = $servingCluster;
+                $servingCluster->registerAgentSignalSink($serving);
+                $servingWorkers->requests = [];
+                $this->feedPeerWire($servingLink, $incoming, $bytes);
+                $serving->drain();
+                self::assertCount(1, $servingWorkers->requests);
+                self::assertSame('after-worker-loss', $servingWorkers->requests[0]->signal->data->requestId);
+            }
             if ($newer !== null) {
                 self::assertTrue($client->isDeliveryPending('delivery', $newer->data->deliveryId));
             }
@@ -2741,6 +4664,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             Hilos::$sr = $router;
             Hilos::$cluster = $cluster;
             Hilos::$rt = $runtime;
+            $app->setValue(null, $previousApp);
         }
     }
 
@@ -5322,6 +7246,207 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         } finally {
             Hilos::$rt = $previousRt;
             Hilos::$sr = $masterRouter;
+        }
+    }
+
+    #[TestWith([false], 'complete the first opening')]
+    #[TestWith([true], 'leave while the worker waits for proof')]
+    public function testFirstGuestSubscribeKeepsItsOpeningAcrossPlacementRecovery(bool $leave): void
+    {
+        $previousRt = Hilos::$rt;
+        $previousCluster = Hilos::$cluster;
+        $app = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        $app->setValue(null, DeliveryFlowGuestRelayHilos::class);
+        Hilos::$browser = new PerInstanceRosterIdentityBrowser();
+        $acceptKey = ClusterAcceptKey::compose('socket', str_repeat($leave ? 'd' : 'c', ClusterAcceptKey::RANDOM_LENGTH));
+        [$client, $socket] = $this->connect($acceptKey);
+        $page = PerInstancePublicIdentityPage::PAGE;
+        $guestType = DeliveryFlowGuestAgent::AGENT_TYPE;
+        $socketRouter = Hilos::$sr;
+        [$socketPeer, $socketToRelay, $outgoing] = $this->connectPeer('socket', 'relay', logicalSession: true);
+        [$relayPeer, $relayToSocket, $returns] = $this->connectPeer('relay', 'socket', logicalSession: true);
+        [, $relayToServing, $relayOutput] = $this->connectPeer('relay', 'serving', $relayPeer, logicalSession: true);
+        [$servingPeer, $servingToRelay, $relayInput] = $this->connectPeer('serving', 'relay', logicalSession: true);
+        [, $servingToSocket, $answers] = $this->connectPeer('serving', 'socket', $servingPeer, logicalSession: true);
+        [, $socketToServing, $proofs] = $this->connectPeer('socket', 'serving', $socketPeer, logicalSession: true);
+        try {
+            $this->master->registerServer($socketPeer);
+            $socketRt = $this->sessionHandoffRuntime($acceptKey, 102);
+            $servingRt = $this->sessionHandoffRuntime($acceptKey, 101);
+            $socketCluster = new ClusterContext();
+            Hilos::$cluster = $socketCluster;
+            $socketCluster->registerClientSignalSink($this->master);
+            $socketCluster->registerLeadership(new SnapshotTestLeadership('socket', 1));
+            $socketPlacement = new ClusterPlacement('socket', $this->createStub(PlacementMesh::class), $this->createStub(PlacementExecutor::class));
+            $socketCluster->registerPlacement($socketPlacement);
+            $socketCluster->registerWorkerPlacement($socketPlacement);
+            $this->announceHandoffPlacement($socketPlacement, $guestType, 'relay', 1, index: null);
+
+            $relay = new DeliveryFlowMaster();
+            $relayRouter = Hilos::$sr;
+            $relayWorker = new DeliveryFlowWorkerServer();
+            $relay->registerServer($relayWorker);
+            $relay->registerServer($relayPeer);
+            $relayPlacement = $this->beginRelayRecovery($guestType);
+            $relayCluster = Hilos::$cluster;
+            $this->registerPagePeer($relayCluster, $relay, 'relay', $acceptKey);
+
+            Hilos::$sr = $socketRouter;
+            Hilos::$cluster = $socketCluster;
+            Hilos::$rt = $socketRt;
+            self::assertSame(102, PageHandoffIdentity::current($acceptKey)?->sessionId);
+            $client->acceptJson(json_encode(['type' => SignalTypeConstants::PAGE_SUBSCRIBE, 'page' => $page], JSON_THROW_ON_ERROR));
+            $this->master->drain();
+            $opening = $socketRouter->pageSubscription($acceptKey);
+            self::assertSame($guestType, $opening?->agentType);
+            self::assertNull($opening->agentIndex);
+            $deliveryId = $opening->deliveryId;
+            self::assertNotNull($deliveryId);
+            self::assertTrue($client->isDeliveryPending($page, $deliveryId));
+            self::assertSame('relay', $this->pending()[$acceptKey][$deliveryId]->nodeId);
+            $initialWire = PeerTestSession::drainWriter($socketToRelay, $outgoing);
+
+            Hilos::$sr = $relayRouter;
+            Hilos::$cluster = $relayCluster;
+            $this->feedPeerWire($relayToSocket, $returns, $initialWire);
+            $relay->drain();
+            self::assertCount(1, $this->heldAgentFrames($relay));
+            self::assertSame([], $relayWorker->requests);
+            self::assertSame('', PeerTestSession::drainWriter($relayToServing, $relayOutput));
+
+            $serving = new DeliveryFlowMaster();
+            $servingRouter = Hilos::$sr;
+            $servingWorker = new DeliveryFlowWorkerServer($serving->getAgentManagerDaemon());
+            $serving->registerServer($servingWorker);
+            $serving->registerServer($servingPeer);
+            $guest = new DeliveryFlowGuestAgent();
+            $worker = new PerInstanceIdentityTestWorker(2, $guest);
+            $servingCluster = new ClusterContext();
+            Hilos::$cluster = $servingCluster;
+            $servingCluster->registerLeadership(new SnapshotTestLeadership('socket', 1));
+            $order = new PlacementId('socket', 1, 2);
+            $servingPlacement = $this->mountHandoffPlacement('serving', $guestType, null, $order);
+            $servingCluster->registerWorkerPlacement($servingPlacement);
+            $this->announceHandoffPlacement($servingPlacement, $guestType, 'serving', 2, index: null);
+            $this->registerPagePeer($servingCluster, $serving, 'serving', $acceptKey);
+
+            Hilos::$sr = $relayRouter;
+            Hilos::$cluster = $relayCluster;
+            $this->announceHandoffPlacement($relayPlacement, $guestType, 'serving', 2, index: null);
+            $relay->drain();
+            self::assertSame([], $this->heldAgentFrames($relay));
+            self::assertSame([], $this->takePeerClientSignalLines($relayToSocket, $returns));
+            $relayWire = PeerTestSession::drainWriter($relayToServing, $relayOutput);
+
+            Hilos::$sr = $servingRouter;
+            Hilos::$cluster = $servingCluster;
+            Hilos::$rt = $servingRt;
+            $this->feedPeerWire($servingToRelay, $relayInput, $relayWire);
+            $serving->drain();
+            self::assertCount(1, $servingWorker->requests, 'The replacement must receive the original guest subscribe for proof');
+            $firstSubscribe = array_pop($servingWorker->requests);
+            self::assertSame(SignalTypeConstants::PAGE_SUBSCRIBE, $firstSubscribe->signal->signalType->getType());
+            self::assertSame($deliveryId, $firstSubscribe->signal->data->deliveryId);
+            self::assertNull(PageHandoffIdentity::fromMeta($firstSubscribe->signal->meta)?->userId);
+            self::assertSame(102, PageHandoffIdentity::fromMeta($firstSubscribe->signal->meta)?->sessionId);
+            self::assertSame('relay', $firstSubscribe->signal->meta[PageHandoffIdentity::META_RELAY_FROM]);
+            self::assertTrue($order->equals(PageHandoffIdentity::relayOrder($firstSubscribe->signal->meta)));
+            self::assertTrue($order->equals(PageHandoffIdentity::workerOrder($firstSubscribe->signal->meta)));
+            SourceInterestRegistry::markReady(SourceChange::KIND_RT, DeliveryFlowSessionRuntime::connections);
+            $worker->deliver($firstSubscribe);
+            self::assertNull($worker->router->getNextQueuedSignal());
+            $worker->applyConnectionUpdate(new RtSyncUpdatedSignalData(
+                DeliveryFlowSessionRuntime::connections, $acceptKey, [StateHilosSessionConnection::sessionId => 102],
+            ));
+            $probe = $worker->router->getNextQueuedSignal();
+            self::assertSame(PageHandoffIdentity::PROBE, $probe?->meta[PageHandoffIdentity::META_PROOF]);
+            self::assertSame([], $guest->subscribedSessions);
+            $this->queueServingWorkerReply($serving, $probe);
+            $probeWire = PeerTestSession::drainWriter($servingToSocket, $answers);
+
+            Hilos::$cluster = $socketCluster;
+            Hilos::$sr = $socketRouter;
+            Hilos::$rt = $socketRt;
+            $this->announceHandoffPlacement($socketPlacement, $guestType, 'serving', 2, index: null);
+            if ($leave) {
+                $client->acceptJson(json_encode(['type' => SignalTypeConstants::PAGE_UNSUBSCRIBE, 'page' => $page], JSON_THROW_ON_ERROR));
+                $this->master->drain();
+                self::assertNull($socketRouter->pageSubscription($acceptKey));
+                self::assertFalse($client->isDeliveryPending($page, $deliveryId));
+            }
+            $this->feedPeerWire($socketToServing, $proofs, $probeWire);
+            $this->master->drain();
+            $proofWire = PeerTestSession::drainWriter($socketToServing, $proofs);
+            if (!$leave) {
+                self::assertSame('serving', $this->pending()[$acceptKey][$deliveryId]->nodeId);
+            }
+            $client->write();
+            self::assertSame([], $this->read($socket));
+
+            Hilos::$cluster = $servingCluster;
+            Hilos::$sr = $servingRouter;
+            Hilos::$rt = $servingRt;
+            $this->feedPeerWire($servingToSocket, $answers, $proofWire);
+            $serving->drain();
+            self::assertCount(1, $servingWorker->requests);
+            $proof = array_pop($servingWorker->requests);
+            self::assertSame($leave ? PageHandoffIdentity::REFUSED : PageHandoffIdentity::GRANTED,
+                $proof->signal->meta[PageHandoffIdentity::META_PROOF]);
+            $worker->deliver($proof);
+            $handoffConsumer = SourceConsumer::pageHandoff($deliveryId);
+            if ($leave) {
+                self::assertSame([], $guest->subscribedSessions);
+                self::assertNull($worker->router->pageSubscription($acceptKey));
+                self::assertNull($worker->router->getNextQueuedSignal());
+                self::assertSame([], $this->pending($serving));
+                $worker->passAt(microtime(true) + AgentConstants::START_DEADLINE_SECONDS);
+                $expiry = $worker->router->getNextQueuedSignal();
+                self::assertSame($deliveryId, $expiry?->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL]);
+                $this->queueServingWorkerReply($serving, $expiry);
+            } else {
+                self::assertSame([102], $guest->subscribedSessions);
+                self::assertSame(SignalTypeConstants::RT_STALENESS, $worker->router->getNextQueuedSignal()?->signalName->getName());
+                $answer = $worker->router->getNextQueuedSignal();
+                self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $answer?->signalName->getName());
+                $this->queueServingWorkerReply($serving, $answer);
+                $completion = $worker->router->getNextQueuedSignal();
+                self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion?->signalName->getName());
+                $this->queueServingWorkerReply($serving, $completion);
+            }
+            self::assertSame([], SourceInterestRegistry::collectionsOfConsumer($handoffConsumer, SourceChange::KIND_RT));
+            self::assertNull($worker->router->getNextQueuedSignal());
+            self::assertSame([], $this->pending($serving));
+            $terminalWire = PeerTestSession::drainWriter($servingToSocket, $answers);
+
+            Hilos::$cluster = $socketCluster;
+            Hilos::$sr = $socketRouter;
+            Hilos::$rt = $socketRt;
+            $this->feedPeerWire($socketToServing, $proofs, $terminalWire);
+            $this->master->drain();
+            $client->write();
+            $frames = $this->read($socket);
+            self::assertFalse($client->isDeliveryPending($page, $deliveryId));
+            self::assertSame([], $this->pending());
+            if ($leave) {
+                self::assertSame([], $frames);
+            } else {
+                self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($frames, 'type'));
+                self::assertSame($page, $frames[0]['data']['page']);
+                self::assertSame([
+                    'ownerType' => $guestType, 'ownerIndex' => null, StateHilosSessionConnection::sessionId => 102,
+                ], $frames[0]['data']['payload']['data']);
+            }
+        } finally {
+            foreach ([[$socketToRelay, $outgoing], [$relayToSocket, $returns], [$relayToServing, $relayOutput],
+                [$servingToRelay, $relayInput], [$servingToSocket, $answers], [$socketToServing, $proofs]] as [$link, $reader]) {
+                $link->close();
+                socket_close($reader);
+            }
+            Hilos::$cluster = $previousCluster;
+            Hilos::$sr = $socketRouter;
+            Hilos::$rt = $previousRt;
+            $app->setValue(null, $previousApp);
         }
     }
 
@@ -8208,12 +10333,12 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     }
 
     private function announceHandoffPlacement(
-        ClusterPlacement $placement, string $type, string $host, int $sequence, string $leader = 'socket', int $term = 1,
+        ClusterPlacement $placement, string $type, string $host, int $sequence, string $leader = 'socket', int $term = 1, ?string $index = '7',
     ): void {
         $order = new PlacementId('socket', 1, $sequence);
-        $record = new PlacementRecord($type, '7', $host, PlacementState::Started, placementId: $order, workerStarted: true);
+        $record = new PlacementRecord($type, $index, $host, PlacementState::Started, placementId: $order, workerStarted: true);
         PlacementTopicsFixture::receiveView($placement, $leader, new PlacementView(
-            $leader, [$host => [new PeerPlacedAgentEntry($type, '7')]], new PlacementSnapshot($leader, $term, $sequence, [$record]),
+            $leader, [$host => [new PeerPlacedAgentEntry($type, $index)]], new PlacementSnapshot($leader, $term, $sequence, [$record]),
         ));
     }
 
@@ -8313,20 +10438,25 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     /**
      * @param string $type Agent whose recovery is held by the relay
      * @param ?string $index Its index when testing a per-instance page
+     * @param ?int $localWorker Fixture worker for a confirmed local start
+     * @param string $nodeId Node holding the original placement
+     * @param int $sequence Exact starting order
      * @return ClusterPlacement Relay placement waiting for confirmed recovery proof
      */
-    private function beginRelayRecovery(string $type = 'owner', ?string $index = null): ClusterPlacement
-    {
+    private function beginRelayRecovery(
+        string $type = 'owner', ?string $index = null, ?int $localWorker = null, string $nodeId = 'relay', int $sequence = 1,
+    ): ClusterPlacement {
         Hilos::$cluster = new ClusterContext();
         Hilos::$cluster->registerLeadership(new SnapshotTestLeadership('socket', 1));
         $executor = $this->createStub(PlacementExecutor::class);
         $executor->method('placementProfile')->willReturn(ResourceProfile::none());
         $executor->method('executePlacement')->willReturn(1);
+        $executor->method('placedWorkerId')->willReturn($localWorker);
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
-        $placement = new ClusterPlacement('relay', $mesh, $executor);
+        $placement = new ClusterPlacement($nodeId, $mesh, $executor);
         Hilos::$cluster->registerPlacement($placement);
-        $order = new PlacementId('socket', 1, 1);
+        $order = new PlacementId('socket', 1, $sequence);
         PlacementTopicsFixture::recognize($placement, 'socket', 1);
         PlaceRequestFixture::receive($placement, 'socket', new PeerPlaceAgentDTO($type, $index, $order));
         $agentId = $index === null ? $type : $type . ':' . $index;
@@ -8463,16 +10593,31 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         }
     }
 
-    /** @return iterable<string, array{bool}> Last boundary crossed by the old control */
+    /** @return iterable<string, array{bool, 1?: string, 2?: string}> Last boundary crossed by the old control */
     public static function ordinaryRecoveryLifetimes(): iterable
     {
         yield 'replace before dispatch' => [false];
         yield 'replace after packing' => [true];
+        yield 'veto before local loss' => [false, 'early veto'];
+        yield 'veto after local loss control is packed' => [true, 'packed veto'];
+        yield 'identity changes after local loss control is packed' => [true, 'identity'];
+        yield 'local loss replaces the expired basis of a packed control' => [true, 'packed stop'];
+        yield 'a live stop can write while the local loss source is frozen' => [true, 'live stop with frozen loss'];
+        yield 'a packed control waits for the frozen local loss after the stop expires' => [true, 'expired stop with frozen loss'];
+        yield 'an independent refusal passes a frozen control with a long packed backlog' => [true, 'frozen backlog'];
+        yield 'a partially written control finishes before the independent refusal' => [true, 'expired stop with frozen loss', 'partial'];
+        yield 'a TLS-retained control finishes before the independent refusal' => [true, 'expired stop with frozen loss', 'retained'];
+        yield 'identity changes after a pending POLICY worker stop is packed' => [true, 'worker identity'];
     }
 
     #[DataProvider('ordinaryRecoveryLifetimes')]
-    public function testOrdinaryRemoteLossRecoveryRetainsTheExactAttempt(bool $packed): void
-    {
+    public function testOrdinaryRemoteLossRecoveryRetainsTheExactAttempt(
+        bool $packed, ?string $beforeWrite = null, ?string $started = null,
+    ): void {
+        if ($beforeWrite !== null) {
+            $this->assertLocalPolicyLossControl($beforeWrite, $started);
+            return;
+        }
         [$client, $socket] = $this->connect();
         $params = ['key' => 'same'];
         $initial = $this->subscribe($client, params: $params);
@@ -8510,6 +10655,413 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $answer['type']);
         self::assertSame('current', $answer['data']['payload']['data']['marker']);
         self::assertSame([], $this->read($socket));
+    }
+
+    /**
+     * @param string $beforeWrite Change at the socket around the recovery writer
+     * @param ?string $started How the transport accepted the first control, if it started before the freeze wait
+     */
+    private function assertLocalPolicyLossControl(string $beforeWrite, ?string $started): void
+    {
+        [$client, $socket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH)));
+        $acceptKey = $client->acceptKey;
+        $router = Hilos::$sr;
+        $app = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        try {
+            $app->setValue(null, DeliveryFlowActionHilos::class);
+            $opening = $this->subscribe($client, params: ['id' => 23, 'filter' => 'all']);
+            $this->deliver($this->addressedPageReply($opening->data, false, 'opened'), $client);
+            $this->deliver($this->ordinaryPeerPageCompletion($acceptKey, $opening->data->deliveryId), $client);
+            $client->write();
+            self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($this->unpackActionPageFrames($this->read($socket)), 'type'));
+            if (in_array($beforeWrite, ['live stop with frozen loss', 'expired stop with frozen loss', 'frozen backlog'], true)) {
+                $this->assertPackedStopWithFrozenLoss(
+                    $client, $socket, $router, $beforeWrite !== 'live stop with frozen loss', $started, $beforeWrite === 'frozen backlog',
+                );
+                return;
+            }
+            $stopSession = $beforeWrite === 'packed stop' ? $this->packOrdinaryWorkerStop($client, $socket, $router) : null;
+
+            $request = $this->prepareRelayRefinement($client, 'current');
+            $workerStop = $beforeWrite === 'worker identity';
+            $destination = $workerStop ? new AgentDestination('owner') : new RemoteAgentDestination('lost', 'owner');
+            $this->master->route($request, $destination, $this->worker);
+            if ($beforeWrite === 'early veto') {
+                $this->vetoLossRefinement($client, $socket, $router);
+            }
+            if ($workerStop) {
+                self::assertCount(1, $this->worker->requests);
+                $this->master->onAgentStopped('owner');
+            } else {
+                $this->master->noteNodeUnreachable('lost', microtime(true));
+            }
+            $this->master->drain();
+            self::assertFalse($client->isDeliveryPending('delivery', $request->data->deliveryId));
+
+            $identityChanges = $beforeWrite === 'identity' || $workerStop;
+            if ($beforeWrite === 'packed veto' || $identityChanges) {
+                $client->holdBrowserWrite = true;
+                $client->write();
+                $client->holdBrowserWrite = false;
+                self::assertTrue($client->hasPendingWrite());
+            }
+            if ($beforeWrite === 'packed veto') {
+                $this->vetoLossRefinement($client, $socket, $router);
+            } elseif ($identityChanges) {
+                $this->browser->identity = ConnectionIdentity::resolved(41);
+            }
+            if ($stopSession !== null) {
+                $stopSession->session->end(PeerSessionEndReason::Left);
+                $this->master->retirePeerPageReturns($stopSession);
+            }
+            $action = $this->parsePageRecoveryAction($client, 'after-local-loss');
+            self::assertNotInstanceOf(ActionRequestSource::class, $action->signalSource);
+            $client->write();
+            self::assertSame($identityChanges ? [] : [
+                ['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => 'delivery', 'params' => ['id' => 23, 'filter' => 'current']]],
+            ], $this->unpackActionPageFrames($this->read($socket)));
+            self::assertSame([], $this->pending());
+        } finally {
+            $app->setValue(null, $previousApp);
+        }
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Socket with a live opening
+     * @param Socket $socket Browser's end of the writer
+     * @param DeliveryFlowRouter $router Socket master's live registration
+     * @param bool $endStop Whether the ready stop loses its authority before the first offer
+     * @param ?string $started How the live control is started before the ready stop expires
+     * @param bool $longBacklog Whether the refusal has more than one writer portion queued ahead of it
+     */
+    private function assertPackedStopWithFrozenLoss(
+        DeliveryFlowClient $client, Socket $socket, DeliveryFlowRouter $router, bool $endStop, ?string $started, bool $longBacklog,
+    ): void {
+        $requestId = 'independent-refusal';
+        [$socketPeer, $socketLink, $outgoing] = $this->connectPeer('socket', 'action', logicalSession: true);
+        [$servingPeer, $servingLink, $incoming] = $this->connectPeer('action', 'socket', logicalSession: true);
+        $cluster = Hilos::$cluster;
+        try {
+            $refusal = $this->prepareIndependentPeerRefusal($client, $router, $requestId, $socketPeer, $socketLink, $outgoing,
+                $servingPeer, $servingLink, $incoming);
+            $this->assertFrozenWriterWithRefusal($client, $socket, $router, $endStop, $started, $longBacklog, $requestId, function () use (
+                $socketPeer, $socketLink, $refusal, $cluster,
+            ): void {
+                try {
+                    Hilos::$cluster = new ClusterContext();
+                    Hilos::$cluster->registerClientSignalSink($this->master);
+                    $socketPeer->onClientSignalReceived($socketLink, $refusal);
+                    $this->master->drain();
+                } finally {
+                    Hilos::$cluster = $cluster;
+                }
+            });
+        } finally {
+            Hilos::$sr = $router;
+            Hilos::$cluster = $cluster;
+            $socketLink->close();
+            $servingLink->close();
+            socket_close($outgoing);
+            socket_close($incoming);
+        }
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Socket of the already parsed action
+     * @param DeliveryFlowRouter $router Socket master's route to the sole executor
+     * @param string $requestId Browser correlation for the admitted command
+     * @param PeerServer $socketPeer Socket master's peer server
+     * @param PeerLink $socketLink Writer for the command on the socket master
+     * @param Socket $outgoing Reader for the command
+     * @param PeerServer $servingPeer Executor master's peer server
+     * @param PeerLink $servingLink Writer for the refusal on the executor master
+     * @param Socket $incoming Reader for the refusal
+     * @return PeerClientSignalDTO Stock transport refusal from the sole executor's master
+     */
+    private function prepareIndependentPeerRefusal(
+        DeliveryFlowClient $client, DeliveryFlowRouter $router, string $requestId, PeerServer $socketPeer, PeerLink $socketLink,
+        Socket $outgoing, PeerServer $servingPeer, PeerLink $servingLink, Socket $incoming,
+    ): PeerClientSignalDTO {
+        $cluster = Hilos::$cluster;
+        $this->master->registerServer($socketPeer);
+        $router->actionDestinations = [new RemoteAgentDestination('action', 'owner')];
+        try {
+            $this->acceptProofAction($client, $requestId);
+            $this->master->drain();
+            [$forwarded] = $this->takePeerFrames($socketLink, $outgoing, 1);
+            self::assertInstanceOf(PeerSignalDTO::class, $forwarded);
+            self::assertTrue($forwarded->actionRefusalAllowed);
+
+            $serving = new DeliveryFlowMaster();
+            $serving->registerServer($servingPeer);
+            $worker = new DeliveryFlowWorkerServer();
+            $worker->refuseStart = true;
+            $serving->getAgentManagerDaemon()->started = false;
+            $serving->registerServer($worker);
+            Hilos::$cluster = new ClusterContext();
+            $this->registerPagePeer(Hilos::$cluster, $serving, 'action', $client->acceptKey);
+            $servingPeer->onSignalReceived($servingLink, $forwarded);
+            $serving->drain();
+            self::assertSame([], $worker->requests);
+            [$refusal] = $this->takePeerFrames($servingLink, $incoming, 1);
+            self::assertInstanceOf(PeerClientSignalDTO::class, $refusal);
+            self::assertSame($client->acceptKey, $refusal->acceptKey);
+            return $refusal;
+        } finally {
+            $router->actionDestinations = null;
+            Hilos::$sr = $router;
+            Hilos::$cluster = $cluster;
+        }
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Writer of the original page opening
+     * @param Socket $socket Browser's end of the writer
+     * @param DeliveryFlowRouter $router Socket master's live registration
+     * @param bool $endStop Whether the ready stop source ends
+     * @param ?string $started How the browser transport starts the control while the stop is live
+     * @param bool $longBacklog Whether the refusal has more than one writer portion queued ahead of it
+     * @param string $requestId Browser correlation for the independent refusal
+     * @param Closure(): void $admitRefusal Deliver the addressed refusal on its still-live session
+     */
+    private function assertFrozenWriterWithRefusal(
+        DeliveryFlowClient $client, Socket $socket, DeliveryFlowRouter $router, bool $endStop, ?string $started, bool $longBacklog,
+        string $requestId, Closure $admitRefusal,
+    ): void {
+        $pages = SignalDispatcherFixture::owner($this->master)->pendingPageIndex();
+        $boundary = null;
+        $stop = $this->packOrdinaryWorkerStop($client, $socket, $router, function () use ($client, $socket, $pages, &$boundary): void {
+            $lost = $this->prepareRelayRefinement($client, 'current');
+            $this->master->route($lost, new RemoteAgentDestination('lost', 'owner'), $this->worker);
+            $this->master->noteNodeUnreachable('lost', microtime(true));
+            $this->master->drain();
+            self::assertFalse($client->isDeliveryPending('delivery', $lost->data->deliveryId));
+            $client->write();
+            self::assertSame([], $this->read($socket));
+            $boundary = $pages->holdNodeRecovery('lost');
+        });
+        self::assertNotNull($boundary);
+        $prefix = $started === null ? '' : $this->startBrowserFrame($client, $socket, $started);
+        if ($endStop) {
+            $stop->session->end(PeerSessionEndReason::Left);
+            $this->master->retirePeerPageReturns($stop);
+            $this->master->drain();
+        }
+        $loop = new EventLoop();
+        $client->attachEventLoop($loop, $client->write(...));
+        try {
+            $control = [
+                'type' => SignalConstants::PAGE_RESUBSCRIBE,
+                'data' => ['page' => 'delivery', 'params' => ['id' => 23, 'filter' => 'current']],
+            ];
+            $refusal = $this->transportActionError($requestId);
+            $neighbor = ['type' => 'toast', 'data' => 1];
+            $waits = $endStop && $started === null;
+            $afterRelease = [];
+            if ($waits) {
+                $loop->tick();
+                self::assertSame('', $this->readBytes($socket), 'The frozen loss source cannot supply the first writer offer');
+            }
+            $client->sendFrame(json_encode($neighbor, JSON_THROW_ON_ERROR));
+            $offsets = [];
+            if ($waits) {
+                $publication = ['type' => 'page_publication', 'data' => ['marker' => 'current opening']];
+                $openingId = $client->pageOpeningId('delivery');
+                self::assertNotNull($openingId);
+                $client->admitDeliveryFrame(DeliveryFrame::fromJson(json_encode($publication, JSON_THROW_ON_ERROR))->withPageScope($openingId));
+                $afterRelease = [$control, $neighbor, $publication];
+                if ($longBacklog) {
+                    $afterRelease = array_merge($afterRelease, $this->packFrozenWriterBacklog($client, $openingId));
+                    $offsets = $this->scopedWriterOffsets($client);
+                }
+            }
+            $admitRefusal();
+            if ($started !== null) {
+                $client->write();
+            }
+            $loop->tick();
+            if ($longBacklog) {
+                self::assertLessThanOrEqual(
+                    $this->transportWriterBudget(),
+                    count(array_diff_assoc($offsets, $this->scopedWriterOffsets($client))),
+                    'One writer portion must not move every scoped position behind a frozen control',
+                );
+            }
+            $loop->tick();
+            $bytes = $prefix . $this->readBytes($socket);
+            if ($started !== null) {
+                self::assertGreaterThan(strlen($prefix), strlen($bytes), 'The browser must receive the rest of the started control');
+            }
+            self::assertSame($waits ? [$refusal] : [$control, $neighbor, $refusal], $this->decodeFrames($bytes));
+            $loop->tick();
+            self::assertSame([], $this->read($socket));
+            self::assertFalse($loop->hasReadyWork());
+
+            if ($longBacklog) {
+                $pack = new ReflectionMethod(WebSocketClient::class, 'queueDeliveryPacket');
+                $later = ['type' => 'toast', 'data' => 'arrived during freeze'];
+                $secondRefusal = $this->transportActionError('later-independent-refusal');
+                $pack->invoke($client, new DeliveryPacket(json_encode($later, JSON_THROW_ON_ERROR)));
+                $pack->invoke($client, new DeliveryPacket(
+                    json_encode($secondRefusal, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), subscriptionIndependentRefusal: true,
+                ));
+                $loop->tick();
+                self::assertSame([$secondRefusal], $this->read($socket));
+                self::assertSame($offsets, $this->scopedWriterOffsets($client));
+                $loop->tick();
+                self::assertFalse($loop->hasReadyWork());
+                $afterRelease[] = $later;
+            }
+
+            $pages->releaseNodeRecovery('lost', $boundary);
+            $this->visitFrozenPageCandidates($pages->recoveryCandidates(nodeId: 'lost'));
+            $written = [];
+            for ($turn = 0; $turn <= count($afterRelease) && $loop->hasReadyWork(); $turn++) {
+                $loop->tick();
+                array_push($written, ...$this->unpackActionPageFrames($this->read($socket)));
+            }
+            self::assertSame($afterRelease, $written);
+            $loop->tick();
+            self::assertSame([], $this->read($socket));
+            self::assertSame([], $this->pending());
+        } finally {
+            $client->detachEventLoop();
+        }
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Socket blocked by the first packed control
+     * @param string $openingId Scope of the original opening
+     * @return list<array<string, mixed>> Payloads in their original wire order
+     */
+    private function packFrozenWriterBacklog(DeliveryFlowClient $client, string $openingId): array
+    {
+        new ReflectionMethod(WebSocketClient::class, 'drainDelivery')->invoke($client);
+        $pack = new ReflectionMethod(WebSocketClient::class, 'queueDeliveryPacket');
+        $backlog = [];
+        $budget = $this->transportWriterBudget();
+        for ($index = 0; $index <= $budget; $index++) {
+            $ordinary = ['type' => 'toast', 'data' => $index];
+            $scoped = ['type' => 'page_publication', 'data' => $index];
+            $pack->invoke($client, new DeliveryPacket(json_encode($ordinary, JSON_THROW_ON_ERROR)));
+            $pack->invoke($client, new DeliveryPacket(json_encode($scoped, JSON_THROW_ON_ERROR), $openingId));
+            array_push($backlog, $ordinary, $scoped);
+        }
+        return $backlog;
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Writer of the packed frames
+     * @return list<int> Logical positions of the unstarted scoped frames
+     */
+    private function scopedWriterOffsets(DeliveryFlowClient $client): array
+    {
+        $writes = new ReflectionProperty(WebSocketClient::class, 'scopedWrites')->getValue($client);
+        return array_column(iterator_to_array($writes), 'offset');
+    }
+
+    /** @return int Frame budget of one writer portion */
+    private function transportWriterBudget(): int
+    {
+        return new ReflectionClass(WebSocketClient::class)->getConstant('TRANSPORT_FRAMES_PER_PORTION');
+    }
+
+    /** A positive byte of the first frame keeps the writer's refusal work bounded. */
+    public function testStartingScopedWriteKeepsRefusalWorkBounded(): void
+    {
+        [$client, $socket] = $this->connect();
+        $opening = $this->subscribe($client);
+        $openingId = $opening->data->deliveryId;
+        $pack = new ReflectionMethod(WebSocketClient::class, 'queueDeliveryPacket');
+        $first = ['type' => 'page_publication', 'data' => 'first'];
+        $last = ['type' => 'page_publication', 'data' => 'last'];
+        $pack->invoke($client, new DeliveryPacket(json_encode($first, JSON_THROW_ON_ERROR), $openingId));
+        $expected = [$first];
+        $budget = $this->transportWriterBudget();
+        $refusalCount = $budget + 1;
+        for ($index = 0; $index < $refusalCount; $index++) {
+            $refusal = $this->transportActionError('held-' . $index);
+            $pack->invoke($client, new DeliveryPacket(
+                json_encode($refusal, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), subscriptionIndependentRefusal: true,
+            ));
+            $expected[] = $refusal;
+        }
+        $pack->invoke($client, new DeliveryPacket(json_encode($last, JSON_THROW_ON_ERROR), $openingId));
+        $expected[] = $last;
+
+        $loop = new EventLoop();
+        $client->attachEventLoop($loop, $client->write(...));
+        try {
+            $bytes = $this->startBrowserFrame($client, $socket, 'partial');
+            $refusals = new ReflectionProperty(WebSocketClient::class, 'independentRefusalWrites')->getValue($client);
+            self::assertLessThanOrEqual($budget, $refusalCount - ($refusals?->count() ?? 0), 'Starting the frame must not clear the whole index');
+
+            for ($turn = 0; $turn < count($expected) && $loop->hasReadyWork(); $turn++) {
+                $loop->tick();
+                $bytes .= $this->readBytes($socket);
+            }
+            self::assertSame($expected, $this->decodeFrames($bytes));
+            self::assertFalse($client->hasPendingWrite());
+        } finally {
+            $client->detachEventLoop();
+        }
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Writer with a live packed frame
+     * @param Socket $socket Browser's end of the writer
+     * @param string $started How the transport accepts the frame on its first offer
+     * @return string Prefix already visible to the browser
+     */
+    private function startBrowserFrame(DeliveryFlowClient $client, Socket $socket, string $started): string
+    {
+        $transport = $this->createMockForIntersectionOfInterfaces([SocketTransportInterface::class, SocketWriteRetention::class]);
+        $native = $client->getSocket();
+        $firstOffer = null;
+        $retained = 0;
+        $transport->method('close')->willReturnCallback(static fn () => socket_close($native));
+        $transport->method('pendingWriteBytes')->willReturnCallback(static function () use (&$retained): int {
+            return $retained;
+        });
+        $transport->method('write')->willReturnCallback(static function (string $bytes) use ($native, $started, &$firstOffer, &$retained): int {
+            if ($firstOffer === null) {
+                $firstOffer = $bytes;
+                if ($started === 'retained') {
+                    $retained = strlen($bytes);
+                    return 0;
+                }
+                return socket_write($native, $bytes, 1);
+            }
+            if ($retained > 0) {
+                self::assertStringStartsWith($firstOffer, $bytes);
+                $retained = 0;
+            }
+            return socket_write($native, $bytes);
+        });
+        new ReflectionProperty(AbstractClient::class, 'transport')->setValue($client, $transport);
+        $client->write();
+        self::assertNotNull($firstOffer);
+        $prefix = $this->readBytes($socket);
+        self::assertSame($started === 'retained' ? '' : $firstOffer[0], $prefix);
+        return $prefix;
+    }
+
+    /**
+     * @param DeliveryFlowClient $client Socket parsing an incompatible instance refinement
+     * @param Socket $socket Browser's end of the writer
+     * @param DeliveryFlowRouter $router Registry resolving the local verdict
+     */
+    private function vetoLossRefinement(DeliveryFlowClient $client, Socket $socket, DeliveryFlowRouter $router): void
+    {
+        $router->deliveryPageUsesInstanceParam = true;
+        $veto = $this->acceptUpdate($client, ['id' => 24]);
+        $client->write();
+        self::assertSame([], $this->read($socket));
+        $router->queueSignalEnvelope($veto);
+        $this->master->drain();
+        $router->deliveryPageUsesInstanceParam = false;
+        self::assertFalse($client->isDeliveryPending('delivery', $veto->data->deliveryId));
     }
 
     public function testAReleasedStartFrameCannotRestoreAnUnsubscribedAttempt(): void
@@ -9275,13 +11827,13 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     }
 
     /** @return array{DeliveryFlowClient, Socket} Accepted socket and its browser end */
-    private function connect(?string $acceptKey = null): array
+    private function connect(?string $acceptKey = null, ?SocketTransportInterface $transport = null): array
     {
         $pair = [];
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         socket_set_nonblock($pair[0]);
         socket_set_nonblock($pair[1]);
-        $client = new DeliveryFlowClient($pair[0]);
+        $client = new DeliveryFlowClient($pair[0], $transport);
         if ($acceptKey !== null) {
             $client->acceptKey = $acceptKey;
         }
@@ -9455,6 +12007,7 @@ final class DeliveryFlowClient extends WebSocketClient
     public ?EventLoop $refusalLoop = null;
     public int $refusedFrameAdmissions = 0;
     public bool $refuseRecoveryAdmission = false;
+    public bool $holdBrowserWrite = false;
 
     /** @var ?Closure(): void A compatible update that arrives before the retry */
     public ?Closure $onRefusedRecoveryAdmission = null;
@@ -9469,6 +12022,12 @@ final class DeliveryFlowClient extends WebSocketClient
     public function acceptJson(string $json): void
     {
         $this->onFrame($json);
+    }
+
+    /** @return string Buffered text when the browser writer is ready */
+    protected function bytesToWrite(): string
+    {
+        return $this->holdBrowserWrite ? '' : parent::bytesToWrite();
     }
 
     public function admitDeliveryFrame(DeliveryFrame $frame): BrowserDeliveryAdmission
@@ -9497,15 +12056,23 @@ final class DeliveryFlowClient extends WebSocketClient
         parent::completeDelivery($page, $deliveryId);
     }
 
-    public function sendPageRecovery(string $page, string $deliveryId, DeliveryFrame $frame): void
-    {
+    /**
+     * @param string $page Page of the recovery
+     * @param string $deliveryId Latest token scoping the recovery
+     * @param DeliveryFrame $frame Prepared browser control
+     * @param ?PageOpeningRecovery $recovery Exact opening when it owns the control
+     * @param ?RelayedPageRecovery $relay Existing authority of the local residual relay
+     */
+    public function sendPageRecovery(
+        string $page, string $deliveryId, DeliveryFrame $frame, ?PageOpeningRecovery $recovery = null, ?RelayedPageRecovery $relay = null,
+    ): void {
         if ($this->refuseRecoveryAdmission) {
             $this->refuseRecoveryAdmission = false;
             $this->onRefusedRecoveryAdmission?->__invoke();
             $this->onRefusedRecoveryAdmission = null;
             throw new InvalidFormatException('Recovery preparation was refused before enqueue');
         }
-        parent::sendPageRecovery($page, $deliveryId, $frame);
+        parent::sendPageRecovery($page, $deliveryId, $frame, $recovery, $relay);
     }
 
     /** @param Closure $work Socket operation whose next native arm will refuse */
@@ -9535,7 +12102,8 @@ final class DeliveryFlowClient extends WebSocketClient
     /** @param string $actionName Test action accepted for transport assertions */
     protected function onActionValidated(string $actionName): void
     {
-        if ($actionName !== self::PROOF_ACTION) {
+        if ($actionName !== self::PROOF_ACTION && !isset(Hilos::appClass()::getPageActionRoutes()[$actionName])
+            && !isset(Hilos::appClass()::getAgentActionRoutes()[$actionName])) {
             parent::onActionValidated($actionName);
         }
     }
@@ -9696,6 +12264,14 @@ class DeliveryFlowRouter extends SignalRouter
     /** @var ?list<AgentAddressedDestination> Replacement routes for the ordinary action in this fixture */
     public ?array $actionDestinations = null;
     public int $actionRouteCalls = 0;
+    public bool $deliveryPageUsesInstanceParam = false;
+    public ?RemoteAgentDestination $deliveryUpdateDestination = null;
+
+    /** @return class-string<Hilos> Application owning the fixture's declared action routes */
+    protected function hilosClass(): string
+    {
+        return is_a(Hilos::appClass(), DeliveryFlowActionHilos::class, true) ? Hilos::appClass() : parent::hilosClass();
+    }
 
     public function getPageSubscriptionAgentType(string $page): ?string
     {
@@ -9710,6 +12286,7 @@ class DeliveryFlowRouter extends SignalRouter
     public function pageAgentIndexRoute(string $page): ?PageAgentIndexRoute
     {
         return match ($page) {
+            'delivery' => $this->deliveryPageUsesInstanceParam ? new PageAgentIndexRoute(PageAgentIndexSource::PARAM, 'id', 'owner') : null,
             'node' => new PageAgentIndexRoute(PageAgentIndexSource::NODE_PARAM, 'nodeId', 'owner'),
             'identity' => new PageAgentIndexRoute(PageAgentIndexSource::SESSION_USER, null, 'owner'),
             PerInstanceAuthenticatedIdentityPage::PAGE => new PageAgentIndexRoute(
@@ -9724,12 +12301,17 @@ class DeliveryFlowRouter extends SignalRouter
 
     public function getDestinations(SignalDTO $signal): array
     {
+        if ($this->deliveryUpdateDestination !== null && $signal->data instanceof WebSocketPageUpdateSubscriptionSignalDTO
+            && $signal->data->page === 'delivery') {
+            return [$this->deliveryUpdateDestination];
+        }
         if ($signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE && $this->beforeStandaloneCompletion !== null) {
             $before = $this->beforeStandaloneCompletion;
             $this->beforeStandaloneCompletion = null;
             $before();
         }
-        if (in_array($signal->signalName->getName(), [PerInstancePublicIdentityPage::PAGE, PerInstanceAuthenticatedIdentityPage::PAGE], true)) {
+        if (in_array($signal->signalName->getName(), [PerInstancePublicIdentityPage::PAGE, PerInstanceAuthenticatedIdentityPage::PAGE], true)
+            || (Hilos::appClass() === DeliveryFlowActionHilos::class && $signal->signalName->getName() === DeliveryFlowPage::PAGE)) {
             return parent::getDestinations($signal);
         }
         if ($signal->signalType->getType() === SignalTypeConstants::ACTION && $signal->signalName->getName() === DeliveryFlowClient::PROOF_ACTION) {
@@ -9824,6 +12406,14 @@ abstract class DeliveryFlowProductHilos extends DeliveryFlowRelayHilos
     public const array PAGES = [PerInstancePublicIdentityPage::PAGE => DeliveryFlowProductPage::class];
 }
 
+abstract class DeliveryFlowGuestRelayHilos extends Hilos
+{
+    public const array PAGES = [PerInstancePublicIdentityPage::PAGE => PerInstancePublicIdentityPage::class];
+    public const array AGENTS = [
+        DeliveryFlowGuestAgent::AGENT_TYPE => [AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY],
+    ];
+}
+
 final class DeliveryFlowSessionRuntime extends RtContext
 {
     public const string connections = 'deliveryFlowSessionConnections';
@@ -9896,6 +12486,22 @@ final class DeliveryFlowMesh implements AgentSignalMesh
     }
 }
 
+abstract class DeliveryFlowActionHilos extends Hilos
+{
+    public const array PAGES = [DeliveryFlowPage::PAGE => DeliveryFlowPage::class];
+    public const array AGENTS = [
+        DeliveryFlowPage::SUBSCRIPTION_AGENT_TYPE => [
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+            AgentRegistryKey::WORKER => DeliveryFlowAgent::class,
+        ],
+    ];
+}
+
+abstract class DeliveryFlowLeaderActionHilos extends DeliveryFlowActionHilos
+{
+    public const array AGENTS = DeliveryFlowLeaderHilos::AGENTS;
+}
+
 abstract class DeliveryFlowPlacementHilos extends Hilos
 {
     public const array AGENTS = [
@@ -9906,6 +12512,8 @@ abstract class DeliveryFlowPlacementHilos extends Hilos
 final class DeliveryFlowAgent extends AbstractAgent
 {
     public const string AGENT_TYPE = 'owner';
+    public const string CHANGE = 'change_agent_delivery';
+    public const array AGENT_ACTIONS = [self::CHANGE => UnknownActionPayloadDTO::class];
 
     public int $pageReleases = 0;
 
@@ -9961,6 +12569,11 @@ class DeliveryFlowPage extends AbstractPage
 {
     public const string PAGE = 'delivery';
     public const PageAccessLevel ACCESS_LEVEL = PageAccessLevel::PUBLIC;
+    public const string SUBSCRIPTION_AGENT_TYPE = 'owner';
+    public const string CHANGE = 'change_delivery';
+    public const array ACTIONS = [self::CHANGE => DeliveryFlowActionPayload::class];
+    /** @var list<string> Tabs whose page action reached its handler */
+    public array $actionCalls = [];
     public ?Throwable $failure = null;
     public ?Closure $beforeResponse = null;
     /** @var ?Closure(string): void Runs once the page_response is queued, before after_response */
@@ -9969,6 +12582,22 @@ class DeliveryFlowPage extends AbstractPage
     public ?PageResource $resource = null;
     /** @var ?Closure(): void Bookkeeping staged onto the exiting page_response */
     public ?Closure $onQueued = null;
+
+    /**
+     * @param string $acceptKey Browser attached to the page
+     * @param string $action Declared action
+     * @param ActionPayloadDTO $dto Project action payload
+     * @return ?ActionReplyDTO Normal success with no extra fields
+     */
+    public function onAction(string $acceptKey, string $action, ActionPayloadDTO $dto): ?ActionReplyDTO
+    {
+        if ($action !== self::CHANGE) {
+            return parent::onAction($acceptKey, $action, $dto);
+        }
+        $this->actionCalls[] = $acceptKey;
+
+        return null;
+    }
 
     protected function prepareResourceAnswer(string $acceptKey, PageRouteParams $params): ?PageResourceAnswer
     {
@@ -10020,12 +12649,27 @@ final class DeliveryFlowIdentityPage extends DeliveryFlowPage
     public const string PAGE = 'identity';
 }
 
+final class DeliveryFlowActionPayload extends UnknownActionPayloadDTO
+{
+    public const array SECRET_FIELDS = [];
+}
+
 /** @extends AbstractPageFactory<DeliveryFlowAgent> */
 final class DeliveryFlowFactory extends AbstractPageFactory
 {
     public function page(): DeliveryFlowPage
     {
         return $this->getPage('delivery');
+    }
+
+    /**
+     * @param string $action Action declared by the fixture topology
+     * @param array<string, mixed> $data Parsed browser payload
+     * @return ActionPayloadDTO Action payload delivered to the fixture handler
+     */
+    public function createActionPayloadDTO(string $action, array $data): ActionPayloadDTO
+    {
+        return $action === DeliveryFlowPage::CHANGE ? new DeliveryFlowActionPayload($action, $data) : parent::createActionPayloadDTO($action, $data);
     }
 
     public function hasPage(string $pageName): bool

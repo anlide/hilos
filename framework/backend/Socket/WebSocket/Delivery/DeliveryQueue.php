@@ -23,6 +23,14 @@ final class DeliveryQueue
     private const string BATCH_CLOSE = ']}}';
 
     private DeliveryCoalescer $coalescer;
+
+    /** @var list<DeliveryFrame> Already settled refusals among the queued frames and surviving earlier cancellations */
+    private array $settledRefusals = [];
+
+    private int $settledRefusalBytes = 0;
+    private int $refusalPrefixCount = 0;
+    private int $refusalPrefixBytes = 0;
+
     private int $windowMs;
     private ?int $lastDeliveryAt = null;
     private ?int $nextDueAt = null;
@@ -111,7 +119,7 @@ final class DeliveryQueue
         if ($this->packing !== null) {
             return $nowMs;
         }
-        if ($this->isHeld() || !$this->coalescer->hasFrames()) {
+        if ($this->isHeld() || !$this->hasFrames()) {
             return null;
         }
         if (!$force && !$this->urgent
@@ -133,7 +141,7 @@ final class DeliveryQueue
     /** @return bool Whether application text is waiting */
     public function hasFrames(): bool
     {
-        return $this->packing !== null || $this->coalescer->hasFrames();
+        return $this->packing !== null || $this->refusalPrefixCount > 0 || $this->coalescer->hasFrames();
     }
 
     /** @return bool Whether the original packet has runnable packing work, independent of a later subscription hold */
@@ -151,7 +159,7 @@ final class DeliveryQueue
      */
     public function getPendingBytes(): int
     {
-        return $this->packingBytes + $this->closedPackageBytes + self::packageBytes(
+        return $this->packingBytes + $this->refusalPrefixBytes + $this->closedPackageBytes + self::packageBytes(
             $this->coalescer->getFrameCount() - $this->closedFrameCount,
             $this->coalescer->getHeldBytes() - $this->closedTextBytes,
         );
@@ -170,6 +178,10 @@ final class DeliveryQueue
         );
         if (self::standsAlone($frame)) {
             $this->closeOpenRun($frame);
+        }
+        if ($frame->subscriptionIndependentRefusal) {
+            $this->settledRefusals[] = $frame;
+            $this->settledRefusalBytes += WebSocketClient::frameHeaderBytes(strlen($frame->json)) + strlen($frame->json);
         }
         if ($frame->isUrgent()) {
             $this->acceptRequest($nowMs);
@@ -197,9 +209,8 @@ final class DeliveryQueue
     public function beginSubscription(string $deliveryId, int $nowMs): void
     {
         self::requireDeliveryId($deliveryId);
-        if ($this->isHeld()) {
-            $this->coalescer->clear();
-            $this->forgetClosedPackages();
+        if ($this->subscriptionId !== null) {
+            $this->cancelDelivery($this->subscriptionId);
         }
         $this->cleanup->retire($this->updates);
         $this->subscriptionId = $deliveryId;
@@ -265,7 +276,9 @@ final class DeliveryQueue
             $this->subscriptionId = null;
             $this->coalescer->clear();
             $this->forgetClosedPackages();
-            $this->urgent = false;
+            $this->refusalPrefixCount = count($this->settledRefusals);
+            $this->refusalPrefixBytes = $this->settledRefusalBytes;
+            $this->urgent = $this->refusalPrefixCount > 0;
             $this->immediateUntil = null;
         }
     }
@@ -325,7 +338,7 @@ final class DeliveryQueue
             return [];
         }
         if ($this->packing === null) {
-            if ($this->isHeld() || !$this->coalescer->hasFrames()) {
+            if ($this->isHeld() || !$this->hasFrames()) {
                 return [];
             }
             if (!$force && !$this->urgent
@@ -335,7 +348,9 @@ final class DeliveryQueue
                 return [];
             }
             $this->packingBytes = $this->getPendingBytes();
-            $this->packing = self::packetDelivery($this->coalescer->takeFrames(), $this->cleanup);
+            $this->packing = self::packetDelivery($this->coalescer->takeFrames(), $this->cleanup, $this->settledRefusals, $this->refusalPrefixCount);
+            $this->settledRefusals = [];
+            $this->settledRefusalBytes = $this->refusalPrefixBytes = $this->refusalPrefixCount = 0;
             $this->forgetClosedPackages();
             $this->urgent = false;
             $this->lastDeliveryAt = $nowMs;
@@ -367,6 +382,8 @@ final class DeliveryQueue
         $this->packing = null;
         $this->packingBytes = 0;
         $this->coalescer->clear();
+        $this->cleanup->retire($this->settledRefusals);
+        $this->settledRefusalBytes = $this->refusalPrefixBytes = $this->refusalPrefixCount = 0;
         $this->forgetClosedPackages();
         $this->subscriptionId = null;
         $this->cleanup->retire($this->updates);
@@ -393,15 +410,18 @@ final class DeliveryQueue
      */
     private static function standsAlone(DeliveryFrame $frame): bool
     {
-        return $frame->getType() === null || $frame->getType() === SignalTypeConstants::SIGNAL_BATCH || $frame->recovery || $frame->reroute !== null;
+        return $frame->getType() === null || $frame->getType() === SignalTypeConstants::SIGNAL_BATCH
+            || $frame->recovery || $frame->reroute !== null || $frame->subscriptionIndependentRefusal;
     }
 
     /**
      * @param array<int, DeliveryFrame> $frames Original sparse survivors, transferred without array_values()
      * @param DeliveryCleanup $cleanup Existing owner of the detached packet after packing or cancellation
+     * @param list<DeliveryFrame> $settledRefusals Correlated refusals retained in their original order
+     * @param int $refusalPrefixCount Retained refusals from canceled packets, before the surviving ordinary frames
      * @return Generator<int, ?DeliveryPacket, ?string, void> One survivor or complete packet per step, resumed with the current token
      */
-    private static function packetDelivery(array $frames, DeliveryCleanup $cleanup): Generator
+    private static function packetDelivery(array $frames, DeliveryCleanup $cleanup, array $settledRefusals, int $refusalPrefixCount): Generator
     {
         $text = null;
         $count = 0;
@@ -410,6 +430,9 @@ final class DeliveryQueue
         $scope = null;
         try {
             $current = yield null;
+            for ($position = 0; $position < $refusalPrefixCount; ++$position) {
+                $current = yield new DeliveryPacket($settledRefusals[$position]->json, subscriptionIndependentRefusal: true);
+            }
             foreach ($frames as $frame) {
                 if (self::standsAlone($frame)) {
                     if ($text !== null) {
@@ -418,7 +441,10 @@ final class DeliveryQueue
                         $count = $unscopedCount = 0;
                     }
                     $current = yield $frame->recovery || $frame->pageDeliveryId === null || $frame->pageDeliveryId === $current
-                        ? new DeliveryPacket($frame->json, $frame->pageDeliveryId, recovery: $frame->recovery, reroute: $frame->reroute)
+                        ? new DeliveryPacket(
+                            $frame->json, $frame->pageDeliveryId, recovery: $frame->recovery, reroute: $frame->reroute,
+                            subscriptionIndependentRefusal: $frame->subscriptionIndependentRefusal,
+                        )
                         : null;
                     continue;
                 }
@@ -444,6 +470,7 @@ final class DeliveryQueue
                 yield self::finishRun($text, $count, $unscopedText, $unscopedCount, $scope, $current);
             }
         } finally {
+            $cleanup->retire($settledRefusals);
             $cleanup->retire($frames);
         }
     }

@@ -78,6 +78,50 @@ Used when page params change without leaving the page (e.g. SPA navigation withi
 PAGE_UPDATE_SUBSCRIPTION / GROUP_UPDATE_SUBSCRIPTION
 ```
 
+Each ordinary page update is its own tracked attempt with a `deliveryId`. When a
+WebSocket `ACTION` leaves while that exact page subscribe or update is still in
+flight, the first `peer_signal` may carry the optional `actionPageDeliveryId`
+for that attempt. It is server-originated, omitted when absent, and accepted as
+absent on older peer frames. It does not reuse `pageSubscriptionDeliveryId` or
+an action's `requestId`, and it is not inferred from the accept key, action name,
+or agent address: two openings can otherwise look alike. The token correlates
+the pending page attempt; it grants no right to answer the action.
+
+After confirming the replacement worker, the old `POLICY` owner returns the
+exact pending attempt to the socket master under the original peer admission.
+An ordinary attempt already relayed to the replacement can also return through
+the existing exact-token path where that path is admitted. The socket master
+settles the returned attempt. While the same opening is current, it sends one
+`page_resubscribe {page,params}` with its full current address. A late return
+of an older update settles its own token after a newer update completes. It
+can support a control already owed for the same opening. The return of an
+unanswered first subscribe can still start recovery using the merged params
+when an update completed at a replacement without a mirror. A full answer in
+the held subscription packet commits the opening at its matching completion.
+The same control can retain an ordinary one-admission return and a placement
+return from different live sessions. If one expires, another live return
+can still release it. Proven placement recovery stops correlated actions
+before admission. An older update's own action decisions stay with actions
+already bound to it. Newly parsed actions follow the live recovery authority
+for their opening, or the ordinary route when it carries no placement proof.
+
+The browser writer waits for the local verdict on updates that were parsed
+before the first write. An update awaiting that verdict leaves the preceding
+request eligible to start recovery. The writer reads the full accepted
+registration for that opening, or the original full subscribe if the
+registration is still absent.
+A refused update clears its own wait and leaves the accepted address intact.
+An admitted local residual relay uses this same opening and accepted address.
+It can wait for an earlier completion through a later local veto. A live
+registration still supplies the update verdict for the first subscribe's
+control after ordinary publication has been retired.
+The first accepted byte or TLS retention fixes the remaining frame. An exact
+FIFO return first accepted after that boundary can still stop newly parsed
+actions for the same opening while its proof is live. The first frame remains
+the only browser control. Leaving the page, reopening it or changing identity
+retires an unstarted control and ends the old return's effect on fresh actions.
+The browser sends a new ordinary `page_subscribe` with its current table windows.
+
 ### Unsubscribe
 Sent on page leave or WS close. The same page cleanup (`onUnsubscribe`) also
 runs on a refusal
@@ -142,7 +186,10 @@ send the master-minted delivery id.
 but it does not hold the connection's whole queue. Synthetic resends without a
 browser-issued token do not start or finish another request's hold. Unsubscribe,
 navigation, disconnect or loss of the serving attempt cancels the unfinished
-packet. A reconnect starts with a new socket queue. When a remote identity
+packet. A correlated transport refusal already proved by the socket master
+or received from the authenticated peer remains owed after that packet is canceled. It
+keeps its own position relative to other surviving refusals. A reconnect
+starts with a new socket queue. When a remote identity
 handoff reaches its deadline, the socket settles the exact attempt. Expiry and
 internal reassessment address the release to that attempt's historical node.
 The receiving master clears the matching hold or sends the release to its
@@ -156,6 +203,11 @@ while its identity is unconfirmed. An exact release can reach the original IPC
 during the restart and can only retire the original attempt. A positive grant
 can start its IPC line only while the exact serving attempt and the node's
 placement authority still hold.
+
+The first identity-bearing `PAGE_SUBSCRIBE` keeps the existing handoff: its one
+complete `page_response` follows confirmation of the connection proof. Returning
+an in-flight attempt does not add another answer shape. Leaving, navigating,
+disconnecting, or replacing the opening cancels that exact pending attempt.
 
 Independent application frames keep their order, and only the terminal refusal
 can publish under the expired attempt. An internal change of owner also keeps

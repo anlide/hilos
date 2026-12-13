@@ -165,6 +165,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\AgentConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Daemon\AgentRestartDoor;
@@ -5851,6 +5852,9 @@ final class PeerServer extends AbstractTlsServer implements
             $original = $mayAdmit;
             $mayAdmit = fn (): bool => $this->isCurrentPeerSession($pageAdmission->session) && ($original === null || $original());
         }
+        $actionPage = $signal->signalSource instanceof ActionRequestSource && !$signal->signalSource instanceof PeerActionRequestSource
+            && !$placementRecoveryRelay ? $signal->signalSource->pageDelivery : null;
+        $agentId = $agentIndex === null ? $agentType : $agentType . AgentConstants::ID_SEPARATOR . $agentIndex;
         $frame = new PeerSignalDTO(
             $this->localIdentity->nodeId,
             $targetNodeId,
@@ -5864,6 +5868,7 @@ final class PeerServer extends AbstractTlsServer implements
                 && ActionRequestSource::trackedAction($signal) !== null,
             windowAdmissionCurrent: $windowAdmissionCurrent,
             windowSubscribeReturn: $windowSubscribeReturn,
+            actionPageDeliveryId: $actionPage?->wasSentTo($this->pageDeliverySession($targetNodeId), $agentId) ? $actionPage->deliveryId : null,
         );
         if ($onOutcome !== null && PeerRequestWire::confirmsSignal($signal)) {
             $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit, onWorking: $onWorking);
@@ -6022,15 +6027,18 @@ final class PeerServer extends AbstractTlsServer implements
             $signal = $frame->signal;
             if ($signal->signalType->getType() === SignalTypeConstants::ACTION && $signal->signalSource->getSource() === SignalSource::WEBSOCKET) {
                 $action = $signal->data;
-                $actionOrigin = $frame->actionRefusalAllowed && $peerReply === null && !$frame->placementRecoveryRelay
-                    && $frame->uploadReservation === null && $frame->pageAdmissionId === null
-                    && !isset($signal->meta[PageHandoffIdentity::META_PROOF])
-                    && ActionRequestSource::trackedAction($signal) !== null
+                $socketSession = !$frame->placementRecoveryRelay && $frame->uploadReservation === null && $frame->pageAdmissionId === null
+                    && !isset($signal->meta[PageHandoffIdentity::META_PROOF]) && $action instanceof WebSocketActionSignalDTO
                     && $session !== null && $session->nodeId === $frame->originNodeId && $session->nodeId !== $this->localIdentity->nodeId
                     && $session->nodeId === ClusterAcceptKey::nodeOf($action->acceptKey) && $this->isCurrentPeerSession($session, $link)
                     ? $session : null;
-                $signal = new SignalDTO(new PeerActionRequestSource($signal->signalSource, $actionOrigin, $frame->actionRefusalAllowed),
-                    $signal->signalType, $signal->signalName, $action, $signal->meta);
+                $actionOrigin = $frame->actionRefusalAllowed && $peerReply === null && ActionRequestSource::trackedAction($signal) !== null
+                    ? $socketSession : null;
+                $signal = new SignalDTO(
+                    new PeerActionRequestSource($signal->signalSource, $actionOrigin, $frame->actionRefusalAllowed,
+                        $socketSession, $frame->actionPageDeliveryId),
+                    $signal->signalType, $signal->signalName, $action, $signal->meta,
+                );
             }
             if ($signal->data instanceof WebSocketPageSubscribeSignalDTO && PageHandoffIdentity::fromMeta($signal->meta) !== null) {
                 if ($link !== null && !$this->acceptsSignalOrigin($origin, $frame)) {
@@ -8664,6 +8672,11 @@ final class PeerServer extends AbstractTlsServer implements
                 $sender = $link->nodeSession();
                 if ($frame->pageAdmissionId !== null && ($sender === null || !$this->isCurrentPeerSession($sender, $link))) {
                     return;
+                }
+            } elseif (ActionRequestSource::isUndeliveredRefusal($signal, $frame->acceptKey)) {
+                $session = $link->nodeSession();
+                if ($session !== null && $session->nodeId === $frame->originNodeId && $this->isCurrentPeerSession($session, $link)) {
+                    $sender = $session;
                 }
             }
             $sink->deliverSignalToClient($frame->acceptKey, $signal, $frame->pageRecoveryDeliveryId, $frame->pageAdmissionId, $sender);

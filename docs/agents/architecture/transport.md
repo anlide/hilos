@@ -1239,13 +1239,63 @@ ended before handoff. The socket's node decides that permission from the
 original route before attempting delivery. A partial failure on a route with
 multiple destinations leaves the request awaiting its usual result.
 
+When a WebSocket `ACTION` is sent while an ordinary `page_subscribe` or
+`page_update_subscription` is still in flight for that page, the first
+`peer_signal` may carry the optional `actionPageDeliveryId` naming that exact
+attempt's `deliveryId`. The server writes this nonempty value; a null value omits
+the key, and older frames without it remain valid. It applies only to WebSocket
+actions and cannot accompany `pageAdmissionId`, an upload reservation, or a
+placement-recovery relay. It is correlation only: it neither grants a refusal
+right nor proves a return, and it is not guessed from an accept key, action name,
+or agent address. It is separate from the existing `pageSubscriptionDeliveryId`
+check. This additive field does not change delivery class, lane, order, or
+`afterWrites`, and needs no peer-protocol version change. Only the outer
+`peer_signal` envelope gains the key; `SignalDTO`, `WebSocketActionSignalDTO`,
+`peer_client_signal`, browser `ACTION`, and page subscribe/update frames keep
+their existing shapes.
+
 `peer_signal` carries that permission in the optional boolean
 `actionRefusalAllowed`, written only when true. A receiving node also needs
 the original browser's confirmed peer session to return a proven refusal.
 The return rides the existing addressed browser channel (`WS_USER` in
 `peer_client_signal`) for the original connection and request. Without the
 permission, the browser keeps its usual wait.
-Upload initialization and cancellation keep their separate delivery handling.
+
+The old owner can stop a page action proved to follow the returned `POLICY`
+attempt in its FIFO before the action's first admission. The socket node
+can also stop an action tied to that attempt. A modern FIFO return proves
+the cause with the original `pageAdmissionId` and the existing
+`pageRecoveryDeliveryId` for the pending attempt. The one-admission form
+used by older peers and by an ordinary worker stop still authenticates the
+addressed browser recovery. It can share the opening's control with a
+placement return from another session until the browser writer takes the
+first byte or retains the frame in TLS. The exact FIFO proof can first arrive
+after that boundary and still stop fresh actions of the same opening while
+its admission is live. The writer finishes its one browser control.
+An admitted local residual relay can support the same unwritten control while
+its registration and socket identity remain current. The socket checks that
+browser authority independently of the proof used to refuse a correlated action.
+A restart on the same node keeps the action's ordinary route. The socket node
+can establish a placement return itself while the exact attempt is still in
+flight and a replacement worker on another node has confirmed its newer order.
+The socket node can then return the page before admitting the action. A proven
+return for an older update can still stop actions already bound to that update.
+An ordinary stop alone leaves new actions on their ordinary route.
+A route candidate or a placement observed after the attempt already
+ended provides no proof. With the existing refusal
+permission and proven pre-admission non-delivery, each action may receive
+at most one `action_error` for its original `requestId`. The shape is
+`action_error {data:{action,reason,requestId},outcome:"fail",requestId}`.
+The literal `reason` value is `Сейчас это действие недоступно, попробуйте позже`.
+Missing correlation or permission leaves the browser's usual wait while
+execution is stopped. A possible handoff with an unknown outcome keeps the ordinary wait; agent actions,
+other tabs, and new page openings keep their existing paths. Actions are never
+retried. Writer replacement preserves the order and authority of the same
+logical session. If that session ends before the refusal is first offered, the
+return obligation ends with it. Once the authenticated refusal reaches the original
+socket queue, it survives cancellation of an incomplete subscription packet
+and the queue releases it once. Upload initialization and cancellation keep
+their separate delivery handling.
 
 Closing a worker IPC settles the actions still waiting for its RT turn. The
 link keeps a place in the shared address capacity up to the byte writer, and
@@ -1986,7 +2036,7 @@ The ordinary session ACK covers the numbered position.
 | `peer_request_working` | carries the live signal request's `requestId` and the declared `until` while the terminal outcome is still owed | `reliable` | `control` | no | — | today |
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
-| `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. Proven non-delivery of a single-destination browser action can return `action_error`; the receiver needs `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
+| `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. `actionPageDeliveryId` optionally correlates an action with its exact in-flight ordinary page attempt. A returned related attempt stops the action before admission; proven non-delivery can return `action_error` only with `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
 | `peer_signal`, the portion of an upload | unacknowledged portions replay on a replacement link within the same session | `reliable`, inside the upload's stream | `data` | no | — | today |
 | `peer_client_signal` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. A missed browser action response can time out even when the action ran | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |

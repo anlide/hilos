@@ -221,6 +221,35 @@ cursor only schedule its own walk and lose meaning on restart. Browser scope,
 filters, focus and facets survive; actions are never replayed. This owner change
 is separate from the failed-delivery debt and flush ordering described below.
 
+When the old `POLICY` owner releases its queue after confirming a replacement
+worker, it returns the exact pending `page_subscribe` or
+`page_update_subscription` to the socket master over the original peer session.
+It starts the return independently of browser actions and of when the socket
+master learns the placement fact. The original peer admission and the exact
+pending delivery token identify this placement return. The socket master can
+accept it while the old order is still confirmed. Once it waits for a new
+worker, changes to the agent's placement and loss or restoration of the
+confirmed mirror wake the indexed return. An intermediate Unplaced view
+keeps it waiting while its original request, opening and session are live.
+After a proved FIFO return, a newer confirmed order on the original node
+can also release the wait. The socket sends one `page_resubscribe {page,params}`
+for the opening, using another live return if the current one expires before
+the first byte or TLS retention. An admitted one-admission return, including
+an ordinary worker stop, can support that same control. The writer waits
+for the local registry verdict on any preceding update and uses the full
+accepted address for the opening, including for an admitted local residual
+relay. The relay takes its place in the opening when accepted, including
+while an earlier attempt still owes completion. It can support an already
+queued control when the session of another basis ends. A veto leaves the
+prior accepted address and the opening's control in place while the relay
+remains live. A late older update can join a live recovery after a newer
+update completes. On its own it only settles
+its attempt. After the writer fixes the control, an exact FIFO return for
+that opening can still stop newly parsed actions while its proof is live.
+The unanswered first subscribe can start recovery for the
+opening. The browser sends an ordinary `page_subscribe` with its current table
+windows. Moving an established `POLICY` subscription remains HIL-2437.
+
 ## Page Snapshots
 
 `AbstractPage::onSubscribe()` answers a subscription with one `page_response`
