@@ -8,6 +8,8 @@ import {
 } from '../../src/auth/authSendProgress.js'
 import {
   createHilosStepUpStep,
+  createHilosStepUpActions,
+  type HilosStepUpAnswer,
   type HilosStepUpActions,
 } from '../../src/auth/stepUp.js'
 import {
@@ -17,6 +19,11 @@ import {
 } from '../../src/auth/stepUpConfirmed.js'
 import { ActionError } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 function handle(reply: unknown = {}): ReturnType<HilosStepUpActions['start']> {
   return { done: Promise.resolve({ reply }) } as ReturnType<
@@ -654,5 +661,130 @@ describe('step-up send-progress visibility', () => {
     expect(await step.confirm()).toBe(false)
     expect(step.sendProgress.get()).toBeNull()
     step.dispose()
+  })
+})
+
+describe('step-up wire contracts', () => {
+  const operation = 'test_operation'
+
+  it('opens the selected confirmation method or returns the reason it cannot open', async () => {
+    const start =
+      (key = operation): SessionActionSender =>
+      ({ actions }) =>
+        createHilosStepUpActions(actions).start(key)
+    const opening = { required: true, purpose: 'run the test operation' }
+    const send = {
+      sent: true,
+      resendAt: 1800000060000,
+      expiresAt: 1800000300000,
+    }
+
+    await readWireContract('action/hilos_step_up_start.json').prove({
+      request: sessionActionProof(start()),
+      skipped: sessionActionProof(start('export_data'), {
+        reply: { required: false, purpose: 'export your data' },
+      }),
+      'no-proof': sessionActionProof(start(), {
+        action: 'hilos_step_up_start',
+        reason:
+          'Add a password, an email or a phone to your account to do this',
+        errorCode: undefined,
+      }),
+      passkey: sessionActionProof(start(), {
+        reply: {
+          ...opening,
+          method: 'passkey',
+          signedChallenge:
+            'ZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzY3xzdGVwX3VwfGFhMDAwMDAwMDAwMDAwMD' +
+            'AwMDAwMDAwMDAwMDA0OTV8NDk1fDE4MDAwMDAzMDA.b3n9OVgK0sx9RxiueBS2-nznhMgrX7RI5T_NuEzHEIQ',
+          publicKeyOptions: {
+            challenge: 'd3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c',
+            rpId: 'example.test',
+            allowCredentials: [
+              {
+                type: 'public-key',
+                id: 'Y3JlZGVudGlhbA',
+                transports: ['internal'],
+              },
+            ],
+            userVerification: 'preferred',
+            timeout: 60000,
+          },
+        },
+      }),
+      sms: sessionActionProof(start(), {
+        reply: {
+          ...opening,
+          method: 'sms_code',
+          destination: '+15551234950',
+          send,
+        },
+      }),
+      email: sessionActionProof(start(), {
+        reply: {
+          ...opening,
+          method: 'email_code',
+          destination: 'step-up@example.test',
+          send,
+        },
+      }),
+      password: sessionActionProof(start(), {
+        reply: { ...opening, method: 'password' },
+      }),
+      'second-factor': sessionActionProof(start(), {
+        reply: { ...opening, method: 'second_factor' },
+      }),
+    })
+  })
+
+  it('confirms with the selected proof and reports a mistyped password', async () => {
+    const confirm =
+      (answer: HilosStepUpAnswer): SessionActionSender =>
+      ({ actions }) =>
+        createHilosStepUpActions(actions).confirm(operation, answer)
+    const backup: HilosStepUpAnswer = {
+      method: 'second_factor',
+      code: 'abcde-fghjk',
+      backupCode: true,
+      password: '',
+      passkey: null,
+    }
+    const password: HilosStepUpAnswer = {
+      method: 'password',
+      code: '',
+      backupCode: false,
+      password: 'correct horse battery staple',
+      passkey: null,
+    }
+
+    await readWireContract('action/hilos_step_up_confirm.json').prove({
+      request: sessionActionProof(confirm(backup)),
+      'passkey-request': sessionActionProof(
+        confirm({
+          method: 'passkey',
+          code: '',
+          backupCode: false,
+          password: '',
+          passkey: {
+            signedChallenge: 'sample-opening',
+            credentialId: 'Y3JlZGVudGlhbA',
+            authenticatorData: 'YXV0aA',
+            clientDataJson: 'anNvbg',
+            signature: 'c2ln',
+            userHandle: null,
+          },
+        }),
+      ),
+      'password-confirmed': sessionActionProof(confirm(password), 'accepted'),
+      'factor-confirmed': sessionActionProof(confirm(backup), 'accepted'),
+      'incorrect-password': sessionActionProof(
+        confirm({ ...password, password: 'correct horse battery stapel' }),
+        {
+          action: 'hilos_step_up_confirm',
+          reason: 'Incorrect password',
+          errorCode: undefined,
+        },
+      ),
+    })
   })
 })

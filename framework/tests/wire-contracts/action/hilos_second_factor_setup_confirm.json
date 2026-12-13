@@ -1,0 +1,43 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_second_factor_setup_confirm",
+        "data": {
+          "code": "123456",
+          "label": "Work phone"
+        },
+        "requestId": "1"
+      }
+    },
+    "first-app": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_second_factor_setup_confirm",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "second_factor_codes",
+              "intent": "login"
+            },
+            "secondFactor": {
+              "trustDeviceDays": 30,
+              "resetEffectiveAt": null,
+              "backupCodes": [
+                "abcde-fghjk",
+                "mnpqr-stuvw"
+              ]
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

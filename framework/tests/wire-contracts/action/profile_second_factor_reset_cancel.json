@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_second_factor_reset_cancel",
+        "data": {},
+        "requestId": "1"
+      }
+    },
+    "canceled": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_second_factor_reset_cancel",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

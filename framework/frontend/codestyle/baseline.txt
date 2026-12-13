@@ -45,7 +45,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_oauth_authorize.json 1 
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_oauth_result.json 1 # HIL-2578
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_passkey_options.json 1 # HIL-2578
 # HIL-2579 second factor and step-up
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_second_factor_state.json 1 # HIL-2579
 # HIL-2580 profile editing
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_moderation_check.json 1 # HIL-2580
 WIRE-CONTRACT framework/tests/wire-contracts/frame/profile_password_updated.json 1 # HIL-2580

@@ -1,0 +1,61 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_second_factor_enroll_confirm",
+        "data": {
+          "authenticatorId": 7,
+          "code": "123456",
+          "label": "Work phone"
+        },
+        "requestId": "1"
+      }
+    },
+    "first-app": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_second_factor_enroll_confirm",
+          "requestId": "1",
+          "reply": {
+            "backupCodes": [
+              "xyz23-45678",
+              "pqrst-vwxyz"
+            ]
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "further-app": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_second_factor_enroll_confirm",
+          "requestId": "1",
+          "reply": []
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "turned-off": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_second_factor_enroll_confirm",
+          "requestId": "1",
+          "reason": "Two-step verification is turned off by your administrator"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

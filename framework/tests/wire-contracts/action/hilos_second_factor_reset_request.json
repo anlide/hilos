@@ -1,0 +1,39 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_second_factor_reset_request",
+        "data": {},
+        "requestId": "1"
+      }
+    },
+    "requested": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_second_factor_reset_request",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "second_factor_reset_requested",
+              "intent": "login"
+            },
+            "secondFactor": {
+              "trustDeviceDays": 30,
+              "resetEffectiveAt": 1800000000000
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/secondFactor/resetEffectiveAt": "time"
+      }
+    }
+  }
+}

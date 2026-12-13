@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_second_factor_setup_start",
+        "data": {},
+        "requestId": "1"
+      }
+    },
+    "started": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_second_factor_setup_start",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "secondFactor": {
+              "trustDeviceDays": 30,
+              "resetEffectiveAt": null,
+              "setup": {
+                "secret": "JBSWY3DPEHPK3PXP",
+                "otpauthUri": "otpauth://totp/Example:Phone?secret=JBSWY3DPEHPK3PXP&issuer=Example"
+              }
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

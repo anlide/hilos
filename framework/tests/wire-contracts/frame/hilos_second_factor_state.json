@@ -1,0 +1,64 @@
+{
+  "cases": {
+    "empty": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_second_factor_state",
+        "data": {
+          "enabled": true,
+          "authenticators": [],
+          "backupCodesLeft": 0,
+          "backupCodesTotal": 0,
+          "required": false,
+          "resetWait": {
+            "days": 8,
+            "pendingDays": null,
+            "pendingFrom": null,
+            "defaultDays": 8,
+            "minDays": 1,
+            "maxDays": 30
+          },
+          "reset": null
+        }
+      }
+    },
+    "scheduled": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_second_factor_state",
+        "data": {
+          "enabled": true,
+          "authenticators": [
+            {
+              "id": 1,
+              "label": "Phone",
+              "createdAt": 1800000000000,
+              "lastUsedAt": null
+            }
+          ],
+          "backupCodesLeft": 2,
+          "backupCodesTotal": 2,
+          "required": false,
+          "resetWait": {
+            "days": 8,
+            "pendingDays": 3,
+            "pendingFrom": 1800691200000,
+            "defaultDays": 8,
+            "minDays": 1,
+            "maxDays": 30
+          },
+          "reset": {
+            "requestedAt": 1800000000000,
+            "effectiveAt": 1800691200000
+          }
+        }
+      },
+      "any": {
+        "/data/authenticators/0/createdAt": "time",
+        "/data/resetWait/pendingFrom": "time",
+        "/data/reset/requestedAt": "time",
+        "/data/reset/effectiveAt": "time"
+      }
+    }
+  }
+}

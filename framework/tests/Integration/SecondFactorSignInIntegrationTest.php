@@ -20,6 +20,22 @@ use Hilos\Auth\AccountOperation\DTO\AccountOperationAnswerSignalData;
 
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
 
+use Demo\OnlineTesting\Agents\OnlineTestingAgent;
+use Demo\OnlineTesting\Constants\OnlineTestingSignalConstants;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Auth\Library\DTO\CancelSecondFactorActionDTO;
+use Hilos\Auth\Library\DTO\SecondFactorResetCancelLinkActionDTO;
+use Hilos\Auth\Library\DTO\SecondFactorResetRequestActionDTO;
+use Hilos\Auth\Library\DTO\SecondFactorSetupFinishActionDTO;
+use Hilos\Auth\Library\DTO\SecondFactorSetupStartActionDTO;
+use Hilos\Users\DTO\SecondFactorEnrollmentData;
+use Hilos\Users\DTO\UserSecondFactorCodesIssueDoneSignalData;
+use Hilos\Users\DTO\UserSecondFactorCodesIssueSignalData;
+use Hilos\Users\DTO\UserSecondFactorEnrollStartDoneSignalData;
+use Hilos\Users\DTO\UserSecondFactorEnrollStartSignalData;
+
 use Generator;
 use Hilos\Auth\Flow\AuthFlowOutcome;
 use Hilos\Auth\Flow\AuthFlowStep;
@@ -46,6 +62,7 @@ use Hilos\Auth\Session\SessionAck;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Users\AccountMergeCommandConstants;
@@ -70,6 +87,7 @@ use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChangeBus;
@@ -126,6 +144,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 final class SecondFactorSignInIntegrationTest extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     private const int CREATED_AT = 1790240400000;
 
@@ -213,6 +232,234 @@ final class SecondFactorSignInIntegrationTest extends HilosSessionIntegrationTes
         Hilos::$sr = $this->previousSignalRouter;
 
         parent::tearDown();
+    }
+
+    public function testConfirmSecondFactorWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_CONFIRM_SECOND_FACTOR;
+        $app = $this->factorRequest($action, ['code' => '123456', 'backupCode' => false, 'trustDevice' => true]);
+        $backup = $this->factorRequest($action, ['code' => 'ABCDE-FGHJK', 'backupCode' => true, 'trustDevice' => false]);
+        $this->enrol();
+        Hilos::$db->secondFactorBackupCodes->actions->issueSet(self::USER_ID, ['abcdefghjk']);
+        WireContract::read('action/hilos_confirm_second_factor.json')->prove([
+            'app-code' => $this->readFactorRequest($app, ConfirmSecondFactorActionDTO::class),
+            'backup-code' => $this->readFactorRequest($backup, ConfirmSecondFactorActionDTO::class),
+            'signed-in' => fn (WireContractCase $case) => $this->proveFactorReply(
+                $case,
+                $backup,
+                SecondFactorPendingMode::VERIFY,
+                deferred: true,
+            ),
+            'expired-wait' => fn (WireContractCase $case) => $this->proveFactorReply($case, $app, SecondFactorPendingMode::VERIFY, expired: true),
+            'mistyped-backup-code' => fn (WireContractCase $case) => $this->proveFactorReply(
+                $case,
+                $this->factorRequest($action, ['code' => 'ABCDE-FGHJM', 'backupCode' => true, 'trustDevice' => false]),
+                SecondFactorPendingMode::VERIFY,
+            ),
+        ]);
+    }
+
+    public function testCancelSecondFactorWireContract(): void
+    {
+        $request = $this->factorRequest(HilosSignalConstants::HILOS_CANCEL_SECOND_FACTOR);
+        WireContract::read('action/hilos_cancel_second_factor.json')->prove([
+            'request' => $this->readFactorRequest($request, CancelSecondFactorActionDTO::class),
+            'canceled' => fn (WireContractCase $case) => $this->proveFactorReply(
+                $case,
+                $request,
+                SecondFactorPendingMode::VERIFY,
+                deferred: true,
+            ),
+        ]);
+    }
+
+    public function testSecondFactorSetupStartWireContract(): void
+    {
+        $request = $this->factorRequest(HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_START);
+        WireContract::read('action/hilos_second_factor_setup_start.json')->prove([
+            'request' => $this->readFactorRequest($request, SecondFactorSetupStartActionDTO::class),
+            'started' => fn (WireContractCase $case) => $this->proveFactorReply($case, $request, SecondFactorPendingMode::SETUP),
+        ]);
+    }
+
+    public function testSecondFactorSetupConfirmWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_CONFIRM;
+        $request = $this->factorRequest($action, ['code' => '123456', 'label' => 'Work phone']);
+        Hilos::$db->secondFactors->actions->startEnrolment(self::USER_ID, 'Phone', Base32::encode(self::SECRET_BYTES));
+        WireContract::read('action/hilos_second_factor_setup_confirm.json')->prove([
+            'request' => $this->readFactorRequest($request, SecondFactorSetupConfirmActionDTO::class),
+            'first-app' => fn (WireContractCase $case) => $this->proveFactorReply(
+                $case,
+                $this->factorRequest($action, ['code' => $this->currentCode(), 'label' => 'Work phone']),
+                SecondFactorPendingMode::SETUP,
+            ),
+        ]);
+    }
+
+    public function testSecondFactorSetupFinishWireContract(): void
+    {
+        $request = $this->factorRequest(HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_FINISH);
+        $this->enrol();
+        WireContract::read('action/hilos_second_factor_setup_finish.json')->prove([
+            'request' => $this->readFactorRequest($request, SecondFactorSetupFinishActionDTO::class),
+            'signed-in' => fn (WireContractCase $case) => $this->proveFactorReply(
+                $case,
+                $request,
+                SecondFactorPendingMode::SETUP_DONE,
+                deferred: true,
+            ),
+        ]);
+    }
+
+    public function testSecondFactorResetRequestWireContract(): void
+    {
+        $request = $this->factorRequest(HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_REQUEST);
+        $this->enrol();
+        WireContract::read('action/hilos_second_factor_reset_request.json')->prove([
+            'request' => $this->readFactorRequest($request, SecondFactorResetRequestActionDTO::class),
+            'requested' => fn (WireContractCase $case) => $this->proveFactorReply($case, $request, SecondFactorPendingMode::VERIFY),
+        ]);
+    }
+
+    public function testSecondFactorResetCancelLinkWireContract(): void
+    {
+        $request = $this->factorRequest(HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_CANCEL_LINK, ['token' => 'reset-link-2579']);
+        Hilos::$db->secondFactorResets->actions->request(self::USER_ID, TimeHelper::nowMs() + self::DAY_MS, 'reset-link-2579');
+        WireContract::read('action/hilos_second_factor_reset_cancel_link.json')->prove([
+            'request' => $this->readFactorRequest($request, SecondFactorResetCancelLinkActionDTO::class),
+            'canceled' => fn (WireContractCase $case) => $this->proveFactorReply($case, $request),
+            'used-link' => fn (WireContractCase $case) => $this->proveFactorReply($case, $request),
+        ]);
+    }
+
+    /** @param array<string, mixed> $data Independent input submitted by the browser */
+    private function factorRequest(string $action, array $data = []): WebSocketActionSignalDTO
+    {
+        return new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $data, '1');
+    }
+
+    /** @param class-string<ActionPayloadDTO> $payloadClass Registered reader expected for this action */
+    private function readFactorRequest(WebSocketActionSignalDTO $request, string $payloadClass): Closure
+    {
+        return fn (WireContractCase $case) => $this->withSessionWireTopology(
+            fn () => $this->assertSessionWireRequest($case, $this->library, $request, $payloadClass),
+        );
+    }
+
+    /** Dispatches against a fresh session with the given wait and captures its correlated answer. */
+    private function proveFactorReply(
+        WireContractCase $case,
+        WebSocketActionSignalDTO $request,
+        ?string $mode = null,
+        bool $expired = false,
+        bool $deferred = false,
+    ): void {
+        $token = bin2hex(random_bytes(16));
+        $session = Hilos::$db->sessions->actions->createAnonymous($token);
+        if ($mode !== null) {
+            $until = TimeHelper::nowMs() + ($expired ? -1 : self::DAY_MS);
+            $session->actions->holdPendingSecondFactor(self::USER_ID, $mode, $until, null);
+        }
+        $this->withSessionWireTopology(function (OnlineTestingAgent $recipient) use ($case, $request, $deferred): void {
+            $case->assertSent($this->sessionReplyFrame(
+                $this->library,
+                $request,
+                null,
+                fn (): array => $this->carryFactorReply($recipient, $deferred ? $request : null),
+            ));
+        }, [self::ACCEPT_KEY => $token]);
+    }
+
+    /**
+     * @param OnlineTestingAgent $recipient Application handling the session holder's state
+     * @param ?WebSocketActionSignalDTO $deferredRequest Request that only the application may answer
+     * @return list<SignalDTO> Frames left after the personal, library, and session-holder continuations
+     */
+    private function carryFactorReply(OnlineTestingAgent $recipient, ?WebSocketActionSignalDTO $deferredRequest): array
+    {
+        $kept = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $name = $signal->signalName->getName();
+            $data = $signal->data;
+            if (!$data instanceof AgentSignalData) {
+                $kept[] = $signal;
+                continue;
+            }
+
+            $ask = $data->data;
+            if ($ask instanceof UserSecondFactorEnrollStartSignalData) {
+                self::assertSame(self::USER_ID, $ask->userId);
+                $material = new SecondFactorEnrollmentData(
+                    1,
+                    'JBSWY3DPEHPK3PXP',
+                    'otpauth://totp/Example:Phone?secret=JBSWY3DPEHPK3PXP&issuer=Example',
+                );
+                $done = new UserSecondFactorEnrollStartDoneSignalData($ask, $material, null, null, null);
+                $this->library->onSignalAgent(new AgentSignalData(data: $done), 'test', $ask->replySignal);
+            } elseif ($ask instanceof UserSecondFactorCodesIssueSignalData) {
+                self::assertSame(self::USER_ID, $ask->userId);
+                $done = new UserSecondFactorCodesIssueDoneSignalData($ask, ['abcde-fghjk', 'mnpqr-stuvw'], null, null, null);
+                $this->library->onSignalAgent(new AgentSignalData(data: $done), 'test', $ask->replySignal);
+            } elseif (isset(AbstractUserAgent::AGENT_SIGNALS[$name])) {
+                $this->deliverToPerson($signal);
+            } elseif (self::isPersonAnswer($name)) {
+                $this->library->onSignalAgent($data, 'test', $name);
+            } elseif (isset(AbstractSessionsLibraryAgent::AGENT_SIGNALS[$name])) {
+                $this->holder->onSignalAgent($data, 'test', $name);
+            } else {
+                $kept[] = $signal;
+            }
+        }
+        foreach ($kept as $signal) {
+            if ($deferredRequest !== null) {
+                self::assertNotContains(
+                    $signal->signalName->getName(),
+                    [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR],
+                    'The action must still be waiting before the application receives session state',
+                );
+            }
+            Hilos::$sr->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
+        }
+
+        $frames = $this->carrySessionWireQueue($recipient);
+        if ($deferredRequest !== null) {
+            $this->assertDeferredFactorReply($frames, $recipient, $deferredRequest);
+        }
+
+        return $frames;
+    }
+
+    /**
+     * @param list<SignalDTO> $frames Queue in delivery order, including the session-state recipient's output
+     * @param OnlineTestingAgent $recipient Application expected to answer
+     * @param WebSocketActionSignalDTO $request Action submitted by the initiating tab
+     */
+    private function assertDeferredFactorReply(array $frames, OnlineTestingAgent $recipient, WebSocketActionSignalDTO $request): void
+    {
+        $identitySent = false;
+        foreach ($frames as $frame) {
+            $name = $frame->signalName->getName();
+            $delivery = $frame->data;
+            if ($name === OnlineTestingSignalConstants::HANDSHAKE_RESPONSE
+                && $delivery instanceof WebSocketSignalData
+                && $delivery->targetAcceptKey === $request->acceptKey
+                && $delivery->data instanceof HandshakeResponseSignalData
+                && $delivery->data->selfId === self::USER_ID
+            ) {
+                self::assertEquals($recipient->getAgentSignalSource(), $frame->signalSource);
+                $identitySent = true;
+            }
+            if ($name === SignalConstants::ACTION_SUCCESS) {
+                self::assertEquals($recipient->getAgentSignalSource(), $frame->signalSource);
+                if ($request->action !== HilosSignalConstants::HILOS_CANCEL_SECOND_FACTOR) {
+                    self::assertTrue($identitySent, 'The initiating tab must receive its signed-in identity before the action reply');
+                }
+
+                return;
+            }
+        }
+        self::fail('The session-state recipient did not answer the deferred action');
     }
 
     /**

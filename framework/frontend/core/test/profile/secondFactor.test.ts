@@ -13,6 +13,8 @@ import {
   SIGNAL_SECOND_FACTOR_STATE,
 } from '../../src/profile/secondFactor.js'
 import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
+import { Socket } from '../status/fixtures.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
@@ -21,6 +23,11 @@ import {
   SIGNAL_SECOND_FACTOR_POLICY,
 } from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /** A browser clock parked at a known moment. */
 const LOCAL_NOW = 1_700_000_000_000
@@ -482,3 +489,208 @@ it.each([-300_000, 300_000])(
     store.dispose()
   },
 )
+
+describe('profile second-factor wire contracts', () => {
+  const backup = { code: 'abcde-fghjk', backupCode: true }
+  const backupCodes = ['xyz23-45678', 'pqrst-vwxyz']
+
+  function turnedOff(send: SessionActionSender, action: string) {
+    return sessionActionProof(send, {
+      action,
+      reason: 'Two-step verification is turned off by your administrator',
+      errorCode: undefined,
+    })
+  }
+
+  it('starts the first app and sends proof for a further app', async () => {
+    const first: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).enrollStart(null)
+    const further: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).enrollStart(backup)
+
+    await readWireContract(
+      'action/profile_second_factor_enroll_start.json',
+    ).prove({
+      'first-request': sessionActionProof(first),
+      'further-request': sessionActionProof(further),
+      started: sessionActionProof(first, {
+        reply: {
+          authenticatorId: 7,
+          secret: 'JBSWY3DPEHPK3PXP',
+          otpauthUri:
+            'otpauth://totp/Example:Phone?secret=JBSWY3DPEHPK3PXP&issuer=Example',
+        },
+      }),
+      'turned-off': turnedOff(first, 'profile_second_factor_enroll_start'),
+    })
+  })
+
+  it('confirms an app and reads backup codes only for the first', async () => {
+    const confirm: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).enrollConfirm(
+        7,
+        '123456',
+        'Work phone',
+      )
+
+    await readWireContract(
+      'action/profile_second_factor_enroll_confirm.json',
+    ).prove({
+      request: sessionActionProof(confirm),
+      'first-app': sessionActionProof(confirm, { reply: { backupCodes } }),
+      'further-app': sessionActionProof(confirm, { reply: {} }),
+      'turned-off': turnedOff(confirm, 'profile_second_factor_enroll_confirm'),
+    })
+  })
+
+  it('acknowledges removal without returning profile state', async () => {
+    const remove: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).remove(7, backup)
+
+    await readWireContract('action/profile_second_factor_remove.json').prove({
+      request: sessionActionProof(remove),
+      removed: sessionActionProof(remove, 'accepted'),
+      'turned-off': turnedOff(remove, 'profile_second_factor_remove'),
+    })
+  })
+
+  it('lists both spent and available codes', async () => {
+    const show: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).showCodes(backup)
+
+    await readWireContract(
+      'action/profile_second_factor_codes_show.json',
+    ).prove({
+      request: sessionActionProof(show),
+      listed: sessionActionProof(show, {
+        reply: {
+          codes: [
+            { code: 'abcde-fghjk', used: true },
+            { code: 'mnpqr-stuvw', used: false },
+          ],
+        },
+      }),
+      'turned-off': turnedOff(show, 'profile_second_factor_codes_show'),
+    })
+  })
+
+  it('receives the renewed set of backup codes', async () => {
+    const renew: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).renewCodes(backup)
+
+    await readWireContract(
+      'action/profile_second_factor_codes_renew.json',
+    ).prove({
+      request: sessionActionProof(renew),
+      renewed: sessionActionProof(renew, { reply: { backupCodes } }),
+      'turned-off': turnedOff(renew, 'profile_second_factor_codes_renew'),
+    })
+  })
+})
+
+describe('profile reset wire contracts', () => {
+  it('sets the wait and reports the current bounds', async () => {
+    const setWait =
+      (days: number): SessionActionSender =>
+      ({ actions }) =>
+        createHilosSecondFactorActions({ actions }).setResetWait(days)
+    await readWireContract(
+      'action/profile_second_factor_reset_wait_set.json',
+    ).prove({
+      request: sessionActionProof(setWait(20)),
+      saved: sessionActionProof(setWait(20), 'accepted'),
+      'outside-bounds': sessionActionProof(setWait(31), {
+        action: 'profile_second_factor_reset_wait_set',
+        reason: 'Choose a wait from 1 to 30 days',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('requests a reset and receives its acknowledgement', async () => {
+    const request: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).requestReset()
+    await readWireContract(
+      'action/profile_second_factor_reset_request.json',
+    ).prove({
+      request: sessionActionProof(request),
+      requested: sessionActionProof(request, 'accepted'),
+    })
+  })
+
+  it('cancels the scheduled reset', async () => {
+    const cancel: SessionActionSender = ({ actions }) =>
+      createHilosSecondFactorActions({ actions }).cancelReset()
+    await readWireContract(
+      'action/profile_second_factor_reset_cancel.json',
+    ).prove({
+      request: sessionActionProof(cancel),
+      canceled: sessionActionProof(cancel, 'accepted'),
+    })
+  })
+
+  it('updates the section from empty and scheduled state frames', async () => {
+    const socket = new Socket()
+    const { actions, connection } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const store = createHilosSecondFactorStore({
+      actions,
+      connection,
+      scopes: new ScopeManager(),
+    })
+    const empty = {
+      enabled: true,
+      authenticators: [],
+      backupCodesLeft: 0,
+      backupCodesTotal: 0,
+      required: false,
+      resetWait: {
+        days: 8,
+        pendingDays: null,
+        pendingFrom: null,
+        defaultDays: 8,
+        minDays: 1,
+        maxDays: 30,
+      },
+      reset: null,
+    }
+    store.start()
+    connection.connect()
+    socket.emit('open')
+    try {
+      await readWireContract('frame/hilos_second_factor_state.json').prove({
+        empty: (sample) => {
+          socket.emit('message', { data: sample.text })
+          expect(store.state.get()).toStrictEqual(empty)
+        },
+        scheduled: (sample) => {
+          socket.emit('message', { data: sample.text })
+          expect(store.state.get()).toStrictEqual({
+            ...empty,
+            authenticators: [
+              {
+                id: 1,
+                label: 'Phone',
+                createdAt: 1800000000000,
+                lastUsedAt: null,
+              },
+            ],
+            backupCodesLeft: 2,
+            backupCodesTotal: 2,
+            resetWait: {
+              ...empty.resetWait,
+              pendingDays: 3,
+              pendingFrom: 1800691200000,
+            },
+            reset: { requestedAt: 1800000000000, effectiveAt: 1800691200000 },
+          })
+        },
+      })
+    } finally {
+      store.dispose()
+      connection.close()
+    }
+  })
+})

@@ -1,0 +1,165 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_step_up_start",
+        "data": {
+          "operation": "test_operation"
+        },
+        "requestId": "1"
+      }
+    },
+    "skipped": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_start",
+          "requestId": "1",
+          "reply": {
+            "required": false,
+            "purpose": "export your data"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "no-proof": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_step_up_start",
+          "requestId": "1",
+          "reason": "Add a password, an email or a phone to your account to do this"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "passkey": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_start",
+          "requestId": "1",
+          "reply": {
+            "required": true,
+            "purpose": "run the test operation",
+            "method": "passkey",
+            "signedChallenge": "ZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzZDNkM2QzY3xzdGVwX3VwfGFhMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA0OTV8NDk1fDE4MDAwMDAzMDA.b3n9OVgK0sx9RxiueBS2-nznhMgrX7RI5T_NuEzHEIQ",
+            "publicKeyOptions": {
+              "challenge": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3c",
+              "rpId": "example.test",
+              "allowCredentials": [
+                {
+                  "type": "public-key",
+                  "id": "Y3JlZGVudGlhbA",
+                  "transports": [
+                    "internal"
+                  ]
+                }
+              ],
+              "userVerification": "preferred",
+              "timeout": 60000
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "sms": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_start",
+          "requestId": "1",
+          "reply": {
+            "required": true,
+            "purpose": "run the test operation",
+            "method": "sms_code",
+            "destination": "+15551234950",
+            "send": {
+              "sent": true,
+              "resendAt": 1800000060000,
+              "expiresAt": 1800000300000
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/send/resendAt": "time",
+        "/data/reply/send/expiresAt": "time"
+      }
+    },
+    "email": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_start",
+          "requestId": "1",
+          "reply": {
+            "required": true,
+            "purpose": "run the test operation",
+            "method": "email_code",
+            "destination": "step-up@example.test",
+            "send": {
+              "sent": true,
+              "resendAt": 1800000060000,
+              "expiresAt": 1800000300000
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/send/resendAt": "time",
+        "/data/reply/send/expiresAt": "time"
+      }
+    },
+    "password": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_start",
+          "requestId": "1",
+          "reply": {
+            "required": true,
+            "purpose": "run the test operation",
+            "method": "password"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "second-factor": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_start",
+          "requestId": "1",
+          "reply": {
+            "required": true,
+            "purpose": "run the test operation",
+            "method": "second_factor"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

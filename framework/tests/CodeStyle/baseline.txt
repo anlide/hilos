@@ -86,23 +86,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_passkey_register_confi
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_passkey_register_options.json 1 # HIL-2578
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_registration_passkey_options.json 1 # HIL-2578
 # HIL-2579 second factor and step-up
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_cancel_second_factor.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_confirm_second_factor.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_second_factor_reset_cancel_link.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_second_factor_reset_request.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_second_factor_setup_confirm.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_second_factor_setup_finish.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_second_factor_setup_start.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_step_up_confirm.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_step_up_start.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_codes_renew.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_codes_show.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_enroll_confirm.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_enroll_start.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_remove.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_reset_cancel.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_reset_request.json 1 # HIL-2579
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_second_factor_reset_wait_set.json 1 # HIL-2579
 # HIL-2580 profile editing
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_link_oauth_start.json 1 # HIL-2580
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_profile_name_set.json 1 # HIL-2580

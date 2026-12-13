@@ -1,0 +1,40 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_second_factor_reset_wait_set",
+        "data": {
+          "days": 20
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_second_factor_reset_wait_set",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "outside-bounds": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_second_factor_reset_wait_set",
+          "requestId": "1",
+          "reason": "Choose a wait from 1 to 30 days"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -27,6 +27,7 @@ use Hilos\Auth\StepUp\StepUpOperationDirectory;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Auth\StepUp\StepUpSettings;
 use Hilos\Auth\StepUp\StepUpSettingsCatalog;
+use Hilos\Auth\WebAuthn\PasskeyAlgorithm;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
@@ -56,7 +57,13 @@ use Hilos\Runtime\State\Collection\HilosSessionConnections;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Utils\Helpers\TimeHelper;
+use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 
 /**
  * Operation-level step-up against real auth and confirmation tables (HIL-495).
@@ -68,6 +75,7 @@ use Hilos\Utils\Helpers\TimeHelper;
 final class StepUpIntegrationTest extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     private const int CREATED_AT = 1790330400000;
     public const string SESSION_TOKEN = 'aa00000000000000000000000000495';
@@ -144,6 +152,28 @@ final class StepUpIntegrationTest extends HilosSessionIntegrationTestCase
         self::runExtraStubs(down: true);
 
         parent::tearDown();
+    }
+
+    /** The fixed clock and challenge bytes for the signer live only in this test's PHP process. */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testStepUpStartWireContract(): void
+    {
+        require __DIR__ . '/StepUpWireChallengeInputs.php';
+        // PHPUnit treats stderr from an isolated test as an error, including the expected refusal.
+        $errorLog = tempnam(sys_get_temp_dir(), 'step-up-refusal-');
+        self::assertIsString($errorLog);
+        Logger::setErrorLogFile($errorLog);
+        try {
+            $this->withSessionWireTopology($this->proveStepUpOpening(...));
+        } finally {
+            unlink($errorLog);
+        }
+    }
+
+    public function testStepUpConfirmWireContract(): void
+    {
+        $this->withSessionWireTopology($this->proveStepUpConfirmation(...));
     }
 
     /**
@@ -834,6 +864,110 @@ final class StepUpIntegrationTest extends HilosSessionIntegrationTestCase
         $this->confirm(self::OPERATION, StepUpMethod::PASSWORD, password: self::PASSWORD);
 
         self::assertSame([], $this->confirmedFrames());
+    }
+
+    private function proveStepUpOpening(): void
+    {
+        $request = new WebSocketActionSignalDTO(self::ACCEPT_KEY, HilosSignalConstants::HILOS_STEP_UP_START, ['operation' => self::OPERATION], '1');
+        $skip = new WebSocketActionSignalDTO(self::ACCEPT_KEY, $request->action, ['operation' => StepUpOperationKey::EXPORT_DATA], '1');
+        $skipped = $this->stepUpReplyFrame($skip);
+        $noProof = $this->stepUpReplyFrame($request);
+
+        $identity = Hilos::$db->identities->createPasskeyIdentity(self::USER_ID, 'Y3JlZGVudGlhbA');
+        Hilos::$db->passkeyCredentials->createFromRegistration(
+            (int)$identity->id, self::USER_ID, 'Y3JlZGVudGlhbA', 'sample-public-key', PasskeyAlgorithm::Es256,
+            0, 'internal', null, 'wire-user', 'Phone',
+        );
+        $settings = [
+            EnvConstants::HILOS_WEBAUTHN_CHALLENGE_SECRET->name => 'step-up-wire-test-key',
+            EnvConstants::HILOS_WEBAUTHN_RP_ID->name => 'example.test',
+            EnvConstants::HILOS_WEBAUTHN_USER_VERIFICATION->name => 'preferred',
+            EnvConstants::HILOS_WEBAUTHN_TIMEOUT_MS->name => '60000',
+            EnvConstants::HILOS_WEBAUTHN_CHALLENGE_TTL_SEC->name => '300',
+        ];
+        $previous = [];
+        try {
+            foreach ($settings as $key => $value) {
+                $previous[$key] = getenv($key);
+                putenv($key . '=' . $value);
+            }
+            $passkey = $this->stepUpReplyFrame($request);
+        } finally {
+            foreach ($previous as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
+        }
+
+        Hilos::$db->identities->createSmsIdentity(self::USER_ID, self::PHONE);
+        $sms = $this->stepUpReplyFrame($request);
+        Hilos::$db->identities->createMagicLinkIdentity(self::USER_ID, self::EMAIL);
+        $email = $this->stepUpReplyFrame($request);
+        $this->addPassword();
+        $password = $this->stepUpReplyFrame($request);
+        Hilos::$db->secondFactors->actions
+            ->startEnrolment(self::USER_ID, 'Phone', Base32::encode(self::SECRET_BYTES))
+            ->actions->confirm('Phone');
+        $factor = $this->stepUpReplyFrame($request);
+
+        WireContract::read('action/hilos_step_up_start.json')->prove([
+            'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest($case, $this->library, $request, StepUpStartActionDTO::class),
+            'skipped' => fn (WireContractCase $case) => $case->assertSent($skipped),
+            'no-proof' => fn (WireContractCase $case) => $case->assertSent($noProof),
+            'passkey' => fn (WireContractCase $case) => $case->assertSent($passkey),
+            'sms' => fn (WireContractCase $case) => $case->assertSent($sms),
+            'email' => fn (WireContractCase $case) => $case->assertSent($email),
+            'password' => fn (WireContractCase $case) => $case->assertSent($password),
+            'second-factor' => fn (WireContractCase $case) => $case->assertSent($factor),
+        ]);
+    }
+
+    private function proveStepUpConfirmation(): void
+    {
+        $action = HilosSignalConstants::HILOS_STEP_UP_CONFIRM;
+        $backup = new StepUpConfirmActionDTO(self::OPERATION, StepUpMethod::SECOND_FACTOR, 'abcde-fghjk', true, '', null);
+        $request = new WebSocketActionSignalDTO(self::OTHER_ACCEPT_KEY, $action, $backup->toArray(), '1');
+        $passkey = new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, [
+            'operation' => self::OPERATION, 'method' => StepUpMethod::PASSKEY, 'code' => '', 'backupCode' => false, 'password' => '',
+            'passkey' => [
+                'signedChallenge' => 'sample-opening', 'credentialId' => 'Y3JlZGVudGlhbA', 'authenticatorData' => 'YXV0aA',
+                'clientDataJson' => 'anNvbg', 'signature' => 'c2ln', 'userHandle' => null,
+            ],
+        ], '1');
+
+        $this->addPassword();
+        $password = new StepUpConfirmActionDTO(self::OPERATION, StepUpMethod::PASSWORD, '', false, self::PASSWORD, null);
+        $typo = new StepUpConfirmActionDTO(self::OPERATION, StepUpMethod::PASSWORD, '', false, 'correct horse battery stapel', null);
+        $refused = $this->stepUpReplyFrame(new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $typo->toArray(), '1'));
+        $confirmed = $this->stepUpReplyFrame(new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $password->toArray(), '1'));
+        $this->asPerson(self::USER_ID, static function (): void {
+            Hilos::$db->secondFactors->actions
+                ->startEnrolment(self::USER_ID, 'Phone', Base32::encode(self::SECRET_BYTES))
+                ->actions->confirm('Phone');
+            Hilos::$db->secondFactorBackupCodes->actions->issueSet(self::USER_ID, ['abcdefghjk']);
+        });
+        $factor = $this->stepUpReplyFrame($request);
+        $this->library->assertOperation(self::OTHER_ACCEPT_KEY, self::OPERATION);
+
+        WireContract::read('action/hilos_step_up_confirm.json')->prove([
+            'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                $case, $this->library, $request, StepUpConfirmActionDTO::class,
+            ),
+            'passkey-request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                $case, $this->library, $passkey, StepUpConfirmActionDTO::class,
+            ),
+            'password-confirmed' => fn (WireContractCase $case) => $case->assertSent($confirmed),
+            'factor-confirmed' => fn (WireContractCase $case) => $case->assertSent($factor),
+            'incorrect-password' => fn (WireContractCase $case) => $case->assertSent($refused),
+        ]);
+    }
+
+    private function stepUpReplyFrame(WebSocketActionSignalDTO $request): string
+    {
+        return $this->sessionReplyFrame($this->library, $request, null, function (): array {
+            $this->carryPersonFrames($this->library);
+
+            return $this->carrySessionWireQueue();
+        });
     }
 
     /**

@@ -1,0 +1,80 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_step_up_confirm",
+        "data": {
+          "operation": "test_operation",
+          "method": "second_factor",
+          "code": "abcde-fghjk",
+          "backupCode": true,
+          "password": "",
+          "passkey": null
+        },
+        "requestId": "1"
+      }
+    },
+    "passkey-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_step_up_confirm",
+        "data": {
+          "operation": "test_operation",
+          "method": "passkey",
+          "code": "",
+          "backupCode": false,
+          "password": "",
+          "passkey": {
+            "signedChallenge": "sample-opening",
+            "credentialId": "Y3JlZGVudGlhbA",
+            "authenticatorData": "YXV0aA",
+            "clientDataJson": "anNvbg",
+            "signature": "c2ln",
+            "userHandle": null
+          }
+        },
+        "requestId": "1"
+      }
+    },
+    "password-confirmed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_confirm",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "factor-confirmed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_step_up_confirm",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "incorrect-password": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_step_up_confirm",
+          "requestId": "1",
+          "reason": "Incorrect password"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_second_factor_codes_show",
+        "data": {
+          "proofCode": "abcde-fghjk",
+          "proofBackup": true
+        },
+        "requestId": "1"
+      }
+    },
+    "listed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_second_factor_codes_show",
+          "requestId": "1",
+          "reply": {
+            "codes": [
+              {
+                "code": "abcde-fghjk",
+                "used": true
+              },
+              {
+                "code": "mnpqr-stuvw",
+                "used": false
+              }
+            ]
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "turned-off": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_second_factor_codes_show",
+          "requestId": "1",
+          "reason": "Two-step verification is turned off by your administrator"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

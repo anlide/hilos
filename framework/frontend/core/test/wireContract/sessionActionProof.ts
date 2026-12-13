@@ -4,6 +4,7 @@ import {
   ActionError,
   ActionLifecycle,
   type ActionHandle,
+  type ActionResult,
 } from '../../src/connection/actionLifecycle.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
 import {
@@ -30,7 +31,7 @@ export type SessionActionSender = (
 
 type Reply =
   | 'accepted'
-  | { message: string }
+  | ActionResult
   | { action: string; reason: string; errorCode: string | undefined }
 
 /**
@@ -87,11 +88,11 @@ export function sessionActionProof(
 
       socket.emit('message', { data: wireCase.text })
       await Promise.resolve()
-      if (reply === 'accepted' || 'message' in reply) {
+      if (reply === 'accepted' || !('action' in reply)) {
         expect(rejected).not.toHaveBeenCalled()
         expect(resolved).toHaveBeenCalledExactlyOnceWith({
           message: reply === 'accepted' ? undefined : reply.message,
-          reply: undefined,
+          reply: reply === 'accepted' ? undefined : reply.reply,
         })
       } else {
         expect(resolved).not.toHaveBeenCalled()

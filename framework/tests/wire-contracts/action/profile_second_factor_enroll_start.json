@@ -1,0 +1,58 @@
+{
+  "cases": {
+    "first-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_second_factor_enroll_start",
+        "data": {
+          "proofCode": null,
+          "proofBackup": false
+        },
+        "requestId": "1"
+      }
+    },
+    "further-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_second_factor_enroll_start",
+        "data": {
+          "proofCode": "abcde-fghjk",
+          "proofBackup": true
+        },
+        "requestId": "1"
+      }
+    },
+    "started": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_second_factor_enroll_start",
+          "requestId": "1",
+          "reply": {
+            "authenticatorId": 7,
+            "secret": "JBSWY3DPEHPK3PXP",
+            "otpauthUri": "otpauth://totp/Example:Phone?secret=JBSWY3DPEHPK3PXP&issuer=Example"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "turned-off": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_second_factor_enroll_start",
+          "requestId": "1",
+          "reason": "Two-step verification is turned off by your administrator"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

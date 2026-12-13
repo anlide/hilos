@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_second_factor_reset_cancel_link",
+        "data": {
+          "token": "reset-link-2579"
+        },
+        "requestId": "1"
+      }
+    },
+    "canceled": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_second_factor_reset_cancel_link",
+          "requestId": "1",
+          "reply": {
+            "ok": true,
+            "next": {
+              "step": "done",
+              "intent": "login"
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "used-link": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_second_factor_reset_cancel_link",
+          "requestId": "1",
+          "reason": "This link no longer works"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

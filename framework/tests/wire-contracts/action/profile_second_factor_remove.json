@@ -1,0 +1,42 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_second_factor_remove",
+        "data": {
+          "authenticatorId": 7,
+          "proofCode": "abcde-fghjk",
+          "proofBackup": true
+        },
+        "requestId": "1"
+      }
+    },
+    "removed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_second_factor_remove",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "turned-off": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_second_factor_remove",
+          "requestId": "1",
+          "reason": "Two-step verification is turned off by your administrator"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

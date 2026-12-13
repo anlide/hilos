@@ -7,6 +7,14 @@
 // the wire each of those screens sends.
 import { consentTerms } from '../legal/consentFixture.js'
 
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
+import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { bindPageScope } from '../../src/subscription/bindPageScope.js'
+import { Socket } from '../status/fixtures.js'
+import {
+  readWireContract,
+  type WireContractProof,
+} from '../wireContract/wireContract.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createAuthFlow,
@@ -15,8 +23,14 @@ import {
   type AuthFlowSubmitOutcome,
   type IdentifierDetection,
 } from '../../src/auth/authFlow.js'
-import { createAuthActions } from '../../src/auth/authActions.js'
-import { type HilosAuthContext } from '../../src/auth/authContext.js'
+import {
+  createAuthActions,
+  type HilosAuthActions,
+} from '../../src/auth/authActions.js'
+import {
+  createHilosAuthContext,
+  type HilosAuthContext,
+} from '../../src/auth/authContext.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../src/protocol/constants.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
@@ -644,6 +658,211 @@ describe('the wire of the second-factor screens', () => {
     channelKey: null,
     sendProgress: null,
   }
+
+  type Submit = (auth: HilosAuthActions) => Promise<AuthFlowSubmitOutcome>
+
+  function proof(
+    submit: Submit,
+    expected?: AuthFlowSubmitOutcome,
+    refused = false,
+  ): WireContractProof {
+    return async (wireCase) => {
+      const socket = new Socket()
+      const { connection, actions } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: () => socket,
+      })
+      const scopes = new ScopeManager()
+      const pages = bindPageScope(connection, scopes)
+      const stopReady = bindPageReady(connection)
+      const auth = createAuthActions(
+        createHilosAuthContext({ connection, actions, scopes, channels: [] }),
+      )
+      const dispatch = vi.spyOn(actions, 'dispatch')
+      try {
+        pages.subscribe('main')
+        connection.connect()
+        socket.emit('open')
+        pages.releaseOnSession()
+        socket.push(SIGNAL_TYPE_PAGE_RESPONSE, { page: 'main', payload: {} })
+        socket.send.mockClear()
+
+        const settled = vi.fn()
+        void submit(auth).then(settled)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(socket.send).toHaveBeenCalledOnce()
+        const handle = dispatch.mock.results[0]?.value
+        expect(handle?.requestId).toBe('1')
+        expect(settled).not.toHaveBeenCalled()
+        if (expected === undefined) {
+          wireCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+          return
+        }
+
+        socket.emit('message', { data: wireCase.text })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(settled).toHaveBeenCalledExactlyOnceWith(expected)
+        if (refused) {
+          await expect(handle?.done).rejects.toMatchObject({
+            outcome: 'fail',
+            message: expected.message,
+          })
+        } else if (
+          expected.ok &&
+          expected.next === undefined &&
+          expected.secondFactor === undefined
+        ) {
+          await expect(handle?.done).resolves.toStrictEqual({
+            message: undefined,
+            reply: undefined,
+          })
+        } else {
+          await expect(handle?.done).resolves.toMatchObject({
+            reply: { ok: expected.ok },
+          })
+        }
+      } finally {
+        stopReady()
+        pages.unsubscribe()
+        connection.close()
+      }
+    }
+  }
+
+  it('proves the confirm second factor wire contract', async () => {
+    const app: Submit = (auth) =>
+      auth.onSubmit('submit', FLOW, { ...FORM, usingBackupCode: false })
+    const backup: Submit = (auth) =>
+      auth.onSubmit('submit', FLOW, {
+        ...FORM,
+        code: 'ABCDE-FGHJK',
+        trustDevice: false,
+      })
+    const message = 'Your sign-in step expired, start again'
+    await readWireContract('action/hilos_confirm_second_factor.json').prove({
+      'app-code': proof(app),
+      'backup-code': proof(backup),
+      'signed-in': proof(backup, { ok: true }),
+      'expired-wait': proof(app, {
+        ok: false,
+        code: 'second_factor_expired',
+        message,
+        next: { step: 'identifier', intent: 'login' },
+      }),
+      'mistyped-backup-code': proof(
+        (auth) =>
+          auth.onSubmit('submit', FLOW, {
+            ...FORM,
+            code: 'ABCDE-FGHJM',
+            trustDevice: false,
+          }),
+        { ok: false, message: 'Invalid code' },
+        true,
+      ),
+    })
+  })
+
+  it('proves the cancel second factor wire contract', async () => {
+    const cancel: Submit = (auth) =>
+      auth.onSubmit('second_factor_cancel', FLOW, FORM)
+    await readWireContract('action/hilos_cancel_second_factor.json').prove({
+      request: proof(cancel),
+      canceled: proof(cancel, {
+        ok: true,
+        next: { step: 'identifier', intent: 'login' },
+      }),
+    })
+  })
+
+  it('proves the second factor setup start wire contract', async () => {
+    const start: Submit = (auth) =>
+      auth.onSubmit(
+        'second_factor_setup_start',
+        { ...FLOW, step: 'second_factor_setup' },
+        FORM,
+      )
+    await readWireContract('action/hilos_second_factor_setup_start.json').prove(
+      {
+        request: proof(start),
+        started: proof(start, {
+          ok: true,
+          secondFactor: {
+            trustDeviceDays: 30,
+            resetEffectiveAt: null,
+            setup: {
+              secret: 'JBSWY3DPEHPK3PXP',
+              otpauthUri:
+                'otpauth://totp/Example:Phone?secret=JBSWY3DPEHPK3PXP&issuer=Example',
+            },
+          },
+        }),
+      },
+    )
+  })
+
+  it('proves the second factor setup confirm wire contract', async () => {
+    const confirm: Submit = (auth) =>
+      auth.onSubmit('submit', { ...FLOW, step: 'second_factor_setup' }, FORM)
+    await readWireContract(
+      'action/hilos_second_factor_setup_confirm.json',
+    ).prove({
+      request: proof(confirm),
+      'first-app': proof(confirm, {
+        ok: true,
+        next: { step: 'second_factor_codes', intent: 'login' },
+        secondFactor: {
+          trustDeviceDays: 30,
+          resetEffectiveAt: null,
+          backupCodes: ['abcde-fghjk', 'mnpqr-stuvw'],
+        },
+      }),
+    })
+  })
+
+  it('proves the second factor setup finish wire contract', async () => {
+    const finish: Submit = (auth) =>
+      auth.onSubmit('submit', { ...FLOW, step: 'second_factor_codes' }, FORM)
+    await readWireContract(
+      'action/hilos_second_factor_setup_finish.json',
+    ).prove({
+      request: proof(finish),
+      'signed-in': proof(finish, { ok: true }),
+    })
+  })
+
+  it('proves the second factor reset request wire contract', async () => {
+    const request: Submit = (auth) =>
+      auth.onSubmit('submit', { ...FLOW, step: 'second_factor_reset' }, FORM)
+    await readWireContract(
+      'action/hilos_second_factor_reset_request.json',
+    ).prove({
+      request: proof(request),
+      requested: proof(request, {
+        ok: true,
+        next: { step: 'second_factor_reset_requested', intent: 'login' },
+        secondFactor: { trustDeviceDays: 30, resetEffectiveAt: 1800000000000 },
+      }),
+    })
+  })
+
+  it('proves the second factor reset cancel link wire contract', async () => {
+    const cancel: Submit = (auth) =>
+      auth.cancelSecondFactorReset('reset-link-2579')
+    await readWireContract(
+      'action/hilos_second_factor_reset_cancel_link.json',
+    ).prove({
+      request: proof(cancel),
+      canceled: proof(cancel, {
+        ok: true,
+        next: { step: 'done', intent: 'login' },
+      }),
+      'used-link': proof(
+        cancel,
+        { ok: false, message: 'This link no longer works' },
+        true,
+      ),
+    })
+  })
 
   it('sends each screen to its own action', async () => {
     // The cancel link is relayed from a route loaded cold, so it waits for the

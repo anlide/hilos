@@ -1,0 +1,76 @@
+{
+  "cases": {
+    "app-code": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_confirm_second_factor",
+        "data": {
+          "code": "123456",
+          "backupCode": false,
+          "trustDevice": true
+        },
+        "requestId": "1"
+      }
+    },
+    "backup-code": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_confirm_second_factor",
+        "data": {
+          "code": "ABCDE-FGHJK",
+          "backupCode": true,
+          "trustDevice": false
+        },
+        "requestId": "1"
+      }
+    },
+    "signed-in": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_second_factor",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "expired-wait": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_confirm_second_factor",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": {
+              "step": "identifier",
+              "intent": "login"
+            },
+            "code": "second_factor_expired",
+            "message": "Your sign-in step expired, start again"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "mistyped-backup-code": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_confirm_second_factor",
+          "requestId": "1",
+          "reason": "Invalid code"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}
