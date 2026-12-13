@@ -1,0 +1,15 @@
+// @hilos/core/admin/contacts: lazy section APIs.
+
+export {
+  HILOS_ADMIN_CONTACT_BLOCKS_LIST,
+  HILOS_ADMIN_CONTACTS_LIST,
+  HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY,
+  CONTACT_BLOCKS_SLOT,
+  CONTACTS_SLOT,
+  groupAdminContacts,
+  createHilosContactsAdmin,
+  type HilosContactsAdminContext,
+  type HilosAdminContactItem,
+  type HilosAdminContactBlock,
+  type HilosAdminContactsState,
+} from './hilosContactsAdmin.js'

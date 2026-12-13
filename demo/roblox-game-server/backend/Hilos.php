@@ -59,6 +59,7 @@ use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\RobloxGameServer\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\RobloxGameServer\Pages\Hilos\Integrations\IntegrationsSecretsPage;
+use Demo\RobloxGameServer\Pages\Hilos\Contacts\ContactsPage;
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\RobloxGameServer\Pages\Hilos\DashboardPage;
 use Demo\RobloxGameServer\Pages\Hilos\AnalyticsPage;
@@ -205,6 +206,8 @@ use Hilos\Tables\ProtectedMode\HilosMaintenanceWordsTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Tables\Users\HilosUserPhotoBrowserTable;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
@@ -335,6 +338,7 @@ class Hilos extends HilosFacade
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfileSessionsPage::PAGE => ProfileSessionsPage::class,
@@ -566,6 +570,8 @@ class Hilos extends HilosFacade
         HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::class,
         HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::class,
         HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
     ];
 
     public const array BROWSER_TABLES = [
@@ -601,6 +607,10 @@ class Hilos extends HilosFacade
         ],
         PublicContactsPage::PAGE => [
             HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 

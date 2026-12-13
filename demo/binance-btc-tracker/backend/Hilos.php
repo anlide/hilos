@@ -56,6 +56,7 @@ use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Integrations\IntegrationsSecretsPage;
+use Demo\BinanceBtcTracker\Pages\Hilos\Contacts\ContactsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\DashboardPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\AnalyticsPage;
@@ -213,6 +214,8 @@ use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
 use Hilos\Status\StatusAgent;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
@@ -355,6 +358,7 @@ class Hilos extends HilosFacade
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -577,6 +581,8 @@ class Hilos extends HilosFacade
         HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::class,
         HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::class,
         HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
     ];
 
     public const array BROWSER_TABLES = [
@@ -608,6 +614,10 @@ class Hilos extends HilosFacade
         ],
         PublicContactsPage::PAGE => [
             HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 

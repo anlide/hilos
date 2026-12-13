@@ -69,7 +69,9 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Pages\AbstractHilosI18nPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
+use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Security\AbstractHilosSecurityPage;
@@ -2680,8 +2682,21 @@ abstract class BrowserContext
             foreach ($router?->pageSubscriptionRecords() ?? [] as $acceptKey => $subscription) {
                 $context = new PageSubscriptionContext($router, (string) $acceptKey, $subscription);
                 $page = $subscription->page;
-                if ($page !== HilosPageConstants::HILOS_PUBLIC_CONTACTS
-                    || $this->shouldSkipPageFanOut($context, $skippedSubscriptions)) {
+                if (($page !== HilosPageConstants::HILOS_PUBLIC_CONTACTS && $page !== HilosPageConstants::HILOS_CONTACTS)
+                    || $this->shouldSkipPageFanOut($context, $skippedSubscriptions)
+                ) {
+                    continue;
+                }
+                if ($page === HilosPageConstants::HILOS_CONTACTS) {
+                    $this->publishPageData(
+                        HilosPageConstants::HILOS_CONTACTS,
+                        (string) $acceptKey,
+                        static fn (): PagePayload => new PagePayload(data: [
+                            AbstractHilosContactsPage::DATA_INTRO_LINE => AbstractHilosPublicContactsPage::readIntroLine(),
+                        ]),
+                        AbstractHilosContactsPage::introLineWireFields(),
+                    );
+
                     continue;
                 }
                 $this->publishPageData(
@@ -3390,7 +3405,7 @@ abstract class BrowserContext
         }
 
         if (Hilos::$sr?->hasPageDeliveryFailure($acceptKey) === true) {
-            if ($page === HilosPageConstants::HILOS_PUBLIC_CONTACTS
+            if (($page === HilosPageConstants::HILOS_PUBLIC_CONTACTS || $page === HilosPageConstants::HILOS_CONTACTS)
                 && AbstractHilosPublicContactsPage::observesIntroLineChange($change)
             ) {
                 $this->resendPageWhole($page, $acceptKey);
@@ -3929,6 +3944,24 @@ abstract class BrowserContext
                 $contact = Hilos::$db->contacts[(int) $rowKey];
 
                 return $field === HilosPublicContactsBrowserList::FIELD_ICON ? $contact->icon() : $contact->href();
+            } catch (DatabaseException|ValidationException|InvalidArgumentException|LogicException $exception) {
+                throw new PageInternalErrorException('Contact link field could not be resolved', $exception);
+            }
+        }
+
+        if ($browserKey === HilosAdminContactsBrowserList::LIST
+            && ($field === HilosAdminContactsBrowserList::FIELD_ICON
+                || $field === HilosAdminContactsBrowserList::FIELD_HREF
+                || $field === HilosAdminContactsBrowserList::FIELD_TYPE_LABEL)
+        ) {
+            try {
+                $contact = Hilos::$db->contacts[(int) $rowKey];
+
+                return match ($field) {
+                    HilosAdminContactsBrowserList::FIELD_ICON => $contact->icon(),
+                    HilosAdminContactsBrowserList::FIELD_HREF => $contact->href(),
+                    HilosAdminContactsBrowserList::FIELD_TYPE_LABEL => $contact->contactType()->label(),
+                };
             } catch (DatabaseException|ValidationException|InvalidArgumentException|LogicException $exception) {
                 throw new PageInternalErrorException('Contact link field could not be resolved', $exception);
             }

@@ -1,6 +1,7 @@
 import { expect, test as base } from '../test.js'
 import {
   PAGE_READY,
+  createTestAdmin,
   deliveryObject,
   expectPageReady,
   gotoPage,
@@ -13,6 +14,7 @@ import { resolveHilosPath } from '../../../../../framework/frontend/core/src/rou
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
 import {
   clearContact,
+  clearContactBlock,
   setContactsIntroLine,
 } from '../../../../../framework/frontend/scripts/contacts.mjs'
 import {
@@ -20,16 +22,20 @@ import {
   type ContactsFixtureScope,
 } from '../../../../../framework/frontend/scripts/contactsFixtures.mjs'
 
-// Public /contacts page: Site map navigation without a direct footer link,
-// empty state, server-filtered draft privacy over WebSocket frames, ordered
-// visible contacts, and live updates without reloading the document.
+// Contacts feature end-to-end journeys:
+// - Public /contacts page: Site map navigation without a direct footer link,
+//   empty state, server-filtered draft privacy over WebSocket frames, ordered
+//   visible contacts, and live updates without reloading the document.
+// - Admin /hilos/contacts section: dashboard Product card navigation without a
+//   reload, empty read-only state, live ordered blocks (including empty blocks)
+//   and visible/hidden contacts, intro-line updates, and live return to empty.
 
 const test = base.extend<{ contacts: ContactsFixtureScope }>({
   contacts: contactsFixtures,
 })
 
-// Both tests share one live daemon and contacts tables; run in file order so
-// the empty-page scenario and the live-updates scenario do not race over them.
+// All tests share one live daemon and contacts tables; run in file order so
+// the empty-page, public-live, and admin-live scenarios do not race over them.
 test.describe.configure({ mode: 'default' })
 
 const INITIAL_INTRO_LINE = 'Questions or ideas — reach out directly.'
@@ -369,5 +375,234 @@ test('public contacts renders ordered visible entries, keeps drafts off the sock
       await document.dispose()
     }
     delivery.stop()
+  }
+})
+
+test('admin opens Contacts from the dashboard, sees empty read-only state, and receives live block, contact, and intro updates without reload', async ({
+  page,
+  contacts,
+}) => {
+  let fullLoads = 0
+  page.on('load', () => {
+    fullLoads += 1
+  })
+
+  await createTestAdmin(expect, page)
+  await gotoPage(
+    expect,
+    page,
+    resolveHilosPath(HilosPages.DASHBOARD),
+    PAGE_READY,
+  )
+  await expect(page.getByTestId('conn-state')).toHaveText('connected')
+  const loadsAfterDashboard = fullLoads
+  const document = await watchClientDocument(page)
+
+  try {
+    const productHeading = page.getByRole('heading', {
+      level: 2,
+      name: 'Product',
+      exact: true,
+    })
+    await expect(productHeading).toBeVisible()
+    const productGroup = productHeading.locator('xpath=../..')
+
+    const contactsCard = productGroup.getByTestId(
+      `dashboard-card-${HilosPages.CONTACTS}`,
+    )
+    await expect(
+      productGroup.getByTestId(`dashboard-card-${HilosPages.INTEGRATIONS}`),
+    ).toBeVisible()
+    await expect(contactsCard).toBeVisible()
+    await expect(
+      productGroup.getByTestId(`dashboard-card-${HilosPages.I18N}`),
+    ).toBeVisible()
+    await expect(contactsCard).toContainText('Contacts')
+    await expect(contactsCard).toContainText(
+      'The public contacts page: blocks, contacts and their order.',
+    )
+
+    const productLinks = productGroup.getByRole('link')
+    await expect
+      .poll(async () => {
+        const hrefs = await productLinks.evaluateAll((elements) =>
+          elements.map((element) => element.getAttribute('href')),
+        )
+        const integrationsIndex = hrefs.indexOf(
+          resolveHilosPath(HilosPages.INTEGRATIONS),
+        )
+        const contactsIndex = hrefs.indexOf('/hilos/contacts')
+        const i18nIndex = hrefs.indexOf(resolveHilosPath(HilosPages.I18N))
+        return (
+          integrationsIndex !== -1 &&
+          contactsIndex === integrationsIndex + 1 &&
+          i18nIndex === contactsIndex + 1
+        )
+      })
+      .toBe(true)
+
+    await contactsCard.click()
+    await expectPageReady(expect, page)
+
+    await expect
+      .poll(() => new URL(page.url()).pathname)
+      .toBe('/hilos/contacts')
+    await expect(page).toHaveTitle('Contacts · Hilos Chat')
+
+    const heading = page.getByRole('heading', { level: 1 })
+    await expect(heading).toHaveCount(1)
+    await expect(heading).toHaveText('Contacts')
+
+    const content = page.getByTestId('contacts-admin-content')
+    await expect(content).toBeVisible()
+
+    const intro = content.getByTestId('contacts-admin-intro')
+    await expect(intro.getByRole('heading', { level: 2 })).toHaveText(
+      'Intro line',
+    )
+    await expect(intro.getByTestId('contacts-admin-intro-empty')).toHaveText(
+      'No intro line set.',
+    )
+    await expect(intro.getByTestId('contacts-admin-intro-line')).toHaveCount(0)
+
+    await expect(content.getByTestId('contacts-admin-empty')).toHaveText(
+      'No contact blocks yet.',
+    )
+    await expect(content.getByRole('button')).toHaveCount(0)
+    await document.unchanged()
+    expect(fullLoads).toBe(loadsAfterDashboard)
+
+    // Declare blocks before contacts so LIFO teardown clears contacts first.
+    // Create position 2 before position 1 so display order differs from id order.
+    await contacts.introLine(INITIAL_INTRO_LINE)
+    const emptyBlock = await contacts.block({
+      title: 'Press',
+      description: null,
+      position: 2,
+    })
+    const supportBlock = await contacts.block({
+      title: 'Support',
+      description: 'Direct channels for the team.',
+      position: 1,
+    })
+    const hiddenContact = await contacts.contact({
+      blockId: supportBlock.id,
+      type: 'email',
+      value: 'draft-admin@example.com',
+      label: 'Draft inbox',
+      visible: false,
+      position: 2,
+    })
+    const visibleContact = await contacts.contact({
+      blockId: supportBlock.id,
+      type: 'email',
+      value: 'support@example.com',
+      label: 'Support desk',
+      visible: true,
+      position: 1,
+    })
+
+    const introLine = intro.getByTestId('contacts-admin-intro-line')
+    await expect(introLine).toHaveText(INITIAL_INTRO_LINE)
+    await expect(intro.getByTestId('contacts-admin-intro-empty')).toHaveCount(0)
+    await expect(content.getByTestId('contacts-admin-empty')).toHaveCount(0)
+
+    await expect(content.getByRole('heading', { level: 2 })).toHaveText([
+      'Intro line',
+      'Support',
+      'Press',
+    ])
+
+    const supportSection = content.getByTestId(
+      `contacts-admin-block-${supportBlock.id}`,
+    )
+    await expect(supportSection.getByRole('heading', { level: 2 })).toHaveText(
+      'Support',
+    )
+    await expect(supportSection.locator('p')).toHaveText(
+      'Direct channels for the team.',
+    )
+    await expect(
+      supportSection.getByTestId('contacts-admin-block-empty'),
+    ).toHaveCount(0)
+    await expect(supportSection.getByRole('link')).toHaveText([
+      'Support desk',
+      'Draft inbox',
+    ])
+
+    const visibleRow = supportSection.getByTestId(
+      `contacts-admin-contact-${visibleContact.id}`,
+    )
+    await expect(visibleRow.getByRole('link')).toHaveText('Support desk')
+    await expect(visibleRow.getByRole('link')).toHaveAttribute(
+      'href',
+      'mailto:support@example.com',
+    )
+    await expect(visibleRow.getByRole('link')).not.toHaveAttribute(
+      'target',
+      /.*/,
+    )
+    await expect(
+      visibleRow.getByTestId('contacts-admin-contact-hidden'),
+    ).toHaveCount(0)
+
+    const hiddenRow = supportSection.getByTestId(
+      `contacts-admin-contact-${hiddenContact.id}`,
+    )
+    await expect(hiddenRow.getByRole('link')).toHaveText('Draft inbox')
+    await expect(hiddenRow.getByRole('link')).toHaveAttribute(
+      'href',
+      'mailto:draft-admin@example.com',
+    )
+    await expect(hiddenRow.getByRole('link')).not.toHaveAttribute(
+      'target',
+      /.*/,
+    )
+    await expect(
+      hiddenRow.getByTestId('contacts-admin-contact-hidden'),
+    ).toHaveText('Hidden')
+
+    const emptySection = content.getByTestId(
+      `contacts-admin-block-${emptyBlock.id}`,
+    )
+    await expect(emptySection.getByRole('heading', { level: 2 })).toHaveText(
+      'Press',
+    )
+    await expect(
+      emptySection.getByTestId('contacts-admin-block-empty'),
+    ).toHaveText('No contacts in this block yet.')
+
+    await expect(content.getByRole('button')).toHaveCount(0)
+    await document.unchanged()
+    expect(fullLoads).toBe(loadsAfterDashboard)
+
+    await setContactsIntroLine(UPDATED_INTRO_LINE)
+    await expect(introLine).toHaveText(UPDATED_INTRO_LINE)
+    await document.unchanged()
+    expect(fullLoads).toBe(loadsAfterDashboard)
+
+    await clearContact(visibleContact.id)
+    await clearContact(hiddenContact.id)
+    await expect(
+      supportSection.getByTestId('contacts-admin-block-empty'),
+    ).toHaveText('No contacts in this block yet.')
+
+    await clearContactBlock(supportBlock.id)
+    await clearContactBlock(emptyBlock.id)
+
+    await expect(content.getByTestId('contacts-admin-empty')).toHaveText(
+      'No contact blocks yet.',
+    )
+    await expect(content.getByRole('heading', { level: 2 })).toHaveText([
+      'Intro line',
+    ])
+    await expect(introLine).toHaveText(UPDATED_INTRO_LINE)
+    await expect(supportSection).toHaveCount(0)
+    await expect(emptySection).toHaveCount(0)
+    await expect(page.getByTestId('conn-state')).toHaveText('connected')
+    await document.unchanged()
+    expect(fullLoads).toBe(loadsAfterDashboard)
+  } finally {
+    await document.dispose()
   }
 })

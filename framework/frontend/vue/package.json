@@ -148,6 +148,12 @@
       "types": "./dist/admin/integrations/index.d.ts",
       "import": "./dist/admin/integrations.js",
       "default": "./dist/admin/integrations.js"
+    },
+    "./admin/contacts": {
+      "development": "./src/admin/contacts/index.ts",
+      "types": "./dist/admin/contacts/index.d.ts",
+      "import": "./dist/admin/contacts.js",
+      "default": "./dist/admin/contacts.js"
     }
   },
   "files": [

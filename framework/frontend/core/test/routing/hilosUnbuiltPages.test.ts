@@ -392,6 +392,21 @@ describe('hilosUnbuiltPages', () => {
     ).toBe(false)
   })
 
+  it('serves the admin Contacts page in Vue while React and Angular stay unbuilt', () => {
+    expect(HILOS_UNBUILT_PAGES[HilosPages.CONTACTS]).toEqual([
+      'react',
+      'angular',
+    ])
+    expect(hilosUnbuiltPages('vue').has(HilosPages.CONTACTS)).toBe(false)
+    expect(hilosUnbuiltPages('react').has(HilosPages.CONTACTS)).toBe(true)
+    expect(hilosUnbuiltPages('angular').has(HilosPages.CONTACTS)).toBe(true)
+    expect(
+      hilosUnbuiltPages('react', [HilosPages.CONTACTS]).has(
+        HilosPages.CONTACTS,
+      ),
+    ).toBe(false)
+  })
+
   it('lists admin pages and only approved public exceptions, with distinct layers', () => {
     for (const [key, layers] of Object.entries(HILOS_UNBUILT_PAGES)) {
       expect(HILOS_ROUTE_DECLARATIONS[key as HilosPageKey].admin).toBe(

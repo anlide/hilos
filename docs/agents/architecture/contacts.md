@@ -20,16 +20,23 @@ enabled by declaring `HilosFeature::CONTACTS` in `Hilos::FEATURES`
 and `FeatureActivationValidator::validateContacts()` enforce its requirements:
 `HilosFeature::SETTINGS`, `HilosAgentType::HILOS_CONTACTS_LIBRARY`
 (`ContactsLibraryAgent` / `ContactsLibraryAgentDaemon`), the shared
-`HilosAgentType::HILOS_SETTINGS_LIBRARY`, `ContactsSettingsCatalog`, and both
-tables (`hilos_contact_block` and `hilos_contact`). It exposes two surfaces:
+`HilosAgentType::HILOS_SETTINGS_LIBRARY`, `ContactsSettingsCatalog`, both
+tables (`hilos_contact_block` and `hilos_contact`), and both required pages
+declared in `ContactsFeature::requirements()->requiredPages`
+(`AbstractHilosPublicContactsPage::class` and
+`AbstractHilosContactsPage::class`). It exposes two surfaces:
 
 - **The public `/contacts` page** (`PageAccessLevel::PUBLIC`), served as an
   ordinary WebSocket-connected page backed by live framework lists rather than
   a socketless static file projection like `/status`.
-- **The `/hilos/contacts` admin section** (`PageAccessLevel::ADMIN`), a
-  standalone admin section rather than a CMS tab, built as one single page with
-  no child tabs and no separate per-block page
-  (not in the code yet — HIL-2491).
+- **The `/hilos/contacts` admin section**
+  (`HilosPageConstants::HILOS_CONTACTS`, signal
+  `HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS`,
+  `AbstractHilosContactsPage`, `PageAccessLevel::ADMIN`), a standalone admin
+  section rather than a CMS tab, built as one single page with no child tabs
+  and no separate per-block page, backed by `HilosContactBlocksBrowserList`
+  (`hilosContactBlocks`) and `HilosAdminContactsBrowserList`
+  (`hilosAdminContacts`).
 
 Edit text and membership through modal dialogs only: adding, editing and
 deleting blocks (not in the code yet — HIL-2492)
@@ -124,8 +131,9 @@ full `OWNS_DB` claim (`TruthSourceOperation::ALL` on `HilosDbContext::contactBlo
 and `HilosDbContext::contacts`) under [entity-libraries.md](entity-libraries.md)
 and [truth-source.md](truth-source.md).
 
-The `/hilos/contacts` page (`AbstractHilosPage`, `PageAccessLevel::ADMIN`)
-keeps browser action names on the page, checks permissions, and forwards block
+The `/hilos/contacts` page (`AbstractHilosContactsPage extends AbstractHilosPage`,
+`PageAccessLevel::ADMIN`) keeps browser action names on the page, checks
+permissions, and forwards block
 and contact mutations to the Contacts library — and intro-line writes to
 `SettingsLibraryAgent` — through gatekeeper handover
 ([The Lock Does Not Travel With The Name](entity-libraries.md#the-lock-does-not-travel-with-the-name-hil-771)),
@@ -182,17 +190,20 @@ after mount (not in the code yet — HIL-2505).
 
 ## The Admin Section (/hilos/contacts), Actions And View Mode
 
-Place the `Contacts` card on the admin home in the `Product` group after
-`Integrations` and before `Internationalization`, with the exact caption
-`The public contacts page: blocks, contacts and their order.`
-(not in the code yet — HIL-2491).
+Place the `Contacts` card (`HilosPageConstants::HILOS_CONTACTS`) on the admin
+home in the `Product` group after `Integrations` and before
+`Internationalization`, with the exact caption
+`The public contacts page: blocks, contacts and their order.`.
 
-Keep the section on one page `/hilos/contacts` with no child tabs and no
+Keep the section on one page `/hilos/contacts` (`AbstractHilosContactsPage`,
+subscription signal `HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS`,
+lists `HilosContactBlocksBrowserList` and `HilosAdminContactsBrowserList`,
+core selectors `@hilos/core/admin/contacts`, Vue page
+`@hilos/vue/admin/contacts` / `HilosContactsPage`) with no child tabs and no
 separate block page: render the section head, the intro line, all blocks from
 top to bottom (including empty blocks), and inside each block all of its
 contacts in display order with hidden contacts visible and marked; when no
-blocks exist, render an explicit empty-section state saying there are no blocks
-(not in the code yet — HIL-2491).
+blocks exist, render an explicit empty-section state saying there are no blocks.
 
 The section provides nine actions:
 
@@ -225,9 +236,9 @@ The section provides nine actions:
 
 Hold up the [admin view mode](admin-view-mode.md): because every field is
 non-personal, a viewer in `/hilos/contacts` sees the intro line, every block
-and every contact (including hidden ones) (not in the code yet — HIL-2491),
-while view-mode controls block browser submission and the server `ADMIN` gate
-refuses every mutation before forwarding it to the owner: block mutations
+and every contact (including hidden ones), while view-mode controls block
+browser submission and the server `ADMIN` gate refuses every mutation before
+forwarding it to the owner: block mutations
 (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
 (not in the code yet — HIL-2494), contact mutations
 (not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
@@ -247,8 +258,9 @@ declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
 shared `SettingsLibraryAgent` pair in `Hilos::AGENTS`; register thin `/contacts`
 (`PUBLIC`) and `/hilos/contacts` (`ADMIN`) pages on the project's index agent
 in `Hilos::PAGES`, bind their live lists in `Hilos::BROWSER_LISTS` and
-`Hilos::PAGE_LISTS`, and mount the SDK views for Vue (`/contacts` is live;
-`/hilos/contacts` (not in the code yet — HIL-2491)), React
+`Hilos::PAGE_LISTS`, and mount the SDK views for Vue (both `/contacts` and
+`/hilos/contacts` via `@hilos/vue/admin/contacts` / `HilosContactsPage` over
+`@hilos/core/admin/contacts` are live), React
 (not in the code yet — HIL-2501) (not in the code yet — HIL-2502), and Angular
 (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 
@@ -256,8 +268,10 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
 
 - **Vue first** across the four Vue demos (`chat`, `binance-btc-tracker`,
   `pmd`, `roblox-game-server`), listing Contacts in `HILOS_UNBUILT_PAGES` for
-  React and Angular: `/contacts` is live, while `/hilos/contacts`
-  (not in the code yet — HIL-2491) and the nine admin actions
+  React and Angular (`HILOS_UNBUILT_PAGES[HilosPages.CONTACTS] = ['react', 'angular']`
+  and `HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS] = ['react', 'angular']`):
+  both `/contacts` and read-only `/hilos/contacts` are live, while the nine
+  admin actions
   (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
   (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
   (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
@@ -283,13 +297,12 @@ the three view layers belongs to HIL-2506.
 
 All four Vue demos (`demo/chat`, `demo/binance-btc-tracker`, `demo/pmd`, and
 `demo/roblox-game-server`) activate `HilosFeature::CONTACTS`, mount public
-`/contacts`, and start empty without contact seeds (in `demo/chat`, migrations
-`184_framework_install_contact_block.sql` and
-`185_framework_install_contact.sql`, plus the six Change Log service triggers),
-with `/hilos/contacts` still to be mounted there
-(not in the code yet — HIL-2491); the remaining React and Angular ordinary
-demos activate `HilosFeature::CONTACTS`, mount `/contacts` and
-`/hilos/contacts`, and start empty without contact seeds
+`/contacts` and admin `/hilos/contacts`, and start empty without contact seeds
+(in `demo/chat`, migrations `184_framework_install_contact_block.sql` and
+`185_framework_install_contact.sql`, plus the six Change Log service triggers);
+the remaining React and Angular ordinary demos activate
+`HilosFeature::CONTACTS`, mount `/contacts` and `/hilos/contacts`, and start
+empty without contact seeds
 (not in the code yet — HIL-2501) (not in the code yet — HIL-2503).
 `demo/hilos-website` activates `HilosFeature::CONTACTS`, mounts `/contacts` (in
 prerender and sitemap) and `/hilos/contacts`, populates initial contacts once

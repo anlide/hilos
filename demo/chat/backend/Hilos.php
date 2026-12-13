@@ -205,6 +205,7 @@ use Demo\Chat\Pages\Hilos\Security\SecurityOAuthProviderPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityImpersonationPage;
 use Demo\Chat\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\Chat\Pages\Hilos\Integrations\IntegrationsSecretsPage;
+use Demo\Chat\Pages\Hilos\Contacts\ContactsPage;
 use Demo\Chat\Pages\Hilos\Security\SecuritySignInMethodsPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityPage;
 use Demo\Chat\Pages\Hilos\ProfileSecurityPage;
@@ -291,6 +292,8 @@ use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgentDaemon;
 use Hilos\Moderation\ModerationAgent;
 use Hilos\Moderation\ModerationAgentDaemon;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
@@ -531,6 +534,7 @@ final class Hilos extends HilosFacade
         SecurityImpersonationPage::PAGE => SecurityImpersonationPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
         BillingPage::PAGE => BillingPage::class,
         BillingProviderPage::PAGE => BillingProviderPage::class,
         BillingPaymentsPage::PAGE => BillingPaymentsPage::class,
@@ -840,6 +844,8 @@ final class Hilos extends HilosFacade
         HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::class,
         HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::class,
         HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
     ];
 
     public const array BROWSER_DATA = [
@@ -926,6 +932,10 @@ final class Hilos extends HilosFacade
         ],
         PublicContactsPage::PAGE => [
             HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 

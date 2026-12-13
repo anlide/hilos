@@ -645,6 +645,31 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     expect(hilosUnbuiltPages('angular').has(page)).toBe(false)
   })
 
+  it('addresses admin Contacts without parameters with the exact PHP key', () => {
+    const page = HilosPages.CONTACTS
+    const path = '/hilos/contacts'
+    const router = createPageRouter(HILOS_ROUTE_DECLARATIONS)
+    const php = readFileSync(
+      new URL(
+        '../../../../backend/Constants/HilosPageConstants.php',
+        import.meta.url,
+      ),
+      'utf8',
+    )
+
+    expect(page).toBe('hilos_contacts')
+    expect(php).toContain(`HILOS_CONTACTS = '${page}';`)
+    expect(HILOS_ROUTE_DECLARATIONS[page]).toEqual({
+      path,
+      admin: true,
+      icon: 'bi-person-lines-fill',
+    })
+    expect(HILOS_PAGE_ROUTES[page]).toBe(path)
+    expect(resolveHilosPath(page)).toBe(path)
+    expect(router.match(path)).toEqual({ page, params: {}, admin: true })
+    expect(router.match(`${path}/extra`).page).toBeNull()
+  })
+
   it('registers Subscribers with the Vue, React and Angular views built', () => {
     const page = HilosPages.STATUS_SUBSCRIBERS
     const path = '/hilos/status/subscribers'

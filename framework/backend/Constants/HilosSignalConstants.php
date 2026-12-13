@@ -625,6 +625,9 @@ final class HilosSignalConstants
     /** Subscription signal for the Hilos Integrations Service keys tab. */
     public const string SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS = 'subscription_page_hilos_integrations_secrets';
 
+    /** Subscription signal for the Hilos Contacts admin section. */
+    public const string SUBSCRIPTION_PAGE_HILOS_CONTACTS = 'subscription_page_hilos_contacts';
+
     /** Subscription signal for Hilos billing hub. */
     public const string SUBSCRIPTION_PAGE_HILOS_BILLING = 'subscription_page_hilos_billing';
 

@@ -27,6 +27,7 @@ const entry = {
   'admin/sil': './src/admin/sil/index.ts',
   'admin/status': './src/admin/status/index.ts',
   'admin/integrations': './src/admin/integrations/index.ts',
+  'admin/contacts': './src/admin/contacts/index.ts',
   'admin/users': './src/admin/users/index.ts',
 }
 

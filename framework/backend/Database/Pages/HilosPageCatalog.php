@@ -441,6 +441,13 @@ final class HilosPageCatalog
             PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_INTEGRATIONS,
             PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Service keys',
         ],
+        HilosPageConstants::HILOS_CONTACTS => [
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Contacts',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'The public contacts page: blocks, contacts and their order.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Contacts',
+            PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
+        ],
         HilosPageConstants::HILOS_BILLING => [
             PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Billing',
             PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Payment providers, payments, and refunds.',
@@ -776,6 +783,7 @@ final class HilosPageCatalog
                 HilosPageConstants::HILOS_COMMUNICATIONS,
                 HilosPageConstants::HILOS_SECURITY,
                 HilosPageConstants::HILOS_INTEGRATIONS,
+                HilosPageConstants::HILOS_CONTACTS,
                 HilosPageConstants::HILOS_I18N,
             ],
         ],

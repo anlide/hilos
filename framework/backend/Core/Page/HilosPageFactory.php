@@ -126,6 +126,7 @@ class HilosPageFactory extends AbstractPageFactory
         HilosPageConstants::HILOS_SECURITY_IMPERSONATION => true,
         HilosPageConstants::HILOS_INTEGRATIONS => true,
         HilosPageConstants::HILOS_INTEGRATIONS_SECRETS => true,
+        HilosPageConstants::HILOS_CONTACTS => true,
         HilosPageConstants::HILOS_BILLING => true,
         HilosPageConstants::HILOS_BILLING_PROVIDER => true,
         HilosPageConstants::HILOS_BILLING_PAYMENTS => true,

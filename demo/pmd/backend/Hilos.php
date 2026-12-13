@@ -66,6 +66,7 @@ use Demo\Pmd\Pages\Hilos\PublicContactsPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityImpersonationPage;
 use Demo\Pmd\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\Pmd\Pages\Hilos\Integrations\IntegrationsSecretsPage;
+use Demo\Pmd\Pages\Hilos\Contacts\ContactsPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityOAuthPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityOAuthProviderPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityPage;
@@ -122,6 +123,8 @@ use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgentDaemon;
 use Hilos\Moderation\ModerationAgent;
 use Hilos\Moderation\ModerationAgentDaemon;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
@@ -208,6 +211,7 @@ class Hilos extends HilosFacade
         SecurityImpersonationPage::PAGE => SecurityImpersonationPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
     ];
 
     public const array GROUPS = [
@@ -362,6 +366,8 @@ class Hilos extends HilosFacade
         ProfileSessionsBrowserList::LIST => ProfileSessionsBrowserList::class,
         ProfileDevicesBrowserList::LIST => ProfileDevicesBrowserList::class,
         HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
     ];
 
     public const array BROWSER_DATA = [
@@ -405,6 +411,10 @@ class Hilos extends HilosFacade
         ],
         PublicContactsPage::PAGE => [
             HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 

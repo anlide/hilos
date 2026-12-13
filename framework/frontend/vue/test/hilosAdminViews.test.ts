@@ -28,6 +28,7 @@ it('describes all defaults lazily and keeps contextual pages project-owned', () 
     HilosPages.ANALYTICS_BROWSER_SESSION,
     HilosPages.ANALYTICS_PERSON,
     HilosPages.MODERATION,
+    HilosPages.CONTACTS,
   ]) {
     expect(views).not.toHaveProperty(key)
   }

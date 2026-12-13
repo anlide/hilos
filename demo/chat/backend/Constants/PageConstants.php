@@ -166,6 +166,9 @@ final class PageConstants
     /** @var string Hilos public About page */
     public const string HILOS_ABOUT = HilosPageConstants::HILOS_ABOUT;
 
+    /** @var string Hilos admin Contacts page */
+    public const string HILOS_CONTACTS = HilosPageConstants::HILOS_CONTACTS;
+
     /** @var string Hilos public Contacts page */
     public const string HILOS_PUBLIC_CONTACTS = HilosPageConstants::HILOS_PUBLIC_CONTACTS;
 

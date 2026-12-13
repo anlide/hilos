@@ -65,6 +65,12 @@
       "import": "./dist/admin/integrations/index.js",
       "default": "./dist/admin/integrations/index.js"
     },
+    "./admin/contacts": {
+      "development": "./src/admin/contacts/index.ts",
+      "types": "./dist/admin/contacts/index.d.ts",
+      "import": "./dist/admin/contacts/index.js",
+      "default": "./dist/admin/contacts/index.js"
+    },
     "./admin/communications": {
       "development": "./src/admin/communications/index.ts",
       "types": "./dist/admin/communications/index.d.ts",

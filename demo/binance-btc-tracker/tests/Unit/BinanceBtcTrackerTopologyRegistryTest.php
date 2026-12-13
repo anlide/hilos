@@ -110,6 +110,7 @@ use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsChannelConfi
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\BinanceBtcTracker\Pages\Hilos\Contacts\ContactsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsPage;
@@ -262,6 +263,10 @@ use Hilos\Tables\I18n\HilosI18nCountriesTable;
 use Hilos\Tables\I18n\HilosI18nLanguageLocalesTable;
 use Hilos\Tables\I18n\HilosI18nLanguagesTable;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
+use Hilos\Pages\Contacts\AbstractHilosContactsPage;
+use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
@@ -640,6 +645,10 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         self::assertInstanceOf(ContactsFeature::class, $definition);
         self::assertFalse($definition->mountsRuntime());
         $requirements = $definition->requirements();
+        self::assertSame(
+            [AbstractHilosPublicContactsPage::class, AbstractHilosContactsPage::class],
+            $requirements->requiredPages,
+        );
         self::assertSame([HilosFeature::SETTINGS], $requirements->requires);
         self::assertSame([HilosAgentType::HILOS_CONTACTS_LIBRARY], $requirements->requiredAgents);
         self::assertSame([HilosAgentType::HILOS_SETTINGS_LIBRARY], $requirements->requiredSharedAgents);
@@ -724,6 +733,62 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         self::assertArrayNotHasKey(PublicContactsPage::PAGE, PageCatalog::pages());
         $factory = new HilosPageFactory($this->createStub(PageAgentInterface::class), Hilos::class);
         self::assertInstanceOf(PublicContactsPage::class, $factory->getPage(PublicContactsPage::PAGE));
+    }
+
+    /** The admin contacts page is served by the index agent, binds both live lists, and sits in the catalog. */
+    public function testContactsAdminPageUsesIndexOwnerBindsBothLiveListsAndAppearsInCatalog(): void
+    {
+        self::assertSame('hilos_contacts', ContactsPage::PAGE);
+        self::assertSame(HilosPageConstants::HILOS_CONTACTS, ContactsPage::PAGE);
+        self::assertSame(ContactsPage::class, Hilos::PAGES[ContactsPage::PAGE]);
+        self::assertSame(AgentType::HILOS_INDEX, ContactsPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[ContactsPage::PAGE]);
+        self::assertSame(PageAccessLevel::ADMIN, ContactsPage::ACCESS_LEVEL);
+        self::assertSame(PageReach::ROUTE, ContactsPage::REACH);
+        self::assertSame([
+            BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS,
+        ], ContactsPage::BROWSER);
+        self::assertSame([
+            HilosContactBlocksBrowserList::class,
+            HilosAdminContactsBrowserList::class,
+        ], ContactsPage::REQUIRED_LISTS);
+        self::assertSame(
+            HilosContactBlocksBrowserList::class,
+            Hilos::BROWSER_LISTS[HilosContactBlocksBrowserList::LIST],
+        );
+        self::assertSame(
+            HilosAdminContactsBrowserList::class,
+            Hilos::BROWSER_LISTS[HilosAdminContactsBrowserList::LIST],
+        );
+        self::assertSame([
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
+        ], Hilos::PAGE_LISTS[ContactsPage::PAGE]);
+        self::assertSame([], ContactsPage::ACTIONS);
+        self::assertSame([], ContactsPage::READING_ACTIONS);
+        self::assertSame([], ContactsPage::SIGNALS);
+        self::assertArrayNotHasKey(ContactsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertSame([
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Contacts',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'The public contacts page: blocks, contacts and their order.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Contacts',
+            PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
+        ], HilosPageCatalog::CATALOG[ContactsPage::PAGE]);
+        self::assertArrayNotHasKey(ContactsPage::PAGE, PageCatalog::pages());
+        $productSection = array_values(array_filter(
+            HilosPageCatalog::DASHBOARD_SECTIONS,
+            static fn (array $section): bool => $section[PageCatalogConstants::SECTION_TITLE] === 'Product',
+        ));
+        self::assertCount(1, $productSection);
+        $productItems = $productSection[0][PageCatalogConstants::SECTION_ITEMS];
+        self::assertContains(ContactsPage::PAGE, $productItems);
+        self::assertSame(
+            array_search(HilosPageConstants::HILOS_INTEGRATIONS, $productItems, true) + 1,
+            array_search(ContactsPage::PAGE, $productItems, true),
+        );
+        $factory = new HilosPageFactory($this->createStub(PageAgentInterface::class), Hilos::class);
+        self::assertInstanceOf(ContactsPage::class, $factory->getPage(ContactsPage::PAGE));
     }
 
     /** All three journal pages use the cluster reader and the framework tables. */
@@ -875,6 +940,7 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
             IntegrationsPage::PAGE => IntegrationsPage::class,
             IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+            ContactsPage::PAGE => ContactsPage::class,
             ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
             ProfilePage::PAGE => ProfilePage::class,
             ProfileDataPage::PAGE => ProfileDataPage::class,

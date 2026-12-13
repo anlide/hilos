@@ -93,7 +93,7 @@ assert.deepEqual(
   [],
 )
 
-assert.equal(Object.keys(manifest.exports).length, 24)
+assert.equal(Object.keys(manifest.exports).length, 25)
 for (const name of ['@hilos/vue', '@hilos/core']) {
   assert.throws(
     () => import.meta.resolve(name),
@@ -108,16 +108,19 @@ const typeSource = `
   import { HilosContactsPage, HilosProfileHead, HilosTableText } from '@hilos/vue/base'
   import { HilosStatusPage, HilosStatusComponentsPage, HilosStatusIncidentModal, HilosStatusSubscribersPage, HilosStatusRemoveSubscriberModal, HilosStatusWorksPage, HilosStatusWorkModal, HilosStatusCancelWorkModal } from '@hilos/vue/admin/status'
   import { HilosIntegrationsPage, HilosIntegrationsSecretsPage } from '@hilos/vue/admin/integrations'
+  import { HilosContactsPage as AdminContactsPage } from '@hilos/vue/admin/contacts'
   import { HilosStatusPage as PublicStatusPage } from '@hilos/vue/status'
   import type { ActionLifecycle, HilosConnection, HilosProfileHeadStore, HilosProfilePageContext, HilosStaticPageNavigation, ScopeManager } from '@hilos/core/base'
   import { HilosModerationPage, HilosModerationKindRulesPage } from '@hilos/vue/admin/moderation'
   import type { HilosStatusContext, HilosStatusIncidentController, HilosStatusSubscribersContext, HilosStatusSubscriberController, HilosStatusWorksContext, HilosStatusWorksState, HilosStatusWorkCreate, HilosStatusWorkEdit, HilosStatusWorkCancel } from '@hilos/core/admin/status'
   import type { HilosIntegrationsOverview, HilosIntegrationsOverviewContext, HilosIntegrationsServiceKeysContext } from '@hilos/core/admin/integrations'
+  import type { HilosContactsAdminContext } from '@hilos/core/admin/contacts'
   import type { HilosModerationContext, HilosModerationRulesContext } from '@hilos/core/admin/moderation'
   import type { Hideable } from '@hilos/core/base'
   type StatusProps = InstanceType<typeof HilosStatusPage>['$props']
   type IntegrationsProps = InstanceType<typeof HilosIntegrationsPage>['$props']
   type SecretsProps = InstanceType<typeof HilosIntegrationsSecretsPage>['$props']
+  type AdminContactsProps = InstanceType<typeof AdminContactsPage>['$props']
   type ComponentsProps = InstanceType<typeof HilosStatusComponentsPage>['$props']
   type ModalProps = InstanceType<typeof HilosStatusIncidentModal>['$props']
   type SubscribersProps = InstanceType<typeof HilosStatusSubscribersPage>['$props']
@@ -165,9 +168,11 @@ const typeSource = `
   const statusContext: Same<StatusProps['context'], HilosStatusContext> = true
   const integrationsContext: Same<IntegrationsProps['context'], HilosIntegrationsOverviewContext> = true
   const secretsContext: Same<SecretsProps['context'], HilosIntegrationsServiceKeysContext> = true
+  const adminContactsContext: Same<AdminContactsProps['context'], HilosContactsAdminContext> = true
   declare const integrationsOverview: HilosIntegrationsOverview
   void integrationsContext
   void secretsContext
+  void adminContactsContext
   void integrationsOverview
   const componentsContext: Same<ComponentsProps['context'], HilosStatusContext> = true
   const moderationContext: Same<ModerationProps['context'], HilosModerationContext> = true
@@ -211,6 +216,9 @@ const typeSource = `
   const missingContext: StatusProps = {}
   // @ts-expect-error A Moderation page requires the project's typed context.
   const missingModerationContext: ModerationProps = {}
+  // @ts-expect-error Admin Contacts requires the project's typed context.
+  const missingAdminContactsContext: AdminContactsProps = {}
+  void missingAdminContactsContext
   const plain: Props['value'] = 'Full text'
   const hidden: Props['value'] = { _hidden: true }
   // @ts-expect-error The value is a string, never a numeric cell renderer.
@@ -449,6 +457,12 @@ try {
               return section.HilosModerationPage !== undefined &&
                 !(HilosPages.MODERATION in hilosAdminViews())
             }
+            export async function loadContacts() {
+              const section = await import('@hilos/vue/admin/contacts')
+              return typeof section.HilosContactsPage === 'object' &&
+                section.HilosContactsPage !== base.HilosContactsPage &&
+                !(HilosPages.CONTACTS in hilosAdminViews())
+            }
             export async function loadDefaults() {
               const loaded = await Promise.all(Object.values(hilosAdminViews()).map(view => view.load()))
               return loaded.every(component => component && typeof component === 'object')
@@ -480,6 +494,7 @@ try {
   assert.equal(await consumer.loadDashboard(), true)
   assert.equal(await consumer.loadStatus(), true)
   assert.equal(await consumer.loadModeration(), true)
+  assert.equal(await consumer.loadContacts(), true)
   assert.equal(await consumer.loadDefaults(), true)
   console.log(
     'Vue dist: public exports, graph boundaries, lazy defaults, core identity, tokens and CSS verified',

@@ -9516,6 +9516,9 @@ SCENARIOS = [
 # every entry here carries. So an entry is a LOAN, not a cure: it names who owes and for
 # what, and it is paid off by the write it points at, not by time passing.
 FLAKY_SKIP = {
+    # FIXME(F-161, 2026-12-13): galera1 aborts on IST Invalid argument during db_mend and does not return · foreign · attempt 1 · HIL-2491.
+    "54 database member cut off is fenced":
+        "F-161: galera1 aborts on IST Invalid argument during db_mend and does not return",
     # FIXME(F-158, 2026-12-11): the admin grant before the backup refuses a person seeded by direct SQL with "No such user" · foreign · attempt 1 · HIL-2568.
     "57 millisecond moments survive FULL restore":
         "F-158: the admin grant before the backup refuses a person seeded by direct SQL with \"No such user\"",

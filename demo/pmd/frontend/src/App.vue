@@ -150,6 +150,9 @@ const pages: Record<string, PageView<Component>> = {
       (m) => m.default,
     ),
   ),
+  [HilosPages.CONTACTS]: lazyPage(() =>
+    import('./views/Hilos/Contacts/Contacts.vue').then((m) => m.default),
+  ),
   [HilosPages.PROFILE]: Profile,
   [HilosPages.PROFILE_SIGN_IN]: ProfileSignIn,
   [HilosPages.PROFILE_SECURITY]: ProfileSecurity,

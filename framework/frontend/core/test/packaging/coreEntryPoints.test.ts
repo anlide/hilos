@@ -30,6 +30,8 @@ import * as communications from '../../src/admin/communications/index.js'
 import * as channelSummary from '../../src/admin/communications/hilosCommunicationsChannel.js'
 import * as letterFrame from '../../src/admin/communications/hilosCommunicationsChannelFrame.js'
 import * as letterFrameEdit from '../../src/admin/communications/hilosCommunicationsChannelFrameEdit.js'
+import * as contacts from '../../src/admin/contacts/index.js'
+import * as contactsAdmin from '../../src/admin/contacts/hilosContactsAdmin.js'
 import * as daemon from '../../src/admin/daemon/index.js'
 import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
@@ -101,6 +103,7 @@ const sections = {
   backup,
   'change-log': changeLog,
   communications,
+  contacts,
   daemon,
   i18n,
   integrations,
@@ -561,6 +564,16 @@ const integrationsServiceKeysValues = [
 const integrationsServiceKeyWindowsValues = [
   'createHilosIntegrationsServiceKeyWindows',
 ]
+/** Approved Contacts admin exports; keep the base graph unchanged. */
+const contactsAdminValues = [
+  'CONTACT_BLOCKS_SLOT',
+  'CONTACTS_SLOT',
+  'HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY',
+  'HILOS_ADMIN_CONTACTS_LIST',
+  'HILOS_ADMIN_CONTACT_BLOCKS_LIST',
+  'createHilosContactsAdmin',
+  'groupAdminContacts',
+]
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
   'HILOS_STATUS_ACTION_COPY',
@@ -1014,13 +1027,13 @@ describe('core public entries', () => {
     }
   })
 
-  it('publishes base, public Status and exactly sixteen admin sections with one tsc output per source', () => {
+  it('publishes base, public Status and exactly seventeen admin sections with one tsc output per source', () => {
     const manifest = JSON.parse(
       readFileSync(join(packageRoot, 'package.json'), 'utf8'),
     ) as {
       exports: Record<string, Record<string, string>>
     }
-    expect(Object.keys(sections)).toHaveLength(16)
+    expect(Object.keys(sections)).toHaveLength(17)
     expect(Object.keys(manifest.exports).sort()).toEqual(
       ['./build/initial-bundle-budget', ...Object.keys(publicEntries)].sort(),
     )
@@ -1074,6 +1087,22 @@ describe('core public entries', () => {
     expect(base.HILOS_INTEGRATIONS_SECRET_POINTER_COPY).toBe(
       routedPages.HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
     )
+  })
+
+  it('exports admin Contacts selectors and constants only from the lazy Contacts section', () => {
+    expect(Object.keys(contacts).sort()).toEqual(
+      [...contactsAdminValues].sort(),
+    )
+    for (const name of contactsAdminValues) {
+      expect(base, name).not.toHaveProperty(name)
+      expect((contacts as Record<string, unknown>)[name], name).toBe(
+        (contactsAdmin as Record<string, unknown>)[name],
+      )
+    }
+    expectTypeOf<contacts.HilosContactsAdminContext>().toEqualTypeOf<contactsAdmin.HilosContactsAdminContext>()
+    expectTypeOf<contacts.HilosAdminContactItem>().toEqualTypeOf<contactsAdmin.HilosAdminContactItem>()
+    expectTypeOf<contacts.HilosAdminContactBlock>().toEqualTypeOf<contactsAdmin.HilosAdminContactBlock>()
+    expectTypeOf<contacts.HilosAdminContactsState>().toEqualTypeOf<contactsAdmin.HilosAdminContactsState>()
   })
 
   it('removes retired Analytics overview copy from base and section entries', () => {

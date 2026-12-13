@@ -936,9 +936,12 @@ For the section's rules, read [service-keys.md](service-keys.md).
 ### contacts — the Contacts section
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
-full rules live in [contacts.md](contacts.md). Steps 1 to 3 and the Vue
-`/contacts` mount of step 5 are in the code; step 4 and the remaining mounts of
-step 5 stay with their marked leaves. Activate it in five steps:
+full rules live in [contacts.md](contacts.md). Steps 1 to 4 and both Vue
+mounts of step 5 are in the code (`ContactsFeature::requirements()->requiredPages`
+enforces `AbstractHilosPublicContactsPage::class` and
+`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the nine admin actions
+and the React and Angular mounts of step 5 stay with their marked leaves.
+Activate it in five steps:
 
 1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
    `ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, and run
@@ -957,16 +960,26 @@ step 5 stay with their marked leaves. Activate it in five steps:
    `Hilos::BROWSER_LISTS`, and bind it with
    `HilosPublicContactsBrowserList::BINDING` (`[]`) under
    `PublicContactsPage::PAGE` in `Hilos::PAGE_LISTS`.
-4. Register the thin `/hilos/contacts` section page (`PageAccessLevel::ADMIN`)
-   on the project's index agent in `Hilos::PAGES` and bind the section's lists
-   (including hidden contacts) in `Hilos::BROWSER_LISTS` and
-   `Hilos::PAGE_LISTS`, holding up the [admin view mode](admin-view-mode.md)
-   (not in the code yet — HIL-2491).
+4. Register a thin `ContactsPage extends Hilos\Pages\Contacts\AbstractHilosContactsPage`
+   (`PageAccessLevel::ADMIN`, `SUBSCRIPTION_AGENT_TYPE` set to the project's
+   hilos index agent) in `Hilos::PAGES` (`HilosPageConstants::HILOS_CONTACTS`,
+   subscription signal `HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS`),
+   register `HilosContactBlocksBrowserList::class` under
+   `HilosContactBlocksBrowserList::LIST` (`hilosContactBlocks`) and
+   `HilosAdminContactsBrowserList::class` under
+   `HilosAdminContactsBrowserList::LIST` (`hilosAdminContacts`) in
+   `Hilos::BROWSER_LISTS`, and bind both (`HilosContactBlocksBrowserList::BINDING`
+   and `HilosAdminContactsBrowserList::BINDING`, both `[]`) under
+   `ContactsPage::PAGE` in `Hilos::PAGE_LISTS`, holding up the
+   [admin view mode](admin-view-mode.md).
 5. Mount the `/contacts` and `/hilos/contacts` views of the chosen SDK through
    thin wrappers: Vue `/contacts` (`HilosContactsPage` from `@hilos/vue/base`
-   under `HilosPages.PUBLIC_CONTACTS`, passing `:scopes="scopes"`, already
-   mounted in `chat`, `binance-btc-tracker`, `pmd` and `roblox-game-server`)
-   and `/hilos/contacts` (not in the code yet — HIL-2491) with its actions
+   under `HilosPages.PUBLIC_CONTACTS`, passing `:scopes="scopes"`) and Vue
+   `/hilos/contacts` (`HilosContactsPage` from `@hilos/vue/admin/contacts` over
+   `@hilos/core/admin/contacts` under `HilosPages.CONTACTS`, mounted outside
+   `hilosAdminViews()` via a lazy project wrapper passing
+   `:context="{ scopes }"`, already mounted in `chat`, `binance-btc-tracker`,
+   `pmd` and `roblox-game-server`) with its actions
    (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
    (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
    (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
@@ -975,9 +988,9 @@ step 5 stay with their marked leaves. Activate it in five steps:
    (not in the code yet — HIL-2502), and Angular
    (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 
-Do not generate against unbuilt class names for step 4 and the unbuilt parts of
-step 5: each marked leaf supplies its concrete contract, and the detailed
-behavior stays in [contacts.md](contacts.md).
+Do not generate against unbuilt class names for the unbuilt parts of step 5:
+each marked leaf supplies its concrete contract, and the detailed behavior
+stays in [contacts.md](contacts.md).
 
 ### a future framework feature (roles, …)
 

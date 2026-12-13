@@ -1,0 +1,598 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Pages\Contacts;
+
+use Hilos\AdminViewMode\WireField;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Contacts\ContactsSettingsCatalog;
+use Hilos\Contacts\ContactType;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
+use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Config\AgentPlacement;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Browser\Config\BrowserConfigKey;
+use Hilos\Core\Browser\Config\BrowserListConfigKey;
+use Hilos\Core\Browser\Config\BrowserListFieldKey;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
+use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Page\Exception\PageNotFoundException;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageAccessLevel;
+use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Page\PageReach;
+use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Source\Interest\SourceConsumer;
+use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\TableConstants;
+use Hilos\Core\Topology\Exception\InvalidTopologyException;
+use Hilos\Core\Topology\TopologyValidator;
+use Hilos\Database\Context\DbContext;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseBinding;
+use Hilos\Database\Entity\Item\Contact as EntityContact;
+use Hilos\Database\Entity\Item\ContactBlock as EntityContactBlock;
+use Hilos\Database\Entity\Item\Setting as EntitySetting;
+use Hilos\Database\Object\Collection\ContactBlocks as ObjectContactBlocks;
+use Hilos\Database\Object\Collection\Contacts as ObjectContacts;
+use Hilos\Database\Object\Collection\Settings as ObjectSettings;
+use Hilos\Database\Object\Item\Contact as ObjectContact;
+use Hilos\Database\Object\Item\ContactBlock as ObjectContactBlock;
+use Hilos\Database\Object\Item\Setting as ObjectSetting;
+use Hilos\Database\Settings\Library\SettingsLibraryAgent;
+use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
+use Hilos\Database\Settings\SettingsAccessor;
+use Hilos\Database\Settings\SettingsCatalogConstants;
+use Hilos\Database\View\Collection\ContactBlocks;
+use Hilos\Database\View\Collection\Contacts;
+use Hilos\Database\View\Collection\Settings;
+use Hilos\Hilos;
+use Hilos\Pages\Contacts\AbstractHilosContactsPage;
+use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+
+/**
+ * Unit tests for the admin `/hilos/contacts` page contract, browser list declarations, and wire sample.
+ */
+final class AbstractHilosContactsPageTest extends TestCase
+{
+    private ?DbContext $previousDb;
+    private ?SettingsAccessor $previousSetting;
+    private ?SignalRouter $previousRouter;
+    private ?BrowserContext $previousBrowser;
+    /** @var class-string<Hilos> */
+    private string $previousAppClass;
+    /** @var array<string, mixed> */
+    private array $previousInterests = [];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->previousDb = Hilos::$db;
+        $this->previousSetting = Hilos::$setting;
+        $this->previousRouter = Hilos::$sr;
+        $this->previousBrowser = Hilos::$browser;
+        $this->previousAppClass = Hilos::appClass();
+        foreach (['byConsumer', 'states', 'readsWhatIsDelivered'] as $property) {
+            $this->previousInterests[$property] = new ReflectionProperty(SourceInterestRegistry::class, $property)->getValue();
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->previousInterests as $property => $value) {
+            new ReflectionProperty(SourceInterestRegistry::class, $property)->setValue(null, $value);
+        }
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
+        Hilos::$db = $this->previousDb;
+        Hilos::$setting = $this->previousSetting;
+        Hilos::$sr = $this->previousRouter;
+        $this->previousAppClass::initBrowser($this->previousBrowser);
+        if ($this->previousBrowser === null) {
+            Hilos::resetBrowser();
+        }
+        parent::tearDown();
+    }
+
+    public function testPageAndBrowserListsDeclareAdminContactsContract(): void
+    {
+        self::assertSame('hilos_contacts', HilosPageConstants::HILOS_CONTACTS);
+        self::assertSame('subscription_page_hilos_contacts', HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS);
+        self::assertSame(HilosPageConstants::HILOS_CONTACTS, AbstractHilosContactsPage::PAGE);
+        self::assertSame(PageReach::ROUTE, AbstractHilosContactsPage::REACH);
+        self::assertSame(PageAccessLevel::ADMIN, AbstractHilosContactsPage::ACCESS_LEVEL);
+        self::assertSame([], AbstractHilosContactsPage::ACTIONS);
+        self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
+        self::assertSame([], AbstractHilosContactsPage::SIGNALS);
+        self::assertSame(AbstractHilosPublicContactsPage::DATA_INTRO_LINE, AbstractHilosContactsPage::DATA_INTRO_LINE);
+        self::assertSame('introLine', AbstractHilosContactsPage::DATA_INTRO_LINE);
+        self::assertSame(
+            [BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS],
+            AbstractHilosContactsPage::BROWSER,
+        );
+        self::assertSame(
+            [HilosContactBlocksBrowserList::class, HilosAdminContactsBrowserList::class],
+            AbstractHilosContactsPage::REQUIRED_LISTS,
+        );
+        self::assertContains(HilosDbContext::settings, AbstractHilosContactsPage::READS_DB);
+        self::assertEquals(
+            [AbstractHilosContactsPage::DATA_INTRO_LINE => WireField::notPersonal()],
+            AbstractHilosContactsPage::introLineWireFields(),
+        );
+
+        self::assertSame('hilosContactBlocks', HilosContactBlocksBrowserList::LIST);
+        self::assertSame([], HilosContactBlocksBrowserList::BINDING);
+        self::assertSame(
+            [HilosContactBlocksBrowserList::DB_CONTACT_BLOCKS],
+            HilosContactBlocksBrowserList::BROWSER[BrowserListConfigKey::SOURCES],
+        );
+        $blockItems = HilosContactBlocksBrowserList::BROWSER[BrowserListConfigKey::ITEMS];
+        self::assertCount(1, $blockItems);
+        self::assertSame(HilosContactBlocksBrowserList::DB_CONTACT_BLOCKS, $blockItems[0][BrowserListFieldKey::SOURCE]);
+        self::assertSame(ObjectContactBlock::id, $blockItems[0][BrowserListFieldKey::ITEM_KEY]);
+        self::assertArrayNotHasKey(BrowserListFieldKey::WHERE, $blockItems[0]);
+        self::assertSame(
+            [
+                ObjectContactBlock::id,
+                ObjectContactBlock::title,
+                ObjectContactBlock::description,
+                ObjectContactBlock::position,
+            ],
+            $blockItems[0][BrowserListFieldKey::FIELDS],
+        );
+
+        self::assertSame('hilosAdminContacts', HilosAdminContactsBrowserList::LIST);
+        self::assertSame([], HilosAdminContactsBrowserList::BINDING);
+        self::assertSame('icon', HilosAdminContactsBrowserList::FIELD_ICON);
+        self::assertSame('href', HilosAdminContactsBrowserList::FIELD_HREF);
+        self::assertSame('typeLabel', HilosAdminContactsBrowserList::FIELD_TYPE_LABEL);
+        self::assertSame(
+            [HilosAdminContactsBrowserList::DB_CONTACTS],
+            HilosAdminContactsBrowserList::BROWSER[BrowserListConfigKey::SOURCES],
+        );
+        $contactItems = HilosAdminContactsBrowserList::BROWSER[BrowserListConfigKey::ITEMS];
+        self::assertCount(1, $contactItems);
+        self::assertSame(HilosAdminContactsBrowserList::DB_CONTACTS, $contactItems[0][BrowserListFieldKey::SOURCE]);
+        self::assertSame(ObjectContact::id, $contactItems[0][BrowserListFieldKey::ITEM_KEY]);
+        self::assertArrayNotHasKey(BrowserListFieldKey::WHERE, $contactItems[0]);
+        self::assertSame(
+            [
+                ObjectContact::id,
+                ObjectContact::blockId,
+                ObjectContact::type,
+                ObjectContact::label,
+                ObjectContact::value,
+                ObjectContact::position,
+                ObjectContact::visible,
+            ],
+            $contactItems[0][BrowserListFieldKey::FIELDS],
+        );
+        self::assertSame(
+            [
+                HilosAdminContactsBrowserList::FIELD_ICON,
+                HilosAdminContactsBrowserList::FIELD_HREF,
+                HilosAdminContactsBrowserList::FIELD_TYPE_LABEL,
+            ],
+            $contactItems[0][BrowserListFieldKey::COMPUTED],
+        );
+        self::assertSame(
+            [
+                HilosAdminContactsBrowserList::FIELD_ICON,
+                HilosAdminContactsBrowserList::FIELD_HREF,
+                HilosAdminContactsBrowserList::FIELD_TYPE_LABEL,
+            ],
+            $contactItems[0][BrowserListFieldKey::NOT_PERSONAL],
+        );
+    }
+
+    public function testFactoryKnowsAdminContactsAndRequiresProjectImplementation(): void
+    {
+        $factory = new HilosPageFactory($this->createStub(PageAgentInterface::class), Hilos::class);
+        self::assertTrue($factory->hasPage(HilosPageConstants::HILOS_CONTACTS));
+
+        $this->expectException(PageNotFoundException::class);
+        $this->expectExceptionMessage("Hilos page 'hilos_contacts' requires implementation in project.");
+        $factory->getPage(HilosPageConstants::HILOS_CONTACTS);
+    }
+
+    public function testTopologyValidatorAcceptsBoundListsAndRejectsMissingBlocksList(): void
+    {
+        $this->mountInMemoryEnvironment(blocks: [], contacts: [], introLine: null, viewer: false);
+
+        $validator = new TopologyValidator();
+        $validator->validate(AdminContactsUnitTestHilos::class);
+        $validator->validateReferences(AdminContactsUnitTestHilos::class);
+
+        self::assertSame(
+            [HilosDbContext::contactBlocks, HilosDbContext::contacts],
+            Hilos::$browser->dbSourceKeysOfPage(HilosPageConstants::HILOS_CONTACTS),
+        );
+
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage(HilosContactBlocksBrowserList::LIST);
+        $validator->validate(AdminContactsMissingBlocksListTestHilos::class);
+    }
+
+    public function testTopologyValidatorRejectsMissingAdminContactsList(): void
+    {
+        $this->mountInMemoryEnvironment(blocks: [], contacts: [], introLine: null, viewer: false);
+
+        $validator = new TopologyValidator();
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage(HilosAdminContactsBrowserList::LIST);
+        $validator->validate(AdminContactsMissingContactsListTestHilos::class);
+    }
+
+    public function testSendsThePageAnswersOfItsWireContractSample(): void
+    {
+        $populatedBlocks = [
+            self::block(1, 'General', 'Direct lines for the team.', 1),
+            self::block(2, 'Project', null, 2),
+            self::block(3, 'Empty block', 'No contacts yet.', 3),
+        ];
+        $populatedContacts = [
+            self::contact(1, 1, ContactType::EMAIL->value, 'Support', 'support@example.com', 1, true),
+            self::contact(2, 2, ContactType::GITHUB->value, null, 'hilos-dev/hilos', 1, true),
+            self::contact(3, 1, ContactType::PHONE->value, 'Private line', '+1 555 123 4567', 2, false),
+        ];
+
+        WireContract::read('page/hilos_contacts.json')->prove([
+            'admin-populated' => function (WireContractCase $case) use ($populatedBlocks, $populatedContacts): void {
+                $this->mountInMemoryEnvironment(
+                    blocks: $populatedBlocks,
+                    contacts: $populatedContacts,
+                    introLine: 'Questions or ideas — reach out directly.',
+                    viewer: false,
+                );
+
+                $case->assertSent(WireContractServer::frame($this->subscribeFrame('admin-populated')));
+            },
+            'admin-empty' => function (WireContractCase $case): void {
+                $this->mountInMemoryEnvironment(
+                    blocks: [],
+                    contacts: [],
+                    introLine: null,
+                    viewer: false,
+                );
+
+                $case->assertSent(WireContractServer::frame($this->subscribeFrame('admin-empty')));
+            },
+            'viewer-populated' => function (WireContractCase $case) use ($populatedBlocks, $populatedContacts): void {
+                $this->mountInMemoryEnvironment(
+                    blocks: $populatedBlocks,
+                    contacts: $populatedContacts,
+                    introLine: 'Questions or ideas — reach out directly.',
+                    viewer: true,
+                );
+
+                $case->assertSent(WireContractServer::frame($this->subscribeFrame('viewer-populated')));
+            },
+        ]);
+    }
+
+    /**
+     * @param list<ObjectContactBlock> $blocks In-memory contact block rows
+     * @param list<ObjectContact> $contacts In-memory contact rows
+     * @param ?string $introLine Persisted contacts.intro_line value, or null to fall back to catalog default
+     * @param bool $viewer Whether the subscribing connection is an admin-view-mode viewer
+     */
+    private function mountInMemoryEnvironment(array $blocks, array $contacts, ?string $introLine, bool $viewer): void
+    {
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, AdminContactsUnitTestHilos::class);
+        Hilos::$sr = new AdminContactsUnitTestRouter();
+
+        $db = new AdminContactsInMemoryDbContext($blocks, $contacts, $introLine);
+        $db->configure();
+        Hilos::$db = $db;
+        Hilos::$setting = new SettingsAccessor(AdminContactsUnitSettingsCatalog::class);
+
+        $browser = new AdminContactsUnitTestBrowser(viewer: $viewer);
+        AdminContactsUnitTestHilos::initBrowser($browser);
+
+        foreach ([HilosDbContext::contacts, HilosDbContext::contactBlocks, HilosDbContext::settings] as $key) {
+            SourceInterestRegistry::register(SourceChange::KIND_DB, $key, SourceConsumer::page(HilosPageConstants::HILOS_CONTACTS));
+            SourceInterestRegistry::markReady(SourceChange::KIND_DB, $key);
+        }
+    }
+
+    /**
+     * @param string $acceptKey Subscribing connection
+     * @return SignalDTO Queued page_response signal
+     */
+    private function subscribeFrame(string $acceptKey): SignalDTO
+    {
+        Hilos::$sr->subscribeToPage(
+            HilosPageConstants::HILOS_CONTACTS,
+            new WebSocketPageSubscribeSignalDTO($acceptKey, HilosPageConstants::HILOS_CONTACTS),
+        );
+
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('admin-contacts-unit-agent');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+        (new AdminContactsUnitTestPage($agent))->onSubscribe($acceptKey, new PageRouteParams([]));
+
+        $frame = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($frame);
+        self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frame->signalName->getName());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return $frame;
+    }
+
+    private static function block(int $id, string $title, ?string $description, int $position): ObjectContactBlock
+    {
+        $entity = new EntityContactBlock();
+        $entity->id = $id;
+        $entity->title = $title;
+        $entity->description = $description;
+        $entity->position = $position;
+        $entity->flushRelated();
+
+        return ObjectContactBlock::fromEntity($entity);
+    }
+
+    private static function contact(
+        int $id,
+        int $blockId,
+        string $type,
+        ?string $label,
+        string $value,
+        int $position,
+        bool $visible,
+    ): ObjectContact {
+        $entity = new EntityContact();
+        $entity->id = $id;
+        $entity->block_id = $blockId;
+        $entity->type = $type;
+        $entity->label = $label;
+        $entity->value = $value;
+        $entity->position = $position;
+        $entity->visible = $visible;
+        $entity->flushRelated();
+
+        return ObjectContact::fromEntity($entity);
+    }
+}
+
+final class AdminContactsUnitTestPage extends AbstractHilosContactsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = AdminContactsUnitTestAgent::AGENT_TYPE;
+}
+
+final class AdminContactsUnitTestAgent extends AbstractAgent
+{
+    public const string AGENT_TYPE = 'admin_contacts_unit_agent';
+
+    public function onStop(): void
+    {
+    }
+}
+
+final class AdminContactsUnitSettingsCatalog implements CatalogProviderInterface
+{
+    /** @return array<string, array<string, mixed>> */
+    public static function getCatalog(): array
+    {
+        return ContactsSettingsCatalog::getCatalog();
+    }
+}
+
+abstract class AdminContactsUnitTestHilos extends Hilos
+{
+    protected const array FEATURES = [HilosFeature::SETTINGS, HilosFeature::CONTACTS];
+    protected const string SETTINGS_CATALOG = AdminContactsUnitSettingsCatalog::class;
+
+    public const array AGENTS = [
+        AdminContactsUnitTestAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => AdminContactsUnitTestAgent::class],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        SettingsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => SettingsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => SettingsLibraryAgentDaemon::class,
+        ],
+    ];
+
+    public const array PAGES = [
+        HilosPageConstants::HILOS_CONTACTS => AdminContactsUnitTestPage::class,
+    ];
+
+    public const array BROWSER_LISTS = [
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
+    ];
+
+    public const array PAGE_LISTS = [
+        HilosPageConstants::HILOS_CONTACTS => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
+        ],
+    ];
+}
+
+abstract class AdminContactsMissingBlocksListTestHilos extends AdminContactsUnitTestHilos
+{
+    public const array PAGE_LISTS = [
+        HilosPageConstants::HILOS_CONTACTS => [
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
+        ],
+    ];
+}
+
+abstract class AdminContactsMissingContactsListTestHilos extends AdminContactsUnitTestHilos
+{
+    public const array PAGE_LISTS = [
+        HilosPageConstants::HILOS_CONTACTS => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+        ],
+    ];
+}
+
+final class AdminContactsUnitTestRouter extends SignalRouter
+{
+    /** @return class-string<Hilos> */
+    protected function hilosClass(): string
+    {
+        return Hilos::appClass();
+    }
+}
+
+final class AdminContactsUnitTestBrowser extends BrowserContext
+{
+    public function __construct(
+        private readonly bool $viewer,
+    ) {
+        parent::__construct();
+    }
+
+    public function isAdminViewModeViewer(PageAccessLevel $level, string $acceptKey): bool
+    {
+        return $this->viewer;
+    }
+
+    public function isAdmin(int $userId): bool
+    {
+        return !$this->viewer;
+    }
+
+    protected function resolveConnectionIdentity(string $acceptKey): ConnectionIdentity
+    {
+        return ConnectionIdentity::resolved($this->viewer ? null : 1);
+    }
+}
+
+final class AdminContactsInMemoryContactsObjects extends ObjectContacts
+{
+    public function getDatabase(): ?DatabaseBinding
+    {
+        return static::entityClass()::getDatabase();
+    }
+
+    /**
+     * @param TableQueryDTO $query Snapshot query
+     * @return array<string, mixed> Held contact rows without database I/O
+     */
+    public function queryPage(TableQueryDTO $query): array
+    {
+        return [
+            TableConstants::RESULT_KEY_OBJECTS => $this->objects,
+            TableConstants::RESULT_KEY_TOTAL_COUNT => count($this->objects),
+            TableConstants::RESULT_KEY_TOTAL_EXACT => true,
+            TableConstants::RESULT_KEY_FIRST_ANCHOR => null,
+            TableConstants::RESULT_KEY_LAST_ANCHOR => null,
+            TableConstants::RESULT_KEY_ROWS_BEFORE => 0,
+            TableConstants::RESULT_KEY_FRAME => null,
+        ];
+    }
+}
+
+final class AdminContactsInMemoryBlocksObjects extends ObjectContactBlocks
+{
+    public function getDatabase(): ?DatabaseBinding
+    {
+        return static::entityClass()::getDatabase();
+    }
+
+    /**
+     * @param TableQueryDTO $query Snapshot query
+     * @return array<string, mixed> Held contact block rows without database I/O
+     */
+    public function queryPage(TableQueryDTO $query): array
+    {
+        return [
+            TableConstants::RESULT_KEY_OBJECTS => $this->objects,
+            TableConstants::RESULT_KEY_TOTAL_COUNT => count($this->objects),
+            TableConstants::RESULT_KEY_TOTAL_EXACT => true,
+            TableConstants::RESULT_KEY_FIRST_ANCHOR => null,
+            TableConstants::RESULT_KEY_LAST_ANCHOR => null,
+            TableConstants::RESULT_KEY_ROWS_BEFORE => 0,
+            TableConstants::RESULT_KEY_FRAME => null,
+        ];
+    }
+}
+
+final class AdminContactsInMemorySettingsObjects extends ObjectSettings
+{
+    /**
+     * @param TableQueryDTO $query Snapshot query
+     * @return array<string, mixed> Held settings rows without database I/O
+     */
+    public function queryPage(TableQueryDTO $query): array
+    {
+        return [
+            TableConstants::RESULT_KEY_OBJECTS => $this->objects,
+            TableConstants::RESULT_KEY_TOTAL_COUNT => count($this->objects),
+            TableConstants::RESULT_KEY_TOTAL_EXACT => true,
+            TableConstants::RESULT_KEY_FIRST_ANCHOR => null,
+            TableConstants::RESULT_KEY_LAST_ANCHOR => null,
+            TableConstants::RESULT_KEY_ROWS_BEFORE => 0,
+            TableConstants::RESULT_KEY_FRAME => null,
+        ];
+    }
+}
+
+final class AdminContactsInMemoryDbContext extends HilosDbContext
+{
+    /**
+     * @param list<ObjectContactBlock> $blocks Seeded in-memory blocks
+     * @param list<ObjectContact> $contacts Seeded in-memory contacts
+     * @param ?string $introLine Optional persisted intro-line value
+     */
+    public function __construct(
+        private readonly array $blocks,
+        private readonly array $contacts,
+        private readonly ?string $introLine,
+    ) {
+    }
+
+    public function configure(): void
+    {
+        $blockCollection = AdminContactsInMemoryBlocksObjects::initEmpty();
+        foreach ($this->blocks as $block) {
+            $blockCollection[$block->id] = $block;
+        }
+        $contactCollection = AdminContactsInMemoryContactsObjects::initEmpty();
+        foreach ($this->contacts as $contact) {
+            $contactCollection[$contact->id] = $contact;
+        }
+        $settingCollection = AdminContactsInMemorySettingsObjects::initEmpty();
+        if ($this->introLine !== null) {
+            $entity = new EntitySetting();
+            $entity->id = 1;
+            $entity->key = ContactsSettingsCatalog::INTRO_LINE_KEY;
+            $entity->type = SettingsCatalogConstants::TYPE_STRING;
+            $entity->value = $this->introLine;
+            $entity->flushRelated();
+            $settingCollection[$entity->id] = ObjectSetting::fromEntity($entity);
+        }
+
+        $this->_objectCollections[self::contactBlocks] = $blockCollection;
+        $this->_objectCollections[self::contacts] = $contactCollection;
+        $this->_objectCollections[self::settings] = $settingCollection;
+
+        $this->setRepresent(self::contactBlocks, ContactBlocks::class);
+        $this->setRepresent(self::contacts, Contacts::class);
+        $this->setRepresent(self::settings, Settings::class);
+    }
+}

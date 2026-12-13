@@ -1,0 +1,277 @@
+{
+  "cases": {
+    "admin-populated": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_contacts",
+          "payload": {
+            "data": {
+              "introLine": "Questions or ideas — reach out directly.",
+              "pageLabel": "Contacts",
+              "pageLead": "The public contacts page: blocks, contacts and their order.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_contacts", "label": "Contacts" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_contacts",
+                "label": "Contacts",
+                "lead": "The public contacts page: blocks, contacts and their order."
+              },
+              "pageTabs": [{ "page": "hilos_contacts", "label": "Overview" }]
+            },
+            "lists": {
+              "hilosContactBlocks": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "contactBlocks": {
+                        "id": 1,
+                        "title": "General",
+                        "description": "Direct lines for the team.",
+                        "position": 1
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 2,
+                    "slots": {
+                      "contactBlocks": {
+                        "id": 2,
+                        "title": "Project",
+                        "description": null,
+                        "position": 2
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 3,
+                    "slots": {
+                      "contactBlocks": {
+                        "id": 3,
+                        "title": "Empty block",
+                        "description": "No contacts yet.",
+                        "position": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              "hilosAdminContacts": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "contacts": {
+                        "id": 1,
+                        "blockId": 1,
+                        "type": "email",
+                        "label": "Support",
+                        "value": "support@example.com",
+                        "position": 1,
+                        "visible": true,
+                        "icon": "bi-envelope",
+                        "href": "mailto:support@example.com",
+                        "typeLabel": "Email"
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 2,
+                    "slots": {
+                      "contacts": {
+                        "id": 2,
+                        "blockId": 2,
+                        "type": "github",
+                        "label": null,
+                        "value": "hilos-dev/hilos",
+                        "position": 1,
+                        "visible": true,
+                        "icon": "bi-github",
+                        "href": "https://github.com/hilos-dev/hilos",
+                        "typeLabel": "GitHub"
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 3,
+                    "slots": {
+                      "contacts": {
+                        "id": 3,
+                        "blockId": 1,
+                        "type": "phone",
+                        "label": "Private line",
+                        "value": "+1 555 123 4567",
+                        "position": 2,
+                        "visible": false,
+                        "icon": "bi-telephone",
+                        "href": "tel:+15551234567",
+                        "typeLabel": "Phone"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "admin-empty": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_contacts",
+          "payload": {
+            "data": {
+              "introLine": "",
+              "pageLabel": "Contacts",
+              "pageLead": "The public contacts page: blocks, contacts and their order.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_contacts", "label": "Contacts" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_contacts",
+                "label": "Contacts",
+                "lead": "The public contacts page: blocks, contacts and their order."
+              },
+              "pageTabs": [{ "page": "hilos_contacts", "label": "Overview" }]
+            },
+            "lists": {
+              "hilosContactBlocks": [],
+              "hilosAdminContacts": []
+            }
+          }
+        }
+      }
+    },
+    "viewer-populated": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_contacts",
+          "payload": {
+            "data": {
+              "introLine": "Questions or ideas — reach out directly.",
+              "pageLabel": "Contacts",
+              "pageLead": "The public contacts page: blocks, contacts and their order.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_contacts", "label": "Contacts" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_contacts",
+                "label": "Contacts",
+                "lead": "The public contacts page: blocks, contacts and their order."
+              },
+              "pageTabs": [{ "page": "hilos_contacts", "label": "Overview" }]
+            },
+            "lists": {
+              "hilosContactBlocks": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "contactBlocks": {
+                        "id": 1,
+                        "title": "General",
+                        "description": "Direct lines for the team.",
+                        "position": 1
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 2,
+                    "slots": {
+                      "contactBlocks": {
+                        "id": 2,
+                        "title": "Project",
+                        "description": null,
+                        "position": 2
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 3,
+                    "slots": {
+                      "contactBlocks": {
+                        "id": 3,
+                        "title": "Empty block",
+                        "description": "No contacts yet.",
+                        "position": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              "hilosAdminContacts": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "contacts": {
+                        "id": 1,
+                        "blockId": 1,
+                        "type": "email",
+                        "label": "Support",
+                        "value": "support@example.com",
+                        "position": 1,
+                        "visible": true,
+                        "icon": "bi-envelope",
+                        "href": "mailto:support@example.com",
+                        "typeLabel": "Email"
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 2,
+                    "slots": {
+                      "contacts": {
+                        "id": 2,
+                        "blockId": 2,
+                        "type": "github",
+                        "label": null,
+                        "value": "hilos-dev/hilos",
+                        "position": 1,
+                        "visible": true,
+                        "icon": "bi-github",
+                        "href": "https://github.com/hilos-dev/hilos",
+                        "typeLabel": "GitHub"
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 3,
+                    "slots": {
+                      "contacts": {
+                        "id": 3,
+                        "blockId": 1,
+                        "type": "phone",
+                        "label": "Private line",
+                        "value": "+1 555 123 4567",
+                        "position": 2,
+                        "visible": false,
+                        "icon": "bi-telephone",
+                        "href": "tel:+15551234567",
+                        "typeLabel": "Phone"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

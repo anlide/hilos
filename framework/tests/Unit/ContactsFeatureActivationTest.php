@@ -34,6 +34,8 @@ use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
 use Hilos\Database\View\Collection\ContactBlocks;
 use Hilos\Database\View\Collection\Contacts;
 use Hilos\Hilos;
+use Hilos\Pages\Contacts\AbstractHilosContactsPage;
+use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -80,6 +82,10 @@ final class ContactsFeatureActivationTest extends TestCase
         self::assertFalse($definition->mountsRuntime());
         self::assertEquals(
             new FeatureRequirements(
+                requiredPages: [
+                    AbstractHilosPublicContactsPage::class,
+                    AbstractHilosContactsPage::class,
+                ],
                 requiredAgents: [HilosAgentType::HILOS_CONTACTS_LIBRARY],
                 requiredSharedAgents: [HilosAgentType::HILOS_SETTINGS_LIBRARY],
                 requiredCatalogFragments: [ContactsSettingsCatalog::class],
@@ -114,6 +120,14 @@ final class ContactsFeatureActivationTest extends TestCase
         yield 'missing settings feature' => [
             ContactsNoSettingsFeatureHilos::class,
             'HilosFeature::CONTACTS is declared but the HilosFeature::SETTINGS it is built on is not',
+        ];
+        yield 'missing public contacts page' => [
+            ContactsMissingPublicPageHilos::class,
+            'HilosFeature::CONTACTS is declared but no page in PAGES extends ' . AbstractHilosPublicContactsPage::class,
+        ];
+        yield 'missing admin contacts page' => [
+            ContactsMissingAdminPageHilos::class,
+            'HilosFeature::CONTACTS is declared but no page in PAGES extends ' . AbstractHilosContactsPage::class,
         ];
         yield 'missing contacts library agent' => [
             ContactsNoLibraryHilos::class,
@@ -279,14 +293,43 @@ final class ContactsEmptySettingsCatalog implements CatalogProviderInterface
     }
 }
 
+final class ContactsPublicTestPage extends AbstractHilosPublicContactsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+}
+
+final class ContactsAdminTestPage extends AbstractHilosContactsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+}
+
 abstract class ContactsEnabledHilos extends Hilos
 {
+    public const array PAGES = [
+        ContactsPublicTestPage::PAGE => ContactsPublicTestPage::class,
+        ContactsAdminTestPage::PAGE => ContactsAdminTestPage::class,
+    ];
+
     public const array AGENTS = ContactsFeatureActivationTest::CONTACTS_LIBRARY
         + ContactsFeatureActivationTest::SETTINGS_LIBRARY;
 
     protected const array FEATURES = [HilosFeature::SETTINGS, HilosFeature::CONTACTS];
 
     protected const string SETTINGS_CATALOG = ContactsSettingsCatalog::class;
+}
+
+abstract class ContactsMissingPublicPageHilos extends ContactsEnabledHilos
+{
+    public const array PAGES = [
+        ContactsAdminTestPage::PAGE => ContactsAdminTestPage::class,
+    ];
+}
+
+abstract class ContactsMissingAdminPageHilos extends ContactsEnabledHilos
+{
+    public const array PAGES = [
+        ContactsPublicTestPage::PAGE => ContactsPublicTestPage::class,
+    ];
 }
 
 abstract class ContactsEnabledDefaultScopeHilos extends ContactsEnabledHilos
@@ -446,6 +489,8 @@ abstract class ContactsNullIdleTimeoutHilos extends ContactsEnabledHilos
 
 abstract class ContactsUndeclaredLibraryHilos extends ContactsEnabledHilos
 {
+    public const array PAGES = [];
+
     protected const array FEATURES = [HilosFeature::SETTINGS];
 }
 

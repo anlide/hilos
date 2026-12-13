@@ -309,6 +309,9 @@ final class HilosPageConstants
     /** @var string Hilos — Integrations: Service keys tab (HIL-2442) */
     public const string HILOS_INTEGRATIONS_SECRETS = 'hilos_integrations_secrets';
 
+    /** @var string Hilos — Contacts admin section (HIL-2491) */
+    public const string HILOS_CONTACTS = 'hilos_contacts';
+
     /** @var string Hilos — billing (payment providers) hub */
     public const string HILOS_BILLING = 'hilos_billing';
 
