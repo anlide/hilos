@@ -10373,7 +10373,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     }
 
     /**
-     * Forgets the registration one browser canceled, in every tab of it.
+     * Forgets the registration one browser canceled, in every tab of it, then publishes the
+     * cleared step once: on the action reply when one is waiting, and on its own when none is.
      *
      * @param AuthRegistrationCanceledSignalData $frame Session that canceled and the answer to give
      * @throws HilosException On runtime failure
@@ -10382,13 +10383,17 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     private function dropCanceledRegistration(AuthRegistrationCanceledSignalData $frame): void
     {
         $this->cancelRegistration($frame->sessionToken, $frame->initiatorAcceptKey);
-        $this->answerLibraryAction(
-            $frame->initiatorAcceptKey,
-            $frame->sessionToken,
-            $frame->action,
-            $frame->requestId,
-            $frame->outcome,
-        );
+        if ($frame->action !== null && $frame->requestId !== null) {
+            $this->answerLibraryAction(
+                $frame->initiatorAcceptKey,
+                $frame->sessionToken,
+                $frame->action,
+                $frame->requestId,
+                $frame->outcome,
+            );
+        } else {
+            $this->publishAuthStep($frame->sessionToken);
+        }
     }
 
     /**

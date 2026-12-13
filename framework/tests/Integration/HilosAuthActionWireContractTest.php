@@ -42,10 +42,15 @@ use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
@@ -85,6 +90,7 @@ use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /** Browser action proofs through the users library and the session holder's normal handoff. */
 final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestCase
@@ -104,6 +110,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     private const string CODE = '123456';
     private const int CODE_TTL = 600;
     private const string OTHER_TAB = 'other-auth-tab';
+    private const string FOREIGN_TAB = 'foreign-auth-tab';
     private const string OTHER_TOKEN = 'cc00000000000000000000000000cc05';
     private const string NEW_PASSWORD = 'new fixture password';
     private const string WRONG_CODE = '123457';
@@ -372,6 +379,39 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
             CancelRegistrationActionDTO::class,
             ['canceled' => $canceled],
         );
+    }
+
+    /** @return iterable<string, array{?string}> Tracked and untracked cancel requests */
+    public static function canceledRegistrationAnswers(): iterable
+    {
+        yield 'with-request-id' => [self::REQUEST_ID];
+        yield 'without-request-id' => [null];
+    }
+
+    /**
+     * Publishes the cleared code step once to each live tab of the session, and answers only a tracked cancel.
+     *
+     * @param ?string $requestId Request the cancel carries, or null when nobody is waiting
+     */
+    #[DataProvider('canceledRegistrationAnswers')]
+    public function testCancelRegistrationPublishesClearedStep(?string $requestId): void
+    {
+        $this->registerConnection(self::OTHER_TAB, self::SESSION_TOKEN);
+        self::seedSession(self::OTHER_TOKEN, null, self::CREATED_AT, null);
+        $this->registerConnection(self::FOREIGN_TAB, self::OTHER_TOKEN);
+        AuthActionWirePublishedProject::initBrowser(Hilos::$browser);
+        $this->reply(
+            HilosSignalConstants::HILOS_REGISTER,
+            ['email' => self::EMAIL, 'acceptedRevisions' => self::ACCEPTED_REVISIONS],
+            expectedLetters: 1,
+        );
+        self::assertSame(self::EMAIL, Hilos::$db->sessions->findByToken(self::SESSION_TOKEN)?->pendingRegistrationIdentifier);
+        $reservation = new RegistrationReservationService()->findActiveForSession(self::SESSION_TOKEN);
+        self::assertNotNull($reservation);
+        self::assertFalse($reservation->isProven());
+        $this->carryFrames();
+
+        $this->assertClearedStepDelivery($this->dispatchRegistrationCancel($requestId), $requestId);
     }
 
     /** Orders the recovery mail, reuses the active code during cooldown, and reads both refusal shapes. */
@@ -981,6 +1021,99 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         } finally {
             Hilos::$mail = $previousMail;
         }
+    }
+
+    /**
+     * Dispatches a real cancel and returns every frame the owners wrote, repeats included.
+     *
+     * The shared reply helper demands one personal answer, so a cancel nobody is waiting on
+     * uses only the dispatch itself.
+     *
+     * @param ?string $requestId Request the cancel carries, or null when nobody is waiting
+     * @return list<SignalDTO> Frames written after the cancel, in delivery order
+     */
+    private function dispatchRegistrationCancel(?string $requestId): array
+    {
+        $previousBrowser = Hilos::$browser;
+        Hilos::$browser = new class extends BrowserContext {
+            protected function resolveConnectionIdentity(string $acceptKey): ConnectionIdentity
+            {
+                return ConnectionIdentity::resolved(Hilos::$rt->sessionConnectionsSource()?->get($acceptKey)?->userId);
+            }
+        };
+        try {
+            $router = new PageSignalRouter(new HilosPageFactory($this->users, Hilos::appClass()), new ActionRouteConfig());
+            $request = new WebSocketActionSignalDTO(
+                self::ACCEPT_KEY,
+                HilosSignalConstants::HILOS_CANCEL_REGISTRATION,
+                [],
+                $requestId,
+            );
+            ExecutionContext::run(
+                new ExecutionFrame(agentId: null, acceptKey: $request->acceptKey),
+                static fn () => $router->dispatchAction($request, SignalSource::WEBSOCKET),
+            );
+
+            return $this->carryFrames();
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
+    }
+
+    /**
+     * Counts handshake frames by tab, repeats included, and reads the cleared step only on a frame that arrived.
+     *
+     * @param list<SignalDTO> $frames Frames written by the cancel
+     * @param ?string $requestId Request the cancel carried, or null when no personal reply is owed
+     */
+    private function assertClearedStepDelivery(array $frames, ?string $requestId): void
+    {
+        $handshakes = [];
+        $personalReplies = [];
+        foreach ($frames as $signal) {
+            $name = $signal->signalName->getName();
+            if ($name === OnlineTestingSignalConstants::HANDSHAKE_RESPONSE) {
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                $acceptKey = $signal->data->targetAcceptKey;
+                self::assertNotNull($acceptKey);
+                $handshakes[$acceptKey][] = $signal;
+            } elseif ($name === SignalConstants::ACTION_SUCCESS || $name === SignalConstants::ACTION_ERROR) {
+                $personalReplies[] = $signal;
+            }
+        }
+
+        $counts = [];
+        foreach ($handshakes as $acceptKey => $delivered) {
+            $counts[$acceptKey] = count($delivered);
+        }
+        ksort($counts);
+        self::assertSame([self::ACCEPT_KEY => 1, self::OTHER_TAB => 1], $counts);
+        foreach ($handshakes as $delivered) {
+            foreach ($delivered as $signal) {
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertInstanceOf(HandshakeResponseSignalData::class, $signal->data->data);
+                $wire = $signal->data->data->toArray();
+                self::assertArrayHasKey(HandshakeResponseSignalData::data, $wire);
+                $section = $wire[HandshakeResponseSignalData::data];
+                self::assertIsArray($section);
+                self::assertArrayHasKey(HandshakeResponseSignalData::pendingAuthStep, $section);
+                self::assertNull($section[HandshakeResponseSignalData::pendingAuthStep]);
+            }
+        }
+
+        if ($requestId === null) {
+            self::assertCount(0, $personalReplies);
+
+            return;
+        }
+
+        self::assertCount(1, $personalReplies);
+        $reply = $personalReplies[0];
+        self::assertSame(SignalConstants::ACTION_SUCCESS, $reply->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $reply->data);
+        self::assertSame(self::ACCEPT_KEY, $reply->data->targetAcceptKey);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $reply->data->data);
+        self::assertSame($requestId, $reply->data->data->requestId);
     }
 
     /**

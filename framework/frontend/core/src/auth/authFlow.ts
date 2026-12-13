@@ -737,9 +737,12 @@ export interface AuthFlow {
    * step this surface called off itself ({@link backToIdentifier}) is not
    * followed either: the way out does not wait for the server, and the report
    * may still be on its way. The next report of no step, of another one or any
-   * press of the person's ends that. The server sends no report after the
-   * cancel itself, so until one of those the window stays on the field, even
-   * when the session takes up that step of the same address again.
+   * press of the person's ends that. The cancel itself brings one report of
+   * the step the session stands on after the cancel has cleared. When
+   * registration was the only wait, that step is none (`null`). A report of
+   * no step releases the hold of its own cancel, so the next registration of
+   * the same address may be taken as a new one. Until the report arrives the
+   * window stays on the field.
    *
    * Nothing moves while a dispatch of this surface is in flight: the answer to
    * it is behind the report and names where to go, and following the report
