@@ -13,8 +13,15 @@ import {
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HILOS_TABLE_ACTIONS_KEY } from '../../../src/table/hilosTableColumn.js'
-import { type ScopeManager } from '../../../src/state/ScopeManager.js'
-import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
+import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { HilosConnection } from '../../../src/connection/HilosConnection.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import {
+  bindPageScope,
+  PAGE_SIGNAL_SCHEMAS,
+} from '../../../src/subscription/bindPageScope.js'
+import { Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
 
 describe('resolveHilosModerationKindRow', () => {
   it('maps the inline kind slot onto the view-model', () => {
@@ -211,6 +218,50 @@ describe('resolveHilosModerationKindRow', () => {
 })
 
 describe('createHilosModerationKindsTable', () => {
+  it('reads the catalog and page identity from the wire contract', async () => {
+    await readWireContract('page/hilos_moderation.json').prove({
+      subscribed: (sample) => {
+        const socket = new Socket()
+        const connection = new HilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+          projectSchemas: PAGE_SIGNAL_SCHEMAS,
+        })
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const table = createHilosModerationKindsTable({ connection, scopes })
+        try {
+          connection.connect()
+          socket.emit('open')
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.MODERATION)
+          table.start()
+          socket.emit('message', { data: sample.text })
+
+          expect(pageIdentity(scopes).get()?.pageHeadOwner).toMatchObject({
+            page: HilosPages.MODERATION,
+            label: 'Moderation',
+          })
+          const rows = table.controller.rows.get().map((view) => view.row)
+          expect(rows.map((row) => row?.kind)).toEqual([
+            'hilos_profile_name',
+            'hilos_profile_photo',
+            'test_note',
+            'test_picture',
+          ])
+          expect(rows[2]).toMatchObject({
+            title: 'Project note',
+            defaultRules: ['Polite notes.'],
+          })
+        } finally {
+          table.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
   it('leaves the table untitled: the page heading names it', () => {
     const table = createHilosModerationKindsTable(
       {} as unknown as HilosModerationContext,

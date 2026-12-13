@@ -21,6 +21,8 @@ import {
   moderationKindRulesPath,
   resolveHilosModerationRuleRow,
 } from '../../../src/admin/moderation/index.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
 
 const PAGE = HilosPages.MODERATION_KIND_RULES
 const TABLE = 'hilosModerationRules'
@@ -34,7 +36,7 @@ function wireRule(id = 1, kind = 'first', rule = `Rule ${id}`) {
 }
 
 /** Real parsing, page scopes, replay and both viewport bindings, with only the socket scripted. */
-function setup(view?: { readonly openAdd: () => void }) {
+function setup(view?: { readonly openAdd: () => void }, initialKind = 'first') {
   const listeners = new Map<string, (event: { data?: unknown }) => void>()
   const sent: Array<Record<string, unknown>> = []
   const socket: WebSocketLike = {
@@ -49,7 +51,7 @@ function setup(view?: { readonly openAdd: () => void }) {
   })
   const scopes = new ScopeManager()
   const pages = bindPageScope(connection, scopes)
-  const kind = createSignal('first')
+  const kind = createSignal(initialKind)
   connection.connect()
   listeners.get('open')?.({})
   pages.releaseOnSession()
@@ -141,6 +143,7 @@ function setup(view?: { readonly openAdd: () => void }) {
     rules,
     detail,
     sent,
+    receiveText: (data: string) => listeners.get('message')?.({ data }),
     receive,
     answer,
     reply,
@@ -160,6 +163,37 @@ function setup(view?: { readonly openAdd: () => void }) {
 }
 
 describe('moderation Rules', () => {
+  it('reads the selected kind and its page context from the wire contract', async () => {
+    await readWireContract('page/hilos_moderation_kind_rules.json').prove({
+      subscribed: (sample) => {
+        const h = setup(undefined, 'test_note')
+        h.start()
+        h.receiveText(sample.text)
+
+        expect(h.detail.row.get()).toMatchObject({
+          kind: 'test_note',
+          title: 'Project note',
+          owner: 'project',
+          model: 'text-default',
+          ownRuleCount: 1,
+          defaultRules: ['Polite notes.', 'No spam.'],
+        })
+        expect(h.rules.current.get()).toBe(true)
+        expect(h.rules.controller.rows.get().map((view) => view.row)).toEqual([
+          { id: 1, kind: 'test_note', rule: 'Rule 00.' },
+        ])
+        expect(pageIdentity(h.scopes).get()).toMatchObject({
+          label: 'Rules',
+          pageHeadOwner: { page: HilosPages.MODERATION_KIND, label: 'Kind' },
+          pageTabs: [
+            { page: HilosPages.MODERATION_KIND, label: 'Overview' },
+            { page: HilosPages.MODERATION_KIND_RULES, label: 'Rules' },
+          ],
+        })
+      },
+    })
+  })
+
   it('resolves only typed scalar fields and encodes the kind in its section URL', () => {
     expect(resolveHilosModerationRuleRow(wireRule())).toEqual({
       id: 1,

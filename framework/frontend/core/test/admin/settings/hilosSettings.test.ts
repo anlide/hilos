@@ -10,9 +10,23 @@ import {
   type HilosSettingsContext,
   type SettingValueSource,
 } from '../../../src/admin/settings/hilosSettings.js'
+import { HilosConnection } from '../../../src/connection/HilosConnection.js'
+import {
+  ActionLifecycle,
+  type ActionHandle,
+} from '../../../src/connection/actionLifecycle.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE, type Hideable } from '../../../src/state/hiddenValue.js'
-import { type ActionHandle } from '../../../src/connection/actionLifecycle.js'
+import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import {
+  bindPageScope,
+  PAGE_SIGNAL_SCHEMAS,
+} from '../../../src/subscription/bindPageScope.js'
+import { Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { proveSettingsAction } from './settingsActionWireContract.js'
 
 /** Build a settings table row whose inline `settings` slot carries the given fields. */
 function settingsRow(
@@ -290,5 +304,149 @@ describe('createHilosSettingsActions', () => {
         payload: { key: 'example_string' },
       },
     ])
+  })
+})
+
+describe('Settings wire contracts', () => {
+  const key = 'example_integer'
+  const orphan = 'retired_label'
+  const saved = 'Setting "example_integer" saved.'
+  const wrongType =
+    "Setting 'example_integer' takes a whole number; 'many' is not one"
+
+  it('sends an add and settles a save or a value refusal', async () => {
+    await proveSettingsAction(
+      readWireContract('action/setting_add.json'),
+      'setting_add',
+      {
+        refused: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingAdd(key, 'many'),
+          outcome: { refusal: wrongType },
+        },
+        saved: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingAdd(key, '7'),
+          outcome: { message: saved },
+        },
+      },
+    )
+  })
+
+  it('sends an update and settles a save or a value refusal', async () => {
+    await proveSettingsAction(
+      readWireContract('action/setting_update.json'),
+      'setting_update',
+      {
+        saved: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingUpdate(key, '12'),
+          outcome: { message: saved },
+        },
+        refused: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingUpdate(key, 'many'),
+          outcome: { refusal: wrongType },
+        },
+      },
+    )
+  })
+
+  it('sends a delete and settles a silent success or a catalog refusal', async () => {
+    await proveSettingsAction(
+      readWireContract('action/setting_delete.json'),
+      'setting_delete',
+      {
+        deleted: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingDelete(orphan),
+          outcome: { message: undefined },
+        },
+        refused: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingDelete(key),
+          outcome: {
+            refusal: 'Only orphan settings (not in catalog) can be deleted',
+          },
+        },
+      },
+    )
+  })
+
+  it('sends a reset and settles a return to default or an orphan refusal', async () => {
+    await proveSettingsAction(
+      readWireContract('action/setting_reset.json'),
+      'setting_reset',
+      {
+        reset: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingReset(key),
+          outcome: {
+            message: 'Setting "example_integer" is back to its default.',
+          },
+        },
+        refused: {
+          send: (context) =>
+            createHilosSettingsActions(context).sendSettingReset(orphan),
+          outcome: {
+            refusal:
+              "Setting 'retired_label' is an orphan and has no catalog default to reset to",
+          },
+        },
+      },
+    )
+  })
+
+  it('reads the Settings page identity and initial settings table', async () => {
+    await readWireContract('page/hilos_settings.json').prove({
+      subscribed: (sample) => {
+        const socket = new Socket()
+        const connection = new HilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+          projectSchemas: PAGE_SIGNAL_SCHEMAS,
+        })
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const table = createHilosSettingsTable({
+          connection,
+          scopes,
+          actions: new ActionLifecycle(connection),
+        })
+
+        try {
+          connection.connect()
+          socket.emit('open')
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.SETTINGS)
+          socket.emit('message', { data: sample.text })
+          table.start()
+
+          expect(pageIdentity(scopes).get()).toMatchObject({
+            label: 'Settings',
+            breadcrumb: [
+              { page: HilosPages.DASHBOARD, label: 'Hilos' },
+              { page: HilosPages.SETTINGS, label: 'Settings' },
+            ],
+          })
+          expect(table.controller.rows.get().map(({ row }) => row)).toEqual([
+            {
+              key,
+              type: 'integer',
+              value: '7',
+              overrideValue: '7',
+              defaultValue: '3',
+              defaultReferenceKey: null,
+              valueSource: 'override',
+              resetDisabledReason: null,
+            },
+          ])
+        } finally {
+          table.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
   })
 })

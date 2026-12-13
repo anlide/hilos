@@ -8,13 +8,13 @@ import {
 } from '../../../src/admin/moderation/index.js'
 import { type HilosActionRun } from '../../../src/conflict/rowEditSession.js'
 import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
-import {
-  HilosConnection,
-  type WebSocketLike,
-} from '../../../src/connection/HilosConnection.js'
+import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { proveModerationRuleAction } from './moderationRuleActionWireContract.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -37,13 +37,11 @@ function kindRow(kind = 'first', title = 'First kind'): HilosModerationKindRow {
 
 /** Only the socket and page projections are scripted; actions await real parsed replies. */
 function setup() {
-  const listeners = new Map<string, (event: { data?: unknown }) => void>()
+  const socket = new Socket()
   const sent: Array<Record<string, unknown>> = []
-  const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
-    close: () => {},
-    addEventListener: (name, listener) => listeners.set(name, listener),
-  }
+  socket.send.mockImplementation((text) => {
+    sent.push(JSON.parse(String(text)))
+  })
   const connection = new HilosConnection({
     url: 'ws://test/ws',
     webSocketFactory: () => socket,
@@ -66,13 +64,15 @@ function setup() {
     }
   })
   connection.connect()
-  listeners.get('open')?.({})
+  socket.emit('open')
   add.start()
   cleanups.push(() => {
     add.dispose()
     connection.close()
   })
   return {
+    socket,
+    close: () => connection.close(),
     add,
     actions,
     scopes,
@@ -82,7 +82,7 @@ function setup() {
     failures,
     sent,
     reply(requestId = String(sent.at(-1)?.requestId), success = true) {
-      listeners.get('message')?.({
+      socket.emit('message', {
         data: JSON.stringify({
           type: success ? 'action_success' : 'action_error',
           requestId,
@@ -100,6 +100,40 @@ function setup() {
 }
 
 describe('createHilosModerationRuleAdd', () => {
+  it('sends and settles both rule action outcomes from the wire contract', async () => {
+    const send = (rule: string) => (run: HilosActionRun) => {
+      const h = setup()
+      h.source.set(kindRow('hilos_profile_name', 'Profile name'))
+      h.add.open()
+      h.add.setRule(rule)
+      return { ...h, finished: h.add.submit(run) }
+    }
+    await proveModerationRuleAction(
+      readWireContract('action/hilos_moderation_rule_add.json'),
+      HILOS_MODERATION_RULE_ADD_ACTION,
+      {
+        refused: {
+          send: (run) => {
+            const h = setup()
+            const handle = h.actions.dispatch(
+              HILOS_MODERATION_RULE_ADD_ACTION,
+              {
+                kind: 'hilos_profile_name',
+                rule: '',
+              },
+            )
+            return { ...h, finished: run(handle) }
+          },
+          outcome: { refusal: 'A moderation rule must have text' },
+        },
+        saved: {
+          send: send('  <b>Не менять текст</b>\n '),
+          outcome: { message: 'Rule added to "Profile name".' },
+        },
+      },
+    )
+  })
+
   it('shares the approved action and form words', () => {
     expect(HILOS_MODERATION_RULE_ADD_ACTION).toBe('hilos_moderation_rule_add')
     expect(HILOS_MODERATION_RULE_ADD_COPY).toMatchObject({

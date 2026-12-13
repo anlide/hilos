@@ -15,6 +15,8 @@ import {
   createHilosModerationKind,
   createHilosModerationKindsTable,
 } from '../../../src/admin/moderation/index.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
 
 const PAGE = 'hilos_moderation_kind'
 const TABLE = 'hilosModerationKinds'
@@ -48,6 +50,7 @@ function setup(
   page:
     | typeof HilosPages.MODERATION_KIND
     | typeof HilosPages.MODERATION_KIND_RULES = HilosPages.MODERATION_KIND,
+  initialKind = 'first',
 ) {
   const PAGE = page
   const listeners = new Map<string, (event: { data?: unknown }) => void>()
@@ -64,7 +67,7 @@ function setup(
   })
   const scopes = new ScopeManager()
   const pages = bindPageScope(connection, scopes)
-  const kind = createSignal('first')
+  const kind = createSignal(initialKind)
   connection.connect()
   listeners.get('open')?.({})
   pages.releaseOnSession()
@@ -120,6 +123,7 @@ function setup(
     registered,
     unregistered,
     sent,
+    receiveText: (data: string) => listeners.get('message')?.({ data }),
     receive,
     answer,
     delta,
@@ -133,6 +137,30 @@ function setup(
 }
 
 describe('moderation kind detail', () => {
+  it('reads the selected kind and its page context from the wire contract', async () => {
+    await readWireContract('page/hilos_moderation_kind.json').prove({
+      subscribed: (sample) => {
+        const h = setup(HilosPages.MODERATION_KIND, 'test_note')
+        h.detail.start()
+        h.receiveText(sample.text)
+
+        expect(h.detail.row.get()).toMatchObject({
+          kind: 'test_note',
+          title: 'Project note',
+          owner: 'project',
+          model: 'text-default',
+          ownRuleCount: 0,
+          defaultRules: ['Polite notes.'],
+        })
+        expect(pageIdentity(h.scopes).get()).toMatchObject({
+          label: 'Kind',
+          pageHeadOwner: { page: HilosPages.MODERATION_KIND, label: 'Kind' },
+          pageTabs: [{ page: HilosPages.MODERATION_KIND, label: 'Overview' }],
+        })
+      },
+    })
+  })
+
   it('corrects a cold unscoped window without exposing its metadata row', () => {
     const { detail, receive, sent } = setup()
     detail.start()

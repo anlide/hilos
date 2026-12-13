@@ -1,0 +1,58 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_appearance",
+          "payload": {
+            "data": {
+              "pageLabel": "Appearance",
+              "pageLead": "Theme switching and the default theme.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_appearance", "label": "Appearance" }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosAppearanceSettings": {
+                "rows": [
+                  {
+                    "rowKey": "theme.switching_enabled",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "theme.switching_enabled",
+                        "value": false,
+                        "defaultValue": true
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "theme.default",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "theme.default",
+                        "value": "dark",
+                        "defaultValue": "system"
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 2,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": { "rowKey": "theme.switching_enabled" },
+                "lastAnchor": { "rowKey": "theme.default" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

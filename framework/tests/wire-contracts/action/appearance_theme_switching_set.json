@@ -1,0 +1,26 @@
+{
+  "cases": {
+    "saved-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "appearance_theme_switching_set",
+        "data": { "enabled": false },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "appearance_theme_switching_set",
+          "requestId": "1",
+          "message": "Theme switching saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

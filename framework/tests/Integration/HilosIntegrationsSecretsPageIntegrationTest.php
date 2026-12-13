@@ -10,6 +10,7 @@ use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
@@ -19,14 +20,19 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Schema\Schema;
+use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeySetActionDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\WireContract;
@@ -37,14 +43,14 @@ use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\AccountStandingResolver;
 
 /**
- * The reset preview of the Service keys tab against its wire contract sample. The answers stand here and not beside
- * the page's unit test because the value set here is a provider's stored client secret: the OAuth key source reads it
- * only from a mounted framework database, so without one no key is ever set here.
+ * The Service keys actions against their wire contract samples. The OAuth key source reads and writes the
+ * provider's client secret in the mounted framework database.
  */
 #[IntegrationTest]
 final class HilosIntegrationsSecretsPageIntegrationTest extends HilosIntegrationsSecretsPageEnvironment
 {
     private const string ACCEPT_KEY = 'service-keys-admin';
+    private const string STORED_SECRET = 'service-key-stored-secret';
 
     /**
      * The request of the sample reaches the server as the page's own reset-preview payload, and the page answers a key
@@ -83,13 +89,104 @@ final class HilosIntegrationsSecretsPageIntegrationTest extends HilosIntegration
         ]);
     }
 
+    /** Stores the submitted override and refuses an empty edit without changing the existing value. */
+    public function testSetServiceKeyWireContract(): void
+    {
+        $provider = OAuthProviderPreset::GITHUB->value;
+        $this->proveWriteAction(WireContract::read('action/integrations_service_key_set.json'), [
+            'refused' => [new HilosIntegrationsServiceKeySetActionDTO($provider, ''), self::STORED_SECRET],
+            'reply' => [new HilosIntegrationsServiceKeySetActionDTO($provider, ' fictional-override '), 'fictional-override'],
+        ]);
+    }
+
+    /** Removes the override after a current confirmation and preserves it when the confirmation is stale. */
+    public function testResetServiceKeyWireContract(): void
+    {
+        $provider = OAuthProviderPreset::GITHUB->value;
+        $this->proveWriteAction(WireContract::read('action/integrations_service_key_reset.json'), [
+            'refused' => [new HilosIntegrationsServiceKeyResetActionDTO($provider, ServiceKeySource::ENV, false), self::STORED_SECRET],
+            'reply' => [new HilosIntegrationsServiceKeyResetActionDTO($provider, ServiceKeySource::NONE, false), null],
+        ]);
+    }
+
     /** Stores a client secret for the GitHub provider; the Google provider keeps none. */
     protected function setUpInTransaction(): void
     {
         ExecutionContext::run(new ExecutionFrame(agentId: self::PROVIDER_WRITER), static function (): void {
             Hilos::$db->oauthProviders->actions->add(OAuthProviderPreset::GITHUB->value)
-                ->actions->writeClientSecret('service-key-stored-secret');
+                ->actions->writeClientSecret(self::STORED_SECRET);
         });
+    }
+
+    /**
+     * @param WireContract $contract Service-key write sample with the refusal before the successful write
+     * @param array<string, array{HilosIntegrationsServiceKeySetActionDTO|HilosIntegrationsServiceKeyResetActionDTO, ?string}> $scenarios
+     *     Expected request DTO and persisted client secret for each reply
+     */
+    private function proveWriteAction(WireContract $contract, array $scenarios): void
+    {
+        $proofs = [];
+        $sent = [];
+        foreach ($scenarios as $name => [$expected, $stored]) {
+            $proofs[$name . '-request'] = function (WireContractCase $case) use ($expected, $stored, $name, &$sent): void {
+                $sent[$name] = $this->writeFrame($case, $expected, $stored);
+            };
+            $proofs[$name] = static function (WireContractCase $case) use ($name, &$sent): void {
+                self::assertArrayHasKey($name, $sent, 'The sample places each reply after its request');
+                $case->assertSent($sent[$name]);
+            };
+        }
+        $contract->prove($proofs);
+    }
+
+    /**
+     * @param WireContractCase $case Browser action frame to decode and dispatch
+     * @param HilosIntegrationsServiceKeySetActionDTO|HilosIntegrationsServiceKeyResetActionDTO $expected Decoded request
+     * @param ?string $stored Expected client secret after the action
+     * @return string Text of the addressed reply emitted by the page
+     */
+    private function writeFrame(
+        WireContractCase $case,
+        HilosIntegrationsServiceKeySetActionDTO|HilosIntegrationsServiceKeyResetActionDTO $expected,
+        ?string $stored,
+    ): string {
+        $action = $expected->getAction();
+        $client = WebSocketClientTestProbe::createSocketless();
+        $client->acceptKey = self::ACCEPT_KEY;
+        $client->acceptedActions = [$action];
+        $client->acceptJson($case->json());
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+        $request = $signal->data;
+        self::assertSame(self::ACCEPT_KEY, $request->acceptKey);
+        self::assertSame($action, $request->action);
+        self::assertSame('1', $request->requestId);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $factory = $this->pageFactory();
+        $dto = $factory->createActionPayloadDTO($request->action, $request->data);
+        self::assertInstanceOf($expected::class, $dto);
+        $router = new PageSignalRouter($factory, new ActionRouteConfig([$action => ServiceKeyResetPreviewPage::PAGE]));
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: self::PROVIDER_WRITER),
+            static fn () => $router->dispatchAction($request, 'websocket'),
+        );
+        self::assertSame(
+            [['provider_key' => $expected->code, 'client_secret' => $stored]],
+            Database::sql('SELECT provider_key, client_secret FROM hilos_oauth_provider')->rows(),
+        );
+        self::assertEquals($expected, $dto);
+
+        $reply = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($reply);
+        self::assertInstanceOf(WebSocketSignalData::class, $reply->data);
+        self::assertSame(self::ACCEPT_KEY, $reply->data->targetAcceptKey);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return WireContractServer::frame($reply);
     }
 
     /**
@@ -141,13 +238,16 @@ abstract class HilosIntegrationsSecretsPageEnvironment extends FrameworkRollback
     /** @var class-string<Hilos> Facade bound before the case */
     private string $previousFacade = Hilos::class;
     private ?BrowserContext $previousBrowser = null;
+    private ?SettingsAccessor $previousSettings = null;
     /** @var list<string> Tables this environment created, including a partial setup */
     private array $createdTables = [];
 
+    /** Mounts the test providers and the default settings catalog for the action handler. */
     protected function prepareIntegrationEnvironment(): void
     {
         $this->previousFacade = Hilos::appClass();
         $this->previousBrowser = Hilos::$browser;
+        $this->previousSettings = Hilos::$setting;
         parent::prepareIntegrationEnvironment();
         foreach (self::TABLES as $table) {
             self::runStub($table, down: false);
@@ -157,10 +257,12 @@ abstract class HilosIntegrationsSecretsPageEnvironment extends FrameworkRollback
         Schema::initialize();
         TruthSourceRegistry::register(HilosDbContext::oauthProviders, TruthSourceKeys::all(), self::PROVIDER_WRITER);
         Hilos::$sr = new SignalRouter();
+        Hilos::$setting = new SettingsAccessor();
         AccountStandingResolver::forgetAll();
         ServiceKeyResetPreviewHilos::initBrowser(new IdentityTestBrowser(1, true));
     }
 
+    /** Releases the provider schema and restores settings and browser bindings. */
     protected function releaseIntegrationEnvironment(): void
     {
         try {
@@ -174,6 +276,7 @@ abstract class HilosIntegrationsSecretsPageEnvironment extends FrameworkRollback
             try {
                 parent::releaseIntegrationEnvironment();
             } finally {
+                Hilos::$setting = $this->previousSettings;
                 $this->previousFacade::initBrowser($this->previousBrowser);
                 if ($this->previousBrowser === null) {
                     Hilos::resetBrowser();

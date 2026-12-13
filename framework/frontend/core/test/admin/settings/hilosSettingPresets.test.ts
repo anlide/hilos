@@ -16,6 +16,8 @@ import {
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { type ActionHandle } from '../../../src/connection/actionLifecycle.js'
 import { type ProjectSignal } from '../../../src/base/index.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { proveSettingsAction } from './settingsActionWireContract.js'
 
 const SIGNAL = 'subscription_page_hilos_logs_settings'
 
@@ -359,5 +361,36 @@ describe('selectors', () => {
     expect(differencesOf(parsed)).toEqual([])
     expect(hasDifferences(parsed)).toBe(false)
     expect(isPresetApplied(parsed, 'normal')).toBe(false)
+  })
+})
+
+describe('Settings preset wire contract', () => {
+  it('sends the selected preset and settles application, restoration, or refusal', async () => {
+    const applyFrugal = (context: HilosSettingPresetsContext) =>
+      createHilosSettingPresetsActions(context).sendSettingPresetApply('frugal')
+
+    await proveSettingsAction(
+      readWireContract('action/setting_preset_apply.json'),
+      'setting_preset_apply',
+      {
+        applied: {
+          send: applyFrugal,
+          outcome: { message: 'The mode is applied.' },
+        },
+        restored: {
+          send: applyFrugal,
+          outcome: { message: "The mode's values are back." },
+        },
+        refused: {
+          send: (context) =>
+            createHilosSettingPresetsActions(context).sendSettingPresetApply(
+              'retired',
+            ),
+          outcome: {
+            refusal: "Setting preset 'retired' is not declared in group 'logs'",
+          },
+        },
+      },
+    )
   })
 })

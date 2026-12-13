@@ -56,9 +56,11 @@ use Hilos\Moderation\DTO\ModerationRuleAddSignalData;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\ModerationKindKey;
 use Hilos\Pages\Moderation\AbstractHilosModerationKindRulesPage;
+use Hilos\Pages\Moderation\DTO\HilosModerationRuleAddActionDTO;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -73,6 +75,7 @@ final class ModerationRuleAddIntegrationTest extends FrameworkIntegrationTestCas
 {
     private const array TABLES = ['hilos_user', 'hilos_user_merge', 'hilos_account_deletion', 'hilos_moderation_rule'];
     private const string ACCEPT = 'rule-admin';
+    private const string RAW_RULE = "  <b>Не менять текст</b>\n ";
 
     private ?HilosDbContext $previousDb = null;
     private ?RtContext $previousRt = null;
@@ -171,9 +174,33 @@ final class ModerationRuleAddIntegrationTest extends FrameworkIntegrationTestCas
         }
     }
 
+    public function testRuleAddWireContract(): void
+    {
+        $kind = ModerationKindKey::PROFILE_NAME;
+        ModerationRuleActionWireContract::prove(
+            WireContract::read('action/hilos_moderation_rule_add.json'),
+            new HilosPageFactory(new ModerationRuleAddGatekeeperAgent(), ModerationRuleAddHilos::class),
+            self::ACCEPT,
+            new HilosModerationRuleAddActionDTO($kind, self::RAW_RULE),
+            new HilosModerationRuleAddActionDTO($kind, ''),
+            function (WebSocketActionSignalDTO $request, bool $saved) use ($kind): SignalDTO {
+                $before = $this->rows();
+                ExecutionContext::run(new ExecutionFrame(agentId: HilosAgentType::HILOS_INDEX),
+                    fn () => $this->gatekeeper->dispatchAction($request, 'websocket'));
+                $this->worker->deliver($this->takeForwardedRequest());
+                $this->worker->deliver($this->doneFrame($this->drain()));
+                $replies = $this->drain();
+                $this->assertAck($replies, $saved, $request->requestId);
+                self::assertSame($saved ? [['id' => '1', 'kind' => $kind, 'rule' => self::RAW_RULE]] : $before, $this->rows());
+
+                return $replies[0];
+            },
+        );
+    }
+
     public function testOneCommittedRawRuleKeepsTheWebReceiptOriginAndDeferredCorrelation(): void
     {
-        $raw = "  <b>Не менять текст</b>\n ";
+        $raw = self::RAW_RULE;
         $ask = $this->forward(['kind' => ModerationKindKey::PROFILE_NAME, 'rule' => $raw]);
         self::assertSame([], $this->rows());
         self::assertInstanceOf(ModerationRuleAddSignalData::class, $ask->data->data);
@@ -351,6 +378,12 @@ final class ModerationRuleAddIntegrationTest extends FrameworkIntegrationTestCas
     private function forward(array $payload, string $requestId = 'rule-request'): SignalDTO
     {
         $this->dispatch($payload, $requestId);
+        return $this->takeForwardedRequest();
+    }
+
+    /** @return SignalDTO The queued request to the rules writer */
+    private function takeForwardedRequest(): SignalDTO
+    {
         $frames = $this->drain();
         self::assertCount(1, $frames, 'No success before the writer runs');
         self::assertSame(HilosSignalConstants::MODERATION_RULE_ADD, $frames[0]->signalName->getName());

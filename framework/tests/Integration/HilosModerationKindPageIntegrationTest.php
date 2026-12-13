@@ -51,6 +51,9 @@ use Hilos\Pages\Moderation\AbstractHilosModerationPage;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Tables\Moderation\HilosModerationKindsTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -142,6 +145,28 @@ final class HilosModerationKindPageIntegrationTest extends FrameworkIntegrationT
         }
         self::runStubs(down: true);
         parent::tearDown();
+    }
+
+    public function testPageResponseWireContract(): void
+    {
+        WireContract::read('page/hilos_moderation_kind.json')->prove([
+            'subscribed' => function (WireContractCase $case): void {
+                $this->bootBrowser();
+                $response = ModerationPageWireResponse::subscribe(
+                    $this->createPageRouter(),
+                    new WebSocketPageSubscribeSignalDTO('detail', ModerationKindTestPage::PAGE, ['kind' => 'test_note']),
+                );
+                $payload = $response->data->data->toArray();
+                self::assertSame('Kind', $payload['payload']['data']['pageLabel']);
+                self::assertSame([
+                    'kind' => 'test_note', 'title' => 'Project note', 'owner' => 'project', 'input' => 'text_with_files',
+                    'model' => 'text-default', 'ownRuleCount' => 0, 'profile' => 'hilos.moderation.text', 'reasons' => ['rude'],
+                    'defaultRules' => ['Polite notes.'],
+                ], $this->assertSelectedWindow($payload, 'test_note'));
+
+                $case->assertSent(WireContractServer::frame($response));
+            },
+        ]);
     }
 
     public function testFirstResponseContainsTheKindHeadAndOneCompletePermittedRow(): void

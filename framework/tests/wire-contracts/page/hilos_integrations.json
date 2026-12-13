@@ -1,0 +1,33 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_integrations",
+          "payload": {
+            "data": {
+              "integrationsOverview": {
+                "serviceKeys": { "count": 7, "notSet": 6 }
+              },
+              "pageLabel": "Integrations",
+              "pageLead": "Outside platforms the project connects to, and the keys it holds for outside services.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_integrations", "label": "Integrations" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_integrations",
+                "label": "Integrations",
+                "lead": "Outside platforms the project connects to, and the keys it holds for outside services."
+              },
+              "pageTabs": [{ "page": "hilos_integrations", "label": "Overview" }]
+            }
+          }
+        }
+      }
+    }
+  }
+}

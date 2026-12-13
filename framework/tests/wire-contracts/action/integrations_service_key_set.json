@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "integrations_service_key_set",
+        "data": { "code": "oauth:github", "value": "" },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "integrations_service_key_set",
+          "reason": "An empty value does not set the key. To return to the environment value, click ↺.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "reply-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "integrations_service_key_set",
+        "data": { "code": "oauth:github", "value": " fictional-override " },
+        "requestId": "1"
+      }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "integrations_service_key_set",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

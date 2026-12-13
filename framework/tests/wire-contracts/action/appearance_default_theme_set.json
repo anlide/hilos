@@ -1,0 +1,48 @@
+{
+  "cases": {
+    "saved-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "appearance_default_theme_set",
+        "data": { "defaultTheme": "dark" },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "appearance_default_theme_set",
+          "requestId": "1",
+          "message": "Default theme saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "appearance_default_theme_set",
+        "data": { "defaultTheme": "automatic" },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "appearance_default_theme_set",
+          "reason": "Choose light, dark or system",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

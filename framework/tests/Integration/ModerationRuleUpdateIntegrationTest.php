@@ -57,9 +57,11 @@ use Hilos\Moderation\DTO\ModerationRuleUpdateSignalData;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\ModerationKindKey;
 use Hilos\Pages\Moderation\AbstractHilosModerationKindRulesPage;
+use Hilos\Pages\Moderation\DTO\HilosModerationRuleUpdateActionDTO;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -177,6 +179,33 @@ final class ModerationRuleUpdateIntegrationTest extends FrameworkIntegrationTest
             Hilos::$browser = $this->previousBrowser;
             parent::tearDown();
         }
+    }
+
+    public function testRuleUpdateWireContract(): void
+    {
+        $kind = ModerationKindKey::PROFILE_NAME;
+        ModerationRuleActionWireContract::prove(
+            WireContract::read('action/hilos_moderation_rule_update.json'),
+            new HilosPageFactory(new ModerationRuleUpdateGatekeeperAgent(), ModerationRuleUpdateHilos::class),
+            self::ACCEPT,
+            new HilosModerationRuleUpdateActionDTO(1, $kind, self::NEW_RULE, self::RAW_RULE),
+            new HilosModerationRuleUpdateActionDTO(1, $kind, self::NEW_RULE, 'A former rule.'),
+            function (WebSocketActionSignalDTO $request, bool $saved): SignalDTO {
+                $before = $this->rows();
+                ExecutionContext::run(new ExecutionFrame(agentId: HilosAgentType::HILOS_INDEX),
+                    fn () => $this->gatekeeper->dispatchAction($request, 'websocket'));
+                $this->worker->deliver($this->takeForwardedRequest());
+                $this->worker->deliver($this->doneFrame($this->drain()));
+                $replies = $this->drain();
+                $this->assertAck($replies, $saved, $request->requestId);
+                if ($saved) {
+                    $before[0]['rule'] = self::NEW_RULE;
+                }
+                self::assertSame($before, $this->rows());
+
+                return $replies[0];
+            },
+        );
     }
 
     public function testCommittedUpdateKeepsTheWebReceiptOriginAndDeferredCorrelation(): void
@@ -455,6 +484,12 @@ final class ModerationRuleUpdateIntegrationTest extends FrameworkIntegrationTest
     private function forward(array $payload, string $requestId = 'rule-request'): SignalDTO
     {
         $this->dispatch($payload, $requestId);
+        return $this->takeForwardedRequest();
+    }
+
+    /** @return SignalDTO The queued request to the rules writer */
+    private function takeForwardedRequest(): SignalDTO
+    {
         $frames = $this->drain();
         self::assertCount(1, $frames, 'No success before the writer runs');
         self::assertSame(HilosSignalConstants::MODERATION_RULE_UPDATE, $frames[0]->signalName->getName());

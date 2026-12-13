@@ -30,6 +30,7 @@ import {
   type WireContractCase,
   type WireJsonObject,
 } from '../../wireContract/wireContract.js'
+import { proveSettingsAction } from '../settings/settingsActionWireContract.js'
 
 import {
   coverageKey,
@@ -375,6 +376,34 @@ describe('Integrations Service key actions', () => {
     }
   })
 
+  it('proves the set action requests and correlated replies', async () => {
+    await proveSettingsAction(
+      readWireContract('action/integrations_service_key_set.json'),
+      'integrations_service_key_set',
+      {
+        refused: {
+          send: (context) =>
+            createHilosIntegrationsServiceKeyActions(context).sendSet(
+              'oauth:github',
+              '',
+            ),
+          outcome: {
+            refusal:
+              'An empty value does not set the key. To return to the environment value, click ↺.',
+          },
+        },
+        reply: {
+          send: (context) =>
+            createHilosIntegrationsServiceKeyActions(context).sendSet(
+              'oauth:github',
+              ' fictional-override ',
+            ),
+          outcome: { message: undefined },
+        },
+      },
+    )
+  })
+
   it('sends just the key code for reset guidance and requires the exact reply shape', async () => {
     const { sendResetInfo, frame, acknowledge, close } = keyActionsHarness()
     const action = 'integrations_service_key_reset_info'
@@ -506,5 +535,34 @@ describe('Integrations Service key actions', () => {
     } finally {
       close()
     }
+  })
+
+  it('proves the reset action requests and correlated replies', async () => {
+    await proveSettingsAction(
+      readWireContract('action/integrations_service_key_reset.json'),
+      'integrations_service_key_reset',
+      {
+        refused: {
+          send: (context) =>
+            createHilosIntegrationsServiceKeyActions(context).sendReset(
+              'oauth:github',
+              'env',
+              false,
+            ),
+          outcome: {
+            refusal: 'This key has changed. Check the reset details again.',
+          },
+        },
+        reply: {
+          send: (context) =>
+            createHilosIntegrationsServiceKeyActions(context).sendReset(
+              'oauth:github',
+              'none',
+              false,
+            ),
+          outcome: { message: 'The service key was reset to its default.' },
+        },
+      },
+    )
   })
 })

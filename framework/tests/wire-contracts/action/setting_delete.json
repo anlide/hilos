@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "deleted-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "setting_delete",
+        "data": { "key": "retired_label" },
+        "requestId": "1"
+      }
+    },
+    "deleted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "setting_delete",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "setting_delete",
+        "data": { "key": "example_integer" },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "setting_delete",
+          "reason": "Only orphan settings (not in catalog) can be deleted",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

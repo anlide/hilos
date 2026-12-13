@@ -13,6 +13,8 @@ import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableViewportController } from '../../../src/table/TableViewportController.js'
 import { type ThemePosition } from '../../../src/theme/themeChoice.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { proveSettingsAction } from '../settings/settingsActionWireContract.js'
 
 const ROW_KEY = HilosAppearanceSettingKey.switchingEnabled
 
@@ -46,6 +48,20 @@ function harness(initial = row(true)) {
 }
 
 describe('Appearance switching actions', () => {
+  it('sends the switching choice and reads the correlated save', async () => {
+    await proveSettingsAction(
+      readWireContract('action/appearance_theme_switching_set.json'),
+      'appearance_theme_switching_set',
+      {
+        saved: {
+          send: (context) =>
+            createHilosAppearanceActions(context).sendSwitchingSet(false),
+          outcome: { message: 'Theme switching saved.' },
+        },
+      },
+    )
+  })
+
   it('dispatches the approved name and boolean payload and returns the handle', () => {
     const handle = {} as ActionHandle
     const dispatch = vi.fn(() => handle)

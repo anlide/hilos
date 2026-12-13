@@ -5,9 +5,17 @@ import {
   hilosServiceKeysTile,
   type HilosIntegrationsOverview,
 } from '../../../src/admin/integrations/index.js'
+import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { formatNumber } from '../../../src/format/number.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import {
+  bindPageScope,
+  PAGE_SIGNAL_SCHEMAS,
+} from '../../../src/subscription/bindPageScope.js'
+import { Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
 
 const overview = {
   serviceKeys: { count: 5, notSet: 3 },
@@ -31,6 +39,45 @@ describe('createHilosIntegrationsOverview', () => {
 
     page.data.set('integrationsOverview', allSet)
     expect(signal.get()).toEqual(allSet)
+  })
+
+  it('reads the initial overview from its subscribed page wire answer', async () => {
+    await readWireContract('page/hilos_integrations.json').prove({
+      subscribed: (sample) => {
+        const socket = new Socket()
+        const connection = new HilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+          projectSchemas: PAGE_SIGNAL_SCHEMAS,
+        })
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const projection = createHilosIntegrationsOverview({ scopes })
+
+        try {
+          connection.connect()
+          socket.emit('open')
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.INTEGRATIONS)
+          expect(projection.get()).toBeUndefined()
+          socket.emit('message', { data: sample.text })
+
+          expect(projection.get()).toEqual({
+            serviceKeys: { count: 7, notSet: 6 },
+          })
+          expect(pageIdentity(scopes).get()).toMatchObject({
+            label: 'Integrations',
+            breadcrumb: [
+              { page: HilosPages.DASHBOARD, label: 'Hilos' },
+              { page: HilosPages.INTEGRATIONS, label: 'Integrations' },
+            ],
+          })
+        } finally {
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
   })
 
   it('accepts notSet equal to the declared count', () => {

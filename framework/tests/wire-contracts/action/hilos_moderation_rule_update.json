@@ -1,0 +1,58 @@
+{
+  "cases": {
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_moderation_rule_update",
+        "data": {
+          "id": 1,
+          "kind": "hilos_profile_name",
+          "rule": "  <b>Новое правило</b>\n ",
+          "expectedRule": "A former rule."
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_moderation_rule_update",
+          "requestId": "1",
+          "reason": "The rule changed elsewhere. Review the current value and save again."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "saved-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_moderation_rule_update",
+        "data": {
+          "id": 1,
+          "kind": "hilos_profile_name",
+          "rule": "  <b>Новое правило</b>\n ",
+          "expectedRule": "  <b>Не менять текст</b>\n "
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_moderation_rule_update",
+          "requestId": "1",
+          "message": "Rule in \"Profile name\" saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

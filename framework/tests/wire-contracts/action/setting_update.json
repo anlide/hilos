@@ -1,0 +1,48 @@
+{
+  "cases": {
+    "saved-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "setting_update",
+        "data": { "key": "example_integer", "value": "12" },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "setting_update",
+          "requestId": "1",
+          "message": "Setting \"example_integer\" saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "setting_update",
+        "data": { "key": "example_integer", "value": "many" },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "setting_update",
+          "reason": "Setting 'example_integer' takes a whole number; 'many' is not one",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

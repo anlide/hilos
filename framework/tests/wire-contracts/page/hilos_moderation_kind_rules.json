@@ -1,0 +1,80 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_moderation_kind_rules",
+          "payload": {
+            "data": {
+              "pageLabel": "Rules",
+              "pageLead": "Your own rules for this kind.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_moderation", "label": "Moderation" },
+                { "page": "hilos_moderation_kind", "label": "Kind" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_moderation_kind",
+                "label": "Kind",
+                "lead": "One declared check and the rules in force."
+              },
+              "pageTabs": [
+                { "page": "hilos_moderation_kind", "label": "Overview" },
+                { "page": "hilos_moderation_kind_rules", "label": "Rules" }
+              ]
+            },
+            "windows": {
+              "hilosModerationKinds": {
+                "rows": [
+                  {
+                    "rowKey": "test_note",
+                    "slots": {
+                      "kind": {
+                        "kind": "test_note",
+                        "title": "Project note",
+                        "owner": "project",
+                        "input": "text_with_files",
+                        "model": "text-default",
+                        "ownRuleCount": 1,
+                        "profile": "hilos.moderation.text",
+                        "reasons": ["rude"],
+                        "defaultRules": ["Polite notes.", "No spam."]
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": { "kind": "test_note" },
+                "limit": 1,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "kind": "test_note" },
+                "lastAnchor": { "kind": "test_note" },
+                "rowsBefore": 0
+              },
+              "hilosModerationRules": {
+                "rows": [
+                  {
+                    "rowKey": 1,
+                    "slots": { "rule": { "id": 1, "kind": "test_note", "rule": "Rule 00." } }
+                  }
+                ],
+                "sort": [{ "field": "id", "direction": "asc" }],
+                "filter": { "kind": "test_note" },
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "id": 1 },
+                "lastAnchor": { "id": 1 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

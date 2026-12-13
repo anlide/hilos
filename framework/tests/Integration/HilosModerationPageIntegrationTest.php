@@ -45,6 +45,10 @@ use Hilos\Moderation\ModerationKindDirectory;
 use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Pages\Moderation\AbstractHilosModerationPage;
 use Hilos\Tables\Moderation\HilosModerationKindsTable;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Users\AccountStandingResolver;
 use ReflectionProperty;
 
@@ -129,6 +133,29 @@ final class HilosModerationPageIntegrationTest extends FrameworkIntegrationTestC
         }
         self::runStubs(down: true);
         parent::tearDown();
+    }
+
+    public function testPageResponseWireContract(): void
+    {
+        WireContract::read('page/hilos_moderation.json')->prove([
+            'subscribed' => function (WireContractCase $case): void {
+                ModerationPageIntegrationTestHilos::initBrowser(new ModerationPageTestBrowser(userId: 7, admin: true));
+                $response = ModerationPageWireResponse::subscribe(
+                    $this->createPageRouter(),
+                    new WebSocketPageSubscribeSignalDTO('ak-admin', ModerationTestPage::PAGE, []),
+                );
+                $payload = $response->data->data->toArray();
+                self::assertSame('Moderation', $payload['payload']['data']['pageHeadOwner']['label']);
+                $window = $payload['payload']['windows'][HilosModerationKindsTable::TABLE];
+                self::assertSame(4, $window['totalCount']);
+                self::assertSame(['hilos_profile_name', 'hilos_profile_photo', 'test_note', 'test_picture'], array_column($window['rows'], 'rowKey'));
+                $projectNote = $window['rows'][2]['slots']['kind'];
+                self::assertSame('Project note', $projectNote['title']);
+                self::assertSame(['Polite notes.'], $projectNote['defaultRules']);
+
+                $case->assertSent(WireContractServer::frame($response));
+            },
+        ]);
     }
 
     public function testAdminSubscriptionDeliversHeadAndCompleteKindsWindow(): void

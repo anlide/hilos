@@ -1,0 +1,61 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_moderation_kind",
+          "payload": {
+            "data": {
+              "pageLabel": "Kind",
+              "pageLead": "One declared check and the rules in force.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_moderation", "label": "Moderation" },
+                { "page": "hilos_moderation_kind", "label": "Kind" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_moderation_kind",
+                "label": "Kind",
+                "lead": "One declared check and the rules in force."
+              },
+              "pageTabs": [{ "page": "hilos_moderation_kind", "label": "Overview" }]
+            },
+            "windows": {
+              "hilosModerationKinds": {
+                "rows": [
+                  {
+                    "rowKey": "test_note",
+                    "slots": {
+                      "kind": {
+                        "kind": "test_note",
+                        "title": "Project note",
+                        "owner": "project",
+                        "input": "text_with_files",
+                        "model": "text-default",
+                        "ownRuleCount": 0,
+                        "profile": "hilos.moderation.text",
+                        "reasons": ["rude"],
+                        "defaultRules": ["Polite notes."]
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": { "kind": "test_note" },
+                "limit": 1,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "kind": "test_note" },
+                "lastAnchor": { "kind": "test_note" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

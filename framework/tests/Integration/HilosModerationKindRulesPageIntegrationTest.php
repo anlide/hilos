@@ -65,6 +65,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Tables\Moderation\HilosModerationKindsTable;
 use Hilos\Tables\Moderation\HilosModerationRulesTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -156,6 +159,35 @@ final class HilosModerationKindRulesPageIntegrationTest extends FrameworkIntegra
         }
         self::runStubs(down: true);
         parent::tearDown();
+    }
+
+    public function testPageResponseWireContract(): void
+    {
+        WireContract::read('page/hilos_moderation_kind_rules.json')->prove([
+            'subscribed' => function (WireContractCase $case): void {
+                $this->bootBrowser();
+                $ids = $this->createRules('test_note', 1);
+                $response = ModerationPageWireResponse::subscribe(
+                    $this->createPageRouter(),
+                    new WebSocketPageSubscribeSignalDTO('rules', ModerationKindRulesTestPage::PAGE, ['kind' => 'test_note']),
+                );
+                $payload = $response->data->data->toArray();
+                self::assertSame('Rules', $payload['payload']['data']['pageLabel']);
+                $metadata = $this->assertSelectedWindow($payload, 'test_note');
+                self::assertSame('Project note', $metadata['title']);
+                self::assertSame(1, $metadata['ownRuleCount']);
+                self::assertSame(['Polite notes.', 'No spam.'], $metadata['defaultRules']);
+                $window = $payload['payload']['windows'][HilosModerationRulesTable::TABLE];
+                self::assertSame(['kind' => 'test_note'], (array)$window['filter']);
+                self::assertSame(1, $window['totalCount']);
+                self::assertSame([[
+                    'rowKey' => $ids[0],
+                    'slots' => ['rule' => ['id' => $ids[0], 'kind' => 'test_note', 'rule' => 'Rule 00.']],
+                ]], $window['rows']);
+
+                $case->assertSent(WireContractServer::frame($response));
+            },
+        ]);
     }
 
     public function testFirstResponseContainsTheOwnerHeadMetadataAndEmptyOwnRules(): void

@@ -191,24 +191,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_subscribers.json 
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_works.json 1 # HIL-2590
 # HIL-2591 Communications, notification center, push
 # HIL-2592 Settings, Appearance, presets, Integrations, Moderation
-WIRE-CONTRACT framework/tests/wire-contracts/action/appearance_default_theme_set.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/appearance_theme_switching_set.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_moderation_rule_add.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_moderation_rule_delete.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_moderation_rule_update.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/integrations_service_key_reset.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/integrations_service_key_set.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/setting_add.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/setting_delete.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/setting_preset_apply.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/setting_reset.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/action/setting_update.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_appearance.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_integrations.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_moderation.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_moderation_kind.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_moderation_kind_rules.json 1 # HIL-2592
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_settings.json 1 # HIL-2592
 # HIL-2593 placeholder sections
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos.json 1 # HIL-2593
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_billing.json 1 # HIL-2593

@@ -1,0 +1,48 @@
+{
+  "cases": {
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_moderation_rule_delete",
+        "data": { "id": 1, "kind": "hilos_profile_name", "expectedRule": "A former rule." },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_moderation_rule_delete",
+          "requestId": "1",
+          "reason": "The rule changed. Close this window and confirm again."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "saved-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_moderation_rule_delete",
+        "data": { "id": 1, "kind": "hilos_profile_name", "expectedRule": "  <b>Не менять текст</b>\n " },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_moderation_rule_delete",
+          "requestId": "1",
+          "message": "Rule removed from \"Profile name\"."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -17,6 +17,7 @@ use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -30,6 +31,9 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsOverviewData;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestMailRegistry;
 use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestProviderDirectory;
@@ -150,6 +154,18 @@ final class HilosIntegrationsOverviewPageTest extends TestCase
         $this->assertPageAnswer(7, 6);
     }
 
+    /** Sends the overview and its page identity as one initial answer for an admin. */
+    public function testOverviewPageWireContract(): void
+    {
+        Hilos::$env = new IntegrationsOverviewTestEnv([EnvConstants::MAIL_SMTP_USERNAME->name => 'example-user']);
+
+        WireContract::read('page/hilos_integrations.json')->prove([
+            'subscribed' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->assertPageAnswer(7, 6)));
+            },
+        ]);
+    }
+
     private function assertServiceKeys(int $count, int $notSet): void
     {
         self::assertSame([
@@ -160,7 +176,12 @@ final class HilosIntegrationsOverviewPageTest extends TestCase
         ], HilosIntegrationsOverviewData::fromCatalog()->toArray());
     }
 
-    private function assertPageAnswer(int $count, int $notSet): void
+    /**
+     * @param int $count Expected number of keys
+     * @param int $notSet Expected number of unconfigured keys
+     * @return SignalDTO The queued initial answer after checking its projection
+     */
+    private function assertPageAnswer(int $count, int $notSet): SignalDTO
     {
         $this->page()->onSubscribe('integrations-reader', new PageRouteParams([]));
         $frame = Hilos::$sr->getNextQueuedSignal();
@@ -186,6 +207,8 @@ final class HilosIntegrationsOverviewPageTest extends TestCase
         ], $response->payload->data[HilosIntegrationsOverviewData::DATA]);
         self::assertSame([], $response->payload->windows);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return $frame;
     }
 
     /** @return IntegrationsOverviewTestPage Real page served by a minimal agent double */

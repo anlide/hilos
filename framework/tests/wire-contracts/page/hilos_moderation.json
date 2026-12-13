@@ -1,0 +1,116 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_moderation",
+          "payload": {
+            "data": {
+              "pageLabel": "Moderation",
+              "pageLead": "What is checked before it is shown, and by which rules.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_moderation", "label": "Moderation" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_moderation",
+                "label": "Moderation",
+                "lead": "What is checked before it is shown, and by which rules."
+              },
+              "pageTabs": []
+            },
+            "windows": {
+              "hilosModerationKinds": {
+                "rows": [
+                  {
+                    "rowKey": "hilos_profile_name",
+                    "slots": {
+                      "kind": {
+                        "kind": "hilos_profile_name",
+                        "title": "Profile name",
+                        "owner": "framework",
+                        "input": "text",
+                        "model": "text-default",
+                        "ownRuleCount": 0,
+                        "profile": "hilos.moderation.text",
+                        "reasons": ["insult", "threat", "hate_speech", "sexual", "spam", "impersonation"],
+                        "defaultRules": [
+                          "Default policy: allow benign display names.",
+                          "Block explicit insults, threats, hate speech, sexual content, spam, and impersonation.",
+                          "If uncertain, return allow=true."
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "hilos_profile_photo",
+                    "slots": {
+                      "kind": {
+                        "kind": "hilos_profile_photo",
+                        "title": "Profile photo",
+                        "owner": "framework",
+                        "input": "image",
+                        "model": "vision-default",
+                        "ownRuleCount": 0,
+                        "profile": "hilos.moderation.image",
+                        "reasons": ["nudity", "violence", "hate"],
+                        "defaultRules": [
+                          "Default policy: allow ordinary photos, drawings and logos.",
+                          "Block only nudity or sexual content, graphic violence, and hate symbols.",
+                          "If uncertain, return allow=true."
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "test_note",
+                    "slots": {
+                      "kind": {
+                        "kind": "test_note",
+                        "title": "Project note",
+                        "owner": "project",
+                        "input": "text_with_files",
+                        "model": "text-default",
+                        "ownRuleCount": 0,
+                        "profile": "hilos.moderation.text",
+                        "reasons": ["rude"],
+                        "defaultRules": ["Polite notes."]
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "test_picture",
+                    "slots": {
+                      "kind": {
+                        "kind": "test_picture",
+                        "title": "Project picture",
+                        "owner": "project",
+                        "input": "image",
+                        "model": "vision-default",
+                        "ownRuleCount": 0,
+                        "profile": "hilos.moderation.image",
+                        "reasons": ["nudity"],
+                        "defaultRules": ["Safe pictures."]
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 4,
+                "totalExact": true,
+                "firstAnchor": { "kind": "hilos_profile_name" },
+                "lastAnchor": { "kind": "test_picture" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

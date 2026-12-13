@@ -1,0 +1,56 @@
+{
+  "cases": {
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "integrations_service_key_reset",
+        "data": {
+          "code": "oauth:github",
+          "expectedAfterSource": "env",
+          "warningShown": false
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "integrations_service_key_reset",
+          "reason": "This key has changed. Check the reset details again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "reply-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "integrations_service_key_reset",
+        "data": {
+          "code": "oauth:github",
+          "expectedAfterSource": "none",
+          "warningShown": false
+        },
+        "requestId": "1"
+      }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "integrations_service_key_reset",
+          "message": "The service key was reset to its default.",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -13,6 +13,8 @@ import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableViewportController } from '../../../src/table/TableViewportController.js'
 import { type ThemePosition } from '../../../src/theme/themeChoice.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { proveSettingsAction } from '../settings/settingsActionWireContract.js'
 
 const ROW_KEY = HilosAppearanceSettingKey.defaultTheme
 
@@ -47,6 +49,28 @@ function harness(initial = row('system')) {
 }
 
 describe('Appearance default theme window', () => {
+  it('sends the default theme and reads the correlated save or catalog refusal', async () => {
+    await proveSettingsAction(
+      readWireContract('action/appearance_default_theme_set.json'),
+      'appearance_default_theme_set',
+      {
+        saved: {
+          send: (context) =>
+            createHilosAppearanceActions(context).sendDefaultThemeSet('dark'),
+          outcome: { message: 'Default theme saved.' },
+        },
+        refused: {
+          // A stale client can still submit a position the catalog does not offer.
+          send: (context) =>
+            createHilosAppearanceActions(context).sendDefaultThemeSet(
+              'automatic' as ThemePosition,
+            ),
+          outcome: { refusal: 'Choose light, dark or system' },
+        },
+      },
+    )
+  })
+
   it.each<ThemePosition>(['light', 'dark', 'system'])(
     'opens with the saved position %s and no dirty draft',
     (defaultTheme) => {

@@ -1,0 +1,70 @@
+{
+  "cases": {
+    "applied-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "setting_preset_apply",
+        "data": { "preset": "frugal" },
+        "requestId": "1"
+      }
+    },
+    "applied": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "setting_preset_apply",
+          "requestId": "1",
+          "message": "The mode is applied."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "restored-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "setting_preset_apply",
+        "data": { "preset": "frugal" },
+        "requestId": "1"
+      }
+    },
+    "restored": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "setting_preset_apply",
+          "requestId": "1",
+          "message": "The mode's values are back."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "setting_preset_apply",
+        "data": { "preset": "retired" },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "setting_preset_apply",
+          "reason": "Setting preset 'retired' is not declared in group 'logs'",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

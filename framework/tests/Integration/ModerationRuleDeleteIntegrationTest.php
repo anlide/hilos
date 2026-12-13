@@ -57,9 +57,11 @@ use Hilos\Moderation\DTO\ModerationRuleDeleteSignalData;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\ModerationKindKey;
 use Hilos\Pages\Moderation\AbstractHilosModerationKindRulesPage;
+use Hilos\Pages\Moderation\DTO\HilosModerationRuleDeleteActionDTO;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -176,6 +178,30 @@ final class ModerationRuleDeleteIntegrationTest extends FrameworkIntegrationTest
             Hilos::$browser = $this->previousBrowser;
             parent::tearDown();
         }
+    }
+
+    public function testRuleDeleteWireContract(): void
+    {
+        $kind = ModerationKindKey::PROFILE_NAME;
+        ModerationRuleActionWireContract::prove(
+            WireContract::read('action/hilos_moderation_rule_delete.json'),
+            new HilosPageFactory(new ModerationRuleDeleteGatekeeperAgent(), ModerationRuleDeleteHilos::class),
+            self::ACCEPT,
+            new HilosModerationRuleDeleteActionDTO(1, $kind, self::RAW_RULE),
+            new HilosModerationRuleDeleteActionDTO(1, $kind, 'A former rule.'),
+            function (WebSocketActionSignalDTO $request, bool $saved): SignalDTO {
+                $before = $this->rows();
+                ExecutionContext::run(new ExecutionFrame(agentId: HilosAgentType::HILOS_INDEX),
+                    fn () => $this->gatekeeper->dispatchAction($request, 'websocket'));
+                $this->worker->deliver($this->takeForwardedRequest());
+                $this->worker->deliver($this->doneFrame($this->drain()));
+                $replies = $this->drain();
+                $this->assertAck($replies, $saved, $request->requestId);
+                self::assertSame($saved ? array_slice($before, 1) : $before, $this->rows());
+
+                return $replies[0];
+            },
+        );
     }
 
     public function testCommittedDeleteKeepsTheWebReceiptOriginAndDeferredCorrelation(): void
@@ -450,6 +476,12 @@ final class ModerationRuleDeleteIntegrationTest extends FrameworkIntegrationTest
     private function forward(array $payload, string $requestId = 'rule-request'): SignalDTO
     {
         $this->dispatch($payload, $requestId);
+        return $this->takeForwardedRequest();
+    }
+
+    /** @return SignalDTO The queued request to the rules writer */
+    private function takeForwardedRequest(): SignalDTO
+    {
         $frames = $this->drain();
         self::assertCount(1, $frames, 'No success before the writer runs');
         self::assertSame(HilosSignalConstants::MODERATION_RULE_DELETE, $frames[0]->signalName->getName());

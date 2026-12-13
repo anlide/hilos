@@ -1,0 +1,59 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_settings",
+          "payload": {
+            "data": {
+              "pageLabel": "Settings",
+              "pageLead": "Application setting catalog: catalog defaults, overrides, and references.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_settings", "label": "Settings" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_settings",
+                "label": "Settings",
+                "lead": "Application setting catalog: catalog defaults, overrides, and references."
+              },
+              "pageTabs": [{ "page": "hilos_settings", "label": "Overview" }]
+            },
+            "windows": {
+              "settings": {
+                "rows": [
+                  {
+                    "rowKey": "example_integer",
+                    "slots": {
+                      "settings": {
+                        "key": "example_integer",
+                        "type": "integer",
+                        "value": "7",
+                        "overrideValue": "7",
+                        "defaultValue": "3",
+                        "defaultReferenceKey": null,
+                        "valueSource": "override",
+                        "resetDisabledReason": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "key", "direction": "asc" }],
+                "filter": {},
+                "limit": 10,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "key": "example_integer" },
+                "lastAnchor": { "key": "example_integer" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
