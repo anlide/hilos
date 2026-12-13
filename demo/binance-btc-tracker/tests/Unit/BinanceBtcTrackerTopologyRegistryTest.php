@@ -265,6 +265,7 @@ use Hilos\Tables\I18n\HilosI18nLanguagesTable;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
@@ -765,10 +766,10 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
             HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
             HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ], Hilos::PAGE_LISTS[ContactsPage::PAGE]);
-        self::assertSame(
-            [HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class],
-            ContactsPage::ACTIONS,
-        );
+        self::assertSame([
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
+        ], ContactsPage::ACTIONS);
         self::assertSame([], ContactsPage::READING_ACTIONS);
         self::assertSame([
             SignalTypeConstants::AGENT_SIGNAL => [
@@ -2133,6 +2134,7 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
                 HilosSignalConstants::HILOS_SETTING_PRESET_APPLY => HilosAgentType::HILOS_SETTINGS_LIBRARY,
                 HilosSignalConstants::HILOS_SETTING_COMMAND_DONE => HilosAgentType::HILOS_SETTINGS_LIBRARY,
                 HilosSignalConstants::CONTACTS_BLOCK_ADD => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                HilosSignalConstants::CONTACTS_CONTACT_ADD => HilosAgentType::HILOS_CONTACTS_LIBRARY,
                 HilosSignalConstants::HILOS_MAIL_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_MAIL,
                 HilosSignalConstants::HILOS_MAIL_DELIVER => HilosAgentType::HILOS_MAIL,
                 HilosSignalConstants::HILOS_MAIL_SEND => HilosAgentType::HILOS_MAIL,

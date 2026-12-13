@@ -111,6 +111,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_change_log_batch_return',
         'hilos_change_log_batch_send_back',
         'hilos_change_log_retention_set',
+        'hilos_contact_add',
         'hilos_contacts_block_add',
         'hilos_daemon_agent_restart',
         'hilos_i18n_country_add',
@@ -352,6 +353,34 @@ final class AdminViewModeGateTest extends IntegrationTestCase
                 self::assertSame('forged-rule', $frames[0]->data->data->requestId);
                 self::assertSame($viewMode ? 'view_mode' : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden'),
                     $frames[0]->data->data->errorCode);
+            }
+        }
+    }
+
+    public function testContactAddFromViewerOrVisitorNeverReachesWriter(): void
+    {
+        foreach ([true, false] as $viewMode) {
+            $this->switchMode($viewMode);
+            foreach ([self::ANONYMOUS_KEY, self::VISITOR_KEY] as $acceptKey) {
+                $this->drainSignals();
+                $this->dispatch(
+                    HilosPageConstants::HILOS_CONTACTS,
+                    $acceptKey,
+                    HilosSignalConstants::HILOS_CONTACT_ADD,
+                    ['blockId' => 1, 'type' => 'email', 'label' => 'Support', 'value' => 'support@example.com'],
+                    'viewer-contact-add',
+                );
+                $frames = [];
+                while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                    $frames[] = $frame;
+                }
+                self::assertCount(1, $frames, 'Only a refusal; no internal writer ask');
+                self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
+                self::assertSame('viewer-contact-add', $frames[0]->data->data->requestId);
+                self::assertSame(
+                    $viewMode ? 'view_mode' : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden'),
+                    $frames[0]->data->data->errorCode,
+                );
             }
         }
     }

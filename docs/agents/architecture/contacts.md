@@ -41,11 +41,11 @@ declared in `ContactsFeature::requirements()->requiredPages`
 Edit text and membership through modal dialogs only: adding blocks
 (`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`), editing and
 deleting blocks (not in the code yet — HIL-2493)
-(not in the code yet — HIL-2494), adding, editing and deleting contacts
-(not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
-(not in the code yet — HIL-2497), and editing the intro line
-(not in the code yet — HIL-2500). Reorder blocks and contacts with inline `↑`
-and `↓` row buttons without a modal and without drag-and-drop
+(not in the code yet — HIL-2494), adding contacts (`HilosContactModal.vue` over
+`createHilosContactAdd`), editing and deleting contacts
+(not in the code yet — HIL-2496) (not in the code yet — HIL-2497), and editing
+the intro line (not in the code yet — HIL-2500). Reorder blocks and contacts
+with inline `↑` and `↓` row buttons without a modal and without drag-and-drop
 (not in the code yet — HIL-2498). Hide or show a contact with an inline row
 toggle without a modal (not in the code yet — HIL-2499). Contacts carries
 neither a feedback form nor multilingual labels.
@@ -68,9 +68,8 @@ neither a feedback form nor multilingual labels.
   block (`position`, `>= 1`), and a visibility flag (`visible`: shown or hidden).
   When a label is set, a guest on `/contacts` sees the type icon and the label as
   the link; when the label is empty, the contact value itself is rendered as
-  the link alongside the icon. Contact
-  creation and contact editing both allow an empty label under that rule
-  (not in the code yet — HIL-2495) (not in the code yet — HIL-2496).
+  the link alongside the icon. Contact creation allows an empty label under that
+  rule; contact editing does the same (not in the code yet — HIL-2496).
 - **Intro line:** A single section-level string with no table of its own,
   stored under `ContactsSettingsCatalog::INTRO_LINE_KEY` (`contacts.intro_line`,
   default `''`, `CATALOG_ENTRY_ADMIN_VIEW_VISIBLE => true`) in the settings
@@ -84,10 +83,13 @@ neither a feedback form nor multilingual labels.
 ## Contact Types
 
 The contact-type list is closed in `Hilos\Contacts\ContactType` (resolved via
-`ContactType::fromKey()`, labeled via `label()`); a project does not define
-contact types of its own. Six types ship from birth: `email`, `phone`, `website`
-(accepts any `https` URL under a generic website icon), `telegram` (`Telegram`),
-`linkedin` (`LinkedIn`) and `github` (`GitHub`).
+`ContactType::fromKey()`, labeled via `label()`, with format hints via
+`ContactType::valueHint()` and the ordered form catalog via
+`ContactType::catalog()`, delivered to `/hilos/contacts` under
+`AbstractHilosContactsPage::DATA_CONTACT_TYPES` (`contactTypes`)); a project
+does not define contact types of its own. Six types ship from birth: `email`,
+`phone`, `website` (accepts any `https` URL under a generic website icon),
+`telegram` (`Telegram`), `linkedin` (`LinkedIn`) and `github` (`GitHub`).
 
 Each `ContactType` case owns three responsibilities:
 
@@ -102,8 +104,8 @@ Each `ContactType` case owns three responsibilities:
 3. **Server-side value validation:** `ContactType::normalizeValue()` validates
    and normalizes the value on the server against the rules of its type,
    throwing `ValidationException` with server refusal words; the admin surface
-   returns those refusal words to show inside the open add or edit modal
-   (not in the code yet — HIL-2495) (not in the code yet — HIL-2496).
+   returns those refusal words to show inside the open add modal, and will do
+   the same for the edit modal (not in the code yet — HIL-2496).
 
 ## Storage, Single Writer, Journal And Classification
 
@@ -143,12 +145,16 @@ answering the client only after the owning library confirms: block add
 `HilosSignalConstants::CONTACTS_BLOCK_ADD`, `ContactsBlockAddSignalData` →
 `hilos_contacts_write_done` / `HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE`),
 block edit and delete (not in the code yet — HIL-2493)
-(not in the code yet — HIL-2494), contact add, edit and delete
-(not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
-(not in the code yet — HIL-2497), inline ordering and visibility toggles
-(not in the code yet — HIL-2498) (not in the code yet — HIL-2499), and
-intro-line editing (not in the code yet — HIL-2500). Neither the page nor
-ordinary demo migration seeds write either table directly.
+(not in the code yet — HIL-2494), contact add (`hilos_contact_add` /
+`HilosSignalConstants::HILOS_CONTACT_ADD`, `HilosContactAddActionDTO` →
+`contacts_contact_add` / `HilosSignalConstants::CONTACTS_CONTACT_ADD`,
+`ContactsContactAddSignalData` → `hilos_contacts_write_done` /
+`HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE`), contact edit and delete
+(not in the code yet — HIL-2496) (not in the code yet — HIL-2497), inline
+ordering and visibility toggles (not in the code yet — HIL-2498)
+(not in the code yet — HIL-2499), and intro-line editing
+(not in the code yet — HIL-2500). Neither the page nor ordinary demo migration
+seeds write either table directly.
 
 Both entities (`ContactBlock` and `Contact`) are journaled from birth
 (`_journaled = true`, `_journalSecrets = []`, `_journalNoise = []`,
@@ -201,9 +207,11 @@ home in the `Product` group after `Integrations` and before
 
 Keep the section on one page `/hilos/contacts` (`AbstractHilosContactsPage`,
 subscription signal `HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS`,
+page data `AbstractHilosContactsPage::DATA_CONTACT_TYPES` (`contactTypes`),
 lists `HilosContactBlocksBrowserList` and `HilosAdminContactsBrowserList`,
-core selectors `@hilos/core/admin/contacts`, Vue page
-`@hilos/vue/admin/contacts` / `HilosContactsPage`) with no child tabs and no
+core selectors and `HilosContactsAdminContext` (`{ scopes, actions }`) in
+`@hilos/core/admin/contacts`, Vue page `@hilos/vue/admin/contacts` /
+`HilosContactsPage`) with no child tabs and no
 separate block page: render the section head, the intro line, all blocks from
 top to bottom (including empty blocks), and inside each block all of its
 contacts in display order with hidden contacts visible and marked; when no
@@ -223,8 +231,12 @@ The section provides nine actions:
    modal naming the block and the count of its contacts and forwards deletion to
    the library (not in the code yet — HIL-2494).
 4. **Add contact:** Modal taking the type, optional label, value and owning
-   block; places the contact last in that block in the shown state
-   (not in the code yet — HIL-2495).
+   block; places the contact last in that block in the shown state. Driven by
+   `createHilosContactAdd` from `@hilos/core/admin/contacts` and the internal
+   `HilosContactModal` component under `@hilos/vue/admin/contacts` (not
+   exported from `admin/contacts/index.ts`, exempt from `SHELL-PARITY` via
+   `HILOS_UNBUILT_PAGES`), opened from each block's header button and sending
+   `HilosSignalConstants::HILOS_CONTACT_ADD`.
 5. **Edit contact:** Modal editing all fields with three-way `rowEditSession`
    merge; changing the block moves the contact to the end of the target block
    (not in the code yet — HIL-2496).
@@ -246,11 +258,12 @@ and every contact (including hidden ones), while view-mode controls block
 browser submission and the server `ADMIN` gate refuses every mutation before
 forwarding it to the owner: block creation (`hilos_contacts_block_add`), block
 edit and delete (not in the code yet — HIL-2493)
-(not in the code yet — HIL-2494), contact mutations
-(not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
-(not in the code yet — HIL-2497), inline ordering and visibility toggles
-(not in the code yet — HIL-2498) (not in the code yet — HIL-2499), and
-intro-line writes (not in the code yet — HIL-2500).
+(not in the code yet — HIL-2494), contact creation
+(`HilosSignalConstants::HILOS_CONTACT_ADD`), contact edit and delete
+(not in the code yet — HIL-2496) (not in the code yet — HIL-2497), inline
+ordering and visibility toggles (not in the code yet — HIL-2498)
+(not in the code yet — HIL-2499), and intro-line writes
+(not in the code yet — HIL-2500).
 
 ## Switching It On, Front Rollout And Carriers
 
@@ -276,11 +289,13 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   `pmd`, `roblox-game-server`), listing Contacts in `HILOS_UNBUILT_PAGES` for
   React and Angular (`HILOS_UNBUILT_PAGES[HilosPages.CONTACTS] = ['react', 'angular']`
   and `HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS] = ['react', 'angular']`):
-  both `/contacts` and `/hilos/contacts` with its `Add block` modal
-  (`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`) are live,
-  while the remaining eight admin actions stay ahead of the code
+  both `/contacts` and `/hilos/contacts` with its `Add block`
+  (`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`) and
+  `Add contact` (`HilosContactModal.vue` over `createHilosContactAdd`, exempt
+  from `SHELL-PARITY` via `HILOS_UNBUILT_PAGES`) modals are live, while the
+  remaining seven admin actions stay ahead of the code
   (not in the code yet — HIL-2493) (not in the code yet — HIL-2494)
-  (not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
+  (not in the code yet — HIL-2496)
   (not in the code yet — HIL-2497) (not in the code yet — HIL-2498)
   (not in the code yet — HIL-2499) (not in the code yet — HIL-2500).
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,

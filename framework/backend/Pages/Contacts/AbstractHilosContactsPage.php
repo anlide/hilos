@@ -8,7 +8,9 @@ use Hilos\AdminViewMode\WireField;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Contacts\ContactType;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
+use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
@@ -28,6 +30,7 @@ use Hilos\Core\Router\Exception\InvalidActionPayloadException;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Settings\Exception\SettingException;
+use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 
 /**
@@ -35,9 +38,10 @@ use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
  *
  * Projects bind the owning agent type and wire {@see HilosContactBlocksBrowserList} and
  * {@see HilosAdminContactsBrowserList} in `BROWSER_LISTS` and `PAGE_LISTS`. Each subscription
- * answers with the current intro-line page data (open to admin-view-mode viewers), shared
- * catalog page-head identity, and both live lists covering empty blocks and hidden contacts.
- * Acts as the ADMIN gatekeeper handing block writes to the Contacts library.
+ * answers with the current intro-line and contact-type catalog page data (both open to
+ * admin-view-mode viewers), shared catalog page-head identity, and both live lists covering empty
+ * blocks and hidden contacts. Acts as the ADMIN gatekeeper handing block and contact writes to
+ * the Contacts library.
  */
 abstract class AbstractHilosContactsPage extends AbstractHilosPage
 {
@@ -50,8 +54,12 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
     /** Wire page-data key carrying the section-level intro line. */
     public const string DATA_INTRO_LINE = AbstractHilosPublicContactsPage::DATA_INTRO_LINE;
 
+    /** Wire page-data key carrying the closed contact-type catalog for contact forms. */
+    public const string DATA_CONTACT_TYPES = 'contactTypes';
+
     public const array ACTIONS = [
         HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
+        HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
     ];
 
     public const array SIGNALS = [
@@ -110,6 +118,14 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
 
                 break;
 
+            case HilosSignalConstants::HILOS_CONTACT_ADD:
+                if (!$dto instanceof HilosContactAddActionDTO) {
+                    throw new InvalidActionPayloadException($action, HilosContactAddActionDTO::class, $dto);
+                }
+                $this->handleContactAdd($acceptKey, $dto);
+
+                break;
+
             default:
                 throw new AgentUnknownActionException("Unknown action: {$action}");
         }
@@ -145,13 +161,16 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
     /**
      * @param string $acceptKey Subscribing connection, unused
      * @param PageRouteParams $params Route parameters, unused
-     * @return PagePayload Page data carrying the current intro line
+     * @return PagePayload Page data carrying the current intro line and closed contact-type catalog
      * @throws DatabaseException When persisted setting lookup fails
      * @throws SettingException When the settings accessor or catalog entry is unavailable or invalid
      */
     protected function buildPagePayload(string $acceptKey, PageRouteParams $params): PagePayload
     {
-        return new PagePayload(data: [self::DATA_INTRO_LINE => AbstractHilosPublicContactsPage::readIntroLine()]);
+        return new PagePayload(data: [
+            self::DATA_INTRO_LINE => AbstractHilosPublicContactsPage::readIntroLine(),
+            self::DATA_CONTACT_TYPES => ContactType::catalog(),
+        ]);
     }
 
     /**
@@ -159,6 +178,34 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
      */
     protected function dataFields(): array
     {
-        return self::introLineWireFields();
+        return self::introLineWireFields() + [
+            self::DATA_CONTACT_TYPES => WireField::each([
+                ContactType::CATALOG_KEY => WireField::notPersonal(),
+                ContactType::CATALOG_LABEL => WireField::notPersonal(),
+                ContactType::CATALOG_ICON => WireField::notPersonal(),
+                ContactType::CATALOG_HINT => WireField::notPersonal(),
+            ]),
+        ];
+    }
+
+    /**
+     * @param string $acceptKey Initiating connection
+     * @param HilosContactAddActionDTO $dto Target block and raw contact fields
+     * @throws InvalidArgumentException When forwarding to the contacts library fails
+     * @throws InvalidFormatException When handover metadata is invalid
+     */
+    private function handleContactAdd(string $acceptKey, HilosContactAddActionDTO $dto): void
+    {
+        $this->forward(HilosSignalConstants::CONTACTS_CONTACT_ADD, new ContactsContactAddSignalData(
+            blockId: $dto->blockId,
+            type: $dto->type,
+            label: $dto->label,
+            value: $dto->value,
+            replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            acceptKey: $acceptKey,
+            requestId: $this->currentActionRequestId(),
+            action: HilosSignalConstants::HILOS_CONTACT_ADD,
+            successMessage: 'Contact added.',
+        ));
     }
 }

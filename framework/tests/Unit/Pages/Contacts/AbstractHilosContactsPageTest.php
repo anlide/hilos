@@ -12,6 +12,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\ContactType;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
+use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Action\ActionRefusal;
@@ -19,6 +20,9 @@ use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Exception\AgentUnknownActionException;
+use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
+use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Browser\Config\BrowserListConfigKey;
 use Hilos\Core\Browser\Config\BrowserListFieldKey;
@@ -37,9 +41,13 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Page\SignalRouteConfig;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\Exception\InvalidActionPayloadException;
+use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
@@ -69,6 +77,7 @@ use Hilos\Database\View\Collection\Settings;
 use Hilos\Hilos;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
@@ -78,6 +87,8 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
+use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -103,6 +114,7 @@ final class AbstractHilosContactsPageTest extends TestCase
         $this->previousRouter = Hilos::$sr;
         $this->previousBrowser = Hilos::$browser;
         $this->previousAppClass = Hilos::appClass();
+        AccountStandingResolver::forgetAll();
         foreach (['byConsumer', 'states', 'readsWhatIsDelivered'] as $property) {
             $this->previousInterests[$property] = new ReflectionProperty(SourceInterestRegistry::class, $property)->getValue();
         }
@@ -121,6 +133,7 @@ final class AbstractHilosContactsPageTest extends TestCase
         if ($this->previousBrowser === null) {
             Hilos::resetBrowser();
         }
+        AccountStandingResolver::forgetAll();
         parent::tearDown();
     }
 
@@ -131,21 +144,19 @@ final class AbstractHilosContactsPageTest extends TestCase
         self::assertSame(HilosPageConstants::HILOS_CONTACTS, AbstractHilosContactsPage::PAGE);
         self::assertSame(PageReach::ROUTE, AbstractHilosContactsPage::REACH);
         self::assertSame(PageAccessLevel::ADMIN, AbstractHilosContactsPage::ACCESS_LEVEL);
-        self::assertSame(
-            [HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class],
-            AbstractHilosContactsPage::ACTIONS,
-        );
+        self::assertSame([
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
+        ], AbstractHilosContactsPage::ACTIONS);
         self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
-        self::assertSame(
-            [
-                SignalTypeConstants::AGENT_SIGNAL => [
-                    HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE => HandoverAnswerSignalData::class,
-                ],
+        self::assertSame([
+            SignalTypeConstants::AGENT_SIGNAL => [
+                HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE => HandoverAnswerSignalData::class,
             ],
-            AbstractHilosContactsPage::SIGNALS,
-        );
+        ], AbstractHilosContactsPage::SIGNALS);
         self::assertSame(AbstractHilosPublicContactsPage::DATA_INTRO_LINE, AbstractHilosContactsPage::DATA_INTRO_LINE);
         self::assertSame('introLine', AbstractHilosContactsPage::DATA_INTRO_LINE);
+        self::assertSame('contactTypes', AbstractHilosContactsPage::DATA_CONTACT_TYPES);
         self::assertSame(
             [BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS],
             AbstractHilosContactsPage::BROWSER,
@@ -399,6 +410,174 @@ final class AbstractHilosContactsPageTest extends TestCase
                 MaintenanceActionWireProof::answer($case, $acceptKey);
             },
         ]);
+    }
+
+    public function testContactAddActionWireContractSample(): void
+    {
+        $this->mountInMemoryEnvironment(blocks: [], contacts: [], introLine: null, viewer: false);
+        Hilos::$db = null;
+        Hilos::$setting = null;
+        AccountStandingResolver::forgetAll();
+        $acceptKey = 'admin-contacts-add';
+        $requestId = '1';
+        $action = HilosSignalConstants::HILOS_CONTACT_ADD;
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('admin-contacts-unit-agent');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+        $factory = new HilosPageFactory($agent, AdminContactsUnitTestHilos::class);
+        $router = new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(AdminContactsUnitTestHilos::getPageActionRoutes()),
+            new SignalRouteConfig(AdminContactsUnitTestHilos::getPageSignalRoutes()),
+        );
+
+        WireContract::read('action/hilos_contact_add.json')->prove([
+            'request' => function (WireContractCase $case) use ($acceptKey, $requestId, $action, $factory): void {
+                $client = WebSocketClientTestProbe::createSocketless();
+                $client->acceptKey = $acceptKey;
+                $client->acceptedActions = [$action];
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($signal);
+                self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+                self::assertSame($acceptKey, $signal->data->acceptKey);
+                self::assertSame($action, $signal->data->action);
+                self::assertSame($requestId, $signal->data->requestId);
+                $dto = $factory->createActionPayloadDTO($signal->data->action, $signal->data->data);
+                self::assertInstanceOf(HilosContactAddActionDTO::class, $dto);
+                self::assertSame(1, $dto->blockId);
+                self::assertSame('email', $dto->type);
+                self::assertSame('Support', $dto->label);
+                self::assertSame('support@example.com', $dto->value);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+            'saved' => function (WireContractCase $case) use ($acceptKey, $requestId, $action, $router): void {
+                $router->dispatchAction(
+                    new WebSocketActionSignalDTO(
+                        $acceptKey,
+                        $action,
+                        [
+                            HilosContactAddActionDTO::blockId => 1,
+                            HilosContactAddActionDTO::type => 'email',
+                            HilosContactAddActionDTO::label => 'Support',
+                            HilosContactAddActionDTO::value => 'support@example.com',
+                        ],
+                        $requestId,
+                    ),
+                    'websocket',
+                );
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($signal);
+                self::assertSame(HilosSignalConstants::CONTACTS_CONTACT_ADD, $signal->signalName->getName());
+                self::assertInstanceOf(AgentSignalData::class, $signal->data);
+                $ask = $signal->data->data;
+                self::assertInstanceOf(ContactsContactAddSignalData::class, $ask);
+                self::assertSame(1, $ask->blockId);
+                self::assertSame('email', $ask->type);
+                self::assertSame('Support', $ask->label);
+                self::assertSame('support@example.com', $ask->value);
+                self::assertSame($acceptKey, $ask->acceptKey);
+                self::assertSame($requestId, $ask->requestId);
+                self::assertSame($action, $ask->action);
+                self::assertSame('Contact added.', $ask->successMessage);
+                self::assertSame(HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE, $ask->replySignal);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'The reply waits for the contacts library.');
+
+                $router->dispatchAgentSignal(new AgentSignalData(HandoverAnswerSignalData::to($ask, null)), 'writer', $ask->replySignal);
+                $case->assertSent($this->contactAddReplyFrame($acceptKey));
+            },
+            'refused' => function (WireContractCase $case) use ($acceptKey, $requestId, $action, $router): void {
+                $router->dispatchAction(
+                    new WebSocketActionSignalDTO(
+                        $acceptKey,
+                        $action,
+                        [
+                            HilosContactAddActionDTO::blockId => 1,
+                            HilosContactAddActionDTO::type => 'email',
+                            HilosContactAddActionDTO::label => 'Support',
+                            HilosContactAddActionDTO::value => 'not-an-email',
+                        ],
+                        $requestId,
+                    ),
+                    'websocket',
+                );
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($signal);
+                self::assertInstanceOf(AgentSignalData::class, $signal->data);
+                $ask = $signal->data->data;
+                self::assertInstanceOf(ContactsContactAddSignalData::class, $ask);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+                $refusal = ActionRefusal::fromThrowable(new ValidationException('Enter a valid email address.'));
+                $router->dispatchAgentSignal(new AgentSignalData(HandoverAnswerSignalData::to($ask, $refusal)), 'writer', $ask->replySignal);
+                $case->assertSent($this->contactAddReplyFrame($acceptKey));
+            },
+        ]);
+    }
+
+    public function testOnActionAndOnSignalAgentRefuseWrongDtosAndUnknownNames(): void
+    {
+        $agent = $this->createStub(PageAgentInterface::class);
+        $page = new AdminContactsUnitTestPage($agent);
+        $wrongDto = new class extends ActionPayloadDTO {
+            public function getAction(): string
+            {
+                return 'other';
+            }
+
+            public static function fromArray(array $data): static
+            {
+                return new static();
+            }
+
+            public function toArray(): array
+            {
+                return [];
+            }
+        };
+
+        try {
+            $page->onAction('conn', HilosSignalConstants::HILOS_CONTACT_ADD, $wrongDto);
+            self::fail('Expected InvalidActionPayloadException.');
+        } catch (InvalidActionPayloadException) {
+            self::assertTrue(true);
+        }
+
+        try {
+            $page->onAction('conn', 'unknown_contact_action', $wrongDto);
+            self::fail('Expected AgentUnknownActionException.');
+        } catch (AgentUnknownActionException) {
+            self::assertTrue(true);
+        }
+
+        try {
+            $page->onSignalAgent(new AgentSignalData(new SignalData([])), 'writer', HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE);
+            self::fail('Expected InvalidAgentSignalPayloadException.');
+        } catch (InvalidAgentSignalPayloadException) {
+            self::assertTrue(true);
+        }
+
+        $this->expectException(AgentUnknownSignalException::class);
+        $page->onSignalAgent(new AgentSignalData(new SignalData([])), 'writer', 'unknown_contacts_signal');
+    }
+
+    /**
+     * @param string $acceptKey Connection receiving the action acknowledgement
+     * @return string Serialized action reply frame
+     */
+    private function contactAddReplyFrame(string $acceptKey): string
+    {
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return WireContractServer::frame($signal);
     }
 
     /**

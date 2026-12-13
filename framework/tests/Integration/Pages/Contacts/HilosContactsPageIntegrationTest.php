@@ -66,6 +66,7 @@ use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Hilos;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
@@ -219,6 +220,7 @@ final class HilosContactsPageIntegrationTest extends FrameworkIntegrationTestCas
         $emptyResponse = $this->extractPageResponse($emptySignal);
         self::assertSame(HilosPageConstants::HILOS_CONTACTS, $emptyResponse->pageKey);
         self::assertSame('', $emptyResponse->payload->data[AbstractHilosContactsPage::DATA_INTRO_LINE]);
+        self::assertSame(ContactType::catalog(), $emptyResponse->payload->data[AbstractHilosContactsPage::DATA_CONTACT_TYPES]);
         self::assertSame('Contacts', $emptyResponse->payload->data[PageCatalogConstants::WIRE_PAGE_LABEL]);
         self::assertSame(
             'The public contacts page: blocks, contacts and their order.',
@@ -270,8 +272,12 @@ final class HilosContactsPageIntegrationTest extends FrameworkIntegrationTestCas
 
         $viewerGuestSignal = $this->subscribeConnection(self::VIEWER_GUEST);
         $viewerMemberSignal = $this->subscribeConnection(self::VIEWER_MEMBER);
-        $this->assertContainsNoHiddenValue($this->extractPageResponse($viewerGuestSignal)->toArray());
-        $this->assertContainsNoHiddenValue($this->extractPageResponse($viewerMemberSignal)->toArray());
+        $viewerGuestResponse = $this->extractPageResponse($viewerGuestSignal);
+        $viewerMemberResponse = $this->extractPageResponse($viewerMemberSignal);
+        self::assertSame(ContactType::catalog(), $viewerGuestResponse->payload->data[AbstractHilosContactsPage::DATA_CONTACT_TYPES]);
+        self::assertSame(ContactType::catalog(), $viewerMemberResponse->payload->data[AbstractHilosContactsPage::DATA_CONTACT_TYPES]);
+        $this->assertContainsNoHiddenValue($viewerGuestResponse->toArray());
+        $this->assertContainsNoHiddenValue($viewerMemberResponse->toArray());
 
         WireContract::read('page/hilos_contacts.json')->prove([
             'admin-empty' => static function (WireContractCase $case) use ($emptySignal): void {
@@ -362,10 +368,11 @@ final class HilosContactsPageIntegrationTest extends FrameworkIntegrationTestCas
         PageAccessGate::assert(AdminContactsPageIntegrationPage::class, self::VIEWER_MEMBER);
     }
 
-    public function testPageDeclaresBlockAddActionAndWriteDoneSignalWithoutReadingActions(): void
+    public function testPageDeclaresWriteActionsAndWriteDoneSignalWithoutReadingActions(): void
     {
         $expectedActions = [
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
         ];
         $expectedSignals = [
             SignalTypeConstants::AGENT_SIGNAL => [

@@ -9,6 +9,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
+use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
@@ -61,6 +62,7 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
 
     public const array AGENT_SIGNALS = [
         HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
+        HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
     ];
 
     public const array AGENT_ACTIONS = [];
@@ -94,7 +96,9 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
     protected const MAX_IDLE_SLEEP_SECONDS = 600;
 
     /**
-     * @param AgentSignalData $data Gatekeeper's wrapped ask
+     * Executes handed-over contacts write signals under this library's sole write claim.
+     *
+     * @param AgentSignalData $data Gatekeeper's wrapped write ask
      * @param string $sender Sending agent identity (unused)
      * @param string $name Declared write signal
      * @throws AgentUnknownSignalException When the signal name is unknown
@@ -110,6 +114,15 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
                     throw new InvalidAgentSignalPayloadException($name, ContactsBlockAddSignalData::class, $ask);
                 }
                 $this->handleBlockAdd($ask);
+
+                break;
+
+            case HilosSignalConstants::CONTACTS_CONTACT_ADD:
+                $ask = $data->data;
+                if (!$ask instanceof ContactsContactAddSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ContactsContactAddSignalData::class, $ask);
+                }
+                $this->handleContactAdd($ask);
 
                 break;
 
@@ -268,6 +281,33 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
         }
         if ($refusal?->isInternal()) {
             $this->logAgentError('Adding a contact block failed: ' . $refusal->errorDetail);
+        }
+
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+    }
+
+    /**
+     * @param ContactsContactAddSignalData $ask Target block, raw contact fields and gatekeeper correlation
+     * @throws InvalidArgumentException When the answer cannot be queued
+     */
+    private function handleContactAdd(ContactsContactAddSignalData $ask): void
+    {
+        $refusal = null;
+        try {
+            Hilos::$db->contacts->actions->create(
+                $ask->blockId,
+                $ask->type,
+                $ask->value,
+                $ask->label,
+                visible: true,
+            );
+        } catch (WiringRefusal $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        } catch (Throwable $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        }
+        if ($refusal?->isInternal()) {
+            $this->logAgentError('Adding a contact failed: ' . $refusal->errorDetail);
         }
 
         $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));

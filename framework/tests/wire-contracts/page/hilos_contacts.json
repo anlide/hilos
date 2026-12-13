@@ -9,6 +9,44 @@
           "payload": {
             "data": {
               "introLine": "Questions or ideas — reach out directly.",
+              "contactTypes": [
+                {
+                  "key": "email",
+                  "label": "Email",
+                  "icon": "bi-envelope",
+                  "hint": "Email address, e.g. support@example.com"
+                },
+                {
+                  "key": "phone",
+                  "label": "Phone",
+                  "icon": "bi-telephone",
+                  "hint": "Phone number with 8 to 15 digits, e.g. +1 555 123 4567"
+                },
+                {
+                  "key": "website",
+                  "label": "Website",
+                  "icon": "bi-globe",
+                  "hint": "Full https:// URL, e.g. https://example.com"
+                },
+                {
+                  "key": "telegram",
+                  "label": "Telegram",
+                  "icon": "bi-telegram",
+                  "hint": "Username or t.me link, e.g. @username or https://t.me/username"
+                },
+                {
+                  "key": "linkedin",
+                  "label": "LinkedIn",
+                  "icon": "bi-linkedin",
+                  "hint": "Path (in/, company/, school/) or linkedin.com link, e.g. in/your-name"
+                },
+                {
+                  "key": "github",
+                  "label": "GitHub",
+                  "icon": "bi-github",
+                  "hint": "Owner, owner/repo, or github.com link, e.g. octocat or owner/repo"
+                }
+              ],
               "pageLabel": "Contacts",
               "pageLead": "The public contacts page: blocks, contacts and their order.",
               "pageBreadcrumb": [
@@ -130,6 +168,44 @@
           "payload": {
             "data": {
               "introLine": "",
+              "contactTypes": [
+                {
+                  "key": "email",
+                  "label": "Email",
+                  "icon": "bi-envelope",
+                  "hint": "Email address, e.g. support@example.com"
+                },
+                {
+                  "key": "phone",
+                  "label": "Phone",
+                  "icon": "bi-telephone",
+                  "hint": "Phone number with 8 to 15 digits, e.g. +1 555 123 4567"
+                },
+                {
+                  "key": "website",
+                  "label": "Website",
+                  "icon": "bi-globe",
+                  "hint": "Full https:// URL, e.g. https://example.com"
+                },
+                {
+                  "key": "telegram",
+                  "label": "Telegram",
+                  "icon": "bi-telegram",
+                  "hint": "Username or t.me link, e.g. @username or https://t.me/username"
+                },
+                {
+                  "key": "linkedin",
+                  "label": "LinkedIn",
+                  "icon": "bi-linkedin",
+                  "hint": "Path (in/, company/, school/) or linkedin.com link, e.g. in/your-name"
+                },
+                {
+                  "key": "github",
+                  "label": "GitHub",
+                  "icon": "bi-github",
+                  "hint": "Owner, owner/repo, or github.com link, e.g. octocat or owner/repo"
+                }
+              ],
               "pageLabel": "Contacts",
               "pageLead": "The public contacts page: blocks, contacts and their order.",
               "pageBreadcrumb": [
@@ -161,6 +237,44 @@
           "payload": {
             "data": {
               "introLine": "Questions or ideas — reach out directly.",
+              "contactTypes": [
+                {
+                  "key": "email",
+                  "label": "Email",
+                  "icon": "bi-envelope",
+                  "hint": "Email address, e.g. support@example.com"
+                },
+                {
+                  "key": "phone",
+                  "label": "Phone",
+                  "icon": "bi-telephone",
+                  "hint": "Phone number with 8 to 15 digits, e.g. +1 555 123 4567"
+                },
+                {
+                  "key": "website",
+                  "label": "Website",
+                  "icon": "bi-globe",
+                  "hint": "Full https:// URL, e.g. https://example.com"
+                },
+                {
+                  "key": "telegram",
+                  "label": "Telegram",
+                  "icon": "bi-telegram",
+                  "hint": "Username or t.me link, e.g. @username or https://t.me/username"
+                },
+                {
+                  "key": "linkedin",
+                  "label": "LinkedIn",
+                  "icon": "bi-linkedin",
+                  "hint": "Path (in/, company/, school/) or linkedin.com link, e.g. in/your-name"
+                },
+                {
+                  "key": "github",
+                  "label": "GitHub",
+                  "icon": "bi-github",
+                  "hint": "Owner, owner/repo, or github.com link, e.g. octocat or owner/repo"
+                }
+              ],
               "pageLabel": "Contacts",
               "pageLead": "The public contacts page: blocks, contacts and their order.",
               "pageBreadcrumb": [

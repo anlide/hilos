@@ -19,6 +19,11 @@ enum ContactType: string
     case LINKEDIN = 'linkedin';
     case GITHUB = 'github';
 
+    public const string CATALOG_KEY = 'key';
+    public const string CATALOG_LABEL = 'label';
+    public const string CATALOG_ICON = 'icon';
+    public const string CATALOG_HINT = 'hint';
+
     private const int MAX_EMAIL_BYTES = 254;
     private const int MAX_PHONE_CHARS = 64;
     private const int MAX_WEBSITE_CHARS = 2048;
@@ -62,6 +67,24 @@ enum ContactType: string
     }
 
     /**
+     * Returns the ordered catalog of closed contact types for the admin contact form.
+     *
+     * @return list<array{key: string, label: string, icon: string, hint: string}>
+     */
+    public static function catalog(): array
+    {
+        return array_map(
+            static fn (self $case): array => [
+                self::CATALOG_KEY => $case->value,
+                self::CATALOG_LABEL => $case->label(),
+                self::CATALOG_ICON => $case->icon(),
+                self::CATALOG_HINT => $case->valueHint(),
+            ],
+            self::cases(),
+        );
+    }
+
+    /**
      * @return string Human-readable contact type label
      */
     public function label(): string
@@ -88,6 +111,21 @@ enum ContactType: string
             self::TELEGRAM => 'bi-telegram',
             self::LINKEDIN => 'bi-linkedin',
             self::GITHUB => 'bi-github',
+        };
+    }
+
+    /**
+     * @return string Human-readable value format hint for the admin contact form
+     */
+    public function valueHint(): string
+    {
+        return match ($this) {
+            self::EMAIL => 'Email address, e.g. support@example.com',
+            self::PHONE => 'Phone number with 8 to 15 digits, e.g. +1 555 123 4567',
+            self::WEBSITE => 'Full https:// URL, e.g. https://example.com',
+            self::TELEGRAM => 'Username or t.me link, e.g. @username or https://t.me/username',
+            self::LINKEDIN => 'Path (in/, company/, school/) or linkedin.com link, e.g. in/your-name',
+            self::GITHUB => 'Owner, owner/repo, or github.com link, e.g. octocat or owner/repo',
         };
     }
 

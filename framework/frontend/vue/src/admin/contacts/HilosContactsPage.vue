@@ -1,12 +1,15 @@
 <!-- Admin /hilos/contacts page: section view rendering the intro line, every
 contact block and contact (including empty blocks and hidden contacts) in
-`(position, id)` order under the shared section head, and modal block creation.
-Styling is Bootstrap classes only, no CSS of its own (styling-rules.md). -->
+`(position, id)` order under the shared section head, and modal block and
+contact creation. Styling is Bootstrap classes only, no CSS of its own
+(styling-rules.md). -->
 <script setup lang="ts">
 import {
-  HILOS_CONTACTS_BLOCK_ADD_COPY,
+  createHilosContactAdd,
   createHilosContactsAdmin,
   createHilosContactsBlockAdd,
+  HILOS_CONTACT_ADD_COPY,
+  HILOS_CONTACTS_BLOCK_ADD_COPY,
   type HilosContactsAdminContext,
 } from '@hilos/core/admin/contacts'
 import { computedSignal, HilosPages } from '@hilos/core/base'
@@ -15,6 +18,7 @@ import { onMounted, onUnmounted } from 'vue'
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosSkeleton from '../../HilosSkeleton.vue'
 import { useSignal } from '../../useSignal.js'
+import HilosContactModal from './HilosContactModal.vue'
 import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
 
 const props = defineProps<{
@@ -28,13 +32,16 @@ const blockAdd = createHilosContactsBlockAdd(
   props.context,
   computedSignal(() => stateSignal.get().loading),
 )
+const addContact = createHilosContactAdd(props.context, stateSignal)
 
 onMounted(() => {
   blockAdd.start()
+  addContact.start()
 })
 
 onUnmounted(() => {
   blockAdd.dispose()
+  addContact.dispose()
 })
 </script>
 
@@ -89,14 +96,27 @@ onUnmounted(() => {
           class="card mb-3"
           :data-id="`contacts-admin-block-${block.id}`"
         >
-          <div class="card-header">
-            <h3 class="h5 mb-0 text-break">{{ block.title }}</h3>
-            <p
-              v-if="block.description"
-              class="small text-body-secondary mb-0 mt-1 text-break"
+          <div
+            class="card-header d-flex flex-wrap align-items-start justify-content-between gap-2"
+          >
+            <div class="min-w-0">
+              <h3 class="h5 mb-0 text-break">{{ block.title }}</h3>
+              <p
+                v-if="block.description"
+                class="small text-body-secondary mb-0 mt-1 text-break"
+              >
+                {{ block.description }}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-primary flex-shrink-0"
+              :data-id="`contacts-admin-add-contact-${block.id}`"
+              @click="addContact.open(block.id)"
             >
-              {{ block.description }}
-            </p>
+              <i class="bi bi-plus-lg me-1" aria-hidden="true"></i
+              >{{ HILOS_CONTACT_ADD_COPY.openLabel }}
+            </button>
           </div>
           <div v-if="block.contacts.length === 0" class="card-body">
             <p
@@ -147,5 +167,10 @@ onUnmounted(() => {
       </template>
     </div>
     <HilosContactsBlockAdd :add="blockAdd" />
+    <HilosContactModal
+      :add="addContact"
+      :blocks="state.blocks"
+      :contact-types="state.contactTypes"
+    />
   </HilosAdminPage>
 </template>

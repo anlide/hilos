@@ -4,15 +4,25 @@ export {
   HILOS_ADMIN_CONTACT_BLOCKS_LIST,
   HILOS_ADMIN_CONTACTS_LIST,
   HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY,
+  HILOS_ADMIN_CONTACT_TYPES_KEY,
   CONTACT_BLOCKS_SLOT,
   CONTACTS_SLOT,
   groupAdminContacts,
   createHilosContactsAdmin,
   type HilosContactsAdminContext,
+  type HilosContactTypeOption,
   type HilosAdminContactItem,
   type HilosAdminContactBlock,
   type HilosAdminContactsState,
 } from './hilosContactsAdmin.js'
+
+export {
+  HILOS_CONTACT_ADD_ACTION,
+  HILOS_CONTACT_ADD_COPY,
+  createHilosContactAdd,
+  type HilosContactAddDraft,
+  type HilosContactAdd,
+} from './hilosContactAdd.js'
 
 export {
   HILOS_CONTACTS_BLOCK_ADD_ACTION,

@@ -3728,6 +3728,12 @@ final class HilosSignalConstants
     /** Contacts gatekeeper → Contacts library: create a contact block and report its outcome. */
     public const string CONTACTS_BLOCK_ADD = 'contacts_block_add';
 
+    /** Browser → Contacts page: add a contact to an existing block. */
+    public const string HILOS_CONTACT_ADD = 'hilos_contact_add';
+
+    /** Contacts gatekeeper → contacts library: create a contact and report its outcome. */
+    public const string CONTACTS_CONTACT_ADD = 'contacts_contact_add';
+
     /** Contacts library → Contacts admin page: outcome of a handed-over write. */
     public const string HILOS_CONTACTS_WRITE_DONE = 'hilos_contacts_write_done';
 

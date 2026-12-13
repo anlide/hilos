@@ -31,6 +31,7 @@ import * as channelSummary from '../../src/admin/communications/hilosCommunicati
 import * as letterFrame from '../../src/admin/communications/hilosCommunicationsChannelFrame.js'
 import * as letterFrameEdit from '../../src/admin/communications/hilosCommunicationsChannelFrameEdit.js'
 import * as contacts from '../../src/admin/contacts/index.js'
+import * as contactAdd from '../../src/admin/contacts/hilosContactAdd.js'
 import * as contactsAdmin from '../../src/admin/contacts/hilosContactsAdmin.js'
 import * as contactsBlockAdd from '../../src/admin/contacts/hilosContactsBlockAdd.js'
 import * as daemon from '../../src/admin/daemon/index.js'
@@ -572,8 +573,14 @@ const contactsAdminValues = [
   'HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY',
   'HILOS_ADMIN_CONTACTS_LIST',
   'HILOS_ADMIN_CONTACT_BLOCKS_LIST',
+  'HILOS_ADMIN_CONTACT_TYPES_KEY',
   'createHilosContactsAdmin',
   'groupAdminContacts',
+]
+const contactsAddValues = [
+  'HILOS_CONTACT_ADD_ACTION',
+  'HILOS_CONTACT_ADD_COPY',
+  'createHilosContactAdd',
 ]
 const contactsBlockAddValues = [
   'HILOS_CONTACTS_BLOCK_ADD_ACTION',
@@ -1097,7 +1104,11 @@ describe('core public entries', () => {
 
   it('exports admin Contacts selectors and constants only from the lazy Contacts section', () => {
     expect(Object.keys(contacts).sort()).toEqual(
-      [...contactsAdminValues, ...contactsBlockAddValues].sort(),
+      [
+        ...contactsAdminValues,
+        ...contactsAddValues,
+        ...contactsBlockAddValues,
+      ].sort(),
     )
     for (const [names, owner] of [
       [contactsAdminValues, contactsAdmin],
@@ -1110,10 +1121,19 @@ describe('core public entries', () => {
         )
       }
     }
+    for (const name of contactsAddValues) {
+      expect(base, name).not.toHaveProperty(name)
+      expect((contacts as Record<string, unknown>)[name], name).toBe(
+        (contactAdd as Record<string, unknown>)[name],
+      )
+    }
     expectTypeOf<contacts.HilosContactsAdminContext>().toEqualTypeOf<contactsAdmin.HilosContactsAdminContext>()
+    expectTypeOf<contacts.HilosContactTypeOption>().toEqualTypeOf<contactsAdmin.HilosContactTypeOption>()
     expectTypeOf<contacts.HilosAdminContactItem>().toEqualTypeOf<contactsAdmin.HilosAdminContactItem>()
     expectTypeOf<contacts.HilosAdminContactBlock>().toEqualTypeOf<contactsAdmin.HilosAdminContactBlock>()
     expectTypeOf<contacts.HilosAdminContactsState>().toEqualTypeOf<contactsAdmin.HilosAdminContactsState>()
+    expectTypeOf<contacts.HilosContactAddDraft>().toEqualTypeOf<contactAdd.HilosContactAddDraft>()
+    expectTypeOf<contacts.HilosContactAdd>().toEqualTypeOf<contactAdd.HilosContactAdd>()
     expectTypeOf<contacts.HilosContactsBlockAdd>().toEqualTypeOf<contactsBlockAdd.HilosContactsBlockAdd>()
   })
 

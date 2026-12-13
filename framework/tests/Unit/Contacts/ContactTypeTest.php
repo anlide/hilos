@@ -35,6 +35,66 @@ final class ContactTypeTest extends TestCase
         }
     }
 
+    public function testValueHintsAndOrderedCatalogMatchClosedSet(): void
+    {
+        $this->assertSame('key', ContactType::CATALOG_KEY);
+        $this->assertSame('label', ContactType::CATALOG_LABEL);
+        $this->assertSame('icon', ContactType::CATALOG_ICON);
+        $this->assertSame('hint', ContactType::CATALOG_HINT);
+
+        $expectedHints = [
+            'email' => 'Email address, e.g. support@example.com',
+            'phone' => 'Phone number with 8 to 15 digits, e.g. +1 555 123 4567',
+            'website' => 'Full https:// URL, e.g. https://example.com',
+            'telegram' => 'Username or t.me link, e.g. @username or https://t.me/username',
+            'linkedin' => 'Path (in/, company/, school/) or linkedin.com link, e.g. in/your-name',
+            'github' => 'Owner, owner/repo, or github.com link, e.g. octocat or owner/repo',
+        ];
+
+        foreach (ContactType::cases() as $case) {
+            $this->assertSame($expectedHints[$case->value], $case->valueHint());
+        }
+
+        $this->assertSame([
+            [
+                'key' => 'email',
+                'label' => 'Email',
+                'icon' => 'bi-envelope',
+                'hint' => 'Email address, e.g. support@example.com',
+            ],
+            [
+                'key' => 'phone',
+                'label' => 'Phone',
+                'icon' => 'bi-telephone',
+                'hint' => 'Phone number with 8 to 15 digits, e.g. +1 555 123 4567',
+            ],
+            [
+                'key' => 'website',
+                'label' => 'Website',
+                'icon' => 'bi-globe',
+                'hint' => 'Full https:// URL, e.g. https://example.com',
+            ],
+            [
+                'key' => 'telegram',
+                'label' => 'Telegram',
+                'icon' => 'bi-telegram',
+                'hint' => 'Username or t.me link, e.g. @username or https://t.me/username',
+            ],
+            [
+                'key' => 'linkedin',
+                'label' => 'LinkedIn',
+                'icon' => 'bi-linkedin',
+                'hint' => 'Path (in/, company/, school/) or linkedin.com link, e.g. in/your-name',
+            ],
+            [
+                'key' => 'github',
+                'label' => 'GitHub',
+                'icon' => 'bi-github',
+                'hint' => 'Owner, owner/repo, or github.com link, e.g. octocat or owner/repo',
+            ],
+        ], ContactType::catalog());
+    }
+
     /** @return iterable<string, array{string}> */
     public static function unknownKeys(): iterable
     {

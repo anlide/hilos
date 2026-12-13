@@ -35,11 +35,15 @@ import {
 //   visible contacts, and live updates without reloading the document.
 // - Admin /hilos/contacts section: dashboard Product card navigation without a
 //   reload, empty state with the Add block opener, live ordered blocks
-//   (including empty blocks) and visible/hidden contacts, intro-line updates,
-//   and live return to empty.
+//   (including empty blocks) with Add contact actions and visible/hidden
+//   contacts, intro-line updates, and live return to empty.
 // - Admin block creation: adding blocks with and without a description in a
 //   modal without reload, server validation refusal inside the open dialog,
 //   persistence in display order across reload, and view-mode submission block.
+// - Add contact modal: server type validation refusal preserving the draft,
+//   adding a label-free Telegram contact last in its block, switching to an
+//   empty block for a labeled GitHub contact, live guest /contacts delivery
+//   without reload, and persistence across reload.
 
 const test = base.extend<{ contacts: ContactsFixtureScope }>({
   contacts: contactsFixtures,
@@ -598,9 +602,17 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
       emptySection.getByTestId('contacts-admin-block-empty'),
     ).toHaveText('No contacts in this block yet.')
 
-    await expect(content.getByRole('button')).toHaveCount(1)
+    const supportAddButton = supportSection.getByTestId(
+      `contacts-admin-add-contact-${supportBlock.id}`,
+    )
+    const emptyAddButton = emptySection.getByTestId(
+      `contacts-admin-add-contact-${emptyBlock.id}`,
+    )
     await expect(addBlockOpen).toBeVisible()
     await expect(addBlockOpen).toHaveText('Add block')
+    await expect(supportAddButton).toHaveText('Add contact')
+    await expect(emptyAddButton).toHaveText('Add contact')
+    await expect(content.getByRole('button')).toHaveCount(3)
     await document.unchanged()
     expect(fullLoads).toBe(loadsAfterDashboard)
 
@@ -887,4 +899,282 @@ test('admin adds contact blocks in a modal without reload, sees server refusal, 
       await setAdminViewMode(false)
     }
   })
+})
+
+test('admin adds contacts in a modal with type validation, live guest delivery, and reload persistence', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  let adminFullLoads = 0
+  page.on('load', () => {
+    adminFullLoads += 1
+  })
+
+  // Declare blocks before contacts so LIFO teardown clears fixture contacts
+  // first and block deletion removes UI-added contacts inside each block.
+  const firstBlock = await contacts.block({
+    title: 'Support',
+    description: 'Direct channels for the team.',
+    position: 1,
+  })
+  const secondBlock = await contacts.block({
+    title: 'Project',
+    description: null,
+    position: 2,
+  })
+  await contacts.contact({
+    blockId: firstBlock.id,
+    type: 'email',
+    value: 'support@example.com',
+    label: 'Support desk',
+    visible: true,
+    position: 1,
+  })
+
+  await createTestAdmin(expect, page)
+  await gotoPage(
+    expect,
+    page,
+    resolveHilosPath(HilosPages.CONTACTS),
+    PAGE_READY,
+  )
+  await expectPageReady(expect, page)
+
+  const guestContext = await browser.newContext()
+  let adminDoc: Awaited<ReturnType<typeof watchClientDocument>> | null = null
+  let guestDoc: Awaited<ReturnType<typeof watchClientDocument>> | null = null
+
+  try {
+    const guestPage = await guestContext.newPage()
+    let guestFullLoads = 0
+    guestPage.on('load', () => {
+      guestFullLoads += 1
+    })
+
+    await gotoPage(
+      expect,
+      guestPage,
+      resolveHilosPath(HilosPages.PUBLIC_CONTACTS),
+      PAGE_READY,
+    )
+    await expectPageReady(expect, guestPage)
+
+    const firstAdminSection = page.getByTestId(
+      `contacts-admin-block-${firstBlock.id}`,
+    )
+    const secondAdminSection = page.getByTestId(
+      `contacts-admin-block-${secondBlock.id}`,
+    )
+    const guestBlocks = guestPage.getByTestId('contacts-block')
+
+    await expect(firstAdminSection.getByRole('link')).toHaveText([
+      'Support desk',
+    ])
+    await expect(
+      secondAdminSection.getByTestId('contacts-admin-block-empty'),
+    ).toHaveText('No contacts in this block yet.')
+    await expect(guestBlocks).toHaveCount(1)
+    await expect(
+      guestBlocks.nth(0).getByRole('heading', { level: 2 }),
+    ).toHaveText('Support')
+    await expect(guestBlocks.nth(0).getByTestId('contacts-link')).toHaveText([
+      'Support desk',
+    ])
+
+    const adminLoadsBeforeActions = adminFullLoads
+    const guestLoadsBeforeActions = guestFullLoads
+    const activeAdminDoc = await watchClientDocument(page)
+    adminDoc = activeAdminDoc
+    const activeGuestDoc = await watchClientDocument(guestPage)
+    guestDoc = activeGuestDoc
+
+    const modal = page.getByTestId('hilos-contact-modal')
+    const typeSelect = modal.getByTestId('hilos-contact-modal-type')
+    const valueInput = modal.getByTestId('hilos-contact-modal-value')
+    const valueHint = modal.getByTestId('hilos-contact-modal-value-hint')
+    const labelInput = modal.getByTestId('hilos-contact-modal-label')
+    const blockSelect = modal.getByTestId('hilos-contact-modal-block')
+    const submitButton = page.getByTestId('hilos-contact-modal-submit')
+
+    await test.step('server type validation refuses an invalid email and keeps the draft', async () => {
+      await firstAdminSection
+        .getByTestId(`contacts-admin-add-contact-${firstBlock.id}`)
+        .click()
+      await expect(modal).toBeVisible()
+      await expect(typeSelect).toHaveValue('email')
+      await expect(blockSelect).toHaveValue(String(firstBlock.id))
+      await expect(valueHint).toHaveText(
+        'Email address, e.g. support@example.com',
+      )
+
+      await typeInto(valueInput, 'not-an-email')
+      await clickSubmit(expect, submitButton)
+
+      await expect(
+        modal.getByTestId('hilos-contact-modal-error'),
+      ).toContainText('Enter a valid email address.')
+      await expect(modal).toBeVisible()
+      await expect(typeSelect).toHaveValue('email')
+      await expect(valueInput).toHaveValue('not-an-email')
+      await expect(blockSelect).toHaveValue(String(firstBlock.id))
+      await expect(submitButton).toBeEnabled()
+      await expect(firstAdminSection.getByRole('link')).toHaveText([
+        'Support desk',
+      ])
+      await expect(guestBlocks.nth(0).getByTestId('contacts-link')).toHaveText([
+        'Support desk',
+      ])
+    })
+
+    await test.step('adding a label-free Telegram contact places it last and updates guest live', async () => {
+      await typeSelect.selectOption('telegram')
+      await expect(valueHint).toHaveText(
+        'Username or t.me link, e.g. @username or https://t.me/username',
+      )
+      await typeInto(valueInput, '@hilos_added_2495')
+      await expect(labelInput).toHaveValue('')
+      await clickSubmit(expect, submitButton)
+
+      await expect(modal).toHaveCount(0)
+      await expect(page.getByTestId('hilos-toast-success')).toContainText(
+        'Contact added.',
+      )
+      await dismissToasts(page)
+
+      const firstAdminLinks = firstAdminSection.getByRole('link')
+      await expect(firstAdminLinks).toHaveText([
+        'Support desk',
+        '@hilos_added_2495',
+      ])
+      await expect(firstAdminLinks.nth(1)).toHaveAttribute(
+        'href',
+        'https://t.me/hilos_added_2495',
+      )
+      await expect(firstAdminLinks.nth(1)).not.toHaveAttribute('target', /.*/)
+      await expect(
+        firstAdminSection.getByTestId('contacts-admin-contact-hidden'),
+      ).toHaveCount(0)
+      await activeAdminDoc.unchanged()
+      expect(adminFullLoads).toBe(adminLoadsBeforeActions)
+
+      await expect(guestBlocks).toHaveCount(1)
+      const guestFirstLinks = guestBlocks.nth(0).getByTestId('contacts-link')
+      await expect(guestFirstLinks).toHaveText([
+        'Support desk',
+        '@hilos_added_2495',
+      ])
+      await expect(guestFirstLinks.nth(1)).toHaveAttribute(
+        'href',
+        'https://t.me/hilos_added_2495',
+      )
+      await activeGuestDoc.unchanged()
+      expect(guestFullLoads).toBe(guestLoadsBeforeActions)
+    })
+
+    await test.step('switching blocks adds a labeled GitHub contact and reveals the second block to guest live', async () => {
+      await firstAdminSection
+        .getByTestId(`contacts-admin-add-contact-${firstBlock.id}`)
+        .click()
+      await expect(modal).toBeVisible()
+      await expect(blockSelect).toHaveValue(String(firstBlock.id))
+
+      await blockSelect.selectOption(String(secondBlock.id))
+      await typeSelect.selectOption('github')
+      await expect(valueHint).toHaveText(
+        'Owner, owner/repo, or github.com link, e.g. octocat or owner/repo',
+      )
+      await typeInto(valueInput, 'hilos-dev/hilos')
+      await typeInto(labelInput, 'Hilos repo')
+      await clickSubmit(expect, submitButton)
+
+      await expect(modal).toHaveCount(0)
+      await expect(page.getByTestId('hilos-toast-success')).toContainText(
+        'Contact added.',
+      )
+      await dismissToasts(page)
+
+      await expect(
+        secondAdminSection.getByTestId('contacts-admin-block-empty'),
+      ).toHaveCount(0)
+      const secondAdminLinks = secondAdminSection.getByRole('link')
+      await expect(secondAdminLinks).toHaveText(['Hilos repo'])
+      await expect(secondAdminLinks.nth(0)).toHaveAttribute(
+        'href',
+        'https://github.com/hilos-dev/hilos',
+      )
+      await expect(secondAdminLinks.nth(0)).not.toHaveAttribute('target', /.*/)
+      await expect(
+        secondAdminSection.getByTestId('contacts-admin-contact-hidden'),
+      ).toHaveCount(0)
+      await expect(firstAdminSection.getByRole('link')).toHaveText([
+        'Support desk',
+        '@hilos_added_2495',
+      ])
+      await activeAdminDoc.unchanged()
+      expect(adminFullLoads).toBe(adminLoadsBeforeActions)
+
+      await expect(guestBlocks).toHaveCount(2)
+      const guestSecondBlock = guestBlocks.nth(1)
+      await expect(
+        guestSecondBlock.getByRole('heading', { level: 2 }),
+      ).toHaveText('Project')
+      const guestSecondLinks = guestSecondBlock.getByTestId('contacts-link')
+      await expect(guestSecondLinks).toHaveText(['Hilos repo'])
+      await expect(guestSecondLinks.nth(0)).toHaveAttribute(
+        'href',
+        'https://github.com/hilos-dev/hilos',
+      )
+      await activeGuestDoc.unchanged()
+      expect(guestFullLoads).toBe(guestLoadsBeforeActions)
+    })
+
+    await test.step('reloading the admin page keeps both added contacts in order', async () => {
+      await activeAdminDoc.dispose()
+      adminDoc = null
+
+      await page.reload()
+      await expectPageReady(expect, page)
+
+      const firstAdminLinks = firstAdminSection.getByRole('link')
+      await expect(firstAdminLinks).toHaveText([
+        'Support desk',
+        '@hilos_added_2495',
+      ])
+      await expect(firstAdminLinks.nth(1)).toHaveAttribute(
+        'href',
+        'https://t.me/hilos_added_2495',
+      )
+      await expect(
+        firstAdminSection.getByTestId('contacts-admin-contact-hidden'),
+      ).toHaveCount(0)
+
+      await expect(
+        secondAdminSection.getByTestId('contacts-admin-block-empty'),
+      ).toHaveCount(0)
+      const secondAdminLinks = secondAdminSection.getByRole('link')
+      await expect(secondAdminLinks).toHaveText(['Hilos repo'])
+      await expect(secondAdminLinks.nth(0)).toHaveAttribute(
+        'href',
+        'https://github.com/hilos-dev/hilos',
+      )
+      await expect(
+        secondAdminSection.getByTestId('contacts-admin-contact-hidden'),
+      ).toHaveCount(0)
+    })
+  } finally {
+    try {
+      if (adminDoc !== null) {
+        await adminDoc.dispose()
+      }
+    } finally {
+      try {
+        if (guestDoc !== null) {
+          await guestDoc.dispose()
+        }
+      } finally {
+        await guestContext.close()
+      }
+    }
+  }
 })

@@ -157,6 +157,7 @@ use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreOpenActionDTO;
 use Hilos\Pages\Maintenance\DTO\MaintenanceRestorePassActionDTO;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
@@ -861,10 +862,10 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
             HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
             HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ], Hilos::PAGE_LISTS[ContactsPage::PAGE]);
-        self::assertSame(
-            [HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class],
-            ContactsPage::ACTIONS,
-        );
+        self::assertSame([
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
+        ], ContactsPage::ACTIONS);
         self::assertSame([], ContactsPage::READING_ACTIONS);
         self::assertSame([
             SignalTypeConstants::AGENT_SIGNAL => [

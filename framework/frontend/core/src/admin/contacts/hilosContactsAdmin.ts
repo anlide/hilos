@@ -1,7 +1,8 @@
 // Admin /hilos/contacts section state: reads the live `hilosContactBlocks` and
-// `hilosAdminContacts` page lists alongside `introLine` page data from the active
-// page scope, groups every contact into its owning block, keeps empty blocks and
-// hidden contacts, and orders both blocks and contacts by `(position, id)`.
+// `hilosAdminContacts` page lists alongside `introLine` and `contactTypes` page
+// data from the active page scope, groups every contact into its owning block,
+// keeps empty blocks and hidden contacts, and orders both blocks and contacts by
+// `(position, id)`.
 import { type ActionLifecycle } from '../../connection/actionLifecycle.js'
 import { HilosPages } from '../../routing/hilosPages.js'
 import { type EntityRef } from '../../state/EntityStore.js'
@@ -22,6 +23,9 @@ export const HILOS_ADMIN_CONTACTS_LIST = 'hilosAdminContacts'
 
 /** Page data key declared by AbstractHilosContactsPage::DATA_INTRO_LINE. */
 export const HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY = 'introLine'
+
+/** Page data key declared by AbstractHilosContactsPage::DATA_CONTACT_TYPES. */
+export const HILOS_ADMIN_CONTACT_TYPES_KEY = 'contactTypes'
 
 /** List slot carrying the normalized contact block entity reference. */
 export const CONTACT_BLOCKS_SLOT = 'contactBlocks'
@@ -51,12 +55,32 @@ const AdminContactBlockRowKey = {
   position: 'position',
 } as const
 
+/** Catalog keys of one contact type entry in page data. */
+const ContactTypeCatalogRowKey = {
+  key: 'key',
+  label: 'label',
+  icon: 'icon',
+  hint: 'hint',
+} as const
+
 /** Context binding the active page scopes and action lifecycle to the admin Contacts section. */
 export interface HilosContactsAdminContext {
   /** Application scope manager holding the active page scope and entities. */
   readonly scopes: ScopeManager
   /** Application action lifecycle used for tracked admin Contacts mutations. */
   readonly actions: ActionLifecycle
+}
+
+/** One closed contact type option delivered on `/hilos/contacts` for contact forms. */
+export interface HilosContactTypeOption {
+  /** Stable contact type key (`email`, `phone`, `github`, etc.). */
+  readonly key: string
+  /** Human-readable contact type label (`Email`, `Phone`, `GitHub`, etc.). */
+  readonly label: string
+  /** Decorative Bootstrap Icons class (`bi-envelope`, etc.). */
+  readonly icon: string
+  /** Server-supplied format hint shown beneath the value field. */
+  readonly hint: string
 }
 
 /** One contact row ready for the admin /hilos/contacts view, visible or hidden. */
@@ -107,6 +131,8 @@ export interface HilosAdminContactsState {
   readonly introLine: string
   /** All contact blocks (including empty blocks) ordered by `(position, id)`. */
   readonly blocks: readonly HilosAdminContactBlock[]
+  /** Ordered closed contact type catalog delivered on the page response. */
+  readonly contactTypes: readonly HilosContactTypeOption[]
 }
 
 /**
@@ -213,9 +239,43 @@ export function groupAdminContacts(
 }
 
 /**
+ * Parse the ordered contact-type catalog delivered in page data, skipping malformed entries.
+ *
+ * @param raw Raw page-data value under `contactTypes`.
+ */
+function readContactTypes(raw: unknown): HilosContactTypeOption[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+
+  const options: HilosContactTypeOption[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      continue
+    }
+    const record = entry as Readonly<Record<string, unknown>>
+    const key = record[ContactTypeCatalogRowKey.key]
+    const label = record[ContactTypeCatalogRowKey.label]
+    const icon = record[ContactTypeCatalogRowKey.icon]
+    const hint = record[ContactTypeCatalogRowKey.hint]
+    if (
+      typeof key !== 'string' ||
+      typeof label !== 'string' ||
+      typeof icon !== 'string' ||
+      typeof hint !== 'string'
+    ) {
+      continue
+    }
+    options.push({ key, label, icon, hint })
+  }
+
+  return options
+}
+
+/**
  * Resolve the admin /hilos/contacts page state reactively from the active page scope.
  *
- * @param context Context carrying the application's scope manager.
+ * @param context Context carrying the application's scope manager and tracked actions.
  */
 export function createHilosContactsAdmin(
   context: HilosContactsAdminContext,
@@ -223,6 +283,9 @@ export function createHilosContactsAdmin(
   const { scopes } = context
   const introLineSignal = scopes.pageDataSignal(
     HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY,
+  )
+  const contactTypesSignal = scopes.pageDataSignal(
+    HILOS_ADMIN_CONTACT_TYPES_KEY,
   )
   const blockItemsSignal = scopes.pageListSignal(
     HILOS_ADMIN_CONTACT_BLOCKS_LIST,
@@ -235,6 +298,7 @@ export function createHilosContactsAdmin(
         loading: true,
         introLine: '',
         blocks: [],
+        contactTypes: [],
       }
     }
 
@@ -244,6 +308,7 @@ export function createHilosContactsAdmin(
         loading: true,
         introLine: '',
         blocks: [],
+        contactTypes: [],
       }
     }
 
@@ -269,6 +334,7 @@ export function createHilosContactsAdmin(
       loading: false,
       introLine: typeof rawIntroLine === 'string' ? rawIntroLine : '',
       blocks: groupAdminContacts(blocks, contacts),
+      contactTypes: readContactTypes(contactTypesSignal.get()),
     }
   })
 }

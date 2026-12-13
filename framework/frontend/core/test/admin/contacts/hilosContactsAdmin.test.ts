@@ -5,6 +5,7 @@ import {
   createHilosContactsAdmin,
   groupAdminContacts,
   HILOS_ADMIN_CONTACT_BLOCKS_LIST,
+  HILOS_ADMIN_CONTACT_TYPES_KEY,
   HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY,
   HILOS_ADMIN_CONTACTS_LIST,
 } from '../../../src/admin/contacts/index.js'
@@ -219,7 +220,7 @@ describe('groupAdminContacts', () => {
 })
 
 describe('createHilosContactsAdmin', () => {
-  it('stays loading on inactive pages and tracks live updates to blocks, contacts, and introLine', () => {
+  it('stays loading on inactive pages and tracks live updates to blocks, contacts, introLine, and contactTypes', () => {
     const scopes = new ScopeManager()
     const actions = {} as ActionLifecycle
     const admin = createHilosContactsAdmin({ scopes, actions })
@@ -228,6 +229,7 @@ describe('createHilosContactsAdmin', () => {
       loading: true,
       introLine: '',
       blocks: [],
+      contactTypes: [],
     })
 
     // Opening another page that also carries `introLine` must not leak into admin Contacts.
@@ -239,6 +241,7 @@ describe('createHilosContactsAdmin', () => {
       loading: true,
       introLine: '',
       blocks: [],
+      contactTypes: [],
     })
 
     // Opening admin Contacts stays loading until `introLine` arrives.
@@ -247,6 +250,7 @@ describe('createHilosContactsAdmin', () => {
       loading: true,
       introLine: '',
       blocks: [],
+      contactTypes: [],
     })
 
     const general = blockFields({
@@ -273,9 +277,30 @@ describe('createHilosContactsAdmin', () => {
       position: 1,
       visible: false,
     })
+    const contactTypes = [
+      {
+        key: 'email',
+        label: 'Email',
+        icon: 'bi-envelope',
+        hint: 'Email address, e.g. support@example.com',
+      },
+      {
+        key: 'github',
+        label: 'GitHub',
+        icon: 'bi-github',
+        hint: 'Owner, owner/repo, or github.com link, e.g. octocat or owner/repo',
+      },
+    ]
 
     ingest(page, {
-      data: { [HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY]: 'Reach out directly.' },
+      data: {
+        [HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY]: 'Reach out directly.',
+        [HILOS_ADMIN_CONTACT_TYPES_KEY]: [
+          ...contactTypes,
+          { key: 'broken', label: 123 },
+          null,
+        ],
+      },
       lists: {
         [HILOS_ADMIN_CONTACT_BLOCKS_LIST]: {
           items: [
@@ -291,6 +316,7 @@ describe('createHilosContactsAdmin', () => {
 
     expect(admin.get().loading).toBe(false)
     expect(admin.get().introLine).toBe('Reach out directly.')
+    expect(admin.get().contactTypes).toEqual(contactTypes)
     expect(admin.get().blocks.map((block) => block.title)).toEqual([
       'General',
       'Empty block',
@@ -315,6 +341,7 @@ describe('createHilosContactsAdmin', () => {
       },
     })
     expect(admin.get().introLine).toBe('')
+    expect(admin.get().contactTypes).toEqual(contactTypes)
     expect(admin.get().blocks.map((block) => block.title)).toEqual([
       'Promoted block',
       'General',
@@ -342,6 +369,7 @@ describe('createHilosContactsAdmin', () => {
       loading: false,
       introLine: '',
       blocks: [],
+      contactTypes,
     })
 
     // Switching away to another page resets to loading.
@@ -350,6 +378,7 @@ describe('createHilosContactsAdmin', () => {
       loading: true,
       introLine: '',
       blocks: [],
+      contactTypes: [],
     })
   })
 
@@ -406,6 +435,7 @@ describe('createHilosContactsAdmin', () => {
         loading: false,
         introLine: data[HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY],
         blocks: groupAdminContacts(blocks, contacts),
+        contactTypes: data[HILOS_ADMIN_CONTACT_TYPES_KEY],
       }
     }
 

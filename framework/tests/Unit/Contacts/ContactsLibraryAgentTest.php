@@ -9,6 +9,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
+use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
@@ -17,6 +18,10 @@ use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\Config\AgentCommandConfigKey;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
+use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalData;
 use Hilos\Core\Topology\AgentCommandRouteRegistry;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -56,14 +61,29 @@ final class ContactsLibraryAgentTest extends TestCase
         self::assertSame([], ContactsLibraryAgent::READS_RT);
     }
 
-    public function testAgentDeclaresBlockAddSignalAndNoDirectClientActions(): void
+    public function testAgentDeclaresWriteSignalsAndExposesNoDirectClientActions(): void
     {
-        self::assertSame(
-            [HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class],
-            ContactsLibraryAgent::AGENT_SIGNALS,
-        );
+        self::assertSame([
+            HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
+            HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
+        ], ContactsLibraryAgent::AGENT_SIGNALS);
         self::assertSame([], ContactsLibraryAgent::AGENT_ACTIONS);
         self::assertSame([], ContactsLibraryAgent::AUTH_ACTIONS);
+    }
+
+    public function testOnSignalAgentRefusesWrongPayloadAndUnknownSignalName(): void
+    {
+        $agent = new ContactsLibraryAgent();
+
+        try {
+            $agent->onSignalAgent(new AgentSignalData(new SignalData([])), 'sender', HilosSignalConstants::CONTACTS_CONTACT_ADD);
+            self::fail('Expected InvalidAgentSignalPayloadException for wrong inner DTO.');
+        } catch (InvalidAgentSignalPayloadException) {
+            self::assertTrue(true);
+        }
+
+        $this->expectException(AgentUnknownSignalException::class);
+        $agent->onSignalAgent(new AgentSignalData(new SignalData([])), 'sender', 'contacts_unknown_signal');
     }
 
     public function testAgentDeclaresContactsTestCommandsWithDtoAndIdentifierAddressContracts(): void
