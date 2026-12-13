@@ -5,24 +5,28 @@ declare(strict_types=1);
 namespace Hilos\LLM\Local\Chat;
 
 use Hilos\API\AsyncHttpClient;
-use Hilos\API\Exception\AsyncHttpException;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Daemon\TickDrivenIo;
+use Hilos\Core\Daemon\TickDrivenIoRegistry;
+use Hilos\LLM\Chat\AsyncChatRequest;
+use Hilos\LLM\Chat\ChatCallLog;
 use Hilos\LLM\Constants\LLMApiConstants;
+use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithDeadlineInterface;
 use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
-use Hilos\LLM\DTO\ChatGenerateResult;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMClientBusyException;
 use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Exception\LLMMessageContentMissingException;
 use Hilos\LLM\Exception\LLMPayloadEncodeException;
-use Hilos\LLM\Exception\LLMRequestException;
 use Hilos\LLM\Exception\LLMResponseException;
-use Hilos\LLM\Exception\LLMResultUnavailableException;
-use Hilos\Socket\SocketException;
+use Hilos\LLM\Routing\LlmProfileCatalogConstants;
+use Hilos\LLM\Routing\LlmProvider;
 
 /**
  * AsyncOllamaChatProvider - Non-blocking local chat provider via Ollama API.
@@ -33,8 +37,17 @@ use Hilos\Socket\SocketException;
  * A base URL with the https scheme is reached over TLS: a local model may stand behind a TLS
  * proxy, and the test stand's model is exactly that case (HIL-925).
  */
-class AsyncOllamaChatProvider implements AsyncChatLLMWithUsageInterface
+class AsyncOllamaChatProvider implements
+    AsyncChatLLMWithUsageInterface,
+    AsyncChatLLMWithCallContextInterface,
+    AsyncChatLLMWithDeadlineInterface,
+    TickDrivenIo
 {
+    use AsyncChatRequest;
+
+    private const string SERVICE_NAME = 'Ollama';
+    private const string REQUEST_FAILED = 'Ollama generation request failed';
+    private const string RESULT_UNAVAILABLE = 'No Ollama generation result is available';
     private const string ENDPOINT = '/api/generate';
 
     /** Scheme of a base URL the model is reached at over TLS. */
@@ -46,9 +59,6 @@ class AsyncOllamaChatProvider implements AsyncChatLLMWithUsageInterface
     /** Port of a TLS base URL that names none. */
     private const int DEFAULT_TLS_PORT = 443;
 
-    /** @var AsyncHttpClient Async HTTP client for Ollama API */
-    private AsyncHttpClient $httpClient;
-
     /** @var ?string Default model name */
     private ?string $defaultModel;
 
@@ -57,12 +67,18 @@ class AsyncOllamaChatProvider implements AsyncChatLLMWithUsageInterface
      *
      * @param string $baseUrl Base URL (e.g. http://127.0.0.1:11434)
      * @param ?string $defaultModel Default model name (optional)
+     * @param string $profileKey Resolved journal profile key
      */
-    public function __construct(string $baseUrl, ?string $defaultModel = null)
-    {
+    public function __construct(
+        string $baseUrl,
+        ?string $defaultModel = null,
+        string $profileKey = LlmProfileCatalogConstants::DEFAULT_PROFILE,
+    ) {
         [$host, $port, $path, $useTls] = $this->parseUrl($baseUrl);
         $this->httpClient = new AsyncHttpClient($host, $port, $path, useTls: $useTls);
         $this->defaultModel = $defaultModel;
+        $this->callLog = new ChatCallLog($profileKey, LlmProvider::LOCAL);
+        TickDrivenIoRegistry::track($this);
     }
 
     /**
@@ -92,9 +108,10 @@ class AsyncOllamaChatProvider implements AsyncChatLLMWithUsageInterface
      *
      * @param list<Message|array{role: string, content: string}> $messages Chat messages
      * @param ChatGenerateOptions $options Generation options (model, temperature, etc.)
+     * @param ?ChatCallContext $context Initiator and journal routing for this call only
      * @throws LLMException When request setup or start fails
      */
-    public function startGenerate(array $messages, ChatGenerateOptions $options): void
+    public function startGenerate(array $messages, ChatGenerateOptions $options, ?ChatCallContext $context = null): void
     {
         if ($this->httpClient->isBusy()) {
             throw new LLMClientBusyException();
@@ -155,104 +172,25 @@ class AsyncOllamaChatProvider implements AsyncChatLLMWithUsageInterface
             [HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON],
         );
 
-        $currentTimeMs = microtime(true) * TimeConstants::MS_PER_SECOND;
-
-        try {
-            $this->httpClient->startNewRequest($currentTimeMs);
-        } catch (AsyncHttpException|SocketException $e) {
-            throw new LLMRequestException('Failed to start Ollama generation request', $e);
-        }
+        $this->startRequest(microtime(true) * TimeConstants::MS_PER_SECOND, $model, $context);
     }
 
-    /**
-     * Advances async HTTP client state. Call in event loop.
-     *
-     * @param float $currentTimeMs Current time in milliseconds
-     * @throws LLMException When the active request fails
-     */
-    public function tick(float $currentTimeMs): void
+    /** @param string $body Complete Ollama response */
+    private function processResponse(string $body): void
     {
-        try {
-            $this->httpClient->tick($currentTimeMs);
-        } catch (AsyncHttpException|SocketException $e) {
-            throw new LLMRequestException('Ollama generation request failed', $e);
-        }
-    }
-
-    /**
-     * Checks if generation result is ready.
-     *
-     * @return bool True if result available
-     */
-    public function hasResult(): bool
-    {
-        return $this->httpClient->hasResult();
-    }
-
-    /**
-     * Consume the ready response and return its text.
-     *
-     * @return string Response text
-     * @throws LLMResultUnavailableException When no response is ready
-     * @throws LLMResponseException When the response body is empty or has no valid response text
-     */
-    public function consumeResult(): string
-    {
-        return $this->consumeResultWithUsage()->text;
-    }
-
-    /**
-     * Consume the ready response from the buffer shared with consumeResult().
-     *
-     * @return ChatGenerateResult Response text and available token counts
-     * @throws LLMResultUnavailableException When no response is ready
-     * @throws LLMResponseException When the response body is empty or has no valid response text
-     */
-    public function consumeResultWithUsage(): ChatGenerateResult
-    {
-        try {
-            $body = $this->httpClient->consumeResult()->body;
-        } catch (AsyncHttpException $e) {
-            throw new LLMResultUnavailableException('No Ollama generation result is available', previous: $e);
-        }
-
-        if ($body === '') {
-            throw new LLMResponseException('Ollama response body is empty');
-        }
-
         $decoded = json_decode($body, true);
-        if (!is_array($decoded) || !is_string($decoded[LLMApiConstants::KEY_RESPONSE] ?? null)) {
-            throw new LLMResponseException(
-                LLMApiConstants::LOG_OLLAMA_RESPONSE_INVALID . $this->truncateForLog($body),
-            );
-        }
+        $text = $decoded[LLMApiConstants::KEY_RESPONSE] ?? null;
+        $response = match (true) {
+            is_string($text) => trim($text),
+            $body === '' => new LLMResponseException('Ollama response body is empty'),
+            default => new LLMResponseException(LLMApiConstants::LOG_OLLAMA_RESPONSE_INVALID . $this->truncateForLog($body)),
+        };
 
-        $inputTokens = $decoded[LLMApiConstants::KEY_PROMPT_EVAL_COUNT] ?? null;
-        $outputTokens = $decoded[LLMApiConstants::KEY_EVAL_COUNT] ?? null;
-
-        return new ChatGenerateResult(
-            trim($decoded[LLMApiConstants::KEY_RESPONSE]),
-            inputTokens: is_int($inputTokens) && $inputTokens >= 0 ? $inputTokens : null,
-            outputTokens: is_int($outputTokens) && $outputTokens >= 0 ? $outputTokens : null,
+        $this->completeResponse(
+            $response,
+            $decoded[LLMApiConstants::KEY_PROMPT_EVAL_COUNT] ?? null,
+            $decoded[LLMApiConstants::KEY_EVAL_COUNT] ?? null,
         );
-    }
-
-    /**
-     * Checks if HTTP request is in progress.
-     *
-     * @return bool True if busy
-     */
-    public function isBusy(): bool
-    {
-        return $this->httpClient->isBusy();
-    }
-
-    /**
-     * Resets client state for new request.
-     */
-    public function reset(): void
-    {
-        $this->httpClient->reset();
     }
 
     /**

@@ -265,10 +265,8 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
      */
     protected function diagnostics(string $agentId, bool $errorStream = false): array
     {
-        self::assertNotNull($this->logFile);
-        $path = AgentLogStream::pathFor(dirname($this->logFile), $agentId, $errorStream);
         $entries = [];
-        foreach (is_file($path) ? file($path, FILE_IGNORE_NEW_LINES) : [] as $line) {
+        foreach ($this->agentLogLines($agentId, $errorStream) as $line) {
             $offset = strpos($line, 'Moderation check failure ');
             if ($offset !== false) {
                 if (!$errorStream) {
@@ -279,6 +277,19 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
         }
 
         return $entries;
+    }
+
+    /**
+     * @param string $agentId Moderator whose real stream is read
+     * @param bool $errorStream Whether to read its error twin
+     * @return list<string> Lines of the selected stream
+     */
+    protected function agentLogLines(string $agentId, bool $errorStream): array
+    {
+        self::assertNotNull($this->logFile);
+        $path = AgentLogStream::pathFor(dirname($this->logFile), $agentId, $errorStream);
+
+        return is_file($path) ? file($path, FILE_IGNORE_NEW_LINES) : [];
     }
 
     /** @param bool $down Whether to execute the stub's drop statement instead of its create statement */
@@ -322,6 +333,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
 {
     private const string ACCEPT_KEY = 'accept-moderation';
     private const int USER_ID = 1625;
+    private const int NEXT_USER_ID = 1626;
     private const string PERSON_NAME = 'Person 1625';
     private const string NAME = 'Anna Nowak';
     private const string UPLOAD_ID = 'photo-1625';
@@ -520,6 +532,8 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         $this->tick();
         self::assertSame([], $this->agent->clients);
         $this->assertVerdict($refused, false, ModerationReason::SERVICE_UNAVAILABLE);
+        self::assertCount(0, $this->llmCallLines());
+        self::assertCount(0, $this->llmCallLines(errorStream: true));
         $entries = $this->diagnostics($this->agent->getId(), true);
         self::assertCount(1, $entries);
         self::assertSame('check_unavailable', $entries[0]['outcome']);
@@ -596,6 +610,12 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             $check = $this->openResidentCheck($role, self::PERSON_NAME, $dictation);
             self::assertResidentRequest($role, self::PERSON_NAME, 'claude', 'messages', $model, self::CLAUDE_KEY);
             $this->assertVerdict($check, $allow, $reason);
+            $outcome = match (true) {
+                $status !== null => 'http_error',
+                isset($dictation['stopReason']) => 'invalid_response',
+                default => 'ok',
+            };
+            $this->assertResidentLlmCalls($role, LlmProvider::CLAUDE, $model, self::CLAUDE_KEY, $outcome, [$check->userId]);
 
             if ($status !== null || isset($dictation['stopReason'])) {
                 $entries = $this->diagnostics($this->agent->getId(), true);
@@ -647,7 +667,9 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         ];
         foreach ($providers as [$provider, $destination, $credential]) {
             $case = [$provider, $destination, $credential];
-            yield "{$provider->value} text allowed" => [...$case, $text, ['response' => self::ALLOWED], true, ModerationReason::OK];
+            yield "{$provider->value} text allowed" => [
+                ...$case, $text, ['response' => self::ALLOWED, 'inputTokens' => 12, 'outputTokens' => 5], true, ModerationReason::OK,
+            ];
             yield "{$provider->value} text denied" => [...$case, $text, ['response' => '{"allow":false,"reason":"spam"}'], false, 'spam'];
             yield "{$provider->value} image allowed" => [...$case, $image, ['response' => self::ALLOWED], true, ModerationReason::OK];
             yield "{$provider->value} image denied" => [...$case, $image, ['response' => '{"allow":false,"reason":"nudity"}'], false, 'nudity'];
@@ -694,6 +716,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         $residentKey = $isImage ? self::PERSON_NAME : self::NAME;
         self::forgetResidentKey($residentKey);
         try {
+            Logger::setWriteLevel(LogLevel::Error);
             foreach ($environment as $name => $value) {
                 $previous[$name] = getenv($name);
                 putenv("{$name}={$value}");
@@ -702,6 +725,21 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             $check = $this->openResidentCheck($role, $residentKey, $dictation);
             self::assertResidentRequest($role, $residentKey, $destination, 'chat-completions', $model, $credential);
             $this->assertVerdict($check, $allow, $reason);
+            $outcome = isset($dictation['status']) ? 'http_error' : 'ok';
+            $userIds = [$check->userId];
+            if ($allow && !$isImage) {
+                $clientProperty = new ReflectionProperty(ModerationAgent::class, 'client');
+                $firstClient = $clientProperty->getValue($this->agent);
+                $this->close($check);
+                $nextCheck = $this->openResidentCheck($role, $residentKey, $dictation, $this->openNextPersonCheck($role));
+                self::assertTrue($firstClient === $clientProperty->getValue($this->agent), 'Both checks use the same client');
+                $this->assertVerdict($nextCheck, true, ModerationReason::OK);
+                self::assertResidentRequest($role, $residentKey, $destination, 'chat-completions', $model, $credential, attempts: 2);
+                $userIds[] = $nextCheck->userId;
+            }
+            $this->assertResidentLlmCalls(
+                $role, $provider, $model, $credential, $outcome, $userIds, $dictation['inputTokens'] ?? null, $dictation['outputTokens'] ?? null,
+            );
 
             if (isset($dictation['status'])) {
                 $entries = $this->diagnostics($this->agent->getId(), true);
@@ -1322,17 +1360,19 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
      * @param ModerationAgentIntegrationRole $role Kind to check through the resident
      * @param string $residentKey Correlation key the resident must find in the request
      * @param array<string, string|int> $dictation Answer or error for the check
+     * @param ?HilosModerationCheck $check Check already queued, when supplied
      * @return HilosModerationCheck Check after the agent has consumed the resident's reply
      */
     private function openResidentCheck(
         ModerationAgentIntegrationRole $role,
         string $residentKey,
         array $dictation,
+        ?HilosModerationCheck $check = null,
     ): HilosModerationCheck {
         $route = isset($dictation['status']) ? '/test/error' : '/test/answer';
         self::assertSame(['ok' => true], self::residentRequest(HttpConstants::METHOD_POST, $route, ['key' => $residentKey] + $dictation));
         $this->agent->useResident = true;
-        $check = $this->openCheck($role);
+        $check ??= $this->openCheck($role);
         $this->tick(); // Start the check and open the socket.
         $this->tick(); // Connect.
         $this->tick(); // Complete TLS.
@@ -1349,6 +1389,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
      * @param string $protocol Expected wire protocol
      * @param string $model Model saved for the role
      * @param string $credential Expected API key, compared by fingerprint
+     * @param int $attempts Expected number of requests
      */
     private static function assertResidentRequest(
         ModerationAgentIntegrationRole $role,
@@ -1357,16 +1398,84 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         string $protocol,
         string $model,
         string $credential,
+        int $attempts = 1,
     ): void {
-        self::assertSame([[
-            'ordinal' => 1,
+        $expected = [
             'key' => $residentKey,
             'destination' => $destination,
             'protocol' => $protocol,
             'model' => $model,
             'credential' => substr(hash('sha256', $credential), 0, 8),
             'imageHashes' => $role->kind === ModerationAgentIntegrationKinds::PICTURE ? [self::expectedJpegHash()] : [],
-        ]], self::residentRequest(HttpConstants::METHOD_GET, '/test/requests?key=' . rawurlencode($residentKey)));
+        ];
+        $requests = self::residentRequest(HttpConstants::METHOD_GET, '/test/requests?key=' . rawurlencode($residentKey));
+        self::assertCount($attempts, $requests);
+        foreach (range(1, $attempts) as $ordinal) {
+            self::assertSame(['ordinal' => $ordinal] + $expected, $requests[$ordinal - 1]);
+        }
+    }
+
+    /**
+     * @param bool $errorStream Whether to read the error twin
+     * @return list<string> Stamped LLM records in the selected moderator stream
+     */
+    private function llmCallLines(bool $errorStream = false): array
+    {
+        return array_values(array_filter(
+            $this->agentLogLines($this->agent->getId(), $errorStream),
+            static fn (string $line): bool => str_contains($line, 'LLM call '),
+        ));
+    }
+
+    /**
+     * @param ModerationAgentIntegrationRole $role Profile of each attempt
+     * @param LlmProvider $provider Provider the resident observed
+     * @param string $model Model the resident observed
+     * @param string $credential Configured credential, which must be absent from the log
+     * @param string $outcome Expected terminal result
+     * @param list<int> $userIds Initiators in request order
+     * @param ?int $inputTokens Expected input count
+     * @param ?int $outputTokens Expected output count
+     */
+    private function assertResidentLlmCalls(
+        ModerationAgentIntegrationRole $role,
+        LlmProvider $provider,
+        string $model,
+        string $credential,
+        string $outcome,
+        array $userIds,
+        ?int $inputTokens = null,
+        ?int $outputTokens = null,
+    ): void {
+        self::assertCount(0, $this->llmCallLines(errorStream: true));
+        $lines = $this->llmCallLines();
+        self::assertCount(count($userIds), $lines);
+        foreach ($userIds as $index => $userId) {
+            $line = $lines[$index];
+            self::assertFalse(str_contains($line, $credential), 'The LLM call line contains the configured credential');
+            self::assertSame(1, preg_match('/^\[[^\]]+\] \[INFO\] LLM call (\{.*\})$/', $line, $match));
+            self::assertSame([
+                'profile' => $role->profileKey,
+                'provider' => $provider->value,
+                'model' => $model,
+                'initiator' => "user:{$userId}",
+                'outcome' => $outcome,
+                'inputTokens' => $inputTokens,
+                'outputTokens' => $outputTokens,
+            ], json_decode($match[1], true, flags: JSON_THROW_ON_ERROR));
+        }
+    }
+
+    /** Queues the same text check for a second confirmed person on the same moderation profile. */
+    private function openNextPersonCheck(ModerationAgentIntegrationRole $role): HilosModerationCheck
+    {
+        $acceptKey = self::ACCEPT_KEY . '-next';
+        Database::sqlRun('INSERT INTO `hilos_user` (`id`, `name`) VALUES (?, ?)', [self::NEXT_USER_ID, 'Next person']);
+        $runtime = Hilos::$rt;
+        self::assertInstanceOf(ModerationAgentIntegrationRtContext::class, $runtime);
+        $runtime->connect($acceptKey, self::NEXT_USER_ID);
+
+        return $this->open($role->kind, text: self::NAME, acceptKey: $acceptKey, userId: self::NEXT_USER_ID);
     }
 
     /**
@@ -1395,14 +1504,17 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
      * @param ?UploadSnapshotCollection $uploadSnapshots Original complete group
      * @param ?string $uploadHoldId Shared first stage token
      * @param ?int $deadlineAt Original fixed deadline
+     * @param string $acceptKey Initiator's confirmed connection
+     * @param int $userId Initiator's internal ID
      * @return HilosModerationCheck Admitted attempt under the initiator's claim
      */
     private function open(string $kind, ?string $text = null, ?string $clientUploadId = null,
         array $clientUploadIds = [], bool $imageCopy = false, ?UploadSnapshotCollection $uploadSnapshots = null,
-        ?string $uploadHoldId = null, ?int $deadlineAt = null): HilosModerationCheck
+        ?string $uploadHoldId = null, ?int $deadlineAt = null,
+        string $acceptKey = self::ACCEPT_KEY, int $userId = self::USER_ID): HilosModerationCheck
     {
         $check = $this->as(HilosAgentType::HILOS_USERS_LIBRARY, static fn (): HilosModerationCheck =>
-            Hilos::$rt->hilosModerationChecks->actions->open(self::ACCEPT_KEY, self::USER_ID, $kind,
+            Hilos::$rt->hilosModerationChecks->actions->open($acceptKey, $userId, $kind,
                 text: $text, clientUploadId: $clientUploadId, clientUploadIds: $clientUploadIds, imageCopy: $imageCopy,
                 uploadSnapshots: $uploadSnapshots, uploadHoldId: $uploadHoldId, deadlineAt: $deadlineAt));
         $sync = new RtSyncCreatedSignalData(StateHilosModerationCheck::RT_COLLECTION, $check->getId(), $check->toArray());
@@ -1519,7 +1631,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     private function assertVerdict(HilosModerationCheck $check, bool $allow, string $reason): void
     {
         self::assertEquals(
-            [new ModerationVerdictSignalData(self::ACCEPT_KEY, $check->kind, $check->requestId, $allow, $reason)],
+            [new ModerationVerdictSignalData($check->acceptKey, $check->kind, $check->requestId, $allow, $reason)],
             $this->verdicts,
         );
         $this->verdicts = [];

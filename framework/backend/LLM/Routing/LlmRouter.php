@@ -147,7 +147,7 @@ class LlmRouter
     }
 
     /**
-     * Builds (or reuses) an async chat client for a resolved profile.
+     * Builds a chat client whose calls are journaled under the resolved profile and provider.
      *
      * @param string $profileKey Profile key, e.g. 'default'
      * @return AsyncChatLLMInterface Async chat client configured for the profile

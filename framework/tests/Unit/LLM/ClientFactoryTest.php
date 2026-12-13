@@ -24,6 +24,7 @@ final class ClientFactoryTest extends TestCase
 {
     public function testAnExternalProfileWithNoApiKeyIsRefused(): void
     {
+        $this->expectOutputString('');
         $this->expectException(LLMConfigurationException::class);
         ClientFactory::createChatClientForProfile($this->profile(LlmProvider::EXTERNAL, null));
     }

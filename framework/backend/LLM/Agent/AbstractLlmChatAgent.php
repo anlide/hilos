@@ -13,6 +13,10 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\LLM\ClientFactory;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
+use Hilos\LLM\DTO\ChatCallContext;
+use Hilos\LLM\DTO\ChatGenerateOptions;
+use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Routing\LlmProfile;
@@ -130,6 +134,24 @@ abstract class AbstractLlmChatAgent extends AbstractAgent
 
         $this->chatClient = $candidateClient;
         $this->profile = $candidateProfile;
+    }
+
+    /**
+     * Starts a request under the running agent's ID.
+     *
+     * @param list<Message> $messages Chat messages
+     * @param ChatGenerateOptions $options Options for this attempt
+     * @throws LLMException When the client cannot start the request
+     */
+    protected function startChatGeneration(array $messages, ChatGenerateOptions $options): void
+    {
+        if ($this->chatClient instanceof AsyncChatLLMWithCallContextInterface) {
+            $this->chatClient->startGenerate($messages, $options, ChatCallContext::forAgent($this->getId()));
+
+            return;
+        }
+
+        $this->chatClient->startGenerate($messages, $options);
     }
 
     /**

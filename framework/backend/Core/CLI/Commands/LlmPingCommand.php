@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\CLI\Commands;
 
+use ErrorException;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
@@ -12,6 +13,10 @@ use Hilos\Constants\TimeConstants;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\LLM\ClientFactory;
+use Hilos\LLM\Contract\AsyncChatLLMInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithDeadlineInterface;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -21,6 +26,9 @@ use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
 use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
+use Hilos\Log\AgentLogStream;
+use Hilos\Log\DaemonLogAddress;
+use Hilos\Utils\Logger;
 
 /**
  * LlmPingCommand - resolve an LLM profile and optionally probe its endpoint.
@@ -51,6 +59,9 @@ class LlmPingCommand implements CommandInterface
 
     /** @var string Option flag: also send one minimal chat request */
     private const string OPTION_PROBE = 'probe';
+
+    /** Agent stream used for probes run in the CLI process. */
+    private const string PROBE_LOG_AGENT_ID = 'llm-ping';
 
     /**
      * Returns command name for CLI routing.
@@ -330,30 +341,78 @@ HELP;
         echo "\n";
 
         try {
-            $client->startGenerate([new Message(Message::ROLE_USER, 'ping')], $generateOptions);
-
-            $startedAt = microtime(true);
-            while (!$client->hasResult()) {
-                if ((microtime(true) - $startedAt) > $profile->timeoutSec) {
-                    echo "probe: timeout after {$profile->timeoutSec}s\n";
-                    return ExitCode::TIMEOUT;
-                }
-
-                $client->tick(microtime(true) * TimeConstants::MS_PER_SECOND);
-                usleep(CommandConstants::POLL_INTERVAL_US);
+            $messages = [new Message(Message::ROLE_USER, 'ping')];
+            if ($client instanceof AsyncChatLLMWithCallContextInterface) {
+                $client->startGenerate($messages, $generateOptions, ChatCallContext::forCliPing(self::writeProbeCallLine(...)));
+            } else {
+                $client->startGenerate($messages, $generateOptions);
             }
 
-            $reply = $client->consumeResult();
-            $elapsedMs = (int) round((microtime(true) - $startedAt) * TimeConstants::MS_PER_SECOND);
-
-            echo "probe: ok, {$elapsedMs} ms\n";
-            echo 'reply: ' . $this->snippet($reply) . "\n";
-
-            return ExitCode::SUCCESS;
+            return $this->pollProbe($client, microtime(true), $profile->timeoutSec);
         } catch (LLMException $e) {
             echo "probe: error, {$e->getMessage()}\n";
             return ExitCode::ERROR;
+        } finally {
+            $client->reset();
         }
+    }
+
+    /**
+     * @param AsyncChatLLMInterface $client Client that started the probe generation
+     * @param float $startedAt Start of the CLI polling budget in seconds
+     * @param float $timeoutSec Maximum time allowed for polling
+     * @return int Exit code for a successful or timed out probe
+     * @throws LLMException When polling or consuming the response fails
+     */
+    private function pollProbe(AsyncChatLLMInterface $client, float $startedAt, float $timeoutSec): int
+    {
+        while (!$client->hasResult()) {
+            if ((microtime(true) - $startedAt) > $timeoutSec) {
+                if ($client instanceof AsyncChatLLMWithDeadlineInterface) {
+                    $client->timeout();
+                }
+                echo "probe: timeout after {$timeoutSec}s\n";
+                return ExitCode::TIMEOUT;
+            }
+
+            $client->tick(microtime(true) * TimeConstants::MS_PER_SECOND);
+            usleep(CommandConstants::POLL_INTERVAL_US);
+        }
+
+        $reply = $client->consumeResult();
+        $elapsedMs = (int) round((microtime(true) - $startedAt) * TimeConstants::MS_PER_SECOND);
+
+        echo "probe: ok, {$elapsedMs} ms\n";
+        echo 'reply: ' . $this->snippet($reply) . "\n";
+
+        return ExitCode::SUCCESS;
+    }
+
+    /**
+     * Appends to the node's ordinary probe stream, falling back to CLI output on a write failure.
+     *
+     * @param string $line Stamped and sanitized LLM attempt record
+     */
+    private static function writeProbeCallLine(string $line): void
+    {
+        $logFile = DaemonLogAddress::configured(EnvConstants::DAEMON_LOG_FILE);
+        if ($logFile !== null) {
+            // Handle an append warning here before the CLI can print its diagnostic.
+            set_error_handler(static function (): never {
+                throw new ErrorException('Cannot write the probe log');
+            }, E_WARNING);
+            try {
+                AgentLogStream::append(dirname($logFile), self::PROBE_LOG_AGENT_ID, Logger::LEVEL_INFO, $line, false);
+
+                return;
+            } catch (ErrorException) {
+                // The probe result still goes to the CLI.
+            } finally {
+                restore_error_handler();
+            }
+        }
+
+        echo $line . "\n";
     }
 
     /**

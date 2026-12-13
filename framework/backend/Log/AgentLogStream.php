@@ -44,10 +44,19 @@ final class AgentLogStream
      */
     public static function streamName(string $agentId, bool $errorStream): string
     {
-        $safeAgentId = preg_replace(self::AGENT_ID_SANITIZE_PATTERN, self::AGENT_ID_SANITIZE_REPLACEMENT, $agentId);
         $extension = $errorStream ? LogStreamConstants::ERROR_STREAM_SUFFIX : LogStreamConstants::STREAM_SUFFIX;
 
-        return LogStreamConstants::AGENT_STREAM_PREFIX . $safeAgentId . $extension;
+        return LogStreamConstants::AGENT_STREAM_PREFIX . self::streamId($agentId) . $extension;
+    }
+
+    /**
+     * @internal Normalize the routing field before handing a line to the worker pipe.
+     * @param string $agentId Agent identifier
+     * @return string Identifier used in the ordinary agent stream name
+     */
+    public static function streamId(string $agentId): string
+    {
+        return preg_replace(self::AGENT_ID_SANITIZE_PATTERN, self::AGENT_ID_SANITIZE_REPLACEMENT, $agentId);
     }
 
     /**

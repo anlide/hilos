@@ -8,8 +8,10 @@ use Hilos\API\AsyncHttpClient;
 use Hilos\API\DTO\AsyncHttpResponse;
 use Hilos\API\Exception\AsyncHttpTlsHandshakeException;
 use Hilos\Constants\HttpConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\LLM\Constants\LLMApiConstants;
 use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\DTO\MessageImage;
@@ -17,7 +19,10 @@ use Hilos\LLM\Exception\LLMRequestException;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\Exception\LLMResultUnavailableException;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
+use Hilos\Tests\Fixtures\OllamaSocketPairHttpClient;
 use Hilos\Tests\Unit\AsyncHttpClientTest;
+use Hilos\LLM\Routing\LlmProfileCatalogConstants;
+use Hilos\LLM\Routing\LlmProvider;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -257,6 +262,88 @@ final class AsyncOllamaChatProviderTest extends TestCase
         $provider->consumeResultWithUsage();
     }
 
+    /** Completion is journaled before consumption, and a reused client takes fresh call metadata. */
+    public function testRecordsEachAttemptOnce(): void
+    {
+        $provider = new AsyncOllamaChatProvider('http://127.0.0.1', self::MODEL);
+        $transport = OllamaSocketPairHttpClient::attach($provider);
+        $messages = [[LLMApiConstants::KEY_ROLE => Message::ROLE_USER, LLMApiConstants::KEY_CONTENT => 'private prompt']];
+
+        ob_start();
+        try {
+            $provider->timeout();
+            $provider->reset();
+            self::assertSame('', ob_get_contents());
+
+            $provider->startGenerate($messages, new ChatGenerateOptions(), ChatCallContext::forUser(42));
+            $this->deliverResponse($provider, $transport, '{"response":" reply ","prompt_eval_count":12,"eval_count":4}');
+            self::assertStringContainsString('LLM call ', ob_get_contents());
+            self::assertSame('reply', $provider->consumeResult());
+            $provider->tick(OllamaSocketPairHttpClient::START_MS);
+
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $this->deliverResponse($provider, $transport, '{"prompt_eval_count":0,"error":"private response detail"}');
+            self::assertTrue($provider->hasResult());
+            try {
+                $provider->consumeResultWithUsage();
+                self::fail('An unusable response was accepted');
+            } catch (LLMResponseException) {
+                self::assertFalse($provider->hasResult());
+            }
+
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $provider->reset();
+            $provider->reset();
+            $provider->tick(OllamaSocketPairHttpClient::START_MS);
+            try {
+                $provider->consumeResult();
+                self::fail('A canceled response was available');
+            } catch (LLMResultUnavailableException) {
+                self::assertFalse($provider->hasResult());
+            }
+
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $provider->timeout();
+            $provider->reset();
+            $provider->timeout();
+            self::assertFalse($provider->isBusy());
+            self::assertFalse($provider->hasResult());
+        } finally {
+            $output = ob_get_clean();
+        }
+
+        self::assertStringNotContainsString('private', $output);
+        preg_match_all('/LLM call (.+)$/m', $output, $matches);
+        self::assertCount(4, $matches[1]);
+        [$success, $invalid, $canceled, $timeout] = array_map(
+            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            $matches[1],
+        );
+
+        self::assertSame([
+            'profile' => LlmProfileCatalogConstants::DEFAULT_PROFILE,
+            'provider' => LlmProvider::LOCAL->value,
+            'model' => self::MODEL,
+            'initiator' => 'user:42',
+            'outcome' => 'ok',
+            'inputTokens' => 12,
+            'outputTokens' => 4,
+        ], $success);
+
+        self::assertSame('app', $invalid['initiator']);
+        self::assertSame('invalid_response', $invalid['outcome']);
+        self::assertSame(0, $invalid['inputTokens']);
+        self::assertNull($invalid['outputTokens']);
+        self::assertSame('canceled', $canceled['outcome']);
+        self::assertSame('app', $canceled['initiator']);
+        self::assertNull($canceled['inputTokens']);
+        self::assertNull($canceled['outputTokens']);
+        self::assertSame('timeout', $timeout['outcome']);
+        self::assertSame('app', $timeout['initiator']);
+        self::assertNull($timeout['inputTokens']);
+        self::assertNull($timeout['outputTokens']);
+    }
+
     /**
      * @param ?string $body Completed response body, or null when no response is ready
      * @param class-string $exceptionClass Expected exception class
@@ -273,6 +360,22 @@ final class AsyncOllamaChatProviderTest extends TestCase
         $this->expectException($exceptionClass);
         $this->expectExceptionMessage($message);
         $provider->consumeResultWithUsage();
+    }
+
+    /**
+     * @param AsyncOllamaChatProvider $provider Client to advance through connect, send and receive
+     * @param OllamaSocketPairHttpClient $transport Peer sending the response
+     * @param string $body Complete response body
+     */
+    private function deliverResponse(
+        AsyncOllamaChatProvider $provider,
+        OllamaSocketPairHttpClient $transport,
+        string $body,
+    ): void {
+        $provider->tick(OllamaSocketPairHttpClient::START_MS);
+        $provider->tick(OllamaSocketPairHttpClient::START_MS);
+        $transport->reply($body);
+        $provider->tick(OllamaSocketPairHttpClient::START_MS);
     }
 
     /**

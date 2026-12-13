@@ -10,6 +10,7 @@ use Hilos\API\Exception\AsyncHttpTimeoutException;
 use Hilos\API\Exception\AsyncHttpTlsHandshakeException;
 use Hilos\Constants\HttpConstants;
 use Hilos\LLM\Constants\LLMApiConstants;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\DTO\MessageImage;
@@ -20,6 +21,8 @@ use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\Exception\LLMResultUnavailableException;
 use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
 use Hilos\Socket\Exception\SocketConnectException;
+use Hilos\LLM\Routing\LlmProfileCatalogConstants;
+use Hilos\LLM\Routing\LlmProvider;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -255,11 +258,13 @@ final class AsyncClaudeMessagesChatProviderTest extends TestCase
 
         self::assertFalse($provider->isBusy());
         self::assertTrue($provider->hasResult());
+        self::assertTrue($provider->isInFlight());
         $result = $provider->consumeResultWithUsage();
         self::assertSame('One two', $result->text);
         self::assertSame($inputTokens, $result->inputTokens);
         self::assertSame($outputTokens, $result->outputTokens);
         self::assertFalse($provider->hasResult());
+        self::assertFalse($provider->isInFlight());
         $this->expectException(LLMResultUnavailableException::class);
         $provider->consumeResult();
     }
@@ -275,6 +280,78 @@ final class AsyncClaudeMessagesChatProviderTest extends TestCase
         self::assertFalse($provider->hasResult());
         $this->expectException(LLMResultUnavailableException::class);
         $provider->consumeResultWithUsage();
+    }
+
+    /** Completion is journaled before consumption, and a reused client takes fresh call metadata. */
+    public function testRecordsEachAttemptOnce(): void
+    {
+        $provider = $this->createProvider();
+        $messages = [[LLMApiConstants::KEY_ROLE => Message::ROLE_USER, LLMApiConstants::KEY_CONTENT => 'private prompt']];
+
+        ob_start();
+        try {
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $this->advanceToReceive($provider);
+            $this->sendResponse($provider, '{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":" reply "}]'
+                . ',"usage":{"input_tokens":12,"output_tokens":4}}');
+            self::assertStringContainsString('LLM call ', ob_get_contents());
+            self::assertSame('reply', $provider->consumeResult());
+            $provider->tick(CapturedClaudeHttpClient::START_MS);
+
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $this->advanceToReceive($provider);
+            $this->sendResponse(
+                $provider,
+                '{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":0},"error":"private response detail"}',
+            );
+            self::assertTrue($provider->hasResult());
+            try {
+                $provider->consumeResultWithUsage();
+                self::fail('An unusable response was accepted');
+            } catch (LLMResponseException) {
+                self::assertFalse($provider->hasResult());
+            }
+
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $provider->reset();
+            $provider->reset();
+            $provider->tick(CapturedClaudeHttpClient::START_MS);
+            try {
+                $provider->consumeResult();
+                self::fail('A canceled response was available');
+            } catch (LLMResultUnavailableException) {
+                self::assertFalse($provider->hasResult());
+            }
+        } finally {
+            $output = ob_get_clean();
+        }
+
+        self::assertStringNotContainsString('private', $output);
+        preg_match_all('/LLM call (.+)$/m', $output, $matches);
+        self::assertCount(3, $matches[1]);
+        [$success, $invalid, $canceled] = array_map(
+            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            $matches[1],
+        );
+
+        self::assertSame([
+            'profile' => LlmProfileCatalogConstants::DEFAULT_PROFILE,
+            'provider' => LlmProvider::CLAUDE->value,
+            'model' => self::MODEL,
+            'initiator' => 'app',
+            'outcome' => 'ok',
+            'inputTokens' => 12,
+            'outputTokens' => 4,
+        ], $success);
+
+        self::assertSame('app', $invalid['initiator']);
+        self::assertSame('invalid_response', $invalid['outcome']);
+        self::assertSame(0, $invalid['inputTokens']);
+        self::assertNull($invalid['outputTokens']);
+        self::assertSame('canceled', $canceled['outcome']);
+        self::assertSame('app', $canceled['initiator']);
+        self::assertNull($canceled['inputTokens']);
+        self::assertNull($canceled['outputTokens']);
     }
 
     /**
@@ -300,6 +377,7 @@ final class AsyncClaudeMessagesChatProviderTest extends TestCase
     /** A non-success status retains its cause without exposing the key or response body in the message. */
     public function testWrapsHttpStatusFailure(): void
     {
+        $this->expectOutputRegex('/LLM call .*"outcome":"http_error","inputTokens":null,"outputTokens":null\}\n$/');
         $provider = $this->createProvider();
         $this->startRequest($provider);
 
@@ -337,9 +415,15 @@ final class AsyncClaudeMessagesChatProviderTest extends TestCase
     public function testWrapsTimeoutAtConfiguredDeadline(): void
     {
         $provider = $this->createProvider();
-        $provider->startGenerate([new Message(Message::ROLE_USER, 'Hello')], new ChatGenerateOptions(timeoutSec: 0.25));
+        $lines = [];
+        $context = ChatCallContext::forCliPing(static function (string $line) use (&$lines): void {
+            $lines[] = $line;
+        });
+        $this->expectOutputString('');
+        $provider->startGenerate([new Message(Message::ROLE_USER, 'Hello')], new ChatGenerateOptions(timeoutSec: 0.25), $context);
 
         $provider->tick(CapturedClaudeHttpClient::START_MS + 249);
+        self::assertSame([], $lines);
         self::assertTrue($provider->isBusy());
         try {
             $provider->tick(CapturedClaudeHttpClient::START_MS + 250);
@@ -349,11 +433,18 @@ final class AsyncClaudeMessagesChatProviderTest extends TestCase
             self::assertFalse($provider->isBusy());
             self::assertFalse($provider->hasResult());
         }
+        $provider->reset();
+        self::assertCount(1, $lines);
+        self::assertMatchesRegularExpression(
+            '/^\[.+\] LLM call .*"initiator":"cli:llm:ping","outcome":"timeout","inputTokens":null,"outputTokens":null\}$/',
+            $lines[0],
+        );
     }
 
     /** A connection failure at start is exposed as a request failure. */
     public function testWrapsConnectionFailure(): void
     {
+        $this->expectOutputRegex('/LLM call .*"outcome":"transport_error","inputTokens":null,"outputTokens":null\}\n$/');
         $provider = $this->createProvider();
         $this->transport->connectionSucceeds = false;
 
@@ -369,6 +460,7 @@ final class AsyncClaudeMessagesChatProviderTest extends TestCase
     /** An in-flight request excludes a second start, and reset frees the client for reuse. */
     public function testCancelsInFlightRequestAndDiscardsUnreadResponse(): void
     {
+        $this->expectOutputRegex('/^[^\n]+LLM call .*"outcome":"canceled".*\n[^\n]+LLM call .*"outcome":"ok".*\n\z/');
         $provider = $this->createProvider();
         $messages = [new Message(Message::ROLE_USER, 'Hello')];
         $provider->startGenerate($messages, new ChatGenerateOptions());

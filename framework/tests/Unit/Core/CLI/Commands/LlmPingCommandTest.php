@@ -9,17 +9,16 @@ use Hilos\Constants\LLMConstants;
 use Hilos\Core\CLI\Commands\LlmPingCommand;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\LLM\DTO\ChatCallContext;
+use Hilos\LLM\DTO\ChatGenerateOptions;
+use Hilos\LLM\DTO\Message;
+use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
 use Hilos\LLM\Routing\LlmRouter;
+use Hilos\Tests\Fixtures\OllamaSocketPairHttpClient;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
-/**
- * Unit tests for the llm:ping CLI, covering only the non-network branches.
- *
- * The resolution and listing paths need no daemon and no endpoint: they read the
- * catalog and env and print. The --probe path is a live network round-trip and is
- * exercised by the acceptance run on a provisioned stand, not here (the convention from
- * {@see VerificationTestExpireCommandTest}).
- */
+/** Profile resolution and the probe's own deadline, driven without an external endpoint. */
 final class LlmPingCommandTest extends TestCase
 {
     private ?EnvAccessor $previousEnv = null;
@@ -110,6 +109,38 @@ final class LlmPingCommandTest extends TestCase
 
         self::assertSame(ExitCode::CONFIG_ERROR, $output['exit']);
         self::assertStringContainsString('Configuration error', $output['text']);
+    }
+
+    public function testProbePollingDeadlineJournalsOneTimeoutBeforeCleanup(): void
+    {
+        $provider = new AsyncOllamaChatProvider('http://127.0.0.1', 'probe-model');
+        OllamaSocketPairHttpClient::attach($provider);
+        $lines = [];
+        $context = ChatCallContext::forCliPing(static function (string $line) use (&$lines): void {
+            $lines[] = $line;
+        });
+        $options = new ChatGenerateOptions(timeoutSec: 1.0);
+        $provider->startGenerate([new Message(Message::ROLE_USER, 'ping')], $options, $context);
+        self::assertTrue($provider->isBusy());
+
+        $poll = new ReflectionMethod(LlmPingCommand::class, 'pollProbe');
+        $startedAt = microtime(true) - $options->timeoutSec * 2;
+        ob_start();
+        try {
+            $exit = $poll->invoke(new LlmPingCommand(), $provider, $startedAt, $options->timeoutSec);
+            self::assertFalse($provider->isBusy());
+        } finally {
+            $provider->reset();
+            $output = ob_get_clean();
+        }
+
+        self::assertSame(ExitCode::TIMEOUT, $exit);
+        self::assertSame("probe: timeout after 1s\n", $output);
+        self::assertCount(1, $lines);
+        self::assertMatchesRegularExpression(
+            '/LLM call .*"initiator":"cli:llm:ping","outcome":"timeout","inputTokens":null,"outputTokens":null\}$/',
+            $lines[0],
+        );
     }
 
     /**

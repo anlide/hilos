@@ -160,13 +160,14 @@ final class BotAgent extends AbstractLlmChatAgent
     }
 
     /**
-     * Marks this bot offline.
+     * Cancels active generation and marks this bot offline.
      *
      * @throws HilosException When runtime status cleanup fails
      * @throws LogicException When an internal invariant is violated
      */
     public function onStop(): void
     {
+        $this->chatClient->reset();
         Hilos::$rt->botAgentStatuses->actions->ensure($this->botId)->actions->markLeft();
     }
 
@@ -502,7 +503,7 @@ final class BotAgent extends AbstractLlmChatAgent
                 timeoutSec: $this->profile->timeoutSec,
                 maxTokens: self::MAX_RESPONSE_TOKENS,
             );
-            $this->chatClient->startGenerate($messages, $options);
+            $this->startChatGeneration($messages, $options);
             $this->generationInFlight = true;
         } catch (HilosException $e) {
             $this->logAgentError($e->getMessage());

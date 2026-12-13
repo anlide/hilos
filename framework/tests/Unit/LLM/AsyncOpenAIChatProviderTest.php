@@ -7,14 +7,19 @@ namespace Hilos\Tests\Unit\LLM;
 use Hilos\API\AsyncHttpClient;
 use Hilos\API\DTO\AsyncHttpResponse;
 use Hilos\Constants\HttpConstants;
+use Hilos\Constants\TimeConstants;
+use Hilos\LLM\ClientFactory;
 use Hilos\LLM\Constants\LLMApiConstants;
 use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\DTO\MessageImage;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\Exception\LLMResultUnavailableException;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
+use Hilos\LLM\Routing\LlmProfile;
+use Hilos\LLM\Routing\LlmProvider;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -204,6 +209,89 @@ final class AsyncOpenAIChatProviderTest extends TestCase
         $provider->consumeResultWithUsage();
     }
 
+    /** Completion is journaled before consumption, and a reused client takes fresh call metadata. */
+    public function testRecordsEachAttemptOnce(): void
+    {
+        $provider = ClientFactory::createChatClientForProfile(
+            new LlmProfile("chat\nprofile", LlmProvider::OPENAI, 'https://127.0.0.1', 'gpt-4o-mini', 'test-key', 5.0),
+        );
+        self::assertInstanceOf(AsyncOpenAIChatProvider::class, $provider);
+        $client = new CapturedOpenAIHttpClient('127.0.0.1', 443, useTls: true);
+        new ReflectionProperty(AsyncOpenAIChatProvider::class, 'httpClient')->setValue($provider, $client);
+        $messages = [[LLMApiConstants::KEY_ROLE => Message::ROLE_USER, LLMApiConstants::KEY_CONTENT => 'private prompt']];
+
+        ob_start();
+        try {
+            $provider->startGenerate($messages, new ChatGenerateOptions(model: "test-key model\nname"), ChatCallContext::forUser(42));
+            $this->sendResponse(
+                $provider,
+                $client,
+                '{"choices":[{"message":{"content":" reply "}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}',
+            );
+            fclose($client->peer);
+            self::assertStringContainsString('LLM call ', ob_get_contents());
+            self::assertSame('reply', $provider->consumeResult());
+            $provider->tick(microtime(true) * TimeConstants::MS_PER_SECOND);
+
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $this->sendResponse($provider, $client, '{"usage":{"prompt_tokens":0},"error":"private response detail"}');
+            fclose($client->peer);
+            self::assertTrue($provider->hasResult());
+            try {
+                $provider->consumeResultWithUsage();
+                self::fail('An unusable response was accepted');
+            } catch (LLMResponseException) {
+                self::assertFalse($provider->hasResult());
+            }
+
+            $provider->startGenerate($messages, new ChatGenerateOptions());
+            $provider->reset();
+            $provider->reset();
+            $provider->tick(microtime(true) * TimeConstants::MS_PER_SECOND);
+            try {
+                $provider->consumeResult();
+                self::fail('A canceled response was available');
+            } catch (LLMResultUnavailableException) {
+                self::assertFalse($provider->hasResult());
+            }
+        } finally {
+            $output = ob_get_clean();
+            if (is_resource($client->peer)) {
+                fclose($client->peer);
+            }
+        }
+
+        self::assertStringNotContainsString('private', $output);
+        preg_match_all('/LLM call (.+)$/m', $output, $matches);
+        self::assertCount(3, $matches[1]);
+        [$success, $invalid, $canceled] = array_map(
+            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            $matches[1],
+        );
+
+        self::assertStringNotContainsString('test-key', $output);
+        self::assertSame(3, substr_count($output, "\n"));
+        self::assertSame([
+            'profile' => "chat\nprofile",
+            'provider' => LlmProvider::OPENAI->value,
+            'model' => "[redacted] model\nname",
+            'initiator' => 'user:42',
+            'outcome' => 'ok',
+            'inputTokens' => 12,
+            'outputTokens' => 4,
+        ], $success);
+
+        self::assertSame('app', $invalid['initiator']);
+        self::assertSame('gpt-4o-mini', $invalid['model']);
+        self::assertSame('invalid_response', $invalid['outcome']);
+        self::assertSame(0, $invalid['inputTokens']);
+        self::assertNull($invalid['outputTokens']);
+        self::assertSame('canceled', $canceled['outcome']);
+        self::assertSame('app', $canceled['initiator']);
+        self::assertNull($canceled['inputTokens']);
+        self::assertNull($canceled['outputTokens']);
+    }
+
     /**
      * @param ?string $body Completed response body, or null when no response is ready
      * @param class-string $exceptionClass Expected exception class
@@ -234,6 +322,17 @@ final class AsyncOpenAIChatProviderTest extends TestCase
             new AsyncHttpResponse(HttpConstants::HTTP_OK, '', $body),
         );
         new ReflectionProperty(AsyncHttpClient::class, 'hasNewResult')->setValue($client, true);
+    }
+
+    private function sendResponse(AsyncOpenAIChatProvider $provider, CapturedOpenAIHttpClient $client, string $body): void
+    {
+        $this->captureJsonBody($provider, $client);
+        $status = HttpConstants::HTTP_OK;
+        $response = HttpConstants::HTTP_VERSION . ' ' . $status . ' ' . HttpConstants::HTTP_STATUS_TEXTS[$status]
+            . HttpConstants::HTTP_LINE_SEPARATOR . HttpConstants::HEADER_CONTENT_LENGTH . ': ' . strlen($body)
+            . HttpConstants::HTTP_DELIMITER . $body;
+        self::assertSame(strlen($response), fwrite($client->peer, $response));
+        $provider->tick(microtime(true) * TimeConstants::MS_PER_SECOND);
     }
 
     /**

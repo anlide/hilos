@@ -5,15 +5,19 @@ declare(strict_types=1);
 namespace Hilos\LLM\External\Chat;
 
 use Hilos\API\AsyncHttpClient;
-use Hilos\API\Exception\AsyncHttpException;
-use Hilos\API\Exception\AsyncHttpResultUnavailableException;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Daemon\TickDrivenIo;
+use Hilos\Core\Daemon\TickDrivenIoRegistry;
+use Hilos\LLM\Chat\AsyncChatRequest;
+use Hilos\LLM\Chat\ChatCallLog;
 use Hilos\LLM\Constants\LLMApiConstants;
+use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithDeadlineInterface;
 use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
-use Hilos\LLM\DTO\ChatGenerateResult;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMClientBusyException;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -21,13 +25,22 @@ use Hilos\LLM\Exception\LLMMessageContentMissingException;
 use Hilos\LLM\Exception\LLMPayloadEncodeException;
 use Hilos\LLM\Exception\LLMRequestException;
 use Hilos\LLM\Exception\LLMResponseException;
-use Hilos\LLM\Exception\LLMResultUnavailableException;
-use Hilos\Socket\SocketException;
+use Hilos\LLM\Routing\LlmProfileCatalogConstants;
+use Hilos\LLM\Routing\LlmProvider;
 use stdClass;
 
 /** Non-blocking Claude Messages client over HTTPS. */
-final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInterface
+final class AsyncClaudeMessagesChatProvider implements
+    AsyncChatLLMWithUsageInterface,
+    AsyncChatLLMWithCallContextInterface,
+    AsyncChatLLMWithDeadlineInterface,
+    TickDrivenIo
 {
+    use AsyncChatRequest;
+
+    private const string SERVICE_NAME = 'Claude Messages';
+    private const string REQUEST_FAILED = 'Claude Messages request failed';
+    private const string RESULT_UNAVAILABLE = 'No Claude Messages result is available';
     private const string VERSION_PATH = '/v1';
     private const string MESSAGES_PATH = '/messages';
     private const string HEADER_API_KEY = 'x-api-key';
@@ -51,8 +64,6 @@ final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInte
     private const string STOP_SEQUENCE = 'stop_sequence';
     private const string STOP_REFUSAL = 'refusal';
 
-    private AsyncHttpClient $httpClient;
-
     private readonly string $apiKey;
 
     private readonly string $authority;
@@ -61,10 +72,15 @@ final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInte
      * @param string $baseUrl HTTPS API base URL with an optional path prefix
      * @param ?string $apiKey Claude API key
      * @param ?string $defaultModel Model used when a request does not select one
+     * @param string $profileKey Resolved journal profile key
      * @throws LLMConfigurationException When the API key is missing or the base URL is invalid
      */
-    public function __construct(string $baseUrl, ?string $apiKey, private readonly ?string $defaultModel = null)
-    {
+    public function __construct(
+        string $baseUrl,
+        ?string $apiKey,
+        private readonly ?string $defaultModel = null,
+        string $profileKey = LlmProfileCatalogConstants::DEFAULT_PROFILE,
+    ) {
         if ($apiKey === null || $apiKey === '') {
             throw new LLMConfigurationException('An API key is required for Claude Messages');
         }
@@ -83,6 +99,8 @@ final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInte
         $this->authority = $port === self::DEFAULT_HTTPS_PORT ? $url['host'] : "{$url['host']}:{$port}";
         $this->apiKey = $apiKey;
         $this->httpClient = new AsyncHttpClient($url['host'], $port, $basePath . self::MESSAGES_PATH, useTls: true);
+        $this->callLog = new ChatCallLog($profileKey, LlmProvider::CLAUDE, $apiKey);
+        TickDrivenIoRegistry::track($this);
     }
 
     /**
@@ -90,13 +108,14 @@ final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInte
      *
      * @param list<Message|array{role: string, content: string}> $messages Chat messages
      * @param ChatGenerateOptions $options Model, timeout and output token limit
+     * @param ?ChatCallContext $context Initiator and journal routing for this call only
      * @throws LLMClientBusyException When generation is already in progress
      * @throws LLMConfigurationException When the effective model or token limit is invalid
      * @throws LLMMessageContentMissingException When an array message carries no content
      * @throws LLMPayloadEncodeException When the request cannot be encoded as JSON
      * @throws LLMRequestException When the HTTP request cannot start
      */
-    public function startGenerate(array $messages, ChatGenerateOptions $options): void
+    public function startGenerate(array $messages, ChatGenerateOptions $options, ?ChatCallContext $context = null): void
     {
         if ($this->httpClient->isBusy()) {
             throw new LLMClientBusyException();
@@ -168,58 +187,30 @@ final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInte
             ],
         );
 
-        try {
-            $this->httpClient->startNewRequest(microtime(true) * TimeConstants::MS_PER_SECOND);
-        } catch (AsyncHttpException|SocketException $e) {
-            throw new LLMRequestException('Failed to start Claude Messages request', $e);
-        }
+        $this->startRequest(microtime(true) * TimeConstants::MS_PER_SECOND, $model, $context);
     }
 
-    /**
-     * @param float $currentTimeMs Current time in milliseconds
-     * @throws LLMRequestException When the active HTTP request fails
-     */
-    public function tick(float $currentTimeMs): void
+    /** @param string $body Complete Claude Messages response */
+    private function processResponse(string $body): void
     {
-        try {
-            $this->httpClient->tick($currentTimeMs);
-        } catch (AsyncHttpException|SocketException $e) {
-            throw new LLMRequestException('Claude Messages request failed', $e);
-        }
-    }
-
-    /** @return bool Whether a response is ready to consume */
-    public function hasResult(): bool
-    {
-        return $this->httpClient->hasResult();
-    }
-
-    /**
-     * @return string Text from the consumed response
-     * @throws LLMResultUnavailableException When no response is ready
-     * @throws LLMResponseException When the response cannot supply completed text
-     */
-    public function consumeResult(): string
-    {
-        return $this->consumeResultWithUsage()->text;
-    }
-
-    /**
-     * Consumes the same response buffer as consumeResult().
-     *
-     * @return ChatGenerateResult Completed text and independently reported counts
-     * @throws LLMResultUnavailableException When no response is ready
-     * @throws LLMResponseException When the response cannot supply completed text
-     */
-    public function consumeResultWithUsage(): ChatGenerateResult
-    {
-        try {
-            $body = $this->httpClient->consumeResult()->body;
-        } catch (AsyncHttpResultUnavailableException $e) {
-            throw new LLMResultUnavailableException('No Claude Messages result is available', previous: $e);
-        }
-
         $response = json_decode($body);
+        try {
+            $text = $this->readResponseText($response);
+        } catch (LLMResponseException $e) {
+            $text = $e;
+        }
+
+        $usage = $response->{LLMApiConstants::KEY_USAGE} ?? null;
+        $this->completeResponse($text, $usage->{self::KEY_INPUT_TOKENS} ?? null, $usage->{self::KEY_OUTPUT_TOKENS} ?? null);
+    }
+
+    /**
+     * @param mixed $response Decoded provider response
+     * @return string Completed text
+     * @throws LLMResponseException When the response cannot supply completed text
+     */
+    private function readResponseText(mixed $response): string
+    {
         if (!$response instanceof stdClass || ($response->{LLMApiConstants::KEY_TYPE} ?? null) !== self::RESPONSE_TYPE_MESSAGE) {
             throw new LLMResponseException('Claude Messages response is not a readable message');
         }
@@ -257,23 +248,7 @@ final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInte
             throw new LLMResponseException('Claude Messages response has no text');
         }
 
-        $usage = $response->{LLMApiConstants::KEY_USAGE} ?? null;
-        $inputTokens = $this->readTokenCount($usage, self::KEY_INPUT_TOKENS);
-        $outputTokens = $this->readTokenCount($usage, self::KEY_OUTPUT_TOKENS);
-
-        return new ChatGenerateResult($text, $inputTokens, $outputTokens);
-    }
-
-    /** @return bool Whether an HTTP request is in progress */
-    public function isBusy(): bool
-    {
-        return $this->httpClient->isBusy();
-    }
-
-    /** Cancels the active request and discards any unread response. */
-    public function reset(): void
-    {
-        $this->httpClient->reset();
+        return $text;
     }
 
     /**
@@ -286,17 +261,5 @@ final class AsyncClaudeMessagesChatProvider implements AsyncChatLLMWithUsageInte
             LLMApiConstants::KEY_TYPE => LLMApiConstants::CONTENT_TYPE_TEXT,
             LLMApiConstants::KEY_TEXT => $text,
         ];
-    }
-
-    /**
-     * @param mixed $usage Decoded usage value, when present
-     * @param string $key Wire key for one token count
-     * @return ?int Zero or a positive count when reported as an integer
-     */
-    private function readTokenCount(mixed $usage, string $key): ?int
-    {
-        $count = $usage instanceof stdClass ? ($usage->{$key} ?? null) : null;
-
-        return is_int($count) && $count >= 0 ? $count : null;
     }
 }

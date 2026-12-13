@@ -28,6 +28,9 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\LLM\ClientFactory;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithDeadlineInterface;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\DTO\MessageImage;
@@ -376,7 +379,11 @@ class ModerationAgent extends AbstractHilosAgent
         try {
             if (TimeHelper::nowMs() >= $this->deadlineAt) {
                 $this->recordFailure(ModerationFailure::MODEL_FAILURE, $stage, null);
-                $client->reset();
+                if ($client instanceof AsyncChatLLMWithDeadlineInterface) {
+                    $client->timeout();
+                } else {
+                    $client->reset();
+                }
                 $this->answer(ModerationDecision::unavailable());
 
                 return;
@@ -472,11 +479,19 @@ class ModerationAgent extends AbstractHilosAgent
             }
             $client = $this->clientOf($profile);
             $stage = ModerationFailure::STAGE_START;
-            $client->startGenerate($messages, new ChatGenerateOptions(
+            $options = new ChatGenerateOptions(
                 model: $profile->model,
                 timeoutSec: min($profile->timeoutSec, ($this->deadlineAt - $now) / TimeConstants::MS_PER_SECOND),
                 maxTokens: $profile->provider === LlmProvider::LOCAL ? self::VERDICT_MAX_TOKENS : self::VERDICT_MAX_TOKENS_EXTERNAL,
-            ));
+            );
+            if ($client instanceof AsyncChatLLMWithCallContextInterface) {
+                $context = $check->userId > 0
+                    ? ChatCallContext::forUser($check->userId, $this->getId())
+                    : ChatCallContext::forAgent($this->getId());
+                $client->startGenerate($messages, $options, $context);
+            } else {
+                $client->startGenerate($messages, $options);
+            }
             $this->kind = $kind;
         } catch (ImageRenderException $e) {
             $this->logAgentWarning("Moderation check {$check->kind} cannot draw its image copy: {$e->getMessage()}");

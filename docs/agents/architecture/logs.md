@@ -784,6 +784,25 @@ in this order.
 | `normal` | `INFO` | `0 3 * * *` | 512 MiB | 30 days |
 | `investigation` | `DEBUG` | `0 */6 * * *` | 1 GiB | 90 days |
 
+An LLM provider attempt writes one terminal `INFO` row through the ordinary
+logger at every write threshold, including `WARNING` in Frugal. Viewer still
+applies its own level and text filters. The logger stamps the row and its
+message starts with `LLM call ` followed by one line of JSON. A configuration
+refusal before a provider attempt starts produces no call row.
+
+The JSON contains `profile`, `provider`, `model`, `initiator`, `outcome`,
+`inputTokens`, and `outputTokens`. The provider is one of `local`, `external`,
+`openai`, or `claude`, and the model is the one selected for the outgoing
+request after applying call options. The initiator is `user:<id>` for a
+confirmed request user, `agent:<id>` for background work, `cli:llm:ping` for a
+CLI probe, or `app` when no initiator is supplied. Outcomes are `ok`,
+`transport_error`, `http_error`, `timeout`, `invalid_response`, and `canceled`.
+Each token count is independently a nonnegative integer or `null` when
+unavailable. The call record bounds text values, escapes line breaks, and
+replaces matches to the credential already known to the client before handing
+the JSON to the logger. It excludes credentials, URLs, headers, prompts,
+response and error bodies, and exception text.
+
 Every mode names a fifth key the cards never mention:
 `logs.rotation.max_age_seconds`, held at zero throughout. A card names exactly
 two rotation axes, a schedule and a size, and an age axis left switched on from

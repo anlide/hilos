@@ -391,8 +391,7 @@ one line per actual call, including local calls and failed calls. It records
 the profile, provider, model, initiating person or absence of a person,
 outcome, and any available [input and output token counts](llm-routing.md#3-the-router-api--one-seam-above-clientfactory).
 A missing-key refusal has only the check failure diagnostic because it
-dispatched no call. The API key value is excluded from the call line
-(not in the code yet — HIL-2534).
+dispatched no call. The API key value is excluded from the call line.
 
 ## Models And Settings
 

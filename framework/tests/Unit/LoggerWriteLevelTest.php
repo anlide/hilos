@@ -13,7 +13,7 @@ use ReflectionClass;
 
 /**
  * Unit tests for the logger write level: which lines the threshold lets through and which
- * it drops, in both line shapes, and the one line that ignores it.
+ * it drops, in both line shapes, and the records that bypass it.
  */
 final class LoggerWriteLevelTest extends TestCase
 {
@@ -26,6 +26,7 @@ final class LoggerWriteLevelTest extends TestCase
             $property->setValue(null, null);
         }
 
+        Logger::setShowLogLevel(false);
         Logger::setWriteLevel(LogLevel::Info);
 
         parent::tearDown();
@@ -182,6 +183,41 @@ final class LoggerWriteLevelTest extends TestCase
         $this->assertNotFalse($content);
         $this->assertStringNotContainsString('ordinary', $content);
         $this->assertStringContainsString('Log write level set to ERROR (source: setting)', $content);
+    }
+
+    public function testLlmCallBypassesWarningAndErrorThresholds(): void
+    {
+        Logger::setShowLogLevel(true);
+        foreach ([LogLevel::Warning, LogLevel::Error] as $threshold) {
+            $logFile = $this->createTempLogFile();
+            $errorFile = $this->createTempLogFile();
+            Logger::setLogFile($logFile);
+            Logger::setErrorLogFile($errorFile);
+            Logger::setWriteLevel($threshold);
+
+            Logger::info('ordinary info');
+            Logger::logLlmCall('{"outcome":"ok"}');
+
+            $this->assertMatchesRegularExpression('/^\[[^\n]+\] \[INFO\] LLM call \{"outcome":"ok"\}\n\z/', file_get_contents($logFile));
+            $this->assertSame('', file_get_contents($errorFile));
+            unlink($logFile);
+            unlink($errorFile);
+        }
+    }
+
+    public function testLlmCallUsesTheKnownAgentsOrdinaryStream(): void
+    {
+        Logger::setWriteLevel(LogLevel::Error);
+
+        ob_start();
+        try {
+            Logger::logAgentInfo('chat-agent', 'ordinary info');
+            Logger::logLlmCall('{"outcome":"canceled"}', 'chat.agent');
+        } finally {
+            $output = ob_get_clean();
+        }
+
+        $this->assertMatchesRegularExpression('/^\[AGENT_LOG\]chat_agent\|INFO\|\[[^\n]+\] LLM call \{"outcome":"canceled"\}\n\z/', $output);
     }
 
     /**

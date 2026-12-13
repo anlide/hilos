@@ -56,11 +56,10 @@ final class ChatContextAnalyzerAgent extends AbstractLlmChatAgent
         return ChatLLMConstants::PROFILE_ANALYZER;
     }
 
-    /**
-     * Keeps shared chat context intact; the framework unregisters truth sources after this hook.
-     */
+    /** Cancels active generation and leaves the shared chat context available. */
     public function onStop(): void
     {
+        $this->chatClient->reset();
     }
 
     /**
@@ -183,7 +182,7 @@ PROMPT;
         );
 
         try {
-            $this->chatClient->startGenerate($messages, $options);
+            $this->startChatGeneration($messages, $options);
         } catch (LLMException $e) {
             $this->logAgentError($e->getMessage());
             $this->pendingSummarize = true;

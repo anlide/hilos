@@ -125,6 +125,66 @@ foreach ([
 PHP
 ```
 
+### Reconcile LLM calls in the Chat Logs Viewer
+
+From `demo/chat`, run `composer run test:e2e-build` and
+`composer run test:e2e-up` to serve the built frontend. Give the test daemon a
+synthetic `LLM_EXTERNAL_API_KEY` and the stand gateway's
+`/external-model/compatible/v1` base as `LLM_EXTERNAL_URL` using a temporary
+Compose environment override. Recreate the daemon to load those values.
+
+Sign in to Chat as a test user and grant that account admin access with
+`admin:grant <userId>` on the test daemon. Keep the Chat room and **Logs →
+Viewer** (`/hilos/logs/view`) open in separate tabs. Capture the original
+moderation settings and the logging preset and its member settings with
+`test:settings:snapshot <key>` so you can restore their exact values and
+inheritance with `test:settings:restore <snapshot-json>`.
+
+1. In **Logs → Settings**, apply **Frugal**, confirm the preset if prompted,
+   and verify that the write level is `WARNING`. In Viewer, choose the node
+   running the moderator, the **Live journal** source and
+   `agent-hilos_moderator.log`. Leave **Any level** selected and apply the search
+   `LLM call`.
+2. Set `moderation.text.provider` to `external`, choose a distinctive test
+   model in `moderation.text.model`, and set `moderation.text.url` to the same
+   external base. From the stand network, use the
+   [external model resident](agents/stand-services.md#the-external-model-resident)
+   to dictate an allow verdict with `POST /external-model/test/answer` and
+   `{key, response, inputTokens: 41, outputTokens: 7}`. Pass
+   `{"allow":true,"reason":"ok"}` as the response string. Queue a separate
+   `POST /external-model/test/error` with `{key, status: 429}`. Use a fresh,
+   nonsecret test key in each message so the resident can match it.
+3. Send both messages in Chat, waiting for each check to settle. Reapply the
+   Viewer search if needed. Compare the increase in matching Viewer rows to
+   the arrivals from `GET /external-model/test/requests?key=<test-key>` for each
+   message. Expect one arrival and one stamped `INFO` row per attempt, even in
+   Frugal. The row should name `hilos.moderation.text`, `external`, the model
+   recorded by the resident and the confirmed `user:<id>`. The successful
+   check should show `ok` and the input and output counts in their corresponding
+   fields. The error should show `http_error` and `null` for both counts.
+4. Repeat with the `local` provider, the stand gateway's `/model` base and a
+   distinct local model name. Dictate an allow verdict with
+   `POST /model/test/answer` and `{key, response}`. Use the resident's
+   [HTTP status lever](agents/stand-services.md#behavior-handles) on
+   `/model/api/generate` for the error. Compare the rows against
+   `GET /model/test/requests?key=<test-key>`. Check the configured model in the
+   Viewer because the local observations report arrivals and image hashes.
+   The local resident supplies no token counts, so both fields should be
+   `null` on both rows. Use a fresh key for each send.
+5. To check a background call, put a fresh test key in an active bot's
+   description, dictate a reply for it at the local resident, and trigger a
+   reply with `test:chat:bot-answer-now --bot-id=<id>` on the test stand. Find
+   the bot's live agent stream in Viewer. Match its `chat.bot` row to the
+   resident arrival and check that the initiator is `agent:bot:<id>`.
+
+The [log record](agents/architecture/logs.md#the-three-logging-modes-hil-762-hil-391)
+contains only the seven metadata fields described there. Check the visible
+rows for the absence of the synthetic credential and leave its value out of
+the evidence. Restore the original settings and bot description and active
+state, remove any temporary daemon environment overrides, and call
+`POST /external-model/test/forget` or `POST /model/test/forget` with `{key}` for
+each owned fixture.
+
 ### Become an admin
 
 The settings and bots pages are behind an `ACCESS` guard on `User::admin`. Join

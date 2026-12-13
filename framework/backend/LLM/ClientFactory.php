@@ -33,9 +33,9 @@ class ClientFactory
     public static function createChatClientForProfile(LlmProfile $profile): AsyncChatLLMInterface
     {
         return match ($profile->provider->protocol()) {
-            LlmProtocol::OLLAMA => new AsyncOllamaChatProvider($profile->url, $profile->model),
+            LlmProtocol::OLLAMA => new AsyncOllamaChatProvider($profile->url, $profile->model, $profile->key),
             LlmProtocol::OPENAI_CHAT => self::openAiChatClient($profile),
-            LlmProtocol::CLAUDE_MESSAGES => new AsyncClaudeMessagesChatProvider($profile->url, $profile->apiKey, $profile->model),
+            LlmProtocol::CLAUDE_MESSAGES => new AsyncClaudeMessagesChatProvider($profile->url, $profile->apiKey, $profile->model, $profile->key),
         };
     }
 
@@ -57,6 +57,6 @@ class ClientFactory
             );
         }
 
-        return new AsyncOpenAIChatProvider($profile->url, $apiKey, $profile->model);
+        return new AsyncOpenAIChatProvider($profile->url, $apiKey, $profile->model, $profile->key, $profile->provider);
     }
 }

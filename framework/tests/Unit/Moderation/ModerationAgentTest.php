@@ -40,6 +40,7 @@ use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\Constants\LLMApiConstants;
+use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
@@ -64,6 +65,7 @@ use Hilos\Runtime\State\Item\HilosModerationCheck;
 use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Tests\Fixtures\OllamaSocketPairHttpClient;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Log\AgentLogStream;
 use Hilos\Utils\LogLevel;
@@ -553,14 +555,14 @@ final class ModerationAgentTest extends TestCase
     public function testLetsAnAnsweredCheckGoAtItsDeadlineAndDoesNotTakeItAgain(): void
     {
         $now = TimeHelper::nowMs();
-        $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'request-1', text: 'short', deadlineAt: $now + 300);
+        $check = $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'request-1', text: 'short', startedAt: $now);
         $this->open(self::OTHER_ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'request-2', text: 'next', startedAt: $now + 1);
         $this->agent->onTick();
         $this->client()->finish('{"allow":true,"reason":"ok"}');
         $this->agent->onTick();
         self::assertCount(1, $this->client()->requests);
 
-        usleep(350000);
+        $this->expireCheck($check);
         $this->agent->onTick();
         $this->agent->onTick();
 
@@ -1043,11 +1045,10 @@ final class ModerationAgentTest extends TestCase
     {
         $this->withLogs(function (): void {
             $now = TimeHelper::nowMs();
-            $check = $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::FILES, 'expires', text: '');
+            $check = $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::FILES, 'expires', text: '', startedAt: $now);
             $this->open(self::OTHER_ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'next', text: 'next', startedAt: $now + 1);
             $this->agent->onTick();
-            new ReflectionProperty(ModerationAgent::class, 'deadlineAt')->setValue($this->agent, $now - 1);
-            new ReflectionProperty(HilosModerationCheck::class, HilosModerationCheck::deadlineAt)->setValue($check, $now - 1);
+            $this->expireCheck($check);
 
             $this->agent->onTick();
 
@@ -1065,6 +1066,36 @@ final class ModerationAgentTest extends TestCase
             self::assertStringEndsWith("Text:\nnext", $this->client()->requests[1]->messages[1]->content);
             self::assertCount(1, $this->router->verdicts());
             self::assertCount(1, $this->diagnostics(true));
+        });
+    }
+
+    public function testCallerDeadlineJournalsOneTimeoutForTheActiveGeneration(): void
+    {
+        $this->withLogs(function (): void {
+            $provider = new AsyncOllamaChatProvider('http://127.0.0.1', 'text-model');
+            OllamaSocketPairHttpClient::attach($provider);
+            $this->agent->provider = $provider;
+            $check = $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'expires', text: 'held reply');
+            $this->agent->onTick();
+            self::assertTrue($provider->isBusy());
+
+            $this->expireCheck($check);
+            $this->agent->onTick();
+            $this->agent->onTick();
+
+            self::assertFalse($provider->isBusy());
+            $this->assertOneUnavailableVerdict('expires');
+            $entries = $this->diagnostics(true);
+            self::assertCount(1, $entries);
+            self::assertSame('deadline_exceeded', $entries[0]['reason']);
+
+            $log = file_get_contents(AgentLogStream::pathFor($this->logDirectory, $this->agent->getId(), errorStream: false));
+            preg_match_all('/LLM call (.+)$/m', $log, $matches);
+            self::assertCount(1, $matches[1]);
+            $call = json_decode($matches[1][0], true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame('timeout', $call['outcome']);
+            self::assertNull($call['inputTokens']);
+            self::assertNull($call['outputTokens']);
         });
     }
 
@@ -1367,6 +1398,14 @@ final class ModerationAgentTest extends TestCase
         );
 
         return $check;
+    }
+
+    /** @param HilosModerationCheck $check Active check whose deadline has now passed */
+    private function expireCheck(HilosModerationCheck $check): void
+    {
+        $expiredAt = TimeHelper::nowMs() - 1;
+        new ReflectionProperty(ModerationAgent::class, 'deadlineAt')->setValue($this->agent, $expiredAt);
+        new ReflectionProperty(HilosModerationCheck::class, HilosModerationCheck::deadlineAt)->setValue($check, $expiredAt);
     }
 
     /**
@@ -1741,6 +1780,8 @@ final class ModerationAgentTestAgent extends ModerationAgent
 
     public ?LLMException $factoryFailure = null;
 
+    public ?AsyncOllamaChatProvider $provider = null;
+
     /**
      * @param LlmProfile $profile Effective profile being built, or refused by the scripted factory
      * @return AsyncChatLLMInterface Client kept for the case to script
@@ -1749,6 +1790,9 @@ final class ModerationAgentTestAgent extends ModerationAgent
     {
         if ($this->factoryFailure !== null) {
             throw $this->factoryFailure;
+        }
+        if ($this->provider !== null) {
+            return $this->provider;
         }
         $client = new ModerationAgentTestClient();
         $this->clients[] = $client;

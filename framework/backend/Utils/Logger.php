@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Utils;
 
+use Closure;
 use Hilos\Log\AgentLogStream;
 use Hilos\Log\PreparedAgentErrorLine;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -140,16 +141,32 @@ class Logger
     /**
      * Write one line about the write level itself changing, ignoring the threshold.
      *
-     * The one line that bypasses the threshold, and the reason it has to: raising the level
-     * makes the log go quiet, and a log that falls silent without saying why reads exactly
-     * like a process that died. The text is the caller's - it is the caller that knows which
-     * source won, and which level it named.
+     * Raising the level can silence the log. This line records why and which source won.
      *
      * @param string $message Line to write, already carrying the new level and its source
      */
     public static function logWriteLevelChange(string $message): void
     {
         self::writeLine(self::LEVEL_INFO, $message);
+    }
+
+    /**
+     * Write an LLM attempt record at INFO regardless of the diagnostic threshold.
+     *
+     * @param string $metadataJson Sanitized, single-line LLM metadata JSON
+     * @param ?string $agentId Known agent whose ordinary stream receives the record
+     * @param (Closure(string): void)|null $writeCliLine Explicit CLI sink for the stamped INFO message
+     */
+    public static function logLlmCall(string $metadataJson, ?string $agentId = null, ?Closure $writeCliLine = null): void
+    {
+        $message = 'LLM call ' . $metadataJson;
+        if ($writeCliLine !== null) {
+            $writeCliLine('[' . TimeHelper::getTimestampWithMs() . '] ' . $message);
+        } elseif ($agentId !== null) {
+            self::writeAgentLine(AgentLogStream::streamId($agentId), self::LEVEL_INFO, $message, false);
+        } else {
+            self::writeLine(self::LEVEL_INFO, $message);
+        }
     }
 
     /**
@@ -490,6 +507,19 @@ class Logger
             return;
         }
 
+        self::writeAgentLine($agentId, $level, $message, $useStderr);
+    }
+
+    /**
+     * Write an agent line that already passed or bypasses the threshold.
+     *
+     * @param string $agentId Agent ID
+     * @param string $level Journal level
+     * @param string $message Line text
+     * @param bool $useStderr Whether the line goes to the error stream
+     */
+    private static function writeAgentLine(string $agentId, string $level, string $message, bool $useStderr): void
+    {
         $timestamp = TimeHelper::getTimestampWithMs();
 
         if (self::$logFile !== null) {

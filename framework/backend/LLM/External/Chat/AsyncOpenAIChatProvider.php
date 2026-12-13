@@ -5,23 +5,27 @@ declare(strict_types=1);
 namespace Hilos\LLM\External\Chat;
 
 use Hilos\API\AsyncHttpClient;
-use Hilos\API\Exception\AsyncHttpException;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Daemon\TickDrivenIo;
+use Hilos\Core\Daemon\TickDrivenIoRegistry;
+use Hilos\LLM\Chat\AsyncChatRequest;
+use Hilos\LLM\Chat\ChatCallLog;
 use Hilos\LLM\Constants\LLMApiConstants;
+use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithDeadlineInterface;
 use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
+use Hilos\LLM\DTO\ChatCallContext;
 use Hilos\LLM\DTO\ChatGenerateOptions;
-use Hilos\LLM\DTO\ChatGenerateResult;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMClientBusyException;
 use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Exception\LLMPayloadEncodeException;
-use Hilos\LLM\Exception\LLMRequestException;
 use Hilos\LLM\Exception\LLMResponseException;
-use Hilos\LLM\Exception\LLMResultUnavailableException;
-use Hilos\Socket\SocketException;
+use Hilos\LLM\Routing\LlmProfileCatalogConstants;
+use Hilos\LLM\Routing\LlmProvider;
 
 /**
  * AsyncOpenAIChatProvider - Non-blocking external chat provider via OpenAI-compatible API.
@@ -29,11 +33,17 @@ use Hilos\Socket\SocketException;
  * Uses /v1/chat/completions over AsyncHttpClient with HTTPS.
  * Compatible with OpenAI, OpenRouter, Azure OpenAI, etc.
  */
-class AsyncOpenAIChatProvider implements AsyncChatLLMWithUsageInterface
+class AsyncOpenAIChatProvider implements
+    AsyncChatLLMWithUsageInterface,
+    AsyncChatLLMWithCallContextInterface,
+    AsyncChatLLMWithDeadlineInterface,
+    TickDrivenIo
 {
-    /** @var AsyncHttpClient Async HTTP client for API requests */
-    private AsyncHttpClient $httpClient;
+    use AsyncChatRequest;
 
+    private const string SERVICE_NAME = 'OpenAI-compatible';
+    private const string REQUEST_FAILED = 'OpenAI-compatible generation request failed';
+    private const string RESULT_UNAVAILABLE = 'No OpenAI-compatible generation result is available';
     /** @var ?string Default model name */
     private ?string $defaultModel;
 
@@ -46,13 +56,22 @@ class AsyncOpenAIChatProvider implements AsyncChatLLMWithUsageInterface
      * @param string $baseUrl Base URL (e.g. https://api.openai.com)
      * @param string $apiKey API key for Bearer auth
      * @param ?string $defaultModel Default model name
+     * @param string $profileKey Resolved journal profile key
+     * @param LlmProvider $provider Resolved OpenAI-compatible provider
      */
-    public function __construct(string $baseUrl, string $apiKey, ?string $defaultModel = null)
-    {
+    public function __construct(
+        string $baseUrl,
+        string $apiKey,
+        ?string $defaultModel = null,
+        string $profileKey = LlmProfileCatalogConstants::DEFAULT_PROFILE,
+        LlmProvider $provider = LlmProvider::EXTERNAL,
+    ) {
         [$host, $port, $path] = $this->parseUrl($baseUrl);
         $this->httpClient = new AsyncHttpClient($host, $port, $path, useTls: true);
         $this->defaultModel = $defaultModel;
         $this->apiKey = $apiKey;
+        $this->callLog = new ChatCallLog($profileKey, $provider, $apiKey);
+        TickDrivenIoRegistry::track($this);
     }
 
     /**
@@ -79,9 +98,10 @@ class AsyncOpenAIChatProvider implements AsyncChatLLMWithUsageInterface
      *
      * @param list<Message|array{role: string, content: string}> $messages Chat messages
      * @param ChatGenerateOptions $options Generation options (model, temperature, etc.)
+     * @param ?ChatCallContext $context Initiator and journal routing for this call only
      * @throws LLMException When request setup or start fails
      */
-    public function startGenerate(array $messages, ChatGenerateOptions $options): void
+    public function startGenerate(array $messages, ChatGenerateOptions $options, ?ChatCallContext $context = null): void
     {
         if ($this->httpClient->isBusy()) {
             throw new LLMClientBusyException();
@@ -151,109 +171,26 @@ class AsyncOpenAIChatProvider implements AsyncChatLLMWithUsageInterface
             ],
         );
 
-        $currentTimeMs = microtime(true) * TimeConstants::MS_PER_SECOND;
-
-        try {
-            $this->httpClient->startNewRequest($currentTimeMs);
-        } catch (AsyncHttpException|SocketException $e) {
-            throw new LLMRequestException('Failed to start OpenAI-compatible generation request', $e);
-        }
+        $this->startRequest(microtime(true) * TimeConstants::MS_PER_SECOND, $model, $context);
     }
 
-    /**
-     * Advances async client (call in event loop).
-     *
-     * @param float $currentTimeMs Current time in milliseconds
-     * @throws LLMException When the active request fails
-     */
-    public function tick(float $currentTimeMs): void
+    /** @param string $body Complete OpenAI-compatible response */
+    private function processResponse(string $body): void
     {
-        try {
-            $this->httpClient->tick($currentTimeMs);
-        } catch (AsyncHttpException|SocketException $e) {
-            throw new LLMRequestException('OpenAI-compatible generation request failed', $e);
-        }
-    }
-
-    /**
-     * Checks if generation result is ready.
-     *
-     * @return bool True if consumeResult() will return content
-     */
-    public function hasResult(): bool
-    {
-        return $this->httpClient->hasResult();
-    }
-
-    /**
-     * Consume the ready response and return its text.
-     *
-     * @return string Assistant message
-     * @throws LLMResultUnavailableException When no response is ready
-     * @throws LLMResponseException When the response body is empty or has no valid message text
-     */
-    public function consumeResult(): string
-    {
-        return $this->consumeResultWithUsage()->text;
-    }
-
-    /**
-     * Consume the ready response from the buffer shared with consumeResult().
-     *
-     * @return ChatGenerateResult Assistant message and available token counts
-     * @throws LLMResultUnavailableException When no response is ready
-     * @throws LLMResponseException When the response body is empty or has no valid message text
-     */
-    public function consumeResultWithUsage(): ChatGenerateResult
-    {
-        try {
-            $body = $this->httpClient->consumeResult()->body;
-        } catch (AsyncHttpException $e) {
-            throw new LLMResultUnavailableException('No OpenAI-compatible generation result is available', previous: $e);
-        }
-
-        if ($body === '') {
-            throw new LLMResponseException('OpenAI-compatible response body is empty');
-        }
-
         $decoded = json_decode($body, true);
-        $content = $decoded[LLMApiConstants::KEY_CHOICES][0][LLMApiConstants::KEY_MESSAGE][LLMApiConstants::KEY_CONTENT] ?? null;
-        if (!is_string($content)) {
-            throw new LLMResponseException(
-                LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID . $this->truncateForLog($body),
-            );
-        }
+        $text = $decoded[LLMApiConstants::KEY_CHOICES][0][LLMApiConstants::KEY_MESSAGE][LLMApiConstants::KEY_CONTENT] ?? null;
+        $response = match (true) {
+            is_string($text) => trim($text),
+            $body === '' => new LLMResponseException('OpenAI-compatible response body is empty'),
+            default => new LLMResponseException(LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID . $this->truncateForLog($body)),
+        };
 
         $usage = $decoded[LLMApiConstants::KEY_USAGE] ?? null;
-        if (!is_array($usage)) {
-            $usage = [];
-        }
-        $inputTokens = $usage[LLMApiConstants::KEY_PROMPT_TOKENS] ?? null;
-        $outputTokens = $usage[LLMApiConstants::KEY_COMPLETION_TOKENS] ?? null;
-
-        return new ChatGenerateResult(
-            trim($content),
-            inputTokens: is_int($inputTokens) && $inputTokens >= 0 ? $inputTokens : null,
-            outputTokens: is_int($outputTokens) && $outputTokens >= 0 ? $outputTokens : null,
+        $this->completeResponse(
+            $response,
+            $usage[LLMApiConstants::KEY_PROMPT_TOKENS] ?? null,
+            $usage[LLMApiConstants::KEY_COMPLETION_TOKENS] ?? null,
         );
-    }
-
-    /**
-     * Checks if request is in progress.
-     *
-     * @return bool True if busy
-     */
-    public function isBusy(): bool
-    {
-        return $this->httpClient->isBusy();
-    }
-
-    /**
-     * Resets client state (cancels in-flight request).
-     */
-    public function reset(): void
-    {
-        $this->httpClient->reset();
     }
 
     /**
