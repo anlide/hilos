@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import {
   createHilosPushSubscriptionStore,
   PUSH_ACTION_SUBSCRIBE,
@@ -9,6 +10,8 @@ import {
   type HilosPushSubscriptionSnapshot,
 } from '../../src/notifications/pushSubscription.js'
 import { subscribeSignal } from '../../src/state/signal.js'
+import { Socket } from '../status/fixtures.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /** A subscription snapshot the fake browser hands out. */
 const SNAPSHOT: HilosPushSubscriptionSnapshot = {
@@ -140,6 +143,78 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe('push subscription store', () => {
+  it.each([
+    {
+      contract: () => readWireContract('action/push_subscribe.json'),
+      action: PUSH_ACTION_SUBSCRIBE,
+      refusal: 'device-gone-during-renewal',
+      reason: 'This device is already gone',
+      errorCode: undefined,
+      enable: true,
+    },
+    {
+      contract: () => readWireContract('action/push_unsubscribe.json'),
+      action: PUSH_ACTION_UNSUBSCRIBE,
+      refusal: 'signed-out',
+      reason: 'The action could not be completed.',
+      errorCode: 'unauthorized',
+      enable: false,
+    },
+  ])('uses the wire contract for $action', async (scenario) => {
+    const { environment, calls } = fakeEnvironment({
+      permission: 'granted',
+      existing: scenario.enable ? null : SNAPSHOT,
+    })
+    const store = createHilosPushSubscriptionStore(environment)
+    const socket = new Socket()
+    const { connection, actionErrors } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const refused = vi.fn()
+    connection.on('actionError', refused)
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      await scenario.contract().prove({
+        request: async (contractCase) => {
+          await store.refresh()
+          if (scenario.enable) {
+            expect(await store.enable(connection, 'vapid-public')).toBe(true)
+            expect(calls.subscribe).toEqual(['vapid-public'])
+            expect(store.endpointHash.get()).toBe(SNAPSHOT_ENDPOINT_HASH)
+          } else {
+            expect(await store.disable(connection)).toBe(true)
+            expect(calls.unsubscribe).toBe(1)
+            expect(store.endpointHash.get()).toBeNull()
+          }
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+          expect(store.subscribed.get()).toBe(scenario.enable)
+        },
+        [scenario.refusal]: ({ text }) => {
+          socket.emit('message', { data: text })
+          expect(refused).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              action: scenario.action,
+              reason: scenario.reason,
+              requestId: undefined,
+              errorCode: scenario.errorCode,
+              envelope: expect.objectContaining({ outcome: 'fail' }),
+            }),
+          )
+          expect(actionErrors.signal(scenario.action).get()).toBe(
+            scenario.reason,
+          )
+          expect(store.subscribed.get()).toBe(scenario.enable)
+        },
+      })
+    } finally {
+      store.clear()
+      connection.close()
+    }
+  })
+
   it('refreshes to unsupported when the browser lacks push', async () => {
     const { environment } = fakeEnvironment({ supported: false })
     const store = createHilosPushSubscriptionStore(environment)

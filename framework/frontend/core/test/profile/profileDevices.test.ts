@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
+  ActionError,
+  createHilosConnection,
   createHilosProfileDeviceActions,
   hilosProfileDeviceKind,
   profilePushChannel,
+  PROFILE_DEVICE_REMOVE_ACTION,
   resolveHilosProfileDevices,
   type ActionHandle,
   type ActionLifecycle,
@@ -11,6 +14,7 @@ import {
   type HilosProfileDeviceKind,
 } from '../../src/base/index.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
+import { Socket } from '../status/fixtures.js'
 import { readWireContract } from '../wireContract/wireContract.js'
 import { profilePageWireProof } from './profilePageWireProof.js'
 
@@ -105,6 +109,98 @@ describe('profile devices', () => {
     expect(sent).toEqual([
       { action: 'push_remove', payload: { subscriptionId: 9 } },
     ])
+  })
+
+  it('uses the wire contract for the tracked device removal', async () => {
+    const device = { id: 1 }
+    function removeFromNewConnection() {
+      const socket = new Socket()
+      const { connection, actions } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: () => socket,
+      })
+      const success = vi.fn()
+      const failure = vi.fn()
+      connection.on('actionSuccess', success)
+      connection.on('actionError', failure)
+      connection.connect()
+      socket.emit('open')
+      const handle = createHilosProfileDeviceActions({ actions }).removeDevice(
+        device.id,
+      )
+
+      return { handle, socket, connection, success, failure }
+    }
+
+    await readWireContract('action/push_remove.json').prove({
+      request: async (contractCase) => {
+        const { handle, socket, connection } = removeFromNewConnection()
+        try {
+          expect(handle.requestId).toBe('1')
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+        } finally {
+          connection.close()
+          await expect(handle.done).rejects.toBeInstanceOf(ActionError)
+        }
+      },
+      removed: async ({ text }) => {
+        const { handle, socket, connection, success } =
+          removeFromNewConnection()
+        try {
+          socket.emit('message', { data: text })
+          expect(success).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              action: PROFILE_DEVICE_REMOVE_ACTION,
+              requestId: '1',
+              envelope: expect.objectContaining({
+                data: {
+                  action: PROFILE_DEVICE_REMOVE_ACTION,
+                  requestId: '1',
+                  message: 'Device removed',
+                },
+                outcome: 'success',
+              }),
+            }),
+          )
+          await expect(handle.done).resolves.toStrictEqual({
+            message: 'Device removed',
+            reply: undefined,
+          })
+        } finally {
+          connection.close()
+          await handle.done.catch(() => undefined)
+        }
+      },
+      'already-gone': async ({ text }) => {
+        const { handle, socket, connection, failure } =
+          removeFromNewConnection()
+        try {
+          socket.emit('message', { data: text })
+          expect(failure).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              action: PROFILE_DEVICE_REMOVE_ACTION,
+              requestId: '1',
+              envelope: expect.objectContaining({
+                data: {
+                  action: PROFILE_DEVICE_REMOVE_ACTION,
+                  requestId: '1',
+                  reason: 'This device is already gone',
+                },
+                outcome: 'fail',
+              }),
+            }),
+          )
+          await expect(handle.done).rejects.toMatchObject({
+            action: PROFILE_DEVICE_REMOVE_ACTION,
+            message: 'This device is already gone',
+            outcome: 'fail',
+          })
+        } finally {
+          connection.close()
+          await handle.done.catch(() => undefined)
+        }
+      },
+    })
   })
 
   it.each<[string | null, HilosProfileDeviceKind]>([

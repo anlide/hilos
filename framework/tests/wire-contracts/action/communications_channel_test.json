@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "communications_channel_test",
+        "data": {
+          "channel": "email"
+        },
+        "requestId": "1"
+      }
+    },
+    "queued": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "communications_channel_test",
+          "requestId": "1",
+          "message": "Test notification queued to communications-admin@example.test."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "no-address": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "communications_channel_test",
+          "reason": "No address for this channel",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

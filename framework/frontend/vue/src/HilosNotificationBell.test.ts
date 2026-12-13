@@ -1,6 +1,7 @@
 import {
   applyServerTime,
   bindTimeZoneState,
+  createHilosConnection,
   createHilosNotificationStore,
   hilosTimeZone,
   NOTIFICATION_ACTION_MARK_ALL_READ,
@@ -11,8 +12,10 @@ import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
-import HilosNotificationBell from './HilosNotificationBell.vue'
+import { Socket } from '../../core/test/status/fixtures.js'
+import { readWireContract } from '../../core/test/wireContract/wireContract.js'
 import { readerMomentText } from '../../test-support/readerMomentText.js'
+import HilosNotificationBell from './HilosNotificationBell.vue'
 
 // A minimal connection stub: the bell calls sendAction on it, and timeZoneState listens on it.
 function fakeConnection(): {
@@ -151,6 +154,72 @@ describe('HilosNotificationBell', () => {
       NOTIFICATION_ACTION_MARK_ALL_READ,
       {},
     )
+  })
+
+  it.each([
+    {
+      contract: () => readWireContract('action/notification_mark_read.json'),
+      button: 'hilos-notification-mark-read-1',
+      action: NOTIFICATION_ACTION_MARK_READ,
+      refusal: 'missing-notification',
+      reason: 'Notification not found',
+      errorCode: undefined,
+    },
+    {
+      contract: () =>
+        readWireContract('action/notification_mark_all_read.json'),
+      button: 'hilos-notification-mark-all',
+      action: NOTIFICATION_ACTION_MARK_ALL_READ,
+      refusal: 'signed-out',
+      reason: 'The action could not be completed.',
+      errorCode: 'unauthorized',
+    },
+  ])('uses the wire contract for $action', async (scenario) => {
+    const socket = new Socket()
+    const { connection, actionErrors } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const store = storeWith(1)
+    const wrapper = mount(HilosNotificationBell, {
+      props: { connection, store },
+    })
+    const refused = vi.fn()
+    connection.on('actionError', refused)
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      await wrapper
+        .get('[data-id="hilos-notification-toggle"]')
+        .trigger('click')
+      await scenario.contract().prove({
+        request: async (contractCase) => {
+          await wrapper.get(`[data-id="${scenario.button}"]`).trigger('click')
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+          expect(store.unreadCount.get()).toBe(1)
+        },
+        [scenario.refusal]: ({ text }) => {
+          socket.emit('message', { data: text })
+          expect(refused).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              action: scenario.action,
+              reason: scenario.reason,
+              requestId: undefined,
+              errorCode: scenario.errorCode,
+              envelope: expect.objectContaining({ outcome: 'fail' }),
+            }),
+          )
+          expect(actionErrors.signal(scenario.action).get()).toBe(
+            scenario.reason,
+          )
+          expect(store.unreadCount.get()).toBe(1)
+        },
+      })
+    } finally {
+      wrapper.unmount()
+      connection.close()
+    }
   })
 
   it('renders timestamps in UTC and Pacific/Honolulu across the day boundary, updates without server frames, handles null/0, ignores clock offset, and cleans up on unmount', async () => {

@@ -1,0 +1,12 @@
+{
+  "cases": {
+    "addressed-email": {
+      "from": "server",
+      "frame": { "type": "notification_preferences_changed", "data": { "channels": { "email": false } } }
+    },
+    "no-addresses": {
+      "from": "server",
+      "frame": { "type": "notification_preferences_changed", "data": { "channels": [] } }
+    }
+  }
+}

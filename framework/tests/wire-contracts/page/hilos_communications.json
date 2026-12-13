@@ -1,0 +1,77 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_communications",
+          "payload": {
+            "data": {
+              "pageLabel": "Communications",
+              "pageLead": "Email, SMS, push, and chat delivery channels.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_communications",
+                  "label": "Communications"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_communications",
+                "label": "Communications",
+                "lead": "Email, SMS, push, and chat delivery channels."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_communications",
+                  "label": "Overview"
+                }
+              ]
+            },
+            "windows": {
+              "hilosCommunicationsChannels": {
+                "rows": [
+                  {
+                    "rowKey": "email",
+                    "slots": {
+                      "channel": {
+                        "channel": "email",
+                        "label": "Email",
+                        "enabled": false,
+                        "configured": false,
+                        "driver": "smtp",
+                        "missingFields": 8
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  {
+                    "field": "channel",
+                    "direction": "asc"
+                  }
+                ],
+                "filter": {},
+                "limit": 50,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "channel": "email"
+                },
+                "lastAnchor": {
+                  "channel": "email"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

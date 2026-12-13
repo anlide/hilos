@@ -18,6 +18,12 @@ import {
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  receivesCommunicationsRefusal,
+  receivesCommunicationsSuccess,
+  sendsCommunicationsRequest,
+} from './communicationsWireSocket.js'
 
 /** Build a channels-hub row whose inline `channel` slot carries the given fields. */
 function channelRow(
@@ -282,6 +288,79 @@ describe('createHilosCommunicationsActions', () => {
     expect(calls).toEqual([
       { action: 'communications_channel_test', payload: { channel: 'email' } },
     ])
+  })
+
+  it('sends the letter frame set and reads its wire replies', async () => {
+    const set = (context: HilosCommunicationsContext) =>
+      createHilosCommunicationsActions(context).sendChannelSet(
+        'email',
+        'frame',
+        '<main>[[:content]]</main>',
+      )
+    const invalid = (context: HilosCommunicationsContext) =>
+      createHilosCommunicationsActions(context).sendChannelSet(
+        'email',
+        'frame',
+        '<main>Welcome</main>',
+      )
+    const action = 'communications_channel_set'
+    await readWireContract('action/communications_channel_set.json').prove({
+      request: sendsCommunicationsRequest(set),
+      saved: receivesCommunicationsSuccess(set, action, 'Letter frame saved.'),
+      'invalid-request': sendsCommunicationsRequest(invalid),
+      refused: receivesCommunicationsRefusal(
+        invalid,
+        action,
+        'The frame must contain [[:content]] exactly once.',
+      ),
+    })
+  })
+
+  it('sends the letter frame reset and reads its wire replies', async () => {
+    const reset = (context: HilosCommunicationsContext) =>
+      createHilosCommunicationsActions(context).sendChannelReset(
+        'email',
+        'frame',
+      )
+    const invalid = (context: HilosCommunicationsContext) =>
+      createHilosCommunicationsActions(context).sendChannelReset(
+        'email',
+        'smtp_hostname',
+      )
+    const action = 'communications_channel_reset'
+    await readWireContract('action/communications_channel_reset.json').prove({
+      request: sendsCommunicationsRequest(reset),
+      reset: receivesCommunicationsSuccess(
+        reset,
+        action,
+        'Letter frame override reset.',
+      ),
+      'invalid-request': sendsCommunicationsRequest(invalid),
+      refused: receivesCommunicationsRefusal(
+        invalid,
+        action,
+        'Unknown field: smtp_hostname',
+      ),
+    })
+  })
+
+  it('sends a channel test and reads its wire replies', async () => {
+    const submit = (context: HilosCommunicationsContext) =>
+      createHilosCommunicationsActions(context).sendChannelTest('email')
+    const action = 'communications_channel_test'
+    await readWireContract('action/communications_channel_test.json').prove({
+      request: sendsCommunicationsRequest(submit),
+      queued: receivesCommunicationsSuccess(
+        submit,
+        action,
+        'Test notification queued to communications-admin@example.test.',
+      ),
+      'no-address': receivesCommunicationsRefusal(
+        submit,
+        action,
+        'No address for this channel',
+      ),
+    })
   })
 })
 

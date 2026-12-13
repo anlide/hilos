@@ -1,0 +1,22 @@
+{
+  "cases": {
+    "created-unread": {
+      "from": "server",
+      "frame": {
+        "type": "notification_created",
+        "data": {
+          "id": 2,
+          "userId": 1,
+          "type": "test.notice",
+          "severity": "info",
+          "title": "Price alert",
+          "body": "The price crossed your limit.",
+          "data": { "symbol": "BTC" },
+          "readAt": null,
+          "createdAt": 1735689600000
+        }
+      },
+      "any": { "/data/id": "id", "/data/userId": "id", "/data/createdAt": "time" }
+    }
+  }
+}

@@ -190,22 +190,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_history.json 1 # 
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_subscribers.json 1 # HIL-2590
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_works.json 1 # HIL-2590
 # HIL-2591 Communications, notification center, push
-WIRE-CONTRACT framework/tests/wire-contracts/action/communications_channel_reset.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/communications_channel_set.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/communications_channel_test.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/communications_delivery_retry.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/notification_mark_all_read.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/notification_mark_read.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_notification_channel_set.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/push_remove.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/push_subscribe.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/action/push_unsubscribe.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_communications.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_communications_channel.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_communications_channel_configuration.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_communications_channel_frame.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_communications_deliveries.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_notifications.json 1 # HIL-2591
 # HIL-2592 Settings, Appearance, presets, Integrations, Moderation
 WIRE-CONTRACT framework/tests/wire-contracts/action/appearance_default_theme_set.json 1 # HIL-2592
 WIRE-CONTRACT framework/tests/wire-contracts/action/appearance_theme_switching_set.json 1 # HIL-2592

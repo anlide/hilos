@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Pages\Communications;
 
 use Hilos\AdminViewMode\HiddenValue;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
@@ -22,8 +23,14 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
+use Hilos\Core\Table\Definition\ViewportTable;
+use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableSnapshotDTO;
+use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Pages\HilosPageCatalog;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -31,12 +38,19 @@ use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\ChannelSettingsCatalog;
 use Hilos\Notification\Delivery\DeliveryChannelRegistry;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
+use Hilos\Notification\Delivery\DeliveryStatus;
 use Hilos\Pages\Communications\AbstractHilosCommunicationsChannelConfigurationPage;
 use Hilos\Pages\Communications\AbstractHilosCommunicationsChannelPage;
 use Hilos\Pages\Communications\AbstractHilosCommunicationsChannelFramePage;
 use Hilos\Pages\Communications\AbstractHilosCommunicationsDeliveriesPage;
+use Hilos\Pages\Communications\AbstractHilosCommunicationsPage;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
+use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Communications\HilosNotificationDeliveryTableRow;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -70,6 +84,7 @@ final class CommunicationsChannelContextPageTest extends TestCase
         $deliveries->method('query')->willReturn(new TableSnapshotDTO([], 0));
         Hilos::$table = $this->createStub(TableContext::class);
         Hilos::$table->method('get')->willReturnMap([
+            [HilosCommunicationsChannelsTable::TABLE, new HilosCommunicationsChannelsTable()],
             [HilosCommunicationsChannelFieldsTable::TABLE, $fields],
             [HilosNotificationDeliveriesTable::TABLE, $deliveries],
         ]);
@@ -85,6 +100,60 @@ final class CommunicationsChannelContextPageTest extends TestCase
         Hilos::$sr = $this->previousRouter;
         Hilos::$table = $this->previousTable;
         parent::tearDown();
+    }
+
+    public function testHubSubscriptionSendsItsWireContract(): void
+    {
+        WireContract::read('page/hilos_communications.json')->prove([
+            'admin' => fn (WireContractCase $case) => $this->proveSubscription($case, ChannelContextTestHubPage::class),
+        ]);
+    }
+
+    public function testChannelSubscriptionSendsItsWireContract(): void
+    {
+        WireContract::read('page/hilos_communications_channel.json')->prove([
+            'admin' => fn (WireContractCase $case) => $this->proveSubscription($case, ChannelContextTestChannelPage::class),
+        ]);
+    }
+
+    public function testConfigurationSubscriptionSendsItsWireContract(): void
+    {
+        WireContract::read('page/hilos_communications_channel_configuration.json')->prove([
+            'admin-channel-window' => function (WireContractCase $case): void {
+                $this->reportChannelWindow(HilosCommunicationsChannelFieldsTable::TABLE, HilosCommunicationsChannelFieldsTable::FILTER_CHANNEL);
+                $this->proveSubscription($case, ChannelContextTestConfigurationPage::class);
+            },
+        ]);
+    }
+
+    public function testDeliveriesSubscriptionSendsItsWireContract(): void
+    {
+        WireContract::read('page/hilos_communications_deliveries.json')->prove([
+            'admin-channel-window' => function (WireContractCase $case): void {
+                // Supply the database projection at the query seam; the browser builds its ordinary window.
+                $row = new HilosNotificationDeliveryTableRow(
+                    1, 1785232800000, MailDeliveryChannel::NAME, DeliveryStatus::FAILED, 2, null,
+                    'Mailbox unavailable', 1910, 'Sample recipient', 'test.delivery', 'Sample notification',
+                );
+                $anchor = new TableAnchorDTO(['createdAt' => $row->createdAt, 'rowKey' => $row->rowKey]);
+                $deliveries = $this->createPartialMock(HilosNotificationDeliveriesTable::class, ['query']);
+                $deliveries->expects(self::once())->method('query')->willReturn(new TableSnapshotDTO(
+                    [$row], 1, limit: $deliveries->windowSize(), firstAnchor: $anchor, lastAnchor: $anchor, rowsBefore: 0,
+                ));
+                Hilos::$table = $this->createStub(TableContext::class);
+                Hilos::$table->method('get')->with(HilosNotificationDeliveriesTable::TABLE)->willReturn($deliveries);
+
+                $this->reportChannelWindow(HilosNotificationDeliveriesTable::TABLE, HilosNotificationDeliveriesTable::FILTER_CHANNEL);
+                $this->proveSubscription($case, ChannelContextTestDeliveriesPage::class);
+            },
+        ]);
+    }
+
+    public function testLetterFrameSubscriptionSendsItsWireContract(): void
+    {
+        WireContract::read('page/hilos_communications_channel_frame.json')->prove([
+            'admin-project-frame' => fn (WireContractCase $case) => $this->proveSubscription($case, ChannelContextTestFramePage::class),
+        ]);
     }
 
     /**
@@ -247,6 +316,38 @@ final class CommunicationsChannelContextPageTest extends TestCase
         return $agent;
     }
 
+    /**
+     * @param WireContractCase $case Expected full frame
+     * @param class-string<AbstractPage> $pageClass Page answering the admin
+     */
+    private function proveSubscription(WireContractCase $case, string $pageClass): void
+    {
+        ChannelContextWireTestHilos::initBrowser(new ChannelContextTestBrowser());
+        $params = $pageClass === ChannelContextTestHubPage::class ? [] : ['channelId' => MailDeliveryChannel::NAME];
+        $this->page($pageClass)->onSubscribe('channel-client', new PageRouteParams($params));
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame('channel-client', $signal->data->targetAcceptKey);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $case->assertSent(WireContractServer::frame($signal));
+    }
+
+    /**
+     * @param string $tableKey Table whose channel-filtered window the tab reported on subscribe
+     * @param string $filterKey Table's declared channel filter
+     */
+    private function reportChannelWindow(string $tableKey, string $filterKey): void
+    {
+        $table = Hilos::$table->get($tableKey);
+        self::assertInstanceOf(ViewportTable::class, $table);
+        Hilos::$sr->reportTableWindows('channel-client', [
+            $tableKey => new TableWindowDescriptorDTO(
+                filter: [$filterKey => MailDeliveryChannel::NAME], sort: $table->defaultSort(), limit: $table->windowSize(),
+            ),
+        ]);
+    }
+
     /** @return PageResponseSignalData The single addressed page response */
     private function takeAnswer(): PageResponseSignalData
     {
@@ -275,9 +376,15 @@ final class ChannelContextTestDeliveriesPage extends AbstractHilosCommunications
     public const string SUBSCRIPTION_AGENT_TYPE = 'channel-test-agent';
 }
 
+final class ChannelContextTestHubPage extends AbstractHilosCommunicationsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = 'channel-test-agent';
+}
+
 abstract class ChannelContextTestHilos extends Hilos
 {
     public const array PAGES = [
+        ChannelContextTestHubPage::PAGE => ChannelContextTestHubPage::class,
         ChannelContextTestChannelPage::PAGE => ChannelContextTestChannelPage::class,
         ChannelContextTestConfigurationPage::PAGE => ChannelContextTestConfigurationPage::class,
         ChannelContextTestDeliveriesPage::PAGE => ChannelContextTestDeliveriesPage::class,
@@ -292,6 +399,49 @@ abstract class ChannelContextTestHilos extends Hilos
     ];
 
     protected const string NOTIFICATION_CHANNEL_REGISTRY = ChannelContextTestRegistry::class;
+}
+
+/** Activated Communications topology with its fields on the Configuration tab. */
+abstract class ChannelContextWireTestHilos extends ChannelContextTestHilos
+{
+    public const array PAGE_TABLES = [
+        ChannelContextTestHubPage::PAGE => [HilosCommunicationsChannelsTable::TABLE => []],
+        ChannelContextTestConfigurationPage::PAGE => [HilosCommunicationsChannelFieldsTable::TABLE => []],
+        ChannelContextTestDeliveriesPage::PAGE => [HilosNotificationDeliveriesTable::TABLE => []],
+    ];
+
+    protected const string NOTIFICATION_CHANNEL_REGISTRY = ChannelContextWireRegistry::class;
+    protected const string PAGE_CATALOG = ChannelContextWirePageCatalog::class;
+}
+
+final class ChannelContextWireRegistry extends DeliveryChannelRegistry
+{
+    protected static function channels(): array
+    {
+        return [MailDeliveryChannel::NAME => new FramePageChannel()];
+    }
+}
+
+final class ChannelContextWirePageCatalog implements PageCatalogProviderInterface
+{
+    public static function dashboardSections(): array
+    {
+        return [];
+    }
+
+    public static function pages(): array
+    {
+        return [
+            HilosPageConstants::HILOS_COMMUNICATIONS => array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_COMMUNICATIONS],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+            HilosPageConstants::HILOS_COMMUNICATIONS_CHANNEL => array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_COMMUNICATIONS_CHANNEL],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+        ];
+    }
 }
 
 final class ChannelContextTestRegistry extends DeliveryChannelRegistry

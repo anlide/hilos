@@ -1,0 +1,113 @@
+{
+  "cases": {
+    "admin-channel-window": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_communications_deliveries",
+          "payload": {
+            "data": {
+              "channelSummary": {
+                "channel": "email",
+                "label": "Email",
+                "enabled": false,
+                "configured": false,
+                "driver": "smtp",
+                "missingFields": 8,
+                "fieldCount": 8,
+                "secretFieldCount": 2,
+                "overriddenFieldCount": 0
+              },
+              "pageLabel": "Deliveries",
+              "pageLead": "Delivery log for one channel.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_communications",
+                  "label": "Communications"
+                },
+                {
+                  "page": "hilos_communications_channel",
+                  "label": "Channel"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_communications_channel",
+                "label": "Channel",
+                "lead": "A single communication channel and its configuration."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_communications_channel",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_communications_channel_configuration",
+                  "label": "Configuration"
+                },
+                {
+                  "page": "hilos_communications_deliveries",
+                  "label": "Deliveries"
+                },
+                {
+                  "page": "hilos_communications_channel_frame",
+                  "label": "Letter frame"
+                }
+              ]
+            },
+            "windows": {
+              "hilosNotificationDeliveries": {
+                "rows": [
+                  {
+                    "rowKey": 1,
+                    "slots": {
+                      "delivery": {
+                        "rowKey": 1,
+                        "createdAt": 1785232800000,
+                        "channel": "email",
+                        "status": "failed",
+                        "attempts": 2,
+                        "deliveredAt": null,
+                        "lastError": "Mailbox unavailable",
+                        "userId": 1910,
+                        "userLabel": "Sample recipient",
+                        "notificationType": "test.delivery",
+                        "notificationTitle": "Sample notification"
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  {
+                    "field": "createdAt",
+                    "direction": "desc"
+                  }
+                ],
+                "filter": {
+                  "channel": "email"
+                },
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "createdAt": 1785232800000,
+                  "rowKey": 1
+                },
+                "lastAnchor": {
+                  "createdAt": 1785232800000,
+                  "rowKey": 1
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

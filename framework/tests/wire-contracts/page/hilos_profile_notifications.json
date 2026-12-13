@@ -1,0 +1,94 @@
+{
+  "cases": {
+    "with-email": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_profile_notifications",
+          "payload": {
+            "data": {
+              "profilePhoto": false,
+              "secondFactor": {
+                "enabled": true,
+                "authenticators": [],
+                "backupCodesLeft": 0,
+                "backupCodesTotal": 0,
+                "required": false,
+                "resetWait": { "days": 8, "pendingDays": null, "pendingFrom": null, "defaultDays": 8, "minDays": 1, "maxDays": 30 },
+                "reset": null
+              },
+              "notificationPreferences": {
+                "channels": [{ "channel": "email", "label": "Email", "allowed": true, "hasAddress": true, "address": "person@example.test" }],
+                "mandatoryNote": true
+              },
+              "addressSection": {
+                "page": "hilos_profile_sign_in",
+                "label": "Ways to sign in",
+                "lead": "Password, phone, providers and device keys — every way into this account."
+              },
+              "pageLabel": "Notifications",
+              "pageLead": "Which channels reach you.",
+              "pageBreadcrumb": [{ "page": "hilos_profile", "label": "Profile" }],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_profile",
+                "label": "Profile",
+                "lead": "Your account and everything that belongs to it."
+              },
+              "pageTabs": [
+                { "page": "hilos_profile_sign_in", "label": "Ways to sign in" },
+                { "page": "hilos_profile_notifications", "label": "Notifications" }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "without-email": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_profile_notifications",
+          "payload": {
+            "data": {
+              "profilePhoto": false,
+              "secondFactor": {
+                "enabled": true,
+                "authenticators": [],
+                "backupCodesLeft": 0,
+                "backupCodesTotal": 0,
+                "required": false,
+                "resetWait": { "days": 8, "pendingDays": null, "pendingFrom": null, "defaultDays": 8, "minDays": 1, "maxDays": 30 },
+                "reset": null
+              },
+              "notificationPreferences": {
+                "channels": [{ "channel": "email", "label": "Email", "allowed": true, "hasAddress": false, "address": null }],
+                "mandatoryNote": true
+              },
+              "addressSection": {
+                "page": "hilos_profile_sign_in",
+                "label": "Ways to sign in",
+                "lead": "Password, phone, providers and device keys — every way into this account."
+              },
+              "pageLabel": "Notifications",
+              "pageLead": "Which channels reach you.",
+              "pageBreadcrumb": [{ "page": "hilos_profile", "label": "Profile" }],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_profile",
+                "label": "Profile",
+                "lead": "Your account and everything that belongs to it."
+              },
+              "pageTabs": [
+                { "page": "hilos_profile_sign_in", "label": "Ways to sign in" },
+                { "page": "hilos_profile_notifications", "label": "Notifications" }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_notification_channel_set",
+        "data": { "channel": "email", "enabled": false }
+      }
+    },
+    "signed-out": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_notification_channel_set",
+          "reason": "The action could not be completed.",
+          "errorCode": "unauthorized"
+        },
+        "outcome": "fail"
+      }
+    }
+  }
+}

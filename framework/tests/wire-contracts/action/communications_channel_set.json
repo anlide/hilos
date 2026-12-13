@@ -1,0 +1,56 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "communications_channel_set",
+        "data": {
+          "channel": "email",
+          "field": "frame",
+          "value": "<main>[[:content]]</main>"
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "communications_channel_set",
+          "requestId": "1",
+          "message": "Letter frame saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "invalid-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "communications_channel_set",
+        "data": {
+          "channel": "email",
+          "field": "frame",
+          "value": "<main>Welcome</main>"
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "communications_channel_set",
+          "reason": "The frame must contain [[:content]] exactly once.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "cases": {
+    "one": {
+      "from": "server",
+      "frame": { "type": "notification_read", "data": { "id": 1 } },
+      "any": { "/data/id": "id" }
+    },
+    "all": {
+      "from": "server",
+      "frame": { "type": "notification_read", "data": { "id": "all" } }
+    }
+  }
+}

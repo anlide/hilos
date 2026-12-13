@@ -1,0 +1,247 @@
+{
+  "cases": {
+    "admin-channel-window": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_communications_channel_configuration",
+          "payload": {
+            "data": {
+              "channelSummary": {
+                "channel": "email",
+                "label": "Email",
+                "enabled": false,
+                "configured": false,
+                "driver": "smtp",
+                "missingFields": 8,
+                "fieldCount": 8,
+                "secretFieldCount": 2,
+                "overriddenFieldCount": 0
+              },
+              "pageLabel": "Configuration",
+              "pageLead": "The fields of one channel.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_communications",
+                  "label": "Communications"
+                },
+                {
+                  "page": "hilos_communications_channel",
+                  "label": "Channel"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_communications_channel",
+                "label": "Channel",
+                "lead": "A single communication channel and its configuration."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_communications_channel",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_communications_channel_configuration",
+                  "label": "Configuration"
+                },
+                {
+                  "page": "hilos_communications_deliveries",
+                  "label": "Deliveries"
+                },
+                {
+                  "page": "hilos_communications_channel_frame",
+                  "label": "Letter frame"
+                }
+              ]
+            },
+            "windows": {
+              "hilosCommunicationsChannelFields": {
+                "rows": [
+                  {
+                    "rowKey": "notifications.channel.email.from_address",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.from_address",
+                        "channel": "email",
+                        "field": "from_address",
+                        "label": "From address",
+                        "type": "string",
+                        "value": "",
+                        "valueSource": "default",
+                        "secret": false,
+                        "editable": true,
+                        "defaultValue": "",
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": "This field uses its default value, so there is no admin override to reset."
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "notifications.channel.email.from_name",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.from_name",
+                        "channel": "email",
+                        "field": "from_name",
+                        "label": "From name",
+                        "type": "string",
+                        "value": "",
+                        "valueSource": "default",
+                        "secret": false,
+                        "editable": true,
+                        "defaultValue": "",
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": "This field uses its default value, so there is no admin override to reset."
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "notifications.channel.email.smtp_host",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.smtp_host",
+                        "channel": "email",
+                        "field": "smtp_host",
+                        "label": "SMTP host",
+                        "type": "string",
+                        "value": "",
+                        "valueSource": "default",
+                        "secret": false,
+                        "editable": true,
+                        "defaultValue": "",
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": "This field uses its default value, so there is no admin override to reset."
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "notifications.channel.email.smtp_password",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.smtp_password",
+                        "channel": "email",
+                        "field": "smtp_password",
+                        "label": "SMTP password",
+                        "type": "string",
+                        "value": null,
+                        "valueSource": "default",
+                        "secret": true,
+                        "editable": false,
+                        "defaultValue": null,
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "notifications.channel.email.smtp_port",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.smtp_port",
+                        "channel": "email",
+                        "field": "smtp_port",
+                        "label": "SMTP port",
+                        "type": "integer",
+                        "value": 587,
+                        "valueSource": "default",
+                        "secret": false,
+                        "editable": true,
+                        "defaultValue": 587,
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": "This field uses its default value, so there is no admin override to reset."
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "notifications.channel.email.smtp_security",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.smtp_security",
+                        "channel": "email",
+                        "field": "smtp_security",
+                        "label": "SMTP security",
+                        "type": "string",
+                        "value": "starttls",
+                        "valueSource": "default",
+                        "secret": false,
+                        "editable": true,
+                        "defaultValue": "starttls",
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": "This field uses its default value, so there is no admin override to reset."
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "notifications.channel.email.smtp_username",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.smtp_username",
+                        "channel": "email",
+                        "field": "smtp_username",
+                        "label": "SMTP username",
+                        "type": "string",
+                        "value": null,
+                        "valueSource": "default",
+                        "secret": true,
+                        "editable": false,
+                        "defaultValue": null,
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "notifications.channel.email.timeout_ms",
+                    "slots": {
+                      "field": {
+                        "rowKey": "notifications.channel.email.timeout_ms",
+                        "channel": "email",
+                        "field": "timeout_ms",
+                        "label": "Send timeout (ms)",
+                        "type": "integer",
+                        "value": 10000,
+                        "valueSource": "default",
+                        "secret": false,
+                        "editable": true,
+                        "defaultValue": 10000,
+                        "defaultValueSource": "default",
+                        "resetDisabledReason": "This field uses its default value, so there is no admin override to reset."
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  {
+                    "field": "field",
+                    "direction": "asc"
+                  }
+                ],
+                "filter": {
+                  "channel": "email"
+                },
+                "limit": 25,
+                "totalCount": 8,
+                "totalExact": true,
+                "firstAnchor": {
+                  "field": "from_address",
+                  "rowKey": "notifications.channel.email.from_address"
+                },
+                "lastAnchor": {
+                  "field": "timeout_ms",
+                  "rowKey": "notifications.channel.email.timeout_ms"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

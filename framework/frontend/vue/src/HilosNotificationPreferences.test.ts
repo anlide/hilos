@@ -1,4 +1,5 @@
 import {
+  createHilosConnection,
   createHilosNotificationPreferencesStore,
   NOTIFICATION_ACTION_CHANNEL_SET,
   type HilosConnection,
@@ -6,6 +7,8 @@ import {
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
+import { Socket } from '../../core/test/status/fixtures.js'
+import { readWireContract } from '../../core/test/wireContract/wireContract.js'
 import HilosNotificationPreferences from './HilosNotificationPreferences.vue'
 
 // A minimal connection stub: the section only ever calls sendAction on it.
@@ -172,6 +175,57 @@ describe('HilosNotificationPreferences', () => {
     )
     expect((email.element as HTMLInputElement).checked).toBe(true)
     expect(email.attributes('aria-busy')).toBe('true')
+  })
+
+  it('uses the wire contract for the notification channel switch', async () => {
+    const socket = new Socket()
+    const { connection, actionErrors } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const store = storeWith()
+    const wrapper = mount(HilosNotificationPreferences, {
+      props: { connection, store },
+    })
+    const refused = vi.fn()
+    const reason = 'The action could not be completed.'
+    connection.on('actionError', refused)
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      await readWireContract(
+        'action/profile_notification_channel_set.json',
+      ).prove({
+        request: async (contractCase) => {
+          await wrapper
+            .get('[data-id="hilos-notification-preference-toggle-email"]')
+            .trigger('click')
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+          expect(store.pending.get().has('email')).toBe(true)
+          expect(store.channels.get()[0].allowed).toBe(true)
+        },
+        'signed-out': ({ text }) => {
+          socket.emit('message', { data: text })
+          expect(refused).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              action: NOTIFICATION_ACTION_CHANNEL_SET,
+              reason,
+              requestId: undefined,
+              errorCode: 'unauthorized',
+              envelope: expect.objectContaining({ outcome: 'fail' }),
+            }),
+          )
+          expect(
+            actionErrors.signal(NOTIFICATION_ACTION_CHANNEL_SET).get(),
+          ).toBe(reason)
+          expect(store.channels.get()[0].allowed).toBe(true)
+        },
+      })
+    } finally {
+      wrapper.unmount()
+      connection.close()
+    }
   })
 
   it('clears the pending row when the send never leaves', async () => {

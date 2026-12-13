@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "push_subscribe",
+        "data": {
+          "endpoint": "https://push.example/abc",
+          "p256dh": "p256dh-key",
+          "auth": "auth-secret",
+          "userAgent": "FakeAgent/1.0"
+        }
+      }
+    },
+    "device-gone-during-renewal": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": { "action": "push_subscribe", "reason": "This device is already gone" },
+        "outcome": "fail"
+      }
+    }
+  }
+}

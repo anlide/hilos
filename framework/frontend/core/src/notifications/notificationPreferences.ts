@@ -94,7 +94,11 @@ export type HilosNotificationPreferencesSection = z.infer<
  * (no muted row), `false` means muted.
  */
 const preferencesChangedSchema = z.looseObject({
-  channels: z.record(z.string(), z.boolean()),
+  channels: z.preprocess(
+    (channels) =>
+      Array.isArray(channels) && channels.length === 0 ? {} : channels,
+    z.record(z.string(), z.boolean()),
+  ),
 })
 
 export type HilosNotificationPreferencesChanged = z.infer<

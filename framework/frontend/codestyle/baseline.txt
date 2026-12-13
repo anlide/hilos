@@ -61,9 +61,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_
 # HIL-2590 Status
 WIRE-CONTRACT framework/tests/wire-contracts/frame/status_files_changed.json 1 # HIL-2590
 # HIL-2591 Communications, notification center, push
-WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_created.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_preferences_changed.json 1 # HIL-2591
-WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_read.json 1 # HIL-2591
 # HIL-2595 ecommerce-shop
 # HIL-2596 strict guard
 WIRE-CONTRACT demo/polls/tests/wire-contracts/frame/guest_identity.json 1 # HIL-2596

@@ -7,9 +7,36 @@ namespace Hilos\Tests\Integration;
 use Closure;
 use Generator;
 use Hilos\API\AsyncHttpClient;
+use Hilos\Database\Identity\IdentityType;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
+use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Database\Settings\Library\SettingsLibraryAgent;
+use Hilos\Database\Settings\SettingsAccessor;
+use Hilos\Mail\Delivery\MailDeliveryChannel;
+use Hilos\Notification\Delivery\ChannelSettingsCatalog;
+use Hilos\Notification\DTO\NotificationChannelPreferenceActionDTO;
+use Hilos\Notification\DTO\NotificationMarkAllReadPayloadDTO;
+use Hilos\Notification\DTO\NotificationMarkReadPayloadDTO;
+use Hilos\Notification\NotificationDraft;
+use Hilos\Notification\NotificationGroup;
+use Hilos\Push\DTO\PushRemoveActionDTO;
+use Hilos\Push\DTO\PushUnsubscribeActionDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestMailRegistry;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
+use Hilos\Users\AccountStandingResolver;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Page\ActionRouteConfig;
@@ -46,6 +73,7 @@ use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -109,6 +137,8 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
 
     private const string CHANNEL = 'email';
 
+    private const string WIRE_ENDPOINT = 'https://push.example/abc';
+
     private const string ENDPOINT = 'https://push.example/notification-edits';
 
     private const string OTHER_ENDPOINT = 'https://push.example/notification-edits-other';
@@ -130,6 +160,10 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
     private ?SignalRouter $previousRouter = null;
 
     private ?RtContext $previousRt = null;
+    /** @var class-string<Hilos> Project facade bound before the case */
+    private string $previousFacade = Hilos::class;
+    private ?BrowserContext $previousBrowser = null;
+    private ?SettingsAccessor $previousSettings = null;
 
     /** @var array<string, SignalDTO> Signals the last {@see carry()} took off the queue beside the answer, by name */
     private array $carried = [];
@@ -147,6 +181,9 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
         Schema::initialize();
 
         $this->previousRt = Hilos::$rt;
+        $this->previousFacade = Hilos::appClass();
+        $this->previousBrowser = Hilos::$browser;
+        $this->previousSettings = Hilos::$setting;
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
         $this->previousRouter = Hilos::$sr;
@@ -165,6 +202,14 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
     protected function tearDown(): void
     {
         Hilos::$rt = $this->previousRt;
+        Hilos::$setting = $this->previousSettings;
+        if (Hilos::appClass() === NotificationEditsWireApp::class) {
+            AccountStandingResolver::forgetAll();
+            $this->previousFacade::initBrowser($this->previousBrowser);
+            if ($this->previousBrowser === null) {
+                Hilos::resetBrowser();
+            }
+        }
         SourceChangeBus::reset();
         $this->releasePersonAgents();
         TruthSourceRegistry::unregisterAgent($this->library->getId());
@@ -1189,6 +1234,388 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
         self::assertSame('This device is already gone', $reply[0]->data->data->reason);
     }
 
+    public function testMarkReadWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $id = $this->letter($userId);
+        $other = $this->letter($userId);
+        $this->bindWireBrowser($userId);
+
+        WireContract::read('action/notification_mark_read.json')->prove([
+            'request' => function (WireContractCase $case) use ($id, $other): void {
+                $payload = $this->readWireAction($case, new NotificationMarkReadPayloadDTO($id));
+                $this->dispatchWireAction($payload);
+                $frames = $this->finishWireAction();
+                self::assertCount(1, $frames);
+                self::assertSame(NotificationSignalName::READ, $frames[0]->signalName->getName());
+                self::assertNotNull($this->readAt($id));
+                self::assertNull($this->readAt($other));
+            },
+            'missing-notification' => function (WireContractCase $case) use ($other): void {
+                $this->dispatchWireAction(new WebSocketActionSignalDTO(
+                    self::ACCEPT_KEY, NotificationAction::MARK_READ, ['id' => $other + 1],
+                ));
+                $this->assertWireActionReply($case, $this->finishWireAction());
+            },
+        ]);
+    }
+
+    public function testMarkAllReadWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $this->letter($userId);
+        $this->letter($userId);
+        $this->bindWireBrowser($userId);
+        $otherUserId = self::seedPerson();
+        $this->letter($otherUserId);
+
+        WireContract::read('action/notification_mark_all_read.json')->prove([
+            'request' => function (WireContractCase $case) use ($userId, $otherUserId): void {
+                $this->dispatchWireAction($this->readWireAction($case, new NotificationMarkAllReadPayloadDTO()));
+                $frames = $this->finishWireAction();
+                self::assertCount(1, $frames);
+                self::assertSame(NotificationSignalName::READ, $frames[0]->signalName->getName());
+                self::assertSame(0, $this->unread($userId));
+                self::assertSame(1, $this->unread($otherUserId));
+            },
+            'signed-out' => function (WireContractCase $case): void {
+                $this->bindWireBrowser(null);
+                $this->dispatchWireAction(new WebSocketActionSignalDTO(self::ACCEPT_KEY, NotificationAction::MARK_ALL_READ, []));
+                $this->assertWireActionReply($case, $this->finishWireAction());
+            },
+        ]);
+    }
+
+    public function testChannelToggleWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $this->bindWireBrowser($userId);
+        $toggle = new NotificationChannelPreferenceActionDTO(self::CHANNEL, false);
+
+        WireContract::read('action/profile_notification_channel_set.json')->prove([
+            'request' => function (WireContractCase $case) use ($userId, $toggle): void {
+                $this->dispatchWireAction($this->readWireAction($case, $toggle));
+                $frames = $this->finishWireAction();
+                self::assertCount(1, $frames);
+                self::assertSame(NotificationSignalName::PREFERENCES_CHANGED, $frames[0]->signalName->getName());
+                self::assertSame(1, $this->preferenceRows($userId));
+            },
+            'signed-out' => function (WireContractCase $case) use ($toggle): void {
+                $this->bindWireBrowser(null);
+                $this->dispatchWireAction(new WebSocketActionSignalDTO(self::ACCEPT_KEY, $toggle->getAction(), $toggle->toArray()));
+                $this->assertWireActionReply($case, $this->finishWireAction());
+            },
+        ]);
+    }
+
+    public function testPushSubscribeWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $this->bindWireBrowser($userId);
+        $subscription = new PushSubscribeActionDTO(self::WIRE_ENDPOINT, 'p256dh-key', 'auth-secret', 'FakeAgent/1.0');
+
+        WireContract::read('action/push_subscribe.json')->prove([
+            'request' => function (WireContractCase $case) use ($userId, $subscription): void {
+                $this->dispatchWireAction($this->readWireAction($case, $subscription));
+                self::assertSame([], $this->finishWireAction());
+                $id = $this->subscriptionIdOf($userId, self::WIRE_ENDPOINT);
+                self::assertNotNull($id);
+                $saved = $this->deviceRow($id);
+                self::assertSame('p256dh-key', $saved['p256dh']);
+                self::assertSame('auth-secret', $saved['auth']);
+                self::assertSame('FakeAgent/1.0', $saved['user_agent']);
+            },
+            'device-gone-during-renewal' => function (WireContractCase $case) use ($userId, $subscription): void {
+                $id = $this->subscriptionIdOf($userId, self::WIRE_ENDPOINT);
+                self::assertNotNull($id);
+                $this->dispatchWireAction(new WebSocketActionSignalDTO(
+                    self::ACCEPT_KEY, $subscription->getAction(), $subscription->toArray(),
+                ));
+                $ask = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($ask);
+                self::assertSame(HilosSignalConstants::HILOS_USER_PUSH_SUBSCRIBE, $ask->signalName->getName());
+                $this->asPerson($userId, static fn () => Hilos::$db->pushSubscriptions->actions->removeOwned($userId, $id));
+                $this->assertWireActionReply($case, $this->finishRenewal($ask));
+                self::assertNull($this->subscriptionIdOf($userId, self::WIRE_ENDPOINT));
+            },
+        ]);
+    }
+
+    public function testPushUnsubscribeWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $this->subscribe($userId, self::WIRE_ENDPOINT);
+        $this->bindWireBrowser($userId);
+        $unsubscribe = new PushUnsubscribeActionDTO(self::WIRE_ENDPOINT);
+
+        WireContract::read('action/push_unsubscribe.json')->prove([
+            'request' => function (WireContractCase $case) use ($userId, $unsubscribe): void {
+                $this->dispatchWireAction($this->readWireAction($case, $unsubscribe));
+                self::assertSame([], $this->finishWireAction());
+                self::assertNull($this->subscriptionIdOf($userId, self::WIRE_ENDPOINT));
+            },
+            'signed-out' => function (WireContractCase $case) use ($unsubscribe): void {
+                $this->bindWireBrowser(null);
+                $this->dispatchWireAction(new WebSocketActionSignalDTO(
+                    self::ACCEPT_KEY, $unsubscribe->getAction(), $unsubscribe->toArray(),
+                ));
+                $this->assertWireActionReply($case, $this->finishWireAction());
+            },
+        ]);
+    }
+
+    /** Proves the accepted socket request can remove the device and is refused when repeated. */
+    public function testPushRemoveWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $this->subscribe($userId, self::WIRE_ENDPOINT);
+        $id = $this->subscriptionIdOf($userId, self::WIRE_ENDPOINT);
+        self::assertNotNull($id);
+        $this->bindWireBrowser($userId);
+        $remove = new PushRemoveActionDTO($id);
+        $request = null;
+
+        WireContract::read('action/push_remove.json')->prove([
+            'request' => function (WireContractCase $case) use ($remove, &$request): void {
+                $request = $this->readWireAction($case, $remove, '1');
+            },
+            'removed' => function (WireContractCase $case) use ($userId, &$request): void {
+                self::assertNotNull($request);
+                $this->dispatchWireAction($request);
+                $this->assertWireActionReply($case, $this->finishWireAction());
+                self::assertNull($this->subscriptionIdOf($userId, self::WIRE_ENDPOINT));
+            },
+            'already-gone' => function (WireContractCase $case) use (&$request): void {
+                self::assertNotNull($request);
+                $this->dispatchWireAction($request);
+                $this->assertWireActionReply($case, $this->finishWireAction());
+            },
+        ]);
+    }
+
+    /** Proves the recipient sees the notification that emit created for them. */
+    public function testNotificationCreatedWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $this->bindWireGroupBrowser($userId);
+
+        WireContract::read('frame/notification_created.json')->prove([
+            'created-unread' => function (WireContractCase $case) use ($userId): void {
+                $id = ExecutionContext::run(
+                    new ExecutionFrame(agentId: $this->library->getId()),
+                    fn (): int => $this->library->emit(new NotificationDraft(
+                        $userId, 'test.notice', 'Price alert', NotificationSeverity::INFO,
+                        'The price crossed your limit.', ['symbol' => 'BTC'],
+                    )),
+                );
+                $frame = $this->assertWireGroupFrame($case, $this->finishWireAction(), $userId);
+                $data = json_decode($frame, true, flags: JSON_THROW_ON_ERROR)[SignalPayloadConstants::FIELD_DATA];
+                self::assertSame($id, $data['id']);
+                self::assertSame($userId, $data['userId']);
+                self::assertNull($this->readAt($id));
+                self::assertSame(1, $this->unread($userId));
+            },
+        ]);
+    }
+
+    /** Proves the subscriber receives the read updates for one notification and for all. */
+    public function testNotificationReadWireContract(): void
+    {
+        $userId = self::seedPerson();
+        $id = $this->letter($userId);
+        $this->letter($userId);
+        $this->bindWireGroupBrowser($userId);
+
+        WireContract::read('frame/notification_read.json')->prove([
+            'one' => function (WireContractCase $case) use ($userId, $id): void {
+                $this->dispatchWireAction(new WebSocketActionSignalDTO(self::ACCEPT_KEY, NotificationAction::MARK_READ, ['id' => $id]));
+                $frames = $this->finishWireAction();
+                $this->assertWireGroupFrame($case, $frames, $userId);
+                self::assertInstanceOf(NotificationReadSignalData::class, $frames[0]->data->data);
+                self::assertSame($id, $frames[0]->data->data->id);
+                self::assertSame(1, $this->unread($userId));
+            },
+            'all' => function (WireContractCase $case) use ($userId): void {
+                $this->dispatchWireAction(new WebSocketActionSignalDTO(self::ACCEPT_KEY, NotificationAction::MARK_ALL_READ, []));
+                $this->assertWireGroupFrame($case, $this->finishWireAction(), $userId);
+                self::assertSame(0, $this->unread($userId));
+            },
+        ]);
+    }
+
+    public function testNotificationPreferencesChangedWireContract(): void
+    {
+        $addressed = self::seedPerson();
+        self::seedIdentity($addressed, IdentityType::MAGIC_LINK, 'person@example.test');
+        $unaddressed = self::seedPerson();
+        $this->bindWireBrowser($addressed);
+        Hilos::$setting = new SettingsAccessor(ChannelSettingsCatalog::class);
+        TruthSourceRegistry::register(HilosDbContext::settings, TruthSourceKeys::all(), SettingsLibraryAgent::AGENT_TYPE);
+        try {
+            ExecutionContext::run(new ExecutionFrame(agentId: SettingsLibraryAgent::AGENT_TYPE), static function (): void {
+                Hilos::$db->settings->actions->add(new MailDeliveryChannel()->enabledSettingKey(), true, Hilos::$setting->catalog());
+            });
+        } finally {
+            TruthSourceRegistry::unregister(HilosDbContext::settings, SettingsLibraryAgent::AGENT_TYPE);
+        }
+
+        WireContract::read('frame/notification_preferences_changed.json')->prove([
+            'addressed-email' => fn (WireContractCase $case) => $this->assertMutedChannelFrame($case, $addressed),
+            'no-addresses' => fn (WireContractCase $case) => $this->assertMutedChannelFrame($case, $unaddressed),
+        ]);
+    }
+
+    /** @param ?int $userId Acting person, or null once the browser is signed out */
+    private function bindWireBrowser(?int $userId): void
+    {
+        if ($userId !== null) {
+            $this->bindBrowser($userId);
+        }
+        NotificationEditsWireApp::initBrowser(new IdentityTestBrowser($userId, false));
+        Hilos::$sr = new class extends SignalRouter {
+            /** @return class-string<Hilos> Project declaring the notification library */
+            protected function hilosClass(): string
+            {
+                return NotificationEditsWireApp::class;
+            }
+        };
+        AccountStandingResolver::forgetAll();
+    }
+
+    /** @param int $userId Person whose notification group the test browser joins */
+    private function bindWireGroupBrowser(int $userId): void
+    {
+        $this->bindWireBrowser($userId);
+        $group = NotificationGroup::forUser($userId);
+        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO(self::ACCEPT_KEY, $group), membershipGeneration: 0);
+    }
+
+    /**
+     * @param WireContractCase $case Browser input
+     * @param ActionPayloadDTO $expected Payload expected from the scenario
+     * @param ?string $requestId Expected correlation id
+     * @return WebSocketActionSignalDTO Accepted WebSocket action for the worker
+     */
+    private function readWireAction(WireContractCase $case, ActionPayloadDTO $expected, ?string $requestId = null): WebSocketActionSignalDTO
+    {
+        $this->drainSignals();
+        $client = WebSocketClientTestProbe::createSocketless();
+        $client->acceptKey = self::ACCEPT_KEY;
+        $client->acceptedActions = [$expected->getAction()];
+        $client->acceptJson($case->text());
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal, $case->name);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+        self::assertSame(self::ACCEPT_KEY, $signal->data->acceptKey);
+        self::assertSame($expected->getAction(), $signal->data->action);
+        self::assertSame($requestId, $signal->data->requestId, $case->name);
+        self::assertSame($expected->toArray(), $signal->data->data, $case->name);
+        $dto = Hilos::$sr->createAgentActionPayloadDTO($signal->data->action, $signal->data->data, $this->library->getType());
+        self::assertInstanceOf($expected::class, $dto);
+        self::assertSame($expected->toArray(), $dto->toArray(), $case->name);
+
+        return $signal->data;
+    }
+
+    /** @param WebSocketActionSignalDTO $request Action to deliver to its declared worker host */
+    private function dispatchWireAction(WebSocketActionSignalDTO $request): void
+    {
+        $this->drainSignals();
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->library->getId()),
+            fn () => $this->wireRouter()->dispatchAction($request, 'websocket'),
+        );
+    }
+
+    /** @return PageSignalRouter The notifications library worker's action and signal dispatcher */
+    private function wireRouter(): PageSignalRouter
+    {
+        return new PageSignalRouter(new HilosPageFactory($this->library, NotificationEditsWireApp::class), new ActionRouteConfig());
+    }
+
+    /** @return list<SignalDTO> Browser frames from the request and its completed handover, if any */
+    private function finishWireAction(): array
+    {
+        $frames = [];
+        $ask = null;
+        foreach ($this->drainSignals() as $signal) {
+            if ($signal->data instanceof WebSocketSignalData) {
+                $frames[] = $signal;
+            } elseif ($signal->data instanceof AgentSignalData) {
+                self::assertNull($ask, 'The library hands off the action once');
+                $ask = $signal;
+            }
+        }
+        if ($ask === null) {
+            return $frames;
+        }
+
+        self::assertSame([], $frames, 'The library waits for the personal owner');
+        $this->deliverToPerson($ask);
+        $answer = null;
+        foreach ($this->drainSignals() as $signal) {
+            if ($signal->data instanceof WebSocketSignalData) {
+                $frames[] = $signal;
+            } elseif ($signal->data instanceof AgentSignalData) {
+                self::assertNull($answer, 'The personal owner answers the library once');
+                self::assertSame(HilosSignalConstants::HILOS_USER_NOTIFICATION_WRITE_DONE, $signal->signalName->getName());
+                $answer = $signal;
+            }
+        }
+        self::assertNotNull($answer);
+
+        return [...$frames, ...$this->resumeAtLibrary($answer)];
+    }
+
+    /**
+     * @param WireContractCase $case Expected personal reply
+     * @param list<SignalDTO> $frames Browser frames after the action
+     */
+    private function assertWireActionReply(WireContractCase $case, array $frames): void
+    {
+        self::assertCount(1, $frames, $case->name);
+        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+        self::assertSame(self::ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($frames[0]));
+    }
+
+    /**
+     * @param WireContractCase $case Expected group signal
+     * @param list<SignalDTO> $frames Browser frames after the operation
+     * @param int $userId Group recipient
+     * @return string Serialized frame selected for the subscriber
+     */
+    private function assertWireGroupFrame(WireContractCase $case, array $frames, int $userId): string
+    {
+        self::assertCount(1, $frames, $case->name);
+        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+        $destinations = iterator_to_array(Hilos::$sr->localClientCandidates($frames[0]), false);
+        self::assertCount(1, $destinations, $case->name);
+        self::assertInstanceOf(WebSocketDestination::class, $destinations[0]);
+        self::assertSame(self::ACCEPT_KEY, $destinations[0]->acceptKey);
+        self::assertSame(NotificationGroup::forUser($userId), $destinations[0]->group);
+        self::assertSame(SignalTypeConstants::WS_GROUP, $frames[0]->signalType->getType());
+        $frame = WireContractServer::frame($frames[0]);
+        $case->assertSent($frame);
+
+        return $frame;
+    }
+
+    /**
+     * @param WireContractCase $case Expected preference projection
+     * @param int $userId Person toggling their email preference
+     */
+    private function assertMutedChannelFrame(WireContractCase $case, int $userId): void
+    {
+        $this->bindWireGroupBrowser($userId);
+        $toggle = new NotificationChannelPreferenceActionDTO(self::CHANNEL, false);
+        $this->dispatchWireAction(new WebSocketActionSignalDTO(self::ACCEPT_KEY, $toggle->getAction(), $toggle->toArray()));
+        $this->assertWireGroupFrame($case, $this->finishWireAction(), $userId);
+        self::assertSame(1, $this->preferenceRows($userId));
+    }
+
     /** @param int $userId Person bound to the acting browser */
     private function bindBrowser(int $userId): void
     {
@@ -1691,6 +2118,20 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
             Database::sqlRun((string)file_get_contents($stub));
         }
     }
+}
+
+/** Supplies the declared browser action routes and the real email descriptor. */
+abstract class NotificationEditsWireApp extends Hilos
+{
+    public const array AGENTS = [
+        NotificationEditsTestLibrary::AGENT_TYPE => [AgentRegistryKey::WORKER => NotificationEditsTestLibrary::class],
+        IntegrationUserAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => IntegrationUserAgent::class,
+            AgentRegistryKey::INDEXED => true,
+        ],
+    ];
+
+    protected const string NOTIFICATION_CHANNEL_REGISTRY = ServiceKeyTestMailRegistry::class;
 }
 
 /** The framework's notifications library under a test name, with nothing overridden. */

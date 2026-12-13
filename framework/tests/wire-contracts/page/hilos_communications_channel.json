@@ -1,0 +1,68 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_communications_channel",
+          "payload": {
+            "data": {
+              "channelSummary": {
+                "channel": "email",
+                "label": "Email",
+                "enabled": false,
+                "configured": false,
+                "driver": "smtp",
+                "missingFields": 8,
+                "fieldCount": 8,
+                "secretFieldCount": 2,
+                "overriddenFieldCount": 0
+              },
+              "pageLabel": "Channel",
+              "pageLead": "A single communication channel and its configuration.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_communications",
+                  "label": "Communications"
+                },
+                {
+                  "page": "hilos_communications_channel",
+                  "label": "Channel"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_communications_channel",
+                "label": "Channel",
+                "lead": "A single communication channel and its configuration."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_communications_channel",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_communications_channel_configuration",
+                  "label": "Configuration"
+                },
+                {
+                  "page": "hilos_communications_deliveries",
+                  "label": "Deliveries"
+                },
+                {
+                  "page": "hilos_communications_channel_frame",
+                  "label": "Letter frame"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

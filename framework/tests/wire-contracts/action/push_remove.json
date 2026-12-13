@@ -1,0 +1,26 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "push_remove", "data": { "subscriptionId": 1 }, "requestId": "1" }
+    },
+    "removed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "push_remove", "requestId": "1", "message": "Device removed" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "already-gone": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": { "action": "push_remove", "reason": "This device is already gone", "requestId": "1" },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

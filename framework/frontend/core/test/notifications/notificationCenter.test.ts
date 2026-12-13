@@ -14,6 +14,7 @@ import {
 import { GROUP_SIGNAL_SCHEMAS } from '../../src/protocol/groupError.js'
 import { SESSION_SIGNAL_SCHEMAS } from '../../src/session/sessionScope.js'
 import { createSignal } from '../../src/state/signal.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /** Scripted stand-in for the browser WebSocket; tests drive callbacks explicitly. */
 class MockWebSocket implements WebSocketLike {
@@ -414,6 +415,75 @@ describe('notification binder', () => {
 
     MockWebSocket.last.message(frame('notification_read', { id: 2 }))
     expect(store.unreadCount.get()).toBe(1)
+  })
+
+  it('ingests the created notification from its wire contract', async () => {
+    const { connection, store, userId } = boot()
+    connection.connect()
+    MockWebSocket.last.open()
+    answerSession()
+    userId.set(1)
+    const previous = row({ id: 1, userId: 1 })
+    store.ingestSnapshot({ recent: [previous], unreadCount: 1 })
+
+    try {
+      await readWireContract('frame/notification_created.json').prove({
+        'created-unread': ({ text }) => {
+          MockWebSocket.last.message(text)
+          expect(store.notifications.get()).toStrictEqual([
+            {
+              id: 2,
+              userId: 1,
+              type: 'test.notice',
+              severity: 'info',
+              title: 'Price alert',
+              body: 'The price crossed your limit.',
+              data: { symbol: 'BTC' },
+              readAt: null,
+              createdAt: 1735689600000,
+            },
+            previous,
+          ])
+          expect(store.unreadCount.get()).toBe(2)
+        },
+      })
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('marks one and then all notifications from their wire contract', async () => {
+    const { connection, store, userId } = boot()
+    connection.connect()
+    MockWebSocket.last.open()
+    answerSession()
+    userId.set(42)
+    const first = row({ id: 1 })
+    const other = row({ id: 2 })
+    store.ingestSnapshot({ recent: [other, first], unreadCount: 2 })
+
+    try {
+      await readWireContract('frame/notification_read.json').prove({
+        one: ({ text }) => {
+          MockWebSocket.last.message(text)
+          expect(store.notifications.get()).toStrictEqual([
+            other,
+            { ...first, readAt: expect.any(Number) },
+          ])
+          expect(store.unreadCount.get()).toBe(1)
+        },
+        all: ({ text }) => {
+          MockWebSocket.last.message(text)
+          expect(store.notifications.get()).toStrictEqual([
+            { ...other, readAt: expect.any(Number) },
+            { ...first, readAt: expect.any(Number) },
+          ])
+          expect(store.unreadCount.get()).toBe(0)
+        },
+      })
+    } finally {
+      connection.close()
+    }
   })
 
   it('re-joins the group once the reconnected socket answers', () => {

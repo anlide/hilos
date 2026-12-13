@@ -1,0 +1,16 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "notification_mark_read", "data": { "id": 1 } }
+    },
+    "missing-notification": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": { "action": "notification_mark_read", "reason": "Notification not found" },
+        "outcome": "fail"
+      }
+    }
+  }
+}

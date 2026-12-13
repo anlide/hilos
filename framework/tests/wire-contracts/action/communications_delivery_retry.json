@@ -1,0 +1,40 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "communications_delivery_retry",
+        "data": {
+          "deliveryId": 1
+        },
+        "requestId": "1"
+      }
+    },
+    "retried": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "communications_delivery_retry",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "still-pending": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "communications_delivery_retry",
+          "reason": "Only failed deliveries can be retried",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

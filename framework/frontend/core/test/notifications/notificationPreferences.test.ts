@@ -1,14 +1,27 @@
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
+import { createHilosProfileHeadStore } from '../../src/profile/profileHead.js'
+import {
+  PROFILE_SECOND_FACTOR_SECTION,
+  readHilosSecondFactorState,
+} from '../../src/profile/secondFactor.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
+import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { notificationChannelIcon } from '../../src/base/index.js'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { bindPageScope } from '../../src/subscription/bindPageScope.js'
+import { Socket } from '../status/fixtures.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 import {
   createHilosNotificationPreferencesStore,
   startHilosNotificationPreferences,
   describeHilosNotificationChannels,
   hilosNotificationAddressSection,
+  NOTIFICATION_SIGNAL_PREFERENCES_CHANGED,
   notificationPreferencesSectionSchema,
+  PROFILE_NOTIFICATION_PREFERENCES_SECTION,
   type HilosNotificationPreferencesSection,
 } from '../../src/notifications/notificationPreferences.js'
 
@@ -247,6 +260,184 @@ describe('notification preferences store', () => {
 })
 
 describe('notification preferences page binding', () => {
+  it('binds the profile notifications response from its wire contract', async () => {
+    function assertPage(text: string, address: string | null) {
+      const socket = new Socket()
+      const { connection, actions } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: () => socket,
+      })
+      const scopes = new ScopeManager()
+      const pages = bindPageScope(connection, scopes)
+      const head = createHilosProfileHeadStore({ connection, scopes, actions })
+      const photoSection = scopes.pageDataSignal('profilePhoto')
+      const secondFactorSection = scopes.pageDataSignal(
+        PROFILE_SECOND_FACTOR_SECTION,
+      )
+      const store = createHilosNotificationPreferencesStore()
+      const stop = startHilosNotificationPreferences(
+        { connection, scopes },
+        store,
+      )
+      const addressSection = hilosNotificationAddressSection(scopes)
+      const identity = pageIdentity(scopes)
+      const page = HilosPages.PROFILE_NOTIFICATIONS
+
+      try {
+        connection.connect()
+        socket.emit('open')
+        pages.releaseOnSession()
+        pages.subscribe(page)
+        socket.emit('message', { data: text })
+
+        expect(scopes.page()?.key).toBe(page)
+        expect(photoSection.get()).toBe(false)
+        expect(head.photoEnabled.get()).toBe(false)
+        expect(
+          readHilosSecondFactorState(secondFactorSection.get()),
+        ).toStrictEqual({
+          enabled: true,
+          authenticators: [],
+          backupCodesLeft: 0,
+          backupCodesTotal: 0,
+          required: false,
+          resetWait: {
+            days: 8,
+            pendingDays: null,
+            pendingFrom: null,
+            defaultDays: 8,
+            minDays: 1,
+            maxDays: 30,
+          },
+          reset: null,
+        })
+        expect(store.channels.get()).toStrictEqual([
+          {
+            channel: 'email',
+            label: 'Email',
+            allowed: true,
+            hasAddress: address !== null,
+            address,
+          },
+        ])
+        expect(store.mandatoryNote.get()).toBe(true)
+        expect(addressSection.get()).toStrictEqual({
+          page: HilosPages.PROFILE_SIGN_IN,
+          label: 'Ways to sign in',
+        })
+        expect(identity.get()).toStrictEqual({
+          label: 'Notifications',
+          lead: 'Which channels reach you.',
+          breadcrumb: [{ page: HilosPages.PROFILE, label: 'Profile' }],
+          children: [],
+          pageHeadOwner: {
+            page: HilosPages.PROFILE,
+            label: 'Profile',
+            lead: 'Your account and everything that belongs to it.',
+            icon: null,
+          },
+          pageTabs: [
+            { page: HilosPages.PROFILE_SIGN_IN, label: 'Ways to sign in' },
+            { page, label: 'Notifications' },
+          ],
+        })
+      } finally {
+        stop()
+        pages.unsubscribe()
+        connection.close()
+      }
+    }
+
+    await readWireContract('page/hilos_profile_notifications.json').prove({
+      'with-email': ({ text }) => assertPage(text, 'person@example.test'),
+      'without-email': ({ text }) => assertPage(text, null),
+    })
+  })
+
+  it('delivers both changed channel maps from their wire contract', async () => {
+    const socket = new Socket()
+    const { connection } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const scopes = new ScopeManager()
+    const page = scopes.openPage(HilosPages.PROFILE_NOTIFICATIONS)
+    page.data.set(PROFILE_NOTIFICATION_PREFERENCES_SECTION, sampleSection())
+    const store = createHilosNotificationPreferencesStore()
+    const stop = startHilosNotificationPreferences(
+      { connection, scopes },
+      store,
+    )
+    const received = vi.fn()
+    connection.on('projectSignal', received)
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      await readWireContract(
+        'frame/notification_preferences_changed.json',
+      ).prove({
+        'addressed-email': ({ text }) => {
+          store.markPending('email')
+          socket.emit('message', { data: text })
+          expect(received).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              type: NOTIFICATION_SIGNAL_PREFERENCES_CHANGED,
+              data: { channels: { email: false } },
+            }),
+          )
+          expect(store.channels.get()[0].allowed).toBe(false)
+          expect(store.pending.get().has('email')).toBe(false)
+        },
+        'no-addresses': ({ text }) => {
+          received.mockClear()
+          const section = sampleSection()
+          section.channels[0].hasAddress = false
+          page.data.set(PROFILE_NOTIFICATION_PREFERENCES_SECTION, section)
+          store.markPending('email')
+          socket.emit('message', { data: text })
+          expect(received).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              type: NOTIFICATION_SIGNAL_PREFERENCES_CHANGED,
+              data: { channels: {} },
+            }),
+          )
+          expect(store.channels.get()).toStrictEqual(section.channels)
+          expect(store.pending.get().has('email')).toBe(true)
+        },
+      })
+    } finally {
+      stop()
+      connection.close()
+    }
+  })
+
+  it.each([
+    { channels: [false] },
+    { channels: null },
+    { channels: { email: 'off' } },
+  ])('rejects a changed signal with an invalid channel map (%j)', (data) => {
+    const socket = new Socket()
+    const { connection } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const received = vi.fn()
+    const failure = vi.fn()
+    connection.on('projectSignal', received)
+    connection.on('parseFailure', failure)
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      socket.push('notification_preferences_changed', data)
+      expect(failure).toHaveBeenCalledOnce()
+      expect(received).not.toHaveBeenCalled()
+    } finally {
+      connection.close()
+    }
+  })
+
   it('takes the initial section, follows changes and stops cleanly', () => {
     const listeners = new Set<(signal: ProjectSignal) => void>()
     const scopes = new ScopeManager()

@@ -19,6 +19,12 @@ import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { bindTimeZoneState } from '../../../src/timeZone/timeZoneState.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  receivesCommunicationsRefusal,
+  receivesCommunicationsSuccess,
+  sendsCommunicationsRequest,
+} from './communicationsWireSocket.js'
 
 /** Build a delivery-journal row whose inline `delivery` slot carries the given fields. */
 function deliveryRow(
@@ -226,6 +232,21 @@ describe('createHilosDeliveriesActions', () => {
     expect(calls).toEqual([
       { action: 'communications_delivery_retry', payload: { deliveryId: 42 } },
     ])
+  })
+
+  it('sends the delivery retry and reads its wire replies', async () => {
+    const retry = (context: HilosDeliveriesContext) =>
+      createHilosDeliveriesActions(context).sendDeliveryRetry(1)
+    const action = 'communications_delivery_retry'
+    await readWireContract('action/communications_delivery_retry.json').prove({
+      request: sendsCommunicationsRequest(retry),
+      retried: receivesCommunicationsSuccess(retry, action),
+      'still-pending': receivesCommunicationsRefusal(
+        retry,
+        action,
+        'Only failed deliveries can be retried',
+      ),
+    })
   })
 })
 
