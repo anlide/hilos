@@ -5,6 +5,7 @@ import {
   type ActionLifecycle,
   type ActionResult,
 } from '../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import {
   type ConnectionState,
   type HilosConnection,
@@ -19,12 +20,16 @@ import {
   HILOS_PROFILE_PHOTO_UPLOAD_TARGET,
   PROFILE_PHOTO_REMOVE_ACTION,
   PROFILE_PHOTO_SET_ACTION,
+  type HilosProfilePhotoFlow,
 } from '../../src/profile/profilePhoto.js'
 import {
   openHilosPhoto,
   renderHilosPhotoSquare,
 } from '../../src/profile/photoPick.js'
-import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../src/protocol/constants.js'
+import {
+  SIGNAL_TYPE_ACTION_SUCCESS,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+} from '../../src/protocol/constants.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { createSignal, type WritableSignal } from '../../src/state/signal.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
@@ -41,6 +46,12 @@ import {
   UPLOAD_ACTION_INIT,
   UPLOAD_PHASE_UPLOADING,
 } from '../../src/uploads/uploadProtocol.js'
+import { Socket } from '../status/fixtures.js'
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 const uploadMockState = vi.hoisted(() => ({ useReal: false }))
 
@@ -137,7 +148,133 @@ function completeUpload(): void {
   ])
 }
 
+async function submitPhotoUpload(flow: HilosProfilePhotoFlow): Promise<void> {
+  uploads.set([])
+  await flow.pick(new File(['a'], 'photo.png', { type: 'image/png' }))
+  await flow.save()
+  completeUpload()
+}
+
+function openPhotoWire() {
+  const socket = new Socket()
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  const flow = createHilosProfilePhotoFlow(
+    { connection, actions, scopes: new ScopeManager() },
+    createSignal<string | null>(null),
+  )
+  connection.connect()
+  socket.emit('open')
+  flow.open()
+
+  return { connection, flow, socket }
+}
+
+function photoAction(
+  initialPhoto: string | null,
+  submit: (flow: HilosProfilePhotoFlow) => Promise<void> | void,
+): SessionActionSender {
+  return async ({ connection, actions, scopes, onClose }) => {
+    const dispatch = vi.spyOn(actions, 'dispatch')
+    const flow = createHilosProfilePhotoFlow(
+      { connection, actions, scopes },
+      createSignal(initialPhoto),
+    )
+    onClose(flow.dispose)
+    flow.open()
+    await submit(flow)
+
+    expect(dispatch).toHaveBeenCalledOnce()
+    const result = dispatch.mock.results[0]
+    if (result?.type !== 'return') {
+      throw new Error('Photo submission did not return an action handle')
+    }
+
+    return result.value
+  }
+}
+
 describe('profile photo flow', () => {
+  it('sends the set action and handles acceptance and both kinds of refusal', async () => {
+    const submit = photoAction(null, submitPhotoUpload)
+
+    await readWireContract('action/hilos_profile_photo_set.json').prove({
+      request: sessionActionProof(submit),
+      accepted: sessionActionProof(submit, 'accepted'),
+      'upload-missing': sessionActionProof(submit, {
+        action: PROFILE_PHOTO_SET_ACTION,
+        reason: 'This file is gone; upload it again',
+        errorCode: undefined,
+      }),
+      'check-unavailable': async (sample) => {
+        const { connection, flow, socket } = openPhotoWire()
+        try {
+          await submitPhotoUpload(flow)
+          expect(socket.send).toHaveBeenCalledOnce()
+          socket.emit('message', {
+            data: JSON.stringify({
+              type: SIGNAL_TYPE_ACTION_SUCCESS,
+              data: { action: PROFILE_PHOTO_SET_ACTION, requestId: '1' },
+              outcome: 'success',
+              requestId: '1',
+            }),
+          })
+          await Promise.resolve()
+          expect(flow.busy.get()).toBe(true)
+          expect(flow.refusal.get()).toBeNull()
+
+          socket.emit('message', { data: sample.text })
+          expect(flow.refusal.get()).toBe('Photos cannot be checked right now.')
+          expect(flow.busy.get()).toBe(false)
+          expect(flow.step.get()).toBe('crop')
+        } finally {
+          flow.dispose()
+          connection.close()
+        }
+      },
+    })
+  })
+
+  it('sends the remove action and settles its tracked replies', async () => {
+    const submit = photoAction('/_hilos/file?id=1', (flow) => {
+      void flow.remove()
+    })
+
+    await readWireContract('action/hilos_profile_photo_remove.json').prove({
+      request: sessionActionProof(submit),
+      removed: sessionActionProof(submit, 'accepted'),
+      'check-unavailable': sessionActionProof(submit, {
+        action: PROFILE_PHOTO_REMOVE_ACTION,
+        reason: 'Photos cannot be checked right now.',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('applies both moderation check frames to the photo flow', async () => {
+    const { connection, flow, socket } = openPhotoWire()
+    try {
+      await submitPhotoUpload(flow)
+      await readWireContract('frame/hilos_moderation_check.json').prove({
+        started: (sample) => {
+          expect(flow.checking.get()).toBe(false)
+          socket.emit('message', { data: sample.text })
+          expect(flow.checking.get()).toBe(true)
+        },
+        finished: (sample) => {
+          expect(flow.checking.get()).toBe(true)
+          socket.emit('message', { data: sample.text })
+          expect(flow.checking.get()).toBe(false)
+        },
+      })
+    } finally {
+      flow.dispose()
+      connection.close()
+    }
+  })
+
   it('moves from pick to crop, then uploads and dispatches the set action', async () => {
     const { flow, photo, emit, dispatch } = setup()
     flow.open()

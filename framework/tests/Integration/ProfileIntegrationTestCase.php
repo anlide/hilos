@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Generator;
 use Hilos\Auth\AccountDeletion\AccountDeletionSettingsCatalog;
 use Hilos\Auth\Code\DTO\CodeSendReplyDTO;
@@ -20,6 +21,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\LogicException;
@@ -80,7 +82,10 @@ use Hilos\Runtime\View\Collection\HilosProfileNameChanges;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosCodeSendAttempt;
 use Hilos\Sms\HilosSmsSender;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AdminAudience;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -111,6 +116,7 @@ use ReflectionProperty;
 abstract class ProfileIntegrationTestCase extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     /** Frames the library sends the person's agent, each answered under its own name. */
     private const array PERSON_ASKS = [
@@ -183,6 +189,7 @@ abstract class ProfileIntegrationTestCase extends HilosSessionIntegrationTestCas
     protected const int TTL_SECONDS = 3600;
 
     private const int CREATED_AT = 1790416800000;
+    private const string WIRE_REQUEST_ID = '1';
 
     protected ProfileIntegrationLibrary $library;
 
@@ -274,6 +281,51 @@ abstract class ProfileIntegrationTestCase extends HilosSessionIntegrationTestCas
         self::runExtraStubs(down: true);
 
         parent::tearDown();
+    }
+
+    /** Mounts the profile fixture's library as the owner of the actual action registrations. */
+    protected function useProfileWireRouter(): void
+    {
+        Hilos::$sr = new class extends SignalRouter {
+            /** @return class-string<Hilos> Topology with the inherited profile action declarations */
+            protected function hilosClass(): string
+            {
+                return ProfileWireProject::class;
+            }
+        };
+    }
+
+    /**
+     * @param string $action Action declared by the profile's users library
+     * @param ActionPayloadDTO $dto Independently prepared request payload
+     * @return string Correlated reply from the dispatcher or the person-agent round trip
+     */
+    protected function profileWireReply(string $action, ActionPayloadDTO $dto): string
+    {
+        return $this->sessionReplyFrame(
+            $this->library,
+            new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $dto->toArray(), self::WIRE_REQUEST_ID),
+            null,
+            $this->carryProfileWireFrames(...),
+        );
+    }
+
+    /**
+     * @param WireContract $contract Shared profile action sample
+     * @param string $action Action declared by the profile's users library
+     * @param ActionPayloadDTO $dto Expected request payload, independent of the sample
+     * @param array<string, string> $replies Independently dispatched server replies by case name
+     */
+    protected function proveProfileWireAction(WireContract $contract, string $action, ActionPayloadDTO $dto, array $replies): void
+    {
+        $request = new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $dto->toArray(), self::WIRE_REQUEST_ID);
+        $proofs = [
+            'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest($case, $this->library, $request, $dto::class),
+        ];
+        foreach ($replies as $name => $reply) {
+            $proofs[$name] = static fn (WireContractCase $case) => $case->assertSent($reply);
+        }
+        $contract->prove($proofs);
     }
 
     /**
@@ -573,6 +625,33 @@ abstract class ProfileIntegrationTestCase extends HilosSessionIntegrationTestCas
         }
 
         return $updates;
+    }
+
+    /**
+     * The profile holder publishes session state once it has written the flow. Deliver that frame
+     * on the fixture's receiving worker so its real handler can emit the waiting action's reply.
+     *
+     * @return list<SignalDTO> Queue in delivery order, including the browser reply
+     */
+    private function carryProfileWireFrames(): array
+    {
+        $frames = $this->drainSignals();
+        $states = array_filter(
+            $frames,
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_SESSION_STATE,
+        );
+        if ($states === []) {
+            return $frames;
+        }
+
+        $this->withSessionWireTopology(function (OnlineTestingAgent $recipient) use ($states, &$frames): void {
+            foreach ($states as $state) {
+                Hilos::$sr->queueSignalEnvelope($state);
+            }
+            array_push($frames, ...$this->carrySessionWireQueue($recipient));
+        }, [self::ACCEPT_KEY => self::SESSION_TOKEN]);
+
+        return $frames;
     }
 
     /**
@@ -882,4 +961,12 @@ final class ProfileIntegrationAdminAudience extends AdminAudience
 abstract class ProfileIntegrationAdminHilos extends Hilos
 {
     protected const string ADMIN_AUDIENCE = ProfileIntegrationAdminAudience::class;
+}
+
+/** Topology used to resolve the profile action DTOs from their library's registrations. */
+abstract class ProfileWireProject extends Hilos
+{
+    public const array AGENTS = [
+        ProfileIntegrationLibrary::AGENT_TYPE => [AgentRegistryKey::WORKER => ProfileIntegrationLibrary::class],
+    ];
 }

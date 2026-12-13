@@ -12,6 +12,7 @@ import {
   ActionError,
   type ActionLifecycle,
 } from '../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import { HilosConnection } from '../../src/connection/HilosConnection.js'
 import {
   createHilosProfileRename,
@@ -20,6 +21,8 @@ import {
   type HilosProfileRename,
 } from '../../src/profile/profileRename.js'
 import { createSignal } from '../../src/state/signal.js'
+import { Socket } from '../status/fixtures.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 const SKIP = { required: false, purpose: 'change your name' }
 const ASK = { required: true, purpose: 'change your name', method: 'password' }
@@ -94,6 +97,43 @@ function setupBinding() {
 }
 
 describe('standard profile rename binding', () => {
+  it('sends an untracked name change and receives the refusal in the error store', async () => {
+    const socket = new Socket()
+    const { connection, actionErrors } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const rename = createHilosProfileRename(connection, actionErrors)
+    const refused = vi.fn()
+    const stop = connection.on('actionError', refused)
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      await readWireContract('action/hilos_profile_name_set.json').prove({
+        request: (sample) => {
+          expect(rename.send('Grace')).toBe(true)
+          expect(socket.send).toHaveBeenCalledOnce()
+          sample.expectSent(String(socket.send.mock.lastCall?.[0]))
+        },
+        'check-unavailable': (sample) => {
+          expect(rename.refusal.get()).toBeNull()
+          socket.emit('message', { data: sample.text })
+          expect(rename.refusal.get()).toBe(
+            'Names cannot be checked right now.',
+          )
+          expect(refused).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ requestId: undefined }),
+          )
+        },
+      })
+    } finally {
+      stop()
+      actionErrors.dispose()
+      connection.close()
+    }
+  })
+
   it('sends the exact framework action and payload with the standard operation and bounds', () => {
     const { connection, errors, sendAction } = setupBinding()
     const rename = createHilosProfileRename(connection, errors)

@@ -1,4 +1,7 @@
-import { sessionActionProof } from '../wireContract/sessionActionProof.js'
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
 import {
   readWireContract,
   type WireContractProof,
@@ -19,6 +22,10 @@ import {
 } from '../../src/auth/authSendProgress.js'
 import {
   PASSWORD_CHANGE_OPERATION,
+  PROFILE_CHANGE_PASSWORD_ACTION,
+  PROFILE_CHANGE_PASSWORD_CODE_CONFIRM_ACTION,
+  PROFILE_CHANGE_PASSWORD_CODE_REQUEST_ACTION,
+  PROFILE_CHANGE_PASSWORD_OPEN_ACTION,
   createHilosProfilePasswordChangeActions,
   createHilosProfilePasswordChangeFlow,
 } from '../../src/profile/passwordChange.js'
@@ -717,5 +724,98 @@ it('proves the profile-flow discard wire contract', async () => {
     request: discardProof(),
     discarded: discardProof('accepted'),
     'no-session': discardProof('no-session'),
+  })
+})
+
+describe('password change wire contracts', () => {
+  const EXPIRED_CONFIRMATION =
+    'Your confirmation has expired. Close this window and start again.'
+
+  it('opens password change with the available code destination', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfilePasswordChangeActions({ actions }).open()
+
+    await readWireContract('action/profile_change_password_open.json').prove({
+      request: sessionActionProof(send),
+      'confirmed-email': sessionActionProof(send, {
+        message: undefined,
+        reply: {
+          channel: 'email',
+          destination: 'password-change@example.test',
+        },
+      }),
+      'confirmed-phone': sessionActionProof(send, {
+        message: undefined,
+        reply: { channel: 'phone', destination: '+15551234300' },
+      }),
+      'no-reachable-address': sessionActionProof(send, {
+        message: undefined,
+        reply: { channel: null, destination: null },
+      }),
+      'expired-confirmation': sessionActionProof(send, {
+        action: PROFILE_CHANGE_PASSWORD_OPEN_ACTION,
+        reason: EXPIRED_CONFIRMATION,
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('requests a password change code and reads its cooldown', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfilePasswordChangeActions({ actions }).requestCode()
+
+    await readWireContract(
+      'action/profile_change_password_code_request.json',
+    ).prove({
+      request: sessionActionProof(send),
+      'code-sent': sessionActionProof(send, {
+        message: undefined,
+        reply: SEND_REPLY,
+      }),
+      cooldown: sessionActionProof(send, {
+        message: undefined,
+        reply: { ...SEND_REPLY, sent: false },
+      }),
+      'expired-confirmation': sessionActionProof(send, {
+        action: PROFILE_CHANGE_PASSWORD_CODE_REQUEST_ACTION,
+        reason: EXPIRED_CONFIRMATION,
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('confirms the password change code', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfilePasswordChangeActions({ actions }).confirmCode('300300')
+
+    await readWireContract(
+      'action/profile_change_password_code_confirm.json',
+    ).prove({
+      request: sessionActionProof(send),
+      confirmed: sessionActionProof(send, 'accepted'),
+      'invalid-code': sessionActionProof(send, {
+        action: PROFILE_CHANGE_PASSWORD_CODE_CONFIRM_ACTION,
+        reason: 'Invalid or expired code',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('saves the new password with the session choice', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfilePasswordChangeActions({ actions }).change(
+        'a-brand-new-secret',
+        true,
+      )
+
+    await readWireContract('action/profile_change_password.json').prove({
+      request: sessionActionProof(send),
+      changed: sessionActionProof(send, 'accepted'),
+      'expired-confirmation': sessionActionProof(send, {
+        action: PROFILE_CHANGE_PASSWORD_ACTION,
+        reason: EXPIRED_CONFIRMATION,
+        errorCode: undefined,
+      }),
+    })
   })
 })

@@ -1,0 +1,40 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_unlink_identity",
+        "data": {
+          "identityId": 7
+        },
+        "requestId": "1"
+      }
+    },
+    "removed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_unlink_identity",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "only-sign-in-method": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_unlink_identity",
+          "requestId": "1",
+          "reason": "cannot remove your only sign-in method"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

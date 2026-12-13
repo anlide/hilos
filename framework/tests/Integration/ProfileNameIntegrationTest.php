@@ -695,6 +695,34 @@ final class ProfileNameIntegrationTest extends ProfileIntegrationTestCase
         self::assertSame([], $this->take(SignalConstants::ACTION_ERROR));
     }
 
+    public function testProfileNameSetWireContract(): void
+    {
+        $this->carry();
+        $request = new WebSocketActionSignalDTO(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::PROFILE_NAME_SET,
+            new ProfileNameSetActionDTO('Grace')->toArray(),
+        );
+        WireContract::read('action/hilos_profile_name_set.json')->prove([
+            'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                $case, $this->nameLibrary, $request, ProfileNameSetActionDTO::class,
+            ),
+            'check-unavailable' => function (WireContractCase $case) use ($request): void {
+                $this->inNameLibrary(fn () => $this->dispatcher->dispatchAction($request, SignalSource::WEBSOCKET));
+                $this->assertChecking([true]);
+                self::assertSame([], $this->take(SignalConstants::ACTION_SUCCESS));
+
+                $this->verdict(false, ModerationReason::SERVICE_UNAVAILABLE);
+                $errors = $this->take(SignalConstants::ACTION_ERROR);
+                self::assertCount(1, $errors);
+                self::assertInstanceOf(WebSocketSignalData::class, $errors[0]->data);
+                self::assertSame(self::ACCEPT_KEY, $errors[0]->data->targetAcceptKey);
+                $case->assertSent(WireContractServer::frame($errors[0]));
+                $this->assertUnchanged();
+            },
+        ]);
+    }
+
     public function testProfileNameStateWireContract(): void
     {
         ExecutionContext::run(new ExecutionFrame(agentId: $this->holder->getId()), fn () => $this->holder->onSignalHandshake(

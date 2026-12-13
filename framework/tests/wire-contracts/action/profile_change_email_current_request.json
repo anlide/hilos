@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_change_email_current_request",
+        "data": {},
+        "requestId": "1"
+      }
+    },
+    "code-sent": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_change_email_current_request",
+          "requestId": "1",
+          "reply": {
+            "sent": true,
+            "resendAt": 1900000000000,
+            "expiresAt": 1900000600000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/resendAt": "time",
+        "/data/reply/expiresAt": "time"
+      }
+    },
+    "no-confirmed-email": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_change_email_current_request",
+          "requestId": "1",
+          "reason": "Confirm an email address first"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

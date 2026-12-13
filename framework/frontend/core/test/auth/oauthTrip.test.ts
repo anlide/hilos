@@ -1362,6 +1362,84 @@ describe('the OAuth trip machine', () => {
   })
 })
 
+it('tracks starting an OAuth link and reads acceptance or expired confirmation', async () => {
+  const refusal =
+    'Your confirmation has expired. Close this window and start again.'
+
+  function linkStartProof(
+    expected?: 'accepted' | 'refused',
+  ): WireContractProof {
+    return async (sample) => {
+      const socket = new Socket()
+      const { connection, actions } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: () => socket,
+      })
+      const dispatch = vi.spyOn(actions, 'dispatch')
+      const world = tripWorld({
+        connection,
+        actions,
+        scopes: new ScopeManager(),
+        receive: (type, data) => socket.push(type, data),
+      })
+      connection.connect()
+      socket.emit('open')
+      try {
+        const started = world.oauth.startOAuthLink(GITHUB)
+        const settled = vi.fn()
+        void started.then(settled, settled)
+        expect(window.open).toHaveBeenCalledOnce()
+        expect(socket.send).toHaveBeenCalledOnce()
+        if (expected === undefined) {
+          expect(lastTripId(world)).toMatch(/^\d+$/)
+          sample.expectSent(String(socket.send.mock.lastCall?.[0]))
+          return
+        }
+
+        const handle = dispatch.mock.results.at(-1)?.value
+        expect(handle?.sent).toBe(true)
+        await Promise.resolve()
+        expect(settled).not.toHaveBeenCalled()
+        socket.emit('message', { data: sample.text })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(settled).toHaveBeenCalledOnce()
+        if (expected === 'accepted') {
+          await expect(handle?.done).resolves.toEqual({
+            message: undefined,
+            reply: undefined,
+          })
+          await expect(started).resolves.toBeUndefined()
+          expect(world.opened?.closed).toBe(false)
+          expect(world.oauth.trip.get()?.intent).toBe('link')
+        } else {
+          await expect(started).rejects.toBeInstanceOf(ActionError)
+          await expect(started).rejects.toMatchObject({
+            action: AUTH_ACTION_LINK_OAUTH_START,
+            outcome: 'fail',
+            message: refusal,
+          })
+          expect(world.opened?.closed).toBe(true)
+          expect(world.oauth.trip.get()).toBeNull()
+          expect(world.outcomes).toEqual([])
+        }
+      } finally {
+        world.oauth.cancelOAuthTrip()
+        world.unbind()
+        connection.close()
+        vi.restoreAllMocks()
+        active = null
+      }
+    }
+  }
+
+  await readWireContract('action/hilos_link_oauth_start.json').prove({
+    request: linkStartProof(),
+    accepted: linkStartProof('accepted'),
+    'confirmation-expired': linkStartProof('refused'),
+  })
+})
+
 it('proves the OAuth resume wire contract on the replacement socket', async () => {
   const refusal = 'OAuth login failed. Please try again.'
   const noSession =

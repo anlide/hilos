@@ -13,6 +13,7 @@ use Hilos\Auth\Exception\PasswordUnchangedException;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;
 use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\AuthOtherSessionsEndSignalData;
+use Hilos\Auth\Library\DTO\ProfileAddPasswordConfirmActionDTO;
 use Hilos\Auth\Library\DTO\ProfileChangePasswordActionDTO;
 use Hilos\Auth\Library\DTO\ProfileChangePasswordCodeConfirmActionDTO;
 use Hilos\Auth\Library\DTO\ProfileChangePasswordCodeRequestActionDTO;
@@ -57,6 +58,9 @@ use Hilos\Runtime\State\Item\HilosCodeSendAttempt;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Utils\Helpers\TimeHelper;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Users\Agent\AbstractUserAgent;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -497,6 +501,113 @@ final class PasswordChangeIntegrationTest extends ProfileIntegrationTestCase
         self::assertSame(0, count($this->profileFlows()), 'No code, no proof, no record');
     }
 
+    public function testPasswordChangeOpeningWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_CHANGE_PASSWORD_OPEN;
+        $dto = new ProfileChangePasswordOpenActionDTO();
+
+        $this->seedPassword();
+        $refused = $this->profileWireReply($action, $dto);
+        $this->confirmStepUp(StepUpOperationKey::CHANGE_PASSWORD);
+        $email = $this->profileWireReply($action, $dto);
+        putenv(EnvConstants::MAIL_SMTP_HOST->name);
+        $unreachable = $this->profileWireReply($action, $dto);
+        self::seedIdentity(self::USER_ID, IdentityType::SMS, self::PHONE);
+        PasswordChangeIntegrationHilos::initBrowser();
+        $phone = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_password_open.json'), $action, $dto, [
+            'confirmed-email' => $email,
+            'confirmed-phone' => $phone,
+            'no-reachable-address' => $unreachable,
+            'expired-confirmation' => $refused,
+        ]);
+    }
+
+    public function testPasswordChangeCodeRequestWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_REQUEST;
+        $dto = new ProfileChangePasswordCodeRequestActionDTO();
+
+        $this->seedPassword();
+        $refused = $this->profileWireReply($action, $dto);
+        $this->confirmStepUp(StepUpOperationKey::CHANGE_PASSWORD);
+        $sent = $this->profileWireReply($action, $dto);
+        $cooldown = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_password_code_request.json'), $action, $dto, [
+            'code-sent' => $sent,
+            'cooldown' => $cooldown,
+            'expired-confirmation' => $refused,
+        ]);
+    }
+
+    public function testPasswordChangeCodeConfirmationWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $this->prepareChange();
+        $this->seedCode(VerificationType::PASSWORD_CHANGE, self::EMAIL, self::USER_ID, self::CODE);
+        $action = HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_CONFIRM;
+        $dto = new ProfileChangePasswordCodeConfirmActionDTO(self::CODE);
+
+        $refused = $this->profileWireReply($action, new ProfileChangePasswordCodeConfirmActionDTO('000000'));
+        $confirmed = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_password_code_confirm.json'), $action, $dto, [
+            'confirmed' => $confirmed,
+            'invalid-code' => $refused,
+        ]);
+    }
+
+    public function testPasswordChangeSaveWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $this->prepareChange();
+        $action = HilosSignalConstants::PROFILE_CHANGE_PASSWORD;
+        $dto = new ProfileChangePasswordActionDTO(self::NEW_PASSWORD, true);
+
+        $refused = $this->profileWireReply($action, $dto);
+        $this->seedProvenCode();
+        $changed = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_password.json'), $action, $dto, [
+            'changed' => $changed,
+            'expired-confirmation' => $refused,
+        ]);
+    }
+
+    public function testPasswordUpdatedWireContract(): void
+    {
+        $this->seedCode(VerificationType::EMAIL_ADD, self::EMAIL, self::USER_ID, self::CODE);
+        $this->seedFlow(
+            StepUpOperationKey::ADD_SIGN_IN_METHOD,
+            HilosProfileFlow::STEP_EMAIL_SENT,
+            VerificationType::EMAIL_ADD,
+            self::EMAIL,
+            self::EMAIL,
+        );
+        $this->submitStep(
+            HilosSignalConstants::PROFILE_ADD_PASSWORD_CONFIRM,
+            new ProfileAddPasswordConfirmActionDTO(self::CODE, self::PASSWORD),
+        );
+        $added = $this->passwordUpdatedFrame();
+
+        $this->confirmStepUp(StepUpOperationKey::CHANGE_PASSWORD);
+        $this->seedProvenCode();
+        $this->submitStep(
+            HilosSignalConstants::PROFILE_CHANGE_PASSWORD,
+            new ProfileChangePasswordActionDTO(self::NEW_PASSWORD, true),
+        );
+        $changed = $this->passwordUpdatedFrame();
+
+        WireContract::read('frame/profile_password_updated.json')->prove([
+            'added' => static fn (WireContractCase $case) => $case->assertSent($added),
+            'changed' => static fn (WireContractCase $case) => $case->assertSent($changed),
+        ]);
+    }
+
     /**
      * The three steps walked through the session's record, start to finish.
      *
@@ -636,6 +747,25 @@ final class PasswordChangeIntegrationTest extends ProfileIntegrationTestCase
             HilosSignalConstants::PROFILE_CHANGE_PASSWORD,
             new ProfileChangePasswordActionDTO($password, true),
         );
+    }
+
+    /** @return string Password notice delivered to the acting tab */
+    private function passwordUpdatedFrame(): string
+    {
+        $frames = [];
+        foreach ($this->drainSignals() as $signal) {
+            if ($signal->signalName->getName() !== HilosSignalConstants::PROFILE_PASSWORD_UPDATED) {
+                continue;
+            }
+
+            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+            if ($signal->data->targetAcceptKey === self::ACCEPT_KEY) {
+                $frames[] = $signal;
+            }
+        }
+        self::assertCount(1, $frames);
+
+        return WireContractServer::frame($frames[0]);
     }
 
     /**

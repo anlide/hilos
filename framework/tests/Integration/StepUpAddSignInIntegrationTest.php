@@ -20,16 +20,30 @@ use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\AbstractHilosProfileSignInPage;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Random\RandomException;
 
 /**
@@ -55,6 +69,8 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
     private const int STATE_TTL_SECONDS = 600;
 
     private const string TRIP_ID = 'trip-1138';
+    private const string WIRE_TRIP_ID = '1';
+    private const string WIRE_REQUEST_ID = '1';
 
     private OAuthService $oauth;
 
@@ -133,7 +149,7 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
      */
     public function testStartingALinkWaitsForTheConfirmation(): void
     {
-        $page = new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent(), $this->oauth);
+        $page = new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent($this->oauth));
         $dto = new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID);
 
         try {
@@ -159,7 +175,7 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         $this->expectException(ItemNotFoundForUpdateException::class);
         $this->expectExceptionMessage('User session not found');
 
-        new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent(), $this->oauth)->onAction(
+        new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent($this->oauth))->onAction(
             self::ANONYMOUS_ACCEPT_KEY,
             HilosSignalConstants::HILOS_LINK_OAUTH_START,
             new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID),
@@ -199,6 +215,91 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         self::assertContains(HilosSignalConstants::HILOS_OAUTH_PENDING, $this->queuedNames());
     }
 
+    /** Checks the tracked answer to starting a provider link on the registered profile page. */
+    public function testLinkOAuthStartWireContract(): void
+    {
+        $factory = new HilosPageFactory(new StepUpAddSignInTestAgent($this->oauth), StepUpAddSignInWireProject::class);
+        $router = new PageSignalRouter($factory, new ActionRouteConfig(StepUpAddSignInWireProject::getPageActionRoutes()));
+        $action = HilosSignalConstants::HILOS_LINK_OAUTH_START;
+        $dto = new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::WIRE_TRIP_ID);
+        $request = new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $dto->toArray(), self::WIRE_REQUEST_ID);
+        $previousBrowser = Hilos::$browser;
+        Hilos::$browser = new class extends BrowserContext {
+            /**
+             * @param string $acceptKey Tab the profile page is answering
+             * @return ConnectionIdentity Identity from the fixture's live connection register
+             */
+            protected function resolveConnectionIdentity(string $acceptKey): ConnectionIdentity
+            {
+                return ConnectionIdentity::resolved(Hilos::$rt->sessionConnectionsSource()?->get($acceptKey)?->userId);
+            }
+        };
+        try {
+            $refused = $this->linkStartReply($router, $request);
+            $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD);
+            $accepted = $this->linkStartReply($router, $request);
+
+            WireContract::read('action/hilos_link_oauth_start.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertLinkStartRequest($case, $factory, $request),
+                'accepted' => static fn (WireContractCase $case) => $case->assertSent($accepted),
+                'confirmation-expired' => static fn (WireContractCase $case) => $case->assertSent($refused),
+            ]);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
+    }
+
+    /**
+     * @param WireContractCase $case Browser sample to decode
+     * @param HilosPageFactory $factory Factory using the sign-in page's action registrations
+     * @param WebSocketActionSignalDTO $expected Independently prepared request
+     */
+    private function assertLinkStartRequest(WireContractCase $case, HilosPageFactory $factory, WebSocketActionSignalDTO $expected): void
+    {
+        $client = WebSocketClientTestProbe::createSocketless();
+        $client->acceptKey = self::ACCEPT_KEY;
+        $client->acceptedActions = [$expected->action];
+        $client->acceptJson($case->json());
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertSame(SignalTypeConstants::ACTION, $signal?->signalType->getType());
+        self::assertSame($expected->action, $signal->signalName->getName());
+        $request = $signal->data;
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+        self::assertSame($expected->acceptKey, $request->acceptKey);
+        self::assertSame($expected->action, $request->action);
+        self::assertSame($expected->requestId, $request->requestId);
+        self::assertSame($expected->data, $request->data);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $dto = $factory->createActionPayloadDTO($request->action, $request->data);
+        self::assertInstanceOf(LinkOAuthStartActionDTO::class, $dto);
+        self::assertSame($expected->data, $dto->toArray());
+    }
+
+    /**
+     * @param PageSignalRouter $router Dispatcher on the profile sign-in page
+     * @param WebSocketActionSignalDTO $request Independently prepared request
+     * @return string The serialized correlated answer
+     */
+    private function linkStartReply(PageSignalRouter $router, WebSocketActionSignalDTO $request): string
+    {
+        $router->dispatchAction($request, SignalSource::WEBSOCKET);
+        $replies = array_values(array_filter(
+            $this->drainSignals(),
+            static fn (SignalDTO $signal): bool => in_array(
+                $signal->signalName->getName(),
+                [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR],
+                true,
+            ),
+        ));
+        self::assertCount(1, $replies);
+        self::assertInstanceOf(WebSocketSignalData::class, $replies[0]->data);
+        self::assertSame(self::ACCEPT_KEY, $replies[0]->data->targetAcceptKey);
+
+        return WireContractServer::frame($replies[0]);
+    }
+
     /**
      * A return from the provider on a state this browser's signer issued in the given mode.
      *
@@ -235,21 +336,10 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
  */
 final class StepUpAddSignInTestPage extends AbstractHilosProfileSignInPage
 {
-    /**
-     * @param PageAgentInterface $agent Agent the page answers for
-     * @param OAuthService $oauth Provider wiring, the same the library verifies the return with
-     */
-    public function __construct(PageAgentInterface $agent, private readonly OAuthService $oauth)
-    {
-        parent::__construct($agent);
-    }
-
-    /**
-     * @return ?OAuthService The case's service
-     */
+    /** @return ?OAuthService The case's service */
     protected function oauthService(): ?OAuthService
     {
-        return $this->oauth;
+        return $this->agent instanceof StepUpAddSignInTestAgent ? $this->agent->oauth : null;
     }
 }
 
@@ -258,6 +348,11 @@ final class StepUpAddSignInTestPage extends AbstractHilosProfileSignInPage
  */
 final class StepUpAddSignInTestAgent implements PageAgentInterface
 {
+    /** @param OAuthService $oauth Provider wiring, shared with the library */
+    public function __construct(public readonly OAuthService $oauth)
+    {
+    }
+
     public function getId(): string
     {
         return 'hilos_profile';
@@ -267,4 +362,12 @@ final class StepUpAddSignInTestAgent implements PageAgentInterface
     {
         return new SignalSource(SignalSource::AGENT, $this->getId());
     }
+}
+
+/** Topology used by the normal page factory and dispatcher for the link-start contract. */
+abstract class StepUpAddSignInWireProject extends Hilos
+{
+    public const array PAGES = [
+        StepUpAddSignInTestPage::PAGE => StepUpAddSignInTestPage::class,
+    ];
 }

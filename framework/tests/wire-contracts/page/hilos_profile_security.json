@@ -1,0 +1,73 @@
+{
+  "cases": {
+    "enrolled-authenticator": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_profile_security",
+          "payload": {
+            "data": {
+              "profilePhoto": true,
+              "secondFactor": {
+                "enabled": true,
+                "authenticators": [
+                  {
+                    "id": 1,
+                    "label": "Phone",
+                    "createdAt": 1735689600000,
+                    "lastUsedAt": null
+                  }
+                ],
+                "backupCodesLeft": 1,
+                "backupCodesTotal": 1,
+                "required": false,
+                "resetWait": {
+                  "days": 8,
+                  "pendingDays": null,
+                  "pendingFrom": null,
+                  "defaultDays": 8,
+                  "minDays": 1,
+                  "maxDays": 30
+                },
+                "reset": null
+              },
+              "pageLabel": "Security",
+              "pageLead": "Two-step verification, and what happens if you lose it.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos_profile",
+                  "label": "Profile"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_profile",
+                "label": "Profile",
+                "lead": "Your account and everything that belongs to it."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_profile",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_profile_sign_in",
+                  "label": "Ways to sign in"
+                },
+                {
+                  "page": "hilos_profile_security",
+                  "label": "Security"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/data/secondFactor/authenticators/0/id": "id",
+        "/data/payload/data/secondFactor/authenticators/0/createdAt": "time"
+      }
+    }
+  }
+}

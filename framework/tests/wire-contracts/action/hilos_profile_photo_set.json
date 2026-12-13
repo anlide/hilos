@@ -1,0 +1,46 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_profile_photo_set",
+        "data": { "clientUploadId": "upload-1" },
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_profile_photo_set", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "upload-missing": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_profile_photo_set",
+          "requestId": "1",
+          "reason": "This file is gone; upload it again"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "check-unavailable": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_profile_photo_set",
+          "reason": "Photos cannot be checked right now."
+        },
+        "outcome": "fail"
+      }
+    }
+  }
+}

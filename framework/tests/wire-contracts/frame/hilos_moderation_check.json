@@ -1,0 +1,18 @@
+{
+  "cases": {
+    "started": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_moderation_check",
+        "data": { "kind": "hilos_profile_photo", "checking": true }
+      }
+    },
+    "finished": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_moderation_check",
+        "data": { "kind": "hilos_profile_photo", "checking": false }
+      }
+    }
+  }
+}

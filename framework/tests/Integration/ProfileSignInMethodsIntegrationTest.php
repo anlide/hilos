@@ -37,6 +37,7 @@ use Hilos\Mail\Template\MailTemplateCatalogConstants;
 use Hilos\Runtime\State\Item\HilosCodeSendAttempt;
 use Hilos\Runtime\State\Item\HilosProfileFlow;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Utils\Helpers\TimeHelper;
 
 /**
@@ -698,6 +699,137 @@ final class ProfileSignInMethodsIntegrationTest extends ProfileIntegrationTestCa
         $this->submitStep(HilosSignalConstants::PROFILE_UNLINK_IDENTITY, new ProfileUnlinkIdentityActionDTO($phoneId));
 
         self::assertSame([[IdentityType::MAGIC_LINK, self::EMAIL, true]], self::rowsOf(self::USER_ID));
+    }
+
+    /** A first password answers after the person agent writes it, or asks for a confirmed address. */
+    public function testSetPasswordWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_SET_PASSWORD;
+        $dto = new ProfileSetPasswordActionDTO(self::NEW_PASSWORD);
+        $refused = $this->profileWireReply($action, $dto);
+
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+        $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD);
+        $added = $this->profileWireReply($action, $dto);
+        self::assertTrue(Hilos::$db->identities->findPasswordByUser(self::USER_ID)?->verifyPassword(self::NEW_PASSWORD));
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_set_password.json'), $action, $dto, [
+            'added' => $added,
+            'confirm-email-first' => $refused,
+        ]);
+    }
+
+    /** A tracked unlink answers after removal, or refuses when the method is the only one. */
+    public function testUnlinkIdentityWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_UNLINK_IDENTITY;
+        self::seedIdentity(self::USER_ID, IdentityType::SMS, self::PHONE);
+        $phone = Hilos::$db->identities->findByIdentity(IdentityType::SMS, self::PHONE);
+        self::assertNotNull($phone);
+        $dto = new ProfileUnlinkIdentityActionDTO((int)$phone->id);
+        $refused = $this->profileWireReply($action, $dto);
+
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+        $removed = $this->profileWireReply($action, $dto);
+        self::assertSame([[IdentityType::MAGIC_LINK, self::EMAIL, true]], self::rowsOf(self::USER_ID));
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_unlink_identity.json'), $action, new ProfileUnlinkIdentityActionDTO(7), [
+            'removed' => $removed,
+            'only-sign-in-method' => $refused,
+        ]);
+    }
+
+    /** The email code order relays the actual send or cooldown reply, or refuses a taken address. */
+    public function testAddPasswordRequestWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_ADD_PASSWORD_REQUEST;
+        $dto = new ProfileAddPasswordRequestActionDTO(strtoupper(self::EMAIL));
+        self::seedIdentity(self::OTHER_USER_ID, IdentityType::MAGIC_LINK, self::OTHER_EMAIL);
+        $refused = $this->profileWireReply($action, new ProfileAddPasswordRequestActionDTO(self::OTHER_EMAIL));
+        $sent = $this->profileWireReply($action, $dto);
+        $cooldown = $this->profileWireReply($action, $dto);
+        self::assertSame(
+            [[self::EMAIL, MailTemplateCatalogConstants::AUTH_EMAIL_ADD]],
+            $this->mailer->sentTo(MailTemplateCatalogConstants::AUTH_EMAIL_ADD),
+        );
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_add_password_request.json'), $action, $dto, [
+            'code-sent' => $sent,
+            'cooldown' => $cooldown,
+            'email-in-use' => $refused,
+        ]);
+    }
+
+    /** Confirming the email code answers after the flow closes, or rejects a mistyped code. */
+    public function testAddPasswordConfirmWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_ADD_PASSWORD_CONFIRM;
+        $dto = new ProfileAddPasswordConfirmActionDTO(self::CODE, self::NEW_PASSWORD);
+        $this->seedCode(VerificationType::EMAIL_ADD, self::EMAIL, self::USER_ID, self::CODE);
+        $this->seedFlow(
+            StepUpOperationKey::ADD_SIGN_IN_METHOD,
+            HilosProfileFlow::STEP_EMAIL_SENT,
+            VerificationType::EMAIL_ADD,
+            self::EMAIL,
+            self::EMAIL,
+        );
+        $refused = $this->profileWireReply($action, new ProfileAddPasswordConfirmActionDTO(self::WRONG_CODE, self::NEW_PASSWORD));
+        $added = $this->profileWireReply($action, $dto);
+        self::assertTrue(Hilos::$db->identities->findPasswordByUser(self::USER_ID)?->verifyPassword(self::NEW_PASSWORD));
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_add_password_confirm.json'), $action, $dto, [
+            'added' => $added,
+            'invalid-code' => $refused,
+        ]);
+    }
+
+    /** The SMS code order relays the actual send or cooldown reply, or refuses a malformed number. */
+    public function testAddSmsRequestWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_ADD_SMS_REQUEST;
+        $dto = new ProfileAddSmsRequestActionDTO('+1 555 123 1137');
+        $refused = $this->profileWireReply($action, new ProfileAddSmsRequestActionDTO('not a number'));
+        $sent = $this->profileWireReply($action, $dto);
+        $cooldown = $this->profileWireReply($action, $dto);
+        self::assertSame(
+            self::USER_ID,
+            $this->verifications()->findActive(VerificationType::SMS_ADD, self::PHONE, self::MAX_ATTEMPTS)?->userId,
+        );
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_add_sms_request.json'), $action, $dto, [
+            'code-sent' => $sent,
+            'cooldown' => $cooldown,
+            'invalid-phone' => $refused,
+        ]);
+    }
+
+    /** Confirming the SMS code answers after the flow closes, or rejects a mistyped code. */
+    public function testAddSmsConfirmWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_ADD_SMS_CONFIRM;
+        $dto = new ProfileAddSmsConfirmActionDTO(self::CODE);
+        $this->seedCode(VerificationType::SMS_ADD, self::PHONE, self::USER_ID, self::CODE);
+        $this->seedFlow(
+            StepUpOperationKey::ADD_SIGN_IN_METHOD,
+            HilosProfileFlow::STEP_PHONE_SENT,
+            VerificationType::SMS_ADD,
+            self::PHONE,
+            self::PHONE,
+        );
+        $refused = $this->profileWireReply($action, new ProfileAddSmsConfirmActionDTO(self::WRONG_CODE));
+        $added = $this->profileWireReply($action, $dto);
+        self::assertSame([[IdentityType::SMS, self::PHONE, true]], self::rowsOf(self::USER_ID));
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_add_sms_confirm.json'), $action, $dto, [
+            'added' => $added,
+            'invalid-code' => $refused,
+        ]);
     }
 
     /**

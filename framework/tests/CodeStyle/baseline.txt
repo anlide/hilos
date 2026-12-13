@@ -71,27 +71,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_passkey_register_optio
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_registration_passkey_options.json 1 # HIL-2578
 # HIL-2579 second factor and step-up
 # HIL-2580 profile editing
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_link_oauth_start.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_profile_name_set.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_profile_photo_remove.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_profile_photo_set.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_add_password_confirm.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_add_password_request.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_add_sms_confirm.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_add_sms_request.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_email_current_confirm.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_email_current_request.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_email_new_confirm.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_email_new_request.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_password.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_password_code_confirm.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_password_code_request.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_change_password_open.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_set_password.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/action/profile_unlink_identity.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_security.json 1 # HIL-2580
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_sign_in.json 1 # HIL-2580
 # HIL-2581 session
 # HIL-2582 account deletion, data export, agreements
 # HIL-2583 Users and Security

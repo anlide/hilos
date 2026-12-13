@@ -1,0 +1,70 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "profile_add_sms_request",
+        "data": {
+          "phone": "+1 555 123 1137"
+        },
+        "requestId": "1"
+      }
+    },
+    "code-sent": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_add_sms_request",
+          "requestId": "1",
+          "reply": {
+            "sent": true,
+            "resendAt": 1700000060000,
+            "expiresAt": 1700000600000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/resendAt": "time",
+        "/data/reply/expiresAt": "time"
+      }
+    },
+    "cooldown": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "profile_add_sms_request",
+          "requestId": "1",
+          "reply": {
+            "sent": false,
+            "resendAt": 1700000060000,
+            "expiresAt": 1700000600000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": {
+        "/data/reply/resendAt": "time",
+        "/data/reply/expiresAt": "time"
+      }
+    },
+    "invalid-phone": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "profile_add_sms_request",
+          "requestId": "1",
+          "reason": "Enter a valid phone number"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

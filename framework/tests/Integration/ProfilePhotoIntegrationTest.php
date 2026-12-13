@@ -55,6 +55,9 @@ use Hilos\Runtime\State\Item\HilosModerationCheck as StateHilosModerationCheck;
 use Hilos\Runtime\State\Item\HilosUpload as StateHilosUpload;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosModerationCheck;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\ProfilePhotoRefusal;
@@ -172,6 +175,79 @@ final class ProfilePhotoIntegrationTest extends ProfileIntegrationTestCase
         self::assertArrayNotHasKey(self::USER_ID, Hilos::$db->userPhotos);
         self::assertCount(1, $this->signalsNamed(HilosSignalConstants::HILOS_FILE_REMOVE));
         self::assertCount(1, $this->signalsNamed(HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE));
+    }
+
+    public function testProfilePhotoSetWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_PHOTO_SET;
+        $uploadId = 'upload-1';
+        $dto = new ProfilePhotoSetActionDTO($uploadId);
+        $accepted = $this->profileWireReply($action, $dto);
+        self::assertArrayNotHasKey(self::USER_ID, Hilos::$db->userPhotos);
+        $this->seedFile(self::FIRST_FILE_ID);
+        $this->deliverPublished($uploadId, self::FIRST_FILE_ID);
+        $this->settleProfileFlows();
+        self::assertSame(self::FIRST_FILE_ID, Hilos::$db->userPhotos[self::USER_ID]->fileId);
+
+        ProfilePhotoModeratedTestHilos::initBrowser();
+        $missing = $this->profileWireReply($action, $dto);
+        $this->seedCompleteUpload($uploadId);
+        self::assertSame($accepted, $this->profileWireReply($action, $dto));
+        $this->deliverVerdict(
+            ModerationKindKey::PROFILE_PHOTO,
+            $this->photoCheck()->requestId,
+            false,
+            ModerationReason::SERVICE_UNAVAILABLE,
+        );
+        $errors = $this->signalsNamed(SignalConstants::ACTION_ERROR);
+        self::assertCount(1, $errors);
+        self::assertInstanceOf(WebSocketSignalData::class, $errors[0]->data);
+        self::assertSame(self::ACCEPT_KEY, $errors[0]->data->targetAcceptKey);
+
+        $this->proveProfileWireAction(WireContract::read('action/hilos_profile_photo_set.json'), $action, $dto, [
+            'accepted' => $accepted,
+            'upload-missing' => $missing,
+            'check-unavailable' => WireContractServer::frame($errors[0]),
+        ]);
+    }
+
+    public function testProfilePhotoRemoveWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_PHOTO_REMOVE;
+        $dto = new ProfilePhotoRemoveActionDTO();
+        $this->seedFile(self::FIRST_FILE_ID);
+        $this->deliverPublished('u1', self::FIRST_FILE_ID);
+        $this->settleProfileFlows();
+        self::assertSame(self::FIRST_FILE_ID, Hilos::$db->userPhotos[self::USER_ID]->fileId);
+
+        $removed = $this->profileWireReply($action, $dto);
+        self::assertArrayNotHasKey(self::USER_ID, Hilos::$db->userPhotos);
+
+        ProfilePhotoModeratedTestHilos::initBrowser();
+        $this->withColdModeration(function () use ($action, $dto, $removed): void {
+            $unavailable = $this->profileWireReply($action, $dto);
+            $this->proveProfileWireAction(WireContract::read('action/hilos_profile_photo_remove.json'), $action, $dto, [
+                'removed' => $removed,
+                'check-unavailable' => $unavailable,
+            ]);
+        });
+    }
+
+    public function testProfilePhotoCheckingWireContract(): void
+    {
+        ProfilePhotoModeratedTestHilos::initBrowser();
+        $this->seedCompleteUpload('u1');
+        $this->submit(HilosSignalConstants::PROFILE_PHOTO_SET, new ProfilePhotoSetActionDTO('u1'));
+        $started = $this->signalsNamed(HilosSignalConstants::HILOS_MODERATION_CHECK);
+        $this->deliverVerdict(ModerationKindKey::PROFILE_PHOTO, $this->photoCheck()->requestId, true, ModerationReason::OK);
+        $finished = $this->signalsNamed(HilosSignalConstants::HILOS_MODERATION_CHECK);
+
+        WireContract::read('frame/hilos_moderation_check.json')->prove([
+            'started' => static fn (WireContractCase $case) => self::assertCheckingWireFrame($case, $started),
+            'finished' => static fn (WireContractCase $case) => self::assertCheckingWireFrame($case, $finished),
+        ]);
     }
 
     /**
@@ -738,6 +814,18 @@ final class ProfilePhotoIntegrationTest extends ProfileIntegrationTestCase
 
             return $frame->data->data->checking;
         }, $frames));
+    }
+
+    /**
+     * @param WireContractCase $case Browser frame to compare
+     * @param list<SignalDTO> $frames Checking signals queued by the photo command
+     */
+    private static function assertCheckingWireFrame(WireContractCase $case, array $frames): void
+    {
+        self::assertCount(1, $frames);
+        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+        self::assertSame(self::ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($frames[0]));
     }
 
     /**

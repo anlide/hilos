@@ -10,7 +10,13 @@ import {
   bindCodeSendProgress,
   SIGNAL_CODE_SEND_PROGRESS,
 } from '../../src/auth/authSendProgress.js'
-import { EMAIL_CHANGE_OPERATION } from '../../src/profile/emailChange.js'
+import {
+  EMAIL_CHANGE_OPERATION,
+  PROFILE_CHANGE_EMAIL_CURRENT_CONFIRM_ACTION,
+  PROFILE_CHANGE_EMAIL_CURRENT_REQUEST_ACTION,
+  PROFILE_CHANGE_EMAIL_NEW_CONFIRM_ACTION,
+  PROFILE_CHANGE_EMAIL_NEW_REQUEST_ACTION,
+} from '../../src/profile/emailChange.js'
 import {
   ActionError,
   bindProfileFlows,
@@ -22,6 +28,11 @@ import {
   type ActionLifecycle,
   type HilosConnection,
 } from '../../src/base/index.js'
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 const SKIP = { required: false, purpose: 'change your email' }
 const ASK = { required: true, purpose: 'change your email', method: 'password' }
@@ -703,5 +714,86 @@ describe.each(['current', 'new'])('send-progress visibility: %s', (mode) => {
     await sendingNow
     expect(flow.sendProgress.get()).toMatchObject(line('old'))
     dispose()
+  })
+})
+
+describe('email change wire contracts', () => {
+  it('requests a code for the current email', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfileEmailChangeActions({ actions }).requestCurrentCode()
+
+    await readWireContract(
+      'action/profile_change_email_current_request.json',
+    ).prove({
+      request: sessionActionProof(send),
+      'code-sent': sessionActionProof(send, {
+        message: undefined,
+        reply: SEND_REPLY,
+      }),
+      'no-confirmed-email': sessionActionProof(send, {
+        action: PROFILE_CHANGE_EMAIL_CURRENT_REQUEST_ACTION,
+        reason: 'Confirm an email address first',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('confirms the current email code', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfileEmailChangeActions({ actions }).confirmCurrentCode(
+        '424242',
+      )
+
+    await readWireContract(
+      'action/profile_change_email_current_confirm.json',
+    ).prove({
+      request: sessionActionProof(send),
+      confirmed: sessionActionProof(send, 'accepted'),
+      'invalid-code': sessionActionProof(send, {
+        action: PROFILE_CHANGE_EMAIL_CURRENT_CONFIRM_ACTION,
+        reason: 'Invalid or expired code',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('requests a code for the new email', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfileEmailChangeActions({ actions }).requestNewCode(
+        'new@example.test',
+      )
+
+    await readWireContract(
+      'action/profile_change_email_new_request.json',
+    ).prove({
+      request: sessionActionProof(send),
+      'code-sent': sessionActionProof(send, {
+        message: undefined,
+        reply: SEND_REPLY,
+      }),
+      'expired-confirmation': sessionActionProof(send, {
+        action: PROFILE_CHANGE_EMAIL_NEW_REQUEST_ACTION,
+        reason:
+          'Your confirmation has expired. Close this window and start again.',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('confirms the new email code', async () => {
+    const send: SessionActionSender = ({ actions }) =>
+      createHilosProfileEmailChangeActions({ actions }).confirmNewCode('535353')
+
+    await readWireContract(
+      'action/profile_change_email_new_confirm.json',
+    ).prove({
+      request: sessionActionProof(send),
+      changed: sessionActionProof(send, 'accepted'),
+      'invalid-code': sessionActionProof(send, {
+        action: PROFILE_CHANGE_EMAIL_NEW_CONFIRM_ACTION,
+        reason: 'Invalid or expired code',
+        errorCode: undefined,
+      }),
+    })
   })
 })

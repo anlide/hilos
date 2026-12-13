@@ -38,6 +38,23 @@ trait SessionActionWireProof
 {
     /**
      * @param WireContractCase $case Browser frame to decode
+     * @param AbstractAgent $owner The registered library
+     * @param WebSocketActionSignalDTO $request Independently prepared request
+     * @param class-string<ActionPayloadDTO> $payloadClass Expected DTO of the agent action
+     */
+    protected function assertSessionWireRequest(
+        WireContractCase $case,
+        AbstractAgent $owner,
+        WebSocketActionSignalDTO $request,
+        string $payloadClass,
+    ): void {
+        self::assertInstanceOf(stdClass::class, json_decode($case->json(), flags: JSON_THROW_ON_ERROR)->data);
+        $this->assertWireRequest($case, $owner, $request->acceptKey, $request->action, $payloadClass, $request->requestId, $request->data);
+        self::assertSame($request->data, $case->frame[SignalPayloadConstants::FIELD_DATA]);
+    }
+
+    /**
+     * @param WireContractCase $case Browser frame to decode
      * @param AbstractAgent $owner Library that owns the action
      * @param string $acceptKey Connection receiving the browser frame
      * @param string $action Action name accepted on that connection
@@ -140,23 +157,6 @@ trait SessionActionWireProof
         } finally {
             Hilos::$browser = $previousBrowser;
         }
-    }
-
-    /**
-     * @param WireContractCase $case Browser frame to decode
-     * @param AbstractAgent $owner The registered sessions library
-     * @param WebSocketActionSignalDTO $request Independently prepared request
-     * @param class-string<ActionPayloadDTO> $payloadClass Expected DTO of the agent action
-     */
-    private function assertSessionWireRequest(
-        WireContractCase $case,
-        AbstractAgent $owner,
-        WebSocketActionSignalDTO $request,
-        string $payloadClass,
-    ): void {
-        self::assertInstanceOf(stdClass::class, json_decode($case->json(), flags: JSON_THROW_ON_ERROR)->data);
-        $this->assertWireRequest($case, $owner, $request->acceptKey, $request->action, $payloadClass, $request->requestId, $request->data);
-        self::assertSame($request->data, $case->frame[SignalPayloadConstants::FIELD_DATA]);
     }
 
     /**

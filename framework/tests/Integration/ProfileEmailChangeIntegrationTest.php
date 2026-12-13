@@ -23,6 +23,7 @@ use Hilos\Mail\Template\EmailChangedMailTemplate;
 use Hilos\Mail\Template\MailTemplateCatalogConstants;
 use Hilos\Runtime\State\Item\HilosProfileFlow;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Tests\Fixtures\WireContract;
 
 /**
  * The profile email change, run by the framework's users library (HIL-299, HIL-495, HIL-1137).
@@ -52,6 +53,74 @@ final class ProfileEmailChangeIntegrationTest extends ProfileIntegrationTestCase
 
     /** How much later than the first a newer code of the same address dies. */
     private const int NEWER_CODE_LATER_BY_SECONDS = 60;
+
+    public function testCurrentEmailCodeRequestWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        $action = HilosSignalConstants::PROFILE_CHANGE_EMAIL_CURRENT_REQUEST;
+        $dto = new ProfileEmailChangeCurrentRequestActionDTO();
+
+        $this->confirmStepUp(StepUpOperationKey::CHANGE_EMAIL);
+        $refused = $this->profileWireReply($action, $dto);
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::CURRENT);
+        $sent = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_email_current_request.json'), $action, $dto, [
+            'code-sent' => $sent,
+            'no-confirmed-email' => $refused,
+        ]);
+    }
+
+    public function testCurrentEmailCodeConfirmationWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::CURRENT);
+        $this->seedCode(VerificationType::EMAIL_CHANGE_CURRENT, self::CURRENT, self::USER_ID, self::CURRENT_CODE);
+        $action = HilosSignalConstants::PROFILE_CHANGE_EMAIL_CURRENT_CONFIRM;
+        $dto = new ProfileEmailChangeCurrentConfirmActionDTO(self::CURRENT_CODE);
+
+        $refused = $this->profileWireReply($action, new ProfileEmailChangeCurrentConfirmActionDTO(self::WRONG_CODE));
+        $confirmed = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_email_current_confirm.json'), $action, $dto, [
+            'confirmed' => $confirmed,
+            'invalid-code' => $refused,
+        ]);
+    }
+
+    public function testNewEmailCodeRequestWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::CURRENT);
+        $action = HilosSignalConstants::PROFILE_CHANGE_EMAIL_NEW_REQUEST;
+        $dto = new ProfileEmailChangeNewRequestActionDTO(self::NEW_EMAIL);
+
+        $refused = $this->profileWireReply($action, $dto);
+        $this->seedProvenCurrentAddress();
+        $sent = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_email_new_request.json'), $action, $dto, [
+            'code-sent' => $sent,
+            'expired-confirmation' => $refused,
+        ]);
+    }
+
+    public function testNewEmailCodeConfirmationWireContract(): void
+    {
+        $this->useProfileWireRouter();
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::CURRENT);
+        $this->seedBothCodes();
+        $action = HilosSignalConstants::PROFILE_CHANGE_EMAIL_NEW_CONFIRM;
+        $dto = new ProfileEmailChangeNewConfirmActionDTO(self::NEW_CODE);
+
+        $refused = $this->profileWireReply($action, new ProfileEmailChangeNewConfirmActionDTO(self::WRONG_CODE));
+        $changed = $this->profileWireReply($action, $dto);
+
+        $this->proveProfileWireAction(WireContract::read('action/profile_change_email_new_confirm.json'), $action, $dto, [
+            'changed' => $changed,
+            'invalid-code' => $refused,
+        ]);
+    }
 
     /**
      * An account whose only proof is its address passes the confirmation and is mailed a code.

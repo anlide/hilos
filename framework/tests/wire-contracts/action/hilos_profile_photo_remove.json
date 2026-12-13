@@ -1,0 +1,35 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_profile_photo_remove",
+        "data": {},
+        "requestId": "1"
+      }
+    },
+    "removed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_profile_photo_remove", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "check-unavailable": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_profile_photo_remove",
+          "requestId": "1",
+          "reason": "Photos cannot be checked right now."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}
