@@ -17,6 +17,7 @@ use Hilos\Fs\DirectoryScope;
 use Hilos\Fs\FsPath;
 use Hilos\Utils\Helpers\RandomHelper;
 use mysqli;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
@@ -24,6 +25,8 @@ use PHPUnit\Framework\TestCase;
 /** The catalog seed uses TRUNCATE, so its database and files must be disposable. */
 final class HilosFlowersSeedRerunTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     /** A fresh process keeps the offline seed's connection, migration, and filesystem configuration local to this test. */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]

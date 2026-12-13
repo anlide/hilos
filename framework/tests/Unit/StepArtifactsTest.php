@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Testing\TimeLimit\TestTimeLimit;
+use Hilos\Testing\TimeLimit\TestTimeLimitExceeded;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -565,10 +566,11 @@ final class StepArtifactsTest extends TestCase
         $matched = matchTriageSignatures($this->collected(['stepLog' => $message . "\n"]));
 
         $this->assertSame([
-            'A test ran past the PHPUnit time limit of 60 seconds: ' . $id
-                . '. A test that hits the limit is a defect of that test: '
-                . 'a real wait is replaced by the feature\'s test command, a long computation is split; the limit is not raised.'
-                . "\n  Check: the step log — the error under that name carries the stack of the line the test was stuck on.",
+            "PHPUnit time limits were exceeded.\n"
+                . '  60 seconds for ' . $id
+                . "\n  Check the step log for the alarm diagnostic and interrupted stack."
+                . "\n  A confirmed overrun can justify one 15-second increase for an eligible exact test ID."
+                . "\n  Class hooks and suites use the shared 60-second limit.",
         ], $matched);
     }
 
@@ -576,42 +578,96 @@ final class StepArtifactsTest extends TestCase
     public static function timeLimitMessages(): array
     {
         return [
-            'method exceeded' => ['Fixture\SlowTest::testWaits', TestTimeLimit::exceededMessage('Fixture\SlowTest::testWaits')],
-            'method aborted' => ['Fixture\SlowTest::testWaits', TestTimeLimit::abortedMessage('Fixture\SlowTest::testWaits')],
+            'method error' => [
+                'Fixture\SlowTest::testWaits',
+                TestTimeLimitExceeded::class . ': ' . TestTimeLimit::exceededMessage('Fixture\SlowTest::testWaits', 60),
+            ],
+            'method aborted' => ['Fixture\SlowTest::testWaits', TestTimeLimit::abortedMessage('Fixture\SlowTest::testWaits', 60)],
             'dataset exceeded' => [
                 'Fixture\SlowTest::testWaits#named data set',
-                TestTimeLimit::exceededMessage('Fixture\SlowTest::testWaits#named data set'),
+                TestTimeLimit::exceededMessage('Fixture\SlowTest::testWaits#named data set', 60),
             ],
             'dataset aborted' => [
                 'Fixture\SlowTest::testWaits#named data set',
-                TestTimeLimit::abortedMessage('Fixture\SlowTest::testWaits#named data set'),
+                TestTimeLimit::abortedMessage('Fixture\SlowTest::testWaits#named data set', 60),
             ],
-            'class exceeded' => ['Fixture\SlowTest', TestTimeLimit::exceededMessage('Fixture\SlowTest')],
-            'class aborted' => ['Fixture\SlowTest', TestTimeLimit::abortedMessage('Fixture\SlowTest')],
+            'class exceeded' => ['Fixture\SlowTest', TestTimeLimit::exceededMessage('Fixture\SlowTest', 60)],
+            'class aborted' => ['Fixture\SlowTest', TestTimeLimit::abortedMessage('Fixture\SlowTest', 60)],
         ];
     }
 
-    /** Repeated diagnostics keep each identity once, in the order it first appeared. */
+    /** A quoted timeout message stays part of the dataset name in either diagnostic. */
+    public function testKeepsTheDatasetNameThatQuotesATimeLimitDiagnostic(): void
+    {
+        $id = 'Fixture\SlowTest::testWaits#example "Test Fixture\ExampleTest exceeded the time limit of 75 seconds"';
+        foreach ([
+            TestTimeLimit::exceededMessage($id, 90),
+            TestTimeLimit::abortedMessage($id, 90),
+        ] as $message) {
+            $matched = matchTriageSignatures($this->collected(['stepLog' => $message . "\n"]));
+
+            $this->assertCount(1, $matched);
+            $this->assertStringContainsString($id, $matched[0]);
+        }
+    }
+
+    /** Each ID and limit pair appears once, in the order of its first diagnostic. */
     public function testReportsTestsPastTheirTimeLimitOnceInFirstAppearanceOrder(): void
     {
+        $datasetId = 'Fixture\SlowTest::testWaits#named data set';
         $matched = matchTriageSignatures($this->collected([
-            'stepLog' => implode("\n", [
-                TestTimeLimit::exceededMessage('Fixture\SlowTest::testWaits#named data set'),
-                TestTimeLimit::abortedMessage('Fixture\SlowTest'),
-                TestTimeLimit::abortedMessage('Fixture\SlowTest::testWaits#named data set'),
-                TestTimeLimit::exceededMessage('Fixture\SlowTest::testWaits'),
-                TestTimeLimit::exceededMessage('Fixture\SlowTest'),
-                TestTimeLimit::abortedMessage('Fixture\SlowTest::testWaits'),
+            'stepLog' => implode("\r\n", [
+                TestTimeLimit::exceededMessage($datasetId, 75),
+                TestTimeLimit::abortedMessage('Fixture\SlowTest', 60),
+                TestTimeLimit::abortedMessage($datasetId, 75),
+                'SlowTest.php:42',
+                TestTimeLimit::exceededMessage($datasetId, 90),
+                TestTimeLimit::exceededMessage('Fixture\SlowTest::testWaits', 60),
+                TestTimeLimit::exceededMessage('Fixture\SlowTest', 60),
+                TestTimeLimit::abortedMessage('Fixture\SlowTest::testWaits', 60),
+                TestTimeLimit::abortedMessage($datasetId, 90),
             ]),
         ]));
 
-        $this->assertSame([
-            'A test ran past the PHPUnit time limit of 60 seconds: '
-                . 'Fixture\SlowTest::testWaits#named data set, Fixture\SlowTest, Fixture\SlowTest::testWaits. '
-                . 'A test that hits the limit is a defect of that test: '
-                . 'a real wait is replaced by the feature\'s test command, a long computation is split; the limit is not raised.'
-                . "\n  Check: the step log — the error under that name carries the stack of the line the test was stuck on.",
-        ], $matched);
+        $this->assertCount(1, $matched);
+        $this->assertSame(
+            "=== framework-unit (red) ===\n\n"
+                . "PHPUnit time limits were exceeded.\n"
+                . "  75 seconds for Fixture\\SlowTest::testWaits#named data set\n"
+                . "  60 seconds for Fixture\\SlowTest\n"
+                . "  90 seconds for Fixture\\SlowTest::testWaits#named data set\n"
+                . "  60 seconds for Fixture\\SlowTest::testWaits\n"
+                . "  Check the step log for the alarm diagnostic and interrupted stack.\n"
+                . "  A confirmed overrun can justify one 15-second increase for an eligible exact test ID.\n"
+                . "  Class hooks and suites use the shared 60-second limit.\n",
+            artifactTriageText('framework-unit', 'red', $matched),
+        );
+    }
+
+    /** @return iterable<string, array{string}> Named PHPUnit datasets with both kinds of line endings */
+    public static function multilineTimeLimitDatasets(): iterable
+    {
+        foreach ([" spaces\nsecond ", " literal \\n\r\n\"second\" "] as $dataset) {
+            yield $dataset => [$dataset];
+        }
+    }
+
+    /** @param string $dataset Dataset name that PHPUnit puts into the event ID verbatim */
+    #[DataProvider('multilineTimeLimitDatasets')]
+    public function testBothTimeLimitStagesPreserveMultilineEventIds(string $dataset): void
+    {
+        $id = $this->valueObjectForEvents()->id();
+        self::assertSame(self::class . '::' . __FUNCTION__ . '#' . $dataset, $id);
+        $exceeded = TestTimeLimitExceeded::class . ': ' . TestTimeLimit::exceededMessage($id, 135);
+        $aborted = TestTimeLimit::abortedMessage($id, 135);
+
+        foreach ([$exceeded, $aborted, $exceeded . "\r\nStepArtifactsTest.php:42\r\n" . $aborted] as $log) {
+            $matched = matchTriageSignatures($this->collected(['stepLog' => $log . "\r\n"]));
+            self::assertCount(1, $matched);
+            $summary = artifactTriageText('framework-unit', 'red', $matched);
+            self::assertStringStartsWith("=== framework-unit (red) ===\n\nPHPUnit time limits were exceeded.\n", $summary);
+            self::assertSame(1, substr_count($summary, '  135 seconds for ' . $id . "\n"));
+        }
     }
 
     /** An ordinary failure keeps the fallback without suggesting a test time limit. */
@@ -621,7 +677,7 @@ final class StepArtifactsTest extends TestCase
 
         $this->assertCount(1, $matched);
         $this->assertStringContainsString('not a clean bill of health', $matched[0]);
-        $this->assertStringNotContainsString('A test ran past the PHPUnit time limit', $matched[0]);
+        $this->assertStringNotContainsString('PHPUnit time limits were exceeded', $matched[0]);
     }
 
     /**

@@ -14,6 +14,7 @@ use Hilos\Database\Object\Objects;
 use Hilos\Database\Schema\EntityDatabaseStartupGuard;
 use Hilos\Database\Schema\EntitySchemaAudit;
 use Hilos\Hilos;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -22,6 +23,8 @@ use ReflectionProperty;
 #[RunTestsInSeparateProcesses]
 final class EntityDatabaseStartupGuardTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     /** Proves every case leaves all configured connections closed and no SQL attempted. */
     protected function tearDown(): void
     {

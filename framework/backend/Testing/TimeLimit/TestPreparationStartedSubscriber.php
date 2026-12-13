@@ -11,9 +11,14 @@ final class TestPreparationStartedSubscriber implements PreparationStartedSubscr
 {
     /**
      * @param TestTimeLimit $timeLimit Alarm shared by the execution subscribers
+     * @param TestTimeLimitRegistry $registry Snapshot of the ordinary runner's per-test limits
+     * @param string|null $project Composer package name, absent when there is no XML configuration
      */
-    public function __construct(private readonly TestTimeLimit $timeLimit)
-    {
+    public function __construct(
+        private readonly TestTimeLimit $timeLimit,
+        private readonly TestTimeLimitRegistry $registry,
+        private readonly ?string $project,
+    ) {
     }
 
     /**
@@ -23,6 +28,7 @@ final class TestPreparationStartedSubscriber implements PreparationStartedSubscr
      */
     public function notify(PreparationStarted $event): void
     {
-        $this->timeLimit->arm($event->test()->id());
+        $testId = $event->test()->id();
+        $this->timeLimit->arm($testId, $this->registry->secondsFor($this->project, $testId));
     }
 }

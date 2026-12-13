@@ -17,6 +17,7 @@ use Hilos\Database\Migration;
 use Hilos\Database\Schema\Schema;
 use Hilos\Utils\Helpers\RandomHelper;
 use mysqli;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
@@ -24,6 +25,7 @@ use PHPUnit\Framework\TestCase;
 /** Exercises both directions of the stock total migration in a disposable shop and journal. */
 final class ProductStockUnitsMigrationTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
     use CatalogFixtureRows;
 
     private const int BEFORE_MIGRATION = 138;

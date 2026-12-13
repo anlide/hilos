@@ -36,6 +36,7 @@ use Hilos\Tests\Unit\Database\Fixtures\Extension\NotedMembersActions;
 use Hilos\Tests\Unit\Database\Fixtures\Extension\NotedMembersDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Object\Item\Object_;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
@@ -54,6 +55,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class FrameworkExtensionGuardTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     protected function tearDown(): void
     {
         Hilos::$db = null;

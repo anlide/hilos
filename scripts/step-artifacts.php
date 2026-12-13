@@ -152,8 +152,9 @@ const STAND_NOT_READY_SIGNATURE = 'did not become ready within';
  */
 const UNHEALTHY_DEPENDENCY_PATTERN = '/dependency failed to start: container (\S+) is unhealthy/';
 
-/** The test or class and the limit reported by either stage of the test time limit. */
-const TEST_TIME_LIMIT_PATTERN = '/Test (.+?) exceeded the time limit of (\d+) seconds/';
+/** The final alarm suffix on a line leaves any quoted timeout in the test ID. */
+const TEST_TIME_LIMIT_PATTERN = '/Test (.+) exceeded the time limit of (\d+) seconds'
+    . '(?: and did not stop within \d+ more seconds; the run is aborted)?( \[escaped ID\])?\r?$/m';
 
 /** How much of an unhealthy dependency's log is lifted into the triage: its last refusals, not its boot. */
 const UNHEALTHY_DEPENDENCY_TAIL_LINES = 3;
@@ -544,9 +545,9 @@ function matchTriageSignatures(array $collected): array
             . " did.\n"
             . '  Check: stand/daemon.log from its first line, where the master says what it started.';
     }
-    preg_match_all(TEST_TIME_LIMIT_PATTERN, $collected['stepLog'], $pastTimeLimit);
-    if ($pastTimeLimit[1] !== []) {
-        $matched[] = triageOfATestPastItsTimeLimit(array_unique($pastTimeLimit[1]), (int) $pastTimeLimit[2][0]);
+    preg_match_all(TEST_TIME_LIMIT_PATTERN, $collected['stepLog'], $pastTimeLimit, PREG_SET_ORDER);
+    if ($pastTimeLimit !== []) {
+        $matched[] = triageOfATestPastItsTimeLimit($pastTimeLimit);
     }
 
     return $matched === [] ? [triageOfNothingMatched($collected['holds'])] : $matched;
@@ -594,16 +595,25 @@ function triageOfAStandThatWasWaitedFor(array $containers): string
 }
 
 /**
- * @param array<int, string> $testIds Distinct test or class names, in first-appearance order.
- * @param int $seconds Limit reported in the step log.
- * @return string Hypothesis and where to find the interrupted test's stack.
+ * @param array<int, array{0: string, 1: string, 2: string, 3?: string}> $diagnostics Alarm matches, with a marker for escaped IDs.
+ * @return string Each distinct ID and limit in first-appearance order, followed by triage guidance.
  */
-function triageOfATestPastItsTimeLimit(array $testIds, int $seconds): string
+function triageOfATestPastItsTimeLimit(array $diagnostics): string
 {
-    return 'A test ran past the PHPUnit time limit of ' . $seconds . ' seconds: '
-        . implode(', ', $testIds) . '. A test that hits the limit is a defect of that test: '
-        . 'a real wait is replaced by the feature\'s test command, a long computation is split; the limit is not raised.'
-        . "\n  Check: the step log — the error under that name carries the stack of the line the test was stuck on.";
+    $entries = [];
+    foreach ($diagnostics as $diagnostic) {
+        [, $testId, $seconds] = $diagnostic;
+        if (isset($diagnostic[3])) {
+            $testId = stripcslashes($testId);
+        }
+        $entries[] = '  ' . $seconds . ' seconds for ' . $testId;
+    }
+
+    return "PHPUnit time limits were exceeded.\n"
+        . implode("\n", array_unique($entries))
+        . "\n  Check the step log for the alarm diagnostic and interrupted stack."
+        . "\n  A confirmed overrun can justify one 15-second increase for an eligible exact test ID."
+        . "\n  Class hooks and suites use the shared 60-second limit.";
 }
 
 /**

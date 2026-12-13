@@ -62,6 +62,7 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 
@@ -74,6 +75,7 @@ use PHPUnit\Framework\Attributes\RunInSeparateProcess;
  */
 final class StepUpIntegrationTest extends HilosSessionIntegrationTestCase
 {
+    use IsolatedTestTimeLimit;
     use PersonAgentFrames;
     use SessionActionWireProof;
 

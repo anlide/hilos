@@ -14,6 +14,7 @@ use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Hilos;
 use Hilos\Tests\Unit\FrameworkEntitySetOwnershipTest;
 use Hilos\Database\Database;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
@@ -31,6 +32,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class SetOwnershipGuardTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     protected function tearDown(): void
     {
         Hilos::$db = null;

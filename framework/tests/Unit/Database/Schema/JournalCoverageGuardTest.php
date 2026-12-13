@@ -18,12 +18,15 @@ use Hilos\Database\Entity\Item\User;
 use Hilos\Database\Schema\JournalCoverageGuard;
 use Hilos\Database\Schema\JournaledTables;
 use Hilos\Hilos;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
 /** The journal catalog follows mounted Entities and ignores tables without one. */
 final class JournalCoverageGuardTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     protected function tearDown(): void
     {
         Hilos::$db = null;

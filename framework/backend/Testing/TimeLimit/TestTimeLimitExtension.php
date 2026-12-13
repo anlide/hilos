@@ -11,16 +11,20 @@ use PHPUnit\Runner\Extension\Extension;
 use PHPUnit\Runner\Extension\Facade;
 use PHPUnit\Runner\Extension\ParameterCollection;
 use PHPUnit\TextUI\Configuration\Configuration;
+use PHPUnit\TextUI\Configuration\NoConfigurationFileException;
+use UnexpectedValueException;
 
 final class TestTimeLimitExtension implements Extension
 {
     /**
-     * Registers one process alarm without configurable timing parameters.
+     * Registers one process alarm with per-test limits from the canonical registry.
      *
-     * @param Configuration $configuration Loaded PHPUnit configuration (unused)
+     * @param Configuration $configuration PHPUnit configuration identifying the project
      * @param Facade $facade Subscriber registration
      * @param ParameterCollection $parameters Extension parameters (unused)
      * @throws LogicException When this process cannot support the required alarm
+     * @throws NoConfigurationFileException If PHPUnit reports an XML path and cannot supply it
+     * @throws UnexpectedValueException When the canonical registry or project manifest is unreadable or invalid
      * @throws EventFacadeIsSealedException When the event facade is already sealed
      * @throws UnknownSubscriberTypeException When an event subscriber is not recognized
      */
@@ -35,12 +39,17 @@ final class TestTimeLimitExtension implements Extension
             throw new LogicException('The PHPUnit time limit requires pcntl signals and alarms');
         }
 
+        $configurationFile = $configuration->hasConfigurationFile() ? $configuration->configurationFile() : null;
+        $registry = TestTimeLimitRegistry::forConfiguration($configurationFile);
+        $project = TestTimeLimitRegistry::projectForConfiguration($configurationFile);
         $timeLimit = new TestTimeLimit();
         $facade->registerTracer(new TestProgress());
         $facade->registerSubscribers(
             new ExecutionStartedSubscriber($timeLimit),
             new SuiteStartedSubscriber($timeLimit),
-            new TestPreparationStartedSubscriber($timeLimit),
+            new ChildProcessStartedSubscriber($timeLimit),
+            new ChildProcessFinishedSubscriber($timeLimit),
+            new TestPreparationStartedSubscriber($timeLimit, $registry, $project),
             new TestFinishedSubscriber($timeLimit),
             new TestPreparationFailedSubscriber($timeLimit),
             new TestSkippedSubscriber($timeLimit),

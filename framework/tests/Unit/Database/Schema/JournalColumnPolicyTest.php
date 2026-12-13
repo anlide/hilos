@@ -17,12 +17,15 @@ use Hilos\Database\Schema\JournalColumnPolicy;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseNames;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
 /** The shared placement policy judges live columns, including columns outside the ORM. */
 final class JournalColumnPolicyTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     public function testAllSixModesAndInheritedMetadata(): void
     {
         $schema = self::schema('journal_test', [

@@ -80,34 +80,77 @@ gate fails there instead of running quiet.
 skipping a row was printed on every run and counted by nobody, and it stayed in
 the tree until it cost a wrong session (HIL-673).
 
-## A test that runs past 60 seconds fails
+<a id="a-test-that-runs-past-60-seconds-fails"></a>
+
+## A test that runs past its time limit fails
 
 Every `phpunit.xml` registers
-`Hilos\Testing\TimeLimit\TestTimeLimitExtension`. It puts one 60-second
-wall-clock limit around each test from `setUp()` through `tearDown()`, and
-around the class hooks `setUpBeforeClass()` and `tearDownAfterClass()`. When a
-test crosses the limit, the alarm immediately prints its name and PHPUnit
-reports an error under that test's name, with the stack location where it was
-interrupted. Catching the alarm does not make the test pass: if the test
-finishes before the 10-second grace period ends, it is still an error; if it is
-still running after those 10 seconds, the runner aborts with the same test name
-and a stack trace from the abort point.
+`Hilos\Testing\TimeLimit\TestTimeLimitExtension`. The default wall-clock
+limit for a test is 60 seconds. Each configured run reads
+`framework/tests/phpunit-time-limits.json` from the tree it runs. A row pairs
+the Composer package name (`project`) with the exact PHPUnit event ID (`test`),
+including any dataset suffix. The `seconds` value is an integer from 75 to 300
+in 15-second steps. Tests without a row use the default. A run without XML that
+explicitly loads the extension also uses the default. PHPUnit validates the
+registry for configured runs.
 
-The limit has no test or configuration escape hatch: do not use `#[Large]`, a
-custom limit, PHPUnit's `enforceTimeLimit`, `defaultTimeLimit` or `timeoutFor*`
-settings, or a time-limit extension parameter. A test that reaches the limit
-has a defect to fix. Replace a real wait with the feature's test command that
+In ordinary PHPUnit the individual limit starts before `setUp()` and covers
+the test through `tearDown()` until PHPUnit announces a result. An early
+result, including a skip in `setUp()`, returns the alarm to the shared
+60-second limit for the remaining cleanup. The suite and class hooks
+`setUpBeforeClass()` and `tearDownAfterClass()` also use the shared limit.
+
+In an isolated PHPUnit child the individual limit covers
+`setUp()`, the method and `tearDown()`. The child covers its class hooks at
+60 seconds and sends alarm diagnostics through stderr. The parent pauses its
+alarm while the child runs and while PHPUnit processes the child's result.
+When that processing ends, an announced test outcome gives parent cleanup a
+fresh 60-second interval. Until an outcome arrives, the paused phase keeps
+its remaining time.
+
+When the alarm fires, it prints the exact ID and the active limit. A test
+that catches the first alarm still gets a PHPUnit error. If it keeps running
+for another 10 seconds, the second alarm aborts the process and prints the
+same ID and limit with the stack at the abort point. In an ordinary run, a
+class hook that swallows the first alarm can finish during the grace period
+without causing a PHPUnit error. In an isolated child, the first diagnostic
+on stderr already makes the result an error. Data providers are outside this
+coverage. For a C call that hangs without returning to PHP, the overall run
+limit remains the last line of defense.
+
+Use the original step log to confirm that the test alarm fired for the exact
+ID and active limit. When an ID contains a line break, the diagnostic escapes
+backslashes, LF and CR and ends with `[escaped ID]`. `RED-SUMMARY` restores
+the exact ID, lists each distinct ID and limit, and points back to the alarm
+diagnostic and interrupted stack.
+
+Replace a real wait with the feature's test command that
 brings the moment to now ([Time rules](../frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now),
-[time-based CLI features](../cli/commands.md#time-based-features-no-universal-clock));
-split long computation across tests so each test fits, as in
-`CodeStyleGuardTest`.
+[time-based CLI features](../cli/commands.md#time-based-features-no-universal-clock)).
+Split long computation across tests so each test fits, as in `CodeStyleGuardTest`.
+Keep individual limits in the registry. The PHPUnit size attributes,
+`enforceTimeLimit`, `defaultTimeLimit`, `timeoutFor*` settings and extension
+parameters have no role in this gate.
 
-The extension does not cover tests run in a separate process because PHPUnit
-does not load extensions in that child process, or data providers. A C call
-that hangs without returning to PHP cannot be interrupted by the alarm; the
-overall run limit remains the last line of defense. A class hook that swallows
-the first alarm and finishes before the next one is also a boundary: the limit
-does not guarantee an error for that case.
+For a confirmed expiry with an available step, the executor of the one
+responsible ticket commits a 15-second increase for that exact test in the
+ticket's branch and checks the new commit. In sliced work the coordinator
+assigns the executor and hands over the evidence. Reviewers and train judges
+pass the evidence through the usual return and attribution flow. A train
+without a responsible ticket follows its usual rerun procedure. A 300-second
+limit, an already used step, a class or suite alarm, and an overall step
+timeout go through ordinary failure triage.
+
+Before handing off the ticket, the coordinator compares trusted snapshots of
+the registry from the ticket's base and its final commit, covering the whole
+branch including all slices. Use `[]` for a base that predates the registry.
+
+```sh
+php scripts/check-phpunit-time-limits.php BASE.json HEAD.json
+```
+
+For each project and test pair, the comparison accepts an unchanged limit or
+one 15-second increase for the entire branch. A new row starts at 75 seconds.
 
 *Why the limit exists.* The full run for HIL-2056 on 12 November 2026 spent 90
 minutes printing dots without identifying the test. `PhpunitIssueGateTest`

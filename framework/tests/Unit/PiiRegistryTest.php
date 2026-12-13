@@ -32,6 +32,7 @@ use Hilos\Database\Database;
 use Hilos\Database\DatabaseNames;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
@@ -50,6 +51,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class PiiRegistryTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     /**
      * Lower bound on what the framework classifies, so a verdict list that lost its
      * contents cannot pass as a healthy one. Eleven Entities of the framework's own plus

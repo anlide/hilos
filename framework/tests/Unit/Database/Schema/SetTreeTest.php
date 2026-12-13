@@ -19,6 +19,7 @@ use Hilos\Database\PhpType;
 use Hilos\Database\Schema\SetTree;
 use Hilos\Hilos;
 use Hilos\Database\Database;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
@@ -33,6 +34,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class SetTreeTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     private const string AGENT = 'unit_set_tree_agent';
     private const string OWN_TOP = '5';
     private const string FOREIGN_TOP = '6';

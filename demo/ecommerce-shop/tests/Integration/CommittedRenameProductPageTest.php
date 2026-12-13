@@ -26,6 +26,7 @@ use Hilos\Database\Context\DbContext;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -36,6 +37,7 @@ use Throwable;
 /** Exercises a real committed catalog change with independent writer and browser-worker connections. */
 final class CommittedRenameProductPageTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
     use CatalogFixtureRows;
     use ProductPageWorkerFixture;
 

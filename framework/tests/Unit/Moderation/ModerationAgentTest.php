@@ -71,6 +71,7 @@ use Hilos\Log\AgentLogStream;
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use Hilos\Utils\RepeatedFailureWindows;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
@@ -95,6 +96,8 @@ use Throwable;
  */
 final class ModerationAgentTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     public const string INITIATOR = 'unit_moderation_initiator';
     private const string ACCEPT_KEY = 'ak-1';
     private const string OTHER_ACCEPT_KEY = 'ak-2';
