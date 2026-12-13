@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   createHilosOAuthProviderFields,
   createHilosOAuthProviderSummary,
+  createHilosOAuthProvidersTable,
   createHilosOAuthRedirect,
   createHilosSecurityOauthActions,
   hilosOAuthProviderName,
@@ -12,18 +13,28 @@ import {
   resolveHilosOAuthRedirectRow,
   type HilosSecurityOauthContext,
 } from '../../../src/admin/security/hilosSecurityOauth.js'
-import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
+import { createHilosOAuthProviderHead } from '../../../src/admin/security/index.js'
 import {
+  ActionError,
+  ActionLifecycle,
   type ActionHandle,
-  type ActionLifecycle,
+  type ActionResult,
 } from '../../../src/connection/actionLifecycle.js'
 import {
-  type HilosConnection,
+  HilosConnection,
   type TableViewportDescriptor,
 } from '../../../src/connection/HilosConnection.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
+import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import {
+  bindPageScope,
+  PAGE_SIGNAL_SCHEMAS,
+} from '../../../src/subscription/bindPageScope.js'
+import { Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
 
 it.each([
   ['oauth:oauth:github', 'oauth:github'],
@@ -592,5 +603,247 @@ describe('createHilosSecurityOauthActions', () => {
       },
       { action: 'security_oauth_redirect_reset', payload: {} },
     ])
+  })
+})
+
+const redirect = 'https://app.example/auth/callback'
+const providerKey = hilosOAuthProviderKey('github')
+const clientId = 'wire-client'
+
+/** Opens the OAuth SDK on a fresh socket so the first action has request id 1. */
+function oauthWireConnection() {
+  const socket = new Socket()
+  const connection = new HilosConnection({
+    url: 'ws://oauth.example/ws',
+    webSocketFactory: () => socket,
+    projectSchemas: PAGE_SIGNAL_SCHEMAS,
+  })
+  const scopes = new ScopeManager()
+  const context = {
+    connection,
+    scopes,
+    actions: new ActionLifecycle(connection),
+  }
+  connection.connect()
+  socket.emit('open')
+
+  return { context, socket }
+}
+
+/**
+ * Sends through the OAuth SDK and lets the lifecycle settle both outcomes.
+ *
+ * @param contract The action's shared sample.
+ * @param submit The SDK call for this action.
+ * @param action The action the rejection identifies.
+ * @param accepted The name of the successful case.
+ * @param success The reply and message the caller receives.
+ * @param reason The reason the caller receives for a refusal.
+ */
+async function proveOAuthAction(
+  contract: ReturnType<typeof readWireContract>,
+  submit: (
+    actions: ReturnType<typeof createHilosSecurityOauthActions>,
+  ) => ActionHandle,
+  action: string,
+  accepted: 'saved' | 'reset',
+  success: ActionResult,
+  reason: string,
+): Promise<void> {
+  await contract.prove({
+    request: async (contractCase) => {
+      const { context, socket } = oauthWireConnection()
+      const { done } = submit(createHilosSecurityOauthActions(context))
+      const closed = expect(done).rejects.toBeInstanceOf(ActionError)
+      try {
+        contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+      } finally {
+        context.connection.close()
+        await closed
+      }
+    },
+    [accepted]: async (contractCase) => {
+      const { context, socket } = oauthWireConnection()
+      try {
+        const { done } = submit(createHilosSecurityOauthActions(context))
+        socket.emit('message', { data: contractCase.text })
+        await expect(done).resolves.toEqual(success)
+      } finally {
+        context.connection.close()
+      }
+    },
+    refused: async (contractCase) => {
+      const { context, socket } = oauthWireConnection()
+      try {
+        const { done } = submit(createHilosSecurityOauthActions(context))
+        const refusal = expect(done).rejects.toMatchObject({
+          action,
+          outcome: 'fail',
+          message: reason,
+        })
+        socket.emit('message', { data: contractCase.text })
+        await refusal
+      } finally {
+        context.connection.close()
+      }
+    },
+  })
+}
+
+describe('OAuth wire contracts', () => {
+  it('saves the shared return address and reads the outcome', async () => {
+    await proveOAuthAction(
+      readWireContract('action/security_oauth_redirect_set.json'),
+      (actions) => actions.sendRedirectSet(redirect),
+      'security_oauth_redirect_set',
+      'saved',
+      { message: 'OAuth return address saved.', reply: undefined },
+      'The return address must be an absolute http or https URL.',
+    )
+  })
+
+  it('resets the shared return address and reads the outcome', async () => {
+    await proveOAuthAction(
+      readWireContract('action/security_oauth_redirect_reset.json'),
+      (actions) => actions.sendRedirectReset(),
+      'security_oauth_redirect_reset',
+      'reset',
+      {
+        message: 'OAuth return address is back to its default.',
+        reply: undefined,
+      },
+      "Setting 'oauth_redirect_uri' is an orphan and has no catalog default to reset to",
+    )
+  })
+
+  it('saves a client ID and reads the stored source in the reply', async () => {
+    await proveOAuthAction(
+      readWireContract('action/security_oauth_provider_set.json'),
+      (actions) => actions.sendProviderSet(providerKey, 'client_id', clientId),
+      'security_oauth_provider_set',
+      'saved',
+      {
+        message: 'Example sign-in Client ID saved.',
+        reply: {
+          providerKey,
+          field: 'client_id',
+          source: 'db',
+          value: clientId,
+          setState: true,
+        },
+      },
+      'Client ID cannot be empty. Reset it to fall back to the environment value.',
+    )
+  })
+
+  it('resets a client ID and reads the default source in the reply', async () => {
+    await proveOAuthAction(
+      readWireContract('action/security_oauth_provider_reset.json'),
+      (actions) => actions.sendProviderReset(providerKey, 'client_id'),
+      'security_oauth_provider_reset',
+      'reset',
+      {
+        message: 'Example sign-in Client ID is back to its default.',
+        reply: {
+          providerKey,
+          field: 'client_id',
+          source: 'default',
+          value: '',
+          setState: false,
+        },
+      },
+      'Unknown OAuth provider: oauth:removed-provider',
+    )
+  })
+
+  it('opens the OAuth overview from its page response', async () => {
+    await readWireContract('page/hilos_security_oauth.json').prove({
+      subscribed: (contractCase) => {
+        const { context, socket } = oauthWireConnection()
+        const { connection, scopes } = context
+        const pages = bindPageScope(connection, scopes)
+        const address = createHilosOAuthRedirect(context)
+        const providers = createHilosOAuthProvidersTable(context)
+        try {
+          pages.releaseOnSession()
+          const scope = pages.subscribe(HilosPages.SECURITY_OAUTH)
+          socket.emit('message', { data: contractCase.text })
+          address.start()
+          providers.start()
+
+          expect(scopes.page()).toBe(scope)
+          expect(pages.pageIdentity.get()?.label).toBe('OAuth providers')
+          expect(
+            address.controller.rows.get().map(({ row }) => row),
+          ).toMatchObject([{ value: redirect, source: 'db' }])
+          expect(
+            providers.controller.rows.get().map(({ row }) => row),
+          ).toMatchObject([
+            { providerKey, label: 'Example sign-in', clientIdSource: 'db' },
+          ])
+          expect(connection.tableWindowDescriptors()).toMatchObject({
+            hilosSecurityOauthRedirect: { limit: 1, sort: null },
+            hilosSecurityOauthProviders: { limit: 25, sort: null },
+          })
+        } finally {
+          address.dispose()
+          providers.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
+  it('opens the provider head and its tables from the provider page response', async () => {
+    await readWireContract('page/hilos_security_oauth_provider.json').prove({
+      subscribed: (contractCase) => {
+        const { context, socket } = oauthWireConnection()
+        const { connection, scopes } = context
+        const pages = bindPageScope(connection, scopes)
+        const provider = createSignal(providerKey)
+        const summary = createHilosOAuthProviderSummary(context, provider)
+        const fields = createHilosOAuthProviderFields(context, provider)
+        const head = createHilosOAuthProviderHead(context)
+        try {
+          pages.releaseOnSession()
+          const scope = pages.subscribe(HilosPages.SECURITY_OAUTH_PROVIDER, {
+            providerId: 'github',
+          })
+          socket.emit('message', { data: contractCase.text })
+          summary.start()
+          fields.start()
+
+          expect(scopes.page()).toBe(scope)
+          expect(head.get()).toEqual({
+            providerKey,
+            label: 'Example sign-in',
+            configured: false,
+            missingFields: 1,
+          })
+          // A cold response teaches the window size. The route's narrower filter
+          // is already selected, so the controllers ask for matching rows.
+          expect(summary.controller.rows.get()).toEqual([])
+          expect(fields.controller.rows.get()).toEqual([])
+          expect(connection.tableWindowDescriptors()).toMatchObject({
+            hilosSecurityOauthProviders: {
+              limit: 25,
+              sort: null,
+              filter: { provider: providerKey },
+            },
+            hilosSecurityOauthProviderFields: {
+              limit: 25,
+              sort: null,
+              filter: { provider: providerKey },
+            },
+          })
+        } finally {
+          summary.dispose()
+          fields.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
   })
 })

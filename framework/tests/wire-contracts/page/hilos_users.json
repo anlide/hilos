@@ -1,0 +1,83 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_users",
+          "payload": {
+            "data": {
+              "pageLabel": "Users",
+              "pageLead": "Application users and panel operators: presence, roles, and access.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_users",
+                  "label": "Users"
+                }
+              ],
+              "pageChildren": [
+                {
+                  "page": "hilos_user",
+                  "label": "User",
+                  "lead": "A single user: profile, presence, and account actions."
+                }
+              ]
+            },
+            "windows": {
+              "hilosUsers": {
+                "rows": [
+                  {
+                    "rowKey": 1,
+                    "slots": {
+                      "users": {
+                        "id": 1,
+                        "admin": false,
+                        "block": false,
+                        "name": "Ann",
+                        "lastActivity": 1790762400000
+                      },
+                      "connections": {
+                        "presence": "offline",
+                        "onlineSessionCount": 0,
+                        "openSessionCount": 0
+                      },
+                      "merge": {
+                        "merged": false,
+                        "accountMergeAvailability": {
+                          "reserved": false,
+                          "available": true
+                        }
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  {
+                    "field": "id",
+                    "direction": "asc"
+                  }
+                ],
+                "filter": {},
+                "limit": 10,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "id": 1
+                },
+                "lastAnchor": {
+                  "id": 1
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

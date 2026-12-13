@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "security_sign_in_method_set",
+        "data": {
+          "methodKey": "passkey",
+          "enabled": false
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "security_sign_in_method_set",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "security_sign_in_method_set",
+          "reason": "At least one sign-in method must stay on",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

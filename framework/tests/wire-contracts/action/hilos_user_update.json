@@ -1,0 +1,15 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_user_update",
+        "data": {
+          "id": 1138,
+          "name": "Grace"
+        }
+      }
+    }
+  }
+}

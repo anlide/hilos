@@ -1,0 +1,48 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_user_merge",
+        "data": {
+          "survivorUserId": 11,
+          "loserUserId": 12,
+          "expectedSurvivorHasSecondFactor": false,
+          "expectedLoserHasSecondFactor": false,
+          "passwordFate": "none",
+          "secondFactorFate": "both"
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_user_merge",
+          "requestId": "1",
+          "reason": "Your confirmation has expired. Close this window and start again."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_user_merge",
+          "requestId": "1",
+          "reply": {
+            "operationId": 1
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

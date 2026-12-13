@@ -55,7 +55,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_account_deletion_state.
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_data_export_state.json 1 # HIL-2582
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_legal_agreements_state.json 1 # HIL-2582
 # HIL-2583 Users and Security
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_user_update_fail.json 1 # HIL-2583
 # HIL-2586 Legal administration
 # HIL-2587 Maintenance and Backup
 # HIL-2588 Logs and Daemon

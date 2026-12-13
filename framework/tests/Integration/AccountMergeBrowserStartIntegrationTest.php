@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Users\DTO\AccountMergeActionDTO;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Auth\AccountOperation\AccountMergeCoordinator;
 use Hilos\Auth\AccountOperation\AccountMergeRefusal;
@@ -165,6 +170,66 @@ final class AccountMergeBrowserStartIntegrationTest extends HilosSessionIntegrat
         self::assertSame([], Database::sql('SELECT * FROM `hilos_account_operation_result`')->rows());
         self::assertSame([], Database::sql('SELECT * FROM `hilos_account_merge_copy`')->rows());
         self::assertCount(2, $this->pending);
+    }
+
+    public function testMergeWireContract(): void
+    {
+        $acceptKey = AccountMergeCommandRouteIntegrationTest::ACCEPT_KEY;
+        $action = HilosSignalConstants::HILOS_USER_MERGE;
+        $payload = [
+            AccountMergeActionDTO::survivorUserId => self::SURVIVOR,
+            AccountMergeActionDTO::loserUserId => self::LOSER,
+            AccountMergeActionDTO::expectedSurvivorHasSecondFactor => false,
+            AccountMergeActionDTO::expectedLoserHasSecondFactor => false,
+            AccountMergeActionDTO::passwordFate => PasswordFate::NONE->value,
+            AccountMergeActionDTO::secondFactorFate => SecondFactorFate::BOTH->value,
+        ];
+        $wire = new UsersActionWire($this->holder);
+        $router = $wire->router();
+        $request = new WebSocketActionSignalDTO($acceptKey, $action, $payload, '1');
+        $previousBrowser = Hilos::$browser;
+        Hilos::$browser = new IdentityTestBrowser(AccountMergeCommandRouteIntegrationTest::ADMIN_USER_ID, true);
+        $dispatch = function (WireContractCase $case) use ($router, $request, $acceptKey): SignalDTO {
+            $router->dispatchAction($request, 'websocket');
+            $ask = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($ask);
+            self::assertSame(HilosSignalConstants::HILOS_ACCOUNT_MERGE, $ask->signalName->getName());
+            self::assertInstanceOf(AgentSignalData::class, $ask->data);
+            self::assertInstanceOf(AccountMergeSignalData::class, $ask->data->data);
+            $this->asHolder(fn () => $this->holder->onSignalAgent($ask->data, 'page', $ask->signalName->getName()));
+            $answers = array_values(array_filter($this->frames(), static fn (SignalDTO $frame): bool =>
+                $frame->signalName->getName() === HilosSignalConstants::HILOS_ACCOUNT_MERGE_DONE));
+            self::assertCount(1, $answers);
+            $router->dispatchAgentSignal(
+                AgentSignalData::fromJson($answers[0]->data->toJson()),
+                'holder',
+                HilosSignalConstants::HILOS_ACCOUNT_MERGE_DONE,
+            );
+            $ack = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($ack);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            UsersActionWire::assertAnswer($case, $ack, $acceptKey);
+
+            return $ack;
+        };
+
+        try {
+            WireContract::read('action/hilos_user_merge.json')->prove([
+                'request' => fn (WireContractCase $case) => $wire->receive($case, $acceptKey, $action, AccountMergeActionDTO::class, $payload),
+                'refused' => function (WireContractCase $case) use ($dispatch): void {
+                    Database::sqlRun('DELETE FROM `hilos_step_up`');
+                    $dispatch($case);
+                },
+                'accepted' => function (WireContractCase $case) use ($dispatch): void {
+                    $this->confirmMerge();
+                    $ack = $dispatch($case);
+                    self::assertInstanceOf(PageActionSuccessSignalData::class, $ack->data->data);
+                    self::assertSame('preparing', $this->row($ack->data->data->reply['operationId'])['stage']);
+                },
+            ]);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
     }
 
     public function testAnExactRepeatNamesTheSameOpeningAndAChangedChoiceRefuses(): void

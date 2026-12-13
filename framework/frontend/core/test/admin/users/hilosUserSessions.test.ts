@@ -28,6 +28,9 @@ import {
 } from '../../../src/state/normalizer.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../../src/state/signal.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { openUsersWirePage, proveUsersAction } from './usersWireSocket.js'
 
 /** The slot maps of the two demos: chat maps the session slot to a type, binance does not. */
 const DEMO_ENTITY_TYPES: [string, NormalizerOptions][] = [
@@ -207,6 +210,56 @@ function bindAccess(
 
   return handshake
 }
+
+describe('Users Sessions wire contracts', () => {
+  it('loads the person’s session and tab identity from the subscription answer', async () => {
+    await readWireContract('page/hilos_user_sessions.json').prove({
+      subscribed: (sample) => {
+        const { context, scope, socket, close } = openUsersWirePage(
+          HilosPages.USER_SESSIONS,
+          { userId: 1 },
+        )
+        const sessions = createHilosUserSessions(context)
+        try {
+          socket.emit('message', { data: sample.text })
+
+          expect(context.scopes.page()).toBe(scope)
+          expect(sessions.count.get()).toBe(1)
+          expect(shown(sessions.sessions.get())).toMatchObject([
+            { id: 1, lastSeenAt: 1790762400000, tabs: [] },
+          ])
+          expect(pageIdentity(context.scopes).get()?.label).toBe(
+            'User sessions',
+          )
+        } finally {
+          close()
+        }
+      },
+    })
+  })
+
+  it('settles ending a single session with the library’s message', async () => {
+    await proveUsersAction(
+      readWireContract('action/hilos_user_session_end.json'),
+      (context) => createHilosUserSessions(context).endSession(41, 2),
+      'hilos_user_session_end',
+      'This account was merged into another one',
+      'ended',
+      { message: 'Session #2 ended' },
+    )
+  })
+
+  it('settles ending all sessions with the library’s count', async () => {
+    await proveUsersAction(
+      readWireContract('action/hilos_user_sessions_end_all.json'),
+      (context) => createHilosUserSessions(context).endAllSessions(41),
+      'hilos_user_sessions_end_all',
+      'This account was merged into another one',
+      'ended',
+      { message: 'Ended 2 sessions' },
+    )
+  })
+})
 
 describe('createHilosUserSessions', () => {
   it.each(DEMO_ENTITY_TYPES)(

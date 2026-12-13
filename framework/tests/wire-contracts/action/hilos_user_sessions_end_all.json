@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_user_sessions_end_all",
+        "data": {
+          "userId": 41
+        },
+        "requestId": "1"
+      }
+    },
+    "ended": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_user_sessions_end_all",
+          "requestId": "1",
+          "message": "Ended 2 sessions"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_user_sessions_end_all",
+          "requestId": "1",
+          "reason": "This account was merged into another one"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_impersonate_start",
+        "data": {
+          "targetUserId": 9
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_impersonate_start",
+          "requestId": "1",
+          "reason": "No such user: 99"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "started": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_impersonate_start",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

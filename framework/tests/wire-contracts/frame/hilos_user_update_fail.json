@@ -1,0 +1,14 @@
+{
+  "cases": {
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_user_update_fail",
+        "data": {
+          "reason": "User #9999 not found"
+        },
+        "outcome": "fail"
+      }
+    }
+  }
+}

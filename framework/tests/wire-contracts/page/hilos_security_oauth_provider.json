@@ -1,0 +1,158 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security_oauth_provider",
+          "payload": {
+            "data": {
+              "oauthProviderHead": {
+                "providerKey": "oauth:github",
+                "label": "Example sign-in",
+                "configured": false,
+                "missingFields": 1
+              },
+              "pageLabel": "OAuth provider",
+              "pageLead": "A single OAuth provider configuration.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                },
+                {
+                  "page": "hilos_security_oauth",
+                  "label": "OAuth providers"
+                },
+                {
+                  "page": "hilos_security_oauth_provider",
+                  "label": "OAuth provider"
+                }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosSecurityOauthProviders": {
+                "rows": [
+                  {
+                    "rowKey": "oauth:github",
+                    "slots": {
+                      "provider": {
+                        "providerKey": "oauth:github",
+                        "label": "Example sign-in",
+                        "configured": false,
+                        "missingFields": 1,
+                        "builtIn": true,
+                        "secretSet": false,
+                        "clientIdSource": "db",
+                        "authorizeUrl": "https://github.com/login/oauth/authorize",
+                        "tokenUrl": "https://github.com/login/oauth/access_token",
+                        "userInfoUrl": "https://api.github.com/user",
+                        "subjectKey": "id",
+                        "emailKey": "email",
+                        "nameKey": "login"
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "providerKey": "oauth:github"
+                },
+                "lastAnchor": {
+                  "providerKey": "oauth:github"
+                },
+                "rowsBefore": 0
+              },
+              "hilosSecurityOauthProviderFields": {
+                "rows": [
+                  {
+                    "rowKey": "oauth:github/client_id",
+                    "slots": {
+                      "field": {
+                        "rowKey": "oauth:github/client_id",
+                        "providerKey": "oauth:github",
+                        "field": "client_id",
+                        "label": "Client ID",
+                        "type": "string",
+                        "secret": false,
+                        "value": "wire-client",
+                        "source": "db",
+                        "setState": true,
+                        "defaultValue": "",
+                        "defaultSource": "default",
+                        "defaultSetState": false,
+                        "resetDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "oauth:github/client_secret",
+                    "slots": {
+                      "field": {
+                        "rowKey": "oauth:github/client_secret",
+                        "providerKey": "oauth:github",
+                        "field": "client_secret",
+                        "label": "Client secret",
+                        "type": "string",
+                        "secret": true,
+                        "value": null,
+                        "source": "default",
+                        "setState": false,
+                        "defaultValue": null,
+                        "defaultSource": "default",
+                        "defaultSetState": false,
+                        "resetDisabledReason": "No value is stored in the database for this field, so there is nothing to reset."
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "oauth:github/scope",
+                    "slots": {
+                      "field": {
+                        "rowKey": "oauth:github/scope",
+                        "providerKey": "oauth:github",
+                        "field": "scope",
+                        "label": "Scope",
+                        "type": "string",
+                        "secret": false,
+                        "value": "read:user user:email",
+                        "source": "default",
+                        "setState": true,
+                        "defaultValue": "read:user user:email",
+                        "defaultSource": "default",
+                        "defaultSetState": true,
+                        "resetDisabledReason": "No value is stored in the database for this field, so there is nothing to reset."
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 3,
+                "totalExact": true,
+                "firstAnchor": {
+                  "rowKey": "oauth:github/client_id"
+                },
+                "lastAnchor": {
+                  "rowKey": "oauth:github/scope"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

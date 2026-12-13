@@ -1,0 +1,74 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security_step_up",
+          "payload": {
+            "data": {
+              "pageLabel": "Operations that ask for confirmation",
+              "pageLead": "Switch confirmation on or off per operation: it is asked right before the operation runs, even on a trusted device.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                },
+                {
+                  "page": "hilos_security_step_up",
+                  "label": "Operations that ask for confirmation"
+                }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosSecurityStepUp": {
+                "rows": [
+                  {
+                    "rowKey": "change_email",
+                    "slots": {
+                      "operation": {
+                        "operationKey": "change_email",
+                        "label": "Change email",
+                        "owner": "framework",
+                        "enabled": true
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "change_name",
+                    "slots": {
+                      "operation": {
+                        "operationKey": "change_name",
+                        "label": "Change name",
+                        "owner": "framework",
+                        "enabled": true
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 2,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": {
+                  "operationKey": "change_email"
+                },
+                "lastAnchor": {
+                  "operationKey": "change_name"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "security_oauth_redirect_set",
+        "data": {
+          "value": "https://app.example/auth/callback"
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "security_oauth_redirect_set",
+          "requestId": "1",
+          "message": "OAuth return address saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "security_oauth_redirect_set",
+          "requestId": "1",
+          "reason": "The return address must be an absolute http or https URL."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

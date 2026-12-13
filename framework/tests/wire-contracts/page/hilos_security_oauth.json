@@ -1,0 +1,108 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security_oauth",
+          "payload": {
+            "data": {
+              "pageLabel": "OAuth providers",
+              "pageLead": "External OAuth login providers.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                },
+                {
+                  "page": "hilos_security_oauth",
+                  "label": "OAuth providers"
+                }
+              ],
+              "pageChildren": [
+                {
+                  "page": "hilos_security_oauth_provider",
+                  "label": "OAuth provider",
+                  "lead": "A single OAuth provider configuration."
+                }
+              ]
+            },
+            "windows": {
+              "hilosSecurityOauthRedirect": {
+                "rows": [
+                  {
+                    "rowKey": "oauth_redirect_uri",
+                    "slots": {
+                      "redirect": {
+                        "rowKey": "oauth_redirect_uri",
+                        "value": "https://app.example/auth/callback",
+                        "source": "db",
+                        "setState": true,
+                        "defaultValue": "",
+                        "defaultSource": "default",
+                        "defaultSetState": false
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 1,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "rowKey": "oauth_redirect_uri"
+                },
+                "lastAnchor": {
+                  "rowKey": "oauth_redirect_uri"
+                },
+                "rowsBefore": 0
+              },
+              "hilosSecurityOauthProviders": {
+                "rows": [
+                  {
+                    "rowKey": "oauth:github",
+                    "slots": {
+                      "provider": {
+                        "providerKey": "oauth:github",
+                        "label": "Example sign-in",
+                        "configured": false,
+                        "missingFields": 1,
+                        "builtIn": true,
+                        "secretSet": false,
+                        "clientIdSource": "db",
+                        "authorizeUrl": "https://github.com/login/oauth/authorize",
+                        "tokenUrl": "https://github.com/login/oauth/access_token",
+                        "userInfoUrl": "https://api.github.com/user",
+                        "subjectKey": "id",
+                        "emailKey": "email",
+                        "nameKey": "login"
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "providerKey": "oauth:github"
+                },
+                "lastAnchor": {
+                  "providerKey": "oauth:github"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

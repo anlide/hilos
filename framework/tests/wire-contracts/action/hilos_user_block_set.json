@@ -1,0 +1,42 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_user_block_set",
+        "data": {
+          "userId": 1138,
+          "block": true
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_user_block_set",
+          "reason": "Your confirmation has expired. Close this window and start again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_user_block_set",
+          "requestId": "1",
+          "message": "Account blocked. Sessions ended: 0"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

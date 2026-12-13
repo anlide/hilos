@@ -1,0 +1,49 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "security_oauth_provider_reset",
+        "data": {
+          "providerKey": "oauth:github",
+          "field": "client_id"
+        },
+        "requestId": "1"
+      }
+    },
+    "reset": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "security_oauth_provider_reset",
+          "requestId": "1",
+          "message": "Example sign-in Client ID is back to its default.",
+          "reply": {
+            "providerKey": "oauth:github",
+            "field": "client_id",
+            "source": "default",
+            "value": "",
+            "setState": false
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "security_oauth_provider_reset",
+          "requestId": "1",
+          "reason": "Unknown OAuth provider: oauth:removed-provider"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

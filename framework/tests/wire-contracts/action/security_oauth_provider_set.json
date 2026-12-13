@@ -1,0 +1,50 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "security_oauth_provider_set",
+        "data": {
+          "providerKey": "oauth:github",
+          "field": "client_id",
+          "value": "wire-client"
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "security_oauth_provider_set",
+          "requestId": "1",
+          "message": "Example sign-in Client ID saved.",
+          "reply": {
+            "providerKey": "oauth:github",
+            "field": "client_id",
+            "source": "db",
+            "value": "wire-client",
+            "setState": true
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "security_oauth_provider_set",
+          "requestId": "1",
+          "reason": "Client ID cannot be empty. Reset it to fall back to the environment value."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

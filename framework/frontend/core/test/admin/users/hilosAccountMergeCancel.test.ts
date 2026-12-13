@@ -27,6 +27,8 @@ import { USER_ENTITY_TYPE } from '../../../src/state/entity.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal, subscribeSignal } from '../../../src/state/signal.js'
 import { hilosToasts } from '../../../src/state/toasts.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { proveUsersAction } from './usersWireSocket.js'
 
 interface Events {
   actionSuccess: ActionSuccessSignal
@@ -172,6 +174,17 @@ function requested(world: ReturnType<typeof setup>): ActionHandle {
 }
 
 describe('createHilosAccountMergeCancel', () => {
+  it('addresses and settles a tracked merge cancellation on the wire', async () => {
+    await proveUsersAction(
+      readWireContract('action/hilos_user_merge_cancel.json'),
+      (context) => createHilosAccountMerge(context).cancel(1),
+      'hilos_user_merge_cancel',
+      'This merge no longer exists',
+      'accepted',
+      {},
+    )
+  })
+
   it('exports its copy only through the lazy users API', () => {
     expect(HILOS_ACCOUNT_MERGE_CANCEL_COPY).toEqual({
       cancel: 'Cancel merge',

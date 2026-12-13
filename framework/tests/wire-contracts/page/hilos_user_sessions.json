@@ -1,0 +1,118 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_user_sessions",
+          "payload": {
+            "data": {
+              "accountDeletionGraceDays": 30,
+              "accountStanding": {
+                "shown": "none",
+                "blocked": false,
+                "frozen": false,
+                "deletionEffectiveAt": null,
+                "deletionGraceDays": null,
+                "lapsed": [],
+                "window": [],
+                "mergedInto": null,
+                "mergedIntoName": null
+              },
+              "accountErasure": null,
+              "accountMerge": null,
+              "accountMergeAvailability": {
+                "reserved": false,
+                "available": true
+              },
+              "impersonation": {
+                "allowed": true,
+                "scope": "act",
+                "carryAdmin": false,
+                "blocked": true,
+                "frozen": true,
+                "equal": true
+              },
+              "analyticsEnabled": false,
+              "userSessionsEnabled": true,
+              "pageLabel": "User sessions",
+              "pageLead": "This user's sessions and their activity.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_users",
+                  "label": "Users"
+                },
+                {
+                  "page": "hilos_user",
+                  "label": "User"
+                },
+                {
+                  "page": "hilos_user_sessions",
+                  "label": "User sessions"
+                }
+              ],
+              "pageChildren": []
+            },
+            "lists": {
+              "userSessions": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "sessions": {
+                        "id": 1,
+                        "userId": 1,
+                        "deviceName": null,
+                        "browserTimeZone": null,
+                        "createdAt": 1790762400000,
+                        "lastSeenAt": 1790762400000,
+                        "expiresAt": null,
+                        "impersonatorUserId": null
+                      },
+                      "connections": []
+                    }
+                  }
+                ]
+              },
+              "userActingSessions": []
+            },
+            "tables": {
+              "userDetail": {
+                "rows": [
+                  {
+                    "rowKey": 1,
+                    "slots": {
+                      "users": {
+                        "id": 1,
+                        "name": "Ann",
+                        "timeZone": null,
+                        "lastActivity": 1790762400000,
+                        "admin": false,
+                        "block": false
+                      },
+                      "connections": {
+                        "userId": 1,
+                        "presence": "offline",
+                        "onlineSessionCount": 0,
+                        "openSessionCount": 0
+                      },
+                      "secondFactors": {
+                        "userId": 1,
+                        "hasSecondFactor": false
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

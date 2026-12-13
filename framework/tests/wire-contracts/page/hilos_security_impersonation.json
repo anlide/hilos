@@ -1,0 +1,122 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security_impersonation",
+          "payload": {
+            "data": {
+              "pageLabel": "Impersonation",
+              "pageLead": "Whether an administrator may act inside another person's account, and within which limits.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                },
+                {
+                  "page": "hilos_security_impersonation",
+                  "label": "Impersonation"
+                }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosSecurityImpersonation": {
+                "rows": [
+                  {
+                    "rowKey": "auth.impersonation.allowed",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.impersonation.allowed",
+                        "value": "true",
+                        "defaultValue": "true"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.impersonation.scope",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.impersonation.scope",
+                        "value": "view",
+                        "defaultValue": "act"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.impersonation.account_access",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.impersonation.account_access",
+                        "value": "false",
+                        "defaultValue": "false"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.impersonation.carry_admin",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.impersonation.carry_admin",
+                        "value": "false",
+                        "defaultValue": "false"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.impersonation.blocked",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.impersonation.blocked",
+                        "value": "true",
+                        "defaultValue": "true"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.impersonation.frozen",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.impersonation.frozen",
+                        "value": "true",
+                        "defaultValue": "true"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.impersonation.equal",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.impersonation.equal",
+                        "value": "true",
+                        "defaultValue": "true"
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 7,
+                "totalCount": 7,
+                "totalExact": true,
+                "firstAnchor": {
+                  "rowKey": "auth.impersonation.allowed"
+                },
+                "lastAnchor": {
+                  "rowKey": "auth.impersonation.equal"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

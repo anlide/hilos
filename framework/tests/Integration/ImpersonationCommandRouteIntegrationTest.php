@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Auth\Session\DTO\ImpersonateStartActionDTO;
 use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
@@ -473,6 +475,53 @@ final class ImpersonationCommandRouteIntegrationTest extends FrameworkIntegratio
         self::assertSame(HilosSignalConstants::HILOS_IMPERSONATE_STOP, $state->action);
         self::assertSame(self::ADMIN_USER_ID, $state->userId);
         self::assertSame([self::ADMIN_USER_ID, null], self::soleSessionIds());
+    }
+
+    public function testImpersonationStartWireContract(): void
+    {
+        self::seedSession(self::TOKEN, self::ADMIN_USER_ID);
+        self::seedAdministrator();
+        $this->mountLiveConnection();
+        $agent = new class extends AbstractSessionsLibraryAgent {};
+        $wire = new UsersActionWire($agent);
+        $router = $wire->router();
+        $action = HilosSignalConstants::HILOS_IMPERSONATE_START;
+        $payload = [ImpersonateStartActionDTO::targetUserId => self::TARGET_USER_ID];
+        $previousBrowser = Hilos::$browser;
+        Hilos::$browser = new IdentityTestBrowser(self::ADMIN_USER_ID, true);
+
+        $dispatch = function (WireContractCase $case, int $target) use ($router, $agent, $action): void {
+            $router->dispatchAction(new WebSocketActionSignalDTO(
+                self::ACCEPT_KEY, $action, [ImpersonateStartActionDTO::targetUserId => $target], '1',
+            ), 'websocket');
+            $ask = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($ask);
+            self::assertSame(HilosSignalConstants::HILOS_IMPERSONATE_REQUEST, $ask->signalName->getName());
+            self::assertInstanceOf(AgentSignalData::class, $ask->data);
+            $agent->onSignalAgent(AgentSignalData::fromJson($ask->data->toJson()), 'page', $ask->signalName->getName());
+            $done = $this->lastDoneFrame();
+            self::assertNotNull($done);
+            $router->dispatchAgentSignal(new AgentSignalData($done), 'library', HilosSignalConstants::HILOS_IMPERSONATE_DONE);
+            $ack = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($ack);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            UsersActionWire::assertAnswer($case, $ack, self::ACCEPT_KEY);
+        };
+
+        try {
+            WireContract::read('action/hilos_impersonate_start.json')->prove([
+                'request' => fn (WireContractCase $case) => $wire->receive(
+                    $case, self::ACCEPT_KEY, $action, ImpersonateStartActionDTO::class, $payload,
+                ),
+                'refused' => fn (WireContractCase $case) => $dispatch($case, 99),
+                'started' => function (WireContractCase $case) use ($dispatch): void {
+                    $dispatch($case, self::TARGET_USER_ID);
+                    self::assertSame([self::TARGET_USER_ID, self::ADMIN_USER_ID], self::soleSessionIds());
+                },
+            ]);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
     }
 
     public function testImpersonationStopWireContract(): void

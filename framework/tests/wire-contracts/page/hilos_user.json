@@ -1,0 +1,97 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_user",
+          "payload": {
+            "data": {
+              "accountDeletionGraceDays": 30,
+              "accountStanding": {
+                "shown": "none",
+                "blocked": false,
+                "frozen": false,
+                "deletionEffectiveAt": null,
+                "deletionGraceDays": null,
+                "lapsed": [],
+                "window": [],
+                "mergedInto": null,
+                "mergedIntoName": null
+              },
+              "accountErasure": null,
+              "accountMerge": null,
+              "accountMergeAvailability": {
+                "reserved": false,
+                "available": true
+              },
+              "impersonation": {
+                "allowed": true,
+                "scope": "act",
+                "carryAdmin": false,
+                "blocked": true,
+                "frozen": true,
+                "equal": true
+              },
+              "analyticsEnabled": false,
+              "userSessionsEnabled": false,
+              "pageLabel": "User",
+              "pageLead": "A single user: profile, presence, and account actions.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_users",
+                  "label": "Users"
+                },
+                {
+                  "page": "hilos_user",
+                  "label": "User"
+                }
+              ],
+              "pageChildren": [
+                {
+                  "page": "hilos_user_sessions",
+                  "label": "User sessions",
+                  "lead": "This user's sessions and their activity."
+                }
+              ]
+            },
+            "tables": {
+              "userDetail": {
+                "rows": [
+                  {
+                    "rowKey": 1,
+                    "slots": {
+                      "users": {
+                        "id": 1,
+                        "name": "Ann",
+                        "timeZone": null,
+                        "lastActivity": 1790762400000,
+                        "admin": false,
+                        "block": false
+                      },
+                      "connections": {
+                        "userId": 1,
+                        "presence": "offline",
+                        "onlineSessionCount": 0,
+                        "openSessionCount": 0
+                      },
+                      "secondFactors": {
+                        "userId": 1,
+                        "hasSecondFactor": false
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security_sign_in_methods",
+          "payload": {
+            "data": {
+              "pageLabel": "Sign-in methods",
+              "pageLead": "Which ways in this installation offers.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                },
+                {
+                  "page": "hilos_security_sign_in_methods",
+                  "label": "Sign-in methods"
+                }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosSecuritySignInMethods": {
+                "rows": [
+                  {
+                    "rowKey": "password",
+                    "slots": {
+                      "method": {
+                        "methodKey": "password",
+                        "label": "Password",
+                        "enabled": true,
+                        "ready": true,
+                        "providerKey": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "passkey",
+                    "slots": {
+                      "method": {
+                        "methodKey": "passkey",
+                        "label": "Passkey",
+                        "enabled": false,
+                        "ready": true,
+                        "providerKey": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": {
+                  "methodKey": "password"
+                },
+                "lastAnchor": {
+                  "methodKey": "passkey"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

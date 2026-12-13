@@ -8,10 +8,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createHilosAccountMerge,
   createHilosMergeCandidates,
+  createHilosImpersonate,
   createHilosUserDetail,
   createHilosUserPhoto,
   createHilosUserCardStepUp,
   createHilosUserLifecycle,
+  createHilosUserRename,
   createHilosUsersTable,
   createHilosUserStanding,
   HILOS_USER_ERASURE_SECTION,
@@ -54,6 +56,7 @@ import {
   toHilosPresence,
   type HilosUserCardWindow,
   type HilosUserDetailRow,
+  type HilosUserLifecycle,
   type HilosUsersContext,
   type HilosUsersTableOptions,
 } from '../../../src/admin/users/hilosUsers.js'
@@ -76,6 +79,7 @@ import { accountStandingStateSchema } from '../../../src/protocol/accountStandin
 import { hilosLegalLapsedHref } from '../../../src/admin/legal/hilosLegal.js'
 import { type ProjectSignal } from '../../../src/protocol/parseSignal.js'
 import { type HilosPathResolver } from '../../../src/routing/hilosAdmin.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import {
   HILOS_ROUTE_DECLARATIONS,
   HilosPages,
@@ -116,6 +120,15 @@ import { ingest } from '../../../src/state/normalizer.js'
 import { applyServerTime } from '../../../src/session/serverClock.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { type HilosTableProgress } from '../../../src/table/tableProgress.js'
+import {
+  readWireContract,
+  type WireJsonObject,
+} from '../../wireContract/wireContract.js'
+import {
+  openUsersWirePage,
+  proveUsersAction,
+  usersWireSocket,
+} from './usersWireSocket.js'
 
 /** Build a page scope and the typed user collection the admin module resolves through. */
 function userStore(): {
@@ -505,6 +518,63 @@ describe('resolveHilosMergeCandidateRow', () => {
 afterEach(() => {
   applyServerTime(Date.now())
   vi.useRealTimers()
+})
+
+describe('Users page wire contracts', () => {
+  it('opens the Users list window from the subscription answer', async () => {
+    await readWireContract('page/hilos_users.json').prove({
+      subscribed: (sample) => {
+        const { context, scope, socket, close } = openUsersWirePage(
+          HilosPages.USERS,
+        )
+        const table = createHilosUsersTable(context)
+        table.start()
+        try {
+          socket.emit('message', { data: sample.text })
+
+          expect(context.scopes.page()).toBe(scope)
+          expect(table.controller.rows.get()).toMatchObject([
+            { rowKey: '1', row: { id: 1, name: 'Ann', presence: 'offline' } },
+          ])
+          expect(table.controller.descriptor()).toMatchObject({
+            filter: {},
+            sort: [{ field: 'id', direction: 'asc' }],
+            limit: 10,
+          })
+          expect(table.controller.rowsBefore.get()).toBe(0)
+          expect(pageIdentity(context.scopes).get()?.label).toBe('Users')
+        } finally {
+          table.dispose()
+          table.controller.dispose()
+          close()
+        }
+      },
+    })
+  })
+
+  it('loads the person and card metadata from the Overview subscription answer', async () => {
+    await readWireContract('page/hilos_user.json').prove({
+      subscribed: (sample) => {
+        const { context, scope, socket, close } = openUsersWirePage(
+          HilosPages.USER,
+          { userId: 1 },
+        )
+        try {
+          socket.emit('message', { data: sample.text })
+
+          expect(context.scopes.page()).toBe(scope)
+          expect(createHilosUserDetail(context).get()).toMatchObject({
+            id: 1,
+            name: 'Ann',
+          })
+          expect(createHilosUserLifecycle(context).graceDays.get()).toBe(30)
+          expect(pageIdentity(context.scopes).get()?.label).toBe('User')
+        } finally {
+          close()
+        }
+      },
+    })
+  })
 })
 
 describe('createHilosUserDetail', () => {
@@ -1249,6 +1319,140 @@ describe('hilosPasswordFateChoices (HIL-1276)', () => {
         removes: [],
       },
     ])
+  })
+})
+
+describe('Users card wire contracts', () => {
+  it('tracks the acceptance of an account merge', async () => {
+    await proveUsersAction(
+      readWireContract('action/hilos_user_merge.json'),
+      (context) =>
+        createHilosAccountMerge(context).merge(
+          11,
+          12,
+          'none',
+          'both',
+          false,
+          false,
+        ),
+      'hilos_user_merge',
+      'Your confirmation has expired. Close this window and start again.',
+      'accepted',
+      { reply: { operationId: 1 } },
+    )
+  })
+
+  it('tracks an impersonation start', async () => {
+    await proveUsersAction(
+      readWireContract('action/hilos_impersonate_start.json'),
+      (context) => createHilosImpersonate(context).start(9),
+      'hilos_impersonate_start',
+      'No such user: 99',
+      'started',
+      {},
+    )
+  })
+
+  it('sends an untracked rename', async () => {
+    const { context, socket, close } = usersWireSocket()
+    try {
+      await readWireContract('action/hilos_user_update.json').prove({
+        request: (contractCase) => {
+          expect(
+            createHilosUserRename(context).submitRename(1138, 'Grace'),
+          ).toBe(true)
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+        },
+      })
+    } finally {
+      close()
+    }
+  })
+
+  it('shows the generic rename error for the rename refusal signal', async () => {
+    const { context, socket, close } = usersWireSocket()
+    try {
+      await readWireContract('frame/hilos_user_update_fail.json').prove({
+        refused: (contractCase) => {
+          const rename = createHilosUserRename(context)
+          expect(rename.submitRename(9999, 'Grace')).toBe(true)
+          socket.emit('message', {
+            data: JSON.stringify({
+              ...contractCase.frame,
+              type: 'unrelated_notice',
+            }),
+          })
+          expect(rename.renameError.get()).toBeNull()
+
+          socket.emit('message', { data: contractCase.text })
+          expect(rename.renameError.get()).toBe(
+            'Could not rename the user. Please try again.',
+          )
+        },
+      })
+    } finally {
+      close()
+    }
+  })
+
+  it.each([
+    {
+      address: 'action/hilos_user_admin_set.json',
+      send: (lifecycle: HilosUserLifecycle) => lifecycle.setAdmin(1138, true),
+    },
+    {
+      address: 'action/hilos_user_block_set.json',
+      send: (lifecycle: HilosUserLifecycle) => lifecycle.setBlock(1138, true),
+    },
+    {
+      address: 'action/hilos_user_deletion_set.json',
+      send: (lifecycle: HilosUserLifecycle) =>
+        lifecycle.setDeletion(1138, true),
+    },
+  ])('sends and settles $address', async ({ address, send }) => {
+    await readWireContract(address).prove({
+      request: async (contractCase) => {
+        const { context, socket, close } = usersWireSocket()
+        const { done } = send(createHilosUserLifecycle(context))
+        const closed = expect(done).rejects.toBeInstanceOf(ActionError)
+        try {
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+        } finally {
+          close()
+          await closed
+        }
+      },
+      refused: async (contractCase) => {
+        const { context, socket, close } = usersWireSocket()
+        try {
+          const { done } = send(createHilosUserLifecycle(context))
+          const data = contractCase.frame.data as WireJsonObject
+          const refusal = expect(done).rejects.toMatchObject({
+            action: data.action,
+            outcome: 'fail',
+            message: data.reason,
+          })
+          socket.emit('message', { data: contractCase.text })
+          await refusal
+        } finally {
+          close()
+        }
+      },
+      reply: async (contractCase) => {
+        const { context, socket, close } = usersWireSocket()
+        try {
+          const { done } = send(createHilosUserLifecycle(context))
+          const data = contractCase.frame.data as WireJsonObject
+          socket.emit('message', { data: contractCase.text })
+          await expect(done).resolves.toEqual({
+            message: data.message,
+            reply: data.reply,
+          })
+        } finally {
+          close()
+        }
+      },
+    })
   })
 })
 

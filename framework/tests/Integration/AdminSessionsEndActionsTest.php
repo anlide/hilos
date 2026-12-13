@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Pages\Users\DTO\HilosUserSessionEndActionDTO;
+use Hilos\Pages\Users\DTO\HilosUserSessionsEndAllActionDTO;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
@@ -578,6 +582,25 @@ final class AdminSessionsEndActionsTest extends HilosSessionIntegrationTestCase
         self::assertSame('Ended 2 sessions', self::onlySuccess($acks, HilosSignalConstants::HILOS_USER_SESSIONS_END_ALL)->message);
     }
 
+    public function testEndOneSessionWireContract(): void
+    {
+        $this->proveSessionEnding(
+            WireContract::read('action/hilos_user_session_end.json'),
+            HilosSignalConstants::HILOS_USER_SESSION_END,
+            HilosUserSessionEndActionDTO::class,
+        );
+    }
+
+    public function testEndAllSessionsWireContract(): void
+    {
+        $this->proveSessionEnding(
+            WireContract::read('action/hilos_user_sessions_end_all.json'),
+            HilosSignalConstants::HILOS_USER_SESSIONS_END_ALL,
+            HilosUserSessionsEndAllActionDTO::class,
+        );
+    }
+
+
     /**
      * Through the page, a person folded into another account keeps every session, and the library's
      * refusal reaches the submit whole - no success is spoken.
@@ -905,6 +928,50 @@ final class AdminSessionsEndActionsTest extends HilosSessionIntegrationTestCase
         );
 
         return self::drain();
+    }
+
+    /**
+     * @param WireContract $contract Sample of a tracked session ending
+     * @param string $action Action declared by the Sessions tab
+     * @param class-string<ActionPayloadDTO> $dtoClass Expected typed payload
+     */
+    private function proveSessionEnding(WireContract $contract, string $action, string $dtoClass): void
+    {
+        $this->signInAdministrator();
+        $session = $this->session(self::PERSON_TOKEN, self::PERSON_ACCEPT_KEY, self::PERSON_ID);
+        $this->session(self::PERSON_OTHER_TOKEN, self::PERSON_OTHER_ACCEPT_KEY, self::PERSON_ID);
+        self::drain();
+        $wire = new UsersActionWire(new AdminSessionsEndPageAgent());
+        $router = $wire->router();
+        $payload = ['userId' => self::PERSON_ID];
+        if ($action === HilosSignalConstants::HILOS_USER_SESSION_END) {
+            $payload['sessionId'] = $session->id;
+        }
+        $dispatch = function (WireContractCase $case) use ($router, $action, $payload): void {
+            $router->dispatchAction(new WebSocketActionSignalDTO(self::ADMIN_ACCEPT_KEY, $action, $payload, '1'), 'websocket');
+            $acks = array_values(array_filter(
+                $this->carryThroughLibrary($router, self::drain()),
+                static fn (SignalDTO $signal): bool => in_array(
+                    $signal->signalName->getName(),
+                    [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR],
+                    true,
+                ),
+            ));
+            self::assertCount(1, $acks);
+            UsersActionWire::assertAnswer($case, $acks[0], self::ADMIN_ACCEPT_KEY);
+        };
+
+        $contract->prove([
+            'request' => fn (WireContractCase $case) => $wire->receive($case, self::ADMIN_ACCEPT_KEY, $action, $dtoClass, $payload),
+            'ended' => $dispatch,
+            'refused' => function (WireContractCase $case) use ($dispatch): void {
+                Database::sqlRun(
+                    'INSERT INTO `hilos_user_merge` (`user_id`, `survivor_user_id`, `merged_at`) VALUES (?, ?, ?)',
+                    [self::PERSON_ID, self::STRANGER_ID, TimeHelper::nowMs()],
+                );
+                $dispatch($case);
+            },
+        ]);
     }
 
     /**

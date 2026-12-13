@@ -53,6 +53,9 @@ use Hilos\Pages\Security\AbstractHilosSecurityPage;
 use Hilos\Pages\Security\DTO\HilosSecurityMethodWarning;
 use Hilos\Pages\Security\DTO\HilosSecurityOAuthWarning;
 use Hilos\Pages\Security\DTO\HilosSecurityOverviewData;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
 
@@ -251,6 +254,19 @@ final class HilosSecurityOverviewPageTest extends TestCase
         $this->assertPageAnswer($this->expectedOverview(), params: new PageRouteParams(['search' => 'no-match', 'limit' => 1]));
     }
 
+    /** Checks the full overview frame with administrator and viewer visibility. */
+    public function testOverviewWireContract(): void
+    {
+        WireContract::read('page/hilos_security.json')->prove([
+            'subscribed' => fn (WireContractCase $case) => $case->assertSent($this->overviewFrame()),
+            'viewer' => function (WireContractCase $case): void {
+                SecurityOverviewTestHilos::initBrowser(new SecurityOverviewTestBrowser(viewer: true));
+                $this->settings->closedKeys = [SecondFactorSettings::REQUIRED_KEY, AuthMethodSettings::DISABLED_KEY];
+                $case->assertSent($this->overviewFrame());
+            },
+        ]);
+    }
+
     public function testViewerMasksEachSettingOnInitialAndRepeatedDelivery(): void
     {
         SecurityOverviewTestHilos::initBrowser(new SecurityOverviewTestBrowser(viewer: true));
@@ -346,6 +362,22 @@ final class HilosSecurityOverviewPageTest extends TestCase
             'payload' => ['data' => $viewer ? $identity + $data : $data + $identity],
         ], $frame->data->data->toArray());
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /** @return string The first overview frame addressed to the subscribing browser */
+    private function overviewFrame(): string
+    {
+        $this->page()->onSubscribe('security-reader', new PageRouteParams([]));
+        $frame = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($frame);
+        self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frame->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $frame->data);
+        self::assertSame('security-reader', $frame->data->targetAcceptKey);
+        self::assertInstanceOf(PageResponseSignalData::class, $frame->data->data);
+        self::assertSame(HilosPageConstants::HILOS_SECURITY, $frame->data->data->pageKey);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return WireContractServer::frame($frame);
     }
 
     /** @return SecurityOverviewTestPage Real page served by a minimal agent double */

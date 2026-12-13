@@ -1,0 +1,140 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security_2fa",
+          "payload": {
+            "data": {
+              "pageLabel": "Two-factor",
+              "pageLead": "Two-factor authentication policy and enrollment.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                },
+                {
+                  "page": "hilos_security_2fa",
+                  "label": "Two-factor"
+                }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosSecurityTwoFactor": {
+                "rows": [
+                  {
+                    "rowKey": "auth.second_factor.enabled",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.enabled",
+                        "value": "true",
+                        "defaultValue": "true",
+                        "editDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.second_factor.forget_trusts_on_disable",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.forget_trusts_on_disable",
+                        "value": "true",
+                        "defaultValue": "true",
+                        "editDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.second_factor.required",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.required",
+                        "value": "none",
+                        "defaultValue": "none",
+                        "editDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.second_factor.trust_days",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.trust_days",
+                        "value": "45",
+                        "defaultValue": "30",
+                        "editDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.second_factor.backup_codes",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.backup_codes",
+                        "value": "10",
+                        "defaultValue": "10",
+                        "editDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.second_factor.reset_wait_default_days",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.reset_wait_default_days",
+                        "value": "8",
+                        "defaultValue": "8",
+                        "editDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.second_factor.reset_wait_min_days",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.reset_wait_min_days",
+                        "value": "1",
+                        "defaultValue": "1",
+                        "editDisabledReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "auth.second_factor.reset_wait_max_days",
+                    "slots": {
+                      "setting": {
+                        "rowKey": "auth.second_factor.reset_wait_max_days",
+                        "value": "30",
+                        "defaultValue": "30",
+                        "editDisabledReason": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 8,
+                "totalCount": 8,
+                "totalExact": true,
+                "firstAnchor": {
+                  "rowKey": "auth.second_factor.enabled"
+                },
+                "lastAnchor": {
+                  "rowKey": "auth.second_factor.reset_wait_max_days"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

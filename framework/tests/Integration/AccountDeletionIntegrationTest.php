@@ -20,22 +20,49 @@ use Hilos\Auth\StepUp\DTO\StepUpConfirmActionDTO;
 use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Auth\StepUp\StepUpMethod;
 use Hilos\Auth\StepUp\StepUpOperationKey;
+use Hilos\Auth\StepUp\StepUpSettings;
 use Hilos\Auth\Verification\VerificationService;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Page\SignalRouteConfig;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Users\DTO\AccountDeletionSetSignalData;
 use Hilos\Database\Database;
 use Hilos\Database\Identity\IdentityType;
+use Hilos\Database\Settings\SettingsAccessor;
+use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Database\Verification\VerificationType;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Pages\Users\AbstractHilosUserPage;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\Agent\AbstractUserAgent;
+use Hilos\Users\DTO\HilosUserAdminSetActionDTO;
+use Hilos\Users\DTO\HilosUserBlockSetActionDTO;
+use Hilos\Users\DTO\HilosUserDeletionSetActionDTO;
+use Hilos\Users\DTO\HilosUserUpdateActionDTO;
 use Hilos\Mail\Template\MailTemplateCatalogConstants;
 use Hilos\Runtime\State\Item\HilosProfileFlow;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
@@ -80,6 +107,74 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
     {
         $this->previousAppClass::initBrowser();
         parent::tearDown();
+    }
+
+    public function testTheCardRenamesThePersonThroughItsUntrackedWireRequest(): void
+    {
+        $action = HilosSignalConstants::HILOS_USER_UPDATE;
+        $payload = ['id' => self::OTHER_USER_ID, 'name' => 'Grace'];
+        $factory = $this->cardPageFactory();
+        $router = $this->cardRouter($factory);
+
+        WireContract::read('action/hilos_user_update.json')->prove([
+            'request' => function (WireContractCase $case) use ($action, $payload, $factory, $router): void {
+                $request = self::receiveCardRequest($case, $factory, $action, HilosUserUpdateActionDTO::class, $payload, null);
+                $this->dispatchCardAction($router, $request);
+
+                self::assertSame('Grace', Hilos::$db->users[self::OTHER_USER_ID]->name);
+            },
+        ]);
+    }
+
+    public function testTheCardSendsTheRenameRefusalForAMissingPerson(): void
+    {
+        $router = $this->cardRouter($this->cardPageFactory());
+
+        WireContract::read('frame/hilos_user_update_fail.json')->prove([
+            'refused' => function (WireContractCase $case) use ($router): void {
+                $this->dispatchCardAction($router, new WebSocketActionSignalDTO(
+                    self::ADMIN_ACCEPT_KEY,
+                    HilosSignalConstants::HILOS_USER_UPDATE,
+                    ['id' => 9999, 'name' => 'Grace'],
+                    null,
+                ), $case);
+            },
+        ]);
+    }
+
+    public function testTheCardTracksSettingAdminRightsThroughItsWireContract(): void
+    {
+        $this->proveCardFlag(
+            WireContract::read('action/hilos_user_admin_set.json'),
+            HilosSignalConstants::HILOS_USER_ADMIN_SET,
+            HilosUserAdminSetActionDTO::class,
+            ['userId' => self::OTHER_USER_ID, 'admin' => true],
+            StepUpOperationKey::GRANT_ADMIN,
+        );
+    }
+
+    public function testTheCardTracksSettingTheBlockThroughItsWireContract(): void
+    {
+        Hilos::$setting = new SettingsAccessor(UsersCardWireSettingsCatalog::class);
+
+        $this->proveCardFlag(
+            WireContract::read('action/hilos_user_block_set.json'),
+            HilosSignalConstants::HILOS_USER_BLOCK_SET,
+            HilosUserBlockSetActionDTO::class,
+            ['userId' => self::OTHER_USER_ID, 'block' => true],
+            StepUpOperationKey::BLOCK_ACCOUNT,
+        );
+    }
+
+    public function testTheCardTracksSchedulingDeletionThroughItsWireContract(): void
+    {
+        $this->proveCardFlag(
+            WireContract::read('action/hilos_user_deletion_set.json'),
+            HilosSignalConstants::HILOS_USER_DELETION_SET,
+            HilosUserDeletionSetActionDTO::class,
+            ['userId' => self::OTHER_USER_ID, 'scheduled' => true],
+            StepUpOperationKey::DELETE_OTHER_ACCOUNT,
+        );
     }
 
     public function testAdministratorSchedulesTheSameGraceAndPublishesThePersonsState(): void
@@ -246,6 +341,178 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
 
         self::assertNull($this->adminDeletion(self::USER_ID, false)->error);
         self::assertNull(Hilos::$db->accountDeletions->liveOf(self::USER_ID));
+    }
+
+    /**
+     * The two outcome cases follow the caller's retry after a fresh confirmation.
+     *
+     * @param WireContract $contract Sample of one tracked card action
+     * @param string $action Action declared by the card
+     * @param class-string<ActionPayloadDTO> $dtoClass DTO the factory creates for the action
+     * @param array<string, int|bool> $payload Target person and requested flag
+     * @param string $operation Operation the administrator confirms before retrying
+     */
+    private function proveCardFlag(
+        WireContract $contract,
+        string $action,
+        string $dtoClass,
+        array $payload,
+        string $operation,
+    ): void {
+        $factory = $this->cardPageFactory();
+        $router = $this->cardRouter($factory);
+        $request = new WebSocketActionSignalDTO(self::ADMIN_ACCEPT_KEY, $action, $payload, '1');
+
+        $contract->prove([
+            'request' => static function (WireContractCase $case) use ($factory, $action, $dtoClass, $payload): void {
+                self::receiveCardRequest($case, $factory, $action, $dtoClass, $payload, '1');
+            },
+            'refused' => function (WireContractCase $case) use ($router, $request): void {
+                $this->dispatchCardAction($router, $request, $case);
+            },
+            'reply' => function (WireContractCase $case) use ($router, $request, $operation): void {
+                $this->confirmStepUp($operation, self::ADMIN_SESSION_TOKEN, self::ADMIN_USER_ID);
+                $this->dispatchCardAction($router, $request, $case);
+            },
+        ]);
+    }
+
+    /**
+     * @param WireContractCase $case Browser action frame read from the sample
+     * @param HilosPageFactory $factory Factory of the card's declared action DTOs
+     * @param string $action Supported card action
+     * @param class-string<ActionPayloadDTO> $dtoClass Expected type of the parsed payload
+     * @param array<string, int|string|bool> $payload Values sent by the card
+     * @param ?string $requestId Correlation id of a tracked action, null for a rename
+     * @return WebSocketActionSignalDTO Request emitted by the socket reader
+     */
+    private static function receiveCardRequest(
+        WireContractCase $case,
+        HilosPageFactory $factory,
+        string $action,
+        string $dtoClass,
+        array $payload,
+        ?string $requestId,
+    ): WebSocketActionSignalDTO {
+        $client = WebSocketClientTestProbe::createSocketless();
+        $client->acceptKey = self::ADMIN_ACCEPT_KEY;
+        $client->acceptedActions = [$action];
+        $client->acceptJson($case->json());
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame($case->frame[SignalPayloadConstants::FIELD_TYPE], $signal->signalType->getType());
+        $request = $signal->data;
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+        self::assertSame(self::ADMIN_ACCEPT_KEY, $request->acceptKey);
+        self::assertSame($action, $request->action);
+        self::assertSame($payload, $request->data);
+        self::assertSame($requestId, $request->requestId);
+        if ($requestId === null) {
+            self::assertArrayNotHasKey(SignalPayloadConstants::FIELD_REQUEST_ID, $case->frame);
+        }
+        $dto = $factory->createActionPayloadDTO($request->action, $request->data);
+        self::assertInstanceOf($dtoClass, $dto);
+        self::assertSame($payload, $dto->toArray());
+
+        return $request;
+    }
+
+    /** @return HilosPageFactory Project factory mounting the real Users overview for the index agent */
+    private function cardPageFactory(): HilosPageFactory
+    {
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('users-card-index');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+
+        return new HilosPageFactory($agent, UsersCardWireHilos::class);
+    }
+
+    /**
+     * @param HilosPageFactory $factory Project factory mounting the Users card
+     * @return PageSignalRouter Router with the card's action and agent-signal routes
+     */
+    private function cardRouter(HilosPageFactory $factory): PageSignalRouter
+    {
+        $page = UsersCardWirePage::PAGE;
+
+        return new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(array_fill_keys(array_keys(UsersCardWirePage::ACTIONS), $page)),
+            new SignalRouteConfig([
+                SignalTypeConstants::AGENT_SIGNAL => array_fill_keys(
+                    array_keys(UsersCardWirePage::SIGNALS[SignalTypeConstants::AGENT_SIGNAL]),
+                    $page,
+                ),
+            ]),
+        );
+    }
+
+    /**
+     * Carries the real handover through the libraries and the person's writer before delivering the page's reply.
+     *
+     * @param PageSignalRouter $router Router receiving the action and the holder's answer
+     * @param WebSocketActionSignalDTO $request Request on the administrator's socket
+     * @param ?WireContractCase $replyCase Expected frame when the browser consumes an answer
+     */
+    private function dispatchCardAction(
+        PageSignalRouter $router,
+        WebSocketActionSignalDTO $request,
+        ?WireContractCase $replyCase = null,
+    ): void {
+        ProfileIntegrationAdminHilos::initBrowser(new IdentityTestBrowser(self::ADMIN_USER_ID, true));
+        try {
+            $router->dispatchAction($request, 'websocket');
+            $answer = $this->carryCardReply($router);
+            if ($replyCase !== null) {
+                self::assertNotNull($answer, 'The card did not answer the action');
+                $replyCase->assertSent(WireContractServer::frame($answer));
+            }
+        } finally {
+            ProfileIntegrationAdminHilos::initBrowser();
+        }
+    }
+
+    /**
+     * @param PageSignalRouter $router Router receiving the answer that was deferred
+     * @return ?SignalDTO Browser reply, if it is one the card consumes
+     */
+    private function carryCardReply(PageSignalRouter $router): ?SignalDTO
+    {
+        $answer = null;
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $name = $signal->signalName->getName();
+            $data = $signal->data;
+            if ($data instanceof AgentSignalData) {
+                match ($name) {
+                    HilosSignalConstants::HILOS_USER_ADMIN_RENAME,
+                    HilosSignalConstants::HILOS_USER_RENAME_DONE,
+                    HilosSignalConstants::HILOS_ACCOUNT_DELETION_SET => $this->library->onSignalAgent($data, 'page', $name),
+                    HilosSignalConstants::HILOS_ACCOUNT_ADMIN_SET,
+                    HilosSignalConstants::HILOS_ACCOUNT_BLOCK_SET,
+                    HilosSignalConstants::HILOS_USER_ADMIN_WRITE_DONE,
+                    HilosSignalConstants::HILOS_USER_BLOCK_WRITE_DONE => $this->holder->onSignalAgent($data, 'page', $name),
+                    HilosSignalConstants::HILOS_USER_RENAME,
+                    HilosSignalConstants::HILOS_USER_ADMIN_WRITE,
+                    HilosSignalConstants::HILOS_USER_BLOCK_WRITE => $this->deliverToPerson($signal),
+                    HilosSignalConstants::HILOS_USER_ADMIN_RENAME_DONE,
+                    HilosSignalConstants::HILOS_ACCOUNT_ADMIN_SET_DONE,
+                    HilosSignalConstants::HILOS_ACCOUNT_BLOCK_SET_DONE,
+                    HilosSignalConstants::HILOS_ACCOUNT_DELETION_SET_DONE => $router->dispatchAgentSignal($data, 'library', $name),
+                    default => null,
+                };
+            } elseif ($data instanceof WebSocketSignalData && $data->targetAcceptKey === self::ADMIN_ACCEPT_KEY && in_array($name, [
+                SignalConstants::ACTION_SUCCESS,
+                SignalConstants::ACTION_ERROR,
+                HilosSignalConstants::HILOS_USER_UPDATE_FAIL,
+            ], true)) {
+                self::assertNull($answer, 'The card should answer only once');
+                $answer = $signal;
+            }
+        }
+
+        return $answer;
     }
 
     /**
@@ -897,6 +1164,31 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
     {
         self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
         Hilos::$db->identities->createPasswordIdentity(self::USER_ID, self::EMAIL, self::PASSWORD)->markVerified();
+    }
+}
+
+/** Project with the Users card mounted for wire-contract proofs. */
+abstract class UsersCardWireHilos extends Hilos
+{
+    public const array PAGES = [UsersCardWirePage::PAGE => UsersCardWirePage::class];
+}
+
+/** Uses the framework overview handlers and DTO declarations. */
+final class UsersCardWirePage extends AbstractHilosUserPage
+{
+}
+
+/** Chooses fresh confirmation for blocking an account in the test project. */
+final class UsersCardWireSettingsCatalog implements CatalogProviderInterface
+{
+    /** @return array<string, array<string, mixed>> Fixture settings catalog */
+    public static function getCatalog(): array
+    {
+        $catalog = ProfileIntegrationSettingsCatalog::getCatalog();
+        $catalog[StepUpSettings::ENABLED_KEY][SettingsCatalogConstants::CATALOG_ENTRY_DEFAULT_VALUE]
+            = StepUpSettings::format([StepUpOperationKey::BLOCK_ACCOUNT]);
+
+        return $catalog;
     }
 }
 

@@ -1,0 +1,39 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "security_oauth_redirect_reset",
+        "data": {},
+        "requestId": "1"
+      }
+    },
+    "reset": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "security_oauth_redirect_reset",
+          "requestId": "1",
+          "message": "OAuth return address is back to its default."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "security_oauth_redirect_reset",
+          "requestId": "1",
+          "reason": "Setting 'oauth_redirect_uri' is an orphan and has no catalog default to reset to"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

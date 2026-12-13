@@ -1,0 +1,161 @@
+{
+  "cases": {
+    "subscribed": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security",
+          "payload": {
+            "data": {
+              "securityOverview": {
+                "twoFactor": {
+                  "enabled": true,
+                  "required": "none"
+                },
+                "stepUp": {
+                  "enabledCount": 2,
+                  "totalCount": 3
+                },
+                "oauth": {
+                  "configuredCount": 1,
+                  "totalCount": 5,
+                  "unconfigured": [
+                    {
+                      "providerKey": "oauth:google",
+                      "label": "Empty preset",
+                      "missingFields": 2
+                    },
+                    {
+                      "providerKey": "oauth:partial",
+                      "label": "Partial recipe",
+                      "missingFields": 1
+                    },
+                    {
+                      "providerKey": "oauth:github",
+                      "label": "Env provider",
+                      "missingFields": 2
+                    },
+                    {
+                      "providerKey": "oauth:stored",
+                      "label": "Stored provider",
+                      "missingFields": 2
+                    }
+                  ]
+                },
+                "signInMethods": {
+                  "enabledCount": 10,
+                  "totalCount": 10,
+                  "unready": [
+                    {
+                      "methodKey": "sms",
+                      "label": "Phone code"
+                    },
+                    {
+                      "methodKey": "magic_link",
+                      "label": "Email link"
+                    }
+                  ]
+                },
+                "impersonation": {
+                  "allowed": true,
+                  "scope": "act"
+                }
+              },
+              "pageLabel": "Security Center",
+              "pageLead": "Sign-in methods, two-factor authentication and OAuth login providers.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    },
+    "viewer": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_security",
+          "payload": {
+            "data": {
+              "pageLabel": "Security Center",
+              "pageLead": "Sign-in methods, two-factor authentication and OAuth login providers.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_security",
+                  "label": "Security Center"
+                }
+              ],
+              "pageChildren": [],
+              "securityOverview": {
+                "twoFactor": {
+                  "enabled": true,
+                  "required": {
+                    "_hidden": true
+                  }
+                },
+                "stepUp": {
+                  "enabledCount": 2,
+                  "totalCount": 3
+                },
+                "oauth": {
+                  "configuredCount": 1,
+                  "totalCount": 5,
+                  "unconfigured": [
+                    {
+                      "providerKey": "oauth:google",
+                      "label": "Empty preset",
+                      "missingFields": 2
+                    },
+                    {
+                      "providerKey": "oauth:partial",
+                      "label": "Partial recipe",
+                      "missingFields": 1
+                    },
+                    {
+                      "providerKey": "oauth:github",
+                      "label": "Env provider",
+                      "missingFields": 2
+                    },
+                    {
+                      "providerKey": "oauth:stored",
+                      "label": "Stored provider",
+                      "missingFields": 2
+                    }
+                  ]
+                },
+                "signInMethods": {
+                  "enabledCount": {
+                    "_hidden": true
+                  },
+                  "totalCount": 10,
+                  "unready": {
+                    "_hidden": true
+                  }
+                },
+                "impersonation": {
+                  "allowed": true,
+                  "scope": "act"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

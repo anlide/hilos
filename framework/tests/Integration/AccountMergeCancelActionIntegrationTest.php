@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Auth\AccountOperation\AccountMergePreparation;
 use Hilos\Auth\AccountOperation\AccountMergeStage;
@@ -225,6 +229,49 @@ final class AccountMergeCancelActionIntegrationTest extends HilosSessionIntegrat
         $this->assertRefused($ack, AbstractSessionsLibraryAgent::ACCOUNT_MERGE_CANCEL_TOO_LATE_MESSAGE);
         self::assertSame([], $work);
         self::assertSame('completed', $this->row($operation)['outcome']);
+    }
+
+    public function testMergeCancellationWireContract(): void
+    {
+        $acceptKey = AccountMergeCommandRouteIntegrationTest::ACCEPT_KEY;
+        $action = HilosSignalConstants::HILOS_USER_MERGE_CANCEL;
+        $payload = [AccountMergeCancelActionDTO::operationId => 1];
+        $wire = new UsersActionWire(new AccountMergeCancelPageAgent());
+        $router = $wire->router();
+        $request = new WebSocketActionSignalDTO($acceptKey, $action, $payload, '1');
+        $previousBrowser = Hilos::$browser;
+        Hilos::$browser = new IdentityTestBrowser(AccountMergeCommandRouteIntegrationTest::ADMIN_USER_ID, true);
+        $dispatch = function (WireContractCase $case) use ($router, $request, $acceptKey): void {
+            $router->dispatchAction($request, 'websocket');
+            $asks = $this->frames();
+            self::assertCount(1, $asks);
+            self::assertSame(HilosSignalConstants::HILOS_ACCOUNT_MERGE_CANCEL, $asks[0]->signalName->getName());
+            $this->deliver($asks[0]);
+            $answers = array_values(array_filter($this->frames(), static fn (SignalDTO $frame): bool =>
+                $frame->signalName->getName() === HilosSignalConstants::HILOS_ACCOUNT_MERGE_CANCEL_DONE));
+            self::assertCount(1, $answers);
+            $router->dispatchAgentSignal($this->transport($answers[0]), 'holder', HilosSignalConstants::HILOS_ACCOUNT_MERGE_CANCEL_DONE);
+            $ack = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($ack);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            UsersActionWire::assertAnswer($case, $ack, $acceptKey);
+        };
+
+        try {
+            WireContract::read('action/hilos_user_merge_cancel.json')->prove([
+                'request' => fn (WireContractCase $case) => $wire->receive($case, $acceptKey, $action, AccountMergeCancelActionDTO::class, $payload),
+                'refused' => $dispatch,
+                'accepted' => function (WireContractCase $case) use ($dispatch, $payload): void {
+                    $operation = $this->open();
+                    self::assertSame($payload[AccountMergeCancelActionDTO::operationId], $operation->id);
+                    $this->frames();
+                    $dispatch($case);
+                    self::assertSame('cancelling', $this->row($operation)['stage']);
+                },
+            ]);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
     }
 
     public function testMissingAndErasureOperationsAreRefusedWithoutObligations(): void

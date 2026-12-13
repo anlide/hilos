@@ -4,6 +4,27 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Browser\Config\BrowserConfigKey;
+use Hilos\Core\Page\AbstractPage;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Table\Context\TableContext;
+use Hilos\Pages\Users\AbstractHilosUserPage;
+use Hilos\Pages\Users\AbstractHilosUsersPage;
+use Hilos\Pages\Users\AbstractHilosUserSessionsPage;
+use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
+use Hilos\Pages\Users\HilosUserSessionsBrowserList;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tables\Users\HilosUserDetailBrowserTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Generator;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Auth\AccountOperation\AccountOperationCircle;
@@ -401,6 +422,33 @@ final class HilosUsersTableIntegrationTest extends HilosSessionIntegrationTestCa
         }
     }
 
+    public function testUsersListPageWireContract(): void
+    {
+        self::seedPerson('Ann', self::LAST_ACTIVITY);
+        WireContract::read('page/hilos_users.json')->prove([
+            'subscribed' => fn (WireContractCase $case) => $this->assertUsersPageAnswer($case, UsersListWirePage::class, []),
+        ]);
+    }
+
+    public function testUserCardPageWireContract(): void
+    {
+        $userId = self::seedPerson('Ann', self::LAST_ACTIVITY);
+        WireContract::read('page/hilos_user.json')->prove([
+            'subscribed' => fn (WireContractCase $case) =>
+                $this->assertUsersPageAnswer($case, UserCardWirePage::class, ['userId' => (string)$userId]),
+        ]);
+    }
+
+    public function testUserSessionsPageWireContract(): void
+    {
+        $userId = self::seedPerson('Ann', self::LAST_ACTIVITY);
+        self::seedSession('00000000000000000000000000000001', $userId, self::LAST_ACTIVITY, null);
+        WireContract::read('page/hilos_user_sessions.json')->prove([
+            'subscribed' => fn (WireContractCase $case) =>
+                $this->assertUsersPageAnswer($case, UserSessionsWirePage::class, ['userId' => (string)$userId]),
+        ]);
+    }
+
     /**
      * @throws HilosException On database or runtime error
      */
@@ -758,6 +806,75 @@ final class HilosUsersTableIntegrationTest extends HilosSessionIntegrationTestCa
     }
 
     /**
+     * @param WireContractCase $case Expected complete first answer
+     * @param class-string<AbstractPage> $pageClass Subscribed page
+     * @param array<string, string> $params Route parameters
+     */
+    private function assertUsersPageAnswer(WireContractCase $case, string $pageClass, array $params): void
+    {
+        $previousApp = Hilos::appClass();
+        $previousBrowser = Hilos::$browser;
+        $previousSettings = Hilos::$setting;
+        $previousRouter = Hilos::$sr;
+        $previousTable = Hilos::$table;
+        $previousRt = Hilos::$rt;
+        $acceptKey = 'users-wire-reader';
+        try {
+            UsersPagesWireApp::initBrowser(new IdentityTestBrowser(7, true));
+            Hilos::$setting = null;
+            Hilos::$sr = new class extends SignalRouter {
+                /** @return class-string<Hilos> Test project serving the Users pages */
+                protected function hilosClass(): string
+                {
+                    return UsersPagesWireApp::class;
+                }
+            };
+            Hilos::$rt = new UsersTableTestRtContext(HilosUserDetailBrowserTable::CONNECTIONS);
+            Hilos::$rt->mountFeatureRuntime([]);
+            Hilos::$rt->configure();
+            Hilos::$rt->bindStateCollectionNames();
+            Hilos::$table = new class extends TableContext {
+                public function configure(): void
+                {
+                    $this->register(UsersPagesWireApp::USERS_TABLE, new UsersTableTestTable(HilosUserDetailBrowserTable::CONNECTIONS));
+                }
+            };
+            Hilos::$table->configure();
+
+            $page = $pageClass::PAGE;
+            $agent = $this->createStub(PageAgentInterface::class);
+            $agent->method('getId')->willReturn('users-wire-index');
+            $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+            Hilos::$sr->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($acceptKey, $page, $params));
+            new $pageClass($agent)->onSubscribe($acceptKey, new PageRouteParams($params));
+
+            $responses = [];
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
+                    $responses[] = $signal;
+                }
+            }
+            self::assertCount(1, $responses);
+            $response = $responses[0];
+            self::assertInstanceOf(WebSocketSignalData::class, $response->data);
+            self::assertSame($acceptKey, $response->data->targetAcceptKey);
+            self::assertInstanceOf(PageResponseSignalData::class, $response->data->data);
+            self::assertSame($page, $response->data->data->pageKey);
+            self::assertSame([], $response->data->data->payload->refusedWindows);
+            $case->assertSent(WireContractServer::frame($response));
+        } finally {
+            $previousApp::initBrowser($previousBrowser);
+            if ($previousBrowser === null) {
+                Hilos::resetBrowser();
+            }
+            Hilos::$setting = $previousSettings;
+            Hilos::$sr = $previousRouter;
+            Hilos::$table = $previousTable;
+            Hilos::$rt = $previousRt;
+        }
+    }
+
+    /**
      * @param string $presenceKey Runtime key the fixture project names as its connections
      * @return UsersTableTestTable Users table of the fixture project
      */
@@ -928,17 +1045,76 @@ final class UsersTableTestRtContext extends RtContext
 {
     public const string connections = 'usersTableTestConnections';
 
+    /** @param string $connectionsKey Runtime name used by the projection under test */
+    public function __construct(private readonly string $connectionsKey = self::connections)
+    {
+        parent::__construct();
+    }
+
     /**
      * Mounts the connections collection and gives it the write API the cases seed it through.
      */
     public function configure(): void
     {
-        $this->_stateCollections[self::connections] = UsersTableTestStates::init();
+        $this->_stateCollections[$this->connectionsKey] = UsersTableTestStates::init();
         $this->setRepresent(
-            self::connections,
+            $this->connectionsKey,
             UsersTableTestConnections::class,
             UsersTableTestCollectionActions::class,
             UsersTableTestItemActions::class,
         );
     }
+}
+
+/** Serves the framework Users pages with their standard window, detail and session projections. */
+abstract class UsersPagesWireApp extends Hilos
+{
+    public const string USERS_TABLE = 'hilosUsers';
+
+    public const array PAGES = [
+        UsersListWirePage::PAGE => UsersListWirePage::class,
+        UserCardWirePage::PAGE => UserCardWirePage::class,
+        UserSessionsWirePage::PAGE => UserSessionsWirePage::class,
+    ];
+
+    public const array BROWSER_TABLES = [
+        HilosUserDetailBrowserTable::TABLE => HilosUserDetailBrowserTable::class,
+    ];
+
+    public const array PAGE_TABLES = [
+        UsersListWirePage::PAGE => [self::USERS_TABLE => []],
+        UserCardWirePage::PAGE => [HilosUserDetailBrowserTable::TABLE => HilosUserDetailBrowserTable::BINDING],
+        UserSessionsWirePage::PAGE => [HilosUserDetailBrowserTable::TABLE => HilosUserDetailBrowserTable::BINDING],
+    ];
+
+    public const array BROWSER_LISTS = [
+        HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::class,
+        HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::class,
+    ];
+
+    public const array PAGE_LISTS = [
+        UserSessionsWirePage::PAGE => [
+            HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::BINDING,
+            HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::BINDING,
+        ],
+    ];
+}
+
+final class UsersListWirePage extends AbstractHilosUsersPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+
+    public const array BROWSER = [BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_USERS];
+}
+
+final class UserCardWirePage extends AbstractHilosUserPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+
+    public const array BROWSER = [BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_USER];
+}
+
+final class UserSessionsWirePage extends AbstractHilosUserSessionsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
 }
