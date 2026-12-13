@@ -6,16 +6,23 @@ namespace Hilos\Contacts\Library;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
+use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactCreateCommandData;
+use Hilos\Core\Action\ActionRefusal;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Config\AgentCommandConfigKey;
 use Hilos\Core\Agent\Exception\AgentException;
+use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
+use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Hilos\AbstractHilosAgent;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Object\Item\ContactBlock as ObjectContactBlock;
@@ -35,8 +42,8 @@ use Throwable;
  * and delete passes through this library while readers read the collections directly without waking
  * the holder.
  *
- * Concrete and registered without a project subclass; answers test-only fixture commands over the
- * command channel, while admin write signals arrive with the admin section leaves.
+ * Concrete and registered without a project subclass; answers admin write handovers from the
+ * `/hilos/contacts` page alongside test-only fixture commands over the command channel.
  */
 final class ContactsLibraryAgent extends AbstractHilosAgent
 {
@@ -52,7 +59,9 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
 
     public const string AGENT_TYPE = HilosAgentType::HILOS_CONTACTS_LIBRARY;
 
-    public const array AGENT_SIGNALS = [];
+    public const array AGENT_SIGNALS = [
+        HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
+    ];
 
     public const array AGENT_ACTIONS = [];
 
@@ -83,6 +92,31 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
 
     /** No queue, timer or tick obligation requires waking sooner while idle. */
     protected const MAX_IDLE_SLEEP_SECONDS = 600;
+
+    /**
+     * @param AgentSignalData $data Gatekeeper's wrapped ask
+     * @param string $sender Sending agent identity (unused)
+     * @param string $name Declared write signal
+     * @throws AgentUnknownSignalException When the signal name is unknown
+     * @throws InvalidAgentSignalPayloadException When the payload is not the one its name promises
+     * @throws InvalidArgumentException When the answer cannot be queued
+     */
+    public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
+    {
+        switch ($name) {
+            case HilosSignalConstants::CONTACTS_BLOCK_ADD:
+                $ask = $data->data;
+                if (!$ask instanceof ContactsBlockAddSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ContactsBlockAddSignalData::class, $ask);
+                }
+                $this->handleBlockAdd($ask);
+
+                break;
+
+            default:
+                throw new AgentUnknownSignalException($name);
+        }
+    }
 
     /**
      * Executes test-only contact block and contact fixture commands under this library's write claim.
@@ -216,5 +250,26 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
         $this->replyToCommand($payload === null
             ? CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}")
             : CommandReplyDTO::ok($data->correlationId, $payload));
+    }
+
+    /**
+     * @param ContactsBlockAddSignalData $ask Raw block fields and gatekeeper correlation
+     * @throws InvalidArgumentException When the answer cannot be queued
+     */
+    private function handleBlockAdd(ContactsBlockAddSignalData $ask): void
+    {
+        $refusal = null;
+        try {
+            Hilos::$db->contactBlocks->actions->create($ask->title, $ask->description);
+        } catch (WiringRefusal $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        } catch (Throwable $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        }
+        if ($refusal?->isInternal()) {
+            $this->logAgentError('Adding a contact block failed: ' . $refusal->errorDetail);
+        }
+
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
     }
 }

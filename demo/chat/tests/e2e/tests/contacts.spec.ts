@@ -1,17 +1,24 @@
 import { expect, test as base } from '../test.js'
 import {
   PAGE_READY,
+  clickSubmit,
+  countSentFrames,
   createTestAdmin,
   deliveryObject,
+  dismissToasts,
   expectPageReady,
   gotoPage,
   liesAbove,
+  typeInto,
   watchClientDocument,
   watchDeliveryFrames,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { HILOS_CONTACTS_BLOCK_ADD_ACTION } from '../../../../../framework/frontend/core/src/admin/contacts/hilosContactsBlockAdd.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../../../../framework/frontend/core/src/protocol/constants.js'
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
+import { HILOS_VIEW_MODE_STRIP_TEXT_ID } from '../../../../../framework/frontend/core/src/state/viewMode.js'
+import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
 import {
   clearContact,
   clearContactBlock,
@@ -27,8 +34,12 @@ import {
 //   empty state, server-filtered draft privacy over WebSocket frames, ordered
 //   visible contacts, and live updates without reloading the document.
 // - Admin /hilos/contacts section: dashboard Product card navigation without a
-//   reload, empty read-only state, live ordered blocks (including empty blocks)
-//   and visible/hidden contacts, intro-line updates, and live return to empty.
+//   reload, empty state with the Add block opener, live ordered blocks
+//   (including empty blocks) and visible/hidden contacts, intro-line updates,
+//   and live return to empty.
+// - Admin block creation: adding blocks with and without a description in a
+//   modal without reload, server validation refusal inside the open dialog,
+//   persistence in display order across reload, and view-mode submission block.
 
 const test = base.extend<{ contacts: ContactsFixtureScope }>({
   contacts: contactsFixtures,
@@ -40,6 +51,11 @@ test.describe.configure({ mode: 'default' })
 
 const INITIAL_INTRO_LINE = 'Questions or ideas — reach out directly.'
 const UPDATED_INTRO_LINE = 'Updated intro line for live visitors.'
+
+const EXISTING_BLOCK_TITLE = 'Existing Block 2492'
+const ADDED_BLOCK_WITH_DESC_TITLE = 'Support Channels 2492'
+const ADDED_BLOCK_DESCRIPTION = 'Direct channels for the team.'
+const ADDED_BLOCK_NO_DESC_TITLE = 'Press Room 2492'
 
 const HIDDEN_INLINE_EMAIL = 'hidden-draft-2490@example.com'
 const HIDDEN_INLINE_LABEL = 'Hidden Draft Contact 2490'
@@ -378,7 +394,7 @@ test('public contacts renders ordered visible entries, keeps drafts off the sock
   }
 })
 
-test('admin opens Contacts from the dashboard, sees empty read-only state, and receives live block, contact, and intro updates without reload', async ({
+test('admin opens Contacts from the dashboard, sees empty state, and receives live block, contact, and intro updates without reload', async ({
   page,
   contacts,
 }) => {
@@ -465,10 +481,17 @@ test('admin opens Contacts from the dashboard, sees empty read-only state, and r
     )
     await expect(intro.getByTestId('contacts-admin-intro-line')).toHaveCount(0)
 
+    await expect(content.getByRole('heading', { level: 2 })).toHaveText([
+      'Intro line',
+      'Blocks',
+    ])
     await expect(content.getByTestId('contacts-admin-empty')).toHaveText(
       'No contact blocks yet.',
     )
-    await expect(content.getByRole('button')).toHaveCount(0)
+    const addBlockOpen = content.getByTestId('contacts-admin-block-add-open')
+    await expect(content.getByRole('button')).toHaveCount(1)
+    await expect(addBlockOpen).toBeVisible()
+    await expect(addBlockOpen).toHaveText('Add block')
     await document.unchanged()
     expect(fullLoads).toBe(loadsAfterDashboard)
 
@@ -509,6 +532,9 @@ test('admin opens Contacts from the dashboard, sees empty read-only state, and r
 
     await expect(content.getByRole('heading', { level: 2 })).toHaveText([
       'Intro line',
+      'Blocks',
+    ])
+    await expect(content.getByRole('heading', { level: 3 })).toHaveText([
       'Support',
       'Press',
     ])
@@ -516,7 +542,7 @@ test('admin opens Contacts from the dashboard, sees empty read-only state, and r
     const supportSection = content.getByTestId(
       `contacts-admin-block-${supportBlock.id}`,
     )
-    await expect(supportSection.getByRole('heading', { level: 2 })).toHaveText(
+    await expect(supportSection.getByRole('heading', { level: 3 })).toHaveText(
       'Support',
     )
     await expect(supportSection.locator('p')).toHaveText(
@@ -565,14 +591,16 @@ test('admin opens Contacts from the dashboard, sees empty read-only state, and r
     const emptySection = content.getByTestId(
       `contacts-admin-block-${emptyBlock.id}`,
     )
-    await expect(emptySection.getByRole('heading', { level: 2 })).toHaveText(
+    await expect(emptySection.getByRole('heading', { level: 3 })).toHaveText(
       'Press',
     )
     await expect(
       emptySection.getByTestId('contacts-admin-block-empty'),
     ).toHaveText('No contacts in this block yet.')
 
-    await expect(content.getByRole('button')).toHaveCount(0)
+    await expect(content.getByRole('button')).toHaveCount(1)
+    await expect(addBlockOpen).toBeVisible()
+    await expect(addBlockOpen).toHaveText('Add block')
     await document.unchanged()
     expect(fullLoads).toBe(loadsAfterDashboard)
 
@@ -595,7 +623,9 @@ test('admin opens Contacts from the dashboard, sees empty read-only state, and r
     )
     await expect(content.getByRole('heading', { level: 2 })).toHaveText([
       'Intro line',
+      'Blocks',
     ])
+    await expect(content.getByRole('heading', { level: 3 })).toHaveCount(0)
     await expect(introLine).toHaveText(UPDATED_INTRO_LINE)
     await expect(supportSection).toHaveCount(0)
     await expect(emptySection).toHaveCount(0)
@@ -605,4 +635,256 @@ test('admin opens Contacts from the dashboard, sees empty read-only state, and r
   } finally {
     await document.dispose()
   }
+})
+
+test('admin adds contact blocks in a modal without reload, sees server refusal, persists order across reload, and view mode blocks submission', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  let fullLoads = 0
+  page.on('load', () => {
+    fullLoads += 1
+  })
+
+  await contacts.block({
+    title: EXISTING_BLOCK_TITLE,
+    description: null,
+    position: 1,
+  })
+  const titleWithDesc = await contacts.ownBlockTitle(
+    ADDED_BLOCK_WITH_DESC_TITLE,
+  )
+  const titleNoDesc = await contacts.ownBlockTitle(ADDED_BLOCK_NO_DESC_TITLE)
+
+  await createTestAdmin(expect, page)
+  await gotoPage(
+    expect,
+    page,
+    resolveHilosPath(HilosPages.CONTACTS),
+    PAGE_READY,
+  )
+  await expectPageReady(expect, page)
+
+  const content = page.getByTestId('contacts-admin-content')
+  await expect(content.getByRole('heading', { level: 3 })).toHaveText([
+    EXISTING_BLOCK_TITLE,
+  ])
+
+  const loadsAfterInitial = fullLoads
+  const openButton = page.getByTestId('contacts-admin-block-add-open')
+  const modal = page.getByTestId('contacts-admin-block-add')
+  const titleInput = page.getByTestId('contacts-admin-block-add-title')
+  const descriptionInput = page.getByTestId(
+    'contacts-admin-block-add-description',
+  )
+  const submitButton = page.getByTestId('contacts-admin-block-add-submit')
+  const cancelButton = page.getByTestId('contacts-admin-block-add-cancel')
+  const blockWithDesc = content.locator('section').filter({
+    has: page.getByRole('heading', {
+      level: 3,
+      name: titleWithDesc,
+      exact: true,
+    }),
+  })
+  const blockNoDesc = content.locator('section').filter({
+    has: page.getByRole('heading', {
+      level: 3,
+      name: titleNoDesc,
+      exact: true,
+    }),
+  })
+
+  const watchedDocument = await watchClientDocument(page)
+  try {
+    await test.step('add a block with title and description without reload', async () => {
+      await clickSubmit(expect, openButton)
+      await expect(modal).toBeVisible()
+      await expect(submitButton).toBeDisabled()
+
+      await typeInto(titleInput, titleWithDesc)
+      await typeInto(descriptionInput, ADDED_BLOCK_DESCRIPTION)
+      await clickSubmit(expect, submitButton)
+
+      await expect(modal).toBeHidden()
+      await watchedDocument.unchanged()
+      expect(fullLoads).toBe(loadsAfterInitial)
+      await expect(page.getByTestId('hilos-toast-success')).toContainText(
+        'Contact block added.',
+      )
+      await dismissToasts(page)
+
+      await expect(content.getByRole('heading', { level: 3 })).toHaveText([
+        EXISTING_BLOCK_TITLE,
+        titleWithDesc,
+      ])
+      await expect(blockWithDesc.locator('p')).toHaveText([
+        ADDED_BLOCK_DESCRIPTION,
+        'No contacts in this block yet.',
+      ])
+    })
+
+    await test.step('add a second block without description without reload', async () => {
+      await clickSubmit(expect, openButton)
+      await expect(modal).toBeVisible()
+      await expect(titleInput).toHaveValue('')
+      await expect(descriptionInput).toHaveValue('')
+
+      await typeInto(titleInput, titleNoDesc)
+      await clickSubmit(expect, submitButton)
+
+      await expect(modal).toBeHidden()
+      await watchedDocument.unchanged()
+      expect(fullLoads).toBe(loadsAfterInitial)
+      await expect(page.getByTestId('hilos-toast-success')).toContainText(
+        'Contact block added.',
+      )
+      await dismissToasts(page)
+
+      await expect(content.getByRole('heading', { level: 3 })).toHaveText([
+        EXISTING_BLOCK_TITLE,
+        titleWithDesc,
+        titleNoDesc,
+      ])
+      await expect(blockNoDesc.locator('p')).toHaveText([
+        'No contacts in this block yet.',
+      ])
+    })
+
+    await test.step('show server validation refusal inside the open modal and confirm discard', async () => {
+      await clickSubmit(expect, openButton)
+      await expect(modal).toBeVisible()
+
+      const overLimitTitle = 'A'.repeat(256)
+      await typeInto(titleInput, overLimitTitle)
+      await clickSubmit(expect, submitButton)
+
+      await expect(
+        page.getByTestId('contacts-admin-block-add-error'),
+      ).toContainText('Block title must be at most 255 characters.')
+      await expect(modal).toBeVisible()
+      await expect(titleInput).toHaveValue(overLimitTitle)
+      await expect(page.getByTestId('hilos-toast-error')).toHaveCount(0)
+      await watchedDocument.unchanged()
+      expect(fullLoads).toBe(loadsAfterInitial)
+
+      await clickSubmit(expect, cancelButton)
+      const confirm = page.getByTestId('modal-confirm')
+      await expect(confirm).toBeVisible()
+      await clickSubmit(expect, page.getByTestId('modal-confirm-discard'))
+      await expect(confirm).toBeHidden()
+      await expect(modal).toBeHidden()
+      await expect(content.getByRole('heading', { level: 3 })).toHaveText([
+        EXISTING_BLOCK_TITLE,
+        titleWithDesc,
+        titleNoDesc,
+      ])
+    })
+  } finally {
+    await watchedDocument.dispose()
+  }
+
+  await test.step('keep all three blocks in display order after a full reload', async () => {
+    await page.reload()
+    await expectPageReady(expect, page)
+
+    await expect(content.getByRole('heading', { level: 3 })).toHaveText([
+      EXISTING_BLOCK_TITLE,
+      titleWithDesc,
+      titleNoDesc,
+    ])
+    await expect(blockWithDesc.locator('p')).toHaveText([
+      ADDED_BLOCK_DESCRIPTION,
+      'No contacts in this block yet.',
+    ])
+    await expect(blockNoDesc.locator('p')).toHaveText([
+      'No contacts in this block yet.',
+    ])
+  })
+
+  await test.step('block submission for a guest viewer in admin view mode', async () => {
+    try {
+      await setAdminViewMode(true)
+      const viewerContext = await browser.newContext()
+      try {
+        const viewerPage = await viewerContext.newPage()
+        const sentBlockAdds = countSentFrames(
+          viewerPage,
+          HILOS_CONTACTS_BLOCK_ADD_ACTION,
+        )
+
+        await gotoPage(
+          expect,
+          viewerPage,
+          resolveHilosPath(HilosPages.CONTACTS),
+          PAGE_READY,
+        )
+        await expectPageReady(expect, viewerPage)
+
+        const banner = viewerPage.getByTestId('view-mode-banner')
+        await expect(banner).toBeVisible()
+        await expect(
+          banner.locator(`#${HILOS_VIEW_MODE_STRIP_TEXT_ID}`),
+        ).toBeVisible()
+        await expect(
+          viewerPage
+            .getByTestId('contacts-admin-content')
+            .getByRole('heading', { level: 3 }),
+        ).toHaveText([EXISTING_BLOCK_TITLE, titleWithDesc, titleNoDesc])
+
+        await clickSubmit(
+          expect,
+          viewerPage.getByTestId('contacts-admin-block-add-open'),
+        )
+        const viewerModal = viewerPage.getByTestId('contacts-admin-block-add')
+        await expect(viewerModal).toBeVisible()
+
+        await typeInto(
+          viewerPage.getByTestId('contacts-admin-block-add-title'),
+          'Viewer draft block',
+        )
+
+        const viewerSave = viewerPage.getByTestId(
+          'contacts-admin-block-add-submit',
+        )
+        await expect(viewerSave).toBeDisabled()
+        await expect(viewerSave).toHaveAttribute(
+          'aria-describedby',
+          new RegExp(`(^| )${HILOS_VIEW_MODE_STRIP_TEXT_ID}( |$)`),
+        )
+        await expect(viewerSave).toHaveAccessibleDescription(
+          'View mode · You can look around, but not change anything.',
+        )
+
+        await viewerPage
+          .locator('#contacts-admin-block-add-form')
+          .evaluate((form) => {
+            if (!(form instanceof HTMLFormElement)) {
+              throw new Error('Expected contacts block add form element')
+            }
+            form.requestSubmit()
+          })
+        await expect(viewerModal).toBeVisible()
+        expect(sentBlockAdds()).toBe(0)
+
+        await clickSubmit(
+          expect,
+          viewerPage.getByTestId('contacts-admin-block-add-cancel'),
+        )
+        const viewerConfirm = viewerPage.getByTestId('modal-confirm')
+        await expect(viewerConfirm).toBeVisible()
+        await clickSubmit(
+          expect,
+          viewerPage.getByTestId('modal-confirm-discard'),
+        )
+        await expect(viewerConfirm).toBeHidden()
+        await expect(viewerModal).toBeHidden()
+        expect(sentBlockAdds()).toBe(0)
+      } finally {
+        await viewerContext.close()
+      }
+    } finally {
+      await setAdminViewMode(false)
+    }
+  })
 })

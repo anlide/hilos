@@ -1,24 +1,41 @@
-<!-- Admin /hilos/contacts page: read-only section view rendering the intro line
-and every contact block and contact (including empty blocks and hidden contacts)
-in `(position, id)` order under the shared section head. Styling is Bootstrap
-classes only, no CSS of its own (styling-rules.md). -->
+<!-- Admin /hilos/contacts page: section view rendering the intro line, every
+contact block and contact (including empty blocks and hidden contacts) in
+`(position, id)` order under the shared section head, and modal block creation.
+Styling is Bootstrap classes only, no CSS of its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
+  HILOS_CONTACTS_BLOCK_ADD_COPY,
   createHilosContactsAdmin,
+  createHilosContactsBlockAdd,
   type HilosContactsAdminContext,
 } from '@hilos/core/admin/contacts'
-import { HilosPages } from '@hilos/core/base'
+import { computedSignal, HilosPages } from '@hilos/core/base'
+import { onMounted, onUnmounted } from 'vue'
 
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosSkeleton from '../../HilosSkeleton.vue'
 import { useSignal } from '../../useSignal.js'
+import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
 
 const props = defineProps<{
-  /** The project's current page scopes. */
+  /** The project's current page scopes and action lifecycle. */
   context: HilosContactsAdminContext
 }>()
 
-const state = useSignal(createHilosContactsAdmin(props.context))
+const stateSignal = createHilosContactsAdmin(props.context)
+const state = useSignal(stateSignal)
+const blockAdd = createHilosContactsBlockAdd(
+  props.context,
+  computedSignal(() => stateSignal.get().loading),
+)
+
+onMounted(() => {
+  blockAdd.start()
+})
+
+onUnmounted(() => {
+  blockAdd.dispose()
+})
 </script>
 
 <template>
@@ -44,6 +61,21 @@ const state = useSignal(createHilosContactsAdmin(props.context))
       </section>
 
       <div
+        class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3"
+      >
+        <h2 class="h6 text-uppercase text-body-secondary mb-0">Blocks</h2>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-id="contacts-admin-block-add-open"
+          @click="blockAdd.open()"
+        >
+          <i class="bi bi-plus-lg me-1" aria-hidden="true"></i
+          >{{ HILOS_CONTACTS_BLOCK_ADD_COPY.open }}
+        </button>
+      </div>
+
+      <div
         v-if="state.blocks.length === 0"
         class="border rounded-3 p-4 text-center text-body-secondary"
         data-id="contacts-admin-empty"
@@ -58,7 +90,7 @@ const state = useSignal(createHilosContactsAdmin(props.context))
           :data-id="`contacts-admin-block-${block.id}`"
         >
           <div class="card-header">
-            <h2 class="h5 mb-0 text-break">{{ block.title }}</h2>
+            <h3 class="h5 mb-0 text-break">{{ block.title }}</h3>
             <p
               v-if="block.description"
               class="small text-body-secondary mb-0 mt-1 text-break"
@@ -114,5 +146,6 @@ const state = useSignal(createHilosContactsAdmin(props.context))
         </section>
       </template>
     </div>
+    <HilosContactsBlockAdd :add="blockAdd" />
   </HilosAdminPage>
 </template>

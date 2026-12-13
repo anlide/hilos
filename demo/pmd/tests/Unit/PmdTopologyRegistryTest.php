@@ -35,6 +35,7 @@ use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
@@ -42,6 +43,7 @@ use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactCreateCommandData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -88,6 +90,7 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Notification\Delivery\DTO\NotificationDeliveryRetrySignalData;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
@@ -550,9 +553,16 @@ final class PmdTopologyRegistryTest extends TestCase
             HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
             HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ], Hilos::PAGE_LISTS[ContactsPage::PAGE]);
-        self::assertSame([], ContactsPage::ACTIONS);
+        self::assertSame(
+            [HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class],
+            ContactsPage::ACTIONS,
+        );
         self::assertSame([], ContactsPage::READING_ACTIONS);
-        self::assertSame([], ContactsPage::SIGNALS);
+        self::assertSame([
+            SignalTypeConstants::AGENT_SIGNAL => [
+                HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE => HandoverAnswerSignalData::class,
+            ],
+        ], ContactsPage::SIGNALS);
         self::assertArrayNotHasKey(ContactsPage::PAGE, Hilos::PAGE_TABLES);
         self::assertSame([
             PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Contacts',

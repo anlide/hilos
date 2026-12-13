@@ -152,15 +152,14 @@ Contacts is a Mode-1 feature under `HilosFeature::CONTACTS` that the project
 activates. The framework owns two journaled tables behind one Contacts library
 agent, the closed contact-type list and the intro-line settings catalog
 fragment. It also owns the public `/contacts` page backed by live guest lists,
-the single `/hilos/contacts` admin section page, and its modal and inline row
-actions
-(not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
-(not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
-(not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
-(not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
-(not in the code yet — HIL-2500) across Vue, React
-(not in the code yet — HIL-2501) (not in the code yet — HIL-2502) and Angular
-(not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
+the single `/hilos/contacts` admin section page with its `Add block` modal
+action, and the remaining modal and inline row actions
+(not in the code yet — HIL-2493) (not in the code yet — HIL-2494)
+(not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
+(not in the code yet — HIL-2497) (not in the code yet — HIL-2498)
+(not in the code yet — HIL-2499) (not in the code yet — HIL-2500) across Vue,
+React (not in the code yet — HIL-2501) (not in the code yet — HIL-2502) and
+Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 See [contacts.md](contacts.md).
 
 The project must NOT copy the table query, the catalog-merge, the value-source

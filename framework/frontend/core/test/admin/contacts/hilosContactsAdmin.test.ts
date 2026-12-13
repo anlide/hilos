@@ -8,6 +8,7 @@ import {
   HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY,
   HILOS_ADMIN_CONTACTS_LIST,
 } from '../../../src/admin/contacts/index.js'
+import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ingest } from '../../../src/state/normalizer.js'
@@ -220,7 +221,8 @@ describe('groupAdminContacts', () => {
 describe('createHilosContactsAdmin', () => {
   it('stays loading on inactive pages and tracks live updates to blocks, contacts, and introLine', () => {
     const scopes = new ScopeManager()
-    const admin = createHilosContactsAdmin({ scopes })
+    const actions = {} as ActionLifecycle
+    const admin = createHilosContactsAdmin({ scopes, actions })
 
     expect(admin.get()).toEqual({
       loading: true,
@@ -360,8 +362,9 @@ describe('createHilosContactsAdmin', () => {
         projectSchemas: PAGE_SIGNAL_SCHEMAS,
       })
       const scopes = new ScopeManager()
+      const actions = new ActionLifecycle(connection)
       const pages = bindPageScope(connection, scopes)
-      const admin = createHilosContactsAdmin({ scopes })
+      const admin = createHilosContactsAdmin({ scopes, actions })
 
       try {
         connection.connect()

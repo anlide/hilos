@@ -11,8 +11,11 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\ContactType;
+use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
+use Hilos\Core\Action\ActionRefusal;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -22,13 +25,18 @@ use Hilos\Core\Browser\Config\BrowserListFieldKey;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\Exception\PageNotFoundException;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Page\SignalRouteConfig;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
@@ -61,12 +69,15 @@ use Hilos\Database\View\Collection\Settings;
 use Hilos\Hilos;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -120,9 +131,19 @@ final class AbstractHilosContactsPageTest extends TestCase
         self::assertSame(HilosPageConstants::HILOS_CONTACTS, AbstractHilosContactsPage::PAGE);
         self::assertSame(PageReach::ROUTE, AbstractHilosContactsPage::REACH);
         self::assertSame(PageAccessLevel::ADMIN, AbstractHilosContactsPage::ACCESS_LEVEL);
-        self::assertSame([], AbstractHilosContactsPage::ACTIONS);
+        self::assertSame(
+            [HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class],
+            AbstractHilosContactsPage::ACTIONS,
+        );
         self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
-        self::assertSame([], AbstractHilosContactsPage::SIGNALS);
+        self::assertSame(
+            [
+                SignalTypeConstants::AGENT_SIGNAL => [
+                    HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE => HandoverAnswerSignalData::class,
+                ],
+            ],
+            AbstractHilosContactsPage::SIGNALS,
+        );
         self::assertSame(AbstractHilosPublicContactsPage::DATA_INTRO_LINE, AbstractHilosContactsPage::DATA_INTRO_LINE);
         self::assertSame('introLine', AbstractHilosContactsPage::DATA_INTRO_LINE);
         self::assertSame(
@@ -285,6 +306,97 @@ final class AbstractHilosContactsPageTest extends TestCase
                 );
 
                 $case->assertSent(WireContractServer::frame($this->subscribeFrame('viewer-populated')));
+            },
+        ]);
+    }
+
+    public function testProvesBlockAddActionWireContractSample(): void
+    {
+        $acceptKey = 'contacts-block-add-admin';
+        $action = HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD;
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, AdminContactsUnitTestHilos::class);
+        Hilos::$sr = new AdminContactsUnitTestRouter();
+        Hilos::$db = null;
+        AdminContactsUnitTestHilos::initBrowser(new AdminContactsUnitTestBrowser(viewer: false));
+
+        $agent = new AdminContactsUnitTestAgent();
+        $factory = new HilosPageFactory($agent, AdminContactsUnitTestHilos::class);
+        $router = new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(AdminContactsUnitTestHilos::getPageActionRoutes()),
+            new SignalRouteConfig(AdminContactsUnitTestHilos::getPageSignalRoutes()),
+        );
+
+        WireContract::read('action/hilos_contacts_block_add.json')->prove([
+            'request' => static fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $factory,
+                $acceptKey,
+                $action,
+                HilosContactsBlockAddActionDTO::class,
+                ['title' => 'Support', 'description' => 'Direct lines for the team.'],
+            ),
+            'request-no-description' => static fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $factory,
+                $acceptKey,
+                $action,
+                HilosContactsBlockAddActionDTO::class,
+                ['title' => 'Support', 'description' => null],
+            ),
+            'reply' => static function (WireContractCase $case) use ($router, $acceptKey, $action): void {
+                $router->dispatchAction(
+                    new WebSocketActionSignalDTO(
+                        $acceptKey,
+                        $action,
+                        ['title' => 'Support', 'description' => 'Direct lines for the team.'],
+                        MaintenanceActionWireProof::REQUEST_ID,
+                    ),
+                    SignalSource::WEBSOCKET,
+                );
+                $askFrame = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($askFrame);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                self::assertSame(HilosSignalConstants::CONTACTS_BLOCK_ADD, $askFrame->signalName->getName());
+                self::assertInstanceOf(AgentSignalData::class, $askFrame->data);
+                self::assertInstanceOf(ContactsBlockAddSignalData::class, $askFrame->data->data);
+
+                $router->dispatchAgentSignal(
+                    new AgentSignalData(HandoverAnswerSignalData::to($askFrame->data->data, null)),
+                    HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                    HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                );
+                MaintenanceActionWireProof::answer($case, $acceptKey);
+            },
+            'refused' => static function (WireContractCase $case) use ($router, $acceptKey, $action): void {
+                $router->dispatchAction(
+                    new WebSocketActionSignalDTO(
+                        $acceptKey,
+                        $action,
+                        ['title' => '', 'description' => null],
+                        MaintenanceActionWireProof::REQUEST_ID,
+                    ),
+                    SignalSource::WEBSOCKET,
+                );
+                $askFrame = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($askFrame);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                self::assertInstanceOf(AgentSignalData::class, $askFrame->data);
+                self::assertInstanceOf(ContactsBlockAddSignalData::class, $askFrame->data->data);
+
+                try {
+                    ObjectContactBlock::assertValidTitle($askFrame->data->data->title);
+                    self::fail('Empty title must raise ValidationException.');
+                } catch (ValidationException $failure) {
+                    $refusal = ActionRefusal::fromThrowable($failure);
+                }
+
+                $router->dispatchAgentSignal(
+                    new AgentSignalData(HandoverAnswerSignalData::to($askFrame->data->data, $refusal)),
+                    HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                    HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                );
+                MaintenanceActionWireProof::answer($case, $acceptKey);
             },
         ]);
     }

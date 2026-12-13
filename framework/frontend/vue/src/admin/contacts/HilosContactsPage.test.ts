@@ -1,25 +1,28 @@
-import { enableAutoUnmount, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import {
   CONTACT_BLOCKS_SLOT,
   CONTACTS_SLOT,
   HILOS_ADMIN_CONTACT_BLOCKS_LIST,
   HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY,
   HILOS_ADMIN_CONTACTS_LIST,
+  HILOS_CONTACTS_BLOCK_ADD_ACTION,
 } from '@hilos/core/admin/contacts'
 import {
+  ActionLifecycle,
   bindAdminAccess,
   createAppPageRouter,
   createSignal,
   HILOS_VIEW_MODE_COPY,
+  HILOS_VIEW_MODE_STRIP_TEXT_ID,
+  HilosConnection,
   HilosPages,
+  hilosToasts,
   ingest,
   pageIdentity,
-  PROTECTED_MODE_INACTIVE,
-  RT_STALENESS_FRESH,
   ScopeManager,
-  type HilosConnection,
   type HilosRouter,
   type PageRouteMatch,
+  type WebSocketLike,
 } from '@hilos/core/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { h, markRaw, nextTick } from 'vue'
@@ -36,6 +39,7 @@ enableAutoUnmount(afterEach)
 const releases: Array<() => void> = []
 afterEach(() => {
   for (const release of releases.splice(0)) release()
+  hilosToasts.clear()
 })
 
 interface BlockRow {
@@ -162,30 +166,56 @@ function harness(options: { viewer?: boolean; withLayout?: boolean } = {}) {
     })
   }
 
-  const connection = {
-    state: 'connected',
-    protectedMode: PROTECTED_MODE_INACTIVE,
-    rtStaleness: RT_STALENESS_FRESH,
-    reconnectDragging: false,
-    on: () => () => {},
-  } as unknown as HilosConnection
+  const listeners = new Map<string, (event: { data?: unknown }) => void>()
+  const sent: Array<Record<string, unknown>> = []
+  const socket: WebSocketLike = {
+    send: (text) => sent.push(JSON.parse(String(text))),
+    close: () => {},
+    addEventListener: (name, listener) => listeners.set(name, listener),
+  }
+  const connection = new HilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  connection.connect()
+  listeners.get('open')?.({})
+  releases.push(() => connection.close())
+  const actions = new ActionLifecycle(connection)
+
+  const replyBlockAdd = (
+    requestId = String(sent.at(-1)?.requestId),
+    message = 'Contact block added.',
+  ): void => {
+    listeners.get('message')?.({
+      data: JSON.stringify({
+        type: 'action_success',
+        requestId,
+        outcome: 'success',
+        data: {
+          action: HILOS_CONTACTS_BLOCK_ADD_ACTION,
+          message,
+        },
+      }),
+    })
+  }
 
   const view = options.withLayout
     ? mount(HilosLayout, {
         props: { connection: markRaw(connection) },
         slots: {
-          default: () => h(HilosContactsPage, { context: markRaw({ scopes }) }),
+          default: () =>
+            h(HilosContactsPage, { context: markRaw({ scopes, actions }) }),
         },
         attachTo: document.body,
         global: { provide: { [hilosRouterKey as symbol]: navigation } },
       })
     : mount(HilosContactsPage, {
-        props: { context: { scopes } },
+        props: { context: { scopes, actions } },
         attachTo: document.body,
         global: { provide: { [hilosRouterKey as symbol]: navigation } },
       })
 
-  return { scopes, scope, view, answer }
+  return { scopes, scope, sent, view, answer, replyBlockAdd }
 }
 
 describe('HilosContactsPage (admin)', () => {
@@ -242,14 +272,30 @@ describe('HilosContactsPage (admin)', () => {
       'No intro line set.',
     )
 
+    expect(
+      view
+        .get('[data-id="contacts-admin-content"]')
+        .findAll('h2')
+        .map((heading) => heading.text()),
+    ).toEqual(['Intro line', 'Blocks'])
+
+    const addButton = view.get('[data-id="contacts-admin-block-add-open"]')
+    expect(addButton.text().trim()).toBe('Add block')
+    expect((addButton.element as HTMLButtonElement).disabled).toBe(false)
+    expect(addButton.get('i').attributes('aria-hidden')).toBe('true')
+
     expect(view.get('[data-id="contacts-admin-empty"]').text()).toBe(
       'No contact blocks yet.',
     )
-    expect(view.findAll('[data-id^="contacts-admin-block-"]')).toHaveLength(0)
-    expect(view.findAll('button')).toHaveLength(0)
+    expect(
+      view.findAll('section[data-id^="contacts-admin-block-"]'),
+    ).toHaveLength(0)
+    expect(
+      view.findAll('button').map((button) => button.attributes('data-id')),
+    ).toEqual(['contacts-admin-block-add-open'])
   })
 
-  it('renders intro line, ordered blocks with and without description, empty blocks, and visible/hidden contacts with accessible markup and no actions', async () => {
+  it('renders intro line, Blocks heading with Add block button, ordered blocks, empty blocks, and visible/hidden contacts with accessible markup', async () => {
     const { view, answer } = harness()
     answer({
       introLine: 'Questions or ideas — reach out directly.',
@@ -353,6 +399,15 @@ describe('HilosContactsPage (admin)', () => {
       false,
     )
     expect(view.find('[data-id="contacts-admin-empty"]').exists()).toBe(false)
+    expect(
+      view
+        .get('[data-id="contacts-admin-content"]')
+        .findAll('h2')
+        .map((heading) => heading.text()),
+    ).toEqual(['Intro line', 'Blocks'])
+    const addButton = view.get('[data-id="contacts-admin-block-add-open"]')
+    expect(addButton.text().trim()).toBe('Add block')
+    expect((addButton.element as HTMLButtonElement).disabled).toBe(false)
 
     // Blocks ordered by (position, id): 1 (pos 1, id 1), 2 (pos 1, id 2), 4 (pos 2), 3 (pos 3).
     const blocks = view.findAll('section[data-id^="contacts-admin-block-"]')
@@ -362,7 +417,7 @@ describe('HilosContactsPage (admin)', () => {
       'contacts-admin-block-4',
       'contacts-admin-block-3',
     ])
-    expect(blocks.map((block) => block.get('h2').text())).toEqual([
+    expect(blocks.map((block) => block.get('h3').text())).toEqual([
       'General',
       'Project',
       'Hidden-only block',
@@ -455,10 +510,11 @@ describe('HilosContactsPage (admin)', () => {
       expect(icon.attributes('aria-hidden')).toBe('true')
     }
 
-    // Read-only view exposes no action controls or form fields.
-    expect(view.findAll('button, form, input, select, textarea')).toHaveLength(
-      0,
-    )
+    // Only the Add block opener stands on the page while its modal is closed.
+    expect(
+      view.findAll('button').map((button) => button.attributes('data-id')),
+    ).toEqual(['contacts-admin-block-add-open'])
+    expect(view.findAll('form, input, select, textarea')).toHaveLength(0)
     expect(view.find('[data-id="hilos-hidden"]').exists()).toBe(false)
   })
 
@@ -534,7 +590,7 @@ describe('HilosContactsPage (admin)', () => {
     )
     expect(
       view
-        .findAll('section[data-id^="contacts-admin-block-"] h2')
+        .findAll('section[data-id^="contacts-admin-block-"] h3')
         .map((heading) => heading.text()),
     ).toEqual(['Promoted', 'General', 'Third'])
     expect(view.get('[data-id="contacts-admin-block-2"] p').text()).toBe(
@@ -641,7 +697,7 @@ describe('HilosContactsPage (admin)', () => {
     )
     expect(
       adminPage
-        .findAll('section[data-id^="contacts-admin-block-"] h2')
+        .findAll('section[data-id^="contacts-admin-block-"] h3')
         .map((heading) => heading.text()),
     ).toEqual(['General', 'Empty block'])
     expect(
@@ -651,6 +707,104 @@ describe('HilosContactsPage (admin)', () => {
         .text(),
     ).toBe('Hidden')
     expect(adminPage.find('[data-id="hilos-hidden"]').exists()).toBe(false)
-    expect(adminPage.findAll('button')).toHaveLength(0)
+
+    const addButton = adminPage.get('[data-id="contacts-admin-block-add-open"]')
+    expect(
+      adminPage.findAll('button').map((button) => button.attributes('data-id')),
+    ).toEqual(['contacts-admin-block-add-open'])
+    expect((addButton.element as HTMLButtonElement).disabled).toBe(false)
+    await addButton.trigger('click')
+    await flushPromises()
+    await nextTick()
+    const saveButton = document.querySelector<HTMLButtonElement>(
+      '[data-id="contacts-admin-block-add-submit"]',
+    )
+    expect(saveButton).not.toBeNull()
+    expect(saveButton?.disabled).toBe(true)
+    expect(saveButton?.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+  })
+
+  it('opens Add block from the page and renders the new block live on action_success', async () => {
+    const { view, scope, sent, answer, replyBlockAdd } = harness()
+    answer({ introLine: '', blocks: [], contacts: [] })
+    await nextTick()
+
+    expect(view.get('[data-id="contacts-admin-empty"]').text()).toBe(
+      'No contact blocks yet.',
+    )
+
+    await view.get('[data-id="contacts-admin-block-add-open"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const titleInput = document.querySelector<HTMLInputElement>(
+      '[data-id="contacts-admin-block-add-title"]',
+    )
+    const descriptionInput = document.querySelector<HTMLInputElement>(
+      '[data-id="contacts-admin-block-add-description"]',
+    )
+    const saveButton = document.querySelector<HTMLButtonElement>(
+      '[data-id="contacts-admin-block-add-submit"]',
+    )
+    expect(titleInput).not.toBeNull()
+    expect(descriptionInput).not.toBeNull()
+    expect(saveButton).not.toBeNull()
+
+    titleInput!.value = 'Press'
+    titleInput!.dispatchEvent(new Event('input', { bubbles: true }))
+    descriptionInput!.value = 'Media inquiries.'
+    descriptionInput!.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+
+    saveButton!.click()
+    expect(sent).toEqual([
+      {
+        type: 'action',
+        action: 'hilos_contacts_block_add',
+        data: {
+          title: 'Press',
+          description: 'Media inquiries.',
+        },
+        requestId: expect.any(String),
+      },
+    ])
+
+    replyBlockAdd()
+    ingest(scope, {
+      lists: {
+        [HILOS_ADMIN_CONTACT_BLOCKS_LIST]: {
+          items: [
+            {
+              itemKey: 7,
+              slots: {
+                [CONTACT_BLOCKS_SLOT]: blockRow({
+                  id: 7,
+                  title: 'Press',
+                  description: 'Media inquiries.',
+                  position: 1,
+                }),
+              },
+            },
+          ],
+        },
+      },
+    })
+    await flushPromises()
+    await nextTick()
+
+    expect(
+      document.querySelector('[data-id="contacts-admin-block-add"]'),
+    ).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ severity, message }) => [severity, message]),
+    ).toEqual([['success', 'Contact block added.']])
+    expect(view.find('[data-id="contacts-admin-empty"]').exists()).toBe(false)
+    const created = view.get('[data-id="contacts-admin-block-7"]')
+    expect(created.get('h3').text()).toBe('Press')
+    expect(created.get('p').text()).toBe('Media inquiries.')
   })
 })

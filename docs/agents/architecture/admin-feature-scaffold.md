@@ -937,10 +937,11 @@ For the section's rules, read [service-keys.md](service-keys.md).
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
 full rules live in [contacts.md](contacts.md). Steps 1 to 4 and both Vue
-mounts of step 5 are in the code (`ContactsFeature::requirements()->requiredPages`
-enforces `AbstractHilosPublicContactsPage::class` and
-`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the nine admin actions
-and the React and Angular mounts of step 5 stay with their marked leaves.
+mounts of step 5 (including `Add block`) are in the code
+(`ContactsFeature::requirements()->requiredPages` enforces
+`AbstractHilosPublicContactsPage::class` and `AbstractHilosContactsPage::class`
+in `Hilos::PAGES`); the remaining eight admin actions and the React and Angular
+mounts of step 5 stay with their marked leaves.
 Activate it in five steps:
 
 1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
@@ -978,9 +979,9 @@ Activate it in five steps:
    `/hilos/contacts` (`HilosContactsPage` from `@hilos/vue/admin/contacts` over
    `@hilos/core/admin/contacts` under `HilosPages.CONTACTS`, mounted outside
    `hilosAdminViews()` via a lazy project wrapper passing
-   `:context="{ scopes }"`, already mounted in `chat`, `binance-btc-tracker`,
-   `pmd` and `roblox-game-server`) with its actions
-   (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
+   `:context="{ scopes, actions }"`, already mounted in `chat`,
+   `binance-btc-tracker`, `pmd` and `roblox-game-server` with `Add block` live)
+   and its remaining actions (not in the code yet — HIL-2493)
    (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
    (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
    (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)

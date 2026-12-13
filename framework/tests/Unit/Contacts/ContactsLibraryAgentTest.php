@@ -6,7 +6,9 @@ namespace Hilos\Tests\Unit\Contacts;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
+use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
@@ -54,9 +56,12 @@ final class ContactsLibraryAgentTest extends TestCase
         self::assertSame([], ContactsLibraryAgent::READS_RT);
     }
 
-    public function testAgentExposesNoDirectSignalsOrClientActions(): void
+    public function testAgentDeclaresBlockAddSignalAndNoDirectClientActions(): void
     {
-        self::assertSame([], ContactsLibraryAgent::AGENT_SIGNALS);
+        self::assertSame(
+            [HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class],
+            ContactsLibraryAgent::AGENT_SIGNALS,
+        );
         self::assertSame([], ContactsLibraryAgent::AGENT_ACTIONS);
         self::assertSame([], ContactsLibraryAgent::AUTH_ACTIONS);
     }

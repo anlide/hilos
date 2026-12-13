@@ -13,3 +13,10 @@ export {
   type HilosAdminContactBlock,
   type HilosAdminContactsState,
 } from './hilosContactsAdmin.js'
+
+export {
+  HILOS_CONTACTS_BLOCK_ADD_ACTION,
+  HILOS_CONTACTS_BLOCK_ADD_COPY,
+  createHilosContactsBlockAdd,
+  type HilosContactsBlockAdd,
+} from './hilosContactsBlockAdd.js'

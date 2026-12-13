@@ -32,6 +32,7 @@ import * as letterFrame from '../../src/admin/communications/hilosCommunications
 import * as letterFrameEdit from '../../src/admin/communications/hilosCommunicationsChannelFrameEdit.js'
 import * as contacts from '../../src/admin/contacts/index.js'
 import * as contactsAdmin from '../../src/admin/contacts/hilosContactsAdmin.js'
+import * as contactsBlockAdd from '../../src/admin/contacts/hilosContactsBlockAdd.js'
 import * as daemon from '../../src/admin/daemon/index.js'
 import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
@@ -574,6 +575,11 @@ const contactsAdminValues = [
   'createHilosContactsAdmin',
   'groupAdminContacts',
 ]
+const contactsBlockAddValues = [
+  'HILOS_CONTACTS_BLOCK_ADD_ACTION',
+  'HILOS_CONTACTS_BLOCK_ADD_COPY',
+  'createHilosContactsBlockAdd',
+]
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
   'HILOS_STATUS_ACTION_COPY',
@@ -1091,18 +1097,24 @@ describe('core public entries', () => {
 
   it('exports admin Contacts selectors and constants only from the lazy Contacts section', () => {
     expect(Object.keys(contacts).sort()).toEqual(
-      [...contactsAdminValues].sort(),
+      [...contactsAdminValues, ...contactsBlockAddValues].sort(),
     )
-    for (const name of contactsAdminValues) {
-      expect(base, name).not.toHaveProperty(name)
-      expect((contacts as Record<string, unknown>)[name], name).toBe(
-        (contactsAdmin as Record<string, unknown>)[name],
-      )
+    for (const [names, owner] of [
+      [contactsAdminValues, contactsAdmin],
+      [contactsBlockAddValues, contactsBlockAdd],
+    ] as const) {
+      for (const name of names) {
+        expect(base, name).not.toHaveProperty(name)
+        expect((contacts as Record<string, unknown>)[name], name).toBe(
+          (owner as Record<string, unknown>)[name],
+        )
+      }
     }
     expectTypeOf<contacts.HilosContactsAdminContext>().toEqualTypeOf<contactsAdmin.HilosContactsAdminContext>()
     expectTypeOf<contacts.HilosAdminContactItem>().toEqualTypeOf<contactsAdmin.HilosAdminContactItem>()
     expectTypeOf<contacts.HilosAdminContactBlock>().toEqualTypeOf<contactsAdmin.HilosAdminContactBlock>()
     expectTypeOf<contacts.HilosAdminContactsState>().toEqualTypeOf<contactsAdmin.HilosAdminContactsState>()
+    expectTypeOf<contacts.HilosContactsBlockAdd>().toEqualTypeOf<contactsBlockAdd.HilosContactsBlockAdd>()
   })
 
   it('removes retired Analytics overview copy from base and section entries', () => {

@@ -8,12 +8,14 @@ use Closure;
 use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\ContactType;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -64,6 +66,7 @@ use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Hilos;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime;
@@ -359,13 +362,23 @@ final class HilosContactsPageIntegrationTest extends FrameworkIntegrationTestCas
         PageAccessGate::assert(AdminContactsPageIntegrationPage::class, self::VIEWER_MEMBER);
     }
 
-    public function testPageDeclaresNoWriteOrReadingActions(): void
+    public function testPageDeclaresBlockAddActionAndWriteDoneSignalWithoutReadingActions(): void
     {
-        self::assertSame([], AbstractHilosContactsPage::ACTIONS);
+        $expectedActions = [
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
+        ];
+        $expectedSignals = [
+            SignalTypeConstants::AGENT_SIGNAL => [
+                HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE => HandoverAnswerSignalData::class,
+            ],
+        ];
+
+        self::assertSame($expectedActions, AbstractHilosContactsPage::ACTIONS);
         self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
-        self::assertSame([], AdminContactsPageIntegrationPage::ACTIONS);
+        self::assertSame($expectedSignals, AbstractHilosContactsPage::SIGNALS);
+        self::assertSame($expectedActions, AdminContactsPageIntegrationPage::ACTIONS);
         self::assertSame([], AdminContactsPageIntegrationPage::READING_ACTIONS);
-        self::assertSame([], AdminContactsPageIntegrationPage::SIGNALS);
+        self::assertSame($expectedSignals, AdminContactsPageIntegrationPage::SIGNALS);
     }
 
     public function testLiveBlockAndContactMutationsDeliverDeltasToAdminAndViewerWithoutMasking(): void

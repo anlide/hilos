@@ -38,13 +38,14 @@ declared in `ContactsFeature::requirements()->requiredPages`
   (`hilosContactBlocks`) and `HilosAdminContactsBrowserList`
   (`hilosAdminContacts`).
 
-Edit text and membership through modal dialogs only: adding, editing and
-deleting blocks (not in the code yet — HIL-2492)
-(not in the code yet — HIL-2493) (not in the code yet — HIL-2494), adding,
-editing and deleting contacts (not in the code yet — HIL-2495)
-(not in the code yet — HIL-2496) (not in the code yet — HIL-2497), and editing
-the intro line (not in the code yet — HIL-2500). Reorder blocks and contacts
-with inline `↑` and `↓` row buttons without a modal and without drag-and-drop
+Edit text and membership through modal dialogs only: adding blocks
+(`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`), editing and
+deleting blocks (not in the code yet — HIL-2493)
+(not in the code yet — HIL-2494), adding, editing and deleting contacts
+(not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
+(not in the code yet — HIL-2497), and editing the intro line
+(not in the code yet — HIL-2500). Reorder blocks and contacts with inline `↑`
+and `↓` row buttons without a modal and without drag-and-drop
 (not in the code yet — HIL-2498). Hide or show a contact with an inline row
 toggle without a modal (not in the code yet — HIL-2499). Contacts carries
 neither a feedback form nor multilingual labels.
@@ -55,10 +56,10 @@ neither a feedback form nor multilingual labels.
   required non-empty single-line heading (`title`, up to 255 characters; an
   empty value after trimming is refused with `ValidationException`), an optional
   single-line text line (`description`, nullable, up to 500 characters), and its
-  display position on the page (`position`, `>= 1`). Block creation and block
-  editing enforce the non-empty heading rule and display the server's refusal
-  words inside the open dialog
-  (not in the code yet — HIL-2492) (not in the code yet — HIL-2493).
+  display position on the page (`position`, `>= 1`). Block creation
+  (`HilosContactsBlockAdd.vue`) enforces the non-empty heading rule and
+  displays the server's refusal words inside the open dialog, and block editing
+  follows the same rule (not in the code yet — HIL-2493).
 - **Contact:** Stored in `hilos_contact` (`Contact`), keeping a contact type
   from `Hilos\Contacts\ContactType` (`type`), an optional single-line label
   (`label`, nullable, up to 255 characters), the normalized contact value
@@ -133,12 +134,15 @@ and [truth-source.md](truth-source.md).
 
 The `/hilos/contacts` page (`AbstractHilosContactsPage extends AbstractHilosPage`,
 `PageAccessLevel::ADMIN`) keeps browser action names on the page, checks
-permissions, and forwards block
-and contact mutations to the Contacts library — and intro-line writes to
-`SettingsLibraryAgent` — through gatekeeper handover
+permissions, and forwards block and contact mutations to the Contacts library —
+and intro-line writes to `SettingsLibraryAgent` — through gatekeeper handover
 ([The Lock Does Not Travel With The Name](entity-libraries.md#the-lock-does-not-travel-with-the-name-hil-771)),
-answering the client only after the owning library confirms: block add, edit
-and delete (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
+answering the client only after the owning library confirms: block add
+(`hilos_contacts_block_add` / `HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD`,
+`HilosContactsBlockAddActionDTO` → `contacts_block_add` /
+`HilosSignalConstants::CONTACTS_BLOCK_ADD`, `ContactsBlockAddSignalData` →
+`hilos_contacts_write_done` / `HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE`),
+block edit and delete (not in the code yet — HIL-2493)
 (not in the code yet — HIL-2494), contact add, edit and delete
 (not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
 (not in the code yet — HIL-2497), inline ordering and visibility toggles
@@ -207,8 +211,10 @@ blocks exist, render an explicit empty-section state saying there are no blocks.
 
 The section provides nine actions:
 
-1. **Add block:** Modal taking the required heading and optional text line;
-   places the new block last (not in the code yet — HIL-2492).
+1. **Add block:** Modal (`HilosContactsBlockAdd.vue` over
+   `createHilosContactsBlockAdd` and `HILOS_CONTACTS_BLOCK_ADD_ACTION` /
+   `hilos_contacts_block_add`) taking the required heading and optional text
+   line; places the new block last.
 2. **Edit block:** Modal editing the block with three-way `rowEditSession`
    merge (not in the code yet — HIL-2493).
 3. **Delete block:** `ContactBlockActions::delete()` removes all contacts in
@@ -238,8 +244,8 @@ Hold up the [admin view mode](admin-view-mode.md): because every field is
 non-personal, a viewer in `/hilos/contacts` sees the intro line, every block
 and every contact (including hidden ones), while view-mode controls block
 browser submission and the server `ADMIN` gate refuses every mutation before
-forwarding it to the owner: block mutations
-(not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
+forwarding it to the owner: block creation (`hilos_contacts_block_add`), block
+edit and delete (not in the code yet — HIL-2493)
 (not in the code yet — HIL-2494), contact mutations
 (not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
 (not in the code yet — HIL-2497), inline ordering and visibility toggles
@@ -270,13 +276,13 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   `pmd`, `roblox-game-server`), listing Contacts in `HILOS_UNBUILT_PAGES` for
   React and Angular (`HILOS_UNBUILT_PAGES[HilosPages.CONTACTS] = ['react', 'angular']`
   and `HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS] = ['react', 'angular']`):
-  both `/contacts` and read-only `/hilos/contacts` are live, while the nine
-  admin actions
-  (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
-  (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
-  (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
-  (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
-  (not in the code yet — HIL-2500).
+  both `/contacts` and `/hilos/contacts` with its `Add block` modal
+  (`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`) are live,
+  while the remaining eight admin actions stay ahead of the code
+  (not in the code yet — HIL-2493) (not in the code yet — HIL-2494)
+  (not in the code yet — HIL-2495) (not in the code yet — HIL-2496)
+  (not in the code yet — HIL-2497) (not in the code yet — HIL-2498)
+  (not in the code yet — HIL-2499) (not in the code yet — HIL-2500).
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,
   `ecommerce-shop`, `file-gallery-manager`), removing React from
   `HILOS_UNBUILT_PAGES` (not in the code yet — HIL-2501)

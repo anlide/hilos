@@ -3722,6 +3722,15 @@ final class HilosSignalConstants
     /** Browser metadata for the public Contacts page. */
     public const string SUBSCRIPTION_PAGE_HILOS_PUBLIC_CONTACTS = 'subscription_page_hilos_public_contacts';
 
+    /** Browser → Contacts admin page: add a contact block. */
+    public const string HILOS_CONTACTS_BLOCK_ADD = 'hilos_contacts_block_add';
+
+    /** Contacts gatekeeper → Contacts library: create a contact block and report its outcome. */
+    public const string CONTACTS_BLOCK_ADD = 'contacts_block_add';
+
+    /** Contacts library → Contacts admin page: outcome of a handed-over write. */
+    public const string HILOS_CONTACTS_WRITE_DONE = 'hilos_contacts_write_done';
+
     /** Writes one of the legal section settings. */
     public const string LEGAL_SETTING_SET = 'legal_setting_set';
 

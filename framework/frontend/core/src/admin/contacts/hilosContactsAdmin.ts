@@ -2,6 +2,7 @@
 // `hilosAdminContacts` page lists alongside `introLine` page data from the active
 // page scope, groups every contact into its owning block, keeps empty blocks and
 // hidden contacts, and orders both blocks and contacts by `(position, id)`.
+import { type ActionLifecycle } from '../../connection/actionLifecycle.js'
 import { HilosPages } from '../../routing/hilosPages.js'
 import { type EntityRef } from '../../state/EntityStore.js'
 import {
@@ -50,10 +51,12 @@ const AdminContactBlockRowKey = {
   position: 'position',
 } as const
 
-/** Context binding the active page scopes to the admin Contacts state reader. */
+/** Context binding the active page scopes and action lifecycle to the admin Contacts section. */
 export interface HilosContactsAdminContext {
   /** Application scope manager holding the active page scope and entities. */
   readonly scopes: ScopeManager
+  /** Application action lifecycle used for tracked admin Contacts mutations. */
+  readonly actions: ActionLifecycle
 }
 
 /** One contact row ready for the admin /hilos/contacts view, visible or hidden. */

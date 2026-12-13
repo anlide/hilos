@@ -169,10 +169,12 @@ const typeSource = `
   const integrationsContext: Same<IntegrationsProps['context'], HilosIntegrationsOverviewContext> = true
   const secretsContext: Same<SecretsProps['context'], HilosIntegrationsServiceKeysContext> = true
   const adminContactsContext: Same<AdminContactsProps['context'], HilosContactsAdminContext> = true
+  const adminContactsActions: Same<HilosContactsAdminContext['actions'], ActionLifecycle> = true
   declare const integrationsOverview: HilosIntegrationsOverview
   void integrationsContext
   void secretsContext
   void adminContactsContext
+  void adminContactsActions
   void integrationsOverview
   const componentsContext: Same<ComponentsProps['context'], HilosStatusContext> = true
   const moderationContext: Same<ModerationProps['context'], HilosModerationContext> = true
@@ -218,7 +220,12 @@ const typeSource = `
   const missingModerationContext: ModerationProps = {}
   // @ts-expect-error Admin Contacts requires the project's typed context.
   const missingAdminContactsContext: AdminContactsProps = {}
+  const validAdminContacts: AdminContactsProps = { context: { scopes, actions } }
+  // @ts-expect-error Admin Contacts requires the action lifecycle alongside page scopes.
+  const missingAdminContactsActions: AdminContactsProps = { context: { scopes } }
   void missingAdminContactsContext
+  void validAdminContacts
+  void missingAdminContactsActions
   const plain: Props['value'] = 'Full text'
   const hidden: Props['value'] = { _hidden: true }
   // @ts-expect-error The value is a string, never a numeric cell renderer.
