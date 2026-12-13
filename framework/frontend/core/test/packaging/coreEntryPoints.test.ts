@@ -34,6 +34,7 @@ import * as contacts from '../../src/admin/contacts/index.js'
 import * as contactAdd from '../../src/admin/contacts/hilosContactAdd.js'
 import * as contactsAdmin from '../../src/admin/contacts/hilosContactsAdmin.js'
 import * as contactsBlockAdd from '../../src/admin/contacts/hilosContactsBlockAdd.js'
+import * as contactsDelete from '../../src/admin/contacts/hilosContactDelete.js'
 import * as daemon from '../../src/admin/daemon/index.js'
 import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
@@ -587,6 +588,12 @@ const contactsBlockAddValues = [
   'HILOS_CONTACTS_BLOCK_ADD_COPY',
   'createHilosContactsBlockAdd',
 ]
+const contactsDeleteValues = [
+  'HILOS_CONTACTS_CONTACT_DELETE_ACTION',
+  'HILOS_CONTACT_DELETE_COPY',
+  'createHilosContactDelete',
+]
+const contactsDeleteTypes = ['HilosContactDeleteTarget', 'HilosContactDelete']
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
   'HILOS_STATUS_ACTION_COPY',
@@ -1108,11 +1115,14 @@ describe('core public entries', () => {
         ...contactsAdminValues,
         ...contactsAddValues,
         ...contactsBlockAddValues,
+        ...contactsDeleteValues,
       ].sort(),
     )
     for (const [names, owner] of [
       [contactsAdminValues, contactsAdmin],
+      [contactsAddValues, contactAdd],
       [contactsBlockAddValues, contactsBlockAdd],
+      [contactsDeleteValues, contactsDelete],
     ] as const) {
       for (const name of names) {
         expect(base, name).not.toHaveProperty(name)
@@ -1120,12 +1130,6 @@ describe('core public entries', () => {
           (owner as Record<string, unknown>)[name],
         )
       }
-    }
-    for (const name of contactsAddValues) {
-      expect(base, name).not.toHaveProperty(name)
-      expect((contacts as Record<string, unknown>)[name], name).toBe(
-        (contactAdd as Record<string, unknown>)[name],
-      )
     }
     expectTypeOf<contacts.HilosContactsAdminContext>().toEqualTypeOf<contactsAdmin.HilosContactsAdminContext>()
     expectTypeOf<contacts.HilosContactTypeOption>().toEqualTypeOf<contactsAdmin.HilosContactTypeOption>()
@@ -1135,6 +1139,8 @@ describe('core public entries', () => {
     expectTypeOf<contacts.HilosContactAddDraft>().toEqualTypeOf<contactAdd.HilosContactAddDraft>()
     expectTypeOf<contacts.HilosContactAdd>().toEqualTypeOf<contactAdd.HilosContactAdd>()
     expectTypeOf<contacts.HilosContactsBlockAdd>().toEqualTypeOf<contactsBlockAdd.HilosContactsBlockAdd>()
+    expectTypeOf<contacts.HilosContactDeleteTarget>().toEqualTypeOf<contactsDelete.HilosContactDeleteTarget>()
+    expectTypeOf<contacts.HilosContactDelete>().toEqualTypeOf<contactsDelete.HilosContactDelete>()
   })
 
   it('removes retired Analytics overview copy from base and section entries', () => {
@@ -1980,6 +1986,13 @@ describe('core public entries', () => {
       ...adminModerationRuleDeleteValues,
       ...adminModerationRuleDeleteTypes,
     ]
+    const contactsDeleteExports = exportsOf(
+      'admin/contacts/hilosContactDelete.ts',
+    )
+    const contactsDeleteNames = [
+      ...contactsDeleteValues,
+      ...contactsDeleteTypes,
+    ]
     const ruleEditExports = exportsOf(
       'admin/moderation/hilosModerationRuleEdit.ts',
     )
@@ -2305,6 +2318,14 @@ describe('core public entries', () => {
         ) {
           expect(baseExports.has(name), name).toBe(false)
           expect(symbol, `${entry}:${name}`).toBe(daemonClockExports.get(name))
+        } else if (
+          entry === 'admin/contacts/index.ts' &&
+          contactsDeleteNames.includes(name)
+        ) {
+          expect(baseExports.has(name), name).toBe(false)
+          expect(symbol, `${entry}:${name}`).toBe(
+            contactsDeleteExports.get(name),
+          )
         }
       }
     }

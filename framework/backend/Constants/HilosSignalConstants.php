@@ -2793,6 +2793,12 @@ final class HilosSignalConstants
     /** Rules library → Rules page: outcome of the handed-over write. */
     public const string HILOS_MODERATION_RULE_WRITE_DONE = 'hilos_moderation_rule_write_done';
 
+    /** Remove a contact through the ADMIN Contacts page. */
+    public const string HILOS_CONTACTS_CONTACT_DELETE = 'hilos_contacts_contact_delete';
+
+    /** Internal contact deletion for the single contacts writer. */
+    public const string CONTACTS_CONTACT_DELETE = 'contacts_contact_delete';
+
     /** Users library → sessions library: refresh every open session of this person. */
     public const string HILOS_USER_SESSIONS_RESTATE = 'hilos_user_sessions_restate';
 

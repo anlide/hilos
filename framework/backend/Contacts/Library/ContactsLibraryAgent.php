@@ -10,6 +10,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
+use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
@@ -23,6 +24,7 @@ use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Hilos\AbstractHilosAgent;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
@@ -63,6 +65,7 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
     public const array AGENT_SIGNALS = [
         HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
         HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
+        HilosSignalConstants::CONTACTS_CONTACT_DELETE => ContactsContactDeleteSignalData::class,
     ];
 
     public const array AGENT_ACTIONS = [];
@@ -123,6 +126,15 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
                     throw new InvalidAgentSignalPayloadException($name, ContactsContactAddSignalData::class, $ask);
                 }
                 $this->handleContactAdd($ask);
+
+                break;
+
+            case HilosSignalConstants::CONTACTS_CONTACT_DELETE:
+                $delete = $data->data;
+                if (!$delete instanceof ContactsContactDeleteSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ContactsContactDeleteSignalData::class, $delete);
+                }
+                $this->handleContactDelete($delete);
 
                 break;
 
@@ -308,6 +320,31 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
         }
         if ($refusal?->isInternal()) {
             $this->logAgentError('Adding a contact failed: ' . $refusal->errorDetail);
+        }
+
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+    }
+
+    /**
+     * @param ContactsContactDeleteSignalData $ask Target contact id and gatekeeper correlation
+     * @throws InvalidArgumentException When the handover answer cannot be queued
+     */
+    private function handleContactDelete(ContactsContactDeleteSignalData $ask): void
+    {
+        $refusal = null;
+        try {
+            $contact = Hilos::$db->contacts[$ask->id] ?? null;
+            if ($contact === null) {
+                throw new ValidationException('This contact no longer exists.');
+            }
+            $contact->actions->delete();
+        } catch (WiringRefusal $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        } catch (Throwable $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        }
+        if ($refusal?->isInternal()) {
+            $this->logAgentError('Deleting a contact failed: ' . $refusal->errorDetail);
         }
 
         $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));

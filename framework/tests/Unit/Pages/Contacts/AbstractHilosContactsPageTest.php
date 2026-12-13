@@ -8,11 +8,14 @@ use Hilos\AdminViewMode\WireField;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\ContactType;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
+use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Action\ActionRefusal;
@@ -29,9 +32,12 @@ use Hilos\Core\Browser\Config\BrowserListFieldKey;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\Exception\PageNotFoundException;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAccessLevel;
@@ -43,6 +49,7 @@ use Hilos\Core\Page\SignalRouteConfig;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\DTO\UnknownActionPayloadDTO;
 use Hilos\Core\Router\Exception\InvalidActionPayloadException;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalRouter;
@@ -79,6 +86,7 @@ use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
 use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
@@ -147,6 +155,7 @@ final class AbstractHilosContactsPageTest extends TestCase
         self::assertSame([
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
         ], AbstractHilosContactsPage::ACTIONS);
         self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
         self::assertSame([
@@ -317,6 +326,201 @@ final class AbstractHilosContactsPageTest extends TestCase
                 );
 
                 $case->assertSent(WireContractServer::frame($this->subscribeFrame('viewer-populated')));
+            },
+        ]);
+    }
+
+    public function testContactDeleteActionDtoAndSignalDtoContracts(): void
+    {
+        self::assertSame([], HilosContactsContactDeleteActionDTO::SECRET_FIELDS);
+
+        $direct = HilosContactsContactDeleteActionDTO::fromArray([HilosContactsContactDeleteActionDTO::id => 7]);
+        self::assertSame(7, $direct->id);
+        self::assertSame(HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE, $direct->getAction());
+        self::assertSame([HilosContactsContactDeleteActionDTO::id => 7], $direct->toArray());
+
+        $wrapped = HilosContactsContactDeleteActionDTO::fromArray([
+            SignalPayloadConstants::FIELD_DATA => [HilosContactsContactDeleteActionDTO::id => 9],
+        ]);
+        self::assertSame(9, $wrapped->id);
+
+        foreach ([0, -1] as $invalidId) {
+            try {
+                new HilosContactsContactDeleteActionDTO($invalidId);
+                self::fail('Non-positive contact id must be refused.');
+            } catch (InvalidFormatException $failure) {
+                self::assertSame('Contact id must be a positive integer.', $failure->getMessage());
+            }
+        }
+
+        try {
+            HilosContactsContactDeleteActionDTO::fromArray([HilosContactsContactDeleteActionDTO::id => '7']);
+            self::fail('Non-integer contact id must be refused.');
+        } catch (InvalidFormatException) {
+            self::assertTrue(true);
+        }
+
+        $ask = new ContactsContactDeleteSignalData(
+            id: 7,
+            replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            acceptKey: 'ak-contacts-unit',
+            requestId: 'req-1',
+            action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+            successMessage: 'Contact deleted.',
+        );
+        self::assertSame($ask->toArray(), ContactsContactDeleteSignalData::fromArray($ask->toArray())->toArray());
+    }
+
+    public function testContactDeleteHandoverForwardsAnswersAndRefusesInvalidDispatches(): void
+    {
+        $this->mountInMemoryEnvironment(blocks: [], contacts: [], introLine: null, viewer: false);
+        $page = $this->createPage();
+
+        $page->beginActionDispatch('req-delete');
+        try {
+            $reply = $page->onAction(
+                'ak-admin',
+                HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+                new HilosContactsContactDeleteActionDTO(12),
+            );
+            self::assertNull($reply);
+            self::assertTrue($page->actionReplyDeferred());
+        } finally {
+            $page->endActionDispatch();
+        }
+
+        $forwarded = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($forwarded);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame(HilosSignalConstants::CONTACTS_CONTACT_DELETE, $forwarded->signalName->getName());
+        self::assertInstanceOf(AgentSignalData::class, $forwarded->data);
+        self::assertInstanceOf(ContactsContactDeleteSignalData::class, $forwarded->data->data);
+        $ask = $forwarded->data->data;
+        self::assertSame(12, $ask->id);
+        self::assertSame(HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE, $ask->replySignal);
+        self::assertSame('ak-admin', $ask->acceptKey);
+        self::assertSame('req-delete', $ask->requestId);
+        self::assertSame(HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE, $ask->action);
+        self::assertSame('Contact deleted.', $ask->successMessage);
+
+        $page->onSignalAgent(
+            new AgentSignalData(HandoverAnswerSignalData::to($ask, null)),
+            HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+        );
+        $ack = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($ack);
+        self::assertSame(SignalConstants::ACTION_SUCCESS, $ack->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $ack->data);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $ack->data->data);
+        self::assertSame('req-delete', $ack->data->data->requestId);
+        self::assertSame('Contact deleted.', $ack->data->data->message);
+
+        $untrackedAsk = new ContactsContactDeleteSignalData(
+            id: 12,
+            replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            acceptKey: 'ak-admin',
+            requestId: null,
+            action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+            successMessage: 'Contact deleted.',
+        );
+        $page->onSignalAgent(
+            new AgentSignalData(HandoverAnswerSignalData::to($untrackedAsk, ActionRefusal::said('This contact no longer exists.'))),
+            HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+        );
+        $untrackedError = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($untrackedError);
+        self::assertSame(SignalConstants::ACTION_ERROR, $untrackedError->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $untrackedError->data);
+        self::assertInstanceOf(PageActionErrorSignalData::class, $untrackedError->data->data);
+        self::assertNull($untrackedError->data->data->requestId);
+        self::assertSame('This contact no longer exists.', $untrackedError->data->data->reason);
+
+        try {
+            $page->onAction('ak-admin', 'unknown_contacts_action', new UnknownActionPayloadDTO('unknown_contacts_action', []));
+            self::fail('Unknown action must be refused.');
+        } catch (AgentUnknownActionException) {
+            self::assertTrue(true);
+        }
+
+        try {
+            $page->onAction(
+                'ak-admin',
+                HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+                new UnknownActionPayloadDTO(HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE, []),
+            );
+            self::fail('Wrong action DTO must be refused.');
+        } catch (InvalidActionPayloadException) {
+            self::assertTrue(true);
+        }
+
+        try {
+            $page->onSignalAgent(new AgentSignalData(new SignalData([])), 'sender', 'unknown_contacts_reply');
+            self::fail('Unknown reply signal must be refused.');
+        } catch (AgentUnknownSignalException) {
+            self::assertTrue(true);
+        }
+
+        $this->expectException(InvalidAgentSignalPayloadException::class);
+        $page->onSignalAgent(
+            new AgentSignalData(new SignalData([])),
+            HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+        );
+    }
+
+    public function testContactDeleteWireContractSample(): void
+    {
+        $this->mountInMemoryEnvironment(blocks: [], contacts: [], introLine: null, viewer: false);
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('admin-contacts-wire-agent');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+        $factory = new HilosPageFactory($agent, AdminContactsUnitTestHilos::class);
+        $page = new AdminContactsUnitTestPage($agent);
+
+        WireContract::read('action/hilos_contacts_contact_delete.json')->prove([
+            'request' => static function (WireContractCase $case) use ($factory): void {
+                MaintenanceActionWireProof::request(
+                    $case,
+                    $factory,
+                    'ak-contacts-wire',
+                    HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+                    HilosContactsContactDeleteActionDTO::class,
+                    [HilosContactsContactDeleteActionDTO::id => 1],
+                );
+            },
+            'reply' => static function (WireContractCase $case) use ($page): void {
+                $ask = new ContactsContactDeleteSignalData(
+                    id: 1,
+                    replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                    acceptKey: 'ak-contacts-wire',
+                    requestId: MaintenanceActionWireProof::REQUEST_ID,
+                    action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+                    successMessage: 'Contact deleted.',
+                );
+                $page->onSignalAgent(
+                    new AgentSignalData(HandoverAnswerSignalData::to($ask, null)),
+                    HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                    HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                );
+                MaintenanceActionWireProof::answer($case, 'ak-contacts-wire');
+            },
+            'refused' => static function (WireContractCase $case) use ($page): void {
+                $ask = new ContactsContactDeleteSignalData(
+                    id: 1,
+                    replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                    acceptKey: 'ak-contacts-wire',
+                    requestId: MaintenanceActionWireProof::REQUEST_ID,
+                    action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+                    successMessage: 'Contact deleted.',
+                );
+                $page->onSignalAgent(
+                    new AgentSignalData(HandoverAnswerSignalData::to($ask, ActionRefusal::said('This contact no longer exists.'))),
+                    HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                    HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                );
+                MaintenanceActionWireProof::answer($case, 'ak-contacts-wire');
             },
         ]);
     }
@@ -563,6 +767,15 @@ final class AbstractHilosContactsPageTest extends TestCase
 
         $this->expectException(AgentUnknownSignalException::class);
         $page->onSignalAgent(new AgentSignalData(new SignalData([])), 'writer', 'unknown_contacts_signal');
+    }
+
+    private function createPage(): AdminContactsUnitTestPage
+    {
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('admin-contacts-unit-agent');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+
+        return new AdminContactsUnitTestPage($agent);
     }
 
     /**

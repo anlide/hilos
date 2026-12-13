@@ -937,12 +937,11 @@ For the section's rules, read [service-keys.md](service-keys.md).
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
 full rules live in [contacts.md](contacts.md). Steps 1 to 4 and both Vue
-mounts of step 5 (including `Add block` and `Add contact`) are in the code
-(`ContactsFeature::requirements()->requiredPages` enforces
+mounts of step 5 (including `Add block`, `Add contact`, and contact deletion)
+are in the code (`ContactsFeature::requirements()->requiredPages` enforces
 `AbstractHilosPublicContactsPage::class` and `AbstractHilosContactsPage::class`
-in `Hilos::PAGES`); the remaining seven admin actions and the React and Angular
-mounts of step 5 stay with their marked leaves.
-Activate it in five steps:
+in `Hilos::PAGES`); the remaining six admin actions and the React and Angular
+mounts of step 5 stay with their marked leaves. Activate it in five steps:
 
 1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
    `ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, and run
@@ -980,11 +979,11 @@ Activate it in five steps:
    `@hilos/core/admin/contacts` under `HilosPages.CONTACTS`, mounted outside
    `hilosAdminViews()` via a lazy project wrapper passing
    `:context="{ scopes, actions }"`, already mounted in `chat`,
-   `binance-btc-tracker`, `pmd` and `roblox-game-server` with `Add block` and
-   `Add contact` live) and its remaining actions (not in the code yet — HIL-2493)
-   (not in the code yet — HIL-2494) (not in the code yet — HIL-2496)
-   (not in the code yet — HIL-2497) (not in the code yet — HIL-2498)
-   (not in the code yet — HIL-2499) (not in the code yet — HIL-2500), React
+   `binance-btc-tracker`, `pmd` and `roblox-game-server`, with `Add block`,
+   `Add contact`, and contact deletion live and the remaining six actions
+   (not in the code yet — HIL-2493) (not in the code yet — HIL-2494)
+   (not in the code yet — HIL-2496) (not in the code yet — HIL-2498)
+   (not in the code yet — HIL-2499) (not in the code yet — HIL-2500)), React
    (not in the code yet — HIL-2501) (not in the code yet — HIL-2502), and
    Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 

@@ -10,6 +10,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
+use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
@@ -20,6 +21,7 @@ use Hilos\Core\Agent\Config\AgentCommandConfigKey;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Topology\AgentCommandRouteRegistry;
@@ -66,6 +68,7 @@ final class ContactsLibraryAgentTest extends TestCase
         self::assertSame([
             HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
             HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
+            HilosSignalConstants::CONTACTS_CONTACT_DELETE => ContactsContactDeleteSignalData::class,
         ], ContactsLibraryAgent::AGENT_SIGNALS);
         self::assertSame([], ContactsLibraryAgent::AGENT_ACTIONS);
         self::assertSame([], ContactsLibraryAgent::AUTH_ACTIONS);
@@ -75,15 +78,59 @@ final class ContactsLibraryAgentTest extends TestCase
     {
         $agent = new ContactsLibraryAgent();
 
-        try {
-            $agent->onSignalAgent(new AgentSignalData(new SignalData([])), 'sender', HilosSignalConstants::CONTACTS_CONTACT_ADD);
-            self::fail('Expected InvalidAgentSignalPayloadException for wrong inner DTO.');
-        } catch (InvalidAgentSignalPayloadException) {
-            self::assertTrue(true);
+        foreach ([
+            HilosSignalConstants::CONTACTS_BLOCK_ADD,
+            HilosSignalConstants::CONTACTS_CONTACT_ADD,
+            HilosSignalConstants::CONTACTS_CONTACT_DELETE,
+        ] as $signal) {
+            try {
+                $agent->onSignalAgent(new AgentSignalData(new SignalData([])), 'sender', $signal);
+                self::fail("Expected InvalidAgentSignalPayloadException for {$signal} with wrong inner DTO.");
+            } catch (InvalidAgentSignalPayloadException) {
+                self::assertTrue(true);
+            }
         }
 
         $this->expectException(AgentUnknownSignalException::class);
         $agent->onSignalAgent(new AgentSignalData(new SignalData([])), 'sender', 'contacts_unknown_signal');
+    }
+
+    public function testContactsContactDeleteSignalDataRoundTripsAndValidatesFields(): void
+    {
+        $dto = new ContactsContactDeleteSignalData(
+            id: 42,
+            replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            acceptKey: 'ak-contacts-1',
+            requestId: 'req-42',
+            action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
+            successMessage: 'Contact deleted.',
+        );
+
+        $roundTripped = ContactsContactDeleteSignalData::fromArray($dto->toArray());
+        self::assertSame($dto->toArray(), $roundTripped->toArray());
+
+        $untracked = ContactsContactDeleteSignalData::fromArray(array_replace($dto->toArray(), [
+            ContactsContactDeleteSignalData::requestId => null,
+            ContactsContactDeleteSignalData::successMessage => null,
+        ]));
+        self::assertNull($untracked->requestId);
+        self::assertNull($untracked->successMessage);
+
+        foreach ([
+            [ContactsContactDeleteSignalData::id => 0],
+            [ContactsContactDeleteSignalData::id => -5],
+            [ContactsContactDeleteSignalData::replySignal => '   '],
+            [ContactsContactDeleteSignalData::acceptKey => ''],
+            [ContactsContactDeleteSignalData::action => ''],
+            [ContactsContactDeleteSignalData::requestId => str_repeat('a', ContactsContactDeleteSignalData::MAX_REQUEST_ID_LENGTH + 1)],
+        ] as $override) {
+            try {
+                ContactsContactDeleteSignalData::fromArray(array_replace($dto->toArray(), $override));
+                self::fail('Invalid handover ask fields must be refused.');
+            } catch (InvalidFormatException) {
+                self::assertTrue(true);
+            }
+        }
     }
 
     public function testAgentDeclaresContactsTestCommandsWithDtoAndIdentifierAddressContracts(): void

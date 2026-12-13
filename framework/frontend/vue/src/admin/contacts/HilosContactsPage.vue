@@ -1,14 +1,16 @@
 <!-- Admin /hilos/contacts page: section view rendering the intro line, every
 contact block and contact (including empty blocks and hidden contacts) in
-`(position, id)` order under the shared section head, and modal block and
-contact creation. Styling is Bootstrap classes only, no CSS of its own
-(styling-rules.md). -->
+`(position, id)` order under the shared section head, modal block and contact
+creation, and contact deletion confirmation. Styling is Bootstrap classes only,
+no CSS of its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
   createHilosContactAdd,
+  createHilosContactDelete,
   createHilosContactsAdmin,
   createHilosContactsBlockAdd,
   HILOS_CONTACT_ADD_COPY,
+  HILOS_CONTACT_DELETE_COPY,
   HILOS_CONTACTS_BLOCK_ADD_COPY,
   type HilosContactsAdminContext,
 } from '@hilos/core/admin/contacts'
@@ -18,6 +20,7 @@ import { onMounted, onUnmounted } from 'vue'
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosSkeleton from '../../HilosSkeleton.vue'
 import { useSignal } from '../../useSignal.js'
+import HilosContactDelete from './HilosContactDelete.vue'
 import HilosContactModal from './HilosContactModal.vue'
 import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
 
@@ -33,15 +36,18 @@ const blockAdd = createHilosContactsBlockAdd(
   computedSignal(() => stateSignal.get().loading),
 )
 const addContact = createHilosContactAdd(props.context, stateSignal)
+const remove = createHilosContactDelete(props.context, stateSignal)
 
 onMounted(() => {
   blockAdd.start()
   addContact.start()
+  remove.start()
 })
 
 onUnmounted(() => {
   blockAdd.dispose()
   addContact.dispose()
+  remove.dispose()
 })
 </script>
 
@@ -154,13 +160,30 @@ onUnmounted(() => {
                   contact.typeLabel
                 }}</span>
               </div>
-              <span
-                v-if="!contact.visible"
-                class="badge rounded-pill text-bg-secondary"
-                data-id="contacts-admin-contact-hidden"
-                ><i class="bi bi-eye-slash me-1" aria-hidden="true"></i
-                >Hidden</span
-              >
+              <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                <span
+                  v-if="!contact.visible"
+                  class="badge rounded-pill text-bg-secondary"
+                  data-id="contacts-admin-contact-hidden"
+                  ><i class="bi bi-eye-slash me-1" aria-hidden="true"></i
+                  >Hidden</span
+                >
+                <button
+                  type="button"
+                  class="btn btn-sm btn-outline-danger"
+                  :title="HILOS_CONTACT_DELETE_COPY.open"
+                  :aria-label="
+                    HILOS_CONTACT_DELETE_COPY.openFor(contact.displayText)
+                  "
+                  :data-id="`contacts-admin-contact-delete-${contact.id}`"
+                  @click="remove.open(contact.id)"
+                >
+                  <i class="bi bi-trash" aria-hidden="true"></i>
+                  <span class="d-md-none ms-1">{{
+                    HILOS_CONTACT_DELETE_COPY.confirm
+                  }}</span>
+                </button>
+              </div>
             </li>
           </ul>
         </section>
@@ -172,5 +195,6 @@ onUnmounted(() => {
       :blocks="state.blocks"
       :contact-types="state.contactTypes"
     />
+    <HilosContactDelete :remove="remove" />
   </HilosAdminPage>
 </template>

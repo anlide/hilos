@@ -574,7 +574,9 @@ use Hilos\Tables\I18n\HilosI18nLanguagesTable;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
@@ -1041,6 +1043,7 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame([
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
         ], ContactsPage::ACTIONS);
         self::assertSame([], ContactsPage::READING_ACTIONS);
         self::assertSame([
@@ -1053,12 +1056,22 @@ final class ChatTopologyRegistryTest extends TestCase
             Hilos::getActionDtoRoutes()[HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD],
         );
         self::assertSame(
+            HilosContactsContactDeleteActionDTO::class,
+            Hilos::getActionDtoRoutes()[HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE],
+        );
+        self::assertSame(
             HilosAgentType::HILOS_CONTACTS_LIBRARY,
             Hilos::getAgentSignalRoutes()[HilosSignalConstants::CONTACTS_BLOCK_ADD],
+        );
+        self::assertSame(
+            HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            Hilos::getAgentSignalRoutes()[HilosSignalConstants::CONTACTS_CONTACT_DELETE],
         );
         self::assertArrayNotHasKey(HilosSignalConstants::CONTACTS_BLOCK_ADD, Hilos::getActionAgentRoutes());
         self::assertArrayNotHasKey(HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD, ContactsLibraryAgent::AGENT_ACTIONS);
         self::assertArrayNotHasKey(HilosSignalConstants::CONTACTS_BLOCK_ADD, ContactsLibraryAgent::AGENT_ACTIONS);
+        self::assertArrayNotHasKey(HilosSignalConstants::CONTACTS_CONTACT_DELETE, Hilos::getActionAgentRoutes());
+        self::assertArrayNotHasKey(HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE, ContactsLibraryAgent::AGENT_ACTIONS);
         self::assertArrayNotHasKey(ContactsPage::PAGE, Hilos::PAGE_TABLES);
         self::assertSame([
             PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Contacts',
@@ -2200,6 +2213,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosPageConstants::HILOS_CONTACTS,
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosPageConstants::HILOS_CONTACTS,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosPageConstants::HILOS_CONTACTS,
             HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosPageConstants::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
@@ -2316,6 +2330,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => AgentType::HILOS_INDEX,
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => AgentType::HILOS_INDEX,
             HilosSignalConstants::HILOS_CONTACT_ADD => AgentType::HILOS_INDEX,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => AgentType::HILOS_INDEX,
             HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => AgentType::HILOS_CHANGE_LOG,
@@ -2586,6 +2601,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MODERATION_RULE_UPDATE => HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
             HilosSignalConstants::CONTACTS_BLOCK_ADD => HilosAgentType::HILOS_CONTACTS_LIBRARY,
             HilosSignalConstants::CONTACTS_CONTACT_ADD => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            HilosSignalConstants::CONTACTS_CONTACT_DELETE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
             ChatSignalConstants::BOT_AGENT_START => AgentType::BOT,
             ChatSignalConstants::BOT_ANSWER_NOW => AgentType::BOT,
             HilosSignalConstants::MAINTENANCE_AGENT_ENABLE => HilosAgentType::HILOS_INDEX,
@@ -3053,6 +3069,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MODERATION_RULE_UPDATE => ModerationRuleUpdateSignalData::class,
             HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
             HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
+            HilosSignalConstants::CONTACTS_CONTACT_DELETE => ContactsContactDeleteSignalData::class,
             ChatSignalConstants::BOT_AGENT_START => BotAgentSignalData::class,
             ChatSignalConstants::BOT_ANSWER_NOW => BotAgentSignalData::class,
             HilosSignalConstants::MAINTENANCE_AGENT_ENABLE => ManualMaintenanceEnableSignalData::class,

@@ -8,6 +8,7 @@ import {
   HILOS_ADMIN_CONTACTS_LIST,
   HILOS_CONTACT_ADD_ACTION,
   HILOS_CONTACTS_BLOCK_ADD_ACTION,
+  HILOS_CONTACTS_CONTACT_DELETE_ACTION,
   type HilosContactTypeOption,
 } from '@hilos/core/admin/contacts'
 import {
@@ -264,23 +265,53 @@ function harness(options: { viewer?: boolean; withLayout?: boolean } = {}) {
     })
   }
 
+  const context = { scopes, actions }
   const view = options.withLayout
     ? mount(HilosLayout, {
         props: { connection: markRaw(connection) },
         slots: {
-          default: () =>
-            h(HilosContactsPage, { context: markRaw({ scopes, actions }) }),
+          default: () => h(HilosContactsPage, { context: markRaw(context) }),
         },
         attachTo: document.body,
         global: { provide: { [hilosRouterKey as symbol]: navigation } },
       })
     : mount(HilosContactsPage, {
-        props: { context: { scopes, actions } },
+        props: { context },
         attachTo: document.body,
         global: { provide: { [hilosRouterKey as symbol]: navigation } },
       })
 
-  return { scopes, scope, sent, view, answer, reply, replyBlockAdd }
+  const replyDelete = (
+    requestId = String(
+      sent.filter((frame) => frame.type === 'action').at(-1)?.requestId,
+    ),
+    message = 'Contact deleted.',
+  ): void => {
+    listeners.get('message')?.({
+      data: JSON.stringify({
+        type: 'action_success',
+        requestId,
+        outcome: 'success',
+        data: {
+          action: HILOS_CONTACTS_CONTACT_DELETE_ACTION,
+          requestId,
+          message,
+        },
+      }),
+    })
+  }
+
+  return {
+    scopes,
+    scope,
+    sent,
+    view,
+    answer,
+    requests: () => sent.filter((frame) => frame.type === 'action'),
+    reply,
+    replyBlockAdd,
+    replyDelete,
+  }
 }
 
 describe('HilosContactsPage (admin)', () => {
@@ -360,7 +391,7 @@ describe('HilosContactsPage (admin)', () => {
     ).toEqual(['contacts-admin-block-add-open'])
   })
 
-  it('renders intro line, Blocks heading with Add block button, ordered blocks with Add contact buttons, empty blocks, and visible/hidden contacts with accessible markup', async () => {
+  it('renders intro line, Blocks heading with Add block button, ordered blocks with Add contact buttons, empty blocks, and visible/hidden contacts with accessible markup and contact delete buttons', async () => {
     const { view, answer } = harness()
     answer({
       introLine: 'Questions or ideas — reach out directly.',
@@ -494,11 +525,16 @@ describe('HilosContactsPage (admin)', () => {
     expect(blocks[1]!.find('p').exists()).toBe(false)
     expect(blocks[2]!.find('p').exists()).toBe(false)
 
-    // Block 3 is empty and stays visible with the empty-block message.
+    // Block 3 is empty and stays visible with the empty-block message and only its Add contact button.
     expect(blocks[3]!.find('ul').exists()).toBe(false)
     expect(
       blocks[3]!.get('[data-id="contacts-admin-block-empty"]').text(),
     ).toBe('No contacts in this block yet.')
+    expect(
+      blocks[3]!
+        .findAll('button')
+        .map((button) => button.attributes('data-id')),
+    ).toEqual(['contacts-admin-add-contact-3'])
 
     // Contacts inside block 1 ordered by (position, id): 10 (pos 1, id 10), 12 (pos 1, id 12), 11 (pos 2).
     const generalItems = blocks[0]!
@@ -520,6 +556,7 @@ describe('HilosContactsPage (admin)', () => {
     expect(supportRow.findAll('span').map((span) => span.text())).toEqual([
       'support@example.com',
       'Email',
+      'Delete',
     ])
     expect(
       supportRow.find('[data-id="contacts-admin-contact-hidden"]').exists(),
@@ -546,6 +583,7 @@ describe('HilosContactsPage (admin)', () => {
     expect(websiteLink.attributes('target')).toBeUndefined()
     expect(websiteRow.findAll('span').map((span) => span.text())).toEqual([
       'Website',
+      'Delete',
     ])
 
     // Contact with null label shows value as link text and does not repeat value as secondary text.
@@ -558,6 +596,7 @@ describe('HilosContactsPage (admin)', () => {
     expect(githubLink.attributes('target')).toBeUndefined()
     expect(githubRow.findAll('span').map((span) => span.text())).toEqual([
       'GitHub',
+      'Delete',
     ])
 
     // Block with only hidden contacts remains visible.
@@ -575,21 +614,148 @@ describe('HilosContactsPage (admin)', () => {
       expect(icon.attributes('aria-hidden')).toBe('true')
     }
 
-    // Add block and every block's Add contact opener stand on the page while both modals are closed.
-    const buttons = view.findAll('button')
-    expect(buttons.map((button) => button.attributes('data-id'))).toEqual([
+    // Every block header carries an Add contact opener while all modals stay closed.
+    for (const blockId of [1, 2, 4, 3]) {
+      const addContactButton = view.get(
+        `[data-id="contacts-admin-add-contact-${blockId}"]`,
+      )
+      expect(addContactButton.attributes('type')).toBe('button')
+      expect(addContactButton.text().trim()).toBe('Add contact')
+    }
+
+    // Every contact row carries a trash button with a unique accessible name and decorative icon.
+    const expectedDeleteButtons = [
+      { id: 10, displayText: 'Support' },
+      { id: 12, displayText: 'Private line' },
+      { id: 11, displayText: 'https://example.com' },
+      { id: 20, displayText: 'hilos-dev/hilos' },
+      { id: 40, displayText: 'Ops desk' },
+    ]
+    for (const { id, displayText } of expectedDeleteButtons) {
+      const row = view.get(`[data-id="contacts-admin-contact-${id}"]`)
+      const deleteButton = row.get(
+        `[data-id="contacts-admin-contact-delete-${id}"]`,
+      )
+      expect(deleteButton.attributes('type')).toBe('button')
+      expect(deleteButton.attributes('aria-label')).toBe(
+        `Delete contact ${displayText}`,
+      )
+      expect(deleteButton.get('i.bi-trash').attributes('aria-hidden')).toBe(
+        'true',
+      )
+      expect(deleteButton.text().trim()).toBe('Delete')
+    }
+    expect(
+      view.findAll('button').map((button) => button.attributes('data-id')),
+    ).toEqual([
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
+      'contacts-admin-contact-delete-10',
+      'contacts-admin-contact-delete-12',
+      'contacts-admin-contact-delete-11',
       'contacts-admin-add-contact-2',
+      'contacts-admin-contact-delete-20',
       'contacts-admin-add-contact-4',
+      'contacts-admin-contact-delete-40',
       'contacts-admin-add-contact-3',
     ])
-    for (const button of buttons.slice(1)) {
-      expect(button.attributes('type')).toBe('button')
-      expect(button.text().trim()).toBe('Add contact')
-    }
     expect(view.findAll('form, input, select, textarea')).toHaveLength(0)
     expect(view.find('[data-id="hilos-hidden"]').exists()).toBe(false)
+  })
+
+  it('opens the contact delete modal from a row button and removes the contact live after confirmation', async () => {
+    const { view, scope, answer, requests, replyDelete } = harness()
+    answer({
+      introLine: 'Direct lines.',
+      blocks: [blockRow({ id: 1, title: 'General', position: 1 })],
+      contacts: [
+        contactRow({
+          id: 10,
+          blockId: 1,
+          type: 'email',
+          typeLabel: 'Email',
+          label: 'Support',
+          value: 'support@example.com',
+          position: 1,
+          visible: true,
+        }),
+        contactRow({
+          id: 11,
+          blockId: 1,
+          type: 'website',
+          typeLabel: 'Website',
+          label: null,
+          value: 'https://example.com',
+          icon: 'bi-globe',
+          href: 'https://example.com',
+          position: 2,
+          visible: true,
+        }),
+      ],
+    })
+    await nextTick()
+
+    await view
+      .get('[data-id="contacts-admin-contact-delete-10"]')
+      .trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const dialog = document.querySelector<HTMLElement>(
+      '[data-id="hilos-contacts-contact-delete"]',
+    )
+    expect(dialog).not.toBeNull()
+    expect(dialog?.textContent).toContain(
+      'This permanently removes the contact from General.',
+    )
+    expect(
+      document.querySelector('[data-id="hilos-contacts-contact-delete-label"]')
+        ?.textContent,
+    ).toBe('Support')
+    expect(
+      document.querySelector('[data-id="hilos-contacts-contact-delete-value"]')
+        ?.textContent,
+    ).toBe('support@example.com · Email')
+
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-id="hilos-contacts-contact-delete-confirm"]',
+      )
+      ?.click()
+    await nextTick()
+
+    expect(requests()).toEqual([
+      {
+        type: 'action',
+        action: HILOS_CONTACTS_CONTACT_DELETE_ACTION,
+        data: { id: 10 },
+        requestId: expect.any(String),
+      },
+    ])
+
+    ingest(scope, {
+      lists: {
+        [HILOS_ADMIN_CONTACTS_LIST]: { deleted: [10] },
+      },
+    })
+    replyDelete()
+    await flushPromises()
+    await nextTick()
+
+    expect(
+      document.querySelector('[data-id="hilos-contacts-contact-delete"]'),
+    ).toBeNull()
+    expect(view.find('[data-id="contacts-admin-contact-10"]').exists()).toBe(
+      false,
+    )
+    expect(view.find('[data-id="contacts-admin-contact-11"]').exists()).toBe(
+      true,
+    )
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ severity, message }) => [severity, message]),
+    ).toEqual([['success', 'Contact deleted.']])
   })
 
   it('opens the Add contact modal with the clicked block preselected and submits through the page lifecycle', async () => {
@@ -841,17 +1007,47 @@ describe('HilosContactsPage (admin)', () => {
         .text(),
     ).toBe('Hidden')
     expect(adminPage.find('[data-id="hilos-hidden"]').exists()).toBe(false)
-
-    // Add block and Add contact openers stay clickable in view mode, while submission inside each modal is disabled.
+    // Add block, Add contact, and row delete openers stay clickable in view mode, while submission inside each modal is disabled.
     const openers = adminPage.findAll('button')
     expect(openers.map((button) => button.attributes('data-id'))).toEqual([
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
+      'contacts-admin-contact-delete-1',
       'contacts-admin-add-contact-2',
     ])
     for (const button of openers) {
       expect((button.element as HTMLButtonElement).disabled).toBe(false)
     }
+
+    const deleteOpener = adminPage.get<HTMLButtonElement>(
+      '[data-id="contacts-admin-contact-delete-1"]',
+    )
+    expect(deleteOpener.attributes('aria-label')).toBe(
+      'Delete contact Private line',
+    )
+
+    await deleteOpener.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const confirmButton = document.querySelector<HTMLButtonElement>(
+      '[data-id="hilos-contacts-contact-delete-confirm"]',
+    )
+    expect(confirmButton).not.toBeNull()
+    expect(confirmButton?.disabled).toBe(true)
+    expect(confirmButton?.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    const cancelButton = document.querySelector<HTMLButtonElement>(
+      '[data-id="hilos-contacts-contact-delete-cancel"]',
+    )
+    expect(cancelButton?.disabled).toBe(false)
+    cancelButton?.click()
+    await flushPromises()
+    await nextTick()
+    expect(
+      document.querySelector('[data-id="hilos-contacts-contact-delete"]'),
+    ).toBeNull()
 
     const addButton = adminPage.get('[data-id="contacts-admin-block-add-open"]')
     await addButton.trigger('click')

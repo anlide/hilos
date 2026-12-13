@@ -113,6 +113,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_change_log_retention_set',
         'hilos_contact_add',
         'hilos_contacts_block_add',
+        'hilos_contacts_contact_delete',
         'hilos_daemon_agent_restart',
         'hilos_i18n_country_add',
         'hilos_i18n_country_delete',
@@ -302,6 +303,40 @@ final class AdminViewModeGateTest extends IntegrationTestCase
             self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
             self::assertSame('view_mode', $frames[0]->data->data->errorCode);
             self::assertSame('subscriber-remove', $frames[0]->data->data->requestId);
+        }
+    }
+
+    public function testContactsContactDeleteIsKnownAndRefusedBeforeTheLibraryWriter(): void
+    {
+        $pageClass = Hilos::PAGES[HilosPageConstants::HILOS_CONTACTS];
+        $action = HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE;
+        self::assertArrayHasKey($action, $pageClass::ACTIONS);
+
+        foreach ([true, false] as $viewMode) {
+            $this->switchMode($viewMode);
+            foreach ([self::ANONYMOUS_KEY, self::VISITOR_KEY] as $acceptKey) {
+                foreach ([null, 'contact-delete'] as $requestId) {
+                    $this->drainSignals();
+                    $this->dispatch($pageClass::PAGE, $acceptKey, $action, ['id' => 1], $requestId);
+                    $frames = [];
+                    while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                        $frames[] = $frame;
+                    }
+                    self::assertCount(1, $frames, 'Only a refusal; no internal contacts_contact_delete ask');
+                    self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
+                    self::assertSame($action, $frames[0]->data->data->action);
+                    self::assertSame($requestId, $frames[0]->data->data->requestId);
+                    $expectedCode = $viewMode
+                        ? 'view_mode'
+                        : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden');
+                    self::assertSame(
+                        $requestId === null && $expectedCode === 'forbidden' ? null : $expectedCode,
+                        $frames[0]->data->data->errorCode,
+                    );
+                    self::assertNull($frames[0]->data->data->errorType);
+                    self::assertNull($frames[0]->data->data->errorDetail);
+                }
+            }
         }
     }
 

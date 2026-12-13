@@ -15,7 +15,6 @@ export {
   type HilosAdminContactBlock,
   type HilosAdminContactsState,
 } from './hilosContactsAdmin.js'
-
 export {
   HILOS_CONTACT_ADD_ACTION,
   HILOS_CONTACT_ADD_COPY,
@@ -30,3 +29,10 @@ export {
   createHilosContactsBlockAdd,
   type HilosContactsBlockAdd,
 } from './hilosContactsBlockAdd.js'
+export {
+  HILOS_CONTACTS_CONTACT_DELETE_ACTION,
+  HILOS_CONTACT_DELETE_COPY,
+  createHilosContactDelete,
+  type HilosContactDeleteTarget,
+  type HilosContactDelete,
+} from './hilosContactDelete.js'

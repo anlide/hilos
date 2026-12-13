@@ -36,7 +36,8 @@ import {
 // - Admin /hilos/contacts section: dashboard Product card navigation without a
 //   reload, empty state with the Add block opener, live ordered blocks
 //   (including empty blocks) with Add contact actions and visible/hidden
-//   contacts, intro-line updates, and live return to empty.
+//   contacts, intro-line updates, live return to empty, and contact deletion
+//   with confirmation modal and live guest fan-out.
 // - Admin block creation: adding blocks with and without a description in a
 //   modal without reload, server validation refusal inside the open dialog,
 //   persistence in display order across reload, and view-mode submission block.
@@ -575,6 +576,13 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
     await expect(
       visibleRow.getByTestId('contacts-admin-contact-hidden'),
     ).toHaveCount(0)
+    const visibleDeleteButton = visibleRow.getByTestId(
+      `contacts-admin-contact-delete-${visibleContact.id}`,
+    )
+    await expect(visibleDeleteButton).toBeVisible()
+    await expect(visibleDeleteButton).toHaveAccessibleName(
+      'Delete contact Support desk',
+    )
 
     const hiddenRow = supportSection.getByTestId(
       `contacts-admin-contact-${hiddenContact.id}`,
@@ -591,6 +599,13 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
     await expect(
       hiddenRow.getByTestId('contacts-admin-contact-hidden'),
     ).toHaveText('Hidden')
+    const hiddenDeleteButton = hiddenRow.getByTestId(
+      `contacts-admin-contact-delete-${hiddenContact.id}`,
+    )
+    await expect(hiddenDeleteButton).toBeVisible()
+    await expect(hiddenDeleteButton).toHaveAccessibleName(
+      'Delete contact Draft inbox',
+    )
 
     const emptySection = content.getByTestId(
       `contacts-admin-block-${emptyBlock.id}`,
@@ -608,11 +623,12 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
     const emptyAddButton = emptySection.getByTestId(
       `contacts-admin-add-contact-${emptyBlock.id}`,
     )
+    await expect(emptySection.getByRole('button')).toHaveCount(1)
     await expect(addBlockOpen).toBeVisible()
     await expect(addBlockOpen).toHaveText('Add block')
     await expect(supportAddButton).toHaveText('Add contact')
     await expect(emptyAddButton).toHaveText('Add contact')
-    await expect(content.getByRole('button')).toHaveCount(3)
+    await expect(content.getByRole('button')).toHaveCount(5)
     await document.unchanged()
     expect(fullLoads).toBe(loadsAfterDashboard)
 
@@ -646,6 +662,218 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
     expect(fullLoads).toBe(loadsAfterDashboard)
   } finally {
     await document.dispose()
+  }
+})
+
+test('admin deletes contacts through the confirmation modal and guest public page updates live without reload', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  let adminLoads = 0
+  page.on('load', () => {
+    adminLoads += 1
+  })
+
+  // Declare the block before its contacts so LIFO teardown clears contacts first.
+  const block = await contacts.block({
+    title: 'Support',
+    description: 'Direct channels for the team.',
+    position: 1,
+  })
+  const firstContact = await contacts.contact({
+    blockId: block.id,
+    type: 'email',
+    value: 'support@example.com',
+    label: 'Support desk',
+    visible: true,
+    position: 1,
+  })
+  const secondContact = await contacts.contact({
+    blockId: block.id,
+    type: 'website',
+    value: 'https://example.com/support-docs',
+    label: null,
+    visible: true,
+    position: 2,
+  })
+
+  const guestContext = await browser.newContext()
+  let adminDocument: Awaited<ReturnType<typeof watchClientDocument>> | null =
+    null
+  let guestDocument: Awaited<ReturnType<typeof watchClientDocument>> | null =
+    null
+
+  try {
+    const guestPage = await guestContext.newPage()
+    let guestLoads = 0
+    guestPage.on('load', () => {
+      guestLoads += 1
+    })
+
+    await createTestAdmin(expect, page)
+    await gotoPage(
+      expect,
+      page,
+      resolveHilosPath(HilosPages.CONTACTS),
+      PAGE_READY,
+    )
+    await expectPageReady(expect, page)
+    await expect(page.getByTestId('conn-state')).toHaveText('connected')
+
+    await gotoPage(
+      expect,
+      guestPage,
+      resolveHilosPath(HilosPages.PUBLIC_CONTACTS),
+      PAGE_READY,
+    )
+    await expectPageReady(expect, guestPage)
+    await expect(guestPage.getByTestId('conn-state')).toHaveText('connected')
+
+    const adminBlock = page.getByTestId(`contacts-admin-block-${block.id}`)
+    const adminFirstRow = adminBlock.getByTestId(
+      `contacts-admin-contact-${firstContact.id}`,
+    )
+    const adminSecondRow = adminBlock.getByTestId(
+      `contacts-admin-contact-${secondContact.id}`,
+    )
+    await expect(adminFirstRow).toBeVisible()
+    await expect(adminSecondRow).toBeVisible()
+    await expect(adminBlock.getByRole('link')).toHaveText([
+      'Support desk',
+      'https://example.com/support-docs',
+    ])
+
+    const guestBlocks = guestPage.getByTestId('contacts-block')
+    await expect(guestBlocks).toHaveCount(1)
+    const guestLinks = guestBlocks.nth(0).getByTestId('contacts-link')
+    await expect(guestLinks).toHaveText([
+      'Support desk',
+      'https://example.com/support-docs',
+    ])
+
+    const adminLoadsAfterOpen = adminLoads
+    const guestLoadsAfterOpen = guestLoads
+    const watchedAdminDocument = await watchClientDocument(page)
+    adminDocument = watchedAdminDocument
+    const watchedGuestDocument = await watchClientDocument(guestPage)
+    guestDocument = watchedGuestDocument
+
+    const expectNoReloads = async (): Promise<void> => {
+      await watchedAdminDocument.unchanged()
+      await watchedGuestDocument.unchanged()
+      expect(adminLoads).toBe(adminLoadsAfterOpen)
+      expect(guestLoads).toBe(guestLoadsAfterOpen)
+    }
+
+    const dialog = page.getByRole('dialog', { name: 'Delete contact' })
+
+    await test.step('open and cancel contact deletion', async () => {
+      await page
+        .getByTestId(`contacts-admin-contact-delete-${firstContact.id}`)
+        .click()
+      await expect(dialog).toBeVisible()
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete'),
+      ).toContainText('This permanently removes the contact from Support.')
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete-label'),
+      ).toHaveText('Support desk')
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete-value'),
+      ).toHaveText('support@example.com · Email')
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete-type'),
+      ).toHaveCount(0)
+
+      await dialog.getByTestId('hilos-contacts-contact-delete-cancel').click()
+      await expect(dialog).toBeHidden()
+
+      await expect(adminFirstRow).toBeVisible()
+      await expect(adminSecondRow).toBeVisible()
+      await expect(guestBlocks).toHaveCount(1)
+      await expect(guestLinks).toHaveText([
+        'Support desk',
+        'https://example.com/support-docs',
+      ])
+      await expectNoReloads()
+    })
+
+    await test.step('delete the first contact and observe live fan-out', async () => {
+      await page
+        .getByTestId(`contacts-admin-contact-delete-${firstContact.id}`)
+        .click()
+      await expect(dialog).toBeVisible()
+      await clickSubmit(
+        expect,
+        dialog.getByTestId('hilos-contacts-contact-delete-confirm'),
+      )
+      await expect(dialog).toBeHidden()
+      await expect(page.getByTestId('hilos-toast-success')).toContainText(
+        'Contact deleted.',
+      )
+
+      await expect(adminFirstRow).toHaveCount(0)
+      await expect(adminSecondRow).toBeVisible()
+      await expect(adminBlock.getByRole('link')).toHaveText([
+        'https://example.com/support-docs',
+      ])
+      await expect(guestBlocks).toHaveCount(1)
+      await expect(guestLinks).toHaveText(['https://example.com/support-docs'])
+      await expectNoReloads()
+
+      await dismissToasts(page)
+    })
+
+    await test.step('delete the last contact without a label and observe empty block on admin and vanished block on guest', async () => {
+      await page
+        .getByTestId(`contacts-admin-contact-delete-${secondContact.id}`)
+        .click()
+      await expect(dialog).toBeVisible()
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete'),
+      ).toContainText('This permanently removes the contact from Support.')
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete-label'),
+      ).toHaveText('https://example.com/support-docs')
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete-type'),
+      ).toHaveText('Website')
+      await expect(
+        dialog.getByTestId('hilos-contacts-contact-delete-value'),
+      ).toHaveCount(0)
+
+      await clickSubmit(
+        expect,
+        dialog.getByTestId('hilos-contacts-contact-delete-confirm'),
+      )
+      await expect(dialog).toBeHidden()
+      await expect(page.getByTestId('hilos-toast-success')).toContainText(
+        'Contact deleted.',
+      )
+
+      await expect(adminSecondRow).toHaveCount(0)
+      await expect(adminBlock).toBeVisible()
+      await expect(
+        adminBlock.getByTestId('contacts-admin-block-empty'),
+      ).toHaveText('No contacts in this block yet.')
+      await expect(adminBlock.getByRole('button')).toHaveCount(1)
+      await expect(
+        adminBlock.getByTestId(`contacts-admin-add-contact-${block.id}`),
+      ).toHaveText('Add contact')
+
+      await expect(guestBlocks).toHaveCount(0)
+      await expect(guestPage.getByTestId('contacts-empty')).toHaveText(
+        'No contacts yet.',
+      )
+      await expect(page.getByTestId('conn-state')).toHaveText('connected')
+      await expect(guestPage.getByTestId('conn-state')).toHaveText('connected')
+      await expectNoReloads()
+    })
+  } finally {
+    await adminDocument?.dispose().catch(() => undefined)
+    await guestDocument?.dispose().catch(() => undefined)
+    await guestContext.close()
   }
 })
 

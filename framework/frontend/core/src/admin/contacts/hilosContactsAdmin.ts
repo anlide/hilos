@@ -275,7 +275,7 @@ function readContactTypes(raw: unknown): HilosContactTypeOption[] {
 /**
  * Resolve the admin /hilos/contacts page state reactively from the active page scope.
  *
- * @param context Context carrying the application's scope manager and tracked actions.
+ * @param context Context carrying the application's scope manager and action lifecycle.
  */
 export function createHilosContactsAdmin(
   context: HilosContactsAdminContext,

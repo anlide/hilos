@@ -109,6 +109,7 @@ const typeSource = `
   import { HilosStatusPage, HilosStatusComponentsPage, HilosStatusIncidentModal, HilosStatusSubscribersPage, HilosStatusRemoveSubscriberModal, HilosStatusWorksPage, HilosStatusWorkModal, HilosStatusCancelWorkModal } from '@hilos/vue/admin/status'
   import { HilosIntegrationsPage, HilosIntegrationsSecretsPage } from '@hilos/vue/admin/integrations'
   import { HilosContactsPage as AdminContactsPage } from '@hilos/vue/admin/contacts'
+  import * as adminContactsExports from '@hilos/vue/admin/contacts'
   import { HilosStatusPage as PublicStatusPage } from '@hilos/vue/status'
   import type { ActionLifecycle, HilosConnection, HilosProfileHeadStore, HilosProfilePageContext, HilosStaticPageNavigation, ScopeManager } from '@hilos/core/base'
   import { HilosModerationPage, HilosModerationKindRulesPage } from '@hilos/vue/admin/moderation'
@@ -218,14 +219,21 @@ const typeSource = `
   const missingContext: StatusProps = {}
   // @ts-expect-error A Moderation page requires the project's typed context.
   const missingModerationContext: ModerationProps = {}
+  const adminContactsScopes: Same<HilosContactsAdminContext['scopes'], ScopeManager> = true
+  const validAdminContacts: AdminContactsProps = { context: { scopes, actions } }
   // @ts-expect-error Admin Contacts requires the project's typed context.
   const missingAdminContactsContext: AdminContactsProps = {}
-  const validAdminContacts: AdminContactsProps = { context: { scopes, actions } }
-  // @ts-expect-error Admin Contacts requires the action lifecycle alongside page scopes.
+  // @ts-expect-error Admin Contacts requires the tracked action lifecycle alongside scopes.
   const missingAdminContactsActions: AdminContactsProps = { context: { scopes } }
-  void missingAdminContactsContext
+  // @ts-expect-error HilosContactDelete remains internal to @hilos/vue/admin/contacts.
+  type LeakedContactDelete = (typeof adminContactsExports)['HilosContactDelete']
+  void adminContactsScopes
   void validAdminContacts
+  void missingAdminContactsContext
   void missingAdminContactsActions
+  type KeepLeakedContactDeleteCheck = LeakedContactDelete
+  const keepLeakedContactDeleteCheck: KeepLeakedContactDeleteCheck | undefined = undefined
+  void keepLeakedContactDeleteCheck
   const plain: Props['value'] = 'Full text'
   const hidden: Props['value'] = { _hidden: true }
   // @ts-expect-error The value is a string, never a numeric cell renderer.
@@ -468,6 +476,10 @@ try {
               const section = await import('@hilos/vue/admin/contacts')
               return typeof section.HilosContactsPage === 'object' &&
                 section.HilosContactsPage !== base.HilosContactsPage &&
+                Object.keys(section).length === 1 &&
+                !('HilosContactDelete' in section) &&
+                !('HilosContactDelete' in base) &&
+                !('HilosContactDelete' in hilosAdminViews()) &&
                 !(HilosPages.CONTACTS in hilosAdminViews())
             }
             export async function loadDefaults() {

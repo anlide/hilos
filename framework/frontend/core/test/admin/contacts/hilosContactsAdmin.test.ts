@@ -221,8 +221,12 @@ describe('groupAdminContacts', () => {
 
 describe('createHilosContactsAdmin', () => {
   it('stays loading on inactive pages and tracks live updates to blocks, contacts, introLine, and contactTypes', () => {
+    const connection = new HilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => new Socket(),
+    })
+    const actions = new ActionLifecycle(connection)
     const scopes = new ScopeManager()
-    const actions = {} as ActionLifecycle
     const admin = createHilosContactsAdmin({ scopes, actions })
 
     expect(admin.get()).toEqual({
