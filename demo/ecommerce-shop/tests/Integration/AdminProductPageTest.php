@@ -555,9 +555,9 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
                 new SignalName(AdminProductPage::PAGE),
                 new WebSocketPageSubscribeSignalDTO(self::ADMIN_KEY, AdminProductPage::PAGE, ['productId' => (string)$this->bulbs]),
             )));
+            self::assertSame([], $this->drainResponses(self::ADMIN_KEY));
             self::assertFalse(Hilos::$sr->hasPageDeliveryFailure(self::ADMIN_KEY));
             self::assertNull(Hilos::$sr->pageSubscription(self::ADMIN_KEY));
-            self::assertSame([], $this->sentCards(self::ADMIN_KEY));
 
             // The worker publishes replica rows before marking the source ready. Use those two
             // steps directly because the staged snapshot publisher cannot run in a rollback scope.
@@ -568,6 +568,11 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
                 ProductViewerCount::productId => $this->bulbs,
                 ProductViewerCount::viewerCount => 3,
             ])));
+            self::releaseParkedWorkerFrames($worker);
+            self::assertSame([], $this->drainResponses(self::ADMIN_KEY));
+            self::assertNull(Hilos::$sr->pageSubscription(self::ADMIN_KEY));
+            self::assertFalse(Hilos::$sr->hasPageDeliveryFailure(self::ADMIN_KEY));
+
             $finishPublication = new ReflectionMethod(WorkerManager::class, 'finishRtSnapshotPublication');
             RtWorkDriver::runSynchronously($finishPublication->invoke(
                 $worker,
@@ -578,9 +583,15 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
             ));
             self::releaseParkedWorkerFrames($worker);
 
-            $cards = $this->sentCards(self::ADMIN_KEY);
-            self::assertCount(1, $cards);
-            self::assertSame(3, $cards[0][AdminProductBrowserData::FIELD_VIEWER_COUNT]);
+            $responses = $this->drainResponses(self::ADMIN_KEY);
+            self::assertCount(1, $responses);
+            $card = $this->cardOf($responses[0]);
+            self::assertSame($this->bulbs, $card[AdminProductBrowserData::productId]);
+            self::assertSame(3, $card[AdminProductBrowserData::FIELD_VIEWER_COUNT]);
+            $lists = $responses[0]->payload->toArray()[PagePayload::lists];
+            self::assertArrayHasKey(EcommerceShopBrowserList::ADMIN_PRODUCT_CATEGORIES, $lists);
+            self::assertArrayHasKey(EcommerceShopBrowserList::ADMIN_PRODUCT_WAREHOUSES, $lists);
+            self::assertNotNull(Hilos::$sr->pageSubscription(self::ADMIN_KEY));
         } finally {
             SourceInterestRegistry::readsWhatItMounts();
             SourceInterestRegistry::releaseConsumer(SourceConsumer::page(self::ADMIN_KEY));
