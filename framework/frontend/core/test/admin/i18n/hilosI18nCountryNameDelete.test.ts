@@ -6,6 +6,8 @@ import {
 } from '../../../src/admin/i18n/hilosI18nCountryNameDelete.js'
 import { type HilosI18nCountryContext } from '../../../src/admin/i18n/hilosI18nCountry.js'
 import { type ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { countryActionProofs } from './countryActionWireContract.js'
 
 const coordinates = {
   inLanguageId: 51,
@@ -69,5 +71,28 @@ describe('country name deletion', () => {
       ])
       expect(target).toEqual(before)
     },
+  )
+})
+
+it.each([
+  ['action/hilos_i18n_country_name_delete.json', 'base'],
+  ['action/hilos_i18n_country_name_override_delete.json', 'override'],
+] as const)('exchanges %s and its replies', async (address, kind) => {
+  const target = { ...coordinates, countryId: 141, inLanguageId: 47 }
+  await readWireContract(address).prove(
+    countryActionProofs((context) =>
+      createHilosI18nCountryNameDelete(context).deleteName(
+        kind === 'base'
+          ? { ...target, kind, nameId: 301, expectedName: 'Original' }
+          : {
+              ...target,
+              kind,
+              nameId: 302,
+              localeId: 501,
+              localeCode: 'qw-QX',
+              expectedName: 'Correction',
+            },
+      ),
+    ),
   )
 })

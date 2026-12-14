@@ -16,6 +16,11 @@ import {
 } from '../../../src/connection/actionLifecycle.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { TableViewportController } from '../../../src/table/TableViewportController.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  countryActionProofs,
+  submitCountryForm,
+} from './countryActionWireContract.js'
 
 const original: HilosI18nNameRow = {
   inLanguageId: 47,
@@ -56,7 +61,7 @@ const originalCard: HilosI18nCountryCard = {
     deleteReason: 'names',
   },
 }
-function harness(row = original) {
+function harness(row = original, wireContext?: HilosI18nCountryContext) {
   const sendFocus = vi.fn()
   const controller = new TableViewportController<HilosI18nNameRow>({
     resolve: resolveHilosI18nNameRow,
@@ -82,7 +87,7 @@ function harness(row = original) {
     controller,
     card,
     country,
-    context,
+    wireContext ?? context,
   )
   window.start()
   function update(next: HilosI18nNameRow) {
@@ -1031,3 +1036,41 @@ describe('country name window', () => {
     expect(h.controller.focusedRow.get()?.code).toBe('qw')
   })
 })
+
+it.each([
+  ['action/hilos_i18n_country_name_add.json', true],
+  ['action/hilos_i18n_country_name_update.json', false],
+] as const)(
+  'exchanges base and correction frames for %s',
+  async (address, adding) => {
+    const proofs = (correction: boolean) => {
+      return countryActionProofs(
+        (context) => {
+          const existingBase = !adding || correction
+          const row = {
+            ...original,
+            nameId: existingBase ? original.nameId : null,
+            name: existingBase ? 'Original' : null,
+            corrections: [
+              {
+                ...original.corrections[0]!,
+                localeCode: 'qw-QX',
+                nameId: adding ? null : 302,
+                name: adding ? null : 'Correction',
+              },
+            ],
+          }
+          const { window } = harness(row, context)
+          window.open(row.rowKey, correction ? 501 : null)
+          window.patchForm({
+            name: adding ? (correction ? 'Correction' : 'Original') : 'Edited',
+          })
+          context.onClose(window.dispose)
+          return submitCountryForm(window.save)
+        },
+        correction ? 'correction-' : 'base-',
+      )
+    }
+    await readWireContract(address).prove({ ...proofs(false), ...proofs(true) })
+  },
+)

@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n_entities",
+          "payload": {
+            "data": {
+              "pageLabel": "Entities",
+              "pageLead": "Translatable domain entities and their fields.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_i18n",
+                  "label": "Internationalization"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n",
+                "label": "Internationalization",
+                "lead": "Languages, countries, locales, and translation screens."
+              },
+              "pageTabs": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n_country",
+          "payload": {
+            "data": {
+              "countryCard": {
+                "countryId": 141,
+                "code": "qx",
+                "currencySymbol": "¤",
+                "currencyCode": "XQX",
+                "enabled": false,
+                "summary": {
+                  "name": "Qxland",
+                  "isOwn": true,
+                  "defaultLocaleId": null,
+                  "defaultLocaleCode": null,
+                  "defaultLocale": "missing",
+                  "localeCount": 0,
+                  "nameCount": 1,
+                  "locales": [],
+                  "catalogDefaultLocaleCode": null,
+                  "canDelete": false,
+                  "deleteReason": "names"
+                }
+              },
+              "pageLabel": "Country",
+              "pageLead": "A single country: currency, default locale, and state.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_i18n", "label": "Internationalization" },
+                { "page": "hilos_i18n_countries", "label": "Countries" },
+                { "page": "hilos_i18n_country", "label": "Country" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n_country",
+                "label": "Country",
+                "lead": "A single country: currency, default locale, and state."
+              },
+              "pageTabs": [
+                { "page": "hilos_i18n_country", "label": "Overview" },
+                { "page": "hilos_i18n_country_names", "label": "Names" }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

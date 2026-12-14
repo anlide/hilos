@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+
 import {
   HILOS_I18N_COUNTRY_ADD_ACTION,
   createHilosI18nCountryAdd,
@@ -11,6 +12,11 @@ import {
   type ActionLifecycle,
 } from '../../../src/connection/actionLifecycle.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  countryActionProofs,
+  submitCountryForm,
+} from './countryActionWireContract.js'
 
 function harness(codes: readonly string[] | null = ['us', 'gb']) {
   const catalog = createSignal(codes)
@@ -171,4 +177,18 @@ describe('createHilosI18nCountryAdd', () => {
       currencyCode: '',
     })
   })
+})
+
+it('exchanges the country add request and its replies', async () => {
+  await readWireContract('action/hilos_i18n_country_add.json').prove(
+    countryActionProofs((context) => {
+      const add = createHilosI18nCountryAdd(context, createSignal(['us']))
+      add.open()
+      add.setCode('US')
+      add.setCurrencySymbol('$')
+      add.setCurrencyCode('usd')
+      context.onClose(add.dispose)
+      return submitCountryForm(add.submit)
+    }),
+  )
 })

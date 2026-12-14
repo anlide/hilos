@@ -1,0 +1,44 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_i18n_country_update",
+        "data": {
+          "countryId": 141,
+          "currencySymbol": "IE€",
+          "currencyCode": "EUR",
+          "defaultLocaleId": null
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_i18n_country_update",
+          "requestId": "1",
+          "message": "Country qx saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_i18n_country_update",
+          "reason": "Unknown country: 141",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

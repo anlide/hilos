@@ -97,35 +97,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_language_locales.js
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_language_names.json 1 # HIL-2584
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_languages.json 1 # HIL-2584
 # HIL-2585 I18n countries and translations
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_add.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_delete.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_name_add.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_name_delete.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_name_override_delete.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_name_update.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_row_delete.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_row_update.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_switch_off.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_switch_on.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_country_update.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_action.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_actions.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_countries.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_country.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_country_names.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_emails.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_entities.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_group.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_groups.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_action_error.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_email.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_entity.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_group.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_group_item.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_ui_page.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_ui_page_item.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_ui_page.json 1 # HIL-2585
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_ui_pages.json 1 # HIL-2585
 # HIL-2586 Legal administration
 # HIL-2587 Maintenance and Backup
 # HIL-2588 Logs and Daemon

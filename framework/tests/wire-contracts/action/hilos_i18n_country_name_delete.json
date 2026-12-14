@@ -1,0 +1,44 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_i18n_country_name_delete",
+        "data": {
+          "countryId": 141,
+          "inLanguageId": 47,
+          "nameId": 301,
+          "expectedName": "Original"
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_i18n_country_name_delete",
+          "requestId": "1",
+          "message": "Name of qx in Writing (qw) removed."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_i18n_country_name_delete",
+          "reason": "The name no longer exists.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

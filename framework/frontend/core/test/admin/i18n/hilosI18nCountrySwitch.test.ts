@@ -15,6 +15,8 @@ import {
   type HilosI18nCountryContext,
 } from '../../../src/admin/i18n/hilosI18nCountry.js'
 import { type ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { countryActionProofs } from './countryActionWireContract.js'
 
 const card: HilosI18nCountryCard = {
   countryId: 106,
@@ -159,4 +161,20 @@ describe('country switch-off', () => {
       },
     ])
   })
+})
+
+it('exchanges the switch-on request and its replies', async () => {
+  await readWireContract('action/hilos_i18n_country_switch_on.json').prove(
+    countryActionProofs((context) =>
+      createHilosI18nCountrySwitchOn(context).switchOn(141),
+    ),
+  )
+})
+
+it('exchanges the switch-off request and its replies', async () => {
+  await readWireContract('action/hilos_i18n_country_switch_off.json').prove(
+    countryActionProofs((context) =>
+      createHilosI18nCountrySwitchOff(context).switchOff(141),
+    ),
+  )
 })

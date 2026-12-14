@@ -12,6 +12,8 @@ import {
 import { resolveHilosI18nCountryRow } from '../../../src/admin/i18n/hilosI18nCountries.js'
 import { type HilosI18nCountryContext } from '../../../src/admin/i18n/hilosI18nCountry.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { countryActionProofs } from './countryActionWireContract.js'
 
 const slot = {
   countryId: 141,
@@ -137,4 +139,16 @@ describe('country deletion', () => {
       resolveHilosI18nCountryRow({ rowKey: '141', slots: { country } }),
     ).toThrow()
   })
+})
+
+it.each([
+  ['action/hilos_i18n_country_delete.json', createHilosI18nCountryDelete],
+  [
+    'action/hilos_i18n_country_row_delete.json',
+    createHilosI18nCountryRowDelete,
+  ],
+] as const)('exchanges %s and its replies', async (address, bind) => {
+  await readWireContract(address).prove(
+    countryActionProofs((context) => bind(context).deleteCountry(141)),
+  )
 })

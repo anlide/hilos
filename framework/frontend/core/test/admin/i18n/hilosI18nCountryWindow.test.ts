@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+
 import {
   createHilosI18nCountryWindow,
   createHilosI18nCountryCardWindow,
@@ -23,6 +24,11 @@ import {
 import { hilosSignalRowEditSource } from '../../../src/conflict/rowEditSession.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableViewportController } from '../../../src/table/TableViewportController.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  countryActionProofs,
+  submitCountryForm,
+} from './countryActionWireContract.js'
 
 const country: HilosI18nCountryEditable = {
   countryId: 140,
@@ -467,4 +473,38 @@ describe('country window', () => {
     ])
     expect(releaseFocus).toHaveBeenCalled()
   })
+})
+
+it.each([
+  ['action/hilos_i18n_country_update.json', 'card'],
+  ['action/hilos_i18n_country_row_update.json', 'row'],
+] as const)('exchanges %s and its replies', async (address, door) => {
+  const editable = {
+    ...country,
+    countryId: 141,
+    code: 'qx',
+    catalogDefaultLocaleCode: null,
+  }
+  await readWireContract(address).prove(
+    countryActionProofs((context) => {
+      const selected = { ...row(), ...editable, rowKey: '141' }
+      const controller = {
+        focusedRow: createSignal(selected),
+        focusRow: () => selected,
+        releaseFocus: vi.fn(),
+      } as unknown as TableViewportController<HilosI18nCountryRow>
+      const window =
+        door === 'row'
+          ? createHilosI18nCountryRowWindow(controller, context)
+          : createHilosI18nCountryCardWindow(
+              createSignal(card(editable)),
+              context,
+            )
+      window.start()
+      window.open('edit', '141')
+      window.setSymbol(' IE€ ')
+      context.onClose(window.dispose)
+      return submitCountryForm(window.save)
+    }),
+  )
 })

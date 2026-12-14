@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n_emails",
+          "payload": {
+            "data": {
+              "pageLabel": "Emails",
+              "pageLead": "Transactional email templates by language.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_i18n",
+                  "label": "Internationalization"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n",
+                "label": "Internationalization",
+                "lead": "Languages, countries, locales, and translation screens."
+              },
+              "pageTabs": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

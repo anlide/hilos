@@ -1,0 +1,74 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n_countries",
+          "payload": {
+            "data": {
+              "builtInCatalog": { "languageCount": 50, "countryCount": 51 },
+              "builtInCountryCodes": [
+                "us", "cn", "jp", "de", "in", "gb", "fr", "ca", "ru", "it",
+                "br", "kr", "au", "es", "mx", "id", "nl", "sa", "tr", "ch",
+                "tw", "pl", "se", "be", "th", "ar", "at", "no", "ae", "il",
+                "ie", "sg", "ng", "my", "za", "hk", "ph", "dk", "co", "bd",
+                "eg", "fi", "cl", "vn", "cz", "pt", "ro", "pe", "nz", "gr", "ua"
+              ],
+              "pageLabel": "Countries",
+              "pageLead": "Country catalog used for locale and formatting.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_i18n", "label": "Internationalization" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n",
+                "label": "Internationalization",
+                "lead": "Languages, countries, locales, and translation screens."
+              },
+              "pageTabs": []
+            },
+            "windows": {
+              "hilosI18nCountries": {
+                "rows": [
+                  {
+                    "rowKey": "141",
+                    "slots": {
+                      "country": {
+                        "rowKey": "141",
+                        "countryId": 141,
+                        "code": "qx",
+                        "name": "Qxland",
+                        "currencySymbol": "¤",
+                        "currencyCode": "XQX",
+                        "enabled": false,
+                        "isOwn": true,
+                        "defaultLocaleId": null,
+                        "defaultLocaleCode": null,
+                        "locales": [],
+                        "catalogDefaultLocaleCode": null,
+                        "canDelete": false,
+                        "deleteReason": "names",
+                        "deleteDisabledReason": "This country cannot be deleted because names refer to it."
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "code", "direction": "asc" }],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "code": "qx", "rowKey": "141" },
+                "lastAnchor": { "code": "qx", "rowKey": "141" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
