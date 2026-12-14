@@ -8,13 +8,16 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\Context\DbContext;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Settings\SettingsAccessor;
+use Hilos\Database\View\Collection\LlmProviderKeys;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
+use Hilos\LLM\Routing\LlmApiKeySource;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
 use Hilos\LLM\Routing\LlmProfileOverrideSource;
@@ -23,7 +26,9 @@ use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
 use Hilos\Moderation\ModerationLlmConstants;
 use Hilos\Moderation\ModerationSettingsCatalog;
+use Hilos\Tests\Fixtures\LlmModerationTestHilos;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Unit tests for the LLM profile router (HIL-257), its built-in moderator profiles (HIL-1625) and the closed provider
@@ -48,12 +53,16 @@ final class LlmRouterTest extends TestCase
     private ?EnvAccessor $previousEnv = null;
     private ?SettingsAccessor $previousSetting = null;
     private ?DbContext $previousDb = null;
+    /** @var class-string<Hilos> Facade bound before the test */
+    private string $previousAppClass = Hilos::class;
 
     protected function setUp(): void
     {
         $this->previousEnv = isset(Hilos::$env) ? Hilos::$env : null;
         $this->previousSetting = Hilos::$setting;
         $this->previousDb = Hilos::$db;
+        $this->previousAppClass = Hilos::appClass();
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, Hilos::class);
         Hilos::$env = new EnvAccessor();
         // No database: a setting reads its saved value from the test accessor, or else its catalog default.
         Hilos::$db = null;
@@ -64,6 +73,7 @@ final class LlmRouterTest extends TestCase
         Hilos::$env = $this->previousEnv;
         Hilos::$setting = $this->previousSetting;
         Hilos::$db = $this->previousDb;
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
         foreach ([
             'LLM_CHAT_PROVIDER', 'LLM_EXTERNAL_API_KEY', 'LLM_EXTERNAL_URL', 'LLM_LOCAL_URL',
             'LLM_OPENAI_API_KEY', 'LLM_CLAUDE_API_KEY', 'LLM_PROVIDER_ENDPOINT_URL',
@@ -98,8 +108,58 @@ final class LlmRouterTest extends TestCase
 
         self::assertSame(LlmProvider::EXTERNAL, $profile->provider);
         self::assertSame('sk-test', $profile->apiKey);
+        self::assertSame(LlmApiKeySource::ENV, $profile->apiKeySource);
         self::assertSame(LLMConstants::DEFAULT_EXTERNAL_URL, $profile->url);
         self::assertSame(LLMConstants::DEFAULT_EXTERNAL_CHAT_MODEL, $profile->model);
+    }
+
+    public function testTheFinalProviderGetsTheOnlyCredentialReadAfterBothOverrideLayers(): void
+    {
+        putenv('HILOS_MODERATION_TEXT_PROVIDER=' . LlmProvider::EXTERNAL->value);
+        putenv('LLM_EXTERNAL_API_KEY=');
+        putenv('LLM_CLAUDE_API_KEY=');
+        putenv('LLM_OPENAI_API_KEY=');
+        $this->savedSettings([
+            ModerationSettingsCatalog::TEXT_PROVIDER => LlmProvider::OPENAI->value,
+            ModerationSettingsCatalog::TEXT_MODEL => ModerationLlmConstants::DEFAULT_TEXT_MODEL,
+            ModerationSettingsCatalog::TEXT_TIMEOUT_SEC => LLMConstants::DEFAULT_TIMEOUT_SEC,
+        ]);
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, LlmModerationTestHilos::class);
+        $keys = $this->createMock(LlmProviderKeys::class);
+        $keys->expects(self::once())->method('readApiKey')->with(LlmProvider::OPENAI)->willReturn(self::OPENAI_API_KEY);
+        $db = $this->createMock(HilosDbContext::class);
+        $db->method('__get')->with(HilosDbContext::llmProviderKeys)->willReturn($keys);
+        Hilos::$db = $db;
+        $router = new LlmRouter(overrides: new class implements LlmProfileOverrideSource {
+            public function override(LlmProfile $profile): LlmProfile
+            {
+                $provider = LlmProvider::CLAUDE;
+                return new LlmProfile($profile->key, $provider, $provider->remoteUrl(), $profile->model, null, $profile->timeoutSec);
+            }
+        });
+
+        $profile = $router->resolve(ModerationLlmConstants::PROFILE_TEXT);
+        self::assertSame(LlmProvider::OPENAI, $profile->provider);
+        self::assertSame(self::OPENAI_API_KEY, $profile->apiKey);
+        self::assertSame(LlmApiKeySource::DATABASE, $profile->apiKeySource);
+
+        $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage('LLM_EXTERNAL_API_KEY is empty');
+        $router->resolveBase(ModerationLlmConstants::PROFILE_TEXT);
+    }
+
+    public function testLocalResolutionDoesNotReadCredentialStorageWithModerationActive(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LlmProvider::LOCAL->value);
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, LlmModerationTestHilos::class);
+        $db = $this->createMock(HilosDbContext::class);
+        $db->expects(self::never())->method('__get');
+        Hilos::$db = $db;
+
+        $profile = new LlmRouter()->resolve('default');
+
+        self::assertNull($profile->apiKey);
+        self::assertNull($profile->apiKeySource);
     }
 
     public function testExternalWithoutApiKeyIsConfigurationError(): void

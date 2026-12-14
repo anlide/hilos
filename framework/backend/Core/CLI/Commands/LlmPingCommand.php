@@ -10,8 +10,10 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\LLM\ClientFactory;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
@@ -22,6 +24,7 @@ use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
+use Hilos\LLM\Routing\LlmApiKeySource;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
 use Hilos\LLM\Routing\LlmProvider;
@@ -29,6 +32,7 @@ use Hilos\LLM\Routing\LlmRouter;
 use Hilos\Log\AgentLogStream;
 use Hilos\Log\DaemonLogAddress;
 use Hilos\Utils\Logger;
+use SensitiveParameter;
 
 /**
  * LlmPingCommand - resolve an LLM profile and optionally probe its endpoint.
@@ -108,8 +112,8 @@ Command: llm:ping [profile] [--probe]
 Description:
   Answer two questions about a running install: what an LLM profile resolves to,
   and whether that endpoint actually answers. With no argument, lists the catalog
-  profile keys. With a profile, prints its resolution (provider, protocol, url,
-  model, timeout, placement, api key fingerprint and the provider's key variable);
+  profile keys. With a profile, prints the env baseline and the effective
+  resolution, including the API key fingerprint and its source.
   --probe also sends one minimal chat request and reports latency and the start of
   the reply. The api key itself is never printed. Runs inside the CLI process, so
   it works when the daemon is down, but it reports the CLI process's environment,
@@ -134,7 +138,6 @@ HELP;
      * @param array<string, mixed> $options Parsed options (--probe flag)
      * @param list<string> $args Positional args; the first is the profile key
      * @return int Exit code (0 on success)
-     * @throws EnvException When the provider variable of a profile that failed to resolve cannot be read for the hint
      */
     public function execute(array $options, array $args): int
     {
@@ -158,10 +161,21 @@ HELP;
             return ExitCode::INVALID_ARGUMENT;
         }
 
+        echo "Base profile (env):\n";
         try {
-            $base = $router->resolveBase($profileKey);
+            $this->printResolution($router->resolveBase($profileKey));
+        } catch (LLMConfigurationException $e) {
+            echo "  {$e->getMessage()}\n";
+        } catch (EnvException | LogicException) {
+            echo "  Could not resolve the environment configuration.\n";
+        }
+
+        echo "\nEffective profile:\n";
+        try {
             $profile = $router->resolve($profileKey);
-            $this->printResolution($base, $profile);
+            $this->printResolution($profile);
+            echo "\nNote: an in-flight request keeps the profile it started with. Whether a\n";
+            echo "running agent re-resolves before its next request depends on that agent.\n";
 
             if (($options[self::OPTION_PROBE] ?? false) === true) {
                 return $this->probe($profile);
@@ -170,9 +184,22 @@ HELP;
             echo "Configuration error: {$e->getMessage()}\n";
             echo 'Responsible env vars: ' . $this->envVarNames($catalog[$profileKey]) . "\n";
             return ExitCode::CONFIG_ERROR;
+        } catch (HilosException) {
+            echo "Configuration error: could not resolve the effective LLM profile.\n";
+            return ExitCode::CONFIG_ERROR;
         }
 
         return ExitCode::SUCCESS;
+    }
+
+    /**
+     * @param LlmProfile $profile Effective profile to probe
+     * @return AsyncChatLLMInterface Configured probe client
+     * @throws LLMConfigurationException When a remote profile has no API key or the Claude base URL is invalid
+     */
+    protected function createProbeClient(LlmProfile $profile): AsyncChatLLMInterface
+    {
+        return ClientFactory::createChatClientForProfile($profile);
     }
 
     /**
@@ -190,44 +217,25 @@ HELP;
     }
 
     /**
-     * Prints the resolution block: base values with per-field override markers.
-     *
-     * @param LlmProfile $base Env-backed profile, before any runtime override
-     * @param LlmProfile $profile Effective profile, after any override
+     * @param LlmProfile $profile Profile to display under its resolution heading
      */
-    private function printResolution(LlmProfile $base, LlmProfile $profile): void
+    private function printResolution(LlmProfile $profile): void
     {
         $this->line('profile', $profile->key);
-        $this->line('provider', $this->marked($profile->provider->value, $base->provider->value));
-        $this->line('protocol', $this->marked($profile->provider->protocol()->value, $base->provider->protocol()->value));
-        $this->line('url', $this->marked($profile->url, $base->url));
-        $this->line('model', $this->marked($profile->model, $base->model));
-        $this->line('timeout', $this->marked("{$profile->timeoutSec}s", "{$base->timeoutSec}s"));
-        $this->line('placement', $this->marked($profile->placement ?? '-', $base->placement ?? '-'));
+        $this->line('provider', $profile->provider->value);
+        $this->line('protocol', $profile->provider->protocol()->value);
+        $this->line('url', $profile->url);
+        $this->line('model', $profile->model);
+        $this->line('timeout', "{$profile->timeoutSec}s");
+        $this->line('placement', $profile->placement ?? '-');
         $this->line('api key', $this->apiKeyValue($profile));
-
-        echo "\nNote: this is what the profile resolves to right now. An in-flight request\n";
-        echo "keeps the profile it started with. Whether a running agent re-resolves\n";
-        echo "before its next request depends on that agent.\n";
-    }
-
-    /**
-     * Formats a resolved value, marking it when the override changed it.
-     *
-     * @param string $final Effective value, after any override
-     * @param string $base Env-backed value, before any override
-     * @return string `final` unchanged, or `final (overridden, env was <base>)`
-     */
-    private function marked(string $final, string $base): string
-    {
-        return $final === $base ? $final : "{$final} (overridden, env was {$base})";
     }
 
     /**
      * Renders the api key line without exposing the secret.
      *
-     * @param LlmProfile $profile Effective profile carrying the api key and the provider it came from
-     * @return string `present (fp <8 hex>, env <NAME>)` or `absent`
+     * @param LlmProfile $profile Profile carrying the API key and its provenance
+     * @return string Presence, with fingerprint and source when available
      */
     private function apiKeyValue(LlmProfile $profile): string
     {
@@ -237,9 +245,13 @@ HELP;
         }
 
         $fingerprint = substr(hash('sha256', $key), 0, 8);
-        $envName = $profile->provider->apiKeyEnv()?->name ?? '?';
+        $source = match ($profile->apiKeySource) {
+            LlmApiKeySource::DATABASE => 'database override',
+            LlmApiKeySource::ENV => 'env ' . $profile->provider->apiKeyEnv()?->name,
+            null => 'source unavailable',
+        };
 
-        return "present (fp {$fingerprint}, env {$envName})";
+        return "present (fp {$fingerprint}, {$source})";
     }
 
     /**
@@ -262,7 +274,6 @@ HELP;
      *
      * @param array<string, mixed> $entry Catalog entry
      * @return string Comma-separated env-variable names
-     * @throws EnvException When the entry's provider variable is missing from the catalog or of the wrong type
      */
     private function envVarNames(array $entry): string
     {
@@ -285,13 +296,26 @@ HELP;
 
         $providerEnv = $entry[LlmProfileCatalogConstants::PROVIDER_ENV] ?? null;
         $provider = is_string($providerEnv) && $providerEnv !== ''
-            ? LlmProvider::tryFrom(Hilos::$env[$providerEnv]->string())
+            ? $this->providerFromEnvForHint($providerEnv)
             : null;
         if ($provider !== null) {
             array_push($names, ...$this->providerEnvNames($provider));
         }
 
         return $names === [] ? '(none)' : implode(', ', $names);
+    }
+
+    /**
+     * @param string $providerEnv Env variable that names a provider
+     * @return ?LlmProvider Provider whose variables can be named in the hint
+     */
+    private function providerFromEnvForHint(string $providerEnv): ?LlmProvider
+    {
+        try {
+            return LlmProvider::tryFrom(Hilos::$env[$providerEnv]->string());
+        } catch (EnvException) {
+            return null;
+        }
     }
 
     /**
@@ -331,7 +355,7 @@ HELP;
      */
     private function probe(LlmProfile $profile): int
     {
-        $client = ClientFactory::createChatClientForProfile($profile);
+        $client = $this->createProbeClient($profile);
         $generateOptions = new ChatGenerateOptions(
             model: $profile->model,
             timeoutSec: $profile->timeoutSec,
@@ -348,7 +372,7 @@ HELP;
                 $client->startGenerate($messages, $generateOptions);
             }
 
-            return $this->pollProbe($client, microtime(true), $profile->timeoutSec);
+            return $this->pollProbe($client, microtime(true), $profile);
         } catch (LLMException $e) {
             echo "probe: error, {$e->getMessage()}\n";
             return ExitCode::ERROR;
@@ -360,18 +384,18 @@ HELP;
     /**
      * @param AsyncChatLLMInterface $client Client that started the probe generation
      * @param float $startedAt Start of the CLI polling budget in seconds
-     * @param float $timeoutSec Maximum time allowed for polling
+     * @param LlmProfile $profile Profile bound to this probe's client
      * @return int Exit code for a successful or timed out probe
      * @throws LLMException When polling or consuming the response fails
      */
-    private function pollProbe(AsyncChatLLMInterface $client, float $startedAt, float $timeoutSec): int
+    private function pollProbe(AsyncChatLLMInterface $client, float $startedAt, LlmProfile $profile): int
     {
         while (!$client->hasResult()) {
-            if ((microtime(true) - $startedAt) > $timeoutSec) {
+            if ((microtime(true) - $startedAt) > $profile->timeoutSec) {
                 if ($client instanceof AsyncChatLLMWithDeadlineInterface) {
                     $client->timeout();
                 }
-                echo "probe: timeout after {$timeoutSec}s\n";
+                echo "probe: timeout after {$profile->timeoutSec}s\n";
                 return ExitCode::TIMEOUT;
             }
 
@@ -383,7 +407,7 @@ HELP;
         $elapsedMs = (int) round((microtime(true) - $startedAt) * TimeConstants::MS_PER_SECOND);
 
         echo "probe: ok, {$elapsedMs} ms\n";
-        echo 'reply: ' . $this->snippet($reply) . "\n";
+        echo 'reply: ' . $this->snippet($reply, $profile->apiKey) . "\n";
 
         return ExitCode::SUCCESS;
     }
@@ -416,13 +440,17 @@ HELP;
     }
 
     /**
-     * Collapses newlines and truncates a reply to a one-line snippet.
+     * Removes the probe's credential before folding or truncating the reply.
      *
      * @param string $reply Raw generated reply
+     * @param ?string $apiKey Credential used for this probe
      * @return string First REPLY_SNIPPET_LEN chars, newlines collapsed to spaces
      */
-    private function snippet(string $reply): string
+    private function snippet(#[SensitiveParameter] string $reply, #[SensitiveParameter] ?string $apiKey): string
     {
+        if ($apiKey !== null && $apiKey !== '') {
+            $reply = str_replace($apiKey, '[redacted]', $reply);
+        }
         $oneLine = trim((string) preg_replace('/\s+/', ' ', $reply));
 
         return mb_substr($oneLine, 0, self::REPLY_SNIPPET_LEN);

@@ -15,6 +15,13 @@ use Hilos\Hilos;
 final class CatalogServiceKeys implements ServiceKeyOwnerInterface
 {
     /**
+     * @param ?list<string> $codes Read only these declarations, or null for the full catalog
+     */
+    public function __construct(private readonly ?array $codes = null)
+    {
+    }
+
+    /**
      * @return list<ServiceKeyRow> Declared keys whose consumers are present
      * @throws EnvException When a declared key cannot be read as a string from the env catalog
      */
@@ -22,6 +29,10 @@ final class CatalogServiceKeys implements ServiceKeyOwnerInterface
     {
         $rows = [];
         foreach (Hilos::serviceKeyCatalogClass()::getCatalog() as $code => $entry) {
+            if ($this->codes !== null && !in_array($code, $this->codes, true)) {
+                continue;
+            }
+
             $use = $entry[ServiceKeyCatalogConstants::ENTRY_USE] ?? null;
             if ($use !== null && !$use->isPresent()) {
                 continue;

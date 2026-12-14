@@ -92,7 +92,12 @@ class ModerationAgent extends AbstractHilosAgent
      *
      * @var list<string>
      */
-    public const array READS_DB = [HilosDbContext::moderationRules, HilosDbContext::settings, HilosDbContext::users];
+    public const array READS_DB = [
+        HilosDbContext::moderationRules,
+        HilosDbContext::settings,
+        HilosDbContext::users,
+        HilosDbContext::llmProviderKeys,
+    ];
 
     /**
      * The checks every initiator opens, and the complete uploads an image check names. The

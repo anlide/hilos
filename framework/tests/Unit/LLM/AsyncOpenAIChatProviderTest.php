@@ -234,13 +234,19 @@ final class AsyncOpenAIChatProviderTest extends TestCase
             $provider->tick(microtime(true) * TimeConstants::MS_PER_SECOND);
 
             $provider->startGenerate($messages, new ChatGenerateOptions());
-            $this->sendResponse($provider, $client, '{"usage":{"prompt_tokens":0},"error":"private response detail"}');
+            $this->sendResponse(
+                $provider,
+                $client,
+                '{"usage":{"prompt_tokens":0},"error":"private response detail: Provider rejected credential test-key"}',
+            );
             fclose($client->peer);
             self::assertTrue($provider->hasResult());
             try {
                 $provider->consumeResultWithUsage();
                 self::fail('An unusable response was accepted');
-            } catch (LLMResponseException) {
+            } catch (LLMResponseException $error) {
+                self::assertSame(LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID . 'expected a message with text', $error->getMessage());
+                self::assertStringNotContainsString('test-key', $error->getMessage());
                 self::assertFalse($provider->hasResult());
             }
 

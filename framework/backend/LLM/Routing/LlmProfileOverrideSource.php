@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\LLM\Routing;
 
+use Hilos\Core\Exception\LogicException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\LLM\Exception\LLMConfigurationException;
 
 /**
- * Post-resolution override seam for LLM profiles.
+ * Routing override seam for LLM profiles before credentials are attached.
  *
  * The router resolves a profile from the env-backed catalog, then hands it to the
  * project's override source (if one is set) and after it to the framework's own,
@@ -21,12 +22,13 @@ use Hilos\LLM\Exception\LLMConfigurationException;
 interface LlmProfileOverrideSource
 {
     /**
-     * Returns the effective profile, applying any runtime overrides.
+     * Applies runtime routing overrides before the router selects a credential.
      *
-     * @param LlmProfile $profile Profile resolved from the env-backed catalog
-     * @return LlmProfile Effective profile (unchanged when there is no override)
+     * @param LlmProfile $profile Profile routed from the env-backed catalog
+     * @return LlmProfile Profile with any routing changes applied
      * @throws EnvException When a required environment value is unavailable
-     * @throws LLMConfigurationException When provider configuration is incomplete
+     * @throws LLMConfigurationException When the provider configuration is invalid
+     * @throws LogicException When an override asks the local provider for a remote address
      * @throws SettingException When a setting cannot be read
      */
     public function override(LlmProfile $profile): LlmProfile;

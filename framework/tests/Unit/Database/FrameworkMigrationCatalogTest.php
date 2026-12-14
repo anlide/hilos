@@ -207,16 +207,21 @@ final class FrameworkMigrationCatalogTest extends TestCase
         $this->assertEquals($catalog->selectedUnits(SchemaCoreHilos::class), $catalog->selectedUnits(SchemaNoTablesHilos::class));
     }
 
-    public function testModerationSelectsTheRulesUnitOnlyWhileItIsDeclared(): void
+    public function testModerationSelectsItsSchemaUnitsOnlyWhileItIsDeclared(): void
     {
         $catalog = new FrameworkSchemaCatalog();
 
         $this->assertSame(
-            ['migration', 'migration_claim', 'admin_view_mode_latch', 'database_marker', 'user', 'session', 'moderation_rule'],
+            ['migration', 'migration_claim', 'admin_view_mode_latch', 'database_marker', 'user', 'session', 'moderation_rule', 'llm_provider_key'],
             array_column($catalog->selectedUnits(SchemaModerationHilos::class), 'key'),
         );
-        $this->assertNotContains('moderation_rule', array_column($catalog->selectedUnits(SchemaCoreHilos::class), 'key'));
-        $this->assertNotContains('moderation_rule', array_column($catalog->selectedUnits(SchemaNoModerationHilos::class), 'key'));
+        $this->assertSame(
+            ['migration', 'migration_claim', 'admin_view_mode_latch', 'database_marker', 'user', 'session'],
+            array_column($catalog->selectedUnits(SchemaCoreHilos::class), 'key'),
+        );
+        $otherUnits = array_column($catalog->selectedUnits(SchemaNoModerationHilos::class), 'key');
+        $this->assertNotContains('moderation_rule', $otherUnits);
+        $this->assertNotContains('llm_provider_key', $otherUnits);
     }
 
     public function testContactsSelectsContactBlockThenContactOnlyWhileDeclared(): void

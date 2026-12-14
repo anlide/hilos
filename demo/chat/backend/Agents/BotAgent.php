@@ -43,8 +43,10 @@ use Hilos\LLM\Exception\LLMException;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\LogicException as HilosLogicException;
 use Hilos\Database\Settings\Exception\SettingException;
 use LogicException;
+use SensitiveParameter;
 
 /**
  * Per-bot agent that schedules async LLM reactions and publishes generated messages through ChatAgent.
@@ -54,14 +56,14 @@ use LogicException;
 final class BotAgent extends AbstractLlmChatAgent
 {
     /**
-     * @var list<string> The bot row this agent answers for, plus the events and message details
-     *     it builds its prompt from. The library owns bots and the chat agent owns the event rows,
-     *     so this agent declares itself a reader of each collection it traverses.
+     * @var list<string> The bot it answers for, the events and message details it uses for prompts,
+     *     and the provider key its LLM profile resolves.
      */
     public const array READS_DB = [
         ChatDbContext::bots,
         ChatDbContext::events,
         ChatDbContext::eventMessages,
+        ChatDbContext::llmProviderKeys,
     ];
 
     /**
@@ -110,6 +112,7 @@ final class BotAgent extends AbstractLlmChatAgent
      * @throws AgentIndexRequiredException When agentIndex is empty
      * @throws InvalidAgentIndexException When agentIndex is not a positive integer
      * @throws LLMConfigurationException When the chat.bot profile cannot be resolved
+     * @throws HilosLogicException When routing asks the local provider for a remote address or key
      * @throws EnvException When a required environment value is unavailable
      * @throws SettingException When a setting cannot be read
      */
@@ -309,16 +312,20 @@ final class BotAgent extends AbstractLlmChatAgent
     }
 
     /**
-     * Hands a nonempty generated message to ChatAgent under its own receipt.
+     * Removes the active attempt's credential before handing a nonempty message to ChatAgent.
      *
      * @param string $text Generated message text
      * @throws InvalidArgumentException When an argument is invalid
      * @throws HilosException When the receipt cannot be opened or closed
      */
-    protected function handleResult(string $text): void
+    protected function handleResult(#[SensitiveParameter] string $text): void
     {
         $this->generationInFlight = false;
 
+        $apiKey = $this->profile->apiKey;
+        if ($apiKey !== null && $apiKey !== '') {
+            $text = str_replace($apiKey, '[redacted]', $text);
+        }
         $message = trim($text);
         if ($message !== '') {
             $this->lastMessageSentAt = microtime(true);

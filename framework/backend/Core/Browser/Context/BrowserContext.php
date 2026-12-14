@@ -136,6 +136,7 @@ use Hilos\Database\Object\Item\SecondFactor as ObjectSecondFactor;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ModelProviderServiceKeys;
 use Hilos\Runtime\Exception\Item\RtItemPropertyNotFoundException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotFoundException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
@@ -3405,8 +3406,9 @@ abstract class BrowserContext
         }
 
         if (Hilos::$sr?->hasPageDeliveryFailure($acceptKey) === true) {
-            if (($page === HilosPageConstants::HILOS_PUBLIC_CONTACTS || $page === HilosPageConstants::HILOS_CONTACTS)
-                && AbstractHilosPublicContactsPage::observesIntroLineChange($change)
+            if ((($page === HilosPageConstants::HILOS_PUBLIC_CONTACTS || $page === HilosPageConstants::HILOS_CONTACTS)
+                    && AbstractHilosPublicContactsPage::observesIntroLineChange($change))
+                || ($page === HilosPageConstants::HILOS_INTEGRATIONS_SECRETS && ModelProviderServiceKeys::codeForChange($change) !== null)
             ) {
                 $this->resendPageWhole($page, $acceptKey);
                 unset($signalTables[$acceptKey]);

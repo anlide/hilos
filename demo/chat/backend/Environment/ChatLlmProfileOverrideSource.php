@@ -8,6 +8,7 @@ use Demo\Chat\Constants\ChatLLMConstants;
 use Demo\Chat\Database\Settings\ChatSettingsConstants;
 use Demo\Chat\Hilos;
 use Hilos\Constants\EnvConstants;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -21,10 +22,10 @@ use Hilos\LLM\Routing\LlmProvider;
  * The runtime settings-override the router's ADR leaves as a seam: the bot
  * profile becomes authoritative from the CHAT_*_PROVIDER/MODEL/URL/TIMEOUT
  * settings (admin-editable via the settings page), while the analyzer
- * (env-only, no settings) and framework profiles pass through.
+ * (routing from env) and framework profiles pass through.
  * Provider is taken from the setting, so an admin can switch a role between
- * local and a remote provider; a remote provider's address and API key still come
- * from env, from the variables of that provider (never a settings row).
+ * local and a remote provider. The router attaches the selected provider's
+ * credential after the routing overrides.
  * An empty URL setting leaves the address the profile got from env, so an address
  * the environment gives one role (the test stand) reaches that role's agent.
  */
@@ -34,7 +35,8 @@ final class ChatLlmProfileOverrideSource implements LlmProfileOverrideSource
      * @param LlmProfile $profile Env-resolved profile to override
      * @return LlmProfile Effective profile with chat settings applied
      * @throws EnvException When a required environment fallback is unavailable
-     * @throws LLMConfigurationException When provider configuration is incomplete
+     * @throws LLMConfigurationException When the provider setting names an unknown provider
+     * @throws LogicException When the local provider is asked for a remote address
      * @throws SettingException When a profile setting cannot be read
      */
     public function override(LlmProfile $profile): LlmProfile
@@ -61,7 +63,8 @@ final class ChatLlmProfileOverrideSource implements LlmProfileOverrideSource
      * @param string $timeoutKey Timeout setting key
      * @return LlmProfile Effective profile with settings applied
      * @throws EnvException When an env variable the fallbacks name is missing from the catalog or of the wrong type
-     * @throws LLMConfigurationException When the setting names an unknown provider, or a remote one without its own API key
+     * @throws LLMConfigurationException When the setting names an unknown provider
+     * @throws LogicException When the local provider is asked for a remote address
      * @throws SettingException When a profile setting cannot be read
      */
     private function fromSettings(
@@ -78,13 +81,11 @@ final class ChatLlmProfileOverrideSource implements LlmProfileOverrideSource
 
         if ($provider === LlmProvider::LOCAL) {
             $url = Hilos::$setting[$urlKey]->string() ?: $this->localUrlFromEnv($profile);
-            $apiKey = null;
         } else {
             $url = $provider->remoteUrl();
-            $apiKey = $provider->requireApiKey($profile->key);
         }
 
-        return new LlmProfile($profile->key, $provider, $url, $model, $apiKey, $timeout, $profile->placement);
+        return new LlmProfile($profile->key, $provider, $url, $model, null, $timeout, $profile->placement);
     }
 
     /**

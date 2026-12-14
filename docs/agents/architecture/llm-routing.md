@@ -125,19 +125,21 @@ or `local`. The `openai` provider then sends Chat Completions to
 `<base>/openai/v1/chat/completions`; `external` uses its full `LLM_EXTERNAL_URL`
 base and appends `/chat/completions` to a nonempty path, or `/v1/chat/completions`
 when that path is empty. The router and the framework and chat override sources
-take a remote provider's address from `LlmProvider::remoteUrl()` and its key from
-`LlmProvider::requireApiKey()`.
+take a remote provider's address from `LlmProvider::remoteUrl()`.
 
-Two provider refusals raise `LLMConfigurationException`, in the env base or in
-an override:
+The working router first selects the provider from the saved profile settings
+and env defaults. With Moderation enabled, it reads that provider's stored API
+key afresh. A missing row or SQL `NULL` falls back to the same provider's env
+variable via `LlmProvider::requireApiKey()`. Projects without Moderation use
+env for remote keys. A storage read failure raises
+`LLMConfigurationException` before dispatch.
+
+The provider name and key also have these configuration refusals:
 
 - `Unknown LLM provider '<value>'; expected one of: local, external, openai, claude`
   for a name outside the list;
 - `LLM profile '<key>' selects provider '<provider>', but <variable> is empty`
   for a remote provider whose own key variable is empty.
-
-If env selects a remote provider and its key is empty, resolution stops at the
-env base before the router reads any saved setting.
 
 For `local`, the address comes from the role's `url` setting. An empty setting
 uses the role's `HILOS_MODERATION_*_URL`, then `LLM_LOCAL_URL`. The moderation
@@ -147,15 +149,22 @@ built-in `default` profile, `LLM_LOCAL_CHAT_MODEL` names the `local` model and
 `claude` included. See [Service keys](service-keys.md#model-provider-keys) for
 the credential sources an administrator sees.
 
+A new call resolves the key again. A call already in progress keeps its
+resolved profile and client until it finishes. Its refusal trace and logs
+redact that attempt's key even if a newer value has been stored.
+
 Use `llm:ping` to list profile keys, or `llm:ping hilos.moderation.text` to
 inspect a role's resolved provider, protocol, URL, model, timeout, placement and
-API key. The command reports from the CLI process's environment. Its `api key`
-line reads `present (fp <fingerprint>, env <variable>)`, naming the provider's
-key variable without printing the key, or `absent` for `local`. When resolution
-refuses, the command prints the refusal and a `Responsible env vars` line that
-includes the address and key variables of the remote provider env selects. Add
-`--probe` to send a minimal chat request to the resolved endpoint. Plain
-resolution is sufficient for comparing configurations.
+API key source. **Base profile (env)** uses `resolveBase()`, an env-only
+snapshot of the CLI process. **Effective profile** uses the working resolver
+with saved settings and the selected provider's database override or env key.
+The `api key` line reports a fingerprint and the source, either
+`database override` or `env <variable>`, and reads `absent` for a keyless
+profile. When effective resolution refuses, the command prints safe diagnostics
+and, for a profile configuration refusal, a `Responsible env vars` line that
+includes the address and key variables of the remote provider env selects.
+Add `--probe` to send a minimal chat request using the effective profile. The
+reply snippet redacts that attempt's key before shortening the text.
 
 #### Upgrading an existing external role
 

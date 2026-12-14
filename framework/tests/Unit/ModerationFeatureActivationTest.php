@@ -17,6 +17,7 @@ use Hilos\Core\Feature\FeatureDefinition;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\FeatureRequirements;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\Entity\Item\LlmProviderKey;
 use Hilos\Database\Entity\Item\ModerationRule;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
@@ -120,7 +121,7 @@ final class ModerationFeatureActivationTest extends TestCase
         $this->bindAppClass($this->boundAppClass);
     }
 
-    public function testTheRegistryRequiresTheModeratorTheSharedLibrariesTheFragmentAndTheTableAndMountsTheChecks(): void
+    public function testTheRegistryRequiresTheModeratorTheSharedLibrariesTheFragmentAndTheTablesAndMountsTheChecks(): void
     {
         $definition = (new FeatureRegistry())->definition(HilosFeature::MODERATION);
 
@@ -131,7 +132,7 @@ final class ModerationFeatureActivationTest extends TestCase
                 requiredAgents: [HilosAgentType::HILOS_MODERATOR],
                 requiredSharedAgents: [HilosAgentType::HILOS_MODERATION_RULES_LIBRARY, HilosAgentType::HILOS_SETTINGS_LIBRARY],
                 requiredCatalogFragments: [ModerationSettingsCatalog::class],
-                requiredDbTables: [ModerationRule::_table],
+                requiredDbTables: [ModerationRule::_table, LlmProviderKey::_table],
             ),
             $definition->requirements(),
         );

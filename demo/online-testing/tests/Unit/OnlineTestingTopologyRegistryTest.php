@@ -846,7 +846,7 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
         self::assertSame([HilosAgentType::HILOS_MODERATION_RULES_LIBRARY, HilosAgentType::HILOS_SETTINGS_LIBRARY],
             $requirements->requiredSharedAgents);
         self::assertSame([ModerationSettingsCatalog::class], $requirements->requiredCatalogFragments);
-        self::assertSame(['hilos_moderation_rule'], $requirements->requiredDbTables);
+        self::assertSame(['hilos_moderation_rule', 'hilos_llm_provider_key'], $requirements->requiredDbTables);
         $previousRt = Hilos::$rt;
         try {
             Hilos::$rt = new OnlineTestingRtContext();

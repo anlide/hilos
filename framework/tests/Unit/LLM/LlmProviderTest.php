@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\LLM;
 
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LLMConstants;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -13,6 +14,7 @@ use Hilos\LLM\Routing\LlmProtocol;
 use Hilos\LLM\Routing\LlmProvider;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Unit tests for the closed provider list (HIL-332): each provider's protocol, address and API key variable.
@@ -120,5 +122,22 @@ final class LlmProviderTest extends TestCase
         $this->expectExceptionMessage("LLM profile 'default' selects provider 'openai', but LLM_OPENAI_API_KEY is empty");
 
         LlmProvider::OPENAI->requireApiKey('default');
+    }
+
+    public function testProviderKeyStorageIsSkippedInAProjectWithoutModeration(): void
+    {
+        $appClass = Hilos::appClass();
+        $previousDb = Hilos::$db;
+        $db = $this->createMock(HilosDbContext::class);
+        $db->expects(self::never())->method('__get');
+        Hilos::$db = $db;
+        $binding = new ReflectionProperty(Hilos::class, 'appClass');
+        $binding->setValue(null, Hilos::class);
+        try {
+            self::assertNull(LlmProvider::OPENAI->readStoredApiKey());
+        } finally {
+            Hilos::$db = $previousDb;
+            $binding->setValue(null, $appClass);
+        }
     }
 }

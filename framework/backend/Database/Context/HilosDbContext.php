@@ -61,6 +61,7 @@ use Hilos\Database\View\Collection\Locales as DbCollectionLocales;
 use Hilos\Database\View\Collection\I18nReflows as DbCollectionI18nReflows;
 use Hilos\Database\View\Collection\ProbeValues as DbCollectionProbeValues;
 use Hilos\Database\View\Collection\ModerationRules as DbCollectionModerationRules;
+use Hilos\Database\View\Collection\LlmProviderKeys as DbCollectionLlmProviderKeys;
 use Hilos\Database\View\Collection\NotificationDeliveries as DbCollectionNotificationDeliveries;
 use Hilos\Database\View\Collection\NotificationPreferences as DbCollectionNotificationPreferences;
 use Hilos\Database\View\Collection\Notifications as DbCollectionNotifications;
@@ -121,6 +122,7 @@ use Hilos\Database\Actions\Collection\LanguageNamesActions;
 use Hilos\Database\Actions\Collection\LocalesActions;
 use Hilos\Database\Actions\Collection\I18nReflowsActions;
 use Hilos\Database\Actions\Collection\ProbeValuesActions;
+use Hilos\Database\Actions\Collection\LlmProviderKeysActions;
 use Hilos\Database\Actions\Collection\ModerationRulesActions;
 use Hilos\Database\Actions\Collection\NotificationDeliveriesActions;
 use Hilos\Database\Actions\Collection\NotificationPreferencesActions;
@@ -161,6 +163,7 @@ use Hilos\Database\Actions\Item\FileVariantActions;
 use Hilos\Database\Actions\Item\LanguageActions;
 use Hilos\Database\Actions\Item\LanguageNameActions;
 use Hilos\Database\Actions\Item\LocaleActions;
+use Hilos\Database\Actions\Item\LlmProviderKeyActions;
 use Hilos\Database\Actions\Item\NotificationActions;
 use Hilos\Database\Actions\Item\NotificationDeliveryActions;
 use Hilos\Database\Actions\Item\OAuthProviderActions;
@@ -233,6 +236,7 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
  * @property-read DbCollectionI18nReflows $i18nReflows Fingerprint of the catalog last taken into the reference tables
  * @property-read DbCollectionProbeValues $probeValues Synthetic cluster database probe values
  * @property-read DbCollectionModerationRules $moderationRules Administrators' own rules per moderation kind
+ * @property-read DbCollectionLlmProviderKeys $llmProviderKeys Private key configuration of remote LLM providers
  * @property-read DbCollectionChangeLogTables $changeLogTables
  * @property-read DbCollectionChangeLogFields $changeLogFields
  * @property-read DbCollectionChangeLogReceipts $changeLogReceipts
@@ -348,6 +352,7 @@ abstract class HilosDbContext extends DbContext
     public const string i18nReflow = 'i18nReflow';
     public const string probeValues = 'probeValues';
     public const string moderationRules = 'moderationRules';
+    public const string llmProviderKeys = 'llmProviderKeys';
     public const string contactBlocks = 'contactBlocks';
     public const string contacts = 'contacts';
 
@@ -707,6 +712,13 @@ abstract class HilosDbContext extends DbContext
             DbCollectionModerationRules::class,
             ModerationRulesActions::class,
             ModerationRuleActions::class,
+        );
+        $this->mountFramework(
+            self::llmProviderKeys,
+            Objects::LAZY_STRATEGY_KEY,
+            DbCollectionLlmProviderKeys::class,
+            LlmProviderKeysActions::class,
+            LlmProviderKeyActions::class,
         );
         $this->mountFramework(
             self::users,

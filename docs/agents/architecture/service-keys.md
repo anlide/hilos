@@ -71,12 +71,11 @@ or an env catalog constant, and `null` leaves the row without an env source.
 `OAUTH_<P>_CLIENT_SECRET` is an example of a demo's naming convention. The
 catalog lists the credential once under its provider.
 
-Integrations shows three environment-backed rows for model providers:
-**API key · OpenAI-compatible service**, **API key · OpenAI**, and
-**API key · Claude**. Each row reads its own environment variable and reports
-its source and availability using the node coverage rules. The compatible
-service keeps the `LLM_EXTERNAL_API_KEY` row code for the `external` provider.
-Each row links to Settings when the project serves it. See
+Integrations shows **API key · OpenAI-compatible service**, **API key ·
+OpenAI**, and **API key · Claude**. The declarations in `ServiceKeyCatalogStub`
+keep their labels, Settings links and environment variable names.
+`ModelProviderServiceKeys` supplies those same rows with the effective
+source for `external`, `openai`, and `claude`, respectively. See
 [profile resolution](llm-routing.md#2-resolution-env-defaults-settings-override).
 
 The connector registry owns connector keys under HIL-203. Billing declares
@@ -154,7 +153,7 @@ collector picture updates Overview and the Service keys table through the
 existing browser fan-out, including the table's current window and pending
 changes under Apply.
 
-A committed provider change also refreshes an open Service keys window through
+A committed OAuth provider change also refreshes an open Service keys window through
 the existing fan-out. The table and Overview use the existing cluster
 presence picture to show confirmed partial coverage and link to Daemon. This
 path was verified on the concert-tickets cluster with two of five nodes
@@ -228,6 +227,11 @@ those writes.
 
 ### Model Provider Keys
 
+The built-in catalog currently presents these rows as read-only. The server
+integration fixture registers the writable owner and exercises the existing
+administrator-only Set action. The index agent's Add and Update claims cover
+the writes. The owner can also clear the stored override internally.
+
 Choose the [provider and model in Settings](moderation.md#models-and-settings).
 For the OpenAI image role in that example, find the OpenAI row in
 **Integrations → Service keys**.
@@ -240,18 +244,23 @@ can still run checks after reset. Set, Replace and Reset affect only the
 selected provider's key
 (not in the code yet — HIL-2537).
 
-The key owner's private storage supplies **Set here** over **From env**.
-If neither source supplies a key, the row shows **Not set** and a role that
-selects that provider [fails before dispatch](moderation.md#finding-a-check-in-logs).
-The browser and diagnostics omit the value. The stored key follows the
+With Moderation enabled, the owner reads the private `hilos_llm_provider_key`
+table afresh. A stored value gives **Set here** across the cluster. A missing
+row or SQL `NULL` leaves **From env** and its node coverage, or **Not set** if
+env has no key. Projects without Moderation read env alone. A storage failure
+on a project with Moderation fails the read. The stored key follows the
 [settable-key storage rules](#the-value-never-reaches-a-browser), including
-`NULLIFY` on anonymized restore (not in the code yet — HIL-2536).
+`NULLIFY` on anonymized restore.
 
-After normal synchronization, the next moderation check uses the updated
-effective key without restarting the moderator. A call already sent keeps its
-original profile and key. To verify rotation or either reset outcome on a
-cluster, change the key on one node and start the next moderation check on
-another after synchronization (not in the code yet — HIL-2542).
+A committed Add or Update refreshes Overview and the existing Service keys
+row under the window's normal filter and facet rules. DB sync identifies the
+provider and the browser receives its presence and source.
+
+The next moderation check reads the current key. An active check keeps its
+resolved profile and client, including the key used to redact its diagnostics.
+To verify rotation or either reset outcome on a cluster, change the key on one
+node and start the next moderation check on another after synchronization
+(not in the code yet — HIL-2542).
 
 For an existing `external` role, keep its configured env key during the
 [upgrade](llm-routing.md#upgrading-an-existing-external-role). The existing env

@@ -14,6 +14,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
@@ -26,6 +27,8 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\LlmProviderKey;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogStub;
 use Hilos\Hilos;
@@ -40,7 +43,7 @@ use ReflectionProperty;
 /** Integration coverage for service-key sources and their writes. */
 final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCase
 {
-    private const array TABLES = ['hilos_oauth_provider'];
+    private const array TABLES = ['hilos_oauth_provider', LlmProviderKey::_table];
 
     private const string WRITER_ID = 'service-key-catalog-test';
 
@@ -217,6 +220,32 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
         }
     }
 
+    public function testOAuthOperationsContinueWhenModelKeyStorageIsUnavailable(): void
+    {
+        Database::sql('DROP TABLE `' . LlmProviderKey::_table . '`');
+        putenv(EnvConstants::MAIL_SMTP_USERNAME->name . '=fixture-client-id');
+        $code = OAuthProviderPreset::GITHUB->value;
+        $catalog = new ServiceKeyCatalog();
+        $source = new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX);
+
+        $catalog->set($code, self::DATABASE_SECRET, $source);
+        $descriptor = ServiceKeyCatalogTestDirectory::get($code);
+        self::assertNotNull($descriptor);
+        $resolver = new OAuthConfigResolver();
+        self::assertSame(self::DATABASE_SECRET, $resolver->providerConfig($descriptor)?->clientSecret);
+
+        $info = $catalog->resetInfo($code);
+        self::assertSame(ServiceKeySource::HERE, $info->source);
+        self::assertSame(ServiceKeySource::ENV, $info->afterSource);
+        self::assertNull($info->warning);
+        $catalog->reset($code, ServiceKeySource::ENV, false, $source);
+        self::assertSame(self::ENVIRONMENT_SECRET, $resolver->providerConfig($descriptor)?->clientSecret);
+
+        $this->expectException(DatabaseException::class);
+        $this->expectExceptionMessage('Could not read the stored API key for LLM provider');
+        $catalog->rows();
+    }
+
     public function testOAuthResetRefusesAnAbsentOverrideOrStaleConfirmation(): void
     {
         $code = OAuthProviderPreset::GITHUB->value;
@@ -367,6 +396,7 @@ final class ServiceKeyCatalogTestDbContext extends HilosDbContext
 /** A test project that declares one OAuth preset for the service-key catalog. */
 final class ServiceKeyCatalogTestHilos extends Hilos
 {
+    protected const array FEATURES = [HilosFeature::MODERATION];
     protected const string OAUTH_PROVIDER_DIRECTORY = ServiceKeyCatalogTestDirectory::class;
     protected const string AUTH_METHOD_DIRECTORY = ServiceKeyCatalogTestAuthMethodDirectory::class;
 

@@ -27,7 +27,7 @@ final class ServiceKeyCatalog
      */
     public function __construct(?array $sources = null)
     {
-        $this->sources = $sources ?? [new CatalogServiceKeys(), new OAuthServiceKeys()];
+        $this->sources = $sources ?? [new CatalogServiceKeys(), new ModelProviderServiceKeys(), new OAuthServiceKeys()];
     }
 
     /**
@@ -52,7 +52,7 @@ final class ServiceKeyCatalog
      */
     public function row(string $code): ?ServiceKeyRow
     {
-        return $this->entries()[$code][0] ?? null;
+        return $this->entries($code)[$code][0] ?? null;
     }
 
     /**
@@ -107,7 +107,7 @@ final class ServiceKeyCatalog
      */
     private function writableOwner(string $code): ServiceKeyWritableOwnerInterface
     {
-        $entry = $this->entries()[$code] ?? null;
+        $entry = $this->entries($code)[$code] ?? null;
         if ($entry === null) {
             throw new TableActionException('This service key is unknown.');
         }
@@ -121,19 +121,20 @@ final class ServiceKeyCatalog
     }
 
     /**
+     * @param ?string $code Select one visible entry, or null for the full catalog
      * @return array<string, array{ServiceKeyRow, ServiceKeyOwnerInterface}> Visible rows and their owners, keyed by code
      * @throws DatabaseException When a provider's row cannot be read
      * @throws EnvException When the environment configuration for a key is invalid
      * @throws LogicException When the OAuth collections or provider declaration are misconfigured
      * @throws InvalidArgumentException When a provider row lookup is invalid
      */
-    private function entries(): array
+    private function entries(?string $code = null): array
     {
         $sourceRows = [];
         $oauthEnvKeys = [];
         foreach ($this->sources as $index => $owner) {
             try {
-                $sourceRows[$index] = $owner->rows();
+                $sourceRows[$index] = $owner instanceof ModelProviderServiceKeys ? $owner->rows($code) : $owner->rows();
             } catch (DatabaseException|EnvException|LogicException|InvalidArgumentException $failure) {
                 throw $failure;
             } catch (Throwable $failure) {
@@ -151,9 +152,18 @@ final class ServiceKeyCatalog
         $entries = [];
         foreach ($this->sources as $index => $owner) {
             foreach ($sourceRows[$index] as $row) {
-                if ($owner instanceof CatalogServiceKeys && isset($oauthEnvKeys[$row->code])) {
+                if ($code !== null && $row->code !== $code) {
                     continue;
                 }
+                if (($owner instanceof CatalogServiceKeys || $owner instanceof ModelProviderServiceKeys) && isset($oauthEnvKeys[$row->code])) {
+                    continue;
+                }
+                if ($owner instanceof ModelProviderServiceKeys && ($entries[$row->code][1] ?? null) instanceof CatalogServiceKeys) {
+                    // Keep the environment declaration's display position.
+                    $entries[$row->code] = [$row, $owner];
+                    continue;
+                }
+
                 $entries[$row->code] ??= [$row, $owner];
             }
         }

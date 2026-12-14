@@ -41,6 +41,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseMarker;
 use Hilos\Database\DatabaseMarkerRow;
 use Hilos\Database\Entity\Item\ContactBlock as EntityContactBlock;
+use Hilos\Database\Entity\Item\LlmProviderKey as EntityLlmProviderKey;
 use Hilos\Database\Entity\Item\NotificationDelivery as EntityNotificationDelivery;
 use Hilos\Database\Migration;
 use Hilos\Database\MigrationClaim;
@@ -54,6 +55,10 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogStub;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
+use Hilos\LLM\Routing\LlmApiKeySource;
+use Hilos\LLM\Routing\LlmProfileCatalogConstants;
+use Hilos\LLM\Routing\LlmProvider;
+use Hilos\LLM\Routing\LlmRouter;
 use Hilos\Log\LogLineReader;
 use Hilos\Notification\DeferredNotificationQueue;
 use Hilos\Notification\Delivery\DeliveryStatus;
@@ -62,6 +67,7 @@ use Hilos\Notification\NotificationDraft;
 use Hilos\Notification\NotificationSeverity;
 use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\LlmModerationTestHilos;
 use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\Users\AdminAudience;
 use Hilos\Utils\LogLevel;
@@ -188,6 +194,8 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
     /** Whether a restore fixture raised the delivery journal table. */
     private bool $deliveryTableRaised = false;
 
+    private bool $llmProviderKeyTableRaised = false;
+
     /** Previous operation-log address; every case writes its evidence in its own fixture store. */
     private string|false $previousLogFile = false;
 
@@ -274,6 +282,10 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
         }
         if ($this->deliveryTableRaised) {
             $steps[] = static fn () => Database::sql('DROP TABLE IF EXISTS `' . EntityNotificationDelivery::_table . '`',
+                index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        }
+        if ($this->llmProviderKeyTableRaised) {
+            $steps[] = static fn () => Database::sql('DROP TABLE IF EXISTS `' . EntityLlmProviderKey::_table . '`',
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX);
         }
         $steps[] = $this->dropNotificationTables(...);
@@ -2141,6 +2153,57 @@ SQL);
             'Every declared column must carry its replacement, derived from the primary key',
         );
         $this->assertSame([], $this->tokenRows(), 'A purged table must arrive empty');
+    }
+
+    /** @return iterable<string, array{RestoreEnvDecision, ?string}> Restore verdict and imported API key */
+    public static function llmProviderKeyRestoreCases(): iterable
+    {
+        yield 'physical restore' => [RestoreEnvDecision::ALLOW, 'fixture-model-key'];
+        yield 'anonymized restore' => [RestoreEnvDecision::REQUIRE_ANONYMIZATION, null];
+    }
+
+    #[DataProvider('llmProviderKeyRestoreCases')]
+    public function testRestoreKeepsTheProviderAndAppliesTheCredentialVerdict(
+        RestoreEnvDecision $decision,
+        ?string $expectedKey,
+    ): void {
+        $provider = LlmProvider::OPENAI;
+        $table = EntityLlmProviderKey::_table;
+        $stub = dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_llm_provider_key.sql';
+        $this->publishFixtureBackup(
+            (string)file_get_contents($stub) . "INSERT INTO `{$table}` VALUES ('{$provider->value}', 'fixture-model-key');\n",
+        );
+        $this->llmProviderKeyTableRaised = true;
+        Hilos::$db = new class extends HilosDbContext {
+        };
+        Hilos::$db->configure();
+        PiiRestoreTestHilos::initBrowser();
+
+        new BackupRestorer()->restore(self::BACKUP_ID, BackupScope::FULL, $decision);
+
+        self::assertSame([['provider' => $provider->value, 'api_key' => $expectedKey]], Database::sql(
+            "SELECT `provider`, `api_key` FROM `{$table}`",
+        )->rows());
+        self::assertSame($expectedKey, Hilos::$db->llmProviderKeys->readApiKey($provider));
+
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, LlmModerationTestHilos::class);
+        $providerEnv = EnvConstants::LLM_CHAT_PROVIDER->name;
+        $keyEnv = EnvConstants::LLM_OPENAI_API_KEY->name;
+        $previousProvider = getenv($providerEnv);
+        $previousKey = getenv($keyEnv);
+        $fallbackKey = 'fixture-env-fallback';
+        try {
+            putenv("{$providerEnv}={$provider->value}");
+            putenv("{$keyEnv}={$fallbackKey}");
+            $router = new LlmRouter();
+            $profile = $router->resolve(LlmProfileCatalogConstants::DEFAULT_PROFILE);
+            self::assertSame($expectedKey ?? $fallbackKey, $profile->apiKey);
+            self::assertSame($expectedKey === null ? LlmApiKeySource::ENV : LlmApiKeySource::DATABASE, $profile->apiKeySource);
+            self::assertSame($fallbackKey, $router->resolveBase(LlmProfileCatalogConstants::DEFAULT_PROFILE)->apiKey);
+        } finally {
+            putenv($previousProvider === false ? $providerEnv : "{$providerEnv}={$previousProvider}");
+            putenv($previousKey === false ? $keyEnv : "{$keyEnv}={$previousKey}");
+        }
     }
 
     public function testASchemaOnlyRestoreLeavesThePassUnrun(): void

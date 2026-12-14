@@ -12,7 +12,9 @@ use Demo\Chat\Environment\ChatLlmProfileCatalog;
 use Demo\Chat\Environment\ChatLlmProfileOverrideSource;
 use Hilos\Constants\LLMConstants;
 use Hilos\Database\Context\DbContext;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Settings\SettingsAccessor;
+use Hilos\Database\View\Collection\LlmProviderKeys;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
@@ -85,6 +87,7 @@ final class ChatLlmProfileCatalogTest extends TestCase
     {
         putenv('CHAT_BOT_PROVIDER=' . LLMConstants::PROVIDER_EXTERNAL);
         putenv('LLM_EXTERNAL_API_KEY=sk-test');
+        $this->expectNoStoredKey(LlmProvider::EXTERNAL);
 
         $bot = $this->router()->resolve(ChatLLMConstants::PROFILE_BOT);
 
@@ -99,6 +102,7 @@ final class ChatLlmProfileCatalogTest extends TestCase
         putenv('CHAT_BOT_PROVIDER=' . LLMConstants::PROVIDER_OPENAI);
         putenv('LLM_OPENAI_API_KEY=sk-openai');
         putenv('LLM_EXTERNAL_API_KEY=sk-external');
+        $this->expectNoStoredKey(LlmProvider::OPENAI);
 
         $bot = $this->router()->resolve(ChatLLMConstants::PROFILE_BOT);
 
@@ -131,6 +135,8 @@ final class ChatLlmProfileCatalogTest extends TestCase
 
     public function testTheChatOverrideKeepsItsRolesWhileTheFrameworkSettingsHaveTheBuiltInOnes(): void
     {
+        putenv('CHAT_BOT_PROVIDER=' . LlmProvider::EXTERNAL->value);
+        putenv('LLM_EXTERNAL_API_KEY=');
         // No database: each setting reads the value saved below, or else its catalog default.
         Hilos::$db = null;
         $settings = new class (SettingsCatalog::class) extends SettingsAccessor {
@@ -151,8 +157,21 @@ final class ChatLlmProfileCatalogTest extends TestCase
         Hilos::$setting = $settings;
         $router = new LlmRouter(ChatLlmProfileCatalog::class, new ChatLlmProfileOverrideSource());
 
-        self::assertSame('bot-saved', $router->resolve(ChatLLMConstants::PROFILE_BOT)->model);
+        $bot = $router->resolve(ChatLLMConstants::PROFILE_BOT);
+        self::assertSame('bot-saved', $bot->model);
+        self::assertSame(LlmProvider::LOCAL, $bot->provider);
+        self::assertNull($bot->apiKey);
         self::assertSame('text-saved', $router->resolve(ModerationLlmConstants::PROFILE_TEXT)->model);
         self::assertSame('image-saved', $router->resolve(ModerationLlmConstants::PROFILE_IMAGE)->model);
+    }
+
+    /** @param LlmProvider $provider Provider for which the test storage has no override */
+    private function expectNoStoredKey(LlmProvider $provider): void
+    {
+        $keys = $this->createMock(LlmProviderKeys::class);
+        $keys->expects(self::once())->method('readApiKey')->with($provider)->willReturn(null);
+        $db = $this->createMock(HilosDbContext::class);
+        $db->method('__get')->with(HilosDbContext::llmProviderKeys)->willReturn($keys);
+        Hilos::$db = $db;
     }
 }

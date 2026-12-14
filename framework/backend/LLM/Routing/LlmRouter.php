@@ -6,6 +6,7 @@ namespace Hilos\LLM\Routing;
 
 use Hilos\Constants\LLMConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
@@ -74,40 +75,71 @@ class LlmRouter
      *
      * The project's override source runs first, the framework's last. The
      * framework's reads its settings afresh on every call, so the next resolve
-     * after a saved change already returns the changed built-in profile.
+     * after a saved change already returns the changed built-in profile. The
+     * selected provider's credential is read after both overrides.
      *
      * @param string $profileKey Profile key, e.g. 'default'
      * @return LlmProfile Effective profile (base plus the runtime overrides)
      * @throws LLMConfigurationException When the key is not declared, the provider
-     *   is invalid, or a remote provider is selected without its own API key
+     *   is invalid, or the selected provider's API key cannot be resolved
+     * @throws LogicException When a remote provider is wired to the local address or key path
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting
      */
     public function resolve(string $profileKey): LlmProfile
     {
-        $base = $this->resolveBase($profileKey);
+        $base = $this->profileFromEnv($profileKey);
+        $profile = $this->frameworkOverrides->override($this->overrides?->override($base) ?? $base);
 
-        return $this->frameworkOverrides->override($this->overrides?->override($base) ?? $base);
+        return $this->withApiKey($profile, effective: true);
     }
 
     /**
      * Resolves a profile key to its env-backed profile, before any override.
      *
-     * The pre-override half of {@see resolve()}: it turns catalog plus env into an
-     * immutable profile without consulting either runtime override source. Kept
-     * public so an operator tool can show what env resolves to versus what the
-     * overrides changed, from one code path rather than two.
+     * Includes the env credential of the selected provider for operator diagnostics.
      *
      * @param string $profileKey Profile key, e.g. 'default'
      * @return LlmProfile Env-backed profile, before any runtime override
      * @throws LLMConfigurationException When the key is not declared, the provider
      *   is invalid, or a remote provider is selected without its own API key
-     *
+     * @throws LogicException When a remote provider is wired to the local address or key path
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
      */
     public function resolveBase(string $profileKey): LlmProfile
+    {
+        return $this->withApiKey($this->profileFromEnv($profileKey), effective: false);
+    }
+
+    /**
+     * Builds a chat client whose calls are journaled under the resolved profile and provider.
+     *
+     * @param string $profileKey Profile key, e.g. 'default'
+     * @return AsyncChatLLMInterface Async chat client configured for the profile
+     * @throws LLMConfigurationException When the profile cannot be resolved, a remote API key is missing,
+     *   or the Claude base URL is invalid
+     * @throws LogicException When a remote provider is wired to the local address or key path
+     * @throws EnvException When an env variable the profile names is missing, outside
+     *   the catalog, or of the wrong type
+     * @throws SettingException When a profile override cannot read its setting
+     */
+    public function chatClientFor(string $profileKey): AsyncChatLLMInterface
+    {
+        return ClientFactory::createChatClientForProfile($this->resolve($profileKey));
+    }
+
+    /**
+     * Builds the routing inputs shared by env-only resolution and runtime overrides.
+     *
+     * @param string $profileKey Profile key in the catalog
+     * @return LlmProfile Profile before any credential is attached
+     * @throws LLMConfigurationException When the profile or its provider is unknown
+     * @throws LogicException When the local provider is asked for a remote address
+     * @throws EnvException When a profile environment variable cannot be read
+     */
+    private function profileFromEnv(string $profileKey): LlmProfile
     {
         $catalog = $this->catalog();
         if (!array_key_exists($profileKey, $catalog)) {
@@ -123,10 +155,8 @@ class LlmRouter
                 $entry[LlmProfileCatalogConstants::LOCAL_URL_FALLBACK_ENV] ?? null,
             );
             $model = Hilos::$env[$entry[LlmProfileCatalogConstants::LOCAL_MODEL_ENV]]->string();
-            $apiKey = null;
         } else {
             $url = $provider->remoteUrl();
-            $apiKey = $provider->requireApiKey($profileKey);
             $model = Hilos::$env[$entry[LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV]]->string();
         }
 
@@ -140,25 +170,39 @@ class LlmRouter
             $provider,
             $url,
             $model,
-            $apiKey,
+            null,
             $timeoutSec,
             $entry[LlmProfileCatalogConstants::PLACEMENT] ?? null,
         );
     }
 
     /**
-     * Builds a chat client whose calls are journaled under the resolved profile and provider.
+     * Attaches the selected provider's key and its provenance in one resolution.
      *
-     * @param string $profileKey Profile key, e.g. 'default'
-     * @return AsyncChatLLMInterface Async chat client configured for the profile
-     * @throws LLMConfigurationException When the profile cannot be resolved, a remote API key is missing,
-     *   or the Claude base URL is invalid
-     * @throws EnvException When an env variable the profile names is missing, outside
-     *   the catalog, or of the wrong type
-     * @throws SettingException When a profile override cannot read its setting
+     * @param LlmProfile $profile Routed profile
+     * @param bool $effective Whether stored overrides apply
+     * @return LlmProfile Profile ready for client construction
+     * @throws LLMConfigurationException When the selected provider's key cannot be resolved
+     * @throws EnvException When the selected provider's key variable cannot be read
+     * @throws LogicException When the local provider is asked for a key
      */
-    public function chatClientFor(string $profileKey): AsyncChatLLMInterface
+    private function withApiKey(LlmProfile $profile, bool $effective): LlmProfile
     {
-        return ClientFactory::createChatClientForProfile($this->resolve($profileKey));
+        if ($profile->provider === LlmProvider::LOCAL) {
+            return $profile;
+        }
+
+        $storedKey = $effective ? $profile->provider->readStoredApiKey() : null;
+
+        return new LlmProfile(
+            $profile->key,
+            $profile->provider,
+            $profile->url,
+            $profile->model,
+            $storedKey ?? $profile->provider->requireApiKey($profile->key),
+            $profile->timeoutSec,
+            $profile->placement,
+            $storedKey !== null ? LlmApiKeySource::DATABASE : LlmApiKeySource::ENV,
+        );
     }
 }

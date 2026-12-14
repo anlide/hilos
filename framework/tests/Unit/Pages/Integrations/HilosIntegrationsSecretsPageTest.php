@@ -91,7 +91,7 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
         self::assertSame([
             BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
         ], ServiceKeysTestPage::BROWSER);
-        self::assertSame([HilosDbContext::oauthProviders], ServiceKeysTestPage::READS_DB);
+        self::assertSame([HilosDbContext::oauthProviders, HilosDbContext::llmProviderKeys], ServiceKeysTestPage::READS_DB);
         self::assertSame([
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => HilosIntegrationsServiceKeySetActionDTO::class,
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO => HilosIntegrationsServiceKeyResetInfoActionDTO::class,

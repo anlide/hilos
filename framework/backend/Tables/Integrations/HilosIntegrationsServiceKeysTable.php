@@ -29,6 +29,7 @@ use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
+use Hilos\Integrations\ServiceKey\ModelProviderServiceKeys;
 use Hilos\Integrations\ServiceKey\OAuthServiceKeys;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Integrations\ServiceKey\ServiceKeyEnvPresence;
@@ -62,7 +63,7 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
 
     /**
      * @param SourceChange $change Committed source change
-     * @return ?TableRowMutationDTO Updated key row for a declared OAuth provider
+     * @return ?TableRowMutationDTO Updated key row for a declared provider
      * @throws DatabaseException When a provider's row cannot be read
      * @throws EnvException When the environment configuration for a key is invalid
      * @throws LogicException When the OAuth collections or provider declaration are misconfigured
@@ -70,11 +71,9 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
      */
     public function buildMutationForSourceEvent(SourceChange $change): ?TableRowMutationDTO
     {
-        if (!in_array($change->sourceKey, OAuthServiceKeys::READS_DB, true)) {
-            return null;
-        }
-
-        $key = HilosSecurityOAuthProvidersTable::providerKeyFromSourceChange($change);
+        $key = in_array($change->sourceKey, OAuthServiceKeys::READS_DB, true)
+            ? HilosSecurityOAuthProvidersTable::providerKeyFromSourceChange($change)
+            : ModelProviderServiceKeys::codeForChange($change);
         $row = $key === null ? null : (new ServiceKeyCatalog())->row($key);
 
         return $row === null ? null : $this->mutation(

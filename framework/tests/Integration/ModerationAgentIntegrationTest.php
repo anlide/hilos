@@ -40,6 +40,7 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
+use Hilos\Database\Entity\Item\LlmProviderKey as EntityLlmProviderKey;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\View\Item\ModerationRule;
@@ -69,6 +70,7 @@ use Hilos\LLM\Exception\LLMRequestException;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
+use Hilos\LLM\Routing\LlmApiKeySource;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
@@ -111,8 +113,8 @@ use ReflectionProperty;
 use Throwable;
 
 /**
- * Unmarked environment owner: beside the parent's person and settings tables it stands the rules
- * table, and around them everything the moderator reads in a node - the settings accessor, the LLM
+ * Unmarked environment owner: beside the parent's tables it stands the rules and provider keys,
+ * and around them everything the moderator reads in a node - the settings accessor, the LLM
  * router with the framework's override, the runtime queue and the uploads, a temporary directory
  * the image comes from - with the claims of the agents that write each of them, and a log file of
  * the case's own for what the moderator writes down.
@@ -130,9 +132,8 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
     private ?BrowserContext $previousBrowser = null;
     /** @var string|false External API key the process environment held before the case, false when none */
     private string|false $previousExternalKey = false;
-    /** Whether the parent's connection and schema came up, so this environment's own SQL may run */
-    private bool $databaseReady = false;
-    private bool $rulesTableCreated = false;
+    /** @var list<string> Tables created after the parent's schema, including partial setup */
+    private array $createdModerationTables = [];
     /** Temporary directory of the case, or null until it is chosen */
     private ?string $tmpPath = null;
     /** Log file the moderator writes why a check went unavailable, or null until it is chosen */
@@ -143,7 +144,7 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
     private LogLevel $previousWriteLevel = LogLevel::Debug;
 
     /**
-     * Keeps what the case replaces, adds the rules table to the parent's schema and mounts the
+     * Keeps what the case replaces, adds moderation tables to the parent's schema and mounts the
      * moderator's surroundings; every case starts with no external API key in the environment.
      */
     protected function prepareIntegrationEnvironment(): void
@@ -158,9 +159,10 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
         $this->previousErrorLogFile = new ReflectionProperty(Logger::class, 'errorLogFile')->getValue();
         $this->previousWriteLevel = Logger::writeLevel();
         parent::prepareIntegrationEnvironment();
-        $this->databaseReady = true;
-        self::runRulesStub(down: false);
-        $this->rulesTableCreated = true;
+        foreach ([self::RULES_TABLE, EntityLlmProviderKey::_table] as $table) {
+            self::runModerationStub($table, down: false);
+            $this->createdModerationTables[] = $table;
+        }
         Schema::reset();
         Schema::initialize();
 
@@ -191,6 +193,12 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
             TruthSourceKeys::all(),
             HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
         );
+        TruthSourceRegistry::register(
+            HilosDbContext::llmProviderKeys,
+            TruthSourceKeys::all(),
+            HilosAgentType::HILOS_INDEX,
+            TruthSourceOperations::of(TruthSourceOperation::Add, TruthSourceOperation::Update),
+        );
         RtTruthSourceRegistry::register(
             StateHilosModerationCheck::RT_COLLECTION,
             TruthSourceKeys::set(HilosAgentType::HILOS_USERS_LIBRARY),
@@ -201,7 +209,7 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
     }
 
     /**
-     * Drops the rules table, deletes the temporary files, takes the claims back and restores what
+     * Drops the moderation tables, deletes the temporary files, takes the claims back and restores what
      * the case replaced, and lets the parent release in every outcome; the first failure is
      * reported after all of it ran.
      */
@@ -209,22 +217,22 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
     {
         $failures = [];
         TruthSourceRegistry::unregister(HilosDbContext::moderationRules, HilosAgentType::HILOS_MODERATION_RULES_LIBRARY);
+        TruthSourceRegistry::unregister(HilosDbContext::llmProviderKeys, HilosAgentType::HILOS_INDEX);
         RtTruthSourceRegistry::unregister(StateHilosModerationCheck::RT_COLLECTION, HilosAgentType::HILOS_USERS_LIBRARY);
         RtTruthSourceRegistry::unregister(StateHilosUpload::RT_COLLECTION, HilosAgentType::HILOS_UPLOADS);
         SourceChangeBus::reset();
         new ReflectionProperty(Logger::class, 'logFile')->setValue(null, $this->previousLogFile);
         new ReflectionProperty(Logger::class, 'errorLogFile')->setValue(null, $this->previousErrorLogFile);
         Logger::setWriteLevel($this->previousWriteLevel);
-        if ($this->databaseReady && $this->rulesTableCreated) {
+        foreach (array_reverse($this->createdModerationTables) as $table) {
             try {
                 Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-                self::runRulesStub(down: true);
+                self::runModerationStub($table, down: true);
             } catch (Throwable $failure) {
                 $failures[] = $failure;
             }
         }
-        $this->rulesTableCreated = false;
-        $this->databaseReady = false;
+        $this->createdModerationTables = [];
         if ($this->tmpPath !== null) {
             foreach (glob($this->tmpPath . '/*') ?: [] as $file) {
                 unlink($file);
@@ -292,10 +300,13 @@ abstract class ModerationAgentIntegrationEnvironment extends FrameworkRollbackIn
         return is_file($path) ? file($path, FILE_IGNORE_NEW_LINES) : [];
     }
 
-    /** @param bool $down Whether to execute the stub's drop statement instead of its create statement */
-    private static function runRulesStub(bool $down): void
+    /**
+     * @param string $table Moderation table whose schema stub to run
+     * @param bool $down Whether to execute the stub's drop statement
+     */
+    private static function runModerationStub(string $table, bool $down): void
     {
-        $name = 'create_' . self::RULES_TABLE;
+        $name = 'create_' . $table;
         if ($down) {
             $name .= '_down';
         }
@@ -344,6 +355,8 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     private const string SAVED_URL = 'http://moderation.test:11434';
     private const float SAVED_TIMEOUT_SEC = 7.5;
     private const string EXTERNAL_KEY = 'moderation-test-key';
+    private const string STORED_EXTERNAL_KEY = 'moderation-db-test-key';
+    private const string ROTATED_EXTERNAL_KEY = 'moderation-replacement-test-key';
     private const string CLAUDE_KEY = 'moderation-claude-test-key';
     private const string OPENAI_RESIDENT_KEY = 'moderation-openai-test-key';
     private const string EXTERNAL_RESIDENT_KEY = 'moderation-external-test-key';
@@ -518,6 +531,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
                 self::SAVED_MODEL,
                 self::EXTERNAL_KEY,
                 self::SAVED_TIMEOUT_SEC,
+                apiKeySource: LlmApiKeySource::ENV,
             ),
             $this->model()->profile,
         );
@@ -557,6 +571,156 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         $this->assertVerdict($checked, true, ModerationReason::OK);
         self::assertCount(1, $this->diagnostics($this->agent->getId(), true));
         self::assertSame([], $this->diagnostics($this->agent->getId()));
+    }
+
+    public function testTheEffectiveProfileReadsTheStoredKeyAndUsesEnvForMissingAndNullRows(): void
+    {
+        $provider = LlmProvider::EXTERNAL;
+        $profileKey = ModerationLlmConstants::PROFILE_TEXT;
+        $this->save(ModerationSettingsCatalog::TEXT_PROVIDER, $provider->value);
+        $keyEnv = EnvConstants::LLM_EXTERNAL_API_KEY->name;
+        putenv($keyEnv . '=' . self::EXTERNAL_KEY);
+        $router = Hilos::$llm;
+        self::assertSame(self::EXTERNAL_KEY, $router->resolve($profileKey)->apiKey);
+
+        putenv($keyEnv . '=');
+        $this->as(
+            HilosAgentType::HILOS_INDEX,
+            static fn () => Hilos::$db->llmProviderKeys->actions->createApiKey($provider, self::STORED_EXTERNAL_KEY),
+        );
+        $stored = $router->resolve($profileKey);
+        self::assertSame(self::STORED_EXTERNAL_KEY, $stored->apiKey);
+        self::assertSame(LlmApiKeySource::DATABASE, $stored->apiKeySource);
+
+        $this->as(
+            HilosAgentType::HILOS_INDEX,
+            static fn () => Hilos::$db->llmProviderKeys[$provider->value]->actions->writeApiKey(null),
+        );
+        $table = EntityLlmProviderKey::_table;
+        self::assertSame([['api_key' => null]], Database::sql(
+            "SELECT `api_key` FROM `{$table}` WHERE `provider` = ?",
+            [$provider->value],
+        )->rows());
+        putenv($keyEnv . '=' . self::EXTERNAL_KEY);
+        $fallback = $router->resolve($profileKey);
+        self::assertSame(self::EXTERNAL_KEY, $fallback->apiKey);
+        self::assertSame(LlmApiKeySource::ENV, $fallback->apiKeySource);
+    }
+
+    public function testTheActiveCheckKeepsItsEnvClientAndTheNextCheckUsesTheLatestStoredKey(): void
+    {
+        $roles = iterator_to_array(self::roles());
+        $role = $roles['text'][0];
+        $environment = [
+            EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER->name => LlmProvider::OPENAI->value,
+            EnvConstants::LLM_OPENAI_API_KEY->name => self::OPENAI_RESIDENT_KEY,
+        ];
+        $previous = [];
+        try {
+            foreach ($environment as $name => $value) {
+                $previous[$name] = getenv($name);
+                putenv("{$name}={$value}");
+            }
+            $this->save($role->providerKey, LlmProvider::EXTERNAL->value);
+            putenv(EnvConstants::LLM_EXTERNAL_API_KEY->name . '=' . self::EXTERNAL_KEY);
+            $first = $this->openCheck($role);
+            $this->tick();
+            $firstClient = $this->model();
+            self::assertSame(self::EXTERNAL_KEY, $firstClient->profile->apiKey);
+            self::assertSame(LlmApiKeySource::ENV, $firstClient->profile->apiKeySource);
+
+            $this->rotateExternalKey();
+            $this->tick();
+            self::assertSame([$firstClient], $this->agent->clients);
+            $firstClient->answer(self::ALLOWED);
+            $this->tick();
+            $this->assertVerdict($first, true, ModerationReason::OK);
+            $this->close($first);
+
+            $second = $this->openCheck($role);
+            $this->tick();
+            self::assertCount(2, $this->agent->clients);
+            self::assertSame(self::ROTATED_EXTERNAL_KEY, $this->model()->profile->apiKey);
+            self::assertSame(LlmApiKeySource::DATABASE, $this->model()->profile->apiKeySource);
+            $this->model()->answer(self::ALLOWED);
+            $this->tick();
+            $this->assertVerdict($second, true, ModerationReason::OK);
+            $this->close($second);
+
+            $third = $this->openCheck($roles['image'][0]);
+            $this->tick();
+            self::assertSame(LlmProvider::OPENAI, $this->model()->profile->provider);
+            self::assertSame(self::OPENAI_RESIDENT_KEY, $this->model()->profile->apiKey);
+            self::assertSame(LlmApiKeySource::ENV, $this->model()->profile->apiKeySource);
+            $this->model()->answer(self::ALLOWED);
+            $this->tick();
+            $this->assertVerdict($third, true, ModerationReason::OK);
+        } finally {
+            foreach ($previous as $name => $value) {
+                putenv($value === false ? $name : "{$name}={$value}");
+            }
+        }
+    }
+
+    public function testAProviderErrorRedactsTheKeyOfTheAttemptInTheErrorStreamAfterRotation(): void
+    {
+        $role = iterator_to_array(self::roles())['text'][0];
+        $this->save($role->providerKey, LlmProvider::EXTERNAL->value);
+        putenv(EnvConstants::LLM_EXTERNAL_API_KEY->name . '=' . self::EXTERNAL_KEY);
+        $check = $this->openCheck($role);
+        $this->tick();
+        $this->rotateExternalKey();
+        $this->model()->fail(new LLMException('Provider rejected credential ' . self::EXTERNAL_KEY));
+        $this->tick();
+
+        $this->assertVerdict($check, false, ModerationReason::SERVICE_UNAVAILABLE);
+        $entries = $this->diagnostics($this->agent->getId(), true);
+        self::assertCount(1, $entries);
+        self::assertSame($check->requestId, $entries[0][ModerationFailure::requestId]);
+        self::assertSame(ModerationFailure::MODEL_FAILURE, $entries[0][ModerationFailure::outcome]);
+        self::assertSame('Provider rejected credential [redacted]', $entries[0][ModerationFailure::reason]);
+        $stderr = implode("\n", $this->agentLogLines($this->agent->getId(), true));
+        self::assertFalse(str_contains($stderr, self::EXTERNAL_KEY));
+        self::assertFalse(str_contains($stderr, self::ROTATED_EXTERNAL_KEY));
+    }
+
+    public function testAReflectedCredentialStaysOutOfTheLlmJournalAfterRotation(): void
+    {
+        $role = iterator_to_array(self::roles())['text'][0];
+        $previousUrl = getenv(EnvConstants::LLM_EXTERNAL_URL->name);
+        $this->save($role->providerKey, LlmProvider::EXTERNAL->value);
+        $this->save($role->modelKey, self::SAVED_MODEL);
+        putenv(EnvConstants::LLM_EXTERNAL_API_KEY->name . '=' . self::EXTERNAL_KEY);
+        putenv(EnvConstants::LLM_EXTERNAL_URL->name . '=https://' . self::RESIDENT_HOST . self::RESIDENT_PATH . '/compatible/v1');
+        self::forgetResidentKey(self::NAME);
+        try {
+            self::assertSame(['ok' => true], self::residentRequest(HttpConstants::METHOD_POST, '/test/answer', [
+                'key' => self::NAME,
+                'response' => 'Provider rejected credential ' . self::EXTERNAL_KEY,
+            ]));
+            $this->agent->useResident = true;
+            $check = $this->openCheck($role);
+            $this->tick(); // Open the request with the env credential.
+            $this->tick(); // Connect.
+            $this->tick(); // Complete TLS.
+            $this->tick(); // Send the request and let the resident answer.
+            $this->rotateExternalKey();
+            $this->tick(); // Consume the reply after the rotation.
+
+            self::assertResidentRequest($role, self::NAME, 'compatible', 'chat-completions', self::SAVED_MODEL, self::EXTERNAL_KEY);
+            $this->assertVerdict($check, false, ModerationReason::SERVICE_UNAVAILABLE);
+            $entries = $this->diagnostics($this->agent->getId());
+            self::assertCount(1, $entries);
+            self::assertSame($check->requestId, $entries[0][ModerationFailure::requestId]);
+            self::assertSame(ModerationFailure::MALFORMED_ANSWER, $entries[0][ModerationFailure::outcome]);
+            self::assertSame('Provider rejected credential [redacted]', $entries[0][ModerationFailure::raw]);
+            $this->assertResidentLlmCalls($role, LlmProvider::EXTERNAL, self::SAVED_MODEL, self::EXTERNAL_KEY, 'ok', [$check->userId]);
+            self::assertFalse(str_contains($this->llmCallLines()[0], self::ROTATED_EXTERNAL_KEY));
+        } finally {
+            $name = EnvConstants::LLM_EXTERNAL_URL->name;
+            putenv($previousUrl === false ? $name : "{$name}={$previousUrl}");
+            self::forgetResidentKey(self::NAME);
+        }
     }
 
     /** @return iterable<string, array{ModerationAgentIntegrationRole, array<string, string|int>, bool, string}> Claude verdict cases */
@@ -1568,6 +1732,20 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         $this->as(HilosAgentType::HILOS_USERS_LIBRARY, static fn () => $check->actions->forget());
         $sync = new RtSyncDeletedSignalData(StateHilosModerationCheck::RT_COLLECTION, $check->getId(), $row);
         $this->as($this->agent->getId(), fn () => $this->agent->onSignalRtSyncDeleted($sync, 'rt', 'deleted'));
+    }
+
+    /** Saves an initial override and replaces it before the running check completes. */
+    private function rotateExternalKey(): void
+    {
+        $provider = LlmProvider::EXTERNAL;
+        $this->as(
+            HilosAgentType::HILOS_INDEX,
+            static fn () => Hilos::$db->llmProviderKeys->actions->createApiKey($provider, self::STORED_EXTERNAL_KEY),
+        );
+        $this->as(
+            HilosAgentType::HILOS_INDEX,
+            static fn () => Hilos::$db->llmProviderKeys[$provider->value]->actions->writeApiKey(self::ROTATED_EXTERNAL_KEY),
+        );
     }
 
     /** One tick of the moderator under its own agent id, and the verdicts it queued taken off the router. */

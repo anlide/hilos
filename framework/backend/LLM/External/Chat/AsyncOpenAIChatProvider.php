@@ -26,6 +26,7 @@ use Hilos\LLM\Exception\LLMPayloadEncodeException;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
 use Hilos\LLM\Routing\LlmProvider;
+use SensitiveParameter;
 
 /**
  * AsyncOpenAIChatProvider - Non-blocking external chat provider via OpenAI-compatible API.
@@ -175,14 +176,17 @@ class AsyncOpenAIChatProvider implements
     }
 
     /** @param string $body Complete OpenAI-compatible response */
-    private function processResponse(string $body): void
+    private function processResponse(#[SensitiveParameter] string $body): void
     {
         $decoded = json_decode($body, true);
         $text = $decoded[LLMApiConstants::KEY_CHOICES][0][LLMApiConstants::KEY_MESSAGE][LLMApiConstants::KEY_CONTENT] ?? null;
         $response = match (true) {
             is_string($text) => trim($text),
             $body === '' => new LLMResponseException('OpenAI-compatible response body is empty'),
-            default => new LLMResponseException(LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID . $this->truncateForLog($body)),
+            json_last_error() !== JSON_ERROR_NONE => new LLMResponseException(
+                LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID . json_last_error_msg(),
+            ),
+            default => new LLMResponseException(LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID . 'expected a message with text'),
         };
 
         $usage = $decoded[LLMApiConstants::KEY_USAGE] ?? null;
@@ -191,21 +195,5 @@ class AsyncOpenAIChatProvider implements
             $usage[LLMApiConstants::KEY_PROMPT_TOKENS] ?? null,
             $usage[LLMApiConstants::KEY_COMPLETION_TOKENS] ?? null,
         );
-    }
-
-    /**
-     * Truncates text for log output.
-     *
-     * @param string $text Text to truncate
-     * @param int $limit Max length before truncation
-     * @return string Original or truncated text with suffix
-     */
-    private function truncateForLog(string $text, int $limit = LLMApiConstants::TRUNCATE_LIMIT_DEFAULT): string
-    {
-        if ($limit <= 0 || strlen($text) <= $limit) {
-            return $text;
-        }
-
-        return substr($text, 0, $limit) . LLMApiConstants::TRUNCATE_SUFFIX;
     }
 }

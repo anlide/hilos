@@ -1,0 +1,2 @@
+-- hilos-framework: {"format":1,"kind":"install","units":["llm_provider_key"],"parts":[{"changeId":"20261213230907443119_HIL-2536_llm_provider_key","unit":"llm_provider_key","upSha256":"efdf90ef9c5640a642757745c735e408d58b6301b15965d1a51df5c017d53a87","downSha256":"cfe954cbd0f3f164ba732f72e0eebc0b93e07a26c0e2d837b1ea40406ec926e7"}],"upSha256":"efdf90ef9c5640a642757745c735e408d58b6301b15965d1a51df5c017d53a87","downSha256":"cfe954cbd0f3f164ba732f72e0eebc0b93e07a26c0e2d837b1ea40406ec926e7"}
+DROP TABLE IF EXISTS `hilos_llm_provider_key`;

@@ -9,6 +9,7 @@ use Hilos\Core\Feature\FeatureActivationValidator;
 use Hilos\Core\Feature\FeatureDefinition;
 use Hilos\Core\Feature\FeatureRequirements;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\Entity\Item\LlmProviderKey;
 use Hilos\Database\Entity\Item\ModerationRule;
 use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Runtime\Exception\Rt\StateCollectionNotFoundException;
@@ -45,14 +46,14 @@ final class ModerationFeature extends FeatureDefinition
         return HilosFeature::MODERATION;
     }
 
-    /** @return FeatureRequirements The moderator pair, the rules and settings library pairs, the settings fragment and the rules table */
+    /** @return FeatureRequirements Moderator and library agents, settings fragment, and the rules and provider keys tables */
     public function requirements(): FeatureRequirements
     {
         return new FeatureRequirements(
             requiredAgents: [HilosAgentType::HILOS_MODERATOR],
             requiredSharedAgents: [HilosAgentType::HILOS_MODERATION_RULES_LIBRARY, HilosAgentType::HILOS_SETTINGS_LIBRARY],
             requiredCatalogFragments: [ModerationSettingsCatalog::class],
-            requiredDbTables: [ModerationRule::_table],
+            requiredDbTables: [ModerationRule::_table, LlmProviderKey::_table],
         );
     }
 

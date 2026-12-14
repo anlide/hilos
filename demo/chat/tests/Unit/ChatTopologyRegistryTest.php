@@ -148,6 +148,7 @@ use Hilos\DataExport\DataExportAgentDaemon;
 use Demo\Chat\Agents\Hilos\DataExportAgent;
 use Closure;
 use Demo\Chat\Agents\BotAgent;
+use Demo\Chat\Agents\ChatContextAnalyzerAgent;
 use Demo\Chat\Agents\Hilos\UserAgent;
 use Demo\Chat\Core\Agent\Daemon\Hilos\UserAgentDaemon;
 use Demo\Chat\Browser\ChatBrowserContext;
@@ -2031,6 +2032,13 @@ final class ChatTopologyRegistryTest extends TestCase
         $this->assertSame(BotAgent::class, AgentRegistry::workerClass($botEntry));
         $this->assertSame(BotAgentDaemon::class, AgentRegistry::daemonClass($botEntry));
         $this->assertFalse(AgentRegistry::requiresIndex(Hilos::AGENTS[AgentType::CHAT]));
+    }
+
+    public function testAgentsThatResolveLlmProfilesDeclareTheProviderKeyRead(): void
+    {
+        self::assertContains(HilosDbContext::llmProviderKeys, BotAgent::READS_DB);
+        self::assertContains(HilosDbContext::llmProviderKeys, ChatContextAnalyzerAgent::READS_DB);
+        self::assertContains(HilosDbContext::llmProviderKeys, ModerationAgent::READS_DB);
     }
 
     /** The i18n section and five detail pages route to one placed framework library. */

@@ -50,6 +50,7 @@ final class AccountErasureParticipantCatalog
         HilosDbContext::settings => AccountErasureExemption::NotPersonal,
         HilosDbContext::verifierCircle => AccountErasureExemption::NotPersonal,
         HilosDbContext::oauthProviders => AccountErasureExemption::NotPersonal,
+        HilosDbContext::llmProviderKeys => AccountErasureExemption::NotPersonal,
         HilosDbContext::languages => AccountErasureExemption::NotPersonal,
         HilosDbContext::languageNames => AccountErasureExemption::NotPersonal,
         HilosDbContext::countries => AccountErasureExemption::NotPersonal,

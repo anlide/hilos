@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\LLM\Routing;
 
 use Hilos\Constants\EnvConstants;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Database\Settings\Exception\SettingAccessorUnavailableException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Environment\Exception\EnvException;
@@ -23,11 +24,9 @@ use Hilos\Moderation\ModerationSettingsCatalog;
  * `moderation.image.*` keys of {@see ModerationSettingsCatalog}; every other key, `default`
  * included, passes through unchanged.
  *
- * Each resolve reads the settings afresh through `Hilos::$setting`, with no copy kept here, so
- * the next resolve after a saved change already sees it. A secret never comes from a setting: a
- * remote provider takes its own address and the API key from the env variable of the selected
- * provider ({@see LlmProvider::requireApiKey()}), and refuses to resolve without that key. An
- * empty URL setting is no override: the role's own local address from env stands, and
+ * Each resolve reads the settings afresh through `Hilos::$setting`. The router attaches the
+ * selected provider's credential after this source returns. An empty URL setting leaves
+ * the role's own local address from env in use, and
  * LLM_LOCAL_URL behind it, also for a role the settings switched from a remote provider to local.
  */
 final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSource
@@ -36,7 +35,8 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
      * @param LlmProfile $profile Profile resolved from the catalog, after any project override
      * @return LlmProfile Effective profile with the framework settings applied to a built-in key
      * @throws EnvException When an env variable the profile falls back to is missing from the catalog or of the wrong type
-     * @throws LLMConfigurationException When a setting names an unknown provider, or selects a remote one without its own API key
+     * @throws LLMConfigurationException When a setting names an unknown provider
+     * @throws LogicException When the local provider is asked for a remote address
      * @throws SettingException When the settings accessor is not initialized or a profile setting cannot be read
      */
     public function override(LlmProfile $profile): LlmProfile
@@ -73,7 +73,8 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
      * @param EnvConstants $roleUrlEnv Role local URL env key an empty URL setting falls back to
      * @return LlmProfile Effective profile with the settings applied
      * @throws EnvException When an env variable the fallbacks name is missing from the catalog or of the wrong type
-     * @throws LLMConfigurationException When the provider setting is unknown, or selects a remote one without its own API key
+     * @throws LLMConfigurationException When the provider setting is unknown
+     * @throws LogicException When the local provider is asked for a remote address
      * @throws SettingException When the settings accessor is not initialized or a profile setting cannot be read
      */
     private function fromSettings(
@@ -94,10 +95,8 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
             if ($url === '') {
                 $url = Hilos::$env->normalizedLlmUrl($roleUrlEnv, EnvConstants::LLM_LOCAL_URL);
             }
-            $apiKey = null;
         } else {
             $url = $provider->remoteUrl();
-            $apiKey = $provider->requireApiKey($profile->key);
         }
 
         return new LlmProfile(
@@ -105,7 +104,7 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
             $provider,
             $url,
             $settings[$modelKey]->string(),
-            $apiKey,
+            null,
             $settings[$timeoutKey]->float(),
             $profile->placement,
         );

@@ -7,6 +7,11 @@ namespace Hilos\LLM\Routing;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\DbCollectionNotReadableException;
+use Hilos\Database\Exception\View\CollectionNotFoundException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -112,10 +117,9 @@ enum LlmProvider: string
     }
 
     /**
-     * Reads this remote provider's API key, refusing an empty one.
+     * Reads this remote provider's env API key, refusing an empty one.
      *
-     * The only place a provider's key is read: the key comes from this provider's own variable and
-     * never from another provider's, so an empty one is a refusal, not a fallback.
+     * The env-only path reads the variable belonging to this provider.
      *
      * @param string $profileKey Key of the profile that selected this provider, named in the refusal
      * @return string Non-empty API key
@@ -131,6 +135,33 @@ enum LlmProvider: string
             throw new LLMConfigurationException(
                 "LLM profile '{$profileKey}' selects provider '{$this->value}', but {$keyEnv->name} is empty",
             );
+        }
+
+        return $apiKey;
+    }
+
+    /**
+     * Reads this provider's stored key afresh when the feature supplies its storage.
+     *
+     * @return ?string Stored key, or null when no override applies
+     * @throws LLMConfigurationException When key storage is unavailable or the stored value is empty
+     */
+    public function readStoredApiKey(): ?string
+    {
+        if ($this === self::LOCAL || !Hilos::hasFeature(HilosFeature::MODERATION)) {
+            return null;
+        }
+        if (Hilos::$db === null) {
+            throw new LLMConfigurationException('LLM provider key storage is not initialized.');
+        }
+
+        try {
+            $apiKey = Hilos::$db->llmProviderKeys->readApiKey($this);
+        } catch (DatabaseException | CollectionNotFoundException | DbCollectionNotReadableException | ValidationException) {
+            throw new LLMConfigurationException("Could not read the stored API key for LLM provider '{$this->value}'.");
+        }
+        if ($apiKey === '') {
+            throw new LLMConfigurationException("The stored API key for LLM provider '{$this->value}' is empty.");
         }
 
         return $apiKey;

@@ -52,6 +52,7 @@ use Hilos\Database\View\Collection\FileVariants as DbCollectionFileVariants;
 use Hilos\Database\View\Collection\Identities as DbCollectionIdentities;
 use Hilos\Database\View\Collection\Languages as DbCollectionLanguages;
 use Hilos\Database\View\Collection\LanguageNames as DbCollectionLanguageNames;
+use Hilos\Database\View\Collection\LlmProviderKeys as DbCollectionLlmProviderKeys;
 use Hilos\Database\View\Collection\Locales as DbCollectionLocales;
 use Hilos\Database\View\Collection\I18nReflows as DbCollectionI18nReflows;
 use Hilos\Database\View\Collection\ModerationRules as DbCollectionModerationRules;
@@ -150,6 +151,7 @@ final class FrameworkExtensionMountTest extends TestCase
         HilosDbContext::i18nReflows => DbCollectionI18nReflows::class,
         HilosDbContext::probeValues => DbCollectionProbeValues::class,
         HilosDbContext::moderationRules => DbCollectionModerationRules::class,
+        HilosDbContext::llmProviderKeys => DbCollectionLlmProviderKeys::class,
         HilosDbContext::users => DbCollectionUsers::class,
         HilosDbContext::userRenames => DbCollectionUserRenames::class,
         HilosDbContext::userMerges => DbCollectionUserMerges::class,

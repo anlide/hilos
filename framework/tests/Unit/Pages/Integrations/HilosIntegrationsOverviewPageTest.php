@@ -83,7 +83,7 @@ final class HilosIntegrationsOverviewPageTest extends TestCase
         self::assertSame([
             BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS,
         ], IntegrationsOverviewTestPage::BROWSER);
-        self::assertSame([HilosDbContext::oauthProviders], IntegrationsOverviewTestPage::READS_DB);
+        self::assertSame([HilosDbContext::oauthProviders, HilosDbContext::llmProviderKeys], IntegrationsOverviewTestPage::READS_DB);
     }
 
     public function testObservesOAuthProviderFactsAndIgnoresSettingsAndRuntime(): void

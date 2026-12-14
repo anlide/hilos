@@ -43,6 +43,7 @@ abstract class AbstractLlmChatAgent extends AbstractAgent
      *
      * @throws LLMConfigurationException When the profile cannot be resolved, a remote API key is missing,
      *                                   or the Claude base URL is invalid
+     * @throws LogicException When routing asks the local provider for a remote address or key
      * @throws EnvException When an env variable the profile names is missing, outside the
      *                      catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting
@@ -100,7 +101,7 @@ abstract class AbstractLlmChatAgent extends AbstractAgent
      * The factory remains overridable and sees the candidate profile. A failed build
      * restores the old profile; the active client is replaced only after success.
      *
-     * @throws LogicException When the current client still owns a request or result
+     * @throws LogicException When the client still owns work or routing asks the local provider for a remote address or key
      * @throws LLMConfigurationException When the profile or client configuration is invalid
      * @throws EnvException When an env variable the profile names is missing or invalid
      * @throws SettingException When a profile override cannot read its setting

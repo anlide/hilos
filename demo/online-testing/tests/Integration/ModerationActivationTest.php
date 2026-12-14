@@ -20,6 +20,11 @@ final class ModerationActivationTest extends IntegrationTestCase
         Database::sql('SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS'
             . ' WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION', ['hilos_moderation_rule']);
         self::assertSame(['id', 'kind', 'rule'], array_column(Database::rows(), 'COLUMN_NAME'));
+
+        self::assertSame(['hilos_llm_provider_key'], $units['llm_provider_key']->tables);
+        Database::sql('SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS'
+            . ' WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION', ['hilos_llm_provider_key']);
+        self::assertSame(['provider', 'api_key'], array_column(Database::rows(), 'COLUMN_NAME'));
         self::assertSame([ModerationKindKey::PROFILE_NAME], array_keys(Hilos::moderationKinds()));
         self::assertArrayNotHasKey(ModerationKindKey::PROFILE_PHOTO, Hilos::moderationKinds());
     }

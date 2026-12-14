@@ -23,6 +23,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
+use Hilos\Integrations\ServiceKey\ModelProviderServiceKeys;
 use Hilos\Integrations\ServiceKey\OAuthServiceKeys;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
@@ -55,7 +56,7 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosIntegra
         BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
     ];
 
-    public const array READS_DB = [...parent::READS_DB, ...OAuthServiceKeys::READS_DB];
+    public const array READS_DB = [...parent::READS_DB, ...OAuthServiceKeys::READS_DB, ...ModelProviderServiceKeys::READS_DB];
 
     /**
      * @param ClusterServiceKeyPresence $before Leased picture before the frame
@@ -137,6 +138,12 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosIntegra
         return [HilosIntegrationsServiceKeysData::DATA => WireField::each(HilosIntegrationsServiceKeysData::wireFields())];
     }
 
+    /** @return ServiceKeyCatalog Catalog used for service key actions */
+    protected function serviceKeyCatalog(): ServiceKeyCatalog
+    {
+        return new ServiceKeyCatalog();
+    }
+
     /**
      * @param HilosIntegrationsServiceKeySetActionDTO $dto Requested key and its new value
      * @throws TableActionException When the catalog or owner refuses the write
@@ -144,7 +151,7 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosIntegra
      */
     private function handleSet(HilosIntegrationsServiceKeySetActionDTO $dto): void
     {
-        (new ServiceKeyCatalog())->set($dto->code, $dto->value, $this->getAgentSignalSource());
+        $this->serviceKeyCatalog()->set($dto->code, $dto->value, $this->getAgentSignalSource());
     }
 
     /**
@@ -155,7 +162,7 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosIntegra
     private function handleResetInfo(HilosIntegrationsServiceKeyResetInfoActionDTO $dto): HilosIntegrationsServiceKeyResetInfoReplyDTO
     {
         try {
-            return new HilosIntegrationsServiceKeyResetInfoReplyDTO((new ServiceKeyCatalog())->resetInfo($dto->code));
+            return new HilosIntegrationsServiceKeyResetInfoReplyDTO($this->serviceKeyCatalog()->resetInfo($dto->code));
         } catch (TableActionException $failure) {
             throw $failure;
         } catch (HilosException $failure) {
@@ -171,7 +178,7 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosIntegra
     private function handleReset(HilosIntegrationsServiceKeyResetActionDTO $dto): void
     {
         try {
-            (new ServiceKeyCatalog())->reset($dto->code, $dto->expectedAfterSource, $dto->warningShown, $this->getAgentSignalSource());
+            $this->serviceKeyCatalog()->reset($dto->code, $dto->expectedAfterSource, $dto->warningShown, $this->getAgentSignalSource());
         } catch (TableActionException $failure) {
             throw $failure;
         } catch (HilosException $failure) {

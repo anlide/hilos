@@ -18,6 +18,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
+use Hilos\Integrations\ServiceKey\ModelProviderServiceKeys;
 use Hilos\Integrations\ServiceKey\OAuthServiceKeys;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsOverviewData;
@@ -35,7 +36,7 @@ abstract class AbstractHilosIntegrationsPage extends AbstractHilosIntegrationsSe
         BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS,
     ];
 
-    public const array READS_DB = OAuthServiceKeys::READS_DB;
+    public const array READS_DB = [...OAuthServiceKeys::READS_DB, ...ModelProviderServiceKeys::READS_DB];
 
     /**
      * @param ClusterServiceKeyPresence $before Leased picture before the frame
@@ -61,11 +62,12 @@ abstract class AbstractHilosIntegrationsPage extends AbstractHilosIntegrationsSe
 
     /**
      * @param SourceChange $change Committed source fact offered to the overview
-     * @return bool Whether any mutation of this source requires a complete overview
+     * @return bool Whether this change requires a complete overview
      */
     public static function observesOverviewChange(SourceChange $change): bool
     {
-        return $change->kind === SourceChange::KIND_DB && in_array($change->sourceKey, self::READS_DB, true);
+        return ($change->kind === SourceChange::KIND_DB && in_array($change->sourceKey, OAuthServiceKeys::READS_DB, true))
+            || ModelProviderServiceKeys::codeForChange($change) !== null;
     }
 
     /**

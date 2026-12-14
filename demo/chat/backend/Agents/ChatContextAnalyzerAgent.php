@@ -21,7 +21,6 @@ use Hilos\HilosException;
 use Hilos\LLM\Agent\AbstractLlmChatAgent;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
-use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Routing\LlmProtocol;
 use Hilos\Utils\Helpers\JsonHelper;
 
@@ -33,10 +32,9 @@ use Hilos\Utils\Helpers\JsonHelper;
 final class ChatContextAnalyzerAgent extends AbstractLlmChatAgent
 {
     /**
-     * @var list<string> The event whose context it summarizes and the messages it summarizes from,
-     *     both owned by the chat agent.
+     * @var list<string> The event and messages it summarizes, plus the provider key for its LLM profile.
      */
-    public const array READS_DB = [ChatDbContext::events, ChatDbContext::eventMessages];
+    public const array READS_DB = [ChatDbContext::events, ChatDbContext::eventMessages, ChatDbContext::llmProviderKeys];
 
     /**
      * @var array<string, list<TruthSourceOperation>> The running summary of the room, which this
@@ -172,18 +170,18 @@ PROMPT;
             new Message(Message::ROLE_USER, $eventsText),
         ];
 
-        $options = new ChatGenerateOptions(
-            model: $this->profile->model,
-            timeoutSec: $this->profile->timeoutSec,
-            maxTokens: ChatContextAnalyzerConstants::MAX_RESPONSE_TOKENS,
-            responseFormat: $this->profile->provider->protocol() === LlmProtocol::OPENAI_CHAT
-                ? [ChatContextAnalyzerConstants::RESPONSE_FORMAT_TYPE => ChatContextAnalyzerConstants::RESPONSE_FORMAT_JSON_OBJECT]
-                : [ChatContextAnalyzerConstants::RESPONSE_FORMAT_FORMAT => ChatContextAnalyzerConstants::RESPONSE_FORMAT_JSON],
-        );
-
         try {
+            $this->refreshChatClientForNextRequest();
+            $options = new ChatGenerateOptions(
+                model: $this->profile->model,
+                timeoutSec: $this->profile->timeoutSec,
+                maxTokens: ChatContextAnalyzerConstants::MAX_RESPONSE_TOKENS,
+                responseFormat: $this->profile->provider->protocol() === LlmProtocol::OPENAI_CHAT
+                    ? [ChatContextAnalyzerConstants::RESPONSE_FORMAT_TYPE => ChatContextAnalyzerConstants::RESPONSE_FORMAT_JSON_OBJECT]
+                    : [ChatContextAnalyzerConstants::RESPONSE_FORMAT_FORMAT => ChatContextAnalyzerConstants::RESPONSE_FORMAT_JSON],
+            );
             $this->startChatGeneration($messages, $options);
-        } catch (LLMException $e) {
+        } catch (HilosException $e) {
             $this->logAgentError($e->getMessage());
             $this->pendingSummarize = true;
         }
