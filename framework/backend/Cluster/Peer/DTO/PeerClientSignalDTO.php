@@ -18,6 +18,7 @@ use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Socket\DeliveryClass;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Throwable;
 
 /**
@@ -33,7 +34,8 @@ use Throwable;
  * {@see SignalDTO::fromArray()}, so the receiving node encodes the very frame its own local
  * path would have encoded, and the application signal contract is unchanged by this transport.
  *
- * {@see $originNodeId} is carried for logging and tracing only; delivery keys off the target.
+ * The receiver checks the origin of page completions against the peer session. Other signals
+ * carry the origin for tracing.
  */
 final class PeerClientSignalDTO extends PeerDTO
 {
@@ -58,14 +60,18 @@ final class PeerClientSignalDTO extends PeerDTO
     /** @var string Peer-only admission echoed by an addressed page recovery or refusal */
     public const string FIELD_PAGE_ADMISSION_ID = 'pageAdmissionId';
 
+    /** @var string Peer-only execution generation for a successful ordinary FULL */
+    public const string FIELD_PAGE_MIRROR_GENERATION = 'pageMirrorGeneration';
+
     /**
-     * @param string $originNodeId Id of the node that resolved and sent the signal (trace only)
+     * @param string $originNodeId Id of the node that resolved and sent the signal
      * @param string $targetNodeId Id of the node holding the connection
      * @param string $acceptKey Accept key of the connection to deliver to
      * @param SignalDTO $signal Application signal to deliver on the target node
      * @param ?string $pageRecoveryDeliveryId Original socket token when recovering a terminal page attempt
      * @param ?PeerFrameReply $localReply Application outcome owned by the sending session
      * @param ?string $pageAdmissionId Original socket admission echoed by the serving master
+     * @param ?string $pageMirrorGeneration Actual serving execution of a completed FULL
      * @throws PeerTransportException When the page metadata is invalid for this addressed signal
      */
     public function __construct(
@@ -76,6 +82,7 @@ final class PeerClientSignalDTO extends PeerDTO
         public readonly ?string $pageRecoveryDeliveryId = null,
         public readonly ?PeerFrameReply $localReply = null,
         public readonly ?string $pageAdmissionId = null,
+        public readonly ?string $pageMirrorGeneration = null,
     ) {
         if ($pageRecoveryDeliveryId !== null && ($pageRecoveryDeliveryId === ''
             || $signal->signalSource->getSource() !== SignalSource::DAEMON
@@ -88,6 +95,15 @@ final class PeerClientSignalDTO extends PeerDTO
         }
         if ($pageAdmissionId !== null && ($pageAdmissionId === '' || !self::admitsPageCorrelation($signal, $acceptKey))) {
             throw new PeerTransportException('Peer client signal has invalid page admission metadata');
+        }
+        if ($pageMirrorGeneration !== null && (preg_match('/\A[0-9a-f]{32}\z/', $pageMirrorGeneration) !== 1
+            || $signal->signalSource->getSource() !== SignalSource::AGENT
+            || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
+            || $signal->signalName->getName() !== SignalConstants::DELIVERY_COMPLETE
+            || isset($signal->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL]) || isset($signal->meta[PageHandoffIdentity::META_PROOF])
+            || !$signal->data instanceof WebSocketSignalData || $signal->data->targetAcceptKey !== $acceptKey
+            || !$signal->data->data instanceof DeliveryCompleteSignalData)) {
+            throw new PeerTransportException('Peer client signal has invalid page mirror generation metadata');
         }
     }
 
@@ -153,6 +169,9 @@ final class PeerClientSignalDTO extends PeerDTO
         if ($this->pageAdmissionId !== null) {
             $data[self::FIELD_PAGE_ADMISSION_ID] = $this->pageAdmissionId;
         }
+        if ($this->pageMirrorGeneration !== null) {
+            $data[self::FIELD_PAGE_MIRROR_GENERATION] = $this->pageMirrorGeneration;
+        }
         return $data;
     }
 
@@ -207,6 +226,14 @@ final class PeerClientSignalDTO extends PeerDTO
             }
         }
 
+        $pageMirrorGeneration = null;
+        if (array_key_exists(self::FIELD_PAGE_MIRROR_GENERATION, $data)) {
+            $pageMirrorGeneration = $data[self::FIELD_PAGE_MIRROR_GENERATION];
+            if (!is_string($pageMirrorGeneration)) {
+                throw new PeerTransportException('Peer client signal page mirror generation must be a string');
+            }
+        }
+
         return new static(
             originNodeId: $originNodeId,
             targetNodeId: $targetNodeId,
@@ -214,6 +241,7 @@ final class PeerClientSignalDTO extends PeerDTO
             signal: $signal,
             pageRecoveryDeliveryId: $pageRecoveryDeliveryId,
             pageAdmissionId: $pageAdmissionId,
+            pageMirrorGeneration: $pageMirrorGeneration,
         );
     }
 }

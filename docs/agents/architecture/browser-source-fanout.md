@@ -221,6 +221,8 @@ cursor only schedule its own walk and lose meaning on restart. Browser scope,
 filters, focus and facets survive; actions are never replayed. This owner change
 is separate from the failed-delivery debt and flush ordering described below.
 
+### A changed POLICY worker
+
 When the old `POLICY` owner releases its queue after confirming a replacement
 worker, it returns the exact pending `page_subscribe` or
 `page_update_subscription` to the socket master over the original peer session.
@@ -246,9 +248,78 @@ remains live. A late older update can join a live recovery after a newer
 update completes. On its own it only settles
 its attempt. After the writer fixes the control, an exact FIFO return for
 that opening can still stop newly parsed actions while its proof is live.
+When a published replacement settles an UPDATE first, the socket keeps its
+original peer admission and action decision with the opening. The later exact
+FIFO return can complete that decision before or after the shared control
+starts. A new opening ends the original admission.
 The unanswered first subscribe can start recovery for the
 opening. The browser sends an ordinary `page_subscribe` with its current table
-windows. Moving an established `POLICY` subscription remains HIL-2437.
+windows.
+
+The socket master's registry indexes each opening by its effective serving
+agent type and instance index. An unbound instance route enters the index only
+when its owner is resolved. An event captures a cutoff for both the interested
+addresses and the registrations at each address. Their cursors walk live slots
+through that cutoff. An ordinary parameter update keeps the slot and the
+registration supplies the current params. A change of agent address, a new
+opening or a departure ends the slot. The index lives with the local registry.
+
+For a `CLUSTER` + `POLICY` owner, the socket master can read the current
+published worker start. It checks the address, node, order and worker
+confirmation against its own placement registry or the authoritative
+`placement_view` it accepted as a follower. The other half comes from the
+local publication after its write barrier, or from the current host's
+fresh `hosted_agents` copy. Either half can arrive first. A gap suspends
+proof from that copy until the repairing snapshot is accepted.
+A follower whose writes settle during temporary self-fence publishes the
+confirmed start when the same placing authority returns and that launch
+still owns the slot.
+
+The reader compares starts for as long as a local address has a registration.
+The same execution on a new peer session or under an inherited assignment
+can wake waiting work without opening another cohort. `KEEP` on the original
+worker IPC preserves the generation and the worker's local mirrors. The
+optional `pageMirrorGeneration` in `hosted_agents` lets the socket master
+recognize a replacement process even when its host and order stay the same.
+With a legacy publication, a changed host or strictly later confirmed order
+proves a replacement. An omitted generation leaves the last known basis
+available.
+
+A new basis cuts a finite cohort of existing registration slots. The serving
+master captures the execution at the first IPC byte of an ordinary FULL.
+The successful page response and the completion must come back on that IPC
+for the same attempt. An UPDATE, refusal or synthetic completion conveys no
+execution evidence. If the socket is remote, the exact peer return carries
+the execution generation. A local FULL can establish its basis ahead of the
+confirming placement view. The placement reader still needs usable published
+facts before it can request recovery.
+
+The socket master compares the completed FULL's basis with the confirmed
+start, regardless of which arrived first. A FULL already served by that
+worker and a repeated publication leave the opening in place. A start observed
+on the return session before the request was sent cannot displace the execution
+proved by its return. A legacy peer completion leaves the socket master's
+earlier route observation as its basis. While a new peer session awaits its
+first hosted snapshot, this can be the last start confirmed for the same
+address, host and order. The return still requires the exact new session and
+attempt, and recovery waits for a usable current publication.
+A confirmed same-order generation change across that FULL then warrants
+one recovery because either execution may have served it. This can produce
+one extra FULL with mixed versions. A peer that omits its hosted generation
+still supports recovery on a confirmed change of host or later order. A first
+confirmed start can reconcile an older active registration whose serving basis
+is unknown. Full pictures visit the local address index in portions and look
+up each address in the current copy. Before acting, the consumer reads the exact
+proof again. A new placement view leaves the current finite pass in progress
+and schedules a follow-up pass over the latest view's cohort. The reader's
+cursors and comparison bases live only with this socket master.
+
+The same opening arbiter handles completed registrations and pending attempts.
+It settles obsolete FULL or UPDATE attempts and uses the existing protected
+writer to send one addressed `page_resubscribe` for the opening and generation.
+The browser sends its current windows in an ordinary subscribe. The confirmed
+worker builds the full answer and starts serving live changes from its own
+mirror. See [the subscription lifetime](../signals/subscriptions.md#update-subscription).
 
 ## Page Snapshots
 

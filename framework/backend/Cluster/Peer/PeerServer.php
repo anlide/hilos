@@ -1579,6 +1579,12 @@ final class PeerServer extends AbstractTlsServer implements
         return $this->placement?->hasReadyWork() ?? false;
     }
 
+    /** @return ?ClusterPlacement Source for page mirror facts on a socket master */
+    public function pageMirrorPlacement(): ?ClusterPlacement
+    {
+        return $this->localIdentity->role === NodeRole::Master ? $this->placement : null;
+    }
+
     /**
      * Reconciles the exact current owner and early-view authority before guarded work or wait.
      * Shutdown drain keeps existing duties without binding a new owner or renewing its waits.
@@ -3336,6 +3342,7 @@ final class PeerServer extends AbstractTlsServer implements
         );
         $placement->bindHostedAgentsTopic(
             $topic, $this->peerTopicSessionCandidates(...), $this->hostedRefusalStopRoute(...), $this->hostedPlacementIdentity(...),
+            $this->hostedGateSession(...),
         );
         if ($rejoinStops) {
             $this->hostedStopPlacement = $placement;
@@ -3488,7 +3495,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @param string $nodeId Source of hosted facts inspected by the probe
+     * @param string $nodeId Publisher of hosted facts
      * @return ?PeerNodeSession Current logical session, including during a writer handover
      */
     private function hostedGateSession(string $nodeId): ?PeerNodeSession
@@ -8623,6 +8630,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerFrameReply $reply First-writer or unwritten outcome
      * @param Closure(): bool $current Application authority checked when the position is taken
      * @param ?PeerPageAdmission $pageAdmission Original socket session, including for a completion without an admission id on the wire
+     * @param ?string $pageMirrorGeneration Actual execution that completed the ordinary FULL
      * @return PeerSendAdmission Exact disposition, including a retained overflow
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
      * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
@@ -8630,13 +8638,15 @@ final class PeerServer extends AbstractTlsServer implements
     public function sendPageOutcomeToClientNode(
         string $nodeId, string $acceptKey, SignalDTO $signal, ?string $deliveryId, PeerFrameReply $reply, Closure $current,
         ?PeerPageAdmission $pageAdmission = null,
+        ?string $pageMirrorGeneration = null,
     ): PeerSendAdmission {
-        if ($pageAdmission !== null && $this->pageDeliverySession($nodeId) !== $pageAdmission->session) {
+        if (($pageMirrorGeneration !== null && $pageAdmission === null)
+            || ($pageAdmission !== null && $this->pageDeliverySession($nodeId) !== $pageAdmission->session)) {
             return PeerSendAdmission::Refused;
         }
         $admissionId = $signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE ? null : $pageAdmission?->id;
         $frame = new PeerClientSignalDTO(
-            $this->localIdentity->nodeId, $nodeId, $acceptKey, $signal, $deliveryId, $reply, $admissionId,
+            $this->localIdentity->nodeId, $nodeId, $acceptKey, $signal, $deliveryId, $reply, $admissionId, $pageMirrorGeneration,
         );
         return $this->sendExactPageFrame($nodeId, $frame, $reply, $current);
     }
@@ -8732,10 +8742,15 @@ final class PeerServer extends AbstractTlsServer implements
                 }
             }
             $sender = null;
-            if (PeerClientSignalDTO::admitsPageCorrelation($signal, $frame->acceptKey)
-                || $signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE) {
+            $completion = $signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE;
+            if (PeerClientSignalDTO::admitsPageCorrelation($signal, $frame->acceptKey) || $completion) {
                 $sender = $link->nodeSession();
-                if ($frame->pageAdmissionId !== null && ($sender === null || !$this->isCurrentPeerSession($sender, $link))) {
+                if (($frame->pageAdmissionId !== null || $frame->pageMirrorGeneration !== null)
+                    && ($sender === null || !$this->isCurrentPeerSession($sender, $link))) {
+                    return;
+                }
+                if ($completion && $sender !== null
+                    && ($sender->nodeId !== $frame->originNodeId || !$this->isCurrentPeerSession($sender, $link))) {
                     return;
                 }
             } elseif (ActionRequestSource::isUndeliveredRefusal($signal, $frame->acceptKey)) {
@@ -8744,7 +8759,9 @@ final class PeerServer extends AbstractTlsServer implements
                     $sender = $session;
                 }
             }
-            $sink->deliverSignalToClient($frame->acceptKey, $signal, $frame->pageRecoveryDeliveryId, $frame->pageAdmissionId, $sender);
+            $sink->deliverSignalToClient(
+                $frame->acceptKey, $signal, $frame->pageRecoveryDeliveryId, $frame->pageAdmissionId, $sender, $frame->pageMirrorGeneration,
+            );
         } catch (RandomException $fatal) {
             throw $fatal;
         } catch (Throwable $e) {

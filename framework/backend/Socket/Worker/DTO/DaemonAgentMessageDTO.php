@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
+use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Daemon\AgentSignalHoldSlot;
 use Hilos\Core\Daemon\MaintenanceSubscribeHold;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -16,6 +17,7 @@ use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\HilosException;
 use Hilos\Socket\Client\WorkerAgentDeliveries;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -55,6 +57,7 @@ class DaemonAgentMessageDTO extends WorkerDTO
      * @param ?WorkerAgentDeliveries $boundChannel Exact IPC lifetime of an unconfirmed admission
      * @param ?Closure(): void $writeRevoked Settles a verification-window subscribe refused before its first IPC byte
      * @param ?MaintenanceSubscribeHold $maintenanceSubscribe Addressed cancellation before the physical IPC queue
+     * @param ?Closure(AgentDaemonInterface, WorkerClient): void $onWriteStarted Observation of the first accepted IPC byte
      * @throws InvalidFormatException When the delivery identifier and deadline are incomplete or nonpositive
      */
     public function __construct(
@@ -72,6 +75,7 @@ class DaemonAgentMessageDTO extends WorkerDTO
         public readonly ?WorkerAgentDeliveries $boundChannel = null,
         public readonly ?Closure $writeRevoked = null,
         public readonly ?MaintenanceSubscribeHold $maintenanceSubscribe = null,
+        public readonly ?Closure $onWriteStarted = null,
     ) {
         $this->addressPosition = $addressPosition ?? $deliveryId;
         if ($deliveryId === null && $deadlineAtMs === null) {

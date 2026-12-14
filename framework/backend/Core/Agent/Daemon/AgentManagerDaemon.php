@@ -695,6 +695,9 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
             $this->signalDispatcher?->get()?->recordQueuedWorkerSend($router, $send);
         }
         $router->queueWorkerSignal($dto->signal, $send);
+        if ($worker !== null) {
+            $this->signalDispatcher?->get()?->observeWorkerPageMirrorReply($dto, $worker);
+        }
     }
 
     /**

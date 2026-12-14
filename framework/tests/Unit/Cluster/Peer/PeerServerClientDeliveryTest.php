@@ -860,6 +860,7 @@ final class PeerServerClientDeliveryTest extends TestCase
                 ?string $pageRecoveryDeliveryId = null,
                 ?string $pageAdmissionId = null,
                 ?PeerNodeSession $sender = null,
+                ?string $pageMirrorGeneration = null,
             ): void
             {
                 $this->delivered[] = [$acceptKey, $signal->signalName->getName()];

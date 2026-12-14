@@ -34,8 +34,11 @@ final readonly class PageSubscriptionContext
         return Hilos::$sr === $this->router && $this->router->pageSubscription($this->acceptKey) === $this->subscription;
     }
 
-    /** @return ?PageSubscription Same open registration and serving generation, allowing a route parameter update */
-    public function currentRecoveryRegistration(): ?PageSubscription
+    /**
+     * @param bool $allowTokenlessMerge Whether an indexed slot also proves continuity of a tokenless opening
+     * @return ?PageSubscription Same open registration and serving generation, allowing a route parameter update
+     */
+    public function currentRecoveryRegistration(bool $allowTokenlessMerge = false): ?PageSubscription
     {
         $original = $this->subscription;
         if ($original === null || Hilos::$sr !== $this->router) {
@@ -47,7 +50,8 @@ final readonly class PageSubscriptionContext
             || $original->admittedIdentity != $current->admittedIdentity || !$current->admitsPageAnswer($this->acceptKey)) {
             return null;
         }
-        if ($original->socketDeliveryId === null ? !$original->isSameServingRegistration($current)
+        if ($original->socketDeliveryId === null ? (!$original->isSameServingRegistration($current)
+                && (!$allowTokenlessMerge || !$original->isSamePageReturnRegistration($current)))
             : ($original->socketDeliveryId !== $current->socketDeliveryId || !$original->isSamePageReturnRegistration($current))) {
             return null;
         }

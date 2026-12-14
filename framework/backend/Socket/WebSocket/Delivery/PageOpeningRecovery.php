@@ -27,8 +27,12 @@ final class PageOpeningRecovery
     /** Exact accepted request available to new actions after the first control starts. */
     public ?string $pendingActionDeliveryId = null;
 
-    /** @var ?Closure(self): array{PageOpeningRecoveryBasis|RelayedPageRecovery|null, bool} Source and freeze wait before the first offer */
+    /** @var ?Closure(self): array{PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, bool} Source and writer wait */
     public ?Closure $writerSource = null;
+
+    public ?PolicyPageRecoverySource $policy = null;
+
+    public bool $offeredByPolicy = false;
 
     private ?RelayedPageRecovery $relay = null;
 
@@ -118,19 +122,30 @@ final class PageOpeningRecovery
         unset($this->waiting[$deliveryId]);
     }
 
+    /**
+     * @param string $deliveryId Original request whose peer return is waiting for placement or freeze
+     * @return bool Whether that return still owns an unfinished request
+     */
+    public function hasWaitingReturn(string $deliveryId): bool
+    {
+        return isset($this->waiting[$deliveryId]) && ($this->waiting[$deliveryId]->currentParams)() !== null;
+    }
+
     /** Fixes the browser frame while the opening can still accept exact FIFO proofs. */
     public function startWrite(): void
     {
         $this->started = true;
         $this->enqueued = false;
         $this->writerSource = null;
+        $this->policy = null;
     }
 
     /**
      * @param PendingPageIndex $pages Original address boundaries of this socket master
-     * @return array{PageOpeningRecoveryBasis|RelayedPageRecovery|null, list<int>} Selectable source or the freezes still holding live sources
+     * @param string $acceptKey Original socket owning the opening
+     * @return array{PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, list<int>, bool} Source and waits
      */
-    public function readySource(PendingPageIndex $pages): array
+    public function readySource(PendingPageIndex $pages, string $acceptKey): array
     {
         $boundaries = [];
         $available = static function (PageOpeningRecoveryBasis|RelayedPageRecovery $source) use ($pages, &$boundaries): bool {
@@ -142,10 +157,24 @@ final class PageOpeningRecovery
         };
         $basis = self::firstLive($this->ready, $available);
         if ($basis !== null) {
-            return [$basis, []];
+            return [$basis, [], false];
         }
         $relay = $this->currentRelay();
-        return $relay !== null && $available($relay) ? [$relay, []] : [null, array_keys($boundaries)];
+        if ($relay !== null && $available($relay)) {
+            return [$relay, [], false];
+        }
+        if ($this->policy !== null && ($this->policy->currentParams)() === null) {
+            $this->policy = null;
+        }
+        if ($this->policy !== null && $boundaries === []) {
+            if (($this->policy->currentProof)() === null) {
+                // Discard the unstarted frame and keep the opening eligible on the next usable proof.
+                $this->policy->awaitProof();
+                return [null, [], false];
+            }
+            return $this->policy->ready($pages, $acceptKey, $this->page) ? [$this->policy, [], false] : [null, [], true];
+        }
+        return [null, array_keys($boundaries), false];
     }
 
     /** @return bool Whether a ready or temporarily held return still owns the opening's recovery */

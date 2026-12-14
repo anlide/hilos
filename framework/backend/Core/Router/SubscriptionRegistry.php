@@ -9,6 +9,7 @@ use Hilos\API\Router\Exception\GroupSubscriptionNotFoundException;
 use Hilos\API\Router\Exception\PageSubscriptionMismatchException;
 use Hilos\API\Router\Exception\PageSubscriptionNotFoundException;
 use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Page\PageResource;
@@ -41,6 +42,25 @@ final class SubscriptionRegistry
 
     /** @var array<string, SignalHoldIndex> Original node-addressed slots by requested node */
     private array $pagesByNode = [];
+
+    private int $servingPageSequence = 0;
+
+    private SignalHoldIndex $servingPageAddressIndex;
+
+    /** @var array<string, int> Effective agent address keys to their current address slots */
+    private array $servingPageAddressSlots = [];
+
+    /** @var array<int, AgentId> Effective addresses by the first slot of each continuous interest */
+    private array $servingPageAddresses = [];
+
+    /** @var array<int, SignalHoldIndex> Local page slots by address slot */
+    private array $pagesByServingAgent = [];
+
+    /** @var array<string, array{int, int}> Address slot and registration slot by connection */
+    private array $servingPageSlots = [];
+
+    /** @var array<int, string> Original connections by registration slot */
+    private array $servingPageConnections = [];
 
     /** @var array<string, array<string, GroupSubscription>> Membership incarnations keyed by accept key, then group */
     private array $groups = [];
@@ -175,6 +195,7 @@ final class SubscriptionRegistry
     {
         $this->cleanup = new DeliveryCleanup();
         $this->pageIndex = new SignalHoldIndex();
+        $this->servingPageAddressIndex = new SignalHoldIndex();
         $this->groupConnectionIndex = new SignalHoldIndex();
     }
 
@@ -199,6 +220,7 @@ final class SubscriptionRegistry
         }
 
         $this->forgetNodePage($acceptKey);
+        $this->forgetServingPage($acceptKey);
         $generation = ++$this->subscriptionSequence;
         if (!isset($this->pages[$acceptKey])) {
             $this->pageSlots[$acceptKey] = $generation;
@@ -280,6 +302,91 @@ final class SubscriptionRegistry
     }
 
     /**
+     * Keeps a slot for as long as this opening continuously holds the same effective agent address.
+     *
+     * @param string $acceptKey Existing page subscription
+     * @param string $agentType Effective owner
+     * @param ?string $agentIndex Effective instance index, or null for a singleton
+     */
+    public function indexServingPage(string $acceptKey, string $agentType, ?string $agentIndex): void
+    {
+        if (!isset($this->pages[$acceptKey])) {
+            return;
+        }
+        $key = serialize([$agentType, $agentIndex]);
+        $addressSlot = $this->servingPageAddressSlots[$key] ?? null;
+        if ($addressSlot !== null && ($this->servingPageSlots[$acceptKey][0] ?? null) === $addressSlot) {
+            return;
+        }
+        $this->forgetServingPage($acceptKey);
+        $slot = ++$this->servingPageSequence;
+        if ($addressSlot === null) {
+            $addressSlot = $slot;
+            $this->servingPageAddressSlots[$key] = $addressSlot;
+            $this->servingPageAddresses[$addressSlot] = new AgentId($agentType, $agentIndex);
+            $this->servingPageAddressIndex->add($addressSlot);
+            $this->pagesByServingAgent[$addressSlot] = new SignalHoldIndex();
+        }
+        $this->pagesByServingAgent[$addressSlot]->add($slot);
+        $this->servingPageSlots[$acceptKey] = [$addressSlot, $slot];
+        $this->servingPageConnections[$slot] = $acceptKey;
+    }
+
+    /**
+     * @param AgentId $address Effective owner
+     * @return ?AgentId Identity of this continuous local address interest
+     */
+    public function servingPageAddress(AgentId $address): ?AgentId
+    {
+        $slot = $this->servingPageAddressSlots[serialize([$address->type, $address->index])] ?? null;
+        return $slot === null ? null : $this->servingPageAddresses[$slot];
+    }
+
+    /** @return int Last admitted slot, the inclusive cutoff for one event */
+    public function servingPageWatermark(): int
+    {
+        return $this->servingPageSequence;
+    }
+
+    /**
+     * @param int $through Cutoff captured when the event arrived
+     * @return Generator<int, AgentId> Still-held interests from that event, keyed by address slot
+     */
+    public function servingPageAddresses(int $through): Generator
+    {
+        foreach ($this->servingPageAddressIndex->candidates($through) as $slot) {
+            yield $slot => $this->servingPageAddresses[$slot];
+        }
+    }
+
+    /**
+     * @param string $agentType Effective owner
+     * @param ?string $agentIndex Effective instance index, or null for a singleton
+     * @param ?int $after Last visited slot, absent before the first visit
+     * @param int $through Cutoff captured when the event arrived
+     * @return ?int Next live registration slot for that address within the cutoff
+     */
+    public function servingPageSlotAfter(string $agentType, ?string $agentIndex, ?int $after, int $through): ?int
+    {
+        $addressSlot = $this->servingPageAddressSlots[serialize([$agentType, $agentIndex])] ?? null;
+        return $addressSlot === null ? null : $this->pagesByServingAgent[$addressSlot]->candidateAfter($after, $through, PHP_INT_MAX);
+    }
+
+    /**
+     * @param int $slot Original registration slot
+     * @param string $agentType Original effective owner
+     * @param ?string $agentIndex Original instance index, or null for a singleton
+     * @return ?string Original connection while it still holds that opening at that address
+     */
+    public function servingPageAcceptKey(int $slot, string $agentType, ?string $agentIndex): ?string
+    {
+        $acceptKey = $this->servingPageConnections[$slot] ?? null;
+        return $acceptKey !== null
+            && $this->servingPageSlots[$acceptKey][0] === ($this->servingPageAddressSlots[serialize([$agentType, $agentIndex])] ?? null)
+            ? $acceptKey : null;
+    }
+
+    /**
      * Records which agent serves a connection's page subscription.
      *
      * Written by the master once the address is resolved, and read by routing for every
@@ -309,6 +416,7 @@ final class SubscriptionRegistry
 
         $this->pages[$acceptKey] = $subscription->withPageAgent($agentType, $agentIndex, $agentNode);
         $this->pageGenerations[$acceptKey] = ++$this->subscriptionSequence;
+        $this->indexServingPage($acceptKey, $agentType, $agentIndex);
     }
 
     /**
@@ -1249,6 +1357,7 @@ final class SubscriptionRegistry
     /** @param string $acceptKey Exact connection whose page state ends before any physical release */
     private function forgetPageState(string $acceptKey): void
     {
+        $this->forgetServingPage($acceptKey);
         $slot = $this->pageSlots[$acceptKey] ?? null;
         if ($slot !== null) {
             $this->pageIndex->remove($slot);
@@ -1281,6 +1390,23 @@ final class SubscriptionRegistry
             unset($this->pagesByNode[$nodeId]);
         }
         unset($this->nodePageConnections[$slot], $this->nodePageSlots[$acceptKey], $this->pageNodes[$acceptKey]);
+    }
+
+    /** @param string $acceptKey Subscription whose membership in an effective address ended */
+    private function forgetServingPage(string $acceptKey): void
+    {
+        if (!isset($this->servingPageSlots[$acceptKey])) {
+            return;
+        }
+        [$addressSlot, $slot] = $this->servingPageSlots[$acceptKey];
+        unset($this->servingPageSlots[$acceptKey], $this->servingPageConnections[$slot]);
+        $this->pagesByServingAgent[$addressSlot]->remove($slot);
+        if ($this->pagesByServingAgent[$addressSlot]->isEmpty()) {
+            $address = $this->servingPageAddresses[$addressSlot];
+            $this->servingPageAddressIndex->remove($addressSlot);
+            unset($this->pagesByServingAgent[$addressSlot], $this->servingPageAddresses[$addressSlot],
+                $this->servingPageAddressSlots[serialize([$address->type, $address->index])]);
+        }
     }
 
     /**

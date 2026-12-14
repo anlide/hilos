@@ -248,7 +248,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var array<int, string> Stop reports still due on this link after a failed start settled their orders */
     private array $stopsSettledByFailedStart = [];
 
-    /** @var array<string, true> In-place restarts whose original mirrors may still be on this link */
+    /** @var array<string, true|string> In-place restarts on this link, with the original generation when known */
     private array $restartPageMirrors = [];
 
     /** @var array<string, ?PlacementId> Outstanding starts sent on this exact connection */
@@ -515,6 +515,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function discardUploadBuffers(): void
     {
         $this->linkClosed = true;
+        $this->restartPageMirrors = [];
         $this->readBuffer = '';
         $this->replayedBytes = 0;
         if ($this->nativeWindowIpc && $this->deferredCirclePart !== null) {
@@ -1231,6 +1232,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     private function handleAgentStartedMessage(WorkerAgentStartedDTO $dto): void
     {
         $agentId = $dto->agentId;
+        $keptGeneration = $this->restartPageMirrors[$agentId] ?? null;
+        if (is_string($keptGeneration) && !array_key_exists($agentId, $this->startsAwaitingReport)) {
+            // KEEP is between executions. A repeat from the stopped execution cannot settle it.
+            return;
+        }
         $agent = $this->agentManager->getAgent($agentId);
         $placementId = $this->startsAwaitingReport[$agentId] ?? null;
         if ($placementId !== null && ($agent?->hasWorkerClient() !== true || $agent->getWorkerClient() !== $this)) {
@@ -1253,9 +1259,13 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 $dto,
                 $placementId === null ? null : fn(): bool => $this->workerServer->acceptsPlacementStartReport($agentId, $placementId),
             );
-            if ($placementId !== null && $agent !== null && $this->agentManager->getAgent($agentId) === $agent) {
+            if ($placementId !== null && $this->agentManager->getAgent($agentId) === $agent
+                && $agent?->hasWorkerClient() === true && $agent->getWorkerClient() === $this) {
                 if ($this->agentManager->isAgentStarted($agentId)) {
-                    $this->workerServer->reportPlacementWorkerStarted($agentId, $placementId);
+                    $this->workerServer->reportPlacementWorkerStarted(
+                        $agentId, $placementId, $agent,
+                        is_string($keptGeneration) && !$this->linkClosed && !$this->shouldClose() ? $keptGeneration : null,
+                    );
                 } else {
                     $this->workerServer->rejectPlacementStartReport($agentId, $placementId);
                 }
@@ -3088,10 +3098,14 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param string $message Message to send
      * @param ?string $agentId Agent the message names, or null when it names none
      * @param ?Closure(): bool $permitted Authority retained until writing the first byte of the line
+     * @param ?Closure(): void $onStarted Observation of the first accepted IPC byte
      */
-    public function sendInTurn(string $message, ?string $agentId = null, ?Closure $permitted = null): void
+    public function sendInTurn(string $message, ?string $agentId = null, ?Closure $permitted = null, ?Closure $onStarted = null): void
     {
-        $this->writeInAgentTurn($agentId, static fn (self $client) => $client->queueInTurnWrite($message, $permitted));
+        if ($onStarted !== null) {
+            $permitted ??= static fn (): bool => true;
+        }
+        $this->writeInAgentTurn($agentId, static fn (self $client) => $client->queueInTurnWrite($message, $permitted, onStarted: $onStarted));
     }
 
     /**
@@ -3573,7 +3587,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->agentDeliveries?->refuseRecovery($agentId);
         $stopId = $this->stopsAwaitingReport[$agentId] ??= ++$this->stopSequence;
         if ($keepPageMirrors) {
-            $this->restartPageMirrors[$agentId] = true;
+            $execution = $this->agentManager->getAgent($agentId);
+            $generation = $this->agentManager->isAgentStarted($agentId)
+                && $execution?->hasWorkerClient() === true && $execution->getWorkerClient() === $this
+                && !$this->linkClosed && !$this->shouldClose()
+                ? Hilos::$cluster?->placement()?->pageMirrorGenerationForRestart($agentId, $execution) : null;
+            $this->restartPageMirrors[$agentId] = $generation ?? true;
         } else {
             unset($this->restartPageMirrors[$agentId]);
         }

@@ -486,6 +486,17 @@ final class PeerTopicDTOTest extends TestCase
             PeerTopicName::HostedAgents, new HostedAgentsChange($entry), 'hosted_agents',
             ['upsert' => $entryWire], true, $agentOrder,
         ];
+        $generation = '0123456789abcdef0123456789abcdef';
+        $confirmed = new PeerPlacedAgentEntry('render', 'a', $id, PlacementState::Started, true, $generation);
+        $confirmedWire = $entryWire + ['pageMirrorGeneration' => $generation];
+        yield 'hosted snapshot with mirror generation' => [
+            PeerTopicName::HostedAgents, new HostedAgentsPicture([$confirmed], null), 'hosted_agents',
+            ['agents' => [$confirmedWire], 'failures' => [], 'recoverySnapshot' => null], true, $agentOrder,
+        ];
+        yield 'hosted upsert with mirror generation' => [
+            PeerTopicName::HostedAgents, new HostedAgentsChange($confirmed), 'hosted_agents',
+            ['upsert' => $confirmedWire], true, $agentOrder,
+        ];
         yield 'hosted agent removal' => [
             PeerTopicName::HostedAgents, new HostedAgentsChange(new HostedAgentRemoval('render', null, null)), 'hosted_agents',
             ['remove' => [
@@ -649,6 +660,46 @@ final class PeerTopicDTOTest extends TestCase
         $wire[$bodyField] = $otherBody->toArray();
         $this->expectException(PeerTransportException::class);
         PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR));
+    }
+
+    /** @return iterable<string, array{bool, array<string, mixed>}> Mistakes in each hosted envelope */
+    public static function invalidHostedGenerations(): iterable
+    {
+        $generation = '0123456789abcdef0123456789abcdef';
+        $confirmed = [
+            PeerPlacedAgentEntry::FIELD_PLACEMENT_ID => (new PlacementId('leader', 7, 2))->toArray(),
+            PeerPlacedAgentEntry::FIELD_STATE => PlacementState::Started->value,
+            PeerPlacedAgentEntry::FIELD_WORKER_STARTED => true,
+        ];
+        $mistakes = [
+            'explicit null' => ['pageMirrorGeneration' => null] + $confirmed,
+            'number' => ['pageMirrorGeneration' => 123] + $confirmed,
+            'short identifier' => ['pageMirrorGeneration' => substr($generation, 0, -1)] + $confirmed,
+            'uppercase identifier' => ['pageMirrorGeneration' => strtoupper($generation)] + $confirmed,
+            'identifier with trailing newline' => ['pageMirrorGeneration' => $generation . "\n"] + $confirmed,
+            'no order' => ['pageMirrorGeneration' => $generation] + array_diff_key($confirmed, [PeerPlacedAgentEntry::FIELD_PLACEMENT_ID => true]),
+            'no hosted state' => ['pageMirrorGeneration' => $generation] + array_diff_key($confirmed, [PeerPlacedAgentEntry::FIELD_STATE => true]),
+            'placing' => ['pageMirrorGeneration' => $generation, PeerPlacedAgentEntry::FIELD_STATE => PlacementState::Placing->value]
+                + array_diff_key($confirmed, [PeerPlacedAgentEntry::FIELD_WORKER_STARTED => true]),
+            'no worker report' => ['pageMirrorGeneration' => $generation, PeerPlacedAgentEntry::FIELD_WORKER_STARTED => false] + $confirmed,
+        ];
+        foreach ($mistakes as $name => $entry) {
+            yield "snapshot with {$name}" => [true, $entry];
+            yield "upsert with {$name}" => [false, $entry];
+        }
+    }
+
+    /** @param array<string, mixed> $proof Hosted order and generation as sent by the peer */
+    #[DataProvider('invalidHostedGenerations')]
+    public function testHostedTopicsRejectInvalidPageMirrorGenerations(bool $snapshot, array $proof): void
+    {
+        $entry = [PeerPlacedAgentEntry::FIELD_AGENT_TYPE => 'render', PeerPlacedAgentEntry::FIELD_AGENT_INDEX => 'a'] + $proof;
+        $wire = $snapshot
+            ? ['type' => 'peer_topic_snapshot', 'picture' => ['agents' => [$entry], 'failures' => [], 'recoverySnapshot' => null]]
+            : ['type' => 'peer_topic_change', 'change' => ['upsert' => $entry]];
+
+        $this->expectException(PeerTransportException::class);
+        PeerDTO::fromWire(json_encode($wire + ['topic' => 'hosted_agents', 'version' => 1], JSON_THROW_ON_ERROR));
     }
 
     #[TestWith([false])]

@@ -76,6 +76,7 @@ use Hilos\Socket\WebSocket\Delivery\IndependentRefusalOffer;
 use Hilos\Socket\WebSocket\Delivery\IndependentRefusalWrite;
 use Hilos\Socket\WebSocket\Delivery\PageOpeningRecovery;
 use Hilos\Socket\WebSocket\Delivery\PageOpeningRecoveryBasis;
+use Hilos\Socket\WebSocket\Delivery\PolicyPageRecoverySource;
 use Hilos\Socket\WebSocket\Delivery\RelayedPageRecovery;
 use Hilos\Socket\WebSocket\Delivery\ScopedSocketWrite;
 use Hilos\Socket\WebSocket\Delivery\DeliveryQueue;
@@ -337,6 +338,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     private ?string $recoveryPage = null;
 
     private ?PageOpeningRecovery $openingRecovery = null;
+
+    private ?PageConnectionIdentity $pageOpeningIdentity = null;
+
+    private ?string $pageOpeningSessionHash = null;
 
     /** @var ?SplQueue<ScopedSocketWrite> Complete scoped frames whose first byte has not started */
     private ?SplQueue $scopedWrites = null;
@@ -1523,10 +1528,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                     $this->markReady();
                     break;
                 }
-                [$source, $frozen] = $recovery->writerSource?->__invoke($recovery) ?? [null, false];
+                [$source, $waiting] = $recovery->writerSource?->__invoke($recovery) ?? [null, false];
+                $recovery->offeredByPolicy = $source instanceof PolicyPageRecoverySource;
                 $params = $source === null ? null : ($source->currentParams)();
-                if ($frozen || ($params !== null && $this->unpreparedPageUpdates !== [])) {
-                    if ($frozen && $before === 0 && $refusal !== null) {
+                if ($waiting || ($params !== null && $this->unpreparedPageUpdates !== [])) {
+                    if ($waiting && $before === 0 && $refusal !== null) {
                         return $this->offerIndependentRefusal();
                     }
                     $limit = $before;
@@ -1561,7 +1567,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             if ($recovery !== null) {
                 $recovery->enqueued = false;
                 $recovery->writerSource = null;
-                if (!$recovery->hasLiveBasis()) {
+                if (!$recovery->hasLiveBasis() && $recovery->policy === null) {
                     $this->recoveryPage = null;
                     if ($recovery->currentAction() === null) {
                         $this->openingRecovery = null;
@@ -1709,7 +1715,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             // The peer is owed the complete WebSocket frame, including upon a later scope change.
             if ($frame->recovery && $this->openingRecovery?->openingId === $frame->deliveryId) {
                 $this->openingRecovery->startWrite();
-                if ($this->openingRecovery->openingReturned) {
+                if ($this->openingRecovery->openingReturned && !$this->openingRecovery->offeredByPolicy) {
                     $this->openingRecovery->pendingActionDeliveryId = $this->acceptedPageDeliveryId;
                     $this->retirePagePublication();
                 }
@@ -2430,8 +2436,17 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      */
     public function bindPageDeliveryIdentity(string $deliveryId, PageHandoffIdentity $identity): void
     {
-        if ($deliveryId === $this->subscriptionDeliveryId) {
-            $this->pageDeliveryIdentity ??= $identity;
+        if ($deliveryId !== $this->subscriptionDeliveryId || $this->pageDeliveryIdentity !== null) {
+            return;
+        }
+        $this->pageDeliveryIdentity = $identity;
+        if ($this->pageOpeningIdentity?->handoff === null && $this->pageOpeningSessionHash === $this->sessionTokenHash) {
+            // The first identity verdict can arrive after parsing a subscribe on a new socket.
+            $current = $this->readPageOpeningIdentity();
+            $browser = $this->pageOpeningIdentity?->browser;
+            if ($current->handoff == $identity && ($browser === null || $browser->pending || $browser == $current->browser)) {
+                $this->pageOpeningIdentity = $current;
+            }
         }
     }
 
@@ -2687,15 +2702,34 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     }
 
     /**
+     * @internal Keep an exact FIFO return eligible after POLICY cancels its UPDATE.
+     * @param PageReturnAdmission $admission Page return admitted on the original peer
+     * @param int $sourceId Original address for the writer's freeze check
+     * @param Closure(): ?array<string, mixed> $currentParams Full accepted params while the opening belongs to this socket
+     */
+    public function retainPolicyPageReturn(PageReturnAdmission $admission, int $sourceId, Closure $currentParams): void
+    {
+        $action = $this->actionPageDelivery($admission->page, $admission->deliveryId);
+        $session = $admission->peer->session;
+        if ($action?->wasSentTo($session, $admission->agentId)) {
+            $admission->policySettlement = new PageOpeningRecoveryBasis(
+                $action->deliveryId, $session->nodeId, $session, $sourceId, $currentParams, $action,
+            );
+        }
+    }
+
+    /**
      * @internal Retain the exact decision for parsed commands.
      * @param string $page Owner page of the returned request
      * @param string $deliveryId Exact socket attempt still pending
      * @param string $agentId Address that the attempt was sent to
+     * @param ?ActionPageDelivery $retained Action decision retained when POLICY ended the request
      * @return ?ActionPageDelivery Exact decision shared with commands already bound to this token
      */
-    public function markActionPageReturned(string $page, string $deliveryId, string $agentId): ?ActionPageDelivery
-    {
-        $delivery = $this->actionPageDelivery($page, $deliveryId);
+    public function markActionPageReturned(
+        string $page, string $deliveryId, string $agentId, ?ActionPageDelivery $retained = null,
+    ): ?ActionPageDelivery {
+        $delivery = $retained ?? $this->actionPageDelivery($page, $deliveryId);
         $delivery?->markReturned($agentId);
 
         return $delivery;
@@ -2751,6 +2785,25 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->markReady();
 
         return $recovery;
+    }
+
+    /**
+     * @param string $page Page of the current registration
+     * @param string $openingId Token of the original FULL
+     * @param PolicyPageRecoverySource $source Published replacement still owed a full mirror
+     */
+    public function rememberPolicyPageRecovery(string $page, string $openingId, PolicyPageRecoverySource $source): void
+    {
+        if (!$this->ownsPolicyPageOpening($page, $openingId)) {
+            return;
+        }
+        $recovery = $this->pageOpeningRecovery($page) ?? ($this->openingRecovery = new PageOpeningRecovery($page, $openingId));
+        if (!$recovery->started) {
+            $recovery->policy = $source;
+            if ($recovery->enqueued) {
+                $this->markReady();
+            }
+        }
     }
 
     /**
@@ -2824,6 +2877,19 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /**
      * @param string $page Page of the original request
+     * @param string $openingId Token of the original FULL
+     * @return bool Whether the original opening still belongs to the identity that opened it
+     */
+    public function ownsPolicyPageOpening(string $page, string $openingId): bool
+    {
+        return $this->ownsPageRecoveryOpening($page, $openingId)
+            && $this->pageOpeningSessionHash === $this->sessionTokenHash
+            && $this->hasCurrentPageDeliveryIdentity()
+            && $this->pageOpeningIdentity == $this->pageConnectionIdentity();
+    }
+
+    /**
+     * @param string $page Page of the original request
      * @param string $openingId Subscribe token shared by the exact returns
      * @return bool Whether this opening still owns its recovery and its action decisions
      */
@@ -2890,6 +2956,12 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $this->pageConnectionIdentity = new PageConnectionIdentity($handoff, $browser);
         }
         return $this->pageConnectionIdentity;
+    }
+
+    /** @return PageConnectionIdentity Identity accepted with the opening without starting return tracking */
+    private function readPageOpeningIdentity(): PageConnectionIdentity
+    {
+        return new PageConnectionIdentity(PageHandoffIdentity::current($this->acceptKey), Hilos::$browser?->connectionIdentity($this->acceptKey));
     }
 
     /** Retire the opening's admissions when its connection source ceases to confirm the same identity. */
@@ -2992,6 +3064,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->pendingSubscribe = $request;
         $this->subscriptionDeliveryId = $deliveryId;
         $this->acceptedPageDeliveryId = $deliveryId;
+        $this->pageOpeningIdentity = $this->readPageOpeningIdentity();
+        $this->pageOpeningSessionHash = $this->sessionTokenHash;
         $this->pageDeliveryIdentity = null;
         $this->pageDeliveryIdentityLost = false;
         $this->expiredPageDeliveryScope = null;
@@ -3022,7 +3096,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($accepted) {
             $previous = $this->acceptedPageDeliveryId;
             $this->acceptedPageDeliveryId = $deliveryId;
-            if ($previous !== null && !isset($this->deliveryRequests[$previous])) {
+            if ($previous !== null && !isset($this->deliveryRequests[$previous])
+                && $this->pageReturnAdmission($previous)?->policySettlement === null) {
                 $this->forgetPageReturnAdmission($previous);
             }
         }
@@ -3139,7 +3214,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($this->pendingSubscribe?->deliveryId === $deliveryId) {
             $this->pendingSubscribe = null;
         }
-        if (!$this->isAcceptedPageDelivery($deliveryId)) {
+        if (!$this->isAcceptedPageDelivery($deliveryId) && $this->pageReturnAdmission($deliveryId)?->policySettlement === null) {
             $this->forgetPageReturnAdmission($deliveryId);
         }
         if ($this->subscriptionDeliveryId === $deliveryId) {
@@ -3531,6 +3606,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                     $this->subscribedPage = $page;
                     $this->subscriptionDeliveryId = $deliveryId;
                     $this->acceptedPageDeliveryId = $deliveryId;
+                    $this->pageOpeningIdentity = $this->readPageOpeningIdentity();
+                    $this->pageOpeningSessionHash = $this->sessionTokenHash;
                     $this->pageDeliveryIdentity = null;
                     $this->pageDeliveryIdentityLost = false;
                     $this->expiredPageDeliveryScope = null;

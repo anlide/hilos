@@ -34,6 +34,7 @@ use Hilos\Core\Daemon\SignalDispatchOriginIndex;
 use Hilos\Core\Daemon\SignalDispatchState;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Agent\Exception\BrokenSignalPayloadDtoException;
@@ -2106,6 +2107,10 @@ class SignalRouter
         $deliveryId = $this->pageAgentIndexRoute($page)?->source?->followsConnectionIdentity() === true ? $data->deliveryId : null;
         $this->subscriptions->subscribeToPage($data->acceptKey, $page, $data->params, $deliveryId, $data->deliveryId);
         $this->indexNodePage($data->acceptKey);
+        $agentType = $this->unboundPageServingAgentType($page);
+        if ($agentType !== null) {
+            $this->subscriptions->indexServingPage($data->acceptKey, $agentType, null);
+        }
     }
 
     /**
@@ -2702,6 +2707,53 @@ class SignalRouter
     public function nodePageAcceptKey(int $slot, string $nodeId): ?string
     {
         return $this->subscriptions->nodePageAcceptKey($slot, $nodeId);
+    }
+
+    /**
+     * @param AgentId $address Effective owner
+     * @return ?AgentId Identity of this continuous local address interest
+     */
+    public function servingPageAddress(AgentId $address): ?AgentId
+    {
+        return $this->subscriptions->servingPageAddress($address);
+    }
+
+    /** @return int Last admitted slot, the inclusive cutoff for one event */
+    public function servingPageWatermark(): int
+    {
+        return $this->subscriptions->servingPageWatermark();
+    }
+
+    /**
+     * @param int $through Cutoff captured when the event arrived
+     * @return Generator<int, AgentId> Still-held interests from that event, keyed by address slot
+     */
+    public function servingPageAddresses(int $through): Generator
+    {
+        return $this->subscriptions->servingPageAddresses($through);
+    }
+
+    /**
+     * @param string $agentType Effective owner
+     * @param ?string $agentIndex Effective instance index, or null for a singleton
+     * @param ?int $after Last visited slot, absent before the first visit
+     * @param int $through Cutoff captured when the event arrived
+     * @return ?int Next live registration slot for that address within the cutoff
+     */
+    public function servingPageSlotAfter(string $agentType, ?string $agentIndex, ?int $after, int $through): ?int
+    {
+        return $this->subscriptions->servingPageSlotAfter($agentType, $agentIndex, $after, $through);
+    }
+
+    /**
+     * @param int $slot Original registration slot
+     * @param string $agentType Original effective owner
+     * @param ?string $agentIndex Original instance index, or null for a singleton
+     * @return ?string Original connection while it still holds that opening at that address
+     */
+    public function servingPageAcceptKey(int $slot, string $agentType, ?string $agentIndex): ?string
+    {
+        return $this->subscriptions->servingPageAcceptKey($slot, $agentType, $agentIndex);
     }
 
     /**
@@ -3597,11 +3649,7 @@ class SignalRouter
             return new AgentDestination($subscription->agentType, $subscription->agentIndex);
         }
 
-        if ($this->pageAgentIndexRoute($subscription->page) !== null) {
-            return null;
-        }
-
-        $agentType = $this->getPageSubscriptionAgentType($subscription->page);
+        $agentType = $this->unboundPageServingAgentType($subscription->page);
 
         return $agentType === null ? null : new AgentDestination($agentType);
     }
@@ -4185,6 +4233,15 @@ class SignalRouter
         $this->actionSecretFields[$action] = is_array($fields) ? $fields : null;
 
         return $this->actionSecretFields[$action];
+    }
+
+    /**
+     * @param string $page Page whose effective owner is needed before a bind
+     * @return ?string Topology owner or fallback, absent for an unresolved instance route
+     */
+    private function unboundPageServingAgentType(string $page): ?string
+    {
+        return $this->pageAgentIndexRoute($page) === null ? $this->getPageSubscriptionAgentType($page) : null;
     }
 
     /** @param string $acceptKey Page whose merged parameters now select its requested node */

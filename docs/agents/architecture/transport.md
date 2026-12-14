@@ -1274,7 +1274,8 @@ addressed browser recovery. It can share the opening's control with a
 placement return from another session until the browser writer takes the
 first byte or retains the frame in TLS. The exact FIFO proof can first arrive
 after that boundary and still stop fresh actions of the same opening while
-its admission is live. The writer finishes its one browser control.
+its admission is live, including when a published POLICY start already
+settled the UPDATE. The writer finishes its one browser control.
 An admitted local residual relay can support the same unwritten control while
 its registration and socket identity remain current. The socket checks that
 browser authority independently of the proof used to refuse a correlated action.
@@ -1732,8 +1733,8 @@ with `afterWrites` and the `agent` order group.
   carries `agentType` and nullable `agentIndex`. A managed entry can also
   carry `placementId`, `state` (`placing` or `started`), and
   `workerStarted: true` when the worker confirmed its start. An empty
-  `agents` list is a fact about this node. `failures` is required and is
-  empty when there are no open errors.
+  `agents` list is a fact about this node. `failures` is required and is empty
+  when there are no open errors.
 - Each change carries one of `upsert`, `remove`, `failed`, `clearFailure`
   or `recoverySnapshot`. `upsert` carries the current entry, including
   later worker confirmation. `remove` compares `agentType`, `agentIndex`
@@ -1761,6 +1762,34 @@ with `afterWrites` and the `agent` order group.
   absence, receipt, timer or superseded leader leaves the failure open.
   The master publishes one `clearFailure` per confirmed removal. Clearing
   the publication leaves the recorded diagnosis and retry intact.
+
+The same hosted entry in a snapshot and an upsert carries the same optional
+`pageMirrorGeneration`. A publisher that supports it supplies this opaque
+128-bit value as 32 lowercase hex characters for a confirmed `POLICY` start,
+after the worker's writes. The field requires `placementId`, `state: "started"`
+and `workerStarted: true`. The reader rejects an invalid value or combination,
+including an explicit null. Legacy entries omit the key. A replacement
+execution gets a new value and `KEEP` on the original IPC preserves it.
+If the write barrier opens during temporary self-fence, the follower holds
+the exact ready entry for the return of its placing authority. The snapshot
+and delta advance together after it verifies that the launch still owns the
+local slot.
+
+The socket master reconciles that fact with its placement registry or accepted
+`placement_view` before using it. Page registrations and windows live with their socket, browser and serving
+worker. A legacy publisher still proves replacement by a confirmed host change
+or a strictly later confirmed order. An omitted key leaves the socket master's
+last known comparison basis available.
+
+The addressed `peer_client_signal` wrapper can also carry
+`pageMirrorGeneration` for `hilos_delivery_complete` of a successful ordinary
+POLICY FULL. The serving master takes the value from the launch whose IPC wrote
+the request and returned both the successful response and its completion. The
+return uses the original socket-master session. The receiving master checks the
+peer session, sender and serving address against the still-pending FULL on the
+target socket, including its page and delivery token. The key may be omitted.
+An explicit null, an invalid value or a different signal shape fails parsing.
+The browser and worker IPC keep their existing payloads.
 
 On the leader, a snapshot applies its relevant failures before reconciling
 absent addresses. Placement visits the accepted snapshot in bounded address

@@ -18,6 +18,7 @@ use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\Delivery\PageOpeningRecovery;
 use Hilos\Socket\WebSocket\Delivery\PageOpeningRecoveryBasis;
+use Hilos\Socket\WebSocket\Delivery\PolicyPageRecoverySource;
 use Hilos\Socket\WebSocket\Delivery\RelayedPageRecovery;
 use Hilos\Utils\Logger;
 use Throwable;
@@ -52,10 +53,15 @@ trait TerminalPageRecoveryTrait
         $pending = $pages->get($acceptKey, $deliveryId);
         $request = $client->pendingPageDeliveryRequest($page, $deliveryId);
         $session = $admission?->peer->session;
+        $policySettlement = $addressedPlacementReturn ? $admission?->policySettlement : null;
         $pendingOrdinary = $request !== null && $pending?->handoff === false && $pending->page === $page && $pending->nodeId !== null;
         $addressedOrdinary = $pendingOrdinary && $admission !== null
             && $pending->nodeId === $session->nodeId && $pending->agentId === $admission->agentId;
         if ($admission !== null && ($admission->page !== $page || ($afterOpeningControl && !$admission->matchesIdentity($acceptKey)))) {
+            return;
+        }
+        if ($policySettlement !== null && (($policySettlement->currentParams)() === null
+            || !$admission->admitsRecovery(true, openingOnly: true))) {
             return;
         }
         $policy = $pendingOrdinary
@@ -63,40 +69,45 @@ trait TerminalPageRecoveryTrait
         $localPolicyLoss = $localLoss && $policy;
         $latest = ($admission !== null && !$pending?->handoff) || ($policy && ($relayedOrdinary || $localLoss))
             ? $client->isAcceptedPageDelivery($deliveryId) : $client->isLatestPageDelivery($deliveryId);
-        if (($request === null && ($requiresRequest || $admission === null || !$latest))
+        if (($request === null && $policySettlement === null && ($requiresRequest || $admission === null || !$latest))
             || ($pending?->handoff && !self::samePageParams($request?->params, $params))) {
             return;
         }
 
-        $placement = $policy ? Hilos::$cluster?->placement() : null;
+        $placement = $policy || $policySettlement !== null ? Hilos::$cluster?->placement() : null;
+        $addressedOrdinary = $addressedOrdinary || $policySettlement !== null;
+        $agentId = $pending?->agentId ?? $admission?->agentId;
+        $nodeId = $pending?->nodeId ?? $policySettlement?->nodeId;
         $order = $addressedOrdinary ? $admission->placementOrder : null;
         $replacement = $order !== null
-            && $placement?->hasConfirmedWorkerReplacement($pending->agentId, $pending->nodeId, $order, $addressedPlacementReturn) === true;
+            && $placement?->hasConfirmedWorkerReplacement($agentId, $nodeId, $order, $addressedPlacementReturn) === true;
         $admitsAddress = $admission?->admitsRecovery(
             $addressedOrdinary, openingOnly: $replacement && ($addressedPlacementReturn || $afterOpeningControl),
         );
         $awaitingPlacement = $admission !== null && (!$admitsAddress || ($waitingOnPlacement && !$replacement));
         if ($awaitingPlacement && ($placement === null || $order === null || !$admission->admitsRecovery(true, openingOnly: true)
             || (!$waitingOnPlacement && !$addressedPlacementReturn
-                && !$placement->hasWorkerReplacementCandidate($pending->agentId, $pending->nodeId, $order)))) {
+                && !$placement->hasWorkerReplacementCandidate($agentId, $nodeId, $order)))) {
             return;
         }
         $moved = $order !== null && $placement !== null && ($addressedPlacementReturn || $replacement);
-        $sourceId = $pending === null ? null : $pages->sourceId($pending);
-        $boundary = $sourceId === null ? null : $pages->blockingNodeAddress($pending->nodeId, $sourceId);
+        $sourceId = $policySettlement?->sourceId ?? ($pending === null ? null : $pages->sourceId($pending));
+        $boundary = $sourceId === null ? null : $pages->blockingNodeAddress($nodeId, $sourceId);
         $subscribe = $request instanceof WebSocketPageSubscribeSignalDTO ? $request : null;
-        $action = $moved ? $client->markActionPageReturned($page, $deliveryId, $pending->agentId) : null;
+        $action = $moved ? $client->markActionPageReturned($page, $deliveryId, $agentId, $policySettlement?->action) : null;
         $relayAction = !$moved && !$awaitingPlacement && $policy && $relayedOrdinary
             ? $client->markActionPageReturned($page, $deliveryId, $pending->agentId) : null;
 
         $openingRecovery = $client->pageOpeningRecovery($page);
-        $hasOpeningRecovery = $openingRecovery !== null && !$openingRecovery->started && $openingRecovery->hasLiveBasis();
+        $hasOpeningRecovery = $openingRecovery !== null && !$openingRecovery->started
+            && ($openingRecovery->hasLiveBasis() || $openingRecovery->policy !== null);
         $recovery = null;
         if ($admission !== null && ($latest || $subscribe !== null || $hasOpeningRecovery || ($openingRecovery?->started && $action !== null))) {
-            $currentParams = $this->canceledPageRecoveryParams($client, $page, $subscribe, $admission, sharedOpening: true);
+            $currentParams = $policySettlement?->currentParams
+                ?? $this->canceledPageRecoveryParams($client, $page, $subscribe, $admission, sharedOpening: true);
             $ready = !$awaitingPlacement && $boundary === null;
             if ($currentParams !== null) {
-                if (!$ready) {
+                if (!$ready && $policySettlement === null) {
                     $socket = WeakReference::create($client);
                     $currentParams = static fn (): ?array => $pages->candidate($sourceId) === $pending
                         && $socket->get()?->isDeliveryPending($page, $deliveryId) ? $currentParams() : null;
@@ -111,11 +122,12 @@ trait TerminalPageRecoveryTrait
             $waitingOnPlacement = $waitingOnPlacement || $awaitingPlacement;
             $resume = function (SignalDispatch $retry) use (
                 $pages, $sourceId, $acceptKey, $socket, $page, $params, $deliveryId, $admission, $requiresRequest, $relayedOrdinary,
-                $addressedPlacementReturn, $waitingOnPlacement, $localLoss, $afterOpeningControl,
+                $addressedPlacementReturn, $waitingOnPlacement, $localLoss, $afterOpeningControl, $policySettlement,
             ): Generator {
                 yield from $this->resolveSignalEffectClient($retry, $acceptKey);
                 $client = $this->deliveryClient($retry, $acceptKey);
-                if (($pages->candidate($sourceId) !== null || (!$waitingOnPlacement && !$requiresRequest && $admission !== null))
+                if (($policySettlement !== null || $pages->candidate($sourceId) !== null
+                        || (!$waitingOnPlacement && !$requiresRequest && $admission !== null))
                     && $client !== null && $client === $socket->get()) {
                     $this->acceptTerminalPageRecovery(
                         $retry, $client, $page, $params, $deliveryId, $admission, $requiresRequest, $relayedOrdinary,
@@ -124,7 +136,7 @@ trait TerminalPageRecoveryTrait
                 }
             };
             if ($awaitingPlacement) {
-                $pages->deferRecoveryUntilPlacement($sourceId, $session, $resume);
+                $pages->deferRecoveryUntilPlacement($sourceId, $acceptKey, $admission, $resume);
             } else {
                 $pages->deferRecoveryEffect($boundary, $acceptKey, $page, $resume, $session);
             }
@@ -261,7 +273,7 @@ trait TerminalPageRecoveryTrait
             }
         };
         $pages = $this->pendingPageIndex();
-        [$source, $boundaries] = $recovery->readySource($pages);
+        [$source, $boundaries] = $recovery->readySource($pages, $acceptKey);
         $params = $source === null ? null : ($source->currentParams)();
         if ($params === null) {
             foreach ($boundaries as $boundary) {
@@ -292,13 +304,13 @@ trait TerminalPageRecoveryTrait
      * @param string $acceptKey Connection owning the packed frame
      * @param string $page Page of the exact opening
      * @param Closure(SignalDispatch): Generator<int, void> $resume Wake for the still-current frame
-     * @return Closure(PageOpeningRecovery): array{PageOpeningRecoveryBasis|RelayedPageRecovery|null, bool} Source and freeze wait
+     * @return Closure(PageOpeningRecovery): array{PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, bool} Source and wait
      */
     private static function openingRecoveryWriter(PendingPageIndex $pages, string $acceptKey, string $page, Closure $resume): Closure
     {
         $waiting = [];
         return static function (PageOpeningRecovery $recovery) use ($pages, $acceptKey, $page, $resume, &$waiting): array {
-            [$source, $boundaries] = $recovery->readySource($pages);
+            [$source, $boundaries, $waitingForPolicy] = $recovery->readySource($pages, $acceptKey);
             foreach ($boundaries as $boundary) {
                 if (!isset($waiting[$boundary])) {
                     $waiting[$boundary] = true;
@@ -310,7 +322,7 @@ trait TerminalPageRecoveryTrait
                     });
                 }
             }
-            return [$source, $boundaries !== []];
+            return [$source, $waitingForPolicy || $boundaries !== []];
         };
     }
 

@@ -32,6 +32,7 @@ final class PendingPageRecoverySource extends SignalSource
      * @param ?Closure(?Closure, ?string): void $continueAfterWrite Wakes other returns and a delayed cohort
      * @param ?SignalSourceInterface $originalSource Sender of an ordinary completion
      * @param ?Closure(): void $afterWrite Finishes the serving registration after its common control
+     * @param ?string $completedMirrorGeneration Actual execution of an ordinary FULL on the original IPC
      */
     public function __construct(
         private readonly PendingPageIndex $pages,
@@ -41,6 +42,7 @@ final class PendingPageRecoverySource extends SignalSource
         private readonly ?Closure $continueAfterWrite = null,
         ?SignalSourceInterface $originalSource = null,
         private readonly ?Closure $afterWrite = null,
+        private readonly ?string $completedMirrorGeneration = null,
     ) {
         parent::__construct($originalSource?->getSource() ?? self::DAEMON, $originalSource?->getType(), $originalSource?->getIndex());
     }
@@ -66,6 +68,12 @@ final class PendingPageRecoverySource extends SignalSource
     public function pageAdmission(): ?PeerPageAdmission
     {
         return $this->pages->candidate($this->sourceId)?->pageAdmission;
+    }
+
+    /** @return ?string Generation proven by the successful FULL on its original execution */
+    public function pageMirrorGeneration(): ?string
+    {
+        return $this->pageAdmission() === null ? null : $this->completedMirrorGeneration;
     }
 
     /** @param string $nodeId Original socket owner's peer route */

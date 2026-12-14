@@ -36,6 +36,7 @@ final class PeerPlacementTopicSession
     private bool $subscribed = false;
     private bool $waitingForSnapshotBarrier = false;
     private bool $preparingSnapshot = false;
+    private ?int $freshSinceVersion = null;
 
     private int $retainedCoverCount = 0;
     private int $retainedCoverBytes = 0;
@@ -344,6 +345,9 @@ final class PeerPlacementTopicSession
 
         if ($this->copy->fresh) {
             $this->resyncReady = $this->resyncOutstanding = $this->resyncWarned = false;
+            if (!$wasFresh) {
+                $this->freshSinceVersion = $this->copy->version;
+            }
             if (!$wasFresh || $previousVersion !== $this->copy->version) {
                 ($this->topic->observe)($this->held, $this->copy->picture, $this->copy->version, $change, $previousPicture);
             }
@@ -388,6 +392,12 @@ final class PeerPlacementTopicSession
     public function freshPicture(): ?PeerTopicPicture
     {
         return $this->copy->isFreshFor($this->held) ? $this->copy->picture : null;
+    }
+
+    /** @return ?int First version of the current uninterrupted usable copy */
+    public function freshSinceVersion(): ?int
+    {
+        return $this->copy->isFreshFor($this->held) ? $this->freshSinceVersion : null;
     }
 
     /**

@@ -9,6 +9,7 @@ use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Socket\Client\WebSocketClient;
+use Hilos\Socket\WebSocket\Delivery\PageOpeningRecoveryBasis;
 use WeakReference;
 
 /** The socket master's original page return authority, independent of request completion. */
@@ -24,6 +25,9 @@ final class PageReturnAdmission
 
     /** Exact request completion that arrived while its refusal still owed socket admission. */
     public ?SignalDTO $completionAfterRefusal = null;
+
+    /** Original UPDATE address and action decision retained after POLICY settles the request. */
+    public ?PageOpeningRecoveryBasis $policySettlement = null;
 
     /** @var ?Closure(): void Cancels the original Maintenance subscribe before peer numbering */
     private ?Closure $withdrawWindowSubscribe = null;

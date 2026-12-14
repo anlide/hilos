@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Router;
 
+use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 
 /**
@@ -37,6 +38,9 @@ final class PageSubscription
 
     /** Original page return generation, retained across parameter updates at this address. */
     private ?self $pageReturnRegistration = null;
+
+    /** Basis of the FULL delivered for the original registration at this address. */
+    private ?PageMirrorBasis $mirrorBasis = null;
 
     /**
      * @param string $page Page identifier the client is subscribed to
@@ -145,6 +149,19 @@ final class PageSubscription
     public function isSamePageReturnRegistration(self $other): bool
     {
         return ($this->pageReturnRegistration ?? $this) === ($other->pageReturnRegistration ?? $other);
+    }
+
+    /** @return ?PageMirrorBasis Serving basis of the completed FULL for this opening */
+    public function mirrorBasis(): ?PageMirrorBasis
+    {
+        return ($this->pageReturnRegistration ?? $this)->mirrorBasis;
+    }
+
+    /** @param PageMirrorBasis $basis Serving basis of the original FULL */
+    public function rememberMirrorBasis(PageMirrorBasis $basis): void
+    {
+        $registration = $this->pageReturnRegistration ?? $this;
+        $registration->mirrorBasis = $basis;
     }
 
     /**

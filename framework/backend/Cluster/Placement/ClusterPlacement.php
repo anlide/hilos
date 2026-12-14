@@ -12,6 +12,7 @@ use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\Exception\EventLoopPollException;
 use Closure;
 use Generator;
+use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use WeakMap;
 use WeakReference;
@@ -129,6 +130,9 @@ final class ClusterPlacement implements WorkerPlacement
     /** Bytes identifying one exact Stop across leader restarts. */
     private const int STOP_ID_BYTES = 16;
 
+    /** Bytes of identity for one lifetime of page mirrors, drawn to avoid collisions. */
+    private const int PAGE_MIRROR_GENERATION_BYTES = 16;
+
     /** Accepted peer commands still waiting on the local stop barrier. */
     private const string LOCAL_STOP_RECEIVED = 'received';
 
@@ -195,8 +199,14 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var array<string, PlacementRecord> Agents this node currently hosts, keyed by agent id */
     private array $hosted = [];
 
-    /** @var array<string, PlacementRecord> Local facts that may outlive the executor's slot through a stop */
+    /** @var array<string, HostedAgentFact> Local facts that may outlive the executor's slot through a stop */
     private array $hostedFacts = [];
+
+    /** @var array<string, HostedAgentFact> Exact starts whose writes settled during temporary isolation */
+    private array $isolatedHostedFacts = [];
+
+    /** @var WeakMap<AgentDaemonInterface, PeerPlacedAgentEntry> Mirror proof retained only by its live roster execution */
+    private readonly WeakMap $executionMirrorProofs;
 
     /** @var array<string, HostedAgentFailure> Exact failed orders still owed to the leader */
     private array $hostedFailures = [];
@@ -389,6 +399,15 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var ?Closure(?string): void Address fact, or newly available placement basis for unresolved demand */
     private ?Closure $holdWake = null;
 
+    /** @var ?Closure(?string, ?PeerNodeSession): void Socket master's independent page mirror source */
+    private ?Closure $pageMirrorWake = null;
+
+    /** @var ?Closure(string): ?PeerNodeSession Exact current hosted topic source for a node */
+    private ?Closure $pageMirrorSource = null;
+
+    private int $pageMirrorAuthorityEpoch = 0;
+    private ?int $acceptedPageMirrorViewFloor = null;
+
     /** @var ?Closure(string, bool=, bool=): void Updates hold and IPC owners with the address, due flag and direct error disposition */
     private ?Closure $retryWake = null;
 
@@ -565,6 +584,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->placementVerdictEffects = new PlacementProofMap();
         $this->retiredRetries = new WeakMap();
         $this->rejoinReleaseRevisions = new WeakMap();
+        $this->executionMirrorProofs = new WeakMap();
         $this->signalRecoveryAsks = new PlacementProofMap();
         $this->acceptedSignalOrders = new PlacementVerdictOrders($this->peerCleanup);
         $this->selfNodeId = $selfNodeId;
@@ -579,6 +599,7 @@ final class ClusterPlacement implements WorkerPlacement
             $this->noteRegistryChanged($agentId);
             if ($agentId !== null) {
                 $this->updatePlacementRecovery($agentId, $this->registry->get($agentId));
+                $this->pageMirrorWake?->__invoke($agentId, null);
             }
             $this->holdWake?->__invoke($agentId);
         });
@@ -710,6 +731,10 @@ final class ClusterPlacement implements WorkerPlacement
             $this->observedTerm = $term;
             $this->observedLeaderId = $leaderId;
             $this->markPlacementReady();
+            if ($changedAuthority && $this->isLeader) {
+                ++$this->pageMirrorAuthorityEpoch;
+                $this->pageMirrorWake?->__invoke(null, null);
+            }
             if ($this->placementViewTopic !== null && $changedAuthority && !$this->isLeader
                 && ($this->acceptedPlacementSnapshot?->term !== $term || $this->acceptedPlacementSnapshot?->leaderNodeId !== $leaderId)) {
                 $this->captureHostedRecovery();
@@ -820,6 +845,20 @@ final class ClusterPlacement implements WorkerPlacement
     {
         if ($this->holdWake === $wake) {
             $this->holdWake = null;
+        }
+    }
+
+    /** @param Closure(?string, ?PeerNodeSession): void $wake Exact socket-master source reader */
+    public function setPageMirrorWake(Closure $wake): void
+    {
+        $this->pageMirrorWake = $wake;
+    }
+
+    /** @param Closure(?string, ?PeerNodeSession): void $wake Departing binding */
+    public function removePageMirrorWake(Closure $wake): void
+    {
+        if ($this->pageMirrorWake === $wake) {
+            $this->pageMirrorWake = null;
         }
     }
 
@@ -3193,6 +3232,57 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @internal
+     * @param PeerNodeSession $source Source captured by a hosted topic continuation
+     * @return ?HostedAgentsPicture Fresh picture from that exact session
+     */
+    public function currentPageMirrorPicture(PeerNodeSession $source): ?HostedAgentsPicture
+    {
+        if (($this->pageMirrorSource)?->__invoke($source->nodeId) !== $source || isset($this->offlineDepartures[$source->nodeId])) {
+            return null;
+        }
+        $picture = $source->placementTopic(PeerTopicName::HostedAgents)?->freshPicture();
+        return $picture instanceof HostedAgentsPicture ? $picture : null;
+    }
+
+    /**
+     * @param AgentId $address Effective page owner
+     * @return ?PageMirrorProof Published start on the currently confirmed POLICY assignment
+     */
+    public function currentPageMirrorProof(AgentId $address): ?PageMirrorProof
+    {
+        $configuration = Hilos::appClass()::AGENTS[$address->type] ?? null;
+        if (AgentRegistry::scope($configuration) !== AgentScope::CLUSTER || AgentRegistry::placement($configuration) !== AgentPlacement::POLICY
+            || (!$this->isLeader && !$this->hasCurrentPageMirrorView())) {
+            return null;
+        }
+        $agentId = $this->agentId($address->type, $address->index);
+        $record = $this->confirmedPlacementRecord($agentId);
+        if ($record?->nodeId === null || $record->state !== PlacementState::Started || !$record->workerStarted || $record->placementId === null) {
+            return null;
+        }
+        $nodeId = $record->nodeId;
+        $source = null;
+        $floor = null;
+        if ($nodeId === $this->selfNodeId) {
+            $fact = $this->hostedFacts[$agentId] ?? null;
+            $entry = $fact?->record === ($this->hosted[$agentId] ?? null) ? $fact?->entry : null;
+        } else {
+            $source = ($this->pageMirrorSource)?->__invoke($nodeId);
+            $entry = $source === null ? null : ($this->currentPageMirrorPicture($source)?->entriesByOrderKey()[$agentId] ?? null);
+            $floor = $source?->placementTopic(PeerTopicName::HostedAgents)?->freshSinceVersion();
+        }
+        if (!$entry?->workerStarted || $entry->state !== PlacementState::Started || !$record->placementId->equals($entry->placementId)
+            || $entry->agentType !== $address->type || $entry->agentIndex !== $address->index) {
+            return null;
+        }
+        return new PageMirrorProof(
+            new AgentId($record->agentType, $record->agentIndex), $nodeId, $record->placementId, $entry->pageMirrorGeneration,
+            $this->pageMirrorAuthorityEpoch, $source, $floor,
+        );
+    }
+
+    /**
      * @param string $agentId Addressed agent
      * @param string $previousNode Original request's serving node
      * @param PlacementId $previousOrder Order under which that worker started
@@ -3431,16 +3521,17 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * @param string $agentId Address whose worker result is being settled
      * @param PlacementId $placementId Exact order held before the worker report
+     * @param bool $allowIsolation Whether to check for supersession while waiting for the same authority to return
      * @return bool Whether authority and the registry still permit the result
      */
-    private function ownsLocalPlacementOrder(string $agentId, PlacementId $placementId): bool
+    private function ownsLocalPlacementOrder(string $agentId, PlacementId $placementId, bool $allowIsolation = false): bool
     {
         if ($this->isLeader) {
             $record = $this->registry->get($agentId);
             return $record?->nodeId === $this->selfNodeId && $record->state->hostsAgent() && $placementId->equals($record->placementId);
         }
 
-        if ($this->placingLeaderId === null || $this->placingAuthorityTerm === null || $this->selfFenceDeadline !== null
+        if ($this->placingLeaderId === null || $this->placingAuthorityTerm === null || (!$allowIsolation && $this->selfFenceDeadline !== null)
             || !$this->retainsPlacingAuthority($this->placingLeaderId, $this->placingAuthorityTerm)) {
             return false;
         }
@@ -3486,6 +3577,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
+        unset($this->isolatedHostedFacts[$agentId]);
         $this->hosted[$agentId] = $record->withState(PlacementState::Placing);
         if ($publishAddress) {
             $this->publishHostedRecord($this->hosted[$agentId]);
@@ -3500,6 +3592,34 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @internal Reads the execution at the IPC writer, even before its placement view is confirmed.
+     * @param AgentId $address Agent whose FULL started writing
+     * @param AgentDaemonInterface $execution Exact roster execution at the writer
+     * @return ?PageMirrorBasis Basis of that launch if the local order still owns the address
+     */
+    public function localPageMirrorExecution(AgentId $address, AgentDaemonInterface $execution): ?PageMirrorBasis
+    {
+        $start = $this->executionMirrorProofs[$execution] ?? null;
+        $order = $this->confirmedLocalWorkerOrder($this->agentId($address->type, $address->index));
+        return $order !== null && $order->equals($start?->placementId) && $start->agentType === $address->type
+            && $start->agentIndex === $address->index
+            ? new PageMirrorBasis($address, $this->selfNodeId, $order, $start->pageMirrorGeneration) : null;
+    }
+
+    /**
+     * @internal Reads the proof before a KEEP stop, even if the restart already published Placing.
+     * @param string $agentId Address whose exact worker link is issuing KEEP
+     * @param AgentDaemonInterface $execution Current roster execution on that link
+     * @return ?string Generation available to carry on the original IPC
+     */
+    public function pageMirrorGenerationForRestart(string $agentId, AgentDaemonInterface $execution): ?string
+    {
+        $proof = $this->executionMirrorProofs[$execution] ?? null;
+        return $proof?->placementId !== null && $this->isLocalPlacementCurrent($agentId, $proof->placementId)
+            ? $proof->pageMirrorGeneration : null;
+    }
+
+    /**
      * Publishes the accepted worker completion for the order that actually requested its start.
      *
      * @param string $agentType Agent type that started
@@ -3507,6 +3627,8 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?AgentStartSink $immediateStartSink Synchronous reports for this call only
      * @param ?PlacementId $placementId Order attached to the exact worker request
      * @param ?Closure(Closure): void $afterWrites Worker writes that must reach the peer streams before the fact
+     * @param ?AgentDaemonInterface $execution Exact roster execution that reported on its IPC
+     * @param ?string $keptPageMirrorGeneration Original generation carried by KEEP on that IPC
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -3519,6 +3641,8 @@ final class ClusterPlacement implements WorkerPlacement
         ?AgentStartSink $immediateStartSink = null,
         ?PlacementId $placementId = null,
         ?Closure $afterWrites = null,
+        ?AgentDaemonInterface $execution = null,
+        ?string $keptPageMirrorGeneration = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         if ($placementId === null) {
@@ -3533,7 +3657,10 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $workerId = $this->executor->placedWorkerId($agentType, $agentIndex);
         if ($workerId !== null && ($this->hosted[$agentId] ?? null) === $local) {
-            $this->publishLocalStart($local, $workerId, workerStarted: true, afterWrites: $afterWrites);
+            $this->publishLocalStart(
+                $local, $workerId, workerStarted: true, afterWrites: $afterWrites, execution: $execution,
+                keptPageMirrorGeneration: $keptPageMirrorGeneration,
+            );
             if ($this->isLocalPlacementCurrent($agentId, $placementId)) {
                 $this->updatePlacementRecovery($agentId, $this->hosted[$agentId]);
                 $this->holdWake?->__invoke($agentId);
@@ -3735,6 +3862,7 @@ final class ClusterPlacement implements WorkerPlacement
                         }
                     },
                 );
+                unset($this->isolatedHostedFacts[$agentId]);
                 $this->hosted[$agentId] = $order;
                 $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
                 $this->executor->revokePlacement($agentType, $agentIndex, $finished);
@@ -3812,6 +3940,8 @@ final class ClusterPlacement implements WorkerPlacement
      * @param bool $workerStarted Whether this is the actual worker confirmation
      * @param ?PlacementSelection $issuing Issuing attempt for the synchronous executor result
      * @param ?Closure(Closure): void $afterWrites Schedules the worker proof behind writes already received from the worker
+     * @param ?AgentDaemonInterface $execution Exact roster execution confirmed by the worker
+     * @param ?string $keptPageMirrorGeneration Original generation when KEEP continued on its IPC
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be canceled
@@ -3823,13 +3953,15 @@ final class ClusterPlacement implements WorkerPlacement
         bool $workerStarted,
         ?PlacementSelection $issuing = null,
         ?Closure $afterWrites = null,
+        ?AgentDaemonInterface $execution = null,
+        ?string $keptPageMirrorGeneration = null,
     ): void {
         $agentId = $order->agentId();
         $this->hosted[$agentId] = new PlacementRecord(
             $order->agentType, $order->agentIndex, $this->selfNodeId, PlacementState::Started,
             placementId: $order->placementId, workerStarted: $workerStarted,
         );
-        $this->publishHostedRecord($this->hosted[$agentId], $afterWrites);
+        $this->publishHostedRecord($this->hosted[$agentId], $afterWrites, $execution, $keptPageMirrorGeneration);
         if ($order->placementId !== null && $this->isLocalPlacementCurrent($agentId, $order->placementId)) {
             $this->publishLocalStatus(PeerAgentStatusDTO::started(
                 $order->agentType, $order->agentIndex, $workerId, $order->placementId,
@@ -4823,6 +4955,7 @@ final class ClusterPlacement implements WorkerPlacement
 
         $this->releasedAuthorityTerm = max($this->releasedAuthorityTerm ?? 0, $this->placingAuthorityTerm);
         $this->placingLeaderId = null;
+        $this->isolatedHostedFacts = [];
         $this->signalStartHints = [];
         ++$this->authorityGeneration;
         $this->refuseLocalPlaceReplies();
@@ -4951,6 +5084,15 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->placementHints = [];
         $this->placementView = $view;
+        foreach ($this->isolatedHostedFacts as $agentId => $fact) {
+            if (!$this->ownsLocalPlacementOrder((string)$agentId, $fact->record->placementId, allowIsolation: true)) {
+                unset($this->isolatedHostedFacts[$agentId]);
+            }
+        }
+        if ($restored || $newLeader) {
+            ++$this->pageMirrorAuthorityEpoch;
+        }
+        $this->pageMirrorWake?->__invoke(null, null);
         if ($restored) {
             $this->holdWake?->__invoke(null);
             return;
@@ -5117,10 +5259,20 @@ final class ClusterPlacement implements WorkerPlacement
         $alreadyUsable = $this->acceptedViewSource !== null && $sameView;
         $this->acceptedViewSource = $source;
         $this->acceptedViewVersion = $version;
+        $this->acceptedPageMirrorViewFloor = $topic->freshSinceVersion();
         $this->confirmedViewHistory = $view;
         if (!$alreadyUsable) {
             $this->acceptPlacementView($view, restored: $sameView);
         }
+    }
+
+    /** @return bool Whether the accepted follower view still belongs to the exact usable publishing session */
+    private function hasCurrentPageMirrorView(): bool
+    {
+        $source = $this->acceptedViewSource;
+        $topic = $source?->placementTopic(PeerTopicName::PlacementView);
+        return $topic !== null && ($this->placementViewSource)($source->nodeId) === $source && $topic->freshPicture() !== null
+            && $topic->freshSinceVersion() === $this->acceptedPageMirrorViewFloor;
     }
 
     /** Withdraws both live projections while keeping the confirmed history and its revision. */
@@ -5128,10 +5280,12 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $this->acceptedViewSource = null;
         $this->acceptedViewVersion = null;
+        $this->acceptedPageMirrorViewFloor = null;
         $this->acceptedPlacementSnapshot = null;
         $this->acceptedPlacementRecords = [];
         $this->placementView = [];
         $this->placementHints = [];
+        ++$this->pageMirrorAuthorityEpoch;
         $this->holdWake?->__invoke(null);
     }
 
@@ -5386,6 +5540,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->restoredPeerPlacements = [];
         $this->markPlacementReady();
         $this->isLeader = true;
+        ++$this->pageMirrorAuthorityEpoch;
         $this->leaderTerm = $term;
         $this->placingAuthorityTerm = $term;
         $this->placingAuthorityNodeId = $this->selfNodeId;
@@ -5403,6 +5558,7 @@ final class ClusterPlacement implements WorkerPlacement
             $this->selfFenceCause = null;
         }
         $this->placingLeaderId = null;
+        $this->isolatedHostedFacts = [];
         $this->refuseLocalPlaceReplies();
         $this->registry->clear();
         $this->retryAt = [];
@@ -5620,6 +5776,7 @@ final class ClusterPlacement implements WorkerPlacement
             }
         }
         $this->placingLeaderId = null;
+        $this->isolatedHostedFacts = [];
         $this->signalStartHints = [];
         $this->refuseLocalPlaceReplies();
         if (!$this->hostsPlacedWork()) {
@@ -5718,6 +5875,12 @@ final class ClusterPlacement implements WorkerPlacement
         $this->selfFenceDeadline = null;
         $this->cancelTimer(PlacementDuty::SelfFence, $this->selfNodeId);
         $this->selfFenceCause = null;
+        foreach ($this->isolatedHostedFacts as $agentId => $fact) {
+            if (($this->isolatedHostedFacts[$agentId] ?? null) === $fact) {
+                unset($this->isolatedHostedFacts[$agentId]);
+                $this->commitHostedFact($fact, canWaitForAuthority: true);
+            }
+        }
     }
 
     /**
@@ -5834,6 +5997,7 @@ final class ClusterPlacement implements WorkerPlacement
         ++$this->authorityGeneration;
         $this->retirePlacementProofs();
         $this->signalStartHints = [];
+        $this->isolatedHostedFacts = [];
         $this->placingLeaderId = $leaderNodeId;
         $this->placingAuthorityTerm = $term;
         $this->receivedStops = array_filter(
@@ -7975,6 +8139,7 @@ final class ClusterPlacement implements WorkerPlacement
         Logger::warning("Self-fence: {$cause}, stopping {$this->placedCount()} placed agent(s)");
         $hosted = $this->hosted;
         $this->hosted = [];
+        $this->isolatedHostedFacts = [];
         $this->placingLeaderId = null;
         ++$this->authorityGeneration;
         // Pre-register the whole cohort before any synchronous completion or callback.
@@ -8006,7 +8171,7 @@ final class ClusterPlacement implements WorkerPlacement
     public function hostedAgentsPicture(): HostedAgentsPicture
     {
         return new HostedAgentsPicture(
-            array_values(array_map(self::hostedEntry(...), $this->hostedFacts)),
+            array_values(array_map(static fn (HostedAgentFact $fact): PeerPlacedAgentEntry => $fact->entry, $this->hostedFacts)),
             $this->capturedHostedRecovery,
             array_values($this->hostedFailures),
         );
@@ -8034,10 +8199,13 @@ final class ClusterPlacement implements WorkerPlacement
      * @param Closure(): iterable<?PeerNodeSession> $sources Exact peer session roster
      * @param ?Closure(PeerNodeSession): ?Closure $refusalRoute Dependent Stop route after refusal publication
      * @param ?Closure(string, string): ?NodeIdentity $identity Live handshake identity for a host and address without contrary evidence
+     * @param ?Closure(string): ?PeerNodeSession $pageMirrorSource Exact current topic source for a node
      */
     public function bindHostedAgentsTopic(
         PeerPlacementTopic $topic, Closure $sources, ?Closure $refusalRoute = null, ?Closure $identity = null,
+        ?Closure $pageMirrorSource = null,
     ): void {
+        $this->pageMirrorSource = $pageMirrorSource;
         $this->hostedAgentsTopic = $topic;
         $this->hostedPlacementSources = $sources;
         $this->hostedRefusalRoute = $refusalRoute;
@@ -8071,6 +8239,13 @@ final class ClusterPlacement implements WorkerPlacement
         PeerNodeSession $held, ?HostedAgentsPicture $picture, ?HostedAgentsChange $change, ?HostedAgentsPicture $previous = null,
         bool $restored = false,
     ): void {
+        if ($this->pageMirrorWake !== null && $picture !== null && $this->currentPageMirrorPicture($held) === $picture) {
+            $address = $change?->agentKey();
+            if ($change === null || ($address !== null && ($change->value instanceof PeerPlacedAgentEntry
+                || ($previous?->entriesByOrderKey()[$address] ?? null) !== ($picture->entriesByOrderKey()[$address] ?? null)))) {
+                ($this->pageMirrorWake)($address, $held);
+            }
+        }
         $basis = $this->hostedPlacement;
         $value = $change?->value;
         $donor = $held->announcedLeave ? null : $picture?->recoverySnapshot;
@@ -8586,7 +8761,7 @@ final class ClusterPlacement implements WorkerPlacement
         $binding = $this->bindingGeneration;
         $this->advanceHostedRecovery($basis, $now);
         $this->advanceHostedSnapshots($basis, $generation, $binding);
-        foreach ($this->hostedFacts as $agentId => $record) {
+        foreach ($this->hostedFacts as $agentId => $fact) {
             $basis->queueReadyAddress((string)$agentId);
         }
         foreach (array_slice($basis->ready, 0, self::SCHEDULING_PORTION_SIZE, true) as $agentId => $ready) {
@@ -8602,6 +8777,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         $this->buildingHostedPlacement = false;
+        $this->pageMirrorWake?->__invoke(null, null);
         $this->markPlacementReady();
     }
 
@@ -8752,7 +8928,7 @@ final class ClusterPlacement implements WorkerPlacement
         } elseif ($this->isWaiting($record)) {
             $this->recoverWaitingPlacement($record, $now);
         } elseif ($record->state === PlacementState::Stopped && $record->nodeId === $this->selfNodeId
-            && $order !== null && $order->equals($this->hostedFacts[$agentId]->placementId ?? null)) {
+            && $order !== null && $order->equals($this->hostedFacts[$agentId]->record->placementId ?? null)) {
             $this->revokeOnNode(
                 $record->agentType, $record->agentIndex, $record->nodeId, $this->localCancellationCompleted($agentId),
             );
@@ -8784,7 +8960,7 @@ final class ClusterPlacement implements WorkerPlacement
             return false;
         }
         $agentId = $record->agentId();
-        $fact = $host === $this->selfNodeId ? ($this->hostedFacts[$agentId] ?? null) : $basis->entry($agentId, $host);
+        $fact = $host === $this->selfNodeId ? ($this->hostedFacts[$agentId]->record ?? null) : $basis->entry($agentId, $host);
         return $fact !== null && ($fact->placementId?->equals($record->placementId) ?? $record->placementId === null);
     }
 
@@ -8797,7 +8973,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function hasNewerHostedOrder(HostedPlacementBasis $basis, string $agentId, ?PlacementId $order, int $term): bool
     {
-        $own = isset($this->hostedStops[$agentId]) ? null : ($this->hostedFacts[$agentId]->placementId ?? null);
+        $own = isset($this->hostedStops[$agentId]) ? null : ($this->hostedFacts[$agentId]->record->placementId ?? null);
         if ($own !== null && $own->term <= $this->leaderTerm && ($order?->precedes($own) ?? $term <= $own->term)) {
             return true;
         }
@@ -8834,7 +9010,7 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $own = $this->hostedFacts[$agentId] ?? null;
         if ($own !== null && !$this->hasPendingLocalStop($agentId) && !isset($this->hostedStops[$agentId])) {
-            $this->applyHostedEntry($basis, $agentId, $this->selfNodeId, self::hostedEntry($own));
+            $this->applyHostedEntry($basis, $agentId, $this->selfNodeId, $own->entry);
         }
         foreach ($basis->sources($agentId) as $nodeId => $reported) {
             if ($this->hostedPlacement !== $basis) {
@@ -8844,6 +9020,7 @@ final class ClusterPlacement implements WorkerPlacement
                 $this->applyHostedEntry($basis, $agentId, (string)$nodeId, $entry);
             }
         }
+        $this->pageMirrorWake?->__invoke($agentId, null);
         $record = $this->registry->get($agentId);
         if ($this->hostedPlacement !== $basis || $record?->nodeId === null || isset($this->peerStops[$agentId])) {
             return;
@@ -9167,7 +9344,7 @@ final class ClusterPlacement implements WorkerPlacement
             return true;
         }
         if ($host === $this->selfNodeId) {
-            $own = $this->hostedFacts[$agentId] ?? null;
+            $own = $this->hostedFacts[$agentId]->record ?? null;
             return $own !== null && ($own->placementId?->equals($record->placementId) ?? $record->placementId === null)
                 && $own->state === $record->state && $own->workerStarted === $record->workerStarted;
         }
@@ -9200,7 +9377,7 @@ final class ClusterPlacement implements WorkerPlacement
         $held = $this->buildingHostedPlacement || $this->hostedRecoveryHolds($basis, $agentId)
             || (!$basis->rosterKnown && !$localAdmission)
             || $this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId]);
-        $own = $this->hostedFacts[$agentId] ?? null;
+        $own = $this->hostedFacts[$agentId]->record ?? null;
         if ($own !== null && $selection->issued !== $own && $selection->record !== $own
             && !($selection->record?->nodeId === $this->selfNodeId && $this->hasLiveHostedPlacement($selection->record))) {
             $held = true;
@@ -9430,20 +9607,58 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * @param PlacementRecord $record Local reservation or worker proof
      * @param ?Closure(Closure): void $afterWrites Schedules a worker's proof after its writes have been handed on
+     * @param ?AgentDaemonInterface $execution Exact roster execution confirmed by the worker
+     * @param ?string $keptPageMirrorGeneration Original generation when KEEP continued on its IPC
      */
-    private function publishHostedRecord(PlacementRecord $record, ?Closure $afterWrites = null): void
-    {
+    private function publishHostedRecord(
+        PlacementRecord $record,
+        ?Closure $afterWrites = null,
+        ?AgentDaemonInterface $execution = null,
+        ?string $keptPageMirrorGeneration = null,
+    ): void {
+        unset($this->isolatedHostedFacts[$record->agentId()]);
+        $generation = $execution !== null && $record->workerStarted && $record->placementId !== null
+            ? $keptPageMirrorGeneration ?? RandomHelper::hex(self::PAGE_MIRROR_GENERATION_BYTES) : null;
+        $fact = new HostedAgentFact($record, $generation);
+        if ($execution !== null && $generation !== null) {
+            // KEEP may need the execution's proof before its deferred publication or after Placing supersedes it.
+            $this->executionMirrorProofs[$execution] = $fact->entry;
+        }
         if ($afterWrites !== null) {
-            $afterWrites(function () use ($record): void {
-                if (($this->hosted[$record->agentId()] ?? null) === $record) {
-                    $this->publishHostedRecord($record);
-                }
-            });
+            $leader = $this->placingLeaderId;
+            $term = $this->placingAuthorityTerm;
+            $afterWrites(fn () => $this->commitHostedFact($fact,
+                canWaitForAuthority: $leader !== null && $leader === $this->placingLeaderId && $term === $this->placingAuthorityTerm));
             return;
         }
-        $this->hostedFacts[$record->agentId()] = $record;
-        $this->wakeHostedPlacement($record->agentId());
-        $this->publishHostedChange(self::hostedEntry($record));
+        $this->commitHostedFact($fact);
+    }
+
+    /**
+     * @param HostedAgentFact $fact Exact record and entry held together through the write barrier
+     * @param bool $canWaitForAuthority Whether this follower still answers to the original placing authority
+     */
+    private function commitHostedFact(HostedAgentFact $fact, bool $canWaitForAuthority = false): void
+    {
+        $record = $fact->record;
+        $agentId = $record->agentId();
+        if (($this->hosted[$agentId] ?? null) !== $record || ($this->hostedFacts[$agentId] ?? null) === $fact) {
+            return;
+        }
+        if ($fact->entry->pageMirrorGeneration !== null && $record->placementId !== null
+            && !$this->isLocalPlacementCurrent($agentId, $record->placementId)) {
+            if ($canWaitForAuthority && $this->selfFenceDeadline !== null
+                && $this->ownsLocalPlacementOrder($agentId, $record->placementId, allowIsolation: true)) {
+                $this->isolatedHostedFacts[$agentId] = $fact;
+            }
+            return;
+        }
+        $this->hostedFacts[$agentId] = $fact;
+        $this->publishHostedChange($fact->entry);
+        if (($this->hostedFacts[$agentId] ?? null) === $fact) {
+            $this->pageMirrorWake?->__invoke($agentId, null);
+            $this->wakeHostedPlacement($agentId);
+        }
     }
 
     /**
@@ -9455,7 +9670,7 @@ final class ClusterPlacement implements WorkerPlacement
     private function forgetHosted(
         string $agentId, ?Closure $afterWrites = null, ?HostedAgentFailure $failure = null, ?Closure $afterSettled = null,
     ): void {
-        unset($this->hosted[$agentId]);
+        unset($this->hosted[$agentId], $this->isolatedHostedFacts[$agentId]);
         if ($afterWrites !== null) {
             $finished = $this->holdHostedRemoval($agentId, ++$this->stopSequence, $failure, $afterSettled);
             $afterWrites(static fn () => $finished());
@@ -9576,7 +9791,7 @@ final class ClusterPlacement implements WorkerPlacement
     /** @param string $agentId Address whose actual local stop may have just settled */
     private function withdrawHostedFact(string $agentId): void
     {
-        $fact = $this->hostedFacts[$agentId] ?? null;
+        $fact = $this->hostedFacts[$agentId]->record ?? null;
         if ($fact === null || isset($this->hostedStops[$agentId])) {
             return;
         }
@@ -9585,6 +9800,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         unset($this->hostedFacts[$agentId]);
+        $this->pageMirrorWake?->__invoke($agentId, null);
         $this->wakeHostedPlacement($agentId);
         $this->publishHostedChange(new HostedAgentRemoval($fact->agentType, $fact->agentIndex, $fact->placementId));
     }
@@ -9603,8 +9819,9 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $key = $failure->key;
         $agentId = $key->agentKey();
-        if ($key->placementId->equals($this->hostedFacts[$agentId]->placementId ?? null)) {
+        if ($key->placementId->equals($this->hostedFacts[$agentId]->record->placementId ?? null)) {
             unset($this->hostedFacts[$agentId]);
+            $this->pageMirrorWake?->__invoke($agentId, null);
         }
         $this->hostedFailures[$key->orderKey()] = $failure;
         $this->wakeHostedPlacement($agentId);
@@ -9663,21 +9880,6 @@ final class ClusterPlacement implements WorkerPlacement
         } catch (Throwable $failure) {
             Logger::error("Local hosted-agent publication failed: {$failure->getMessage()}");
         }
-    }
-
-    /**
-     * @param PlacementRecord $record Reservation or worker proof
-     * @return PeerPlacedAgentEntry Wire entry for the reservation
-     */
-    private static function hostedEntry(PlacementRecord $record): PeerPlacedAgentEntry
-    {
-        return new PeerPlacedAgentEntry(
-            $record->agentType,
-            $record->agentIndex,
-            $record->placementId,
-            $record->state,
-            $record->workerStarted,
-        );
     }
 
     /**

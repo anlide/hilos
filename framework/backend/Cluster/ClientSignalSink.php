@@ -39,6 +39,7 @@ interface ClientSignalSink
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
      * @param ?string $pageAdmissionId Original socket admission echoed by the serving master
      * @param ?PeerNodeSession $sender Authenticated logical peer session of the page return
+     * @param ?string $pageMirrorGeneration Actual serving execution of the completed FULL
      * @throws InvalidFormatException When the delivery window or recovery parameters are malformed
      * @throws InvalidArgumentException When the terminal recovery signal cannot be named
      * @throws EventLoopException When the socket deadline cannot be rearmed after cancellation
@@ -50,6 +51,7 @@ interface ClientSignalSink
         ?string $pageRecoveryDeliveryId = null,
         ?string $pageAdmissionId = null,
         ?PeerNodeSession $sender = null,
+        ?string $pageMirrorGeneration = null,
     ): void;
 
     /**

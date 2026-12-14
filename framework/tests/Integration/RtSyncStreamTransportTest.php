@@ -67,6 +67,7 @@ use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\HostedAgentFact;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementRecovery;
@@ -3834,9 +3835,8 @@ final class RtSyncStreamTransportTest extends TestCase
             $agents->addAgent('stream_neighbour', $neighbor, 1, false);
             $old = new PlacementId('node-c', 7, 1);
             $record = new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $old, workerStarted: true);
-            foreach (['hosted', 'hostedFacts'] as $property) {
-                new ReflectionProperty(ClusterPlacement::class, $property)->setValue($placement, [$agentType => $record]);
-            }
+            new ReflectionProperty(ClusterPlacement::class, 'hosted')->setValue($placement, [$agentType => $record]);
+            new ReflectionProperty(ClusterPlacement::class, 'hostedFacts')->setValue($placement, [$agentType => new HostedAgentFact($record)]);
             $peer->registerHostedAgentsTopic($placement, rejoinStops: true);
             $placement->onBecameLeader(1000.0, 8);
             $snapshot = new PlacementSnapshot('node-c', 7, 10, [

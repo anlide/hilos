@@ -33,10 +33,10 @@ final readonly class BrowserDeliveryTarget
     }
 
     /**
-     * @param string $sessionTokenHash Original session behind this tab
+     * @param ?string $sessionTokenHash Original session behind this tab, absent for a guest
      * @return Closure(): bool Exact tab check that can outlive the socket in a parked reassessment
      */
-    public function sessionGuard(string $sessionTokenHash): Closure
+    public function sessionGuard(?string $sessionTokenHash): Closure
     {
         $server = WeakReference::create($this->server);
         $client = WeakReference::create($this->client);

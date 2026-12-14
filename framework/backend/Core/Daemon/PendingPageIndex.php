@@ -791,18 +791,18 @@ final class PendingPageIndex
 
     /**
      * @param int $sourceId Original selected-address generation
-     * @param PeerNodeSession $session Live session that delivered the exact control
+     * @param string $acceptKey Connection that owns the return
+     * @param PageReturnAdmission $admission Exact return waiting for a worker, including after POLICY settlement
      * @param Closure(SignalDispatch): Generator<int, void> $resume Original return to retry on a placement fact
      */
-    public function deferRecoveryUntilPlacement(int $sourceId, PeerNodeSession $session, Closure $resume): void
+    public function deferRecoveryUntilPlacement(int $sourceId, string $acceptKey, PageReturnAdmission $admission, Closure $resume): void
     {
-        $pending = $this->candidate($sourceId);
-        if ($pending === null || isset($this->placementEffectsBySource[$sourceId])) {
+        if (isset($this->placementEffectsBySource[$sourceId])) {
             return;
         }
-        $batch = $this->placementRecoveryEffects[$pending->agentId] ??= new SignalHoldIndex();
+        $batch = $this->placementRecoveryEffects[$admission->agentId] ??= new SignalHoldIndex();
         $this->placementEffectsBySource[$sourceId] = $this->recordRecoveryEffect(
-            $batch, $pending->acceptKey, $pending->page, $resume, $session, $sourceId, $pending->agentId,
+            $batch, $acceptKey, $admission->page, $resume, $admission->peer->session, $sourceId, $admission->agentId,
         );
     }
 

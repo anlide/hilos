@@ -6,11 +6,24 @@ namespace Hilos\Core\Daemon;
 
 use Closure;
 use Hilos\Cluster\Peer\PeerPageAdmission;
+use Hilos\Cluster\Placement\PageMirrorProof;
 use Hilos\Cluster\Placement\PlacementId;
 
 /** One process's delivery obligation to a selected agent; absent after completion or cancellation. */
 final class PendingPageDelivery
 {
+    /** Start observed on the selected route, retained for legacy returns and obsolete deliveries. */
+    public ?PageMirrorProof $mirrorProof = null;
+
+    /** Socket registration whose FULL is being delivered. */
+    public ?PageSubscriptionContext $mirrorRegistration = null;
+
+    /** Socket master's original remote admission for this FULL. */
+    public ?PageReturnAdmission $mirrorReturn = null;
+
+    /** Serving master's execution that took the FULL at its IPC writer. */
+    public ?WorkerPageMirrorExecution $mirrorExecution = null;
+
     /** A terminal handoff refusal waits for the selected address to become available again. */
     public bool $awaitsRecovery = false;
 

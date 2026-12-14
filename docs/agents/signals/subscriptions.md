@@ -39,7 +39,9 @@ on another node stays outside the group until its client joins again. The
 next client-initiated join can follow a new socket, a handshake response, a
 change of person, or the end of protected mode. A new leader epoch triggers
 `page_resubscribe` for pages served by cluster agents with `LEADER` placement.
-Group recovery depends on the client sending its own join.
+A confirmed replacement of a `POLICY` page worker can also trigger a page
+subscribe. Group recovery in either case depends on the client sending its
+own join.
 
 The answer carries the FULL group name — the address the connection was actually let
 into, which for a group the server addresses itself is not the name the client sent.
@@ -104,6 +106,14 @@ can still release it. Proven placement recovery stops correlated actions
 before admission. An older update's own action decisions stay with actions
 already bound to it. Newly parsed actions follow the live recovery authority
 for their opening, or the ordinary route when it carries no placement proof.
+
+A confirmed cold start can recover a completed opening when its old worker
+held the mirror. The socket master shares one arbiter across that recovery,
+exact returns and pending FULL or UPDATE attempts for the opening. It honors
+ordinary completion and freeze ordering and settles obsolete attempts against
+the confirmed start. The arbiter permits one control for the same opening
+and generation. If the writer loses the proof before any bytes or TLS
+retention are accepted, the same opening can still recover when proof returns.
 
 The browser writer waits for the local verdict on updates that were parsed
 before the first write. An update awaiting that verdict leaves the preceding

@@ -471,9 +471,13 @@ the existing session and protected-mode holds defer delivery until released.
 The new owner applies the ordinary subscribe guards and answers with the same
 one complete `page_response` below. No action or requestId is replayed.
 
-An ordinary pending `POLICY` request returned by placement uses the same
-control. The socket master supplies the opening's full address after its local
-update verdict. See [the subscription lifetime](../signals/subscriptions.md#update-subscription).
+A confirmed cold start of the `POLICY` worker can ask an already open tab to
+subscribe again, including when a replacement process starts on the same node
+under the same order. An ordinary pending `POLICY` request returned by placement
+uses the same control. The socket master supplies the opening's full address
+after its local update verdict. It uses the worker generation on the peer topic
+internally. The browser matches only `page` and `params`.
+See [the subscription lifetime](../signals/subscriptions.md#update-subscription).
 
 The backend answers a subscription with a `page_response` signal carrying the
 page key and the page scope payload:

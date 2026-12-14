@@ -51,6 +51,7 @@ use Hilos\Cluster\Peer\Topic\PlacementViewChange;
 use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\HostedStopRemovals;
+use Hilos\Cluster\Placement\PageMirrorProof;
 use Hilos\Cluster\Placement\PlacementCapabilityRequirements;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
@@ -58,11 +59,17 @@ use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Agent\AgentId;
+use Hilos\Core\Agent\Config\AgentPlacement;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
+use Hilos\Core\Daemon\PageMirrorReader;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
@@ -72,6 +79,7 @@ use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use Hilos\TruthSource\RtNodeSourceMap;
@@ -83,12 +91,18 @@ use ReflectionProperty;
 
 final class PeerPlacementTopicTest extends TestCase
 {
+    use MembershipLeadershipFixture;
     use PeerResendWindowScenario;
 
     private const PeerTopicName HOSTED = PeerTopicName::HostedAgents;
     private const PeerTopicName VIEW = PeerTopicName::PlacementView;
 
     private ScriptedPeerNetwork $network;
+
+    /** @var ?class-string<Hilos> Facade before a page mirror scenario */
+    private ?string $pageMirrorAppClass = null;
+
+    private ?PageMirrorReader $pageMirrorReader = null;
 
     /** @var array<string, EventLoop> Manually advanced transport loops */
     private array $loops = [];
@@ -107,6 +121,10 @@ final class PeerPlacementTopicTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->pageMirrorReader?->bind(null);
+        if ($this->pageMirrorAppClass !== null) {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->pageMirrorAppClass);
+        }
         foreach ($this->loops as $node => $loop) {
             $this->network->server($node)->detachEventLoop();
             $loop->close();
@@ -457,6 +475,363 @@ final class PeerPlacementTopicTest extends TestCase
             array_column($this->numberedAfter($pipe, 'a', $last), PeerDTO::TYPE),
         );
         self::assertFalse($topic->holdsAgent($key));
+    }
+
+    #[TestWith([true], 'hosted fact before placement')]
+    #[TestWith([false], 'placement before hosted fact')]
+    public function testTheFollowerReconcilesBothOrdersOfThePublishedProof(bool $factFirst): void
+    {
+        [$placement, $reader] = $this->pageMirrorReader('b');
+        $address = new AgentId('render', '9');
+        $initialSlot = $this->indexMirrorPage($reader->router, $address, 'original');
+        $original = $this->mirrorEntry($address, new PlacementId('a', 1, 1));
+        $replacement = $this->mirrorEntry($address, new PlacementId('a', 1, 2), str_repeat('b', 32));
+
+        $server = $this->network->server('b');
+        $server->registerHostedAgentsTopic($placement);
+        $server->registerPlacementViewTopic($placement);
+        $hosted = $this->hosted('a', [$original]);
+        $view = $this->view('a', $this->mirrorView('a', 1, 'a', $original));
+        $this->network->within('b', fn () => $this->observeMaster('a', 1));
+        $this->connect();
+        $this->start('b', 'a', self::HOSTED);
+        $this->start('b', 'a', self::VIEW);
+
+        $offers = [];
+        $reader->setListener(static function (AgentId $address, PageMirrorProof $proof, ?int $through) use (&$offers): void {
+            $offers[] = [$address->index, $proof->order, $proof->generation, $through];
+        });
+        $this->network->run();
+        $this->tick('b');
+        self::assertEquals([['9', $original->placementId, null, $initialSlot]], $offers);
+
+        $sendFact = static fn () => $hosted->publish(new HostedAgentsChange($replacement));
+        $sendView = fn () => $view->publish(new PlacementViewChange($this->mirrorView('a', 2, 'a', $replacement)));
+        $this->network->within('a', $factFirst ? $sendFact : $sendView);
+        $this->network->run();
+        self::assertNull($this->network->within('b', fn () => $reader->currentProof($address)));
+        $this->tick('b');
+        self::assertCount(1, $offers);
+
+        $this->network->within('a', $factFirst ? $sendView : $sendFact);
+        $this->network->run();
+        $lateSlot = $this->indexMirrorPage($reader->router, $address, 'later');
+        self::assertGreaterThan($initialSlot, $lateSlot);
+        self::assertTrue($this->loops['b']->hasReadyWork());
+        $this->tick('b');
+        self::assertEquals(['9', $replacement->placementId, $replacement->pageMirrorGeneration, $initialSlot], $offers[1]);
+        self::assertCount(2, $offers);
+
+        $legacy = $this->mirrorEntry($address, $replacement->placementId);
+        $this->network->within('a', static fn () => $hosted->publish(new HostedAgentsChange($legacy)));
+        $this->network->run();
+        $this->tick('b');
+        self::assertEquals(['9', $replacement->placementId, null, null], $offers[2]);
+
+        // A new execution of the same order still differs from the last known generation.
+        $restarted = $this->mirrorEntry($address, $replacement->placementId, str_repeat('c', 32));
+        $this->network->within('a', static fn () => $hosted->publish(new HostedAgentsChange($restarted)));
+        $this->network->run();
+        $this->tick('b');
+        self::assertEquals(['9', $restarted->placementId, $restarted->pageMirrorGeneration, $lateSlot], $offers[3]);
+        self::assertCount(4, $offers);
+
+        $next = $this->mirrorEntry($address, $replacement->placementId, str_repeat('d', 32));
+        $this->network->within('a', static fn () => $hosted->publish(new HostedAgentsChange($next)));
+        $this->network->run();
+        $waiting = $this->network->within('b', fn () => $reader->currentProof($address));
+        self::assertInstanceOf(PageMirrorProof::class, $waiting);
+        $this->network->within('a', static fn () => $hosted->publish(new HostedAgentsChange(
+            new HostedAgentRemoval($next->agentType, $next->agentIndex, $next->placementId),
+        )));
+        $this->network->run();
+        $this->tick('b');
+        self::assertFalse($this->network->within('b', fn () => $reader->isCurrent($address, $waiting)));
+        self::assertCount(4, $offers);
+
+        $this->indexMirrorPage($reader->router, $address, 'after-withdrawal');
+        $this->network->within('a', static fn () => $hosted->publish(new HostedAgentsChange($next)));
+        $this->network->run();
+        $this->tick('b');
+        self::assertEquals(['9', $next->placementId, $next->pageMirrorGeneration, $lateSlot], $offers[4]);
+        self::assertCount(5, $offers);
+    }
+
+    public function testRepairAndPublisherReconnectionWakeTheSameLaunchWithoutAnotherCohort(): void
+    {
+        [$placement, $reader] = $this->pageMirrorReader('b');
+        $address = new AgentId('render', '9');
+        $entry = $this->mirrorEntry($address, new PlacementId('a', 1, 1), str_repeat('a', 32));
+        $initialSlot = $this->indexMirrorPage($reader->router, $address, 'original');
+        $server = $this->network->server('b');
+        $server->registerHostedAgentsTopic($placement);
+        $server->registerPlacementViewTopic($placement);
+        $author = $this->network->server('a');
+        $publisher = $this->hosted('a', [$entry]);
+        $this->view('a', $this->mirrorView('a', 1, 'a', $entry));
+        $this->network->within('b', fn () => $this->observeMaster('a', 1));
+        $pipe = $this->connect();
+        $this->start('b', 'a', self::HOSTED);
+        $this->start('b', 'a', self::VIEW);
+        $cutoffs = [];
+        $reader->setListener(static function (AgentId $address, PageMirrorProof $proof, ?int $through) use (&$cutoffs): void {
+            $cutoffs[] = $through;
+        });
+        $this->network->run();
+        $this->tick('b');
+        $original = $this->network->within('b', fn () => $reader->currentProof($address));
+        self::assertInstanceOf(PageMirrorProof::class, $original);
+        self::assertSame([$initialSlot], $cutoffs);
+
+        $snapshot = $publisher->snapshot();
+        $this->sendFrame('a', 'b', $snapshot);
+        $this->network->run();
+        $this->tick('b');
+        self::assertSame([$initialSlot], $cutoffs);
+
+        $held = $this->network->within('a', static fn () => $author->captureBroadcastDelivery(
+            static function () use ($publisher, $entry): void {
+                $publisher->publish(new HostedAgentsChange($entry));
+                $publisher->publish(new HostedAgentsChange($entry));
+            },
+        ));
+        $latest = new PeerTopicChangeDTO(self::HOSTED, $publisher->currentVersion(), new HostedAgentsChange($entry));
+        $this->sendFrame('a', 'b', $latest);
+        $this->sendFrame('a', 'b', $snapshot);
+        $this->network->run();
+        self::assertNull($this->network->within('b', fn () => $reader->currentProof($address)));
+        self::assertSame([$initialSlot], $cutoffs);
+
+        $this->sendFrame('a', 'b', $publisher->snapshot());
+        unset($held);
+        $this->network->run();
+        $this->tick('b');
+        self::assertSame([$initialSlot, null], $cutoffs);
+        self::assertFalse($this->network->within('b', fn () => $reader->isCurrent($address, $original)));
+        $repaired = $this->network->within('b', fn () => $reader->currentProof($address));
+        self::assertInstanceOf(PageMirrorProof::class, $repaired);
+
+        $source = $this->session('b', 'a');
+        $writer = $source->writer();
+        $pipe->cut();
+        $this->network->run();
+        $replacement = $this->connect('b', 'a');
+        self::assertSame($source, $this->session('b', 'a'));
+        self::assertNotSame($writer, $source->writer());
+        self::assertTrue($this->network->within('b', fn () => $reader->isCurrent($address, $repaired)));
+        self::assertSame([$initialSlot, null], $cutoffs);
+
+        $replacement->cut();
+        $this->network->run();
+        $this->network->outlast('b', 'a');
+        $this->network->outlast('a', 'b');
+        $this->connect();
+        self::assertNotSame($source, $this->session('b', 'a'));
+        $this->start('b', 'a', self::HOSTED);
+        $this->start('b', 'a', self::VIEW);
+        $this->network->run();
+        $this->tick('b');
+        self::assertSame([$initialSlot, null, null], $cutoffs);
+        self::assertFalse($this->network->within('b', fn () => $reader->isCurrent($address, $repaired)));
+    }
+
+    public function testAnInheritedOrderKeepsItsBasisUntilALegacyWorkerMoves(): void
+    {
+        [$placement, $reader] = $this->pageMirrorReader('b');
+        $this->network->addNode('c');
+        $this->attachLoop('c');
+        $address = new AgentId('render', '9');
+        $cutoff = $this->indexMirrorPage($reader->router, $address, 'original');
+        $entry = $this->mirrorEntry($address, new PlacementId('a', 1, 1));
+        $moved = $this->mirrorEntry($address, new PlacementId('c', 2, 1));
+        $server = $this->network->server('b');
+        $server->registerHostedAgentsTopic($placement);
+        $server->registerPlacementViewTopic($placement);
+        $formerHost = $this->hosted('a', [$entry]);
+        $this->hosted('c');
+        $this->view('a', $this->mirrorView('a', 1, 'a', $entry));
+        $this->view('c', $this->mirrorView('c', 1, 'a', $entry, 2));
+        $this->network->within('b', fn () => $this->observeMaster('a', 1));
+        $this->connect('a', 'b');
+        $this->connect('c', 'b');
+
+        $offers = [];
+        $reader->setListener(static function (AgentId $owner, PageMirrorProof $proof, ?int $through) use (&$offers): void {
+            $offers[] = [$proof->nodeId, $through];
+        });
+        $this->tick('b');
+        self::assertSame([['a', $cutoff]], $offers);
+
+        $this->network->within('b', fn () => $this->observeMaster('c', 2));
+        $this->network->run();
+        $this->tick('b');
+        self::assertSame([['a', $cutoff], ['a', null]], $offers);
+        $this->sendFrame('c', 'b', new PeerTopicSnapshotDTO(self::HOSTED, 2, new HostedAgentsPicture([$moved], null)));
+        $this->network->run();
+        self::assertEquals([$moved], $this->fresh('b', $this->session('b', 'c'), self::HOSTED)?->agents);
+        $joinedCutoff = $this->indexMirrorPage($reader->router, $address, 'during-move');
+        $movedView = $this->mirrorView('c', 2, 'c', $moved, 2);
+        $source = $this->session('b', 'c');
+        $version = $source->placementTopic(self::VIEW)->copyVersion() + 1;
+        $this->network->within('b', static function () use ($server, $placement, $source, $version, $movedView): void {
+            // Accept the view in the placement phase while the hosted address pass is still queued.
+            $server->onTopicChangeReceived($source, new PeerTopicChangeDTO(self::VIEW, $version, new PlacementViewChange($movedView)));
+            $placement->dispatchReady();
+        });
+        self::assertEquals($movedView, $this->fresh('b', $source, self::VIEW));
+        self::assertEquals($moved->placementId, $this->network->within('b', fn () => $placement->confirmedWorkerOrder('render:9', 'c')));
+        $proof = $this->network->within('b', fn () => $reader->currentProof($address));
+        self::assertInstanceOf(PageMirrorProof::class, $proof);
+        $this->tick('b');
+        self::assertSame([['a', $cutoff], ['a', null], ['c', $joinedCutoff]], $offers);
+
+        $this->network->within('a', static fn () => $formerHost->publish(new HostedAgentsChange(
+            new HostedAgentRemoval($entry->agentType, $entry->agentIndex, $entry->placementId),
+        )));
+        $this->network->run();
+        $this->tick('b');
+        self::assertTrue($this->network->within('b', fn () => $reader->isCurrent($address, $proof)));
+        self::assertCount(3, $offers);
+    }
+
+    public function testASnapshotFinishesItsOriginalAddressCohortWithoutAnotherFrame(): void
+    {
+        [$placement, $reader] = $this->pageMirrorReader('b');
+        $server = $this->network->server('b');
+        $server->registerHostedAgentsTopic($placement);
+        $server->registerPlacementViewTopic($placement);
+        $this->hosted('a');
+        $entries = $records = $routes = [];
+        for ($number = 1; $number <= 70; ++$number) {
+            $address = new AgentId('render', (string)$number);
+            $entry = $this->mirrorEntry($address, new PlacementId('a', 1, $number));
+            if ($number < 70) {
+                $cutoff = $this->indexMirrorPage($reader->router, $address, 'page-' . $number);
+            }
+            $entries[] = $entry;
+            $routes[] = new PeerPlacedAgentEntry($entry->agentType, $entry->agentIndex);
+            $records[] = new PlacementRecord($entry->agentType, $entry->agentIndex, 'a', PlacementState::Started,
+                placementId: $entry->placementId, workerStarted: true);
+        }
+        $this->view('a', new PlacementViewPicture(new PlacementView('a', ['a' => $routes], new PlacementSnapshot('a', 1, 1, $records))));
+        $this->network->within('b', fn () => $this->observeMaster('a', 1));
+        $this->connect();
+        $offers = [];
+        $reader->setListener(static function (AgentId $owner, PageMirrorProof $proof, ?int $through) use (&$offers): void {
+            $offers[$owner->index] = $through;
+        });
+        $this->tick('b');
+        $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, 2, new HostedAgentsPicture($entries, null)));
+        $this->network->run();
+        $this->indexMirrorPage($reader->router, $address, 'too-late');
+
+        $this->tick('b');
+        self::assertNotEmpty($offers);
+        self::assertLessThan(69, count($offers));
+        self::assertTrue($this->loops['b']->hasReadyWork());
+        for ($turn = 0; $turn < 4; ++$turn) {
+            $this->tick('b');
+        }
+        ksort($offers);
+        self::assertSame(array_fill_keys(range(1, 69), $cutoff), $offers);
+    }
+
+    public function testPlacementViewsKeepProgressAndRevisitTheEarlierAddresses(): void
+    {
+        [$placement, $reader] = $this->pageMirrorReader('b');
+        $server = $this->network->server('b');
+        $server->registerHostedAgentsTopic($placement);
+        $server->registerPlacementViewTopic($placement);
+        $publisher = $this->hosted('a');
+        for ($number = 1; $number <= 130; ++$number) {
+            $cutoff = $this->indexMirrorPage($reader->router, new AgentId('render', (string)$number), 'page-' . $number);
+        }
+        $first = $this->mirrorEntry(new AgentId('render', '1'), new PlacementId('a', 1, 1));
+        $last = $this->mirrorEntry(new AgentId('render', '130'), new PlacementId('a', 1, 130));
+        $view = static function (int $revision, PeerPlacedAgentEntry ...$confirmed): PlacementViewPicture {
+            $unrelated = new PeerPlacedAgentEntry('render', 'unrelated', new PlacementId('a', 1, 130 + $revision));
+            $entries = [...$confirmed, $unrelated];
+            $records = array_map(static fn (PeerPlacedAgentEntry $entry): PlacementRecord => new PlacementRecord(
+                $entry->agentType, $entry->agentIndex, 'a', PlacementState::Started,
+                placementId: $entry->placementId, workerStarted: true,
+            ), $entries);
+            return new PlacementViewPicture(new PlacementView(
+                'a', ['a' => $entries], new PlacementSnapshot('a', 1, $revision, $records),
+            ));
+        };
+        $viewPublisher = $this->view('a', $view(1));
+        $this->network->within('b', fn () => $this->observeMaster('a', 1));
+        $this->connect();
+        $offers = [];
+        $reader->setListener(static function (AgentId $owner, PageMirrorProof $proof, ?int $through) use (&$offers): void {
+            $offers[] = [$owner->index, $through];
+        });
+        $this->network->within('a', static function () use ($publisher, $first, $last): void {
+            $publisher->publish(new HostedAgentsChange($first));
+            $publisher->publish(new HostedAgentsChange($last));
+        });
+        $this->network->run();
+        for ($turn = 0; $turn < 6; ++$turn) {
+            $this->tick('b');
+        }
+        self::assertSame([], $offers);
+
+        for ($revision = 2; $revision <= 7; ++$revision) {
+            $picture = $revision === 2 ? $view($revision, $last) : $view($revision, $first, $last);
+            $this->network->within('a', static fn () => $viewPublisher->publish(new PlacementViewChange($picture)));
+            $this->network->run();
+            $this->tick('b');
+        }
+        self::assertContains(['130', $cutoff], $offers);
+        for ($turn = 0; $turn < 10; ++$turn) {
+            $this->tick('b');
+        }
+        sort($offers);
+        self::assertSame([['1', $cutoff], ['130', $cutoff]], $offers);
+        self::assertFalse($this->loops['b']->hasReadyWork());
+    }
+
+    public function testLocalStartReachesTheReaderOnlyAfterItsWriteBarrier(): void
+    {
+        $executor = new FakePlacementExecutor();
+        $executor->waitsForWorker = true;
+        $mesh = new FakePlacementMesh(['a' => ['slots=10']], online: ['a']);
+        $placement = new ClusterPlacement('a', $mesh, $executor);
+        [, $reader] = $this->pageMirrorReader('a', $placement);
+        $address = new AgentId('render', '9');
+        $cutoff = $this->indexMirrorPage($reader->router, $address, 'original');
+        $offers = [];
+        $reader->setListener(static function (AgentId $owner, PageMirrorProof $proof, ?int $through) use (&$offers): void {
+            $offers[] = [$proof, $through];
+        });
+        $this->network->within('a', static function () use ($placement, $address): void {
+            $placement->onBecameLeader(1000.0, 1);
+            $placement->placeAgentOnBestNode($address->type, $address->index);
+        });
+        $order = $placement->localPlacementId('render:9');
+        self::assertInstanceOf(PlacementId::class, $order);
+        $executor->seatedWorkerId = 7;
+        $execution = $this->createStub(AgentDaemonInterface::class);
+        $finish = null;
+        $this->network->within('a', static function () use ($placement, $address, $order, $execution, &$finish): void {
+            $placement->noteAgentStarted($address->type, $address->index, placementId: $order, execution: $execution,
+                afterWrites: static function (Closure $published) use (&$finish): void {
+                    $finish = $published;
+                });
+        });
+        self::assertEquals($order, $this->network->within('a', static fn () => $placement->confirmedWorkerOrder('render:9', 'a')));
+        self::assertNull($this->network->within('a', fn () => $reader->currentProof($address)));
+        $this->tick('a');
+        self::assertSame([], $offers);
+
+        $this->network->within('a', $finish);
+        $this->indexMirrorPage($reader->router, $address, 'later');
+        self::assertTrue($this->loops['a']->hasReadyWork());
+        $this->tick('a');
+        self::assertCount(1, $offers);
+        self::assertSame($cutoff, $offers[0][1]);
+        self::assertNotNull($offers[0][0]->generation);
+        self::assertTrue($this->network->within('a', fn () => $reader->isCurrent($address, $offers[0][0])));
     }
 
     #[TestWith([false], 'gap after a fresh copy')]
@@ -1424,6 +1799,67 @@ final class PeerPlacementTopicTest extends TestCase
     }
 
     /**
+     * @param string $node Socket master
+     * @param ?ClusterPlacement $placement Local placement owner when supplied by the scenario
+     * @return array{ClusterPlacement, PageMirrorReader} Current owners of facts and local browser interest
+     */
+    private function pageMirrorReader(string $node, ?ClusterPlacement $placement = null): array
+    {
+        $this->pageMirrorAppClass = Hilos::appClass();
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, PageMirrorTopicTestHilos::class);
+        if ($placement === null) {
+            $server = $this->network->server($node);
+            $placement = new ClusterPlacement($node, $server, new FakePlacementExecutor());
+            new ReflectionProperty(PeerServer::class, 'placement')->setValue($server, $placement);
+            $this->network->within($node, static fn () => Hilos::$cluster->registerPlacement($placement));
+        }
+        $this->pageMirrorReader = new PageMirrorReader($placement, new SignalRouter());
+        $this->pageMirrorReader->bind($this->loops[$node]);
+        return [$placement, $this->pageMirrorReader];
+    }
+
+    /**
+     * @param SignalRouter $router Socket master's registry
+     * @param AgentId $owner Effective serving agent
+     * @param string $acceptKey Connection opening its page
+     * @return int Watermark when the opening joined the address index
+     */
+    private function indexMirrorPage(SignalRouter $router, AgentId $owner, string $acceptKey): int
+    {
+        $router->subscribeToPage('render', new WebSocketPageSubscribeSignalDTO($acceptKey, 'render'));
+        $router->bindPageAgent($acceptKey, 'render', $owner->type, $owner->index);
+        return $router->servingPageWatermark();
+    }
+
+    /**
+     * @param AgentId $address Serving worker address
+     * @param PlacementId $order Order completed by the worker
+     * @param ?string $generation Opaque proof carried by updated publishers
+     * @return PeerPlacedAgentEntry Published worker start
+     */
+    private function mirrorEntry(AgentId $address, PlacementId $order, ?string $generation = null): PeerPlacedAgentEntry
+    {
+        return new PeerPlacedAgentEntry($address->type, $address->index, $order, PlacementState::Started,
+            workerStarted: true, pageMirrorGeneration: $generation);
+    }
+
+    /**
+     * @param string $leader Current publishing authority
+     * @param int $revision Registry revision
+     * @param string $host Current hosting node
+     * @param PeerPlacedAgentEntry $entry Agent and its confirmed order
+     * @param int $term Current term, which may have inherited the order
+     * @return PlacementViewPicture Complete authority view for the address
+     */
+    private function mirrorView(string $leader, int $revision, string $host, PeerPlacedAgentEntry $entry, int $term = 1): PlacementViewPicture
+    {
+        $record = new PlacementRecord($entry->agentType, $entry->agentIndex, $host, PlacementState::Started,
+            placementId: $entry->placementId, workerStarted: true);
+        $route = new PeerPlacedAgentEntry($entry->agentType, $entry->agentIndex);
+        return new PlacementViewPicture(new PlacementView($leader, [$host => [$route]], new PlacementSnapshot($leader, $term, $revision, [$record])));
+    }
+
+    /**
      * @param string $dialer Node opening the connection
      * @param string $acceptor Node answering the handshake
      * @param int $capacityBytes Maximum unread bytes per direction
@@ -1665,4 +2101,15 @@ final class PeerPlacementTopicTest extends TestCase
         }
         return $frames;
     }
+}
+
+/** Agent catalog for the page mirror scenarios. */
+abstract class PageMirrorTopicTestHilos extends Hilos
+{
+    public const array AGENTS = [
+        'render' => [
+            AgentRegistryKey::INDEXED => true,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+    ];
 }

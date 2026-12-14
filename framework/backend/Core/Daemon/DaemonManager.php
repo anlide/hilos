@@ -72,6 +72,7 @@ use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Cluster\Peer\Session\PeerUploadActionReply;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -417,6 +418,7 @@ abstract class DaemonManager extends BaseManager implements
     ClientSignalSink
 {
     use TerminalPageRecoveryTrait;
+    use PolicyPageRecoveryTrait;
 
     /** Explicit opt-in to a project's atomic updateSubscriptions() override during retained dispatch. */
     protected const bool USE_SUBSCRIPTION_CALLBACK = false;
@@ -507,7 +509,7 @@ abstract class DaemonManager extends BaseManager implements
     private const int PROCESS_ROSTER_ROWS_PER_PASS = 100;
 
     /** Maximum sockets examined by the leader-page recovery walk in one master pass. */
-    private const int LEADER_PAGE_RECOVERY_SOCKETS_PER_PASS = 64;
+    private const int PAGE_RECOVERY_SOCKETS_PER_PASS = 64;
 
     /** Bound the amount of freshness metadata added to an original cut in one step. */
     private const int RT_FREEZE_ROWS_PER_BATCH = 32;
@@ -866,6 +868,8 @@ abstract class DaemonManager extends BaseManager implements
      * @var ?Generator<WebSocketClientInterface, ?PageSubscription>
      */
     private ?Generator $leaderPageRecovery = null;
+
+    private ?PageMirrorReader $pageMirrorReader = null;
 
     /** @var int RT ownership clashes this node has named as leader (HIL-696) */
     private int $rtClaimConflicts = 0;
@@ -1669,6 +1673,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->attachAnalyticsEventLoop();
             $this->attachReHydrateEventLoop();
             $this->attachLeaderPageRecoveryEventLoop();
+            $this->bindPageMirrorReader();
             $this->attachRoleTickEventLoop();
             $this->attachProcessRosterEventLoop();
             $this->attachReportFramesEventLoop();
@@ -1946,6 +1951,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->detachSignalDispatchEventLoop(...),
             $this->detachReHydrateEventLoop(...),
             $this->detachLeaderPageRecoveryEventLoop(...),
+            $this->detachPageMirrorReader(...),
             $this->detachCommandRequestEventLoop(...),
             $this->detachClientReadSummaryEventLoop(...),
             $this->detachCronEventLoop(...),
@@ -2127,6 +2133,7 @@ abstract class DaemonManager extends BaseManager implements
 
             // Consensus facts and unfinished cohorts cue one bounded guarded recovery portion.
             $this->runMasterDuty($this->dispatchLeaderPageRecovery(...), $this->detachLeaderPageRecoveryEventLoop(...));
+            $this->runMasterDuty($this->dispatchPolicyPageRecovery(...), $this->detachPageMirrorReader(...));
 
             // One roster portion when its basis, continuation or original deadline needs work.
             // The stable path reads only source identities and scalar revisions.
@@ -6490,6 +6497,9 @@ abstract class DaemonManager extends BaseManager implements
             $this->bindReadinessCoordinator();
             $this->bindLeaderPageRecovery();
         }
+        if ($server instanceof PeerServer || $server instanceof WebSocketServer) {
+            $this->bindPageMirrorReader();
+        }
         $socket = $server->getSocket();
         if ($socket === null) {
             return;
@@ -6786,13 +6796,14 @@ abstract class DaemonManager extends BaseManager implements
         $this->signalDispatcher?->bindSourceInterestDeliverySources($this->agentManagerDaemon, $peers);
     }
 
-    /** Cues independent leader-page recovery when its router basis changes. */
+    /** Rebinds page source readers when the socket router changes. */
     public function noteSignalRouterChanged(): void
     {
         if ($this->leaderPageRecoveryOwner !== null && $this->leaderPageRecoveryBasisRouter?->get() !== Hilos::$sr) {
             $this->leaderPageRecoveryReady = true;
             $this->leaderPageRecoveryWork?->markReady();
         }
+        $this->bindPageMirrorReader();
     }
 
     /**
@@ -12604,6 +12615,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
      * @param ?string $pageAdmissionId Original socket admission echoed by the serving master
      * @param ?PeerNodeSession $sender Authenticated logical peer session of the page return
+     * @param ?string $pageMirrorGeneration Actual serving execution of the completed FULL
      * @throws InvalidFormatException When the delivery window or recovery parameters are malformed
      * @throws InvalidArgumentException When the terminal recovery signal cannot be named
      * @throws EventLoopException When the socket deadline cannot be rearmed after cancellation
@@ -12615,6 +12627,7 @@ abstract class DaemonManager extends BaseManager implements
         ?string $pageRecoveryDeliveryId = null,
         ?string $pageAdmissionId = null,
         ?PeerNodeSession $sender = null,
+        ?string $pageMirrorGeneration = null,
     ): void
     {
         if (($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::PROBE) {
@@ -12658,6 +12671,7 @@ abstract class DaemonManager extends BaseManager implements
                         $completion->completionAfterRefusal = $signal;
                         return;
                     }
+                    $pageMirrorGeneration = null;
                 }
             }
             $requestId = $pageRecoveryDeliveryId ?? $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
@@ -12718,7 +12732,7 @@ abstract class DaemonManager extends BaseManager implements
             }
             return;
         }
-        $this->sendSignalToWebSocketClient($dispatch, $webSocketServer, $signal, $acceptKey);
+        $this->sendSignalToWebSocketClient($dispatch, $webSocketServer, $signal, $acceptKey, $sender, $pageMirrorGeneration);
     }
 
     /**
@@ -15079,11 +15093,15 @@ abstract class DaemonManager extends BaseManager implements
      * @param WebSocketServer $server WebSocket server
      * @param SignalDTO $signal Signal DTO
      * @param string $acceptKey Accept key
+     * @param ?PeerNodeSession $sender Exact peer that returned the completion
+     * @param ?string $pageMirrorGeneration Execution generation supplied by that peer
      * @throws InvalidFormatException When a matching completion reads an invalid delivery window
      * @throws EventLoopException When the completion still holds its token after the socket timer refusal
      */
-    private function sendSignalToWebSocketClient(SignalDispatch $dispatch, WebSocketServer $server, SignalDTO $signal, string $acceptKey): void
-    {
+    private function sendSignalToWebSocketClient(
+        SignalDispatch $dispatch, WebSocketServer $server, SignalDTO $signal, string $acceptKey,
+        ?PeerNodeSession $sender = null, ?string $pageMirrorGeneration = null,
+    ): void {
         if ($signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE) {
             $targeting = $signal->data;
             if ($signal->signalType->getType() === SignalTypeConstants::WS_USER
@@ -15098,7 +15116,11 @@ abstract class DaemonManager extends BaseManager implements
                     return;
                 }
                 if ($client !== null) {
-                    $this->completeSocketPageDelivery($client, $targeting->data);
+                    $basis = $this->socketPageMirrorBasis($client, $targeting->data, $signal, $sender, $pageMirrorGeneration);
+                    if ($pageMirrorGeneration !== null && $basis === null) {
+                        return;
+                    }
+                    $this->completeSocketPageDelivery($client, $targeting->data, $basis);
                 }
                 $this->acceptPageDeliveryControl($dispatch, $signal, localSocketSettled: true);
             }
@@ -15228,7 +15250,7 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
         if ($current) {
-            $this->completeSocketPageDelivery($client, $targeting->data);
+            $this->completeSocketPageDelivery($client, $targeting->data, $this->socketPageMirrorBasis($client, $targeting->data, $signal));
         }
         $this->acceptPageDeliveryControl($dispatch, $signal, localSocketSettled: true);
     }
@@ -15236,17 +15258,72 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * @param WebSocketClient $client Socket acknowledging completion
      * @param DeliveryCompleteSignalData $completion Exact original request token
+     * @param SignalDTO $signal Source of this completion
+     * @param ?PeerNodeSession $sender Exact remote route returning a completion
+     * @param ?string $generation Remote execution generation, absent for legacy peers
+     * @return ?PageMirrorBasis Verified execution or conservative legacy route basis
+     */
+    private function socketPageMirrorBasis(
+        WebSocketClient $client, DeliveryCompleteSignalData $completion, SignalDTO $signal,
+        ?PeerNodeSession $sender = null, ?string $generation = null,
+    ): ?PageMirrorBasis {
+        $pending = $this->pendingPageIndex()->get($client->acceptKey, $completion->deliveryId);
+        if ($pending?->mirrorRegistration?->currentRecoveryRegistration()?->page !== $completion->page
+            || !$client->isCurrentPageSubscription($completion->page, $completion->deliveryId)
+            || !$client->isDeliveryPending($completion->page, $completion->deliveryId)) {
+            return null;
+        }
+        if ($pending->handoff) {
+            $observed = $pending->mirrorProof;
+            return $generation === null && $observed?->belongsTo($sender) === true
+                ? new PageMirrorBasis($observed->address, $observed->nodeId, $observed->order, $observed->generation) : null;
+        }
+        if ($pending->nodeId === null && $sender === null && $generation === null) {
+            $execution = $pending->mirrorExecution;
+            return $execution?->completion === $signal->signalSource ? $execution->basis : null;
+        }
+        $admission = $pending->mirrorReturn;
+        $address = AgentId::fromId($pending->agentId);
+        if ($sender === null || $admission === null || $admission->peer->session !== $sender || $pending->nodeId !== $sender->nodeId
+            || $sender->session->endReason() !== null || $admission->refusalReceived
+            || $client->pageReturnAdmission($completion->deliveryId) !== $admission || !$admission->matchesIdentity($client->acceptKey)
+            || $signal->signalSource->getSource() !== SignalSource::AGENT || $signal->signalSource->getType() !== $address->type
+            || $signal->signalSource->getIndex() !== $address->index) {
+            return null;
+        }
+
+        // A legacy return can only attest to its route. A different confirmed generation on that route may need one recovery.
+        $observed = $pending->mirrorProof;
+        return new PageMirrorBasis(
+            $address, $pending->nodeId, $observed?->order ?? $admission->placementOrder,
+            $generation ?? $observed?->generation,
+            $generation !== null && $observed?->belongsTo($sender) === true ? $observed->generation : null,
+        );
+    }
+
+    /**
+     * @param WebSocketClient $client Socket acknowledging completion
+     * @param DeliveryCompleteSignalData $completion Exact original request token
+     * @param ?PageMirrorBasis $basis Execution matched to the pending FULL
      * @throws InvalidFormatException When delivery has an invalid window
      * @throws EventLoopException When the socket still holds the request after a timer refusal
      */
-    private function completeSocketPageDelivery(WebSocketClient $client, DeliveryCompleteSignalData $completion): void
+    private function completeSocketPageDelivery(WebSocketClient $client, DeliveryCompleteSignalData $completion, ?PageMirrorBasis $basis): void
     {
+        $pending = $this->pendingPageIndex()->get($client->acceptKey, $completion->deliveryId);
+        $registration = $pending?->mirrorRegistration?->currentRecoveryRegistration();
+        $completesMirror = $registration !== null && $registration->page === $completion->page
+            && $client->isCurrentPageSubscription($completion->page, $completion->deliveryId)
+            && $client->isDeliveryPending($completion->page, $completion->deliveryId);
         try {
             $client->completeDelivery($completion->page, $completion->deliveryId);
         } catch (EventLoopException $failure) {
             if ($client->isDeliveryPending($completion->page, $completion->deliveryId)) {
                 throw $failure;
             }
+        }
+        if ($completesMirror && $basis !== null && !$client->isDeliveryPending($completion->page, $completion->deliveryId)) {
+            $registration->rememberMirrorBasis($basis);
         }
     }
 
@@ -15545,13 +15622,16 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function exactPageCompletionOutcome(PendingPageIndex $pages, int $sourceId, SignalDTO $signal): SignalDTO
     {
+        $execution = $pages->candidate($sourceId)?->mirrorExecution;
         $source = new PendingPageRecoverySource($pages, $sourceId, $this->settlePendingPageDelivery(...),
             function () use ($pages, $sourceId, $signal): Generator {
                 yield;
                 if ($pages->candidate($sourceId) !== null) {
                     Hilos::$sr->queueSignalEnvelope($this->exactPageCompletionOutcome($pages, $sourceId, $signal));
                 }
-            }, fn (?Closure $resume, ?string $peer) => $this->advancePageReturnAfterWrite(null, $peer), $signal->signalSource);
+            }, fn (?Closure $resume, ?string $peer) => $this->advancePageReturnAfterWrite(null, $peer), $signal->signalSource,
+            completedMirrorGeneration: $execution?->completion === $signal->signalSource ? $execution->basis->generation : null,
+        );
         return new SignalDTO($source, $signal->signalType, $signal->signalName, $signal->data, $signal->meta);
     }
 
@@ -17822,6 +17902,11 @@ abstract class DaemonManager extends BaseManager implements
             }
             $socketCurrent = $windowCurrent === null ? null : static fn (): bool =>
                 $admission->ownsWindowSubscribeReturn() && ($admission->current)();
+            $mirrorProof = $pending !== null && $mesh instanceof PeerServer
+                ? $this->pageMirrorDeliveryProof(
+                    $pending, $mesh->pageDeliverySession($destination->nodeId),
+                    $outbound->data instanceof WebSocketPageSubscribeSignalDTO, $admission?->placementOrder,
+                ) : null;
             $delivered = $mesh instanceof PeerServer
                 ? $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
                     placementRecoveryRelay: $relay, onOutcome: $onOutcome, mayAdmit: $socketCurrent,
@@ -17840,6 +17925,11 @@ abstract class DaemonManager extends BaseManager implements
                 return AgentDeliveryOutcome::RemoteUnreachable;
             }
 
+            if ($pending !== null && self::usesPolicyPageMirror(AgentId::fromId($pending->agentId))) {
+                $pending->mirrorProof = $mirrorProof;
+                $pending->mirrorRegistration = $this->pageMirrorRegistration($pending, $outbound);
+                $pending->mirrorReturn = $pending->mirrorRegistration === null ? null : $admission;
+            }
             if ($admission !== null && $pending?->handoff === false) {
                 $this->deliveryClient($dispatch, $pending->acceptKey)?->markActionPageSent($admission);
             }
@@ -18049,6 +18139,7 @@ abstract class DaemonManager extends BaseManager implements
                 return $deferred;
             }
             $hold = $dispatch->heldId === null ? null : $this->agentSignalHolds()->get($dispatch->heldId);
+            $observeWrite = $pending === null ? null : $this->observeLocalPageMirrorDelivery($pending, $signal);
             $message = new DaemonAgentMessageDTO(
                 $agentId,
                 $prepared,
@@ -18056,6 +18147,7 @@ abstract class DaemonManager extends BaseManager implements
                 holdSlot: $hold?->agentId === $agentId ? $hold->slot : null,
                 peerReply: $dispatch->peerReply,
                 localSend: $signal->localSend?->offer($agentId),
+                onWriteStarted: $observeWrite,
             );
             $workerServer->sendSignalToAgent($agentType, $agentIndex, $message, $this->signalLifecycleSink($dispatch));
         } catch (HilosException $failure) {
@@ -18958,6 +19050,34 @@ abstract class DaemonManager extends BaseManager implements
         $owner->setEpochWake($this->leaderPageRecoveryWake);
     }
 
+    /** Binds the socket master's independent POLICY source to the current owners. */
+    private function bindPageMirrorReader(): void
+    {
+        if (!isset($this->eventLoop) || $this->nativeOwnersRetired) {
+            return;
+        }
+        $placement = $this->findWebSocketServer() !== null ? $this->findPeerServer()?->pageMirrorPlacement() : null;
+        $router = $placement !== null ? Hilos::$sr : null;
+        if ($this->pageMirrorReader?->placement !== $placement || $this->pageMirrorReader?->router !== $router) {
+            $this->detachPageMirrorReader();
+            $this->pageMirrorReader?->setListener(null);
+            $this->policyPageInterests = null;
+            $this->policyPageReady = [];
+            $this->pageMirrorReader = $placement !== null && $router !== null ? new PageMirrorReader($placement, $router) : null;
+        }
+        if ($this->pageMirrorReader !== null) {
+            $this->bindPolicyPageRecovery($this->pageMirrorReader);
+            $this->pageMirrorReader->bind($this->eventLoop);
+        }
+    }
+
+    /** Releases the source callback and its ready handle before retiring the base. */
+    private function detachPageMirrorReader(): void
+    {
+        $this->pageMirrorReader?->bind(null);
+        $this->detachPolicyPageRecovery();
+    }
+
     /** Shares actual placement/consensus facts without replacing either owner's callback slot. */
     private function noteSlaveSyncAuthorityChanged(): void
     {
@@ -19007,7 +19127,7 @@ abstract class DaemonManager extends BaseManager implements
             );
         }
 
-        for ($examined = 0; $examined < self::LEADER_PAGE_RECOVERY_SOCKETS_PER_PASS; $examined++) {
+        for ($examined = 0; $examined < self::PAGE_RECOVERY_SOCKETS_PER_PASS; $examined++) {
             if ($this->leaderPageRecovery === null || !$this->leaderPageRecovery->valid()) {
                 $this->leaderPageRecovery = null;
                 $this->leaderPageRecoveryAddresses = null;
@@ -19088,21 +19208,25 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * @param PageSubscriptionContext $original Registration that owned the page at the recovery fact
      * @param WebSocketClient $client Exact browser transport of that registration
+     * @param ?string $policyOpening Original token attested by POLICY's exact slot and browser opening
      * @return Closure(?PageSubscriptionContext=): bool Original identity with the original or explicitly rebound registration
      */
-    private function pageRegistrationRecoveryGuard(PageSubscriptionContext $original, WebSocketClient $client): Closure
+    private function pageRegistrationRecoveryGuard(
+        PageSubscriptionContext $original, WebSocketClient $client, ?string $policyOpening = null,
+    ): Closure
     {
         $socket = WeakReference::create($client);
         $identity = $client->pageConnectionIdentity();
         $freshness = $identity->handoff === null ? null : RtStaleness::retainFreshness(
             $identity->handoff->collectionKey, $original->acceptKey, $this->agentManagerDaemon->rtReplicaOriginMap(),
         );
-        return static function (?PageSubscriptionContext $bound = null) use ($original, $socket, $identity, $freshness): bool {
+        return static function (?PageSubscriptionContext $bound = null) use ($original, $socket, $identity, $freshness, $policyOpening): bool {
             $client = $socket->get();
-            $registration = ($bound ?? $original)->currentRecoveryRegistration();
+            $registration = ($bound ?? $original)->currentRecoveryRegistration(allowTokenlessMerge: $policyOpening !== null);
             return $registration !== null && $client?->getSocket() !== null && !$client->shouldClose()
-                && ($registration->socketDeliveryId === null
-                    || $client->isCurrentPageSubscription($registration->page, $registration->socketDeliveryId))
+                && ($policyOpening !== null ? $client->ownsPolicyPageOpening($registration->page, $policyOpening)
+                    : ($registration->socketDeliveryId === null
+                        || $client->isCurrentPageSubscription($registration->page, $registration->socketDeliveryId)))
                 && ($freshness?->isCurrent() ?? true) && $identity === $client->pageConnectionIdentity();
         };
     }

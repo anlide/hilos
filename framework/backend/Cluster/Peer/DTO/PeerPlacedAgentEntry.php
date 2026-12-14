@@ -25,12 +25,15 @@ final class PeerPlacedAgentEntry extends BaseDTO
 
     public const string FIELD_WORKER_STARTED = PlacementRecord::FIELD_WORKER_STARTED;
 
+    public const string FIELD_PAGE_MIRROR_GENERATION = 'pageMirrorGeneration';
+
     /**
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param ?PlacementId $placementId Hosted order, when reporting a managed placement
      * @param ?PlacementState $state Placing or Started, when reporting a managed placement
      * @param bool $workerStarted Whether the worker reported a completed start
+     * @param ?string $pageMirrorGeneration Opaque generation of the confirmed worker's page mirrors
      */
     public function __construct(
         public readonly string $agentType,
@@ -38,6 +41,7 @@ final class PeerPlacedAgentEntry extends BaseDTO
         public readonly ?PlacementId $placementId = null,
         public readonly ?PlacementState $state = null,
         public readonly bool $workerStarted = false,
+        public readonly ?string $pageMirrorGeneration = null,
     ) {
     }
 
@@ -53,7 +57,8 @@ final class PeerPlacedAgentEntry extends BaseDTO
             self::FIELD_AGENT_INDEX => $this->agentIndex,
         ] + ($this->placementId === null ? [] : [self::FIELD_PLACEMENT_ID => $this->placementId->toArray()])
             + ($this->state === null ? [] : [self::FIELD_STATE => $this->state->value])
-            + ($this->workerStarted ? [self::FIELD_WORKER_STARTED => true] : []);
+            + ($this->workerStarted ? [self::FIELD_WORKER_STARTED => true] : [])
+            + ($this->pageMirrorGeneration === null ? [] : [self::FIELD_PAGE_MIRROR_GENERATION => $this->pageMirrorGeneration]);
     }
 
     /**
@@ -61,7 +66,7 @@ final class PeerPlacedAgentEntry extends BaseDTO
      *
      * @param array<string, mixed> $data Entry payload
      * @return static Restored entry
-     * @throws PeerTransportException When the agent type, hosted order or start status is invalid
+     * @throws PeerTransportException When the agent type, hosted order, start status or mirror generation is invalid
      */
     public static function fromArray(array $data): static
     {
@@ -82,12 +87,22 @@ final class PeerPlacedAgentEntry extends BaseDTO
             }
         }
 
+        $workerStarted = PlacementRecord::readWorkerStarted($data, $state, $placementId);
+        $pageMirrorGeneration = null;
+        if (array_key_exists(self::FIELD_PAGE_MIRROR_GENERATION, $data)) {
+            $pageMirrorGeneration = $data[self::FIELD_PAGE_MIRROR_GENERATION];
+            if (!$workerStarted || !is_string($pageMirrorGeneration) || preg_match('/\A[0-9a-f]{32}\z/', $pageMirrorGeneration) !== 1) {
+                throw new PeerTransportException('Peer placed-agent entry has an invalid page mirror generation');
+            }
+        }
+
         return new static(
             $agentType,
             self::readAgentIndex($data[self::FIELD_AGENT_INDEX] ?? null),
             $placementId,
             $state,
-            PlacementRecord::readWorkerStarted($data, $state, $placementId),
+            $workerStarted,
+            $pageMirrorGeneration,
         );
     }
 

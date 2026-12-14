@@ -3602,16 +3602,20 @@ abstract class WorkerServer extends AbstractServer implements
     /**
      * @param string $agentId Agent that still owns the worker start
      * @param PlacementId $placementId Order attached to the worker request
+     * @param ?AgentDaemonInterface $execution Exact roster execution reporting on its worker link
+     * @param ?string $keptPageMirrorGeneration Original generation when KEEP continued on that link
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be canceled
      */
-    public function reportPlacementWorkerStarted(string $agentId, PlacementId $placementId): void
-    {
+    public function reportPlacementWorkerStarted(
+        string $agentId, PlacementId $placementId, ?AgentDaemonInterface $execution = null, ?string $keptPageMirrorGeneration = null,
+    ): void {
         if ($this->acceptsPlacementStartReport($agentId, $placementId)) {
             $agent = $this->parseAgentId($agentId);
             Hilos::$cluster?->placement()?->noteAgentStarted(
                 $agent->type, $agent->index, placementId: $placementId, afterWrites: $this->agentManager->afterStreamedWrites(...),
+                execution: $execution, keptPageMirrorGeneration: $keptPageMirrorGeneration,
             );
         }
     }
@@ -4426,7 +4430,14 @@ abstract class WorkerServer extends AbstractServer implements
             return;
         }
         if (ActionRequestSource::trackedAction($signal) === null) {
-            $workerClient->sendInTurn($line, $agentId, $permitted);
+            $onStarted = $messageDto->onWriteStarted;
+            $observe = $onStarted === null ? null : function () use ($agentId, $agentDaemon, $workerClient, $onStarted): void {
+                if ($this->agentManager->getAgent($agentId) === $agentDaemon && $agentDaemon->hasWorkerClient()
+                    && $agentDaemon->getWorkerClient() === $workerClient) {
+                    $onStarted($agentDaemon, $workerClient);
+                }
+            };
+            $workerClient->sendInTurn($line, $agentId, $permitted, $observe);
             return;
         }
 

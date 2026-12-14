@@ -42,6 +42,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
@@ -66,6 +67,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
@@ -74,9 +76,11 @@ use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\Server\LocalSignalWait;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use Random\RandomException;
@@ -1599,8 +1603,10 @@ class SignalDispatcher
                 $abandoned = true;
                 return;
             }
+            $generation = $source instanceof PendingPageRecoverySource ? $source->pageMirrorGeneration() : null;
             $admission = $peerServer->sendPageOutcomeToClientNode(
-                $destination->nodeId, $destination->acceptKey, $signal, $pageRecoveryDeliveryId, $reply, $current, $pageAdmission,
+                $destination->nodeId, $destination->acceptKey, $signal, $pageRecoveryDeliveryId, $reply, $current,
+                $generation === null ? $pageAdmission : $source->pageAdmission(), $generation,
             );
             if ($admission === PeerSendAdmission::Refused) {
                 $reply->reportUnwritten($destination->nodeId, null);
@@ -3635,6 +3641,47 @@ class SignalDispatcher
     {
         $this->pendingPageIndex()->record($pending);
         $this->pendingPageDeliveries[$pending->acceptKey][$pending->deliveryId] = $pending;
+    }
+
+    /**
+     * @internal Associates the worker's existing replies with the transport that wrote its FULL.
+     * @param WorkerAgentMessageDTO $message Reply read from the worker FIFO
+     * @param WorkerClient $worker Actual ingress IPC
+     */
+    public function observeWorkerPageMirrorReply(WorkerAgentMessageDTO $message, WorkerClient $worker): void
+    {
+        $signal = $message->signal;
+        $target = $signal->data;
+        if ($signal->signalType->getType() !== SignalTypeConstants::WS_USER || !$target instanceof WebSocketSignalData
+            || $target->targetAcceptKey === null || $signal->signalSource->getSource() !== SignalSource::AGENT) {
+            return;
+        }
+
+        $name = $signal->signalName->getName();
+        $response = $name === SignalTypeConstants::PAGE_RESPONSE && $target->data instanceof PageResponseSignalData;
+        $completion = $name === SignalConstants::DELIVERY_COMPLETE && $target->data instanceof DeliveryCompleteSignalData;
+        if (!$response && !$completion) {
+            return;
+        }
+        $token = $completion ? $target->data->deliveryId : ($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null);
+        $page = $completion ? $target->data->page : $target->data->pageKey;
+        if (!is_string($token) || ($response && ($signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null) !== $page)) {
+            return;
+        }
+        $pending = $this->pendingPageIndex()->get($target->targetAcceptKey, $token);
+        $execution = $pending?->mirrorExecution;
+        if ($execution === null || $execution->completion !== null || $execution->worker->get() !== $worker
+            || $pending->page !== $page || $pending->agentId !== $message->agentId
+            || $execution->basis->address->type !== $signal->signalSource->getType()
+            || $execution->basis->address->index !== $signal->signalSource->getIndex()) {
+            return;
+        }
+
+        if ($response) {
+            $execution->answered = true;
+        } elseif ($execution->answered) {
+            $execution->completion = $signal->signalSource;
+        }
     }
 
     /** @param SignalDispatch $dispatch Original failed lifetime */

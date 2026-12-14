@@ -36,10 +36,12 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -310,6 +312,50 @@ final class PeerClientFramesTest extends TestCase
      * Without the accept key the frame names no browser, and the receiving node has nothing to
      * write to - a forward that could only end in a silent drop is refused at the wire instead.
      */
+    public function testPageCompletionRoundTripsWithAndWithoutItsMirrorGeneration(): void
+    {
+        $completion = self::pageDeliveryComplete();
+        $generation = str_repeat('a', 32);
+        $modern = PeerDTO::fromWire(new PeerClientSignalDTO(
+            'node-A', 'node-B', 'ak-1', $completion, pageMirrorGeneration: $generation,
+        )->toJson());
+        self::assertInstanceOf(PeerClientSignalDTO::class, $modern);
+        self::assertSame($generation, $modern->pageMirrorGeneration);
+        self::assertSame($completion->toArray(), $modern->signal->toArray());
+
+        $legacy = PeerDTO::fromWire(new PeerClientSignalDTO('node-A', 'node-B', 'ak-1', $completion)->toJson());
+        self::assertInstanceOf(PeerClientSignalDTO::class, $legacy);
+        self::assertNull($legacy->pageMirrorGeneration);
+        self::assertArrayNotHasKey(PeerClientSignalDTO::FIELD_PAGE_MIRROR_GENERATION, $legacy->toArray());
+    }
+
+    #[TestWith([null])]
+    #[TestWith([12])]
+    #[TestWith(['abcd'])]
+    #[TestWith(['ABCDEF0123456789ABCDEF0123456789'])]
+    public function testPageCompletionRejectsAMalformedMirrorGeneration(mixed $generation): void
+    {
+        $frame = new PeerClientSignalDTO('node-A', 'node-B', 'ak-1', self::pageDeliveryComplete());
+        $this->expectException(PeerTransportException::class);
+        PeerClientSignalDTO::fromArray($frame->toArray() + [PeerClientSignalDTO::FIELD_PAGE_MIRROR_GENERATION => $generation]);
+    }
+
+    public function testPageRecoveryControlCannotCarryAFullMirrorGeneration(): void
+    {
+        $frame = new PeerClientSignalDTO('node-A', 'node-B', 'ak-1', self::pageRecovery());
+        $this->expectException(PeerTransportException::class);
+        PeerClientSignalDTO::fromArray($frame->toArray() + [PeerClientSignalDTO::FIELD_PAGE_MIRROR_GENERATION => str_repeat('a', 32)]);
+    }
+
+    private static function pageDeliveryComplete(): SignalDTO
+    {
+        return new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'owner'), new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::DELIVERY_COMPLETE),
+            new WebSocketSignalData(new DeliveryCompleteSignalData('delivery', 'ak-1:7'), targetAcceptKey: 'ak-1'),
+        );
+    }
+
     public function testAClientSignalRejectsAMissingAcceptKey(): void
     {
         $this->expectException(PeerTransportException::class);
