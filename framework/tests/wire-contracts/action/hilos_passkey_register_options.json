@@ -1,0 +1,17 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "hilos_passkey_register_options", "data": {}, "requestId": "1" }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_passkey_register_options", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

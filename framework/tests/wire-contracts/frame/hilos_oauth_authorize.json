@@ -1,0 +1,16 @@
+{
+  "cases": {
+    "authorize-provider": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_authorize",
+        "data": {
+          "acceptKey": "auth-tab",
+          "authorizeUrl": "https://provider.test/authorize?client_id=fixture-client&response_type=code&state=state-1",
+          "tripId": "1",
+          "provider": "oauth:github"
+        }
+      }
+    }
+  }
+}

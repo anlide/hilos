@@ -5,8 +5,18 @@ import {
   HilosConnection,
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
+import {
+  OAUTH_AUTHORIZE_SIGNAL,
+  OAUTH_RESULT_SIGNAL,
+  type OAuthAuthorizeSignalData,
+  type OAuthResultSignalData,
+} from '../../src/auth/oauthSignals.js'
 import * as base from '../../src/base/index.js'
 import { type ProjectSignalSchemas } from '../../src/protocol/parseSignal.js'
+import {
+  readWireContract,
+  type WireContractProof,
+} from '../wireContract/wireContract.js'
 
 /** Scripted WebSocket stand-in; the test drives open/message explicitly. */
 class MockWebSocket implements WebSocketLike {
@@ -63,6 +73,98 @@ function openConnection(onBuildMismatch?: () => void) {
 
   return { ...bundle, socket }
 }
+
+/**
+ * @param type OAuth signal supplied by the framework registry.
+ * @param data Independent payload the browser must read from the sample.
+ */
+function oauthSignalProof(
+  type: typeof OAUTH_AUTHORIZE_SIGNAL | typeof OAUTH_RESULT_SIGNAL,
+  data: OAuthAuthorizeSignalData | OAuthResultSignalData,
+): WireContractProof {
+  return (sample) => {
+    const { connection, socket } = openConnection()
+    const received = vi.fn()
+    const unknown = vi.fn()
+    connection.on('projectSignal', received)
+    connection.on('unknownSignal', unknown)
+    try {
+      socket.emit('message', { data: sample.text })
+      expect(received).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ kind: 'project', type, data }),
+      )
+      expect(unknown).not.toHaveBeenCalled()
+    } finally {
+      connection.close()
+    }
+  }
+}
+
+it('parses the OAuth authorize signal through the framework registry', async () => {
+  await readWireContract('frame/hilos_oauth_authorize.json').prove({
+    'authorize-provider': oauthSignalProof(OAUTH_AUTHORIZE_SIGNAL, {
+      acceptKey: 'auth-tab',
+      authorizeUrl:
+        'https://provider.test/authorize?client_id=fixture-client&response_type=code&state=state-1',
+      tripId: '1',
+      provider: 'oauth:github',
+    }),
+  })
+})
+
+it('parses the OAuth result variants with their reason and nullable fields', async () => {
+  const failureMessage = 'OAuth login failed. Please try again.'
+  function result(
+    reason: string,
+    patch: Partial<OAuthResultSignalData> = {},
+  ): WireContractProof {
+    return oauthSignalProof(OAUTH_RESULT_SIGNAL, {
+      acceptKey: 'accept-live',
+      provider: 'oauth:github',
+      reason,
+      email: null,
+      linkToken: null,
+      accountToken: null,
+      message: null,
+      ...patch,
+    })
+  }
+
+  await readWireContract('frame/hilos_oauth_result.json').prove({
+    'login-failed': result('oauth_login_failed', { message: failureMessage }),
+    'reauth-required': result('reauth_required', {
+      email: 'ada@example.test',
+      linkToken: 'fixture-link-token',
+    }),
+    'consent-with-email': result('consent_required', {
+      email: 'ada@example.test',
+      accountToken: 'fixture-account-token',
+    }),
+    'consent-without-email': result('consent_required', {
+      accountToken: 'fixture-account-token',
+    }),
+    linked: result('oauth_link_ok'),
+    'link-duplicate': result('oauth_link_duplicate', {
+      message: 'That account is already linked to another user.',
+    }),
+    'link-failed': result('oauth_link_failed', {
+      message: 'Could not link the account. Please try again.',
+    }),
+    'second-factor': result('second_factor'),
+    'account-blocked': result('account_blocked'),
+    'account-erasing': result('account_erasing', {
+      message: 'This account is being deleted.',
+    }),
+    'account-merging': result('account_merging', {
+      message: 'This account is being merged. Please try again later.',
+    }),
+    'missing-trip': result('oauth_login_failed', { message: failureMessage }),
+    'unavailable-sign-in-on-resume': result('oauth_login_failed', {
+      acceptKey: 'accept-returning',
+      message: failureMessage,
+    }),
+  })
+})
 
 describe('createHilosConnection', () => {
   it('accepts the empty Status hint on a guest connection without project schemas', () => {

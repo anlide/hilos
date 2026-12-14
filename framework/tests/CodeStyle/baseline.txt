@@ -59,16 +59,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_upload_init.json 1 # H
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_credit_request.json 1 # HIL-2576
 # HIL-2577 sign-in and registration
 # HIL-2578 OAuth and passkey
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_complete_registration_passkey.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_link_oauth_after_reauth.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_oauth_callback.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_oauth_create_account.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_oauth_start.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_passkey_discoverable_login_options.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_passkey_login_confirm.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_passkey_register_confirm.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_passkey_register_options.json 1 # HIL-2578
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_registration_passkey_options.json 1 # HIL-2578
 # HIL-2579 second factor and step-up
 # HIL-2580 profile editing
 # HIL-2581 session

@@ -1,0 +1,89 @@
+{
+  "cases": {
+    "login": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_passkey_options",
+        "data": {
+          "acceptKey": "auth-tab",
+          "ceremony": "login",
+          "publicKeyOptions": {
+            "challenge": "AQID",
+            "rpId": "localhost",
+            "allowCredentials": [],
+            "userVerification": "preferred",
+            "timeout": 60000
+          },
+          "signedChallenge": "fixture-signed-challenge"
+        }
+      },
+      "any": { "/data/publicKeyOptions/challenge": "id", "/data/signedChallenge": "id" }
+    },
+    "register": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_passkey_options",
+        "data": {
+          "acceptKey": "other-auth-tab",
+          "ceremony": "register",
+          "publicKeyOptions": {
+            "challenge": "AQID",
+            "rp": { "id": "localhost", "name": "Hilos (test)" },
+            "user": {
+              "id": "oiNmfIXGjJKMw6Aa31q6qn0CzEmgGEQ7_QnDJ7n5jmM",
+              "name": "Fixture person",
+              "displayName": "Fixture person"
+            },
+            "pubKeyCredParams": [
+              { "type": "public-key", "alg": -7 },
+              { "type": "public-key", "alg": -257 }
+            ],
+            "authenticatorSelection": {
+              "residentKey": "required",
+              "requireResidentKey": true,
+              "userVerification": "preferred"
+            },
+            "attestation": "none",
+            "excludeCredentials": [],
+            "timeout": 60000
+          },
+          "signedChallenge": "fixture-signed-challenge"
+        }
+      },
+      "any": { "/data/publicKeyOptions/challenge": "id", "/data/signedChallenge": "id" }
+    },
+    "new-account": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_passkey_options",
+        "data": {
+          "acceptKey": "auth-tab",
+          "ceremony": "new_account",
+          "publicKeyOptions": {
+            "challenge": "AQID",
+            "rp": { "id": "localhost", "name": "Hilos (test)" },
+            "user": { "id": "BAUG", "name": "ada@example.test", "displayName": "ada@example.test" },
+            "pubKeyCredParams": [
+              { "type": "public-key", "alg": -7 },
+              { "type": "public-key", "alg": -257 }
+            ],
+            "authenticatorSelection": {
+              "residentKey": "required",
+              "requireResidentKey": true,
+              "userVerification": "preferred"
+            },
+            "attestation": "none",
+            "excludeCredentials": [],
+            "timeout": 60000
+          },
+          "signedChallenge": "fixture-signed-challenge"
+        }
+      },
+      "any": {
+        "/data/publicKeyOptions/challenge": "id",
+        "/data/publicKeyOptions/user/id": "id",
+        "/data/signedChallenge": "id"
+      }
+    }
+  }
+}

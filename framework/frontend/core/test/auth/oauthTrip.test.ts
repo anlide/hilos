@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Socket } from '../status/fixtures.js'
 import {
   readWireContract,
+  type WireContractCase,
   type WireContractProof,
 } from '../wireContract/wireContract.js'
 import { type ZodType } from 'zod'
@@ -28,13 +29,25 @@ import {
   type ActionLifecycle,
 } from '../../src/connection/actionLifecycle.js'
 import {
+  AUTH_ACTION_LINK_OAUTH_AFTER_REAUTH,
   AUTH_ACTION_LINK_OAUTH_START,
   AUTH_ACTION_OAUTH_CALLBACK,
+  AUTH_ACTION_OAUTH_CREATE_ACCOUNT,
   AUTH_ACTION_OAUTH_START,
 } from '../../src/auth/authProtocol.js'
-import { createHilosAuthContext } from '../../src/auth/authContext.js'
+import { createAuthActions } from '../../src/auth/authActions.js'
+import {
+  createHilosAuthContext,
+  type HilosAuthContext,
+} from '../../src/auth/authContext.js'
+import {
+  type AuthFlowForm,
+  type AuthFlowState,
+  type AuthFlowSubmitOutcome,
+} from '../../src/auth/authFlow.js'
 import {
   createOAuthLogin,
+  dropOAuthAccount,
   OAUTH_POPUP_BLOCKED_MESSAGE,
   OAUTH_RETURN_MESSAGE_TYPE,
   OAUTH_WINDOW_POLL_MS,
@@ -52,14 +65,21 @@ import {
   oauthResultSignalSchema,
 } from '../../src/auth/oauthSignals.js'
 import {
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_ACTION_ERROR,
   SIGNAL_TYPE_PAGE_RESPONSE,
   SIGNAL_TYPE_ACTION_SUCCESS,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '../../src/protocol/constants.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
+import { bindSessionScope } from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { createSignal } from '../../src/state/signal.js'
 import { bindPageReady } from '../../src/subscription/pageReadyGate.js'
+import {
+  hilosThemePick,
+  setHilosThemePick,
+} from '../../src/theme/themeState.js'
 
 /** The provider the fixture's trips are for. */
 const GITHUB = 'oauth:github'
@@ -1580,5 +1600,412 @@ it('proves the OAuth resume wire contract on the replacement socket', async () =
     'unavailable-trip': resumeProof(false),
     'known-trip': resumeProof(true),
     'no-session': resumeProof('no-session'),
+  })
+})
+
+interface OAuthWireTrip {
+  socket: Socket
+  world: TripWorld
+  context: HilosAuthContext
+  sentAction(): ActionHandle
+}
+
+/**
+ * Drive the OAuth SDK over a new socket and provider window for every case.
+ *
+ * @param prove Scenario driving one contract case.
+ */
+function oauthWireProof(
+  prove: (sample: WireContractCase, fixture: OAuthWireTrip) => Promise<void>,
+): WireContractProof {
+  return async (sample) => {
+    const socket = new Socket()
+    const { connection, actions } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const scopes = new ScopeManager()
+    bindSessionScope(connection, scopes)
+    const context = createHilosAuthContext({
+      connection,
+      actions,
+      scopes,
+      channels: [],
+    })
+    const dispatch = vi.spyOn(actions, 'dispatch')
+    connection.connect()
+    socket.emit('open')
+    const world = tripWorld({
+      connection,
+      actions,
+      scopes,
+      receive: (type, data) => socket.push(type, data),
+    })
+    try {
+      await prove(sample, {
+        socket,
+        world,
+        context,
+        sentAction() {
+          const handle = dispatch.mock.results.at(-1)?.value
+          if (handle === undefined || !handle.sent) {
+            throw new Error('The OAuth action did not reach the socket')
+          }
+          return handle
+        },
+      })
+    } finally {
+      world.oauth.cancelOAuthTrip()
+      world.unbind()
+      connection.close()
+      vi.restoreAllMocks()
+      active = null
+    }
+  }
+}
+
+/**
+ * Feed the server's text to the open socket and require it to settle this action.
+ *
+ * @param sample Server reply in the shared fixture.
+ * @param fixture Socket and pending action under test.
+ * @param action Name of the action sent by the SDK.
+ * @param outcome Transport outcome expected for this answer.
+ */
+async function receiveOAuthReply(
+  sample: WireContractCase,
+  fixture: OAuthWireTrip,
+  action: string,
+  outcome: 'success' | 'fail',
+): Promise<void> {
+  const handle = fixture.sentAction()
+  const resolved = vi.fn()
+  const rejected = vi.fn()
+  void handle.done.then(resolved, rejected)
+  await Promise.resolve()
+  expect(resolved).not.toHaveBeenCalled()
+  expect(rejected).not.toHaveBeenCalled()
+
+  const { connection } = fixture.context
+  const received = vi.fn()
+  const stopSuccess = connection.on('actionSuccess', received)
+  const stopError = connection.on('actionError', received)
+  try {
+    fixture.socket.emit('message', { data: sample.text })
+    await Promise.resolve()
+    expect(received).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        kind: outcome === 'success' ? 'actionSuccess' : 'actionError',
+        action,
+        requestId: handle.requestId,
+        envelope: expect.objectContaining({
+          type:
+            outcome === 'success'
+              ? SIGNAL_TYPE_ACTION_SUCCESS
+              : SIGNAL_TYPE_ACTION_ERROR,
+          requestId: handle.requestId,
+          outcome,
+          data: expect.objectContaining({
+            action,
+            requestId: handle.requestId,
+          }),
+        }),
+      }),
+    )
+    expect(resolved).toHaveBeenCalledTimes(outcome === 'success' ? 1 : 0)
+    expect(rejected).toHaveBeenCalledTimes(outcome === 'fail' ? 1 : 0)
+  } finally {
+    stopSuccess()
+    stopError()
+  }
+}
+
+it('starts an OAuth login over the socket and handles the correlated acknowledgment', async () => {
+  function startProof(refusal?: string | null): WireContractProof {
+    return oauthWireProof(async (sample, fixture) => {
+      const { context, world, socket } = fixture
+      // Start from a freshly loaded document so the trip counter starts at one.
+      vi.resetModules()
+      const oauth = (
+        await import('../../src/auth/oauthLogin.js')
+      ).createOAuthLogin(context)
+      const outcomes = vi.fn()
+      const stop = oauth.subscribeOAuthOutcome(outcomes)
+      try {
+        const started = oauth.startOAuthLogin(GITHUB)
+        void started.catch(() => undefined)
+        expect(socket.send).toHaveBeenCalledOnce()
+        if (refusal === undefined) {
+          sample.expectSent(String(socket.send.mock.lastCall?.[0]))
+          return
+        }
+
+        await receiveOAuthReply(
+          sample,
+          fixture,
+          AUTH_ACTION_OAUTH_START,
+          refusal === null ? 'success' : 'fail',
+        )
+        if (refusal === null) {
+          await expect(started).resolves.toBeUndefined()
+          expect(oauth.trip.get()?.phase).toBe('authorizing')
+          expect(world.opened?.closed).toBe(false)
+          expect(outcomes).not.toHaveBeenCalled()
+        } else {
+          await expect(started).rejects.toMatchObject({
+            action: AUTH_ACTION_OAUTH_START,
+            outcome: 'fail',
+            message: refusal,
+          })
+          expect(oauth.trip.get()).toBeNull()
+          expect(world.opened?.closed).toBe(true)
+        }
+      } finally {
+        stop()
+        oauth.cancelOAuthTrip()
+      }
+    })
+  }
+
+  await readWireContract('action/hilos_oauth_start.json').prove({
+    request: startProof(),
+    accepted: startProof(null),
+    'provider-unavailable': startProof('Unknown authentication provider'),
+  })
+})
+
+/**
+ * @param world The OAuth client receiving the provider's return in its own tab.
+ * @param provider The provider that started the sign-in.
+ */
+async function returnFromOAuthProvider(
+  world: TripWorld,
+  provider = GITHUB,
+): Promise<void> {
+  sessionStorage.setItem(PROVIDER_STORAGE_KEY, provider)
+  world.oauth.resumeOAuthReturn('code-1', 'state-1', '')
+  await Promise.resolve()
+}
+
+it('sends the provider return and keeps waiting after the correlated callback acceptance', async () => {
+  function callbackProof(refusal?: string | null): WireContractProof {
+    return oauthWireProof(async (sample, fixture) => {
+      const { world, socket } = fixture
+      await returnFromOAuthProvider(world)
+      expect(socket.send).toHaveBeenCalledOnce()
+      expect(world.dispatched.at(-1)?.payload.tripKey).toMatch(/^[0-9a-f]{32}$/)
+      if (refusal === undefined) {
+        sample.expectSent(String(socket.send.mock.lastCall?.[0]))
+        return
+      }
+
+      const handle = fixture.sentAction()
+      await receiveOAuthReply(
+        sample,
+        fixture,
+        AUTH_ACTION_OAUTH_CALLBACK,
+        refusal === null ? 'success' : 'fail',
+      )
+      if (refusal === null) {
+        await expect(handle.done).resolves.toEqual({
+          message: undefined,
+          reply: undefined,
+        })
+        expect(world.outcomes).toEqual([])
+        socket.push(SIGNAL_HANDSHAKE_RESPONSE, {
+          entities: { currentUser: { id: 42 } },
+          data: { accessLossReason: null },
+        })
+        expect(world.outcomes).toEqual([{ kind: 'signed_in', message: '' }])
+      } else {
+        await expect(handle.done).rejects.toMatchObject({
+          action: AUTH_ACTION_OAUTH_CALLBACK,
+          outcome: 'fail',
+          message: refusal,
+        })
+        expect(world.outcomes).toEqual([{ kind: 'error', message: refusal }])
+      }
+    })
+  }
+
+  await readWireContract('action/hilos_oauth_callback.json').prove({
+    request: callbackProof(),
+    accepted: callbackProof(null),
+    'unverified-return': callbackProof('OAuth verification failed'),
+  })
+})
+
+it('redeems a pending link on re-authentication and correlates the result of that redemption', async () => {
+  function linkProof(refusal?: string | null): WireContractProof {
+    return oauthWireProof(async (sample, fixture) => {
+      const { world, socket } = fixture
+      const userId = createSignal<number | null>(null)
+      const stopReplay = world.oauth.bindOAuthLinkReplay(userId)
+      try {
+        world.oauth.armOAuthLink('ada@example.test', 'fixture-link-token')
+        userId.set(42)
+        expect(socket.send).toHaveBeenCalledOnce()
+        expect(world.oauth.peekOAuthLink()).toBeNull()
+        if (refusal === undefined) {
+          sample.expectSent(String(socket.send.mock.lastCall?.[0]))
+          return
+        }
+
+        const handle = fixture.sentAction()
+        await receiveOAuthReply(
+          sample,
+          fixture,
+          AUTH_ACTION_LINK_OAUTH_AFTER_REAUTH,
+          refusal === null ? 'success' : 'fail',
+        )
+        if (refusal === null) {
+          await expect(handle.done).resolves.toEqual({
+            message: undefined,
+            reply: undefined,
+          })
+        } else {
+          await expect(handle.done).rejects.toMatchObject({
+            action: AUTH_ACTION_LINK_OAUTH_AFTER_REAUTH,
+            outcome: 'fail',
+            message: refusal,
+          })
+        }
+        expect(userId.get()).toBe(42)
+        expect(world.outcomes).toEqual([])
+      } finally {
+        stopReplay()
+      }
+    })
+  }
+
+  await readWireContract('action/hilos_link_oauth_after_reauth.json').prove({
+    request: linkProof(),
+    linked: linkProof(null),
+    'invalid-link': linkProof('This account link is invalid or has expired'),
+  })
+})
+
+it('submits consent for a provider account and reads the correlated auth flow outcome', async () => {
+  const flow: AuthFlowState = {
+    step: 'consent',
+    intent: 'register',
+    methodKey: GITHUB,
+    identifierKind: 'unknown',
+    channelKey: null,
+    sendProgress: null,
+  }
+  const form: AuthFlowForm = {
+    identifier: '',
+    password: '',
+    code: '',
+    newPassword: '',
+    consentAccepted: true,
+    acceptedRevisions: { terms: 'current-terms' },
+    usingBackupCode: false,
+    trustDevice: false,
+    secondFactorLabel: '',
+    backupCodesSaved: false,
+  }
+
+  function createAccountProof(
+    accepted: boolean,
+    outcome?: AuthFlowSubmitOutcome,
+    provider = GITHUB,
+  ): WireContractProof {
+    return oauthWireProof(async (sample, fixture) => {
+      const { world, socket, context } = fixture
+      const previousTheme = hilosThemePick.get()
+      try {
+        await returnFromOAuthProvider(world, provider)
+        const callback = fixture.sentAction()
+        socket.emit('message', {
+          data: JSON.stringify({
+            type: SIGNAL_TYPE_ACTION_SUCCESS,
+            data: {
+              action: AUTH_ACTION_OAUTH_CALLBACK,
+              requestId: callback.requestId,
+            },
+            outcome: 'success',
+            requestId: callback.requestId,
+          }),
+        })
+        await callback.done
+        socket.push(OAUTH_RESULT_SIGNAL, {
+          acceptKey: 'auth-tab',
+          provider,
+          reason: OAUTH_REASON_CONSENT_REQUIRED,
+          message: null,
+          email: null,
+          accountToken: 'fixture-account-token',
+        })
+        expect(world.outcomes).toEqual([
+          { kind: 'consent_pending', message: '' },
+        ])
+        expect(world.oauth.peekOAuthAccount()?.provider).toBe(provider)
+        socket.send.mockClear()
+        setHilosThemePick(accepted ? 'dark' : null)
+        const submitted = createAuthActions(context).onSubmit(
+          'submit',
+          { ...flow, methodKey: provider },
+          accepted
+            ? form
+            : {
+                ...form,
+                consentAccepted: false,
+                acceptedRevisions: null,
+              },
+        )
+        expect(socket.send).toHaveBeenCalledOnce()
+        if (outcome === undefined) {
+          sample.expectSent(String(socket.send.mock.lastCall?.[0]))
+          return
+        }
+
+        await receiveOAuthReply(
+          sample,
+          fixture,
+          AUTH_ACTION_OAUTH_CREATE_ACCOUNT,
+          'success',
+        )
+        await expect(submitted).resolves.toEqual(outcome)
+        if (outcome.code === 'oauth_sign_in_expired') {
+          expect(world.oauth.peekOAuthAccount()).toBeNull()
+        }
+      } finally {
+        dropOAuthAccount()
+        setHilosThemePick(previousTheme)
+      }
+    })
+  }
+
+  await readWireContract('action/hilos_oauth_create_account.json').prove({
+    request: createAccountProof(true),
+    'request-without-consent': createAccountProof(false),
+    'sign-in-expired': createAccountProof(
+      true,
+      {
+        ok: false,
+        next: { step: 'identifier', intent: 'login' },
+        code: 'oauth_sign_in_expired',
+        message: 'Your sign-in has expired. Continue with your provider again.',
+      },
+      'oauth:retired',
+    ),
+    'sign-in-expired-github': createAccountProof(true, {
+      ok: false,
+      next: { step: 'identifier', intent: 'login' },
+      code: 'oauth_sign_in_expired',
+      message:
+        'Your sign-in with GitHub has expired. Continue with GitHub again.',
+    }),
+    'consent-required': createAccountProof(false, {
+      ok: false,
+      next: { step: 'consent', intent: 'register' },
+      code: 'consent_required',
+    }),
+    created: createAccountProof(true, {
+      ok: true,
+      next: { step: 'done', intent: 'register' },
+    }),
   })
 })

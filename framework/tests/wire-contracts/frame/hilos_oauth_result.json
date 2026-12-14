@@ -1,0 +1,199 @@
+{
+  "cases": {
+    "login-failed": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "oauth_login_failed",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": "OAuth login failed. Please try again."
+        }
+      }
+    },
+    "reauth-required": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "reauth_required",
+          "email": "ada@example.test",
+          "linkToken": "fixture-link-token",
+          "accountToken": null,
+          "message": null
+        }
+      }
+    },
+    "consent-with-email": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "consent_required",
+          "email": "ada@example.test",
+          "linkToken": null,
+          "accountToken": "fixture-account-token",
+          "message": null
+        }
+      }
+    },
+    "consent-without-email": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "consent_required",
+          "email": null,
+          "linkToken": null,
+          "accountToken": "fixture-account-token",
+          "message": null
+        }
+      }
+    },
+    "linked": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "oauth_link_ok",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": null
+        }
+      }
+    },
+    "link-duplicate": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "oauth_link_duplicate",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": "That account is already linked to another user."
+        }
+      }
+    },
+    "link-failed": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "oauth_link_failed",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": "Could not link the account. Please try again."
+        }
+      }
+    },
+    "second-factor": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "second_factor",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": null
+        }
+      }
+    },
+    "account-blocked": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "account_blocked",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": null
+        }
+      }
+    },
+    "account-erasing": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "account_erasing",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": "This account is being deleted."
+        }
+      }
+    },
+    "account-merging": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "account_merging",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": "This account is being merged. Please try again later."
+        }
+      }
+    },
+    "missing-trip": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-live",
+          "provider": "oauth:github",
+          "reason": "oauth_login_failed",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": "OAuth login failed. Please try again."
+        }
+      }
+    },
+    "unavailable-sign-in-on-resume": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_oauth_result",
+        "data": {
+          "acceptKey": "accept-returning",
+          "provider": "oauth:github",
+          "reason": "oauth_login_failed",
+          "email": null,
+          "linkToken": null,
+          "accountToken": null,
+          "message": "OAuth login failed. Please try again."
+        }
+      }
+    }
+  }
+}

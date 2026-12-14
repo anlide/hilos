@@ -6,7 +6,6 @@ namespace Hilos\Tests\Integration;
 
 use Composer\Autoload\ClassLoader;
 use Demo\OnlineTesting\Agents\Hilos\SessionsLibraryAgent;
-use Demo\OnlineTesting\Agents\Hilos\UsersLibraryAgent;
 use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Demo\OnlineTesting\Auth\OnlineTestingAuthMethodDirectory;
 use Demo\OnlineTesting\Constants\OnlineTestingSignalConstants;
@@ -16,9 +15,11 @@ use Hilos\Auth\Code\AuthCodeAgent;
 use Hilos\Auth\Code\DTO\CodeSendProgressSignalData;
 use Hilos\Auth\CodeChannel\CodeChannelRegistry;
 use Hilos\Auth\CodeChannel\SmsCodeChannel;
+use Hilos\Auth\Library\AbstractUsersLibraryAgent;
 use Hilos\Auth\Library\DTO\CancelRegistrationActionDTO;
 use Hilos\Auth\Library\DTO\CompletePasswordResetActionDTO;
 use Hilos\Auth\Library\DTO\CompleteRegistrationActionDTO;
+use Hilos\Auth\Library\DTO\CompleteRegistrationPasskeyActionDTO;
 use Hilos\Auth\Library\DTO\CompleteRegistrationPasswordlessActionDTO;
 use Hilos\Auth\Library\DTO\ConfirmMagicLinkActionDTO;
 use Hilos\Auth\Library\DTO\ConfirmMagicLinkCodeActionDTO;
@@ -26,15 +27,37 @@ use Hilos\Auth\Library\DTO\ConfirmPasswordResetActionDTO;
 use Hilos\Auth\Library\DTO\ConfirmPhoneCodeActionDTO;
 use Hilos\Auth\Library\DTO\ConfirmRegisterActionDTO;
 use Hilos\Auth\Library\DTO\DetectIdentifierActionDTO;
+use Hilos\Auth\Library\DTO\LinkOAuthAfterReauthActionDTO;
 use Hilos\Auth\Library\DTO\LoginActionDTO;
+use Hilos\Auth\Library\DTO\OAuthCallbackActionDTO;
+use Hilos\Auth\Library\DTO\OAuthCreateAccountActionDTO;
+use Hilos\Auth\Library\DTO\OAuthStartActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyDiscoverableLoginOptionsActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyLoginConfirmActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyRegisterConfirmActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyRegisterOptionsActionDTO;
 use Hilos\Auth\Library\DTO\RegisterActionDTO;
+use Hilos\Auth\Library\DTO\RegistrationPasskeyOptionsActionDTO;
 use Hilos\Auth\Library\DTO\RequestMagicLinkActionDTO;
 use Hilos\Auth\Library\DTO\RequestPasswordResetActionDTO;
 use Hilos\Auth\Library\DTO\RequestPhoneCodeActionDTO;
 use Hilos\Auth\Library\DTO\RequestRegisterConfirmActionDTO;
 use Hilos\Auth\Method\AuthMethodDirectory;
+use Hilos\Auth\OAuth\DTO\OAuthPendingLoginSignalData;
+use Hilos\Auth\OAuth\OAuthAccountTokenSigner;
+use Hilos\Auth\OAuth\OAuthLinkTokenSigner;
+use Hilos\Auth\OAuth\OAuthProviderDescriptor;
+use Hilos\Auth\OAuth\OAuthProviderDirectory;
+use Hilos\Auth\OAuth\OAuthProviderInterface;
+use Hilos\Auth\OAuth\OAuthProviderPreset;
+use Hilos\Auth\OAuth\OAuthProviderRegistry;
+use Hilos\Auth\OAuth\OAuthService;
+use Hilos\Auth\OAuth\OAuthStateSigner;
 use Hilos\Auth\Registration\RegistrationReservationService;
 use Hilos\Auth\Verification\VerificationService;
+use Hilos\Auth\WebAuthn\Base64Url;
+use Hilos\Auth\WebAuthn\ClientData;
+use Hilos\Auth\WebAuthn\DTO\PasskeyOptionsSignalData;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
@@ -65,6 +88,7 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Collection\UserVerifications;
+use Hilos\Database\Object\Item\PasskeyCredential;
 use Hilos\Database\Verification\VerificationType;
 use Hilos\Hilos;
 use Hilos\Legal\LegalCatalogProviderInterface;
@@ -88,6 +112,8 @@ use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestSettings;
+use Hilos\Tests\Unit\Auth\WebAuthn\WebAuthnTestVectors;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -112,11 +138,28 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     private const string OTHER_TAB = 'other-auth-tab';
     private const string FOREIGN_TAB = 'foreign-auth-tab';
     private const string OTHER_TOKEN = 'cc00000000000000000000000000cc05';
+    private const string FOREIGN_TOKEN = 'cc00000000000000000000000000cc06';
     private const string NEW_PASSWORD = 'new fixture password';
     private const string WRONG_CODE = '123457';
     private const string PHONE = '+14155552671';
     private const string LINK_TOKEN = 'fixture-link-token';
     private const array ACCEPTED_REVISIONS = ['terms' => 'current-terms'];
+    private const string OAUTH_PROVIDER = OAuthProviderPreset::GITHUB->value;
+    private const string OAUTH_SUBJECT = 'fixture-provider-person';
+    private const string OAUTH_AUTHORIZE_URL = 'https://provider.test/authorize?client_id=fixture-client&response_type=code&state=state-1';
+    private const string OAUTH_TRIP_KEY = 'fedcba9876543210fedcba9876543210';
+    private const string OAUTH_FIXTURE_SECRET = 'fixture-oauth-signing-secret';
+    private const string OAUTH_CREATE_REQUEST_ID = '2';
+    private const string PASSKEY_CONFIRM_REQUEST_ID = '2';
+    private const string PASSKEY_ORIGIN = 'http://localhost';
+    private const string PASSKEY_RAW_ID = 'fixture-passkey';
+    private const array PASSKEY_ATTESTATION = [
+        'signedChallenge' => 'fixture-signed-challenge',
+        'attestationObject' => 'AQID',
+        'clientDataJson' => 'BAUG',
+        'transports' => ['internal'],
+        'userAgent' => 'Fixture browser',
+    ];
 
     private ClassLoader $demoLoader;
     /** @var class-string<Hilos> Facade active before installing the carrier */
@@ -124,7 +167,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     private ?BrowserContext $previousBrowser;
     private ?SignalRouter $previousRouter;
     private ?RtContext $previousRt;
-    private UsersLibraryAgent $users;
+    private AuthActionWireUsers $users;
     private SessionsLibraryAgent $sessions;
     private OnlineTestingAgent $recipient;
     private AuthCodeAgent $codes;
@@ -626,6 +669,366 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         );
     }
 
+    /** Adds a passkey on a signed-in tab and receives the person's confirmation of the stored key. */
+    public function testPasskeyEnrollmentWireContract(): void
+    {
+        $this->withPasskeySecret(function (): void {
+            $vectors = new WebAuthnTestVectors();
+            [$accepted, $stored] = $this->enrollPasskey($vectors);
+            $this->proveAction(
+                WireContract::read('action/hilos_passkey_register_options.json'),
+                HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS,
+                [],
+                PasskeyRegisterOptionsActionDTO::class,
+                ['accepted' => $accepted],
+            );
+            $this->proveAction(
+                WireContract::read('action/hilos_passkey_register_confirm.json'),
+                HilosSignalConstants::HILOS_PASSKEY_REGISTER_CONFIRM,
+                self::PASSKEY_ATTESTATION,
+                PasskeyRegisterConfirmActionDTO::class,
+                ['stored' => $stored],
+                self::PASSKEY_CONFIRM_REQUEST_ID,
+            );
+        });
+    }
+
+    /** Signs in the guest after the person's agent records the assertion from an enrolled key. */
+    public function testPasskeyLoginWireContract(): void
+    {
+        $this->withPasskeySecret(function (): void {
+            $vectors = new WebAuthnTestVectors();
+            $this->enrollPasskey($vectors);
+            $credential = Hilos::$db->passkeyCredentials->findByCredentialId(Base64Url::encode(self::PASSKEY_RAW_ID));
+            self::assertNotNull($credential);
+
+            $optionsAction = HilosSignalConstants::HILOS_PASSKEY_DISCOVERABLE_LOGIN_OPTIONS;
+            [$accepted, $signal] = $this->requestPasskeyOptions($optionsAction);
+            $options = $signal->data->data;
+            $request = [
+                'signedChallenge' => 'fixture-signed-challenge',
+                'credentialId' => 'BwgJ',
+                'authenticatorData' => 'CgsM',
+                'clientDataJson' => 'BAUG',
+                'signature' => 'DQ4P',
+                'userHandle' => 'EBES',
+            ];
+            $action = HilosSignalConstants::HILOS_PASSKEY_LOGIN_CONFIRM;
+            $unknownCredential = $this->reply(
+                $action,
+                [...$request, 'signedChallenge' => $options->signedChallenge],
+                requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+            );
+
+            $signedIn = $this->sessionReplyFrame(
+                $this->users,
+                $this->request(
+                    $action,
+                    $this->passkeyAssertion($vectors, $options, $credential, 1),
+                    requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+                ),
+                null,
+                $this->carrySignedInFrames(...),
+            );
+            self::assertSame(self::USER_ID, Hilos::$rt->sessionConnectionsSource()?->get(self::ACCEPT_KEY)?->userId);
+            self::assertSame(1, Hilos::$db->passkeyCredentials->findByCredentialId($credential->credentialId)?->signCount);
+
+            self::seedSession(self::FOREIGN_TOKEN, null, self::CREATED_AT, null);
+            $this->registerConnection(self::FOREIGN_TAB, self::FOREIGN_TOKEN);
+            $this->enrollSecondFactor(self::USER_ID);
+            [, $secondOptions] = $this->requestPasskeyOptions($optionsAction, acceptKey: self::FOREIGN_TAB);
+            $secondFactor = $this->reply(
+                $action,
+                $this->passkeyAssertion($vectors, $secondOptions->data->data, $credential, 2),
+                acceptKey: self::FOREIGN_TAB,
+                requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+            );
+            Hilos::$db->secondFactors->actions->deleteForUser(self::USER_ID);
+            $this->carryFrames();
+
+            $this->proveAction(
+                WireContract::read('action/hilos_passkey_discoverable_login_options.json'),
+                $optionsAction,
+                [],
+                PasskeyDiscoverableLoginOptionsActionDTO::class,
+                ['accepted' => $accepted],
+            );
+            $this->proveAction(
+                WireContract::read('action/hilos_passkey_login_confirm.json'),
+                $action,
+                $request,
+                PasskeyLoginConfirmActionDTO::class,
+                ['signed-in' => $signedIn, 'second-factor' => $secondFactor, 'unknown-credential' => $unknownCredential],
+                self::PASSKEY_CONFIRM_REQUEST_ID,
+            );
+        });
+    }
+
+    /** Opens registration on either road and reads the replies for a live or released hold. */
+    public function testPasskeyNewAccountWireContract(): void
+    {
+        $this->withPasskeySecret(function (): void {
+            $action = HilosSignalConstants::HILOS_REGISTRATION_PASSKEY_OPTIONS;
+            $address = ['identifier' => self::EMAIL];
+            $expired = $this->reply($action, $address);
+            AuthActionWirePublishedProject::initBrowser(Hilos::$browser);
+            $this->holdRegistration(proven: true, accepted: self::ACCEPTED_REVISIONS);
+            [$accepted, $signal] = $this->requestPasskeyOptions($action, $address);
+
+            $completion = HilosSignalConstants::HILOS_COMPLETE_REGISTRATION_PASSKEY;
+            $theme = ['themePick' => ThemeSettingsCatalog::DARK];
+            new RegistrationReservationService()->release(self::SESSION_TOKEN);
+            $expiredAfterOptions = $this->reply(
+                $completion,
+                [...$address, ...$this->attestPasskey(new WebAuthnTestVectors(), $signal->data->data), ...$theme],
+                requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+            );
+
+            $this->holdRegistration(proven: true, accepted: self::ACCEPTED_REVISIONS);
+            [, $liveSignal] = $this->requestPasskeyOptions($action, $address);
+            $registered = $this->reply(
+                $completion,
+                [...$address, ...$this->attestPasskey(new WebAuthnTestVectors(), $liveSignal->data->data), ...$theme],
+                requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+            );
+            $this->assertRegisteredSession(IdentityType::MAGIC_LINK);
+            $credential = Hilos::$db->passkeyCredentials->findByCredentialId(Base64Url::encode(self::PASSKEY_RAW_ID));
+            self::assertNotNull($credential);
+            self::assertSame($credential->userId, Hilos::$rt->sessionConnectionsSource()?->get(self::ACCEPT_KEY)?->userId);
+
+            $consent = ['acceptedRevisions' => self::ACCEPTED_REVISIONS];
+            [$addresslessAccepted, $addresslessRegistered] = $this->registerPasskeyWithoutAddress($consent, $theme);
+
+            WireContract::read('action/hilos_registration_passkey_options.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                    $case,
+                    $this->users,
+                    $this->request($action, $address),
+                    RegistrationPasskeyOptionsActionDTO::class,
+                    [...$address, 'acceptedRevisions' => null],
+                ),
+                'request-without-address' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                    $case,
+                    $this->users,
+                    $this->request($action, $consent, self::OTHER_TAB),
+                    RegistrationPasskeyOptionsActionDTO::class,
+                    ['identifier' => null, ...$consent],
+                ),
+                'accepted' => static function (WireContractCase $case) use ($accepted, $addresslessAccepted): void {
+                    $case->assertSent($accepted);
+                    $case->assertSent($addresslessAccepted);
+                },
+                'reservation-expired' => static fn (WireContractCase $case) => $case->assertSent($expired),
+            ]);
+            WireContract::read('action/hilos_complete_registration_passkey.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                    $case,
+                    $this->users,
+                    $this->request(
+                        $completion,
+                        [...$address, ...self::PASSKEY_ATTESTATION, ...$theme],
+                        requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+                    ),
+                    CompleteRegistrationPasskeyActionDTO::class,
+                    [...$address, ...self::PASSKEY_ATTESTATION, 'acceptedRevisions' => null, ...$theme],
+                ),
+                'request-without-address' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                    $case,
+                    $this->users,
+                    $this->request(
+                        $completion,
+                        [...$consent, ...self::PASSKEY_ATTESTATION, ...$theme],
+                        self::OTHER_TAB,
+                        self::PASSKEY_CONFIRM_REQUEST_ID,
+                    ),
+                    CompleteRegistrationPasskeyActionDTO::class,
+                    ['identifier' => null, ...self::PASSKEY_ATTESTATION, ...$consent, ...$theme],
+                ),
+                'registered' => static function (WireContractCase $case) use ($registered, $addresslessRegistered): void {
+                    $case->assertSent($registered);
+                    $case->assertSent($addresslessRegistered);
+                },
+                'reservation-expired' => static fn (WireContractCase $case) => $case->assertSent($expiredAfterOptions),
+            ]);
+        });
+    }
+
+    /** Compares the three browser option shapes at the server's WebSocket encoder. */
+    public function testPasskeyOptionsWireContract(): void
+    {
+        $this->withPasskeySecret(function (): void {
+            [, $login] = $this->requestPasskeyOptions(HilosSignalConstants::HILOS_PASSKEY_DISCOVERABLE_LOGIN_OPTIONS);
+            $this->holdRegistration(proven: true, accepted: self::ACCEPTED_REVISIONS);
+            [, $newAccount] = $this->requestPasskeyOptions(
+                HilosSignalConstants::HILOS_REGISTRATION_PASSKEY_OPTIONS,
+                ['identifier' => self::EMAIL],
+            );
+            $this->openPasskeyProfile();
+            [, $register] = $this->requestPasskeyOptions(HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS, acceptKey: self::OTHER_TAB);
+            WireContract::read('frame/hilos_passkey_options.json')->prove([
+                'login' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($login)),
+                'register' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($register)),
+                'new-account' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($newAccount)),
+            ]);
+        });
+    }
+
+    public function testOAuthStartWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_OAUTH_START;
+        $data = ['provider' => self::OAUTH_PROVIDER, 'tripId' => '1'];
+        $unavailable = $this->reply($action, $data);
+        $this->installOAuthProvider();
+        $authorize = null;
+        $accepted = $this->sessionReplyFrame(
+            $this->users,
+            $this->request($action, $data),
+            null,
+            function () use (&$authorize): array {
+                $frames = $this->carryFrames();
+                $authorize = $this->oauthBrowserFrame($frames, HilosSignalConstants::HILOS_OAUTH_AUTHORIZE);
+
+                return $frames;
+            },
+        );
+
+        $this->proveAction(WireContract::read('action/hilos_oauth_start.json'), $action, $data, OAuthStartActionDTO::class, [
+            'accepted' => $accepted,
+            'provider-unavailable' => $unavailable,
+        ]);
+        WireContract::read('frame/hilos_oauth_authorize.json')->prove([
+            'authorize-provider' => static fn (WireContractCase $case) => $case->assertSent($authorize),
+        ]);
+    }
+
+    public function testOAuthCallbackWireContract(): void
+    {
+        $this->installOAuthProvider();
+        $action = HilosSignalConstants::HILOS_OAUTH_CALLBACK;
+        $data = [
+            'provider' => self::OAUTH_PROVIDER,
+            'code' => 'code-1',
+            'state' => 'state-1',
+            'tripKey' => self::OAUTH_TRIP_KEY,
+        ];
+        $unverified = $this->reply($action, $data);
+        $state = new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET)->issue(self::SESSION_TOKEN, self::CODE_TTL);
+        $accepted = $this->sessionReplyFrame(
+            $this->users,
+            $this->request($action, [...$data, 'state' => $state]),
+            null,
+            function () use ($data): array {
+                $frames = $this->carryFrames();
+                $pending = array_values(array_filter(
+                    $frames,
+                    static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_OAUTH_PENDING,
+                ));
+                self::assertCount(1, $pending);
+                self::assertInstanceOf(AgentSignalData::class, $pending[0]->data);
+                self::assertInstanceOf(OAuthPendingLoginSignalData::class, $pending[0]->data->data);
+                self::assertSame($data['code'], $pending[0]->data->data->code);
+
+                return $frames;
+            },
+        );
+        $this->proveAction(WireContract::read('action/hilos_oauth_callback.json'), $action, $data, OAuthCallbackActionDTO::class, [
+            'accepted' => $accepted,
+            'unverified-return' => $unverified,
+        ]);
+    }
+
+    public function testOAuthLinkAfterReauthWireContract(): void
+    {
+        $service = $this->installOAuthProvider();
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+        self::seedSession(self::OTHER_TOKEN, self::USER_ID, self::CREATED_AT, null);
+        $this->registerConnection(self::OTHER_TAB, self::OTHER_TOKEN);
+        $action = HilosSignalConstants::HILOS_LINK_OAUTH_AFTER_REAUTH;
+        $data = ['token' => self::LINK_TOKEN];
+        $expired = $this->reply($action, $data, acceptKey: self::OTHER_TAB);
+        $token = $service->issueLinkToken(self::OAUTH_PROVIDER, self::OAUTH_SUBJECT, self::EMAIL);
+        $linked = $this->reply($action, ['token' => $token], acceptKey: self::OTHER_TAB);
+        $identity = Hilos::$db->identities->findByIdentity(IdentityType::OAUTH, self::OAUTH_PROVIDER . ':' . self::OAUTH_SUBJECT);
+        self::assertSame(self::USER_ID, $identity?->userId);
+
+        $contract = WireContract::read('action/hilos_link_oauth_after_reauth.json');
+        $contract->prove([
+            'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                $case,
+                $this->users,
+                $this->request($action, $data, self::OTHER_TAB),
+                LinkOAuthAfterReauthActionDTO::class,
+            ),
+            'linked' => static fn (WireContractCase $case) => $case->assertSent($linked),
+            'invalid-link' => static fn (WireContractCase $case) => $case->assertSent($expired),
+        ]);
+    }
+
+    public function testOAuthCreateAccountWireContract(): void
+    {
+        AuthActionWirePublishedProject::initBrowser(Hilos::$browser);
+        $service = $this->installOAuthProvider();
+        $action = HilosSignalConstants::HILOS_OAUTH_CREATE_ACCOUNT;
+        $data = [
+            'accountToken' => 'fixture-account-token',
+            'acceptedRevisions' => self::ACCEPTED_REVISIONS,
+            'themePick' => ThemeSettingsCatalog::DARK,
+            'provider' => self::OAUTH_PROVIDER,
+        ];
+        $signer = new OAuthAccountTokenSigner(self::OAUTH_FIXTURE_SECRET);
+        $expiredReply = function (string $provider) use ($signer, $action, $data): string {
+            $expiredToken = $signer->issue(
+                $provider,
+                self::OAUTH_SUBJECT,
+                null,
+                'Fixture person',
+                self::SESSION_TOKEN,
+                ttlSeconds: -1,
+            );
+
+            return $this->reply(
+                $action,
+                [...$data, 'accountToken' => $expiredToken, 'provider' => $provider],
+                requestId: self::OAUTH_CREATE_REQUEST_ID,
+            );
+        };
+        $expired = $expiredReply('oauth:retired');
+        $expiredWithGitHub = $expiredReply(self::OAUTH_PROVIDER);
+        $token = $service->issueAccountToken(self::OAUTH_PROVIDER, self::OAUTH_SUBJECT, null, 'Fixture person', self::SESSION_TOKEN);
+        $consent = $this->reply(
+            $action,
+            [...$data, 'accountToken' => $token, 'acceptedRevisions' => null, 'themePick' => null],
+            requestId: self::OAUTH_CREATE_REQUEST_ID,
+        );
+        $created = $this->reply($action, [...$data, 'accountToken' => $token], requestId: self::OAUTH_CREATE_REQUEST_ID);
+        $identity = Hilos::$db->identities->findByIdentity(IdentityType::OAUTH, self::OAUTH_PROVIDER . ':' . self::OAUTH_SUBJECT);
+        self::assertNotNull($identity);
+        self::assertSame($identity->userId, Hilos::$rt->sessionConnectionsSource()?->get(self::ACCEPT_KEY)?->userId);
+
+        WireContract::read('action/hilos_oauth_create_account.json')->prove([
+            'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                $case,
+                $this->users,
+                $this->request($action, $data, requestId: self::OAUTH_CREATE_REQUEST_ID),
+                OAuthCreateAccountActionDTO::class,
+            ),
+            'request-without-consent' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                $case,
+                $this->users,
+                $this->request(
+                    $action,
+                    [...$data, 'acceptedRevisions' => null, 'themePick' => null],
+                    requestId: self::OAUTH_CREATE_REQUEST_ID,
+                ),
+                OAuthCreateAccountActionDTO::class,
+            ),
+            'sign-in-expired' => static fn (WireContractCase $case) => $case->assertSent($expired),
+            'sign-in-expired-github' => static fn (WireContractCase $case) => $case->assertSent($expiredWithGitHub),
+            'consent-required' => static fn (WireContractCase $case) => $case->assertSent($consent),
+            'created' => static fn (WireContractCase $case) => $case->assertSent($created),
+        ]);
+    }
+
     /** Installs the registered owners and one anonymous connection over a real session row. */
     protected function setUp(): void
     {
@@ -648,7 +1051,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
 
-        $this->users = new UsersLibraryAgent();
+        $this->users = new AuthActionWireUsers();
         $this->sessions = new SessionsLibraryAgent();
         $this->recipient = new OnlineTestingAgent();
         $this->codes = new AuthCodeAgent();
@@ -698,21 +1101,199 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         }
     }
 
+    /** @param callable(): void $prove Ceremony using an independent test installation secret */
+    private function withPasskeySecret(callable $prove): void
+    {
+        $name = EnvConstants::HILOS_WEBAUTHN_CHALLENGE_SECRET->name;
+        $previous = getenv($name);
+        putenv($name . '=fixture-passkey-signing-secret');
+        try {
+            $prove();
+        } finally {
+            putenv($previous === false ? $name : $name . '=' . $previous);
+        }
+    }
+
+    /** Opens the profile in a signed-in tab, independently of the guest's session. */
+    private function openPasskeyProfile(): void
+    {
+        self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, 'profile@example.test');
+        self::seedSession(self::OTHER_TOKEN, self::USER_ID, self::CREATED_AT, null);
+        $this->registerConnection(self::OTHER_TAB, self::OTHER_TOKEN);
+    }
+
+    /**
+     * @param WebAuthnTestVectors $vectors Authenticator used for attestation and later assertion
+     * @return array{string, string} Replies for the options and confirmation requests
+     */
+    private function enrollPasskey(WebAuthnTestVectors $vectors): array
+    {
+        $this->openPasskeyProfile();
+        [$accepted, $signal] = $this->requestPasskeyOptions(HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS, acceptKey: self::OTHER_TAB);
+        $stored = $this->reply(
+            HilosSignalConstants::HILOS_PASSKEY_REGISTER_CONFIRM,
+            $this->attestPasskey($vectors, $signal->data->data),
+            acceptKey: self::OTHER_TAB,
+            requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+        );
+        $credential = Hilos::$db->passkeyCredentials->findByCredentialId(Base64Url::encode(self::PASSKEY_RAW_ID));
+        self::assertNotNull($credential);
+        self::assertSame(self::USER_ID, $credential->userId);
+
+        return [$accepted, $stored];
+    }
+
+    /**
+     * @param string $action Options action that starts the ceremony
+     * @param array<string, mixed> $data Request fields fixed by the test scenario
+     * @param string $acceptKey Connection requesting the options
+     * @return array{string, SignalDTO} Correlated reply and separately published options frame
+     */
+    private function requestPasskeyOptions(string $action, array $data = [], string $acceptKey = self::ACCEPT_KEY): array
+    {
+        $options = null;
+        $reply = $this->sessionReplyFrame(
+            $this->users,
+            $this->request($action, $data, $acceptKey),
+            null,
+            function () use ($acceptKey, &$options): array {
+                $frames = $this->carryFrames();
+                $signals = array_values(array_filter(
+                    $frames,
+                    static fn (SignalDTO $frame): bool => $frame->signalName->getName() === HilosSignalConstants::HILOS_PASSKEY_OPTIONS,
+                ));
+                self::assertCount(1, $signals);
+                $options = $signals[0];
+                self::assertInstanceOf(WebSocketSignalData::class, $options->data);
+                self::assertSame($acceptKey, $options->data->targetAcceptKey);
+                self::assertInstanceOf(PasskeyOptionsSignalData::class, $options->data->data);
+
+                return $frames;
+            },
+        );
+        self::assertInstanceOf(SignalDTO::class, $options);
+
+        return [$reply, $options];
+    }
+
+    /**
+     * @param WebAuthnTestVectors $vectors Test authenticator generating a real attestation
+     * @param PasskeyOptionsSignalData $options Options published by the server before confirmation
+     * @param string $rawId Credential ID of the authenticator used for this account
+     * @return array<string, mixed> Confirmation request from this ceremony
+     */
+    private function attestPasskey(
+        WebAuthnTestVectors $vectors,
+        PasskeyOptionsSignalData $options,
+        string $rawId = self::PASSKEY_RAW_ID,
+    ): array {
+        $authData = $vectors->authenticatorData(
+            WebAuthnTestVectors::FLAG_USER_PRESENT | WebAuthnTestVectors::FLAG_USER_VERIFIED
+                | WebAuthnTestVectors::FLAG_ATTESTED_CREDENTIAL_DATA,
+            0,
+            $vectors->attestedCredentialData($rawId, str_repeat("\0", 16)),
+        );
+
+        return [
+            ...self::PASSKEY_ATTESTATION,
+            'signedChallenge' => $options->signedChallenge,
+            'attestationObject' => Base64Url::encode($vectors->attestationObject($authData)),
+            'clientDataJson' => Base64Url::encode($vectors->clientDataJson($options->publicKeyOptions['challenge'], self::PASSKEY_ORIGIN)),
+        ];
+    }
+
+    /**
+     * @param WebAuthnTestVectors $vectors Authenticator holding the enrolled key
+     * @param PasskeyOptionsSignalData $options Options published for this browser
+     * @param PasskeyCredential $credential Stored key that answers the challenge
+     * @param int $signCount Use count reported by the authenticator
+     * @return array<string, string> Confirmation request from the authenticator
+     */
+    private function passkeyAssertion(
+        WebAuthnTestVectors $vectors,
+        PasskeyOptionsSignalData $options,
+        PasskeyCredential $credential,
+        int $signCount,
+    ): array {
+        $authData = $vectors->authenticatorData(
+            WebAuthnTestVectors::FLAG_USER_PRESENT | WebAuthnTestVectors::FLAG_USER_VERIFIED,
+            $signCount,
+        );
+        $clientData = $vectors->clientDataJson($options->publicKeyOptions['challenge'], self::PASSKEY_ORIGIN, ClientData::TYPE_GET);
+
+        return [
+            'signedChallenge' => $options->signedChallenge,
+            'credentialId' => $credential->credentialId,
+            'authenticatorData' => Base64Url::encode($authData),
+            'clientDataJson' => Base64Url::encode($clientData),
+            'signature' => Base64Url::encode($vectors->sign($authData, $clientData)),
+            'userHandle' => Base64Url::encode($credential->userHandle),
+        ];
+    }
+
+    /**
+     * @param array{acceptedRevisions: array<string, string>} $consent Revisions accepted in the browser
+     * @param array{themePick: string} $theme Theme picked in the browser
+     * @return array{string, string} Correlated options and confirmation replies
+     */
+    private function registerPasskeyWithoutAddress(array $consent, array $theme): array
+    {
+        self::seedSession(self::OTHER_TOKEN, null, self::CREATED_AT, null);
+        $this->registerConnection(self::OTHER_TAB, self::OTHER_TOKEN);
+
+        $previousSettings = Hilos::$setting;
+        $previousPolicy = AuthMethodTestSettings::$passkeyAllowsUnproven;
+        AuthMethodTestSettings::$passkeyAllowsUnproven = true;
+        Hilos::$setting = new AuthMethodTestSettings();
+        try {
+            [$accepted, $signal] = $this->requestPasskeyOptions(
+                HilosSignalConstants::HILOS_REGISTRATION_PASSKEY_OPTIONS,
+                $consent,
+                self::OTHER_TAB,
+            );
+            $registered = $this->reply(
+                HilosSignalConstants::HILOS_COMPLETE_REGISTRATION_PASSKEY,
+                [
+                    ...$consent,
+                    ...$this->attestPasskey(new WebAuthnTestVectors(), $signal->data->data, 'addressless-passkey'),
+                    ...$theme,
+                ],
+                acceptKey: self::OTHER_TAB,
+                requestId: self::PASSKEY_CONFIRM_REQUEST_ID,
+            );
+
+            return [$accepted, $registered];
+        } finally {
+            Hilos::$setting = $previousSettings;
+            AuthMethodTestSettings::$passkeyAllowsUnproven = $previousPolicy;
+        }
+    }
+
     /**
      * @param WireContract $contract Shared browser and server cases
      * @param string $action Action declared by the users library
      * @param array<string, mixed> $data Request fields fixed by the test scenario
      * @param class-string<ActionPayloadDTO> $payloadClass Registered action DTO
      * @param array<string, string> $replies Frames written by the dispatcher or session holder
+     * @param string $requestId Correlation ID used by the browser for the action
+     * @param ?array<string, mixed> $normalizedData Expected DTO fields if it normalizes the wire data
      */
-    private function proveAction(WireContract $contract, string $action, array $data, string $payloadClass, array $replies): void
-    {
+    private function proveAction(
+        WireContract $contract,
+        string $action,
+        array $data,
+        string $payloadClass,
+        array $replies,
+        string $requestId = self::REQUEST_ID,
+        ?array $normalizedData = null,
+    ): void {
         $proofs = [
             'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
                 $case,
                 $this->users,
-                $this->request($action, $data),
+                $this->request($action, $data, requestId: $requestId),
                 $payloadClass,
+                $normalizedData,
             ),
         ];
         foreach ($replies as $name => $reply) {
@@ -744,9 +1325,44 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         self::assertNotNull($session);
         ExecutionContext::run(
             new ExecutionFrame(agentId: $this->recipient->getId()),
-            static fn () => Hilos::$rt->connections->actions->register($acceptKey, null, $token, (int)$session->id),
+            static fn () => Hilos::$rt->connections->actions->register($acceptKey, $session->userId, $token, (int)$session->id),
         );
         $this->carryFrames();
+    }
+
+    /** @return OAuthService Configured provider and real signers for the current browser session */
+    private function installOAuthProvider(): OAuthService
+    {
+        $provider = $this->createStub(OAuthProviderInterface::class);
+        $provider->method('getKey')->willReturn(self::OAUTH_PROVIDER);
+        $provider->method('buildAuthorizeUrl')->willReturn(self::OAUTH_AUTHORIZE_URL);
+        $service = new OAuthService(
+            new OAuthProviderRegistry([$provider]),
+            new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET),
+            self::CODE_TTL,
+            new OAuthLinkTokenSigner(self::OAUTH_FIXTURE_SECRET),
+            self::CODE_TTL,
+            new OAuthAccountTokenSigner(self::OAUTH_FIXTURE_SECRET),
+            self::CODE_TTL,
+        );
+        $this->users->providerService = $service;
+
+        return $service;
+    }
+
+    /**
+     * @param list<SignalDTO> $frames Published frames of an OAuth action
+     * @param string $name Signal addressed to the browser
+     * @return string Serialized signal as the daemon would write it
+     */
+    private function oauthBrowserFrame(array $frames, string $name): string
+    {
+        $matches = array_values(array_filter($frames, static fn (SignalDTO $signal): bool => $signal->signalName->getName() === $name));
+        self::assertCount(1, $matches);
+        self::assertInstanceOf(WebSocketSignalData::class, $matches[0]->data);
+        self::assertSame(self::ACCEPT_KEY, $matches[0]->data->targetAcceptKey);
+
+        return WireContractServer::frame($matches[0]);
     }
 
     /**
@@ -990,6 +1606,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
      * @param ?int $expectedLetters Verification mail jobs expected at the transport queue
      * @param string $template Template used for the verification letter
      * @param string $acceptKey Connection submitting the request
+     * @param string $requestId Correlation ID used by the browser for the action
      * @return string The correlated reply written by the dispatcher or session-state recipient
      */
     private function reply(
@@ -998,6 +1615,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         ?int $expectedLetters = null,
         string $template = MailTemplateCatalogConstants::AUTH_REGISTER_CONFIRM,
         string $acceptKey = self::ACCEPT_KEY,
+        string $requestId = self::REQUEST_ID,
     ): string {
         $this->carryFrames();
         $previousMail = Hilos::$mail;
@@ -1007,7 +1625,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         try {
             return $this->sessionReplyFrame(
                 $this->users,
-                $this->request($action, $data, $acceptKey),
+                $this->request($action, $data, $acceptKey, $requestId),
                 null,
                 function () use ($data, $expectedLetters, $template): array {
                     $frames = $this->carryFrames();
@@ -1153,11 +1771,16 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
      * @param string $action Action declared by the users library
      * @param array<string, mixed> $data Request fields fixed by the test scenario
      * @param string $acceptKey Connection submitting the request
+     * @param string $requestId Correlation ID used by the browser for the action
      * @return WebSocketActionSignalDTO Request as delivered to the owner
      */
-    private function request(string $action, array $data, string $acceptKey = self::ACCEPT_KEY): WebSocketActionSignalDTO
-    {
-        return new WebSocketActionSignalDTO($acceptKey, $action, $data, self::REQUEST_ID);
+    private function request(
+        string $action,
+        array $data,
+        string $acceptKey = self::ACCEPT_KEY,
+        string $requestId = self::REQUEST_ID,
+    ): WebSocketActionSignalDTO {
+        return new WebSocketActionSignalDTO($acceptKey, $action, $data, $requestId);
     }
 
     /** @return list<SignalDTO> Actual signals in delivery order, including the browser answer */
@@ -1183,9 +1806,18 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
             } elseif (in_array($name, [HilosSignalConstants::HILOS_AUTH_CODE_SEND, HilosSignalConstants::HILOS_AUTH_CODE_MINTED], true)) {
                 $this->deliver($queued, $this->codes, null);
                 $this->codes->onTick();
-            } elseif (in_array($name, [HilosSignalConstants::HILOS_AUTH_CODE_MINT, HilosSignalConstants::HILOS_USER_PASSWORD_RESET_DONE], true)) {
+            } elseif (in_array($name, [
+                HilosSignalConstants::HILOS_AUTH_CODE_MINT,
+                HilosSignalConstants::HILOS_USER_PASSWORD_RESET_DONE,
+                HilosSignalConstants::HILOS_USER_IDENTITY_ADD_DONE,
+                HilosSignalConstants::HILOS_USER_PASSKEY_USE_DONE,
+            ], true)) {
                 $this->deliver($queued, $this->users, null);
-            } elseif ($name === HilosSignalConstants::HILOS_USER_PASSWORD_RESET) {
+            } elseif (in_array($name, [
+                HilosSignalConstants::HILOS_USER_PASSWORD_RESET,
+                HilosSignalConstants::HILOS_USER_IDENTITY_ADD,
+                HilosSignalConstants::HILOS_USER_PASSKEY_USE,
+            ], true)) {
                 $person = $this->personAgent(self::USER_ID);
                 $this->deliver($queued, $person, $person->getId());
             } elseif ($name === HilosSignalConstants::HILOS_SESSION_STATE) {
@@ -1235,7 +1867,7 @@ abstract class AuthActionWireProject extends Hilos
 {
     public const array AGENTS = [
         AuthCodeAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => AuthCodeAgent::class],
-        UsersLibraryAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => UsersLibraryAgent::class],
+        AuthActionWireUsers::AGENT_TYPE => [AgentRegistryKey::WORKER => AuthActionWireUsers::class],
         SessionsLibraryAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => SessionsLibraryAgent::class],
         OnlineTestingAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => OnlineTestingAgent::class],
         IntegrationUserAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => IntegrationUserAgent::class, AgentRegistryKey::INDEXED => true],
@@ -1246,11 +1878,35 @@ abstract class AuthActionWireProject extends Hilos
     protected const array FEATURES = [HilosFeature::AUTH, HilosFeature::HILOS_USERS];
 }
 
+/** Keeps the real users library and supplies the fixture's external OAuth provider. */
+final class AuthActionWireUsers extends AbstractUsersLibraryAgent
+{
+    public ?OAuthService $providerService = null;
+
+    protected function buildOAuthService(): ?OAuthService
+    {
+        return $this->providerService;
+    }
+}
+
 /** Registers through the same users library with published terms of service. */
 abstract class AuthActionWirePublishedProject extends AuthActionWireProject
 {
     protected const string AUTH_METHOD_DIRECTORY = AuthActionWireRegistrationMethods::class;
     protected const ?string LEGAL_CATALOG = AuthActionWireLegalCatalog::class;
+    protected const string OAUTH_PROVIDER_DIRECTORY = AuthActionWireOAuthProviders::class;
+}
+
+/** Names the provider whose pending sign-in the test browser can resume. */
+final class AuthActionWireOAuthProviders extends OAuthProviderDirectory
+{
+    /** @return array<string, OAuthProviderDescriptor> Provider declared by the test project */
+    protected static function providers(): array
+    {
+        return array_replace(parent::providers(), [
+            OAuthProviderPreset::GITHUB->value => OAuthProviderDescriptor::fromPreset(OAuthProviderPreset::GITHUB, 'GitHub'),
+        ]);
+    }
 }
 
 /** Installs the standard SMS channel for the phone-code order. */

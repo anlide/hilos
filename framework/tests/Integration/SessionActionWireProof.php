@@ -41,16 +41,26 @@ trait SessionActionWireProof
      * @param AbstractAgent $owner The registered library
      * @param WebSocketActionSignalDTO $request Independently prepared request
      * @param class-string<ActionPayloadDTO> $payloadClass Expected DTO of the agent action
+     * @param ?array<string, mixed> $normalizedData Expected DTO fields if it normalizes the wire data
      */
     protected function assertSessionWireRequest(
         WireContractCase $case,
         AbstractAgent $owner,
         WebSocketActionSignalDTO $request,
         string $payloadClass,
+        ?array $normalizedData = null,
     ): void {
         self::assertInstanceOf(stdClass::class, json_decode($case->json(), flags: JSON_THROW_ON_ERROR)->data);
-        $this->assertWireRequest($case, $owner, $request->acceptKey, $request->action, $payloadClass, $request->requestId, $request->data);
-        self::assertSame($request->data, $case->frame[SignalPayloadConstants::FIELD_DATA]);
+        $this->assertWireRequest(
+            $case,
+            $owner,
+            $request->acceptKey,
+            $request->action,
+            $payloadClass,
+            $request->requestId,
+            $request->data,
+            $normalizedData,
+        );
     }
 
     /**
@@ -60,7 +70,8 @@ trait SessionActionWireProof
      * @param string $action Action name accepted on that connection
      * @param class-string<ActionPayloadDTO> $payloadClass Expected DTO of the agent action
      * @param ?string $requestId Expected correlation ID, or null for a notification
-     * @param array<string, mixed> $expectedData Data the registered DTO must read
+     * @param array<string, mixed> $expectedData Independent fields expected on the wire
+     * @param ?array<string, mixed> $normalizedData Expected DTO fields if it normalizes the wire data
      */
     private function assertWireRequest(
         WireContractCase $case,
@@ -70,6 +81,7 @@ trait SessionActionWireProof
         string $payloadClass,
         ?string $requestId,
         array $expectedData,
+        ?array $normalizedData = null,
     ): void {
         if ($requestId === null) {
             self::assertArrayNotHasKey(SignalPayloadConstants::FIELD_REQUEST_ID, $case->frame);
@@ -101,8 +113,8 @@ trait SessionActionWireProof
 
         $payload = Hilos::$sr->createAgentActionPayloadDTO($action, $signal->data->data, $destinations[0]->agentType);
         self::assertInstanceOf($payloadClass, $payload);
-        self::assertSame($case->frame[SignalPayloadConstants::FIELD_DATA], $payload->toArray());
-        self::assertSame($expectedData, $payload->toArray());
+        self::assertSame($normalizedData ?? $expectedData, $payload->toArray());
+        self::assertSame($expectedData, $signal->data->data);
     }
 
     /**

@@ -1,0 +1,49 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_registration_passkey_options",
+        "data": { "identifier": "ada@example.test" },
+        "requestId": "1"
+      }
+    },
+    "request-without-address": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_registration_passkey_options",
+        "data": { "acceptedRevisions": { "terms": "current-terms" } },
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_registration_passkey_options", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "reservation-expired": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_registration_passkey_options",
+          "requestId": "1",
+          "reply": {
+            "ok": false,
+            "next": { "step": "identifier", "intent": "register" },
+            "code": "reservation_expired",
+            "message": "That registration expired, please start again"
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    }
+  }
+}

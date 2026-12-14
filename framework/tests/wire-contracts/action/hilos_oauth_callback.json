@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_oauth_callback",
+        "data": {
+          "provider": "oauth:github",
+          "code": "code-1",
+          "state": "state-1",
+          "tripKey": "fedcba9876543210fedcba9876543210"
+        },
+        "requestId": "1"
+      },
+      "any": { "/data/tripKey": "id" }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_oauth_callback", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "unverified-return": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_oauth_callback",
+          "requestId": "1",
+          "reason": "OAuth verification failed"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

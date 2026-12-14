@@ -13,7 +13,9 @@ use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\AuthSessionGrantSignalData;
 use Hilos\Auth\OAuth\DTO\OAuthResultSignalData;
+use Hilos\Auth\OAuth\DTO\OAuthTripEndedSignalData;
 use Hilos\Auth\OAuth\DTO\OAuthTripOpenedSignalData;
+use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Auth\Session\DTO\OAuthResumeActionDTO;
 use Hilos\Auth\Session\DTO\OAuthResumeReplyDTO;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
@@ -40,6 +42,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosOAuthTrip as ViewHilosOAuthTrip;
 use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -184,6 +187,57 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
                 'no-session' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $missing)),
             ]);
         });
+    }
+
+    public function testOAuthResultWireContract(): void
+    {
+        $agent = new OAuthTripSignInTestAgent();
+        $proveResult = function (
+            string $reason,
+            ?string $email = null,
+            ?string $linkToken = null,
+            ?string $accountToken = null,
+        ) use ($agent): callable {
+            return function (WireContractCase $case) use ($agent, $reason, $email, $linkToken, $accountToken): void {
+                $tripKey = substr(hash('sha256', $case->name), 0, strlen(self::TRIP_KEY));
+                $this->openTrip($agent, self::LIVE_ACCEPT_KEY, $tripKey);
+                $this->endTrip($agent, self::LIVE_ACCEPT_KEY, $reason, $email, $linkToken, $accountToken, $tripKey);
+                $this->assertOAuthResultFrame($case, self::LIVE_ACCEPT_KEY);
+            };
+        };
+        WireContract::read('frame/hilos_oauth_result.json')->prove([
+            'login-failed' => $proveResult(OAuthResultSignalData::REASON_LOGIN_FAILED),
+            'reauth-required' => $proveResult(
+                OAuthResultSignalData::REASON_REAUTH_REQUIRED,
+                'ada@example.test',
+                'fixture-link-token',
+            ),
+            'consent-with-email' => $proveResult(
+                OAuthResultSignalData::REASON_CONSENT_REQUIRED,
+                'ada@example.test',
+                accountToken: 'fixture-account-token',
+            ),
+            'consent-without-email' => $proveResult(OAuthResultSignalData::REASON_CONSENT_REQUIRED, accountToken: 'fixture-account-token'),
+            'linked' => $proveResult(OAuthResultSignalData::REASON_LINK_OK),
+            'link-duplicate' => $proveResult(OAuthResultSignalData::REASON_LINK_DUPLICATE),
+            'link-failed' => $proveResult(OAuthResultSignalData::REASON_LINK_FAILED),
+            'second-factor' => $proveResult(OAuthResultSignalData::REASON_SECOND_FACTOR),
+            'account-blocked' => $proveResult(OAuthResultSignalData::REASON_ACCOUNT_BLOCKED),
+            'account-erasing' => $proveResult(OAuthResultSignalData::REASON_ACCOUNT_ERASING),
+            'account-merging' => $proveResult(OAuthResultSignalData::REASON_ACCOUNT_MERGING),
+            'missing-trip' => function (WireContractCase $case) use ($agent): void {
+                $this->endTrip($agent, self::LIVE_ACCEPT_KEY, OAuthResultSignalData::REASON_LOGIN_FAILED);
+                $this->assertOAuthResultFrame($case, self::LIVE_ACCEPT_KEY);
+            },
+            'unavailable-sign-in-on-resume' => function (WireContractCase $case) use ($agent): void {
+                $this->openTrip($agent, self::DROPPED_ACCEPT_KEY);
+                $trip = $this->trip();
+                self::assertNotNull($trip);
+                $trip->actions->end(StateHilosOAuthTrip::ENDING_SIGNED_IN);
+                self::assertTrue($this->resume($agent, self::RETURNING_ACCEPT_KEY)->known);
+                $this->assertOAuthResultFrame($case, self::RETURNING_ACCEPT_KEY);
+            },
+        ]);
     }
 
     /**
@@ -390,20 +444,72 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
     /**
      * @param OAuthTripSignInTestAgent $agent Holder under test
      * @param string $acceptKey Connection the callback came from
+     * @param string $tripKey Key of the browser's exchange
      */
-    private function openTrip(OAuthTripSignInTestAgent $agent, string $acceptKey): void
+    private function openTrip(OAuthTripSignInTestAgent $agent, string $acceptKey, string $tripKey = self::TRIP_KEY): void
     {
         $agent->onSignalAgent(
             new AgentSignalData(data: new OAuthTripOpenedSignalData(
-                StateHilosOAuthTrip::hashKey(self::TRIP_KEY),
+                StateHilosOAuthTrip::hashKey($tripKey),
                 ProtectedModeRuntime::hashSessionToken(self::SESSION_TOKEN),
                 $acceptKey,
                 OAuthPendingLogin::MODE_LOGIN,
-                'oauth:github',
+                OAuthProviderPreset::GITHUB->value,
             )),
             'test',
             HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED,
         );
+    }
+
+    /**
+     * @param OAuthTripSignInTestAgent $agent Session holder that publishes the result
+     * @param string $acceptKey Connection that started the trip
+     * @param string $reason Result received from the exchange
+     * @param ?string $email Address returned by the provider
+     * @param ?string $linkToken Proof issued when the address needs re-authentication
+     * @param ?string $accountToken Proof issued for first sign-in consent
+     * @param string $tripKey Key of the browser's exchange
+     */
+    private function endTrip(
+        OAuthTripSignInTestAgent $agent,
+        string $acceptKey,
+        string $reason,
+        ?string $email = null,
+        ?string $linkToken = null,
+        ?string $accountToken = null,
+        string $tripKey = self::TRIP_KEY,
+    ): void {
+        $agent->onSignalAgent(
+            new AgentSignalData(data: new OAuthTripEndedSignalData(
+                StateHilosOAuthTrip::hashKey($tripKey),
+                $acceptKey,
+                OAuthProviderPreset::GITHUB->value,
+                $reason,
+                $email,
+                $linkToken,
+                $accountToken,
+            )),
+            'test',
+            HilosSignalConstants::HILOS_OAUTH_TRIP_ENDED,
+        );
+    }
+
+    /**
+     * @param WireContractCase $case Result expected on the wire
+     * @param string $acceptKey Tab owed the result by the holder
+     */
+    private function assertOAuthResultFrame(WireContractCase $case, string $acceptKey): void
+    {
+        $frames = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === HilosSignalConstants::HILOS_OAUTH_RESULT) {
+                $frames[] = $signal;
+            }
+        }
+        self::assertCount(1, $frames);
+        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+        self::assertSame($acceptKey, $frames[0]->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($frames[0]));
     }
 
     /**

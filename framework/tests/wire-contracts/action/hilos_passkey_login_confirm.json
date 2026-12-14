@@ -1,0 +1,61 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_passkey_login_confirm",
+        "data": {
+          "signedChallenge": "fixture-signed-challenge",
+          "credentialId": "BwgJ",
+          "authenticatorData": "CgsM",
+          "clientDataJson": "BAUG",
+          "signature": "DQ4P",
+          "userHandle": "EBES"
+        },
+        "requestId": "2"
+      }
+    },
+    "signed-in": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_passkey_login_confirm", "requestId": "2" },
+        "outcome": "success",
+        "requestId": "2"
+      }
+    },
+    "second-factor": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_passkey_login_confirm",
+          "requestId": "2",
+          "reply": {
+            "ok": true,
+            "next": { "step": "second_factor", "intent": "login" },
+            "expiresAt": 1788255000000,
+            "secondFactor": { "trustDeviceDays": 30, "resetEffectiveAt": null }
+          }
+        },
+        "outcome": "success",
+        "requestId": "2"
+      },
+      "any": { "/data/reply/expiresAt": "time" }
+    },
+    "unknown-credential": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_passkey_login_confirm",
+          "requestId": "2",
+          "reason": "Passkey sign-in could not be completed"
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    }
+  }
+}

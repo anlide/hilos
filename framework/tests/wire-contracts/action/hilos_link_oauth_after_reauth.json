@@ -1,0 +1,35 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_link_oauth_after_reauth",
+        "data": { "token": "fixture-link-token" },
+        "requestId": "1"
+      }
+    },
+    "linked": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_link_oauth_after_reauth", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "invalid-link": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_link_oauth_after_reauth",
+          "requestId": "1",
+          "reason": "This account link is invalid or has expired"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}
