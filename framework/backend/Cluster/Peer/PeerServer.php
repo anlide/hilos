@@ -1083,6 +1083,12 @@ final class PeerServer extends AbstractTlsServer implements
         return $this->localStart;
     }
 
+    /** @return int Resend window applied to sessions created by this server */
+    public function sessionResendWindowBytes(): int
+    {
+        return $this->sessionResendWindowBytes;
+    }
+
     /**
      * Reads the term when forming a hello or welcome.
      *

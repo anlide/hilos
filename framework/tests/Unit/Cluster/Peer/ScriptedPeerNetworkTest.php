@@ -9,9 +9,12 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeLimits;
+use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
@@ -21,21 +24,31 @@ use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use RuntimeException;
 use Throwable;
 
 /** Exercise real peer servers through the same network controls that a fault scenario uses. */
 final class ScriptedPeerNetworkTest extends TestCase
 {
+    private const int BYTES_PER_MIB = 1024 * 1024;
+
     private ScriptedPeerNetwork $network;
     /** @var array<string, list<Throwable>> Failures each node contained and reported, in order */
     private array $reported = [];
 
+    /** Start both nodes under the catalog handshake limits. */
     protected function setUp(): void
     {
-        $this->network = new ScriptedPeerNetwork();
+        $this->network = new ScriptedPeerNetwork(catalogDefaults: [
+            EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES,
+            EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES,
+            EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES,
+        ]);
         $this->network->addNode('a');
         $this->network->addNode('b');
     }
@@ -51,6 +64,9 @@ final class ScriptedPeerNetworkTest extends TestCase
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
 
+        $defaults = new PeerHandshakeLimits(64 * self::BYTES_PER_MIB, 8 * self::BYTES_PER_MIB, 1024 * self::BYTES_PER_MIB);
+        self::assertEquals($defaults, PeerHelloDTO::fromJson($pipe->deliveredFrames('a')[0])->limits);
+        self::assertEquals($defaults, PeerWelcomeDTO::fromJson($pipe->deliveredFrames('b')[0])->limits);
         self::assertSame(['b'], $this->neighbors('a'));
         self::assertSame(['a'], $this->neighbors('b'));
         self::assertSame(['b'], $this->network->membership('a')->joined);
@@ -67,6 +83,90 @@ final class ScriptedPeerNetworkTest extends TestCase
             ['p1 a>b peer_ping', 'p1 cut', 'p1 b>a peer_pong', 'a closed p1', 'b closed p1'],
             array_slice($this->network->journal(), count($events)),
         );
+    }
+
+    /**
+     * @param string $dialer Node initiating this attempt
+     * @param string $acceptor Node answering this attempt
+     */
+    #[TestWith(['a', 'b'], 'the sender whose limits exceed the ceiling dials')]
+    #[TestWith(['b', 'a'], 'the receiver whose ceiling is too low dials')]
+    public function testOneIncompatibleDirectionRefusesTheLinkAtBothNodes(string $dialer, string $acceptor): void
+    {
+        $logs = [];
+        try {
+            foreach (['a', 'b'] as $id) {
+                $file = tempnam(sys_get_temp_dir(), 'hilos-peer-limits-');
+                self::assertIsString($file);
+                $logs[$id] = $file;
+            }
+            $this->configureHandshakeNodes(96, $logs['a'], $logs['b']);
+            foreach (['a', 'b'] as $id) {
+                self::assertSame([], $this->neighbors($id));
+                self::assertSame([], $this->network->membership($id)->joined);
+            }
+
+            $pipe = $this->network->link($dialer, $acceptor);
+            $this->network->run();
+
+            self::assertCount(1, $pipe->deliveredFrames($dialer));
+            self::assertCount(1, $pipe->deliveredFrames($acceptor));
+            self::assertFalse(PeerWelcomeDTO::fromJson($pipe->deliveredFrames($acceptor)[0])->keepNew);
+            self::assertTrue($pipe->isCut());
+
+            foreach ([$dialer => $acceptor, $acceptor => $dialer] as $id => $peer) {
+                self::assertSame([], $this->neighbors($id));
+                self::assertSame([], $this->network->membership($id)->joined);
+                self::assertSame([], $this->network->membership($id)->left);
+                self::assertNull($this->network->server($id)->sessionClaimFor($peer));
+                self::assertSame([], $this->network->server($id)->getClients());
+                $lines = file($logs[$id], FILE_IGNORE_NEW_LINES);
+                self::assertIsArray($lines);
+                $refusals = array_values(array_filter($lines, static fn (string $line): bool => str_contains($line, 'Incompatible peer limits')));
+                self::assertCount(1, $refusals, "Refusal log for node {$id}");
+                $event = $id === $acceptor ? 'refused' : 'dropped';
+                self::assertStringEndsWith(
+                    "Peer link {$event}: Incompatible peer limits at node {$id}: a -> b: "
+                    . 'CLUSTER_SESSION_RESEND_WINDOW_BYTES=134217728 + CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES=8388608 '
+                    . 'exceeds SOCKET_JSON_FRAME_MAX_BYTES=100663296 bytes; raise SOCKET_JSON_FRAME_MAX_BYTES on b to at least 142606336 bytes',
+                    $refusals[0],
+                );
+            }
+        } finally {
+            try {
+                $this->network->close();
+            } finally {
+                foreach ($logs as $file) {
+                    unlink($file);
+                }
+            }
+        }
+    }
+
+    /** A receiver may set its ceiling to exactly the sender's resend window plus write buffer. */
+    public function testDifferentLimitsJoinWhenOneDirectionExactlyFits(): void
+    {
+        $this->configureHandshakeNodes(136);
+        $this->network->restart('a');
+        $this->network->restart('b');
+
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+
+        self::assertEquals(
+            new PeerHandshakeLimits(128 * self::BYTES_PER_MIB, 8 * self::BYTES_PER_MIB, 160 * self::BYTES_PER_MIB),
+            PeerHelloDTO::fromJson($pipe->deliveredFrames('a')[0])->limits,
+        );
+        $welcome = PeerWelcomeDTO::fromJson($pipe->deliveredFrames('b')[0]);
+        self::assertEquals(
+            new PeerHandshakeLimits(64 * self::BYTES_PER_MIB, 8 * self::BYTES_PER_MIB, 136 * self::BYTES_PER_MIB),
+            $welcome->limits,
+        );
+        self::assertTrue($welcome->keepNew);
+        self::assertSame(['b'], $this->neighbors('a'));
+        self::assertSame(['a'], $this->neighbors('b'));
+        self::assertSame(['b'], $this->network->membership('a')->joined);
+        self::assertSame(['a'], $this->network->membership('b')->joined);
     }
 
     /** A quiet parser portion can still have a ping behind it and an incomplete one after that. */
@@ -394,7 +494,7 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertSame($scenario(), $scenario());
     }
 
-    /** Nested turns, including a throwing turn, restore their caller's facade and process environment. */
+    /** Nested turns restore the caller's facade and log, and closing restores the process settings. */
     public function testWithinAndCloseRestoreTheCallingEnvironment(): void
     {
         Hilos::$cluster = new ClusterContext();
@@ -406,42 +506,122 @@ final class ScriptedPeerNetworkTest extends TestCase
         $previousId = getenv('CLUSTER_NODE_ID');
         $router = new SignalRouter();
         $rt = $this->createStub(RtContext::class);
-        $network = new ScriptedPeerNetwork();
+        $writeBuffer = EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name;
+        $previousWriteBuffer = getenv($writeBuffer);
+        putenv($writeBuffer . '=4194304');
+        $previousLogFile = new ReflectionProperty(Logger::class, 'logFile')->getValue();
+        $logs = [];
+        $network = new ScriptedPeerNetwork(catalogDefaults: [EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]);
         try {
-            $network->addNode('a');
+            foreach (['node', 'shared'] as $name) {
+                $file = tempnam(sys_get_temp_dir(), 'hilos-peer-within-');
+                self::assertIsString($file);
+                $logs[$name] = $file;
+            }
+            self::assertFalse(getenv($writeBuffer));
+            $network->addNode('a', logFile: $logs['node']);
             $network->addNode('b', NodeRole::Slave, ['render'], $router, $rt);
             self::assertSame($previousId, getenv('CLUSTER_NODE_ID'));
-            $network->within('a', static function () use ($network, $router, $rt): void {
-                $a = Hilos::$cluster;
-                try {
-                    $network->within('b', static function () use ($a, $router, $rt): void {
-                        self::assertInstanceOf(ClusterContext::class, Hilos::$cluster);
-                        self::assertNotSame($a, Hilos::$cluster);
-                        $id = Hilos::$cluster->identity();
-                        self::assertSame('b', $id->nodeId);
-                        self::assertSame('Node b', $id->name);
-                        self::assertSame(NodeRole::Slave, $id->role);
-                        self::assertSame(['render'], $id->capabilities);
-                        self::assertNull($id->address);
-                        self::assertSame($router, Hilos::$sr);
-                        self::assertSame($rt, Hilos::$rt);
-                        throw new RuntimeException('end of turn');
-                    });
-                    self::fail('The node swallowed the exception');
-                } catch (RuntimeException $e) {
-                    self::assertSame('end of turn', $e->getMessage());
-                }
-                self::assertSame($a, Hilos::$cluster);
-                self::assertNull(Hilos::$sr);
-                self::assertNull(Hilos::$rt);
+
+            Logger::resetLogFile();
+            $this->expectOutputRegex('/Warning from node b without a shared log/');
+            $network->within('a', static function () use ($network): void {
+                $network->within('b', static fn () => Logger::warning('Warning from node b without a shared log'));
             });
-        } finally {
+
+            Logger::setLogFile($logs['shared']);
+            try {
+                $network->within('a', static function () use ($network, $router, $rt): void {
+                    $a = Hilos::$cluster;
+                    try {
+                        $network->within('b', static function () use ($network, $a, $router, $rt): void {
+                            self::assertInstanceOf(ClusterContext::class, Hilos::$cluster);
+                            self::assertNotSame($a, Hilos::$cluster);
+                            $id = Hilos::$cluster->identity();
+                            self::assertSame('b', $id->nodeId);
+                            self::assertSame('Node b', $id->name);
+                            self::assertSame(NodeRole::Slave, $id->role);
+                            self::assertSame(['render'], $id->capabilities);
+                            self::assertNull($id->address);
+                            self::assertSame($router, Hilos::$sr);
+                            self::assertSame($rt, Hilos::$rt);
+                            $network->within('a', static fn () => Logger::warning('Warning from node a during reentry'));
+                            Logger::warning('Warning from node b before throwing');
+                            throw new RuntimeException('end of turn');
+                        });
+                    } finally {
+                        self::assertSame($a, Hilos::$cluster);
+                        self::assertNull(Hilos::$sr);
+                        self::assertNull(Hilos::$rt);
+                        Logger::warning('Warning from node a after the nested turn');
+                    }
+                });
+                self::fail('The node swallowed the exception');
+            } catch (RuntimeException $e) {
+                self::assertSame('end of turn', $e->getMessage());
+            }
+            Logger::warning('Warning outside node turns');
+            $network->within('b', static fn () => Logger::warning('Warning from node b during a direct turn'));
+            $network->restart('a');
+            $network->within('a', static fn () => Logger::warning('Warning from node a after restart'));
             $network->close();
+            self::assertSame('4194304', getenv($writeBuffer));
+
+            $nodeLog = file_get_contents($logs['node']);
+            $sharedLog = file_get_contents($logs['shared']);
+            self::assertIsString($nodeLog);
+            self::assertIsString($sharedLog);
+            self::assertStringContainsString('Warning from node b before throwing', $sharedLog);
+            self::assertStringContainsString('Warning from node b during a direct turn', $sharedLog);
+            self::assertStringContainsString('Warning outside node turns', $sharedLog);
+            self::assertStringNotContainsString('Warning from node a', $sharedLog);
+            self::assertStringContainsString('Warning from node a during reentry', $nodeLog);
+            self::assertStringContainsString('Warning from node a after the nested turn', $nodeLog);
+            self::assertStringContainsString('Warning from node a after restart', $nodeLog);
+            self::assertStringNotContainsString('Warning from node b', $nodeLog);
+            self::assertStringNotContainsString('Warning outside node turns', $nodeLog);
+        } finally {
+            try {
+                $network->close();
+            } finally {
+                putenv($previousWriteBuffer === false ? $writeBuffer : $writeBuffer . '=' . $previousWriteBuffer);
+                if ($previousLogFile === null) {
+                    Logger::resetLogFile();
+                } else {
+                    Logger::setLogFile($previousLogFile);
+                }
+                foreach ($logs as $file) {
+                    unlink($file);
+                }
+            }
         }
 
         self::assertSame($outer, [Hilos::$env, Hilos::$cluster, Hilos::$sr, Hilos::$rt]);
         self::assertSame($previousBuffer, getenv('SOCKET_READ_BUFFER_SIZE'));
         self::assertSame($previousId, getenv('CLUSTER_NODE_ID'));
+    }
+
+    /**
+     * @param int $bFrameMiB Node b's receive ceiling in MiB
+     * @param ?string $aLog Node a's log file
+     * @param ?string $bLog Node b's log file
+     */
+    private function configureHandshakeNodes(int $bFrameMiB, ?string $aLog = null, ?string $bLog = null): void
+    {
+        $this->network->close();
+        $this->network = new ScriptedPeerNetwork();
+        $this->network->addNode('a', startupSettings: [
+            EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name => (string)(128 * self::BYTES_PER_MIB),
+            EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name => (string)(8 * self::BYTES_PER_MIB),
+            EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name => (string)(160 * self::BYTES_PER_MIB),
+            EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name => (string)(128 * self::BYTES_PER_MIB),
+        ], logFile: $aLog);
+        $this->network->addNode('b', startupSettings: [
+            EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name => (string)(64 * self::BYTES_PER_MIB),
+            EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name => (string)(8 * self::BYTES_PER_MIB),
+            EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name => (string)($bFrameMiB * self::BYTES_PER_MIB),
+            EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name => (string)(64 * self::BYTES_PER_MIB),
+        ], logFile: $bLog);
     }
 
     /**

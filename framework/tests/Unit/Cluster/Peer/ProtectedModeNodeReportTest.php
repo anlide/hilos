@@ -1134,6 +1134,7 @@ final class ProtectedModeNodeReportTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             $start,
+            PeerTestLimits::onWire(),
             null,
             session: $session,
         );

@@ -178,6 +178,7 @@ final class PeerAnnounceEchoTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         )->toJson() . "\n");

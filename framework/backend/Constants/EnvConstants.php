@@ -207,9 +207,10 @@ enum EnvConstants
     /**
      * @var string Maximum unread JSON frame buffer in bytes for one socket. Per-node setting.
      * Startup requires at least 4194304 bytes (one agent signal), and in cluster mode at least
-     * CLUSTER_SESSION_RESEND_WINDOW_BYTES + CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES. Operators must
-     * also keep it at or above the largest CLUSTER_SESSION_RESEND_WINDOW_BYTES among the node's
-     * peers; nodes do not check that cross-node floor for one another. Default 1073741824.
+     * CLUSTER_SESSION_RESEND_WINDOW_BYTES + CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES for this node.
+     * Each peer handshake checks both directions: a sender's session window plus write buffer
+     * must fit within the receiver's JSON frame maximum before either node registers the link.
+     * Default 1073741824.
      */
     case SOCKET_JSON_FRAME_MAX_BYTES;
 

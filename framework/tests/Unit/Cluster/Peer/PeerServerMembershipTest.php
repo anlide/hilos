@@ -1121,6 +1121,7 @@ final class PeerServerMembershipTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             null,
             session: $claim ?? $this->peerSession->claimFor($server, $nodeId),
         ), ...$following);
@@ -1169,6 +1170,7 @@ final class PeerServerMembershipTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             $keepNew,
             PeerAddress::fromString('10.0.0.2:8095'),
             session: $this->peerSession->claimFor($server, $nodeId) ?? PeerTestSession::fresh(),

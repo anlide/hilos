@@ -955,6 +955,7 @@ final class PeerServerRtHandOverTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             null,
         );
         socket_write($far, $hello->toJson() . "\n");

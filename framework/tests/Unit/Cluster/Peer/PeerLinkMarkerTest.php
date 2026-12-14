@@ -159,6 +159,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             [PeerMarkers::DATABASE => self::FOREIGN_MARKER],
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         ));
@@ -287,6 +288,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $local->values,
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         ));
@@ -343,6 +345,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $remoteMarkers,
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         ));
@@ -395,6 +398,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $local->values,
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         ));
@@ -447,6 +451,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $remoteMarkers,
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         ));
@@ -558,6 +563,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $markers,
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             null,
         );
     }

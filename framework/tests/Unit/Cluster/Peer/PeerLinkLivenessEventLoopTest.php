@@ -1908,6 +1908,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->bind($link);
         $role = $this->localRole === NodeRole::Master ? NodeRole::Slave : NodeRole::Master;
         $hello = new PeerHelloDTO(PeerProtocol::VERSION, $id, $id, $role, [], PeerTestMarkers::onWire(), $start,
+            PeerTestLimits::onWire(),
             session: $claim);
         $line = $hello->toJson() . "\n";
         self::assertSame(strlen($line), socket_write($pair[1], $line));

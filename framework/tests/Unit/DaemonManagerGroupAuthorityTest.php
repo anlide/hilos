@@ -16,6 +16,7 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
@@ -127,6 +128,9 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $this->peers = new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
         new ReflectionProperty(PeerServer::class, 'localIdentity')->setValue(
             $this->peers, NodeIdentity::of('A', 'A', NodeRole::Master, []),
+        );
+        new ReflectionProperty(PeerServer::class, 'sessionResendWindowBytes')->setValue(
+            $this->peers, Hilos::$env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int(),
         );
         [$local, $this->peerEnd] = $this->pair();
         $this->link = $this->attachPeer($local);

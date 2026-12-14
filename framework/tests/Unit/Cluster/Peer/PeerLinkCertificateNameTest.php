@@ -294,6 +294,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         ));
@@ -338,6 +339,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         ));
@@ -530,6 +532,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             null,
         );
     }

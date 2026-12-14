@@ -271,6 +271,7 @@ final class PeerDbReHydrateBarrierTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         )->toJson() . "\n");

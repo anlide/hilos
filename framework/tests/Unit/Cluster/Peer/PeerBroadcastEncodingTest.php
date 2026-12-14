@@ -1009,6 +1009,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             null,
             session: $this->peerSession->claimFor($server, $nodeId),
         ))->toJson() . "\n");

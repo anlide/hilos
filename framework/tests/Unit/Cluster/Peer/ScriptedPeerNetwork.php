@@ -10,6 +10,7 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
@@ -47,9 +48,13 @@ final class ScriptedPeerNetwork
     /**
      * @param int $readBufferBytes Bytes a scripted peer can read in one turn
      * @param bool $useConfiguredLiveness Keep the configured keepalive and session deadlines for timer scenarios
+     * @param list<EnvConstants> $catalogDefaults Settings to read from the catalog until this network closes
      */
-    public function __construct(int $readBufferBytes = ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES, bool $useConfiguredLiveness = false)
-    {
+    public function __construct(
+        int $readBufferBytes = ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES,
+        bool $useConfiguredLiveness = false,
+        array $catalogDefaults = [],
+    ) {
         $this->previousEnv = Hilos::$env;
         $this->previousCluster = Hilos::$cluster;
         $this->previousRouter = Hilos::$sr;
@@ -63,9 +68,12 @@ final class ScriptedPeerNetwork
             $settings['CLUSTER_LINK_KEEPALIVE_INTERVAL_MS'] = '60000';
             $settings['CLUSTER_LINK_TIMEOUT_MS'] = '60000';
         }
+        foreach ($catalogDefaults as $setting) {
+            $settings[$setting->name] = null;
+        }
         foreach ($settings as $key => $value) {
             $this->previousSettings[$key] = getenv($key);
-            putenv($key . '=' . $value);
+            putenv($value === null ? $key : $key . '=' . $value);
         }
     }
 
@@ -78,6 +86,8 @@ final class ScriptedPeerNetwork
      * @param ?Closure(): int $requestNowMs Request clock for this node
      * @param ?Closure(): float $rtSnapshotNow Monotonic RT answer clock for this node
      * @param ?int $resendWindowBytes Override for this node's configured resend window
+     * @param array<string, string> $startupSettings Process settings for constructing this node's server and links
+     * @param ?string $logFile File receiving this node's logger output during its turns
      */
     public function addNode(
         string $nodeId,
@@ -88,11 +98,15 @@ final class ScriptedPeerNetwork
         ?Closure $requestNowMs = null,
         ?Closure $rtSnapshotNow = null,
         ?int $resendWindowBytes = null,
+        array $startupSettings = [],
+        ?string $logFile = null,
     ): void {
         if (isset($this->nodes[$nodeId])) {
             throw new InvalidArgumentException("Node '{$nodeId}' already exists");
         }
-        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow, $resendWindowBytes);
+        $this->nodes[$nodeId] = new ScriptedPeerNode(
+            $nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow, $resendWindowBytes, $startupSettings, $logFile,
+        );
     }
 
     /**
@@ -149,7 +163,10 @@ final class ScriptedPeerNetwork
         string $nodeId, bool $silently = false, ?RtContext $rt = null, ?Closure $requestNowMs = null, ?array $capabilities = null,
     ): void {
         $old = $this->node($nodeId);
-        $replacement = new ScriptedPeerNode($nodeId, $old->role, $capabilities ?? $old->capabilities, null, $rt, $requestNowMs);
+        $replacement = new ScriptedPeerNode(
+            $nodeId, $old->role, $capabilities ?? $old->capabilities, null, $rt, $requestNowMs,
+            resendWindowBytes: $old->resendWindowBytes, startupSettings: $old->startupSettings, logFile: $old->logFile,
+        );
         try {
             $old->within($silently ? $old->vanish(...) : $old->disconnect(...));
         } finally {

@@ -12,7 +12,7 @@ use stdClass;
 
 /**
  * A single node's accumulated window facts for one freeze generation.
- * The freeze topic will publish this value at the protocol cutover.
+ * The freeze topic publishes this value for the generation.
  */
 final class FreezeWindowInput extends FreezePayload
 {

@@ -25,6 +25,7 @@ use Hilos\Cluster\Peer\DTO\PeerClockProbeDTO;
 use Hilos\Cluster\Peer\DTO\PeerClockReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeDTO;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeLimits;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
@@ -175,6 +176,9 @@ final class PeerLink extends AbstractClient
     /** @var SocketTransportInterface Transport this link was created with, asked for the peer's certificate name */
     private SocketTransportInterface $transport;
 
+    /** @var PeerHandshakeLimits Effective local transport ceilings advertised on this link */
+    private readonly PeerHandshakeLimits $handshakeLimits;
+
     /**
      * @var bool Whether this dialing link accepted a welcome.
      *
@@ -287,7 +291,7 @@ final class PeerLink extends AbstractClient
      * @param bool $dialer True for the dialing side, false for the accepting side
      * @param SocketTransportInterface $transport Transport over the socket; the peer channel has no default, and a
      *                                            transport that vouches for nobody makes every handshake refused
-     * @throws EnvException When the socket read buffer, keepalive, or write buffer env values are missing or invalid
+     * @throws EnvException When a socket buffer, JSON frame ceiling, or keepalive env value is missing or invalid
      */
     public function __construct($socket, PeerServer $server, NodeIdentity $localIdentity, bool $dialer, SocketTransportInterface $transport)
     {
@@ -302,6 +306,11 @@ final class PeerLink extends AbstractClient
         $this->linkTimeoutSec = Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
         $this->maxWriteBufferBytes = Hilos::$env->nodeMemoryCeilings()?->requireCluster()->linkWriteBufferMaxBytes
             ?? Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
+        $this->handshakeLimits = new PeerHandshakeLimits(
+            $server->sessionResendWindowBytes(),
+            $this->maxWriteBufferBytes,
+            $this->jsonFrameMaxBytes(),
+        );
         $this->lastHeardAt = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $link = WeakReference::create($this);
         $this->inputCursor = new JsonFrameCursor(
@@ -445,6 +454,7 @@ final class PeerLink extends AbstractClient
             capabilities: $entry->capabilities,
             markers: $this->server->localMarkers()->values,
             start: $this->server->localStart(),
+            limits: $this->handshakeLimits,
             address: $entry->address,
             knownTerm: $this->server->localKnownTerm(),
             session: $this->claimedSession,
@@ -1379,7 +1389,8 @@ final class PeerLink extends AbstractClient
             // parsing the frames that followed in the same read, or a trailing gossip frame
             // would be mis-flagged as arriving before the (now-undone) handshake. A replacement that its
             // own hello or welcome has just held stops before the next frame, which stays in the buffer.
-            if ($this->shouldClose || $this->activationHeld || $this->sessionEnded() || $this->replaced || $this->gaveWay
+            if ($this->shouldClose || $this->closeWhenOutputDrained || $this->activationHeld || $this->sessionEnded()
+                || $this->replaced || $this->gaveWay
                 || $this->isFreezeReadHeld() || $this->isHostedSnapshotReadHeld()) {
                 break;
             }
@@ -2619,14 +2630,13 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Accepting side: certifies a candidate, decides whether it becomes the working link
+     * Accepting side: checks the certificate, markers and byte limits before registering a candidate and deciding whether it becomes the working link
      * ({@see PeerServer::shouldKeepCandidate()}), and answers with a welcome carrying that verdict. A kept
      * candidate is activated behind its welcome; a refused one is closed once the welcome is written.
      *
      * @param PeerHelloDTO $hello Incoming hello frame
-     * @throws PeerTransportException When a hello arrives on the dialing side, the version is incompatible,
-     *                                the node id is not the name the peer's certificate carries, or the
-     *                                peer's markers differ from this node's
+     * @throws PeerTransportException When a hello is unexpected, the certificate names a different node,
+     *                                the peer's markers differ, or the refused welcome cannot name a session
      * @throws RandomException When peer activation cannot obtain entropy
      * @throws HilosException When activation or liveness scheduling fails
      */
@@ -2636,19 +2646,21 @@ final class PeerLink extends AbstractClient
             throw new PeerTransportException('Unexpected peer hello');
         }
 
-        $this->requireCompatible($hello);
         $this->requireCertifiedAs($hello->nodeId);
         $this->requireSameMarkers($hello);
+        $refusal = $this->limitsRefusal($hello);
+        if ($refusal !== null) {
+            Logger::warning("Peer link refused: {$refusal}");
+            $this->sendRejectedWelcome($hello);
+            return;
+        }
 
         $remote = NodeIdentity::of($hello->nodeId, $hello->name, $hello->role, $hello->capabilities, $hello->address);
         try {
             $this->server->registerCandidate($this, $remote);
         } catch (PeerTransportException) {
             // A losing dial still learns which certified seed it reached.
-            $fresh = $this->server->planAcceptedSession($hello->nodeId, $hello->start, null);
-            $this->sendWelcome(new PeerHandshakeSession($fresh->id, 0), keepNew: false);
-            $this->stopReading();
-            $this->closeOnceWritten();
+            $this->sendRejectedWelcome($hello);
             return;
         }
         $this->candidateIdentity = $remote;
@@ -2669,6 +2681,20 @@ final class PeerLink extends AbstractClient
     }
 
     /**
+     * Names a temporary session in the refused welcome, then drains the reply before closing.
+     *
+     * @param PeerHelloDTO $hello Certified hello this link refuses
+     * @throws PeerTransportException When the temporary session offer is malformed
+     */
+    private function sendRejectedWelcome(PeerHelloDTO $hello): void
+    {
+        $fresh = $this->server->planAcceptedSession($hello->nodeId, $hello->start, null);
+        $this->sendWelcome(new PeerHandshakeSession($fresh->id, 0), keepNew: false);
+        $this->stopReading();
+        $this->closeOnceWritten();
+    }
+
+    /**
      * @param PeerHandshakeSession $offer Session id and this node's accepted prefix
      * @param bool $keepNew Whether this node keeps the link as the working one
      */
@@ -2683,6 +2709,7 @@ final class PeerLink extends AbstractClient
             capabilities: $entry->capabilities,
             markers: $this->server->localMarkers()->values,
             start: $this->server->localStart(),
+            limits: $this->handshakeLimits,
             keepNew: $keepNew,
             address: $entry->address,
             knownTerm: $this->server->localKnownTerm(),
@@ -2691,14 +2718,13 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Dialing side: certifies the welcome and names the seed, then follows the accepting node's verdict. A
+     * Dialing side: certifies the welcome and checks the byte limits before naming the seed and following the acceptor's verdict. A
      * refusal closes the link. A kept link is activated unless the rule does not hold on this node's own state
      * ({@see PeerServer::candidateGivesWay()}): it then gives way ({@see self::giveWay()}).
      *
      * @param PeerWelcomeDTO $welcome Incoming welcome frame
-     * @throws PeerTransportException When a welcome arrives on the accepting side, the version is incompatible,
-     *                                the node id is not the name the peer's certificate carries, the peer's markers
-     *                                differ from this node's, or the session offer is invalid
+     * @throws PeerTransportException When a welcome is unexpected, the certificate names a different node,
+     *                                the markers or limits are incompatible, or the session offer is invalid
      * @throws RandomException When peer activation cannot obtain entropy
      * @throws HilosException When activation or liveness scheduling fails
      */
@@ -2708,9 +2734,12 @@ final class PeerLink extends AbstractClient
             throw new PeerTransportException('Unexpected peer welcome');
         }
 
-        $this->requireCompatible($welcome);
         $this->requireCertifiedAs($welcome->nodeId);
         $this->requireSameMarkers($welcome);
+        $refusal = $this->limitsRefusal($welcome);
+        if ($refusal !== null) {
+            throw new PeerTransportException($refusal);
+        }
         $this->welcomed = true;
 
         $remote = NodeIdentity::of($welcome->nodeId, $welcome->name, $welcome->role, $welcome->capabilities, $welcome->address);
@@ -2984,18 +3013,60 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Rejects a handshake frame whose protocol version is incompatible.
+     * Both ends check the dialer's direction first so they name the same refusal.
      *
-     * @param PeerHandshakeDTO $frame Handshake frame to check
-     * @throws PeerTransportException When the protocol version does not match
+     * @param PeerHandshakeDTO $frame Handshake from the certified peer
+     * @return ?string Directional diagnosis at this node, or null when both directions fit
      */
-    private function requireCompatible(PeerHandshakeDTO $frame): void
+    private function limitsRefusal(PeerHandshakeDTO $frame): ?string
     {
-        if (!PeerProtocol::isCompatible($frame->protocolVersion)) {
-            throw new PeerTransportException(
-                "Incompatible peer protocol version {$frame->protocolVersion}, expected " . PeerProtocol::VERSION,
-            );
+        $localId = $this->localIdentity->nodeId;
+        $refusal = $this->dialer
+            ? self::directionalLimitsRefusal($localId, $this->handshakeLimits, $frame->nodeId, $frame->limits)
+                ?? self::directionalLimitsRefusal($frame->nodeId, $frame->limits, $localId, $this->handshakeLimits)
+            : self::directionalLimitsRefusal($frame->nodeId, $frame->limits, $localId, $this->handshakeLimits)
+                ?? self::directionalLimitsRefusal($localId, $this->handshakeLimits, $frame->nodeId, $frame->limits);
+
+        return $refusal === null ? null : "Incompatible peer limits at node {$localId}: {$refusal}";
+    }
+
+    /**
+     * @param string $senderId Sending node
+     * @param PeerHandshakeLimits $sender Sender's effective limits
+     * @param string $receiverId Receiving node
+     * @param PeerHandshakeLimits $receiver Receiver's effective limits
+     * @return ?string Refusal of the direction, or null when the sender fits the receiver's ceiling
+     */
+    private static function directionalLimitsRefusal(
+        string $senderId,
+        PeerHandshakeLimits $sender,
+        string $receiverId,
+        PeerHandshakeLimits $receiver,
+    ): ?string {
+        $window = $sender->sessionResendWindowBytes;
+        $buffer = $sender->linkWriteBufferMaxBytes;
+        $ceiling = $receiver->jsonFrameMaxBytes;
+        if ($window <= $ceiling && $buffer <= $ceiling - $window) {
+            return null;
         }
+
+        $frameKey = EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name;
+        $required = $buffer <= PHP_INT_MAX - $window
+            ? "raise {$frameKey} on {$receiverId} to at least " . ($window + $buffer) . ' bytes'
+            : "the required {$frameKey} on {$receiverId} exceeds " . PHP_INT_MAX . ' bytes';
+
+        return sprintf(
+            '%s -> %s: %s=%d + %s=%d exceeds %s=%d bytes; %s',
+            $senderId,
+            $receiverId,
+            EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name,
+            $window,
+            EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name,
+            $buffer,
+            $frameKey,
+            $ceiling,
+            $required,
+        );
     }
 
     /**

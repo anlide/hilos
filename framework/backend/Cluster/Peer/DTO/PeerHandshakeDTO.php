@@ -9,6 +9,7 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerMarkers;
+use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Core\Exception\InvalidFormatException;
 
 /**
@@ -16,7 +17,7 @@ use Hilos\Core\Exception\InvalidFormatException;
  *
  * Both carry the sender's self-declared identity (id, name, role, capabilities,
  * advertised address), the protocol version, the sender's markers ({@see PeerMarkers}),
- * the sender's start, and the highest leader term the sender knows. The start has one
+ * the sender's start, transport byte limits, and the highest leader term the sender knows. The start has one
  * value per master process so a peer can tell a restart from a second link. The term lets
  * masters that all restarted elect above the term a surviving node took orders from.
  * Hello names the session held with the receiver, if any. Welcome names the session
@@ -55,6 +56,9 @@ abstract class PeerHandshakeDTO extends PeerDTO
     /** @var string Payload key for the sender's session claim or offer */
     public const string FIELD_SESSION = 'session';
 
+    /** @var string Payload key for the sender's byte limits */
+    public const string FIELD_LIMITS = 'limits';
+
     /**
      * @param int $protocolVersion Sender peer wire-protocol version
      * @param string $nodeId Sender self-declared node id
@@ -63,6 +67,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * @param list<string> $capabilities Sender declared capability tags
      * @param array<string, string> $markers Sender markers, one value per kind ({@see PeerMarkers})
      * @param string $start Sender's master process start
+     * @param PeerHandshakeLimits $limits Sender's effective transport byte limits
      * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
      * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
      * @param ?PeerHandshakeSession $session Session identity and receive cursor, or null on an initial hello
@@ -75,6 +80,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
         public readonly array $capabilities,
         public readonly array $markers,
         public readonly string $start,
+        public readonly PeerHandshakeLimits $limits,
         public readonly ?PeerAddress $address = null,
         public readonly int $knownTerm = 0,
         public readonly ?PeerHandshakeSession $session = null,
@@ -100,6 +106,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
             self::FIELD_START => $this->start,
             self::FIELD_KNOWN_TERM => $this->knownTerm,
             self::FIELD_SESSION => $this->session?->toArray(),
+            self::FIELD_LIMITS => $this->limits->toArray(),
         ];
     }
 
@@ -110,15 +117,14 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * re-thrown as the one exception this transport speaks - {@see PeerLink} drops
      * the link on it and on nothing else. What stays a check of its own is what the
      * helpers cannot answer: a blank id, name, or start, a role outside {@see NodeRole},
-     * a negative known term, a malformed session, and a marker whose kind or value is
+     * a negative known term, a malformed session or limit, and a marker whose kind or value is
      * not a non-empty string. The advertised address is the only optional field.
      * The writer uses null for an unadvertised address, null for an initial hello's
      * session, and an empty map when the sender has no markers.
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored handshake frame
-     * @throws PeerTransportException When a field is missing or mistyped, the node id, name, or start is blank,
-     *                                the role is invalid, the known term is negative, or a marker or session is malformed
+     * @throws PeerTransportException When a field is missing or invalid, or the protocol version is incompatible
      */
     public static function fromArray(array $data): static
     {
@@ -167,6 +173,17 @@ abstract class PeerHandshakeDTO extends PeerDTO
         if (!is_array($session) && ($session !== null || static::sessionRequired())) {
             throw new PeerTransportException('Peer handshake requires a session object');
         }
+        $session = $session === null ? null : PeerHandshakeSession::fromArray($session);
+
+        // A complete handshake from an older release gets the version refusal before the new field is read.
+        if (!PeerProtocol::isCompatible($protocolVersion)) {
+            throw new PeerTransportException("Incompatible peer protocol version {$protocolVersion}, expected " . PeerProtocol::VERSION);
+        }
+        try {
+            $limits = PeerHandshakeLimits::fromArray(self::requireArray($data, self::FIELD_LIMITS));
+        } catch (InvalidFormatException $exception) {
+            throw new PeerTransportException('Peer handshake is malformed: ' . $exception->getMessage(), 0, $exception);
+        }
 
         return static::restore(
             $data,
@@ -177,9 +194,10 @@ abstract class PeerHandshakeDTO extends PeerDTO
             PeerDTO::normalizeCapabilities($capabilities),
             $markers,
             $start,
+            $limits,
             $address === null ? null : PeerAddress::fromString($address),
             $knownTerm,
-            $session === null ? null : PeerHandshakeSession::fromArray($session),
+            $session,
         );
     }
 
@@ -195,6 +213,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * @param list<string> $capabilities Sender declared capability tags
      * @param array<string, string> $markers Sender markers, one value per kind ({@see PeerMarkers})
      * @param string $start Sender's master process start
+     * @param PeerHandshakeLimits $limits Sender's effective transport byte limits
      * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
      * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
      * @param ?PeerHandshakeSession $session Session identity and receive cursor, or null on an initial hello
@@ -210,11 +229,12 @@ abstract class PeerHandshakeDTO extends PeerDTO
         array $capabilities,
         array $markers,
         string $start,
+        PeerHandshakeLimits $limits,
         ?PeerAddress $address,
         int $knownTerm,
         ?PeerHandshakeSession $session,
     ): static {
-        return new static($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $address, $knownTerm, $session);
+        return new static($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $limits, $address, $knownTerm, $session);
     }
 
     /** @return bool Whether this handshake must name a session */

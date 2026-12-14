@@ -13,9 +13,12 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\ClientSocketDetacher;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Environment\NodeMemoryCeilingsStartupGuard;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Client\ClientInterface;
+use Hilos\Utils\Logger;
+use ReflectionProperty;
 
 /** A peer server and the process-local state it reads while the network gives it a turn. */
 final class ScriptedPeerNode implements ClientSocketDetacher
@@ -23,6 +26,9 @@ final class ScriptedPeerNode implements ClientSocketDetacher
     public readonly ClusterContext $cluster;
     public readonly PeerServer $server;
     public readonly RecordingMembershipObserver $membership;
+
+    /** Caller log destination during a node log override. Null means normal output, false means no active override. */
+    private static string|false|null $sharedLogFile = false;
 
     private readonly NodeIdentity $identity;
     /** @var array<int, array{ScriptedPeerPipe, Closure(): void}> Pipe and drop notification for each live local PeerLink */
@@ -37,6 +43,8 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      * @param ?Closure(): int $requestNowMs Request clock for this incarnation
      * @param ?Closure(): float $rtSnapshotNow Monotonic RT answer clock for this incarnation
      * @param ?int $resendWindowBytes Override for this node's configured resend window
+     * @param array<string, string> $startupSettings Process settings for constructing this node's server and links
+     * @param ?string $logFile File receiving this node's logger output during its turns
      */
     public function __construct(
         public readonly string $id,
@@ -46,26 +54,26 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         private readonly ?RtContext $rt,
         ?Closure $requestNowMs = null,
         ?Closure $rtSnapshotNow = null,
-        ?int $resendWindowBytes = null,
+        public readonly ?int $resendWindowBytes = null,
+        public readonly array $startupSettings = [],
+        public readonly ?string $logFile = null,
     ) {
         $name = 'Node ' . $id;
-        $settings = [
-            'CLUSTER_NODE_ID' => $id,
-            'CLUSTER_NODE_NAME' => $name,
-            'CLUSTER_NODE_ROLE' => $role->value,
-            'CLUSTER_NODE_CAPABILITIES' => implode(',', $capabilities),
-            'CLUSTER_PEER_ADVERTISE' => '',
-            'CLUSTER_PEER_HOST' => '127.0.0.1',
-            'CLUSTER_PEER_PORT' => '0',
+        $settings = $startupSettings + [
+            EnvConstants::CLUSTER_NODE_ID->name => $id,
+            EnvConstants::CLUSTER_NODE_NAME->name => $name,
+            EnvConstants::CLUSTER_NODE_ROLE->name => $role->value,
+            EnvConstants::CLUSTER_NODE_CAPABILITIES->name => implode(',', $capabilities),
+            EnvConstants::CLUSTER_PEER_ADVERTISE->name => '',
+            EnvConstants::CLUSTER_PEER_HOST->name => '127.0.0.1',
+            EnvConstants::CLUSTER_PEER_PORT->name => '0',
         ];
         if ($resendWindowBytes !== null) {
             $settings[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name] = (string)$resendWindowBytes;
         }
-        $previous = [];
-        try {
-            foreach ($settings as $key => $value) {
-                $previous[$key] = getenv($key);
-                putenv($key . '=' . $value);
+        $this->withSettings($settings, function () use ($id, $name, $role, $capabilities, $requestNowMs, $rtSnapshotNow): void {
+            if ($this->startupSettings !== []) {
+                NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
             }
             $this->cluster = new ClusterContext();
             $this->within(function () use ($id, $name, $role, $capabilities, $requestNowMs, $rtSnapshotNow): void {
@@ -79,11 +87,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
                 );
                 $this->server->setClientSocketDetacher($this);
             });
-        } finally {
-            foreach ($previous as $key => $value) {
-                putenv($value === false ? $key : $key . '=' . $value);
-            }
-        }
+        });
     }
 
     /**
@@ -96,6 +100,16 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         $cluster = Hilos::$cluster;
         $router = Hilos::$sr;
         $rt = Hilos::$rt;
+        $sharedLogFile = self::$sharedLogFile;
+        $switchLogFile = $this->logFile !== null || $sharedLogFile !== false;
+        $previousLogFile = null;
+        if ($switchLogFile) {
+            $previousLogFile = new ReflectionProperty(Logger::class, 'logFile')->getValue();
+            if ($sharedLogFile === false) {
+                self::$sharedLogFile = $previousLogFile;
+            }
+            self::setMainLogFile($this->logFile ?? self::$sharedLogFile);
+        }
         Hilos::$cluster = $this->cluster;
         Hilos::$sr = $this->router;
         Hilos::$rt = $this->rt;
@@ -105,6 +119,10 @@ final class ScriptedPeerNode implements ClientSocketDetacher
             Hilos::$cluster = $cluster;
             Hilos::$sr = $router;
             Hilos::$rt = $rt;
+            if ($switchLogFile) {
+                self::setMainLogFile($previousLogFile);
+                self::$sharedLogFile = $sharedLogFile;
+            }
         }
     }
 
@@ -116,7 +134,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
     public function attach(ScriptedPeerPipe $pipe, bool $dialer, Closure $onDrop): void
     {
         $end = $pipe->endFor($this->id);
-        $link = new PeerLink($end, $this->server, $this->identity, $dialer, $end);
+        $link = $this->withSettings($this->startupSettings, fn () => new PeerLink($end, $this->server, $this->identity, $dialer, $end));
         $attach = Closure::bind(
             static function (PeerServer $server, PeerLink $link): void {
                 $server->addClient($link);
@@ -164,6 +182,38 @@ final class ScriptedPeerNode implements ClientSocketDetacher
             $pipe->cut();
         }
         $this->server->stop();
+    }
+
+    /** @param ?string $logFile Main log file, or null for normal output */
+    private static function setMainLogFile(?string $logFile): void
+    {
+        if ($logFile === null) {
+            Logger::resetLogFile();
+        } else {
+            Logger::setLogFile($logFile);
+        }
+    }
+
+    /**
+     * @template T
+     * @param array<string, string> $settings Process settings displaced for construction
+     * @param Closure(): T $work Construction using those settings
+     * @return T Result of construction
+     */
+    private function withSettings(array $settings, Closure $work): mixed
+    {
+        $previous = [];
+        try {
+            foreach ($settings as $key => $value) {
+                $previous[$key] = getenv($key);
+                putenv($key . '=' . $value);
+            }
+            return $work();
+        } finally {
+            foreach ($previous as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
+        }
     }
 
 }

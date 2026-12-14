@@ -795,7 +795,7 @@ final class PeerServerClientDeliveryTest extends TestCase
         new ReflectionMethod(PeerServer::class, 'addClient')->invoke($server, $link);
         new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);
         new ReflectionMethod(PeerLink::class, 'onHello')->invoke($link, new PeerHelloDTO(
-            PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master, [], PeerTestMarkers::onWire(), $start, null,
+            PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master, [], PeerTestMarkers::onWire(), $start, PeerTestLimits::onWire(), null,
         ));
 
         return $link;

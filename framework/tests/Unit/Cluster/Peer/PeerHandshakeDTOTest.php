@@ -28,8 +28,11 @@ final class PeerHandshakeDTOTest extends TestCase
     #[TestWith([false])]
     public function testWelcomeCarriesTheVerdictThroughTheWire(bool $keepNew): void
     {
-        $welcome = new PeerWelcomeDTO(1, 'node-b', 'Node node-b', NodeRole::Master, [], [], PeerTestStart::SAME, $keepNew,
-            session: PeerTestSession::fresh());
+        $welcome = new PeerWelcomeDTO(
+            PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master,
+            [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), $keepNew,
+            session: PeerTestSession::fresh(),
+        );
 
         $parsed = PeerDTO::fromWire($welcome->toJson());
 
@@ -42,8 +45,11 @@ final class PeerHandshakeDTOTest extends TestCase
     #[DataProvider('nonBooleanValues')]
     public function testWelcomeRefusesAMissingOrNonBooleanVerdict(mixed $value): void
     {
-        $payload = new PeerWelcomeDTO(1, 'node-b', 'Node node-b', NodeRole::Master, [], [], PeerTestStart::SAME, true,
-            session: PeerTestSession::fresh())->toArray();
+        $payload = new PeerWelcomeDTO(
+            PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master,
+            [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            session: PeerTestSession::fresh(),
+        )->toArray();
         $payload[PeerWelcomeDTO::FIELD_KEEP_NEW] = $value;
 
         $this->expectException(PeerTransportException::class);
@@ -70,13 +76,16 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testHelloRoundTripsThroughTheWire(): void
     {
         $markers = [...PeerTestMarkers::onWire(), PeerMarkers::DEFAULT_LANGUAGE => 'en'];
-        $hello = new PeerHelloDTO(1, 'node-a', 'Node node-a', NodeRole::Master, ['gpu-local', 'ssd'], $markers, PeerTestStart::SAME);
+        $hello = new PeerHelloDTO(
+            PeerProtocol::VERSION, 'node-a', 'Node node-a', NodeRole::Master, ['gpu-local', 'ssd'],
+            $markers, PeerTestStart::SAME, PeerTestLimits::onWire(),
+        );
 
         $parsed = PeerDTO::fromWire($hello->toJson());
 
         $this->assertInstanceOf(PeerHelloDTO::class, $parsed);
         $this->assertSame(PeerHelloDTO::MESSAGE_TYPE, $parsed->getType());
-        $this->assertSame(1, $parsed->protocolVersion);
+        $this->assertSame(PeerProtocol::VERSION, $parsed->protocolVersion);
         $this->assertSame('node-a', $parsed->nodeId);
         $this->assertSame('Node node-a', $parsed->name);
         $this->assertSame(NodeRole::Master, $parsed->role);
@@ -88,8 +97,11 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testWelcomeRoundTripsThroughTheWire(): void
     {
         $markers = [...PeerTestMarkers::onWire(), PeerMarkers::DEFAULT_LANGUAGE => 'ru'];
-        $welcome = new PeerWelcomeDTO(1, 'node-b', 'Node node-b', NodeRole::Slave, [], $markers, PeerTestStart::SAME, true,
-            session: PeerTestSession::fresh());
+        $welcome = new PeerWelcomeDTO(
+            PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Slave,
+            [], $markers, PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            session: PeerTestSession::fresh(),
+        );
 
         $parsed = PeerDTO::fromWire($welcome->toJson());
 
@@ -113,6 +125,7 @@ final class PeerHandshakeDTOTest extends TestCase
                 [],
                 [],
                 PeerTestStart::SAME,
+                PeerTestLimits::onWire(),
                 ...self::ownFields($type),
                 knownTerm: 7,
                 session: PeerTestSession::fresh(),
@@ -141,6 +154,7 @@ final class PeerHandshakeDTOTest extends TestCase
                 [],
                 [],
                 PeerTestStart::SAME,
+                PeerTestLimits::onWire(),
                 ...self::ownFields($type),
                 session: PeerTestSession::fresh(),
             )->toArray();
@@ -165,8 +179,11 @@ final class PeerHandshakeDTOTest extends TestCase
     /** A node carrying no markers preserves its empty map on the wire too. */
     public function testWelcomeWithoutMarkersRoundTripsThroughTheWire(): void
     {
-        $welcome = new PeerWelcomeDTO(1, 'node-b', 'Node node-b', NodeRole::Slave, [], [], PeerTestStart::SAME, true,
-            session: PeerTestSession::fresh());
+        $welcome = new PeerWelcomeDTO(
+            PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Slave,
+            [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            session: PeerTestSession::fresh(),
+        );
         $parsed = PeerDTO::fromWire($welcome->toJson());
 
         $this->assertInstanceOf(PeerWelcomeDTO::class, $parsed);
@@ -190,8 +207,11 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testHelloAndWelcomeRejectInvalidNames(array $nameFields): void
     {
         foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
-            $payload = new $type(1, 'node-a', 'Node A', NodeRole::Master, [], [], PeerTestStart::SAME, ...self::ownFields($type),
-                session: PeerTestSession::fresh())->toArray();
+            $payload = new $type(
+                PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master,
+                [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type),
+                session: PeerTestSession::fresh(),
+            )->toArray();
             unset($payload[PeerHandshakeDTO::FIELD_NODE_NAME]);
             try {
                 $type::fromArray([...$payload, ...$nameFields]);
@@ -206,10 +226,13 @@ final class PeerHandshakeDTOTest extends TestCase
     {
         $session = new PeerHandshakeSession('Fe0123456789abcd', 7);
         foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
-            $dto = new $type(1, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, ...self::ownFields($type), session: $session);
+            $dto = new $type(
+                PeerProtocol::VERSION, 'a', 'A', NodeRole::Master,
+                [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type), session: $session,
+            );
             self::assertEquals($session, PeerDTO::fromWire($dto->toJson())->session);
         }
-        $hello = new PeerHelloDTO(1, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME);
+        $hello = new PeerHelloDTO(PeerProtocol::VERSION, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, PeerTestLimits::onWire());
         self::assertNull(PeerDTO::fromWire($hello->toJson())->session);
     }
 
@@ -220,7 +243,10 @@ final class PeerHandshakeDTOTest extends TestCase
     #[TestWith([['id' => '00000000000000a1', 'receivedThrough' => '1']])]
     public function testWelcomeRefusesInvalidSession(mixed $session): void
     {
-        $welcome = new PeerWelcomeDTO(1, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, true, session: PeerTestSession::fresh());
+        $welcome = new PeerWelcomeDTO(
+            PeerProtocol::VERSION, 'a', 'A', NodeRole::Master,
+            [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), true, session: PeerTestSession::fresh(),
+        );
         $this->expectException(PeerTransportException::class);
         PeerDTO::fromWire(json_encode([...$welcome->toArray(), 'session' => $session], JSON_THROW_ON_ERROR));
     }
@@ -228,8 +254,11 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testHandshakeRefusesMissingSessionField(): void
     {
         foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
-            $payload = new $type(1, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, ...self::ownFields($type),
-                session: PeerTestSession::fresh())->toArray();
+            $payload = new $type(
+                PeerProtocol::VERSION, 'a', 'A', NodeRole::Master,
+                [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type),
+                session: PeerTestSession::fresh(),
+            )->toArray();
             unset($payload['session']);
             try {
                 PeerDTO::fromWire(json_encode($payload, JSON_THROW_ON_ERROR));
@@ -257,8 +286,10 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testHelloAndWelcomePreserveStartThroughTheWire(): void
     {
         foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
-            $frame = new $type(1, 'node-a', 'Node A', NodeRole::Master, [], PeerTestMarkers::onWire(), PeerTestStart::SAME, ...self::ownFields($type),
-                session: PeerTestSession::fresh());
+            $frame = new $type(
+                PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master, [], PeerTestMarkers::onWire(),
+                PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type), session: PeerTestSession::fresh(),
+            );
 
             $parsed = PeerDTO::fromWire($frame->toJson());
 
@@ -269,7 +300,10 @@ final class PeerHandshakeDTOTest extends TestCase
 
     public function testFromArrayRejectsAHandshakeWithoutItsStart(): void
     {
-        $hello = new PeerHelloDTO(1, 'node-a', 'Node A', NodeRole::Master, [], PeerTestMarkers::onWire(), PeerTestStart::SAME);
+        $hello = new PeerHelloDTO(
+            PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master,
+            [], PeerTestMarkers::onWire(), PeerTestStart::SAME, PeerTestLimits::onWire(),
+        );
         $payload = $hello->toArray();
         unset($payload['start']);
 
@@ -281,8 +315,11 @@ final class PeerHandshakeDTOTest extends TestCase
 
     public function testFromArrayRejectsAWhitespaceOnlyStart(): void
     {
-        $welcome = new PeerWelcomeDTO(1, 'node-a', 'Node A', NodeRole::Master, [], PeerTestMarkers::onWire(), PeerTestStart::SAME, true,
-            session: PeerTestSession::fresh());
+        $welcome = new PeerWelcomeDTO(
+            PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master,
+            [], PeerTestMarkers::onWire(), PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            session: PeerTestSession::fresh(),
+        );
 
         $this->expectException(PeerTransportException::class);
         $this->expectExceptionMessage('Peer handshake is missing the start');
@@ -295,11 +332,12 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -308,7 +346,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'overlord',
@@ -317,6 +355,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -332,13 +371,14 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => $nodeId,
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -359,13 +399,14 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => ['master'],
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -376,7 +417,7 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testFromArrayReadsAnUnadvertisedAddressAsAbsent(): void
     {
         $hello = PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
@@ -386,6 +427,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
 
         $this->assertNull($hello->address);
@@ -400,7 +442,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
@@ -409,6 +451,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -417,13 +460,14 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -436,7 +480,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
@@ -444,6 +488,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -457,7 +502,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->expectExceptionMessage('Peer handshake carries a malformed marker');
 
         PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
@@ -466,6 +511,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
     }
 
@@ -485,13 +531,14 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testHandshakeCarriesTheAdvertisedAddress(): void
     {
         $hello = new PeerHelloDTO(
-            1,
+            PeerProtocol::VERSION,
             'node-a',
             'Node node-a',
             NodeRole::Master,
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             PeerAddress::fromString('10.0.0.1:8095'),
         );
 
@@ -504,7 +551,10 @@ final class PeerHandshakeDTOTest extends TestCase
 
     public function testHandshakeWithoutAddressRoundTripsNull(): void
     {
-        $hello = new PeerHelloDTO(1, 'node-a', 'Node node-a', NodeRole::Master, [], PeerTestMarkers::onWire(), PeerTestStart::SAME);
+        $hello = new PeerHelloDTO(
+            PeerProtocol::VERSION, 'node-a', 'Node node-a', NodeRole::Master,
+            [], PeerTestMarkers::onWire(), PeerTestStart::SAME, PeerTestLimits::onWire(),
+        );
 
         $parsed = PeerDTO::fromWire($hello->toJson());
 
@@ -514,7 +564,7 @@ final class PeerHandshakeDTOTest extends TestCase
     public function testFromArrayNormalizesCapabilities(): void
     {
         $hello = PeerHelloDTO::fromArray([
-            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
+            PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => PeerProtocol::VERSION,
             PeerHandshakeDTO::FIELD_NODE_ID => 'node-a',
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
@@ -523,6 +573,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
+            PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
         ]);
 
         $this->assertSame(['gpu-local', 'ssd'], $hello->capabilities);

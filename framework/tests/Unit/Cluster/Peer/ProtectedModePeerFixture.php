@@ -163,6 +163,7 @@ trait ProtectedModePeerFixture
             [],
             PeerTestMarkers::onWire(),
             $start,
+            PeerTestLimits::onWire(),
             null,
             session: $session,
         )->toJson() . "\n";

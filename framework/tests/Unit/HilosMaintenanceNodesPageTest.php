@@ -41,6 +41,7 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Cluster\Peer\NamedPeerTestTransport;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestLimits;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestStart;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
@@ -344,6 +345,7 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
                 [],
                 PeerTestMarkers::onWire(),
                 PeerTestStart::SAME,
+                PeerTestLimits::onWire(),
                 null,
             ),
             new PeerProtectedModeNodeReportDTO('verifying', 7, ['node-a', 'node-b'], ['node-a'], 'node-a'),

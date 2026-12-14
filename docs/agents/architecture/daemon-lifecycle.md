@@ -62,7 +62,9 @@ is the daemon's own check of required names, in step 1, after the prelude.
    `CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES`.
    Every violated ratio is collected into one `EnvInvalidValueException` naming
    the participating keys and read values. The guard checks only this process's own
-   values (there is no cross-node check). Because the master's check stands before
+   values. Peer handshakes check both directions before link registration: the sender's
+   session resend window plus write buffer must fit within the receiver's JSON frame
+   maximum; equality is allowed. Because the master's check stands before
    `Logger::setLogFile()`, its refusal lands on stdout/stderr (`docker logs` or the
    daemon's raw output pair quoted by the watchdog). A worker refusal uses the
    existing bootstrap error path, which logs the key and reason and exits before

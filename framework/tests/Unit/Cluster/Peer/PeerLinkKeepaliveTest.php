@@ -145,6 +145,7 @@ final class PeerLinkKeepaliveTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            PeerTestLimits::onWire(),
             keepNew: true,
             session: PeerTestSession::fresh(),
         );

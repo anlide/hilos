@@ -50,7 +50,8 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * protected-mode frames ({@see PeerProtectedModeEnableDTO}, {@see PeerProtectedModeReadyDTO},
  * {@see PeerProtectedModeDisableDTO}) carry the initiator↔leader freeze hand-off that the
  * agent-signal fabric cannot deliver to a leader daemon. The freeze topic in
- * {@see PeerFreezePartDTO} supplies the leader's target and the local effects of each participant.
+ * {@see PeerFreezePartDTO} supplies the leader's target, including its accepted window, and each
+ * participant's local effects and accumulated window input.
  * Existing verification actions carry passes, admissions and the verifier circle alongside it. The liveness frames
  * ({@see PeerPingDTO}, {@see PeerPongDTO}) keep a quiet link proven alive.
  * All extend this base directly.

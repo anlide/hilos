@@ -468,11 +468,14 @@ its session.
 `protocolVersion`. The receiver requires exact equality with
 `PeerProtocol::VERSION` before activating the link. Version 47 introduced the two
 placement topics and their repair frame. Version 48 added the receiver-side
-after-write mark on marked control. Version 50 added numbered freeze parts for
-snapshots and changes, and numbered protected-mode enable and disable with an
-enable result that carries ready. Version 51 carries typed orders and applied
-records in `browser_connections`. Version 52 adds the numbered
-`peer_request_working` notification for confirmed agent signals.
+after-write mark on marked control. Version 49 made protected-mode enable and
+disable numbered requests, with ready nested in the enable outcome; enable can
+condition a legacy repeat on the closed generation observed by the caller.
+Version 50 added multipart freeze publications carrying window facts. Version 51
+carries typed orders and applied records in `browser_connections`. Version 52
+adds the numbered `peer_request_working` notification for confirmed agent
+signals. Version 53 adds transport byte limits to both handshake frames and
+checks admission in both directions.
 
 **The start number.**
 
@@ -1996,9 +1999,11 @@ reply survive writer replacement. Placement records a rejoin Stop as sent
 when it acquires a session position, leaving an unsent order eligible for
 the existing replay.
 
-Peer protocol v50 introduced multipart freeze versions with window input and the accepted window
-(HIL-2380), and numbered enable and disable with ready nested in the enable outcome (HIL-2381).
-Version 51 retains those requests and publishes window reassessments in `browser_connections`.
+Peer protocol v49 introduced numbered protected-mode enable and disable requests, with ready
+nested in the enable outcome (HIL-2381). Enable can condition a legacy repeat on the closed
+generation observed by the caller. Version 50 introduced multipart freeze publications carrying
+window facts, including the accepted window (HIL-2380). Version 51 publishes window reassessments
+in `browser_connections`.
 Every freeze snapshot or change uses `peer_freeze_part`. The target descriptor also carries the
 enable attempt that created the generation. The final part of the closed target takes its position
 on the exact requesting session before the leader numbers the ready outcome. The sender checks
@@ -2330,13 +2335,18 @@ this section and marks it.
   empty. `PeerServer::onSessionEnded()` removes the active link, and
   `PeerServer::departNode()` marks the node offline. Separately, each socket's
   inbound unread JSON-frame guard in `JsonFrameCursor::complete()` is fed by
-  `AbstractSocket` from `SOCKET_JSON_FRAME_MAX_BYTES` (default 1 GiB); operators
-  must keep it at or above the largest `CLUSTER_SESSION_RESEND_WINDOW_BYTES`
-  among the node's peers, because nodes validate only their own ceilings at
-  startup (`NodeMemoryCeilingsStartupGuard`,
-  [daemon-lifecycle.md](daemon-lifecycle.md#startup-sequence)). The behavior of
-  heavy HTTP replies, client fan-out, connection snapshots, and DB sync remains
-  open here.
+  `AbstractSocket` from `SOCKET_JSON_FRAME_MAX_BYTES` (default 1 GiB). The local
+  `NodeMemoryCeilingsStartupGuard` checks this node's own values at startup
+  ([daemon-lifecycle.md](daemon-lifecycle.md#startup-sequence)); the peer
+  handshake checks both directions before registration. For each direction,
+  `sessionResendWindowBytes` plus `linkWriteBufferMaxBytes` from the sender must
+  fit within the receiver's `jsonFrameMaxBytes`; equality is allowed. A
+  rejected hello receives a negative welcome with the acceptor's limits and a
+  temporary session offer, then the link closes after the welcome is written.
+  The dialing node checks the welcome before `keepNew` or seed binding. A
+  refusal log names the direction, keys, values and sufficient receiver limit.
+  The behavior of heavy HTTP replies, client fan-out, connection snapshots, and
+  DB sync remains open here.
 - **One exchange keeps its own request mechanism**, with its own deadline:
   `peer_db_rehydrate` with `peer_db_rehydrated`. It is a candidate for the
   simplification pass of HIL-2371, which proposes and does not promise.

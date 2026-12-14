@@ -16,7 +16,7 @@ use Hilos\Socket\DeliveryClass;
  * Handshake frame the accepting node sends back to acknowledge a hello.
  *
  * It carries the accepting node's verdict on the link, decided on the hello: whether the link becomes the working
- * one of the node session. A refusal still names the session, so the dialing node learns which seed it reached.
+ * one of the node session. A refusal still carries a session offer and the acceptor's byte limits.
  */
 final class PeerWelcomeDTO extends PeerHandshakeDTO
 {
@@ -34,6 +34,7 @@ final class PeerWelcomeDTO extends PeerHandshakeDTO
      * @param list<string> $capabilities Sender declared capability tags
      * @param array<string, string> $markers Sender markers, one value per kind ({@see PeerMarkers})
      * @param string $start Sender's master process start
+     * @param PeerHandshakeLimits $limits Sender's effective transport byte limits
      * @param bool $keepNew Whether the accepting node keeps this link as the working one
      * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
      * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
@@ -47,12 +48,13 @@ final class PeerWelcomeDTO extends PeerHandshakeDTO
         array $capabilities,
         array $markers,
         string $start,
+        PeerHandshakeLimits $limits,
         public readonly bool $keepNew,
         ?PeerAddress $address = null,
         int $knownTerm = 0,
         ?PeerHandshakeSession $session = null,
     ) {
-        parent::__construct($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $address, $knownTerm, $session);
+        parent::__construct($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $limits, $address, $knownTerm, $session);
     }
 
     /**
@@ -100,6 +102,7 @@ final class PeerWelcomeDTO extends PeerHandshakeDTO
      * @param list<string> $capabilities Sender declared capability tags
      * @param array<string, string> $markers Sender markers, one value per kind
      * @param string $start Sender's master process start
+     * @param PeerHandshakeLimits $limits Sender's effective transport byte limits
      * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
      * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
      * @param ?PeerHandshakeSession $session Session the accepting node offers
@@ -115,6 +118,7 @@ final class PeerWelcomeDTO extends PeerHandshakeDTO
         array $capabilities,
         array $markers,
         string $start,
+        PeerHandshakeLimits $limits,
         ?PeerAddress $address,
         int $knownTerm,
         ?PeerHandshakeSession $session,
@@ -124,6 +128,8 @@ final class PeerWelcomeDTO extends PeerHandshakeDTO
             throw new PeerTransportException('Peer welcome requires a boolean keepNew');
         }
 
-        return new static($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $keepNew, $address, $knownTerm, $session);
+        return new static(
+            $protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $limits, $keepNew, $address, $knownTerm, $session,
+        );
     }
 }

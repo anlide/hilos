@@ -692,7 +692,7 @@ final class PeerSessionResumeTest extends TestCase
         $pipe = $this->network->link('b', 'a', $socketLimit + 1);
         [$writer] = array_values($this->network->server('a')->getClients());
         $welcome = new PeerWelcomeDTO(PeerProtocol::VERSION, 'a', 'Node a', NodeRole::Master, [], PeerTestMarkers::onWire(),
-            PeerTestStart::SAME, true, session: PeerTestSession::fresh())->toJson();
+            PeerTestStart::SAME, PeerTestLimits::onWire(), true, session: PeerTestSession::fresh())->toJson();
         $writer->sendEncodedFrame($welcome, PeerWelcomeDTO::delivery()->writeLane());
         $sender->attachTo($writer, $prefix);
         $end = $writer->uploadOutboundPosition();
