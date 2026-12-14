@@ -46,6 +46,7 @@ use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -559,6 +560,7 @@ final class PmdTopologyRegistryTest extends TestCase
         self::assertSame([
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE => HilosContactsBlockDeleteActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_UPDATE => HilosContactsBlockUpdateActionDTO::class,
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
         ], ContactsPage::ACTIONS);

@@ -1,8 +1,8 @@
 <!-- Admin /hilos/contacts page: section view rendering the intro line, every
 contact block and contact (including empty blocks and hidden contacts) in
 `(position, id)` order under the shared section head, modal block and contact
-creation, and block and contact deletion confirmation. Styling is Bootstrap
-classes only, no CSS of its own (styling-rules.md). -->
+creation, block edit, and block and contact deletion confirmation. Styling is
+Bootstrap classes only, no CSS of its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
   createHilosContactAdd,
@@ -10,10 +10,12 @@ import {
   createHilosContactsAdmin,
   createHilosContactsBlockAdd,
   createHilosContactsBlockDelete,
+  createHilosContactsBlockEdit,
   HILOS_CONTACT_ADD_COPY,
   HILOS_CONTACT_DELETE_COPY,
   HILOS_CONTACTS_BLOCK_ADD_COPY,
   HILOS_CONTACTS_BLOCK_DELETE_COPY,
+  HILOS_CONTACTS_BLOCK_EDIT_COPY,
   type HilosContactsAdminContext,
 } from '@hilos/core/admin/contacts'
 import {
@@ -30,6 +32,7 @@ import HilosContactDelete from './HilosContactDelete.vue'
 import HilosContactModal from './HilosContactModal.vue'
 import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
 import HilosContactsBlockDelete from './HilosContactsBlockDelete.vue'
+import HilosContactsBlockEdit from './HilosContactsBlockEdit.vue'
 
 const props = defineProps<{
   /** The project's current page scopes and action lifecycle. */
@@ -44,6 +47,7 @@ const blockAdd = createHilosContactsBlockAdd(
 )
 const addContact = createHilosContactAdd(props.context, stateSignal)
 const blockDelete = createHilosContactsBlockDelete(props.context, stateSignal)
+const blockEdit = createHilosContactsBlockEdit(props.context, stateSignal)
 const contactDelete = createHilosContactDelete(props.context, stateSignal)
 const contentRoot = ref<HTMLElement | null>(null)
 
@@ -93,12 +97,14 @@ onMounted(() => {
   blockAdd.start()
   addContact.start()
   blockDelete.start()
+  blockEdit.start()
   contactDelete.start()
 })
 onUnmounted(() => {
   blockAdd.dispose()
   addContact.dispose()
   blockDelete.dispose()
+  blockEdit.dispose()
   contactDelete.dispose()
 })
 </script>
@@ -185,6 +191,17 @@ onUnmounted(() => {
               </button>
               <button
                 type="button"
+                class="btn btn-sm btn-outline-secondary"
+                :aria-label="
+                  HILOS_CONTACTS_BLOCK_EDIT_COPY.openForBlock(block.title)
+                "
+                :data-id="`contacts-block-edit-open-${block.id}`"
+                @click="blockEdit.open(block.id)"
+              >
+                {{ HILOS_CONTACTS_BLOCK_EDIT_COPY.open }}
+              </button>
+              <button
+                type="button"
                 class="btn btn-sm btn-outline-danger"
                 :title="HILOS_CONTACTS_BLOCK_DELETE_COPY.open"
                 :aria-label="
@@ -266,6 +283,7 @@ onUnmounted(() => {
       </template>
     </div>
     <HilosContactsBlockAdd :add="blockAdd" />
+    <HilosContactsBlockEdit :edit="blockEdit" />
     <HilosContactsBlockDelete :remove="blockDelete" />
     <HilosContactModal
       :add="addContact"

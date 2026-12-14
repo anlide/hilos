@@ -552,7 +552,11 @@ describe('HilosContactsPage (admin)', () => {
       blocks[3]!
         .findAll('button')
         .map((button) => button.attributes('data-id')),
-    ).toEqual(['contacts-admin-add-contact-3', 'contacts-block-delete-open-3'])
+    ).toEqual([
+      'contacts-admin-add-contact-3',
+      'contacts-block-edit-open-3',
+      'contacts-block-delete-open-3',
+    ])
 
     // Contacts inside block 1 ordered by (position, id): 10 (pos 1, id 10), 12 (pos 1, id 12), 11 (pos 2).
     const generalItems = blocks[0]!
@@ -665,17 +669,21 @@ describe('HilosContactsPage (admin)', () => {
     expect(buttons.map((btn) => btn.attributes('data-id'))).toEqual([
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
+      'contacts-block-edit-open-1',
       'contacts-block-delete-open-1',
       'contacts-admin-contact-delete-10',
       'contacts-admin-contact-delete-12',
       'contacts-admin-contact-delete-11',
       'contacts-admin-add-contact-2',
+      'contacts-block-edit-open-2',
       'contacts-block-delete-open-2',
       'contacts-admin-contact-delete-20',
       'contacts-admin-add-contact-4',
+      'contacts-block-edit-open-4',
       'contacts-block-delete-open-4',
       'contacts-admin-contact-delete-40',
       'contacts-admin-add-contact-3',
+      'contacts-block-edit-open-3',
       'contacts-block-delete-open-3',
     ])
     for (const entry of expectedBlockButtons) {
@@ -684,6 +692,14 @@ describe('HilosContactsPage (admin)', () => {
       )
       expect(addContactBtn.attributes('type')).toBe('button')
       expect(addContactBtn.text().trim()).toBe('Add contact')
+
+      const editBtn = view.get(
+        `[data-id="contacts-block-edit-open-${entry.id}"]`,
+      )
+      expect(editBtn.attributes('type')).toBe('button')
+      expect(editBtn.text().trim()).toBe('Edit')
+      expect(editBtn.attributes('aria-label')).toBe(`Edit block ${entry.title}`)
+      expect(editBtn.find('i').exists()).toBe(false)
 
       const deleteBtn = view.get(
         `[data-id="contacts-block-delete-open-${entry.id}"]`,
@@ -1045,14 +1061,16 @@ describe('HilosContactsPage (admin)', () => {
         .text(),
     ).toBe('Hidden')
     expect(adminPage.find('[data-id="hilos-hidden"]').exists()).toBe(false)
-    // Add block, Add contact, block delete, and row delete openers stay clickable in view mode, while submission inside each modal is disabled.
+    // Add block, Add contact, Edit, block delete, and row delete openers stay clickable in view mode, while submission inside each modal is disabled.
     const openers = adminPage.findAll('button')
     expect(openers.map((button) => button.attributes('data-id'))).toEqual([
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
+      'contacts-block-edit-open-1',
       'contacts-block-delete-open-1',
       'contacts-admin-contact-delete-1',
       'contacts-admin-add-contact-2',
+      'contacts-block-edit-open-2',
       'contacts-block-delete-open-2',
     ])
     for (const button of openers) {
@@ -1342,6 +1360,83 @@ describe('HilosContactsPage (admin)', () => {
         .get()
         .map(({ severity, message }) => [severity, message]),
     ).toEqual([['success', 'Block "General" deleted.']])
+  })
+
+  it('keeps focus in contacts-admin-content when the Edit opener leaves with its block', async () => {
+    const { view, scope, answer } = harness()
+    answer({
+      blocks: [
+        blockRow({
+          id: 1,
+          title: 'General',
+          description: 'Main desk',
+          position: 1,
+        }),
+        blockRow({ id: 2, title: 'Support', position: 2 }),
+      ],
+      contacts: [contactRow({ id: 10, blockId: 1, position: 1 })],
+    })
+    await nextTick()
+
+    const content = view.get('[data-id="contacts-admin-content"]')
+      .element as HTMLElement
+    const trigger = view.get('[data-id="contacts-block-edit-open-1"]')
+      .element as HTMLButtonElement
+    const headerButtons = Array.from(
+      trigger.parentElement?.querySelectorAll('button') ?? [],
+      (button) => button.getAttribute('data-id'),
+    )
+    expect(headerButtons).toEqual([
+      'contacts-admin-add-contact-1',
+      'contacts-block-edit-open-1',
+      'contacts-block-delete-open-1',
+    ])
+    expect(trigger.getAttribute('aria-label')).toBe('Edit block General')
+    expect(trigger.textContent?.trim()).toBe('Edit')
+    trigger.focus()
+    trigger.click()
+    await flushPromises()
+    await nextTick()
+
+    const title = document.querySelector<HTMLInputElement>(
+      '[data-id="contacts-block-edit-title"]',
+    )
+    expect(title?.value).toBe('General')
+    expect(
+      document.querySelector<HTMLInputElement>(
+        '[data-id="contacts-block-edit-description"]',
+      )?.value,
+    ).toBe('Main desk')
+    expect(document.activeElement).toBe(title)
+    expect(
+      document.querySelector('[data-id="modal"]')?.getAttribute('aria-label'),
+    ).toBe('Edit block')
+
+    ingest(scope, {
+      lists: {
+        [HILOS_ADMIN_CONTACT_BLOCKS_LIST]: { deleted: [1] },
+        [HILOS_ADMIN_CONTACTS_LIST]: { deleted: [10] },
+      },
+    })
+    await nextTick()
+    expect(view.find('[data-id="contacts-admin-block-1"]').exists()).toBe(false)
+    expect(view.find('[data-id="contacts-block-edit-open-1"]').exists()).toBe(
+      false,
+    )
+    expect(document.querySelector('[data-id="contacts-block-edit"]')).not.toBe(
+      null,
+    )
+
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-id="contacts-block-edit-cancel"]',
+      )
+      ?.click()
+    await flushPromises()
+    await nextTick()
+
+    expect(document.querySelector('[data-id="contacts-block-edit"]')).toBeNull()
+    expect(document.activeElement).toBe(content)
   })
 
   it('keeps focus in contacts-admin-content when action_success closes the modal before the block leaves the DOM', async () => {

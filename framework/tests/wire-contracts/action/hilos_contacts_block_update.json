@@ -1,0 +1,88 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_contacts_block_update",
+        "data": {
+          "id": 1,
+          "title": "Support",
+          "description": "Direct lines for the team.",
+          "expectedTitle": "General",
+          "expectedDescription": "Main desk"
+        },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "request-clear-description": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_contacts_block_update",
+        "data": {
+          "id": 1,
+          "title": "Support",
+          "description": null,
+          "expectedTitle": "General",
+          "expectedDescription": null
+        },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_contacts_block_update",
+          "requestId": "1",
+          "message": "Contact block saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-empty-title": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_block_update",
+          "reason": "Block title cannot be empty.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "refused-stale": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_block_update",
+          "reason": "The contact block changed elsewhere. Review the current values and save again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "refused-missing": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_block_update",
+          "reason": "The contact block no longer exists.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

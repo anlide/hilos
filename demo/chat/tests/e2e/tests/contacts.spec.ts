@@ -49,6 +49,8 @@ import {
 //   adding a label-free Telegram contact last in its block, switching to an
 //   empty block for a labeled GitHub contact, live guest /contacts delivery
 //   without reload, and persistence across reload.
+// - Admin block edit: two admins and an open guest page merge a title draft
+//   with a live description clear and show the saved block without reload.
 
 const test = base.extend<{ contacts: ContactsFixtureScope }>({
   contacts: contactsFixtures,
@@ -621,15 +623,20 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
       emptySection.getByTestId('contacts-admin-block-empty'),
     ).toHaveText('No contacts in this block yet.')
 
-    await expect(content.getByRole('button')).toHaveCount(7)
+    await expect(content.getByRole('button')).toHaveCount(9)
     await expect(addBlockOpen).toBeVisible()
     await expect(addBlockOpen).toHaveText('Add block')
-    await expect(supportSection.getByRole('button')).toHaveCount(4)
+    await expect(supportSection.getByRole('button')).toHaveCount(5)
     const supportAddButton = supportSection.getByTestId(
       `contacts-admin-add-contact-${supportBlock.id}`,
     )
     await expect(supportAddButton).toBeVisible()
     await expect(supportAddButton).toHaveText('Add contact')
+    const supportEditButton = supportSection.getByTestId(
+      `contacts-block-edit-open-${supportBlock.id}`,
+    )
+    await expect(supportEditButton).toBeVisible()
+    await expect(supportEditButton).toHaveAccessibleName('Edit block Support')
     const supportDeleteButton = supportSection.getByTestId(
       `contacts-block-delete-open-${supportBlock.id}`,
     )
@@ -637,12 +644,17 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
     await expect(supportDeleteButton).toHaveAccessibleName(
       'Delete block Support',
     )
-    await expect(emptySection.getByRole('button')).toHaveCount(2)
+    await expect(emptySection.getByRole('button')).toHaveCount(3)
     const emptyAddButton = emptySection.getByTestId(
       `contacts-admin-add-contact-${emptyBlock.id}`,
     )
     await expect(emptyAddButton).toBeVisible()
     await expect(emptyAddButton).toHaveText('Add contact')
+    const emptyEditButton = emptySection.getByTestId(
+      `contacts-block-edit-open-${emptyBlock.id}`,
+    )
+    await expect(emptyEditButton).toBeVisible()
+    await expect(emptyEditButton).toHaveAccessibleName('Edit block Press')
     const emptyDeleteButton = emptySection.getByTestId(
       `contacts-block-delete-open-${emptyBlock.id}`,
     )
@@ -878,10 +890,13 @@ test('admin deletes contacts through the confirmation modal and guest public pag
       await expect(
         adminBlock.getByTestId('contacts-admin-block-empty'),
       ).toHaveText('No contacts in this block yet.')
-      await expect(adminBlock.getByRole('button')).toHaveCount(2)
+      await expect(adminBlock.getByRole('button')).toHaveCount(3)
       await expect(
         adminBlock.getByTestId(`contacts-admin-add-contact-${block.id}`),
       ).toHaveText('Add contact')
+      await expect(
+        adminBlock.getByTestId(`contacts-block-edit-open-${block.id}`),
+      ).toHaveAccessibleName('Edit block Support')
 
       await expect(guestBlocks).toHaveCount(0)
       await expect(guestPage.getByTestId('contacts-empty')).toHaveText(
@@ -1679,5 +1694,219 @@ test('admin adds contacts in a modal with type validation, live guest delivery, 
         await guestContext.close()
       }
     }
+  }
+})
+
+test('two admins merge a live description clear into an open title draft and a guest page shows the saved block without reload', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  const blockTitle = 'Hours Desk 2493'
+  const blockDescription = 'Weekday hours for the desk 2493'
+  const renamedTitle = 'Hours Desk renamed 2493'
+  const contactLabel = 'Hours desk 2493'
+
+  let firstLoads = 0
+  page.on('load', () => {
+    firstLoads += 1
+  })
+
+  // Declare the block before its contact so LIFO teardown clears the contact first.
+  const block = await contacts.block({
+    title: blockTitle,
+    description: blockDescription,
+    position: 1,
+  })
+  await contacts.contact({
+    blockId: block.id,
+    type: 'email',
+    value: 'hours-2493@example.com',
+    label: contactLabel,
+    visible: true,
+    position: 1,
+  })
+
+  const secondContext = await browser.newContext()
+  try {
+    const guestContext = await browser.newContext()
+    try {
+      const secondPage = await secondContext.newPage()
+      const guestPage = await guestContext.newPage()
+      let secondLoads = 0
+      let guestLoads = 0
+      secondPage.on('load', () => {
+        secondLoads += 1
+      })
+      guestPage.on('load', () => {
+        guestLoads += 1
+      })
+
+      await createTestAdmin(expect, page)
+      await gotoPage(
+        expect,
+        page,
+        resolveHilosPath(HilosPages.CONTACTS),
+        PAGE_READY,
+      )
+      await expectPageReady(expect, page)
+      await expect(page.getByTestId('conn-state')).toHaveText('connected')
+
+      await createTestAdmin(expect, secondPage)
+      await gotoPage(
+        expect,
+        secondPage,
+        resolveHilosPath(HilosPages.CONTACTS),
+        PAGE_READY,
+      )
+      await expectPageReady(expect, secondPage)
+      await expect(secondPage.getByTestId('conn-state')).toHaveText('connected')
+
+      await gotoPage(
+        expect,
+        guestPage,
+        resolveHilosPath(HilosPages.PUBLIC_CONTACTS),
+        PAGE_READY,
+      )
+      await expectPageReady(expect, guestPage)
+      await expect(guestPage.getByTestId('conn-state')).toHaveText('connected')
+
+      const firstLoadsBefore = firstLoads
+      const secondLoadsBefore = secondLoads
+      const guestLoadsBefore = guestLoads
+      const firstDocument = await watchClientDocument(page)
+      const secondDocument = await watchClientDocument(secondPage)
+      const guestDocument = await watchClientDocument(guestPage)
+      try {
+        const firstSection = page.getByTestId(
+          `contacts-admin-block-${block.id}`,
+        )
+        const secondSection = secondPage.getByTestId(
+          `contacts-admin-block-${block.id}`,
+        )
+        const guestBlock = guestPage.getByTestId('contacts-block').filter({
+          hasText: contactLabel,
+        })
+        const firstDialog = page.getByRole('dialog', {
+          name: 'Edit block',
+          exact: true,
+        })
+        const firstTitle = firstDialog.getByTestId('contacts-block-edit-title')
+        const firstDescription = firstDialog.getByTestId(
+          'contacts-block-edit-description',
+        )
+
+        await test.step('three open pages already show the saved block', async () => {
+          await expect(
+            firstSection.getByRole('heading', { level: 3 }),
+          ).toHaveText(blockTitle)
+          await expect(firstSection.locator('p')).toHaveText(blockDescription)
+          await expect(
+            secondSection.getByRole('heading', { level: 3 }),
+          ).toHaveText(blockTitle)
+          await expect(
+            guestBlock.getByRole('heading', { level: 2 }),
+          ).toHaveText(blockTitle)
+          await expect(guestBlock.locator('p')).toHaveText(blockDescription)
+          await expect(guestBlock.getByTestId('contacts-link')).toHaveText(
+            contactLabel,
+          )
+        })
+
+        await test.step('the first admin drafts a new title and leaves the description', async () => {
+          await firstSection
+            .getByTestId(`contacts-block-edit-open-${block.id}`)
+            .click()
+          await expect(firstDialog).toBeVisible()
+          await expect(firstTitle).toBeFocused()
+          await expect(firstTitle).toHaveValue(blockTitle)
+          await expect(firstDescription).toHaveValue(blockDescription)
+          await typeInto(firstTitle, renamedTitle)
+          await expect(firstDialog).toBeVisible()
+          await expect(firstTitle).toHaveValue(renamedTitle)
+          await expect(firstDescription).toHaveValue(blockDescription)
+        })
+
+        await test.step('the second admin clears the description and saves', async () => {
+          const secondDialog = secondPage.getByRole('dialog', {
+            name: 'Edit block',
+            exact: true,
+          })
+          const secondDescription = secondDialog.getByTestId(
+            'contacts-block-edit-description',
+          )
+          await secondSection
+            .getByTestId(`contacts-block-edit-open-${block.id}`)
+            .click()
+          await expect(secondDialog).toBeVisible()
+          await expect(
+            secondDialog.getByTestId('contacts-block-edit-title'),
+          ).toHaveValue(blockTitle)
+          await expect(secondDescription).toHaveValue(blockDescription)
+          // A standalone clear stays fill(''); the empty value still comes from the window.
+          await secondDescription.fill('')
+          await expect(secondDescription).toHaveValue('')
+          await clickSubmit(
+            expect,
+            secondDialog.getByTestId('contacts-block-edit-submit'),
+          )
+          await expect(secondDialog).toBeHidden()
+          await expect(
+            secondPage.getByTestId('hilos-toast-success'),
+          ).toContainText('Contact block saved.')
+          await secondDocument.unchanged()
+          expect(secondLoads).toBe(secondLoadsBefore)
+        })
+
+        await test.step('the open draft takes the cleared description and saves the new title', async () => {
+          await expect(firstDialog).toBeVisible()
+          await expect(firstDescription).toHaveValue('')
+          await expect(firstTitle).toHaveValue(renamedTitle)
+          await expect(
+            firstSection.getByRole('heading', { level: 3 }),
+          ).toHaveText(blockTitle)
+          await expect(firstSection.locator('p')).toHaveCount(0)
+          await clickSubmit(
+            expect,
+            firstDialog.getByTestId('contacts-block-edit-submit'),
+          )
+          await expect(firstDialog).toBeHidden()
+          await expect(page.getByTestId('hilos-toast-success')).toContainText(
+            'Contact block saved.',
+          )
+          await expect(
+            firstSection.getByRole('heading', { level: 3 }),
+          ).toHaveText(renamedTitle)
+          await expect(firstSection.locator('p')).toHaveCount(0)
+          await firstDocument.unchanged()
+          expect(firstLoads).toBe(firstLoadsBefore)
+        })
+
+        await test.step('the guest page opened at the start shows the saved block without reload', async () => {
+          await expect(
+            guestBlock.getByRole('heading', { level: 2 }),
+          ).toHaveText(renamedTitle)
+          await expect(guestBlock.locator('p')).toHaveCount(0)
+          await expect(guestPage.getByText(blockDescription)).toHaveCount(0)
+          await expect(guestBlock.getByTestId('contacts-link')).toHaveText(
+            contactLabel,
+          )
+          await firstDocument.unchanged()
+          await secondDocument.unchanged()
+          await guestDocument.unchanged()
+          expect(firstLoads).toBe(firstLoadsBefore)
+          expect(secondLoads).toBe(secondLoadsBefore)
+          expect(guestLoads).toBe(guestLoadsBefore)
+        })
+      } finally {
+        await firstDocument.dispose().catch(() => undefined)
+        await secondDocument.dispose().catch(() => undefined)
+        await guestDocument.dispose().catch(() => undefined)
+      }
+    } finally {
+      await guestContext.close()
+    }
+  } finally {
+    await secondContext.close()
   }
 })

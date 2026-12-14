@@ -10,6 +10,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Contacts\ContactsTestCommandConstants;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsBlockDeleteSignalData;
+use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
@@ -66,6 +67,7 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
     public const array AGENT_SIGNALS = [
         HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
         HilosSignalConstants::CONTACTS_BLOCK_DELETE => ContactsBlockDeleteSignalData::class,
+        HilosSignalConstants::CONTACTS_BLOCK_UPDATE => ContactsBlockUpdateSignalData::class,
         HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
         HilosSignalConstants::CONTACTS_CONTACT_DELETE => ContactsContactDeleteSignalData::class,
     ];
@@ -128,6 +130,15 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
                     throw new InvalidAgentSignalPayloadException($name, ContactsBlockDeleteSignalData::class, $delete);
                 }
                 $this->handleBlockDelete($delete);
+
+                break;
+
+            case HilosSignalConstants::CONTACTS_BLOCK_UPDATE:
+                $update = $data->data;
+                if (!$update instanceof ContactsBlockUpdateSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ContactsBlockUpdateSignalData::class, $update);
+                }
+                $this->handleBlockUpdate($update);
 
                 break;
 
@@ -333,6 +344,36 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
         }
         if ($refusal?->isInternal()) {
             $this->logAgentError('Removing a contact block failed: ' . $refusal->errorDetail);
+        }
+
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+    }
+
+    /**
+     * @param ContactsBlockUpdateSignalData $ask Replacement text, expected pair and gatekeeper correlation
+     * @throws InvalidArgumentException When the answer cannot be queued
+     */
+    private function handleBlockUpdate(ContactsBlockUpdateSignalData $ask): void
+    {
+        $refusal = null;
+        try {
+            $block = Hilos::$db->contactBlocks[$ask->id] ?? null;
+            if ($block === null) {
+                throw new ValidationException('The contact block no longer exists.');
+            }
+            if ($block->title !== $ask->expectedTitle || $block->description !== $ask->expectedDescription) {
+                throw new ValidationException(
+                    'The contact block changed elsewhere. Review the current values and save again.',
+                );
+            }
+            $block->actions->update($ask->title, $ask->description);
+        } catch (WiringRefusal $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        } catch (Throwable $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        }
+        if ($refusal?->isInternal()) {
+            $this->logAgentError('Updating a contact block failed: ' . $refusal->errorDetail);
         }
 
         $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));

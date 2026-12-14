@@ -937,11 +937,12 @@ For the section's rules, read [service-keys.md](service-keys.md).
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
 full rules live in [contacts.md](contacts.md). Steps 1 to 4, both Vue mounts
-of step 5, and block creation (`Add block`), block deletion (`Delete block`),
-contact creation (`Add contact`), and contact deletion (`Delete contact`) are
-in the code (`ContactsFeature::requirements()->requiredPages` enforces
+of step 5, and block creation (`Add block`), block edit (`Edit block`),
+block deletion (`Delete block`), contact creation (`Add contact`), and
+contact deletion (`Delete contact`) are in the code
+(`ContactsFeature::requirements()->requiredPages` enforces
 `AbstractHilosPublicContactsPage::class` and
-`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the remaining five
+`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the remaining four
 admin actions and the React and Angular mounts of step 5 stay with their
 marked leaves. Activate it in five steps:
 
@@ -982,10 +983,10 @@ marked leaves. Activate it in five steps:
    `hilosAdminViews()` via a lazy project wrapper `Contacts.vue` passing
    `:context="{ scopes, actions }"`, already mounted in `chat`,
    `binance-btc-tracker`, `pmd` and `roblox-game-server`, with `Add block`,
-   block deletion, `Add contact`, and contact deletion live and the remaining
-   five actions (not in the code yet — HIL-2493)
-   (not in the code yet — HIL-2496) (not in the code yet — HIL-2498)
-   (not in the code yet — HIL-2499) (not in the code yet — HIL-2500)), React
+   block edit, block deletion, `Add contact`, and contact deletion live and
+   the remaining four actions (not in the code yet — HIL-2496)
+   (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
+   (not in the code yet — HIL-2500)), React
    (not in the code yet — HIL-2501) (not in the code yet — HIL-2502), and
    Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 
