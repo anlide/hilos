@@ -515,11 +515,12 @@ abstract class AbstractPage implements ActionHostInterface
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return;
         }
-        $this->sendToUser(
-            SignalTypeConstants::PAGE_RESPONSE,
-            $acceptKey,
-            new PageResponseSignalData(static::PAGE, $own->over($snapshot), $own->pageSubscriptionProof),
-        );
+        $response = new PageResponseSignalData(static::PAGE, $own->over($snapshot), $own->pageSubscriptionProof);
+        if ($router === null) {
+            $this->sendToUser(SignalTypeConstants::PAGE_RESPONSE, $acceptKey, $response);
+        } else {
+            $router->queueFullPageResponse($this->agent->getAgentSignalSource(), $acceptKey, $response);
+        }
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return;
         }

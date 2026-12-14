@@ -26,6 +26,7 @@ use Hilos\Socket\Worker\DTO\WorkerTestAccountOperationProbeDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestAccountOperationProbedDTO;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -41,7 +42,9 @@ use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\PageAccessReassessment;
+use Hilos\Core\Page\PageErrorMessages;
 use Hilos\Core\Page\PageResendOutcome;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -98,6 +101,7 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosConnection as ViewHilosConnection;
 use Hilos\Runtime\View\Item\RtItem;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
@@ -126,6 +130,8 @@ use Hilos\Socket\Worker\DTO\WorkerTestCronFiredDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Utils\Logger;
+use JsonSerializable;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -961,7 +967,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
     public static function deferredPageAnswerCases(): array
     {
         return [
-            'current answer writes atomically behind handshake' => [
+            'current answer writes atomically behind handshake and skips a closed companion' => [
                 'scenario' => 'current',
                 'expectedFrames' => [
                     'part 0',
@@ -975,6 +981,64 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                 ],
                 'expectedLeft' => true,
                 'expectedEffectCount' => 1,
+                'expectedDebtStanding' => false,
+            ],
+            'an early companion encoding exception preserves the page and the next turn' => [
+                'scenario' => 'companion_encoding',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    SignalTypeConstants::PAGE_RESPONSE . ' accept-1',
+                    'after_response accept-1',
+                    WorkerAgentMessageDTO::class,
+                    SignalTypeConstants::TABLE_WINDOW . ' accept-1',
+                ],
+                'expectedLeft' => true,
+                'expectedEffectCount' => 1,
+                'expectedDebtStanding' => false,
+            ],
+            'encoding refusal precedes completion and the next good attempt pays' => [
+                'scenario' => 'encoding',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    SignalConstants::SUBSCRIPTION_PAGE_ERROR . ' accept-1',
+                    WorkerAgentMessageDTO::class,
+                    SignalConstants::DELIVERY_COMPLETE . ' accept-1',
+                    WorkerAgentMessageDTO::class,
+                    'debt_checked accept-1',
+                    'own_state accept-1',
+                    SignalTypeConstants::PAGE_RESPONSE . ' accept-1',
+                    'after_response accept-1',
+                    WorkerAgentMessageDTO::class,
+                    SignalTypeConstants::TABLE_WINDOW . ' accept-1',
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 1,
+                'expectedDebtStanding' => false,
+            ],
+            'standalone whole page refuses and pays while dropping a queued delta of the same subscription' => [
+                'scenario' => 'standalone_encoding',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    SignalConstants::SUBSCRIPTION_PAGE_ERROR . ' accept-1',
+                    WorkerAgentMessageDTO::class,
+                    'debt_checked accept-1',
+                    SignalTypeConstants::PAGE_RESPONSE . ' accept-1',
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => false,
+            ],
+            'standalone whole page loses its original tokenless registration' => [
+                'scenario' => 'standalone_replaced',
+                'expectedFrames' => ['part 0', 'final part 1', 'handshake accept-1', WorkerAgentMessageDTO::class],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
                 'expectedDebtStanding' => false,
             ],
             'merge between queueing and write cancels attempt and keeps debt' => [
@@ -1047,6 +1111,13 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                 'expectedEffectCount' => 0,
                 'expectedDebtStanding' => true,
             ],
+            'client replacement rejects the attempt on the original turn' => [
+                'scenario' => 'client_replaced',
+                'expectedFrames' => ['part 0', 'final part 1', 'handshake accept-1', WorkerAgentMessageDTO::class],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => true,
+            ],
         ];
     }
 
@@ -1055,13 +1126,14 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
      * write time as one atomic unit: a current attempt writes its early companion, main page_response,
      * and late companion contiguously ahead of an unrelated agent signal, applies its staged effect,
      * settles the page debt, and admits a dependent behind-guarded frame; an invalidated attempt, a
-     * retired stream, worker cleanup, or a replaced router drops every frame of the attempt and its
-     * dependent frame without running staged effects.
+     * retired stream, worker cleanup, or a replaced link drops every frame of the attempt and its
+     * dependent frame. A current unencodable full answer refuses in that turn, once per debt cycle.
+     * An early companion whose serializer throws is skipped while the page and following frames leave in order.
      *
-     * @param string $scenario Branch exercising validity, invalidation, stream retirement, cleanup, or router replacement
+     * @param string $scenario Branch exercising admission, encoding, or cancellation of the held turn
      * @param list<string> $expectedFrames Exact frames written to the daemon link, in order
-     * @param bool $expectedLeft Whether the attempt's main frame leaves the worker
-     * @param int $expectedEffectCount Number of times the attempt's staged consequence runs
+     * @param bool $expectedLeft Whether the first attempt's main frame leaves the worker
+     * @param int $expectedEffectCount Number of staged consequences that run
      * @param bool $expectedDebtStanding Whether the connection's page debt still stands on the original router after the run
      */
     #[DataProvider('deferredPageAnswerCases')]
@@ -1074,6 +1146,53 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
     ): void {
         $acceptKey = 'accept-1';
         $page = 'deferred_page';
+        $standalone = in_array($scenario, ['standalone_encoding', 'standalone_replaced'], true);
+        $encodingFailure = in_array($scenario, ['encoding', 'standalone_encoding'], true);
+        $startsWithDebt = !$encodingFailure && !$standalone;
+        $deliveryId = $scenario === 'encoding' ? $acceptKey . ':1' : null;
+        $source = new SignalSource(SignalSource::AGENT, WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE);
+        $companionEncodingFailure = $scenario === 'companion_encoding';
+        $encodableAnswer = $scenario === 'current' || $companionEncodingFailure;
+        $throwingCompanion = new class ('own_state') extends SystemSignalDTO {
+            public int $encodings = 0;
+
+            /** @return never The state calculation throws before producing data */
+            public function toArray(): never
+            {
+                ++$this->encodings;
+
+                throw new LogicException('Could not calculate own state');
+            }
+        };
+        $ownState = $companionEncodingFailure ? $throwingCompanion : new SystemSignalDTO('own_state');
+        $amount = new class ($encodableAnswer ? 42.0 : INF) implements JsonSerializable {
+            public int $encodings = 0;
+
+            /** @param float $value Amount assembled into the page payload */
+            public function __construct(private readonly float $value)
+            {
+            }
+
+            /** @return float Amount written into the IPC envelope */
+            public function jsonSerialize(): float
+            {
+                ++$this->encodings;
+
+                return $this->value;
+            }
+        };
+        $closedCompanion = new class ('closed_companion') extends SystemSignalDTO {
+            public int $encodings = 0;
+
+            /** @return array<string, float> Test companion data */
+            public function toArray(): array
+            {
+                ++$this->encodings;
+
+                return ['amount' => INF];
+            }
+        };
+        $response = new PageResponseSignalData($page, new PagePayload(data: ['amount' => $amount, 'label' => 'private page data']));
         $rtContext = new WorkerRtSyncStreamHoldTestConnectionsContext();
         $rtContext->configure();
         $rtContext->connectionsSource()->add(WorkerRtSyncStreamHoldTestConnection::create($acceptKey, 7));
@@ -1082,11 +1201,13 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 
         $agent = $scenario === 'cleanup' ? new WorkerRtSyncStreamHoldTestAgent() : null;
         $effectCount = 0;
-        $attempt = null;
+        $attempts = [];
         $originalRouter = null;
         $stepTwoRan = false;
         $synchronousClosedStreamChecked = false;
         $frameLimit = in_array($scenario, ['closed_stream', 'cleanup'], true) ? PHP_INT_MAX : count($expectedFrames);
+        $logFile = tempnam(sys_get_temp_dir(), 'hilos-deferred-page-answer');
+        self::assertIsString($logFile);
 
         $manager = new WorkerRtSyncStreamHoldTestWriter(
             new RtSyncCreatedSignalData(
@@ -1099,8 +1220,17 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                 1 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use (
                     $acceptKey,
                     $page,
+                    $response,
+                    $source,
+                    $ownState,
+                    $closedCompanion,
+                    $encodableAnswer,
+                    $standalone,
+                    $encodingFailure,
+                    $startsWithDebt,
+                    $deliveryId,
                     &$effectCount,
-                    &$attempt,
+                    &$attempts,
                     &$originalRouter,
                 ): void {
                     $writer->client->answering = false;
@@ -1110,69 +1240,102 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 
                     $identity = PageHandoffIdentity::current($acceptKey);
                     self::assertNotNull($identity);
-                    $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($acceptKey, $page, ['tab' => 'one']));
+                    $router->subscribeToPage($page,
+                        new WebSocketPageSubscribeSignalDTO($acceptKey, $page, ['tab' => 'one'], deliveryId: $deliveryId));
                     $subscription = $router->pageSubscription($acceptKey);
                     self::assertNotNull($subscription);
                     $subscription->admittedIdentity = $identity;
-                    self::assertTrue($router->markPageDeliveryFailure($acceptKey));
+                    if ($startsWithDebt) {
+                        self::assertTrue($router->markPageDeliveryFailure($acceptKey));
+                    }
 
                     WorkerRtSyncStreamHoldTestWriter::answerSocket('handshake', $acceptKey, new HandshakeResponseSignalData());
 
                     $fanOutContext = new PageSubscriptionContext($router, $acceptKey, $subscription)->forFanOutAnswer();
-                    $outcome = $router->withPageFanOutAnswer(
-                        $fanOutContext,
-                        static function () use ($router, $acceptKey, $page, &$effectCount, &$attempt): PageResendOutcome {
-                            WorkerRtSyncStreamHoldTestWriter::answerSocket('own_state', $acceptKey, new SystemSignalDTO('own_state'));
-                            WorkerRtSyncStreamHoldTestWriter::answerSocket(
-                                SignalTypeConstants::PAGE_RESPONSE,
-                                $acceptKey,
-                                new PageResponseSignalData($page, new PagePayload()),
+                    $onLeave = static function () use (&$effectCount): void {
+                        ++$effectCount;
+                    };
+                    $queueAnswer = static function (PageResponseSignalData $answer) use (
+                        $router, $acceptKey, $source, $standalone, $fanOutContext, $identity, $onLeave,
+                        $ownState, $closedCompanion, $encodableAnswer, &$attempts,
+                    ): void {
+                        if ($standalone) {
+                            $router->queueFullPageResponse($source, $acceptKey, $answer);
+                        } else {
+                            $attempts[] = self::queueDeferredPageAttempt(
+                                $router, $fanOutContext, $identity, $answer, $onLeave, $ownState, $encodableAnswer ? $closedCompanion : null,
                             );
-                            $router->stagePageAnswerEffect($acceptKey, static function () use (&$effectCount): void {
-                                ++$effectCount;
-                            });
-                            WorkerRtSyncStreamHoldTestWriter::agentSignal();
-                            WorkerRtSyncStreamHoldTestWriter::answerSocket('after_response', $acceptKey, new SystemSignalDTO('after_response'));
-                            $attempt = $router->pageDeliveryFailurePayer($acceptKey);
+                        }
+                    };
+                    $queueAnswer($response);
+                    if ($standalone) {
+                        WorkerRtSyncStreamHoldTestWriter::agentSignal();
+                    }
+                    if (!$encodingFailure) {
+                        return;
+                    }
 
-                            return PageResendOutcome::Answered;
-                        },
-                        $identity,
-                    );
+                    if ($deliveryId !== null) {
+                        WorkerRtSyncStreamHoldTestWriter::answerSocket(
+                            SignalConstants::DELIVERY_COMPLETE, $acceptKey, new DeliveryCompleteSignalData($page, $deliveryId),
+                        );
+                    }
+                    $queueAnswer($response);
+                    if ($standalone) {
+                        $built = false;
+                        Hilos::$browser->publishPageData($page, $acceptKey, static function () use (&$built): PagePayload {
+                            $built = true;
 
-                    self::assertSame(PageResendOutcome::Answered, $outcome);
-                    self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
-                    self::assertTrue($router->hasPageDeliveryFailure($acceptKey));
-                    self::assertSame($attempt, $router->pageDeliveryFailurePayer($acceptKey));
-
+                            return new PagePayload(data: ['portion' => 'delta']);
+                        }, []);
+                        self::assertTrue($built);
+                    }
                     $router->queueGuardedSignal(
-                        new SignalSource(SignalSource::AGENT, WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE),
+                        $source,
                         new SignalType(SignalTypeConstants::WS_USER),
-                        new SignalName(SignalTypeConstants::TABLE_WINDOW),
-                        new WebSocketSignalData(new SystemSignalDTO(SignalTypeConstants::TABLE_WINDOW), $acceptKey),
-                        static fn (): bool => $attempt->hasLeft(),
+                        new SignalName('debt_checked'),
+                        new WebSocketSignalData(new SystemSignalDTO('debt_checked'), $acceptKey),
+                        static function () use ($router, $acceptKey, &$effectCount): bool {
+                            self::assertTrue($router->hasPageDeliveryFailure($acceptKey));
+                            self::assertNull($router->pageDeliveryFailurePayer($acceptKey));
+                            self::assertSame(0, $effectCount);
+
+                            return true;
+                        },
                     );
+                    $queueAnswer(new PageResponseSignalData($page, new PagePayload(data: ['amount' => 42])));
                 },
                 2 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use (
                     $scenario,
                     $acceptKey,
                     $page,
+                    $amount,
+                    $logFile,
+                    $startsWithDebt,
                     &$effectCount,
-                    &$attempt,
+                    &$attempts,
                     &$originalRouter,
                     &$stepTwoRan,
                     &$synchronousClosedStreamChecked,
                 ): void {
                     $stepTwoRan = true;
                     self::assertInstanceOf(SignalRouter::class, $originalRouter);
-                    self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
+                    $attempt = $attempts[0] ?? null;
                     self::assertSame(['part 0'], $writer->client->written());
                     self::assertSame(0, $effectCount);
-                    self::assertFalse($attempt->isDecided());
-                    self::assertSame($attempt, $originalRouter->pageDeliveryFailurePayer($acceptKey));
+                    self::assertSame(0, $amount->encodings);
+                    self::assertStringNotContainsString('Page response encoding failed', file_get_contents($logFile));
+                    self::assertSame($startsWithDebt, $originalRouter->hasPageDeliveryFailure($acceptKey));
+                    self::assertSame($startsWithDebt ? $attempt : null, $originalRouter->pageDeliveryFailurePayer($acceptKey));
+                    foreach ($attempts as $queuedAttempt) {
+                        self::assertFalse($queuedAttempt->isDecided());
+                    }
 
                     switch ($scenario) {
                         case 'current':
+                        case 'companion_encoding':
+                        case 'encoding':
+                        case 'standalone_encoding':
                             $writer->client->answer();
                             break;
 
@@ -1189,6 +1352,12 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                             $writer->client->answer();
                             break;
 
+                        case 'standalone_replaced':
+                            $originalRouter->unsubscribeFromPage($page, new WebSocketPageUnsubscribeSignalDTO($acceptKey));
+                            $originalRouter->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($acceptKey, $page, ['tab' => 'one']));
+                            $writer->client->answer();
+                            break;
+
                         case 'rt_staleness':
                             RtStaleness::mark(WorkerRtSyncStreamHoldTestConnectionsContext::CONNECTIONS, [$acceptKey], 123.5);
                             $writer->client->answer();
@@ -1200,6 +1369,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                                 RtNativeRetirement::hasPending(),
                                 'The synchronous check runs before RtNativeRetirement drains retired turns',
                             );
+                            self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
                             self::assertTrue($attempt->isDecided());
                             self::assertFalse($attempt->hasLeft());
                             self::assertSame(0, $effectCount);
@@ -1218,6 +1388,15 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                             Hilos::initSignalRouter(new SignalRouter());
                             $writer->client->answer();
                             break;
+
+                        case 'client_replaced':
+                            $writer->client->answer();
+                            $ack = $writer->client->getNextMessage();
+                            self::assertInstanceOf(WorkerRtSyncStreamDTO::class, $ack);
+                            new ReflectionProperty(WorkerManager::class, 'daemonClient')->setValue(
+                                $writer, new WorkerRtSyncStreamHoldTestClient([$ack]),
+                            );
+                            break;
                     }
                 },
             ],
@@ -1225,12 +1404,16 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
             runCleanup: $scenario === 'cleanup',
         );
 
+        Logger::setLogFile($logFile);
         try {
             $manager->run();
             while (RtNativeRetirement::hasPending()) {
                 RtNativeRetirement::advance(new RtWorkBudget());
             }
+            $log = file_get_contents($logFile);
         } finally {
+            Logger::resetLogFile();
+            unlink($logFile);
             $manager->unbindRtPass();
             while (RtNativeRetirement::hasPending()) {
                 RtNativeRetirement::advance(new RtWorkBudget());
@@ -1243,14 +1426,54 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 
         self::assertTrue($stepTwoRan);
         self::assertInstanceOf(SignalRouter::class, $originalRouter);
-        self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
+        self::assertIsString($log);
+        self::assertSame([], $manager->failures, $log);
         self::assertSame($expectedFrames, $manager->client->written());
-        self::assertTrue($attempt->isDecided());
-        self::assertSame($expectedLeft, $attempt->hasLeft());
+        self::assertSame([], new ReflectionProperty(WorkerManager::class, 'waitingInTurn')->getValue($manager));
+        foreach ($attempts as $attempt) {
+            self::assertTrue($attempt->isDecided());
+        }
+        self::assertSame(
+            $standalone ? [] : ($encodingFailure ? [false, false, true] : [$expectedLeft]),
+            array_map(static fn (PageAnswerAttempt $attempt): bool => $attempt->hasLeft(), $attempts),
+        );
         self::assertSame($expectedEffectCount, $effectCount);
         self::assertSame($expectedDebtStanding, $originalRouter->hasPageDeliveryFailure($acceptKey));
         self::assertNull($originalRouter->pageDeliveryFailurePayer($acceptKey));
-        self::assertSame([], $manager->failures);
+        self::assertSame($encodingFailure ? 2 : (int) $expectedLeft, $amount->encodings);
+        self::assertSame((int) $companionEncodingFailure, $throwingCompanion->encodings);
+        self::assertSame(0, $closedCompanion->encodings);
+        self::assertSame((int) $encodingFailure, substr_count($log, 'Page response encoding failed'));
+        if ($encodingFailure) {
+            self::assertStringContainsString("page={$page}, acceptKey={$acceptKey}, reason=Inf and NaN cannot be JSON encoded", $log);
+            self::assertStringNotContainsString('private page data', $log);
+            $reply = $manager->client->sentFrames()[3];
+            self::assertInstanceOf(WorkerAgentMessageDTO::class, $reply);
+            self::assertInstanceOf(WebSocketSignalData::class, $reply->signal->data);
+            $refusal = $reply->signal->data->data;
+            self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $refusal);
+            $error = PageErrorMessages::forStatus(HttpConstants::HTTP_INTERNAL_ERROR);
+            self::assertSame($page, $refusal->page);
+            self::assertSame(HttpConstants::HTTP_INTERNAL_ERROR, $refusal->httpCode);
+            self::assertSame('internal_error', $refusal->errorCode);
+            self::assertSame($error->title, $refusal->title);
+            self::assertSame($error->message, $refusal->message);
+            if ($deliveryId === null) {
+                self::assertArrayNotHasKey(WebSocketPageSubscribeSignalDTO::DELIVERY_ID, $reply->signal->meta);
+            } else {
+                self::assertSame($deliveryId, $reply->signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID]);
+            }
+        }
+        if ($scenario === 'standalone_encoding') {
+            $pagePayloads = [];
+            foreach ($manager->client->sentFrames() as $frame) {
+                if ($frame instanceof WorkerAgentMessageDTO && $frame->signal->data instanceof WebSocketSignalData
+                    && $frame->signal->data->data instanceof PageResponseSignalData) {
+                    $pagePayloads[] = $frame->signal->data->data->payload->data;
+                }
+            }
+            self::assertSame([['amount' => 42]], $pagePayloads);
+        }
         if ($scenario === 'closed_stream') {
             self::assertTrue($synchronousClosedStreamChecked);
         }
@@ -1258,6 +1481,65 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
             self::assertSame([self::COLLECTION, WorkerRtSyncStreamHoldTestAgent::STOPPED], $agent->heard);
             self::assertSame([], $manager->activeAgents());
         }
+    }
+
+    /**
+     * Queues an attempt and its companions across an independent agent frame, with one frame behind its guard.
+     *
+     * @param SignalRouter $router Router receiving the frames
+     * @param PageSubscriptionContext $context Original page address
+     * @param PageHandoffIdentity $identity Admitted browser identity
+     * @param PageResponseSignalData $response Full response held at the exit
+     * @param Closure(): void $onLeave Consequence staged behind the whole page
+     * @param SystemSignalDTO $ownState Admitted early companion
+     * @param ?SystemSignalDTO $closedCompanion Companion whose guard refuses it at exit
+     * @return PageAnswerAttempt Attempt whose exit the case observes
+     */
+    private static function queueDeferredPageAttempt(
+        SignalRouter $router,
+        PageSubscriptionContext $context,
+        PageHandoffIdentity $identity,
+        PageResponseSignalData $response,
+        Closure $onLeave,
+        SystemSignalDTO $ownState,
+        ?SystemSignalDTO $closedCompanion = null,
+    ): PageAnswerAttempt {
+        $acceptKey = $context->acceptKey;
+        $attempt = null;
+        $outcome = $router->withPageFanOutAnswer(
+            $context,
+            static function () use ($router, $acceptKey, $response, $onLeave, $ownState, $closedCompanion, &$attempt): PageResendOutcome {
+                $attempt = new ReflectionProperty(SignalRouter::class, 'pageAnswerAttempt')->getValue($router);
+                WorkerRtSyncStreamHoldTestWriter::answerSocket($ownState->systemName, $acceptKey, $ownState);
+                if ($closedCompanion !== null) {
+                    $router->queueGuardedSignal(
+                        new SignalSource(SignalSource::AGENT, WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE),
+                        new SignalType(SignalTypeConstants::WS_USER),
+                        new SignalName($closedCompanion->systemName),
+                        new WebSocketSignalData($closedCompanion, $acceptKey),
+                        static fn (): bool => false,
+                    );
+                }
+                WorkerRtSyncStreamHoldTestWriter::answerSocket(SignalTypeConstants::PAGE_RESPONSE, $acceptKey, $response);
+                $router->stagePageAnswerEffect($acceptKey, $onLeave);
+                WorkerRtSyncStreamHoldTestWriter::agentSignal();
+                WorkerRtSyncStreamHoldTestWriter::answerSocket('after_response', $acceptKey, new SystemSignalDTO('after_response'));
+
+                return PageResendOutcome::Answered;
+            },
+            $identity,
+        );
+        self::assertSame(PageResendOutcome::Answered, $outcome);
+        self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
+        $router->queueGuardedSignal(
+            new SignalSource(SignalSource::AGENT, WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalTypeConstants::TABLE_WINDOW),
+            new WebSocketSignalData(new SystemSignalDTO(SignalTypeConstants::TABLE_WINDOW), $acceptKey),
+            static fn (): bool => $attempt->hasLeft(),
+        );
+
+        return $attempt;
     }
 
     /**
@@ -2333,8 +2615,10 @@ final class WorkerRtSyncStreamHoldTestClient extends WorkerDaemonClient
         $this->frames[] = $frame;
     }
 
+    /** @param string $line Complete IPC line sent by the worker */
     public function sendEncodedLine(string $line): void
     {
+        TestCase::assertNotSame(WorkerDTO::JSON_ENCODING_FAILURE . "\n", $line);
         $this->sent[] = WorkerDTO::factoryWorkerDTO($line);
     }
 
@@ -2343,6 +2627,11 @@ final class WorkerRtSyncStreamHoldTestClient extends WorkerDaemonClient
      */
     public function send(WorkerDTO|array $data): void
     {
+        if ($data instanceof WorkerAgentMessageDTO && $data->signal->data instanceof WebSocketSignalData) {
+            $this->sendEncodedLine(self::encodeLine($data));
+
+            return;
+        }
         $this->sent[] = $data;
         if ($data instanceof WorkerRtSyncStreamDTO && $data->frame->isPart()) {
             $part = $data->frame;

@@ -400,6 +400,12 @@ exception: it follows its own resume path, described in
 and acquires no page debt. An error on access reassessment or a subscription
 update owes the same full page until a complete answer is sent.
 
+A complete `page_response` for a still-current source registration that cannot
+be JSON-encoded also opens this page debt: no part of the page was delivered,
+so the subscription still waits for a whole answer. If that registration has
+already been replaced, the attempt opens no debt on the new subscription and
+reports no error against it.
+
 There is one debt per window and one per page subscription, whoever set it:
 a window that froze and was then refused is still one window owed whole.
 What the tab was told decides only what it
@@ -460,6 +466,24 @@ exit, while the debt stands after the exit. If the paying answer leaves, the
 error frame follows the `page_response` (whose arrival cleared the earlier
 error on the tab); if the paying answer is canceled and does not leave, both
 the staged release and the error frame are dropped with it.
+
+A full `page_response` that cannot be JSON-encoded is decided at the worker's
+IPC exit against the source registration that produced it, including when a
+`handshake_response` turn holds the stream while it waits on RT and the
+deferred write later reaches that stream. If that
+registration is no longer current, discard the answer, its companion frames,
+and its staged consequences without reporting against the replacement. For a
+current registration with no page debt, discard those same outputs, open the
+debt once, and emit a separate, address-guarded `subscription_page_error` at
+the full answer's position, carrying its delivery metadata and admission guard.
+On an initial subscription it exits before the existing `delivery_complete`.
+The error uses HTTP 500 / `internal_error` and the standard 500 message. The
+one diagnostic for opening the debt records the page, `acceptKey`, and concrete
+encoding reason, with no page data. If that registration's debt already stands
+or is temporarily being paid, another encoding failure keeps that debt and its
+current payer; it emits neither another refusal nor another diagnostic. The
+separate error for an independent failure during a paying answer still follows
+the rule above.
 
 Only the answer itself — and the paths that guard their follow-up work behind
 its exit — tells a debt being paid from a standing one. The facet counts
@@ -535,6 +559,12 @@ domain refusal as an ordinary `subscription_page_error`, without the deletion
 `transitionMessage`; that refusal leaves the debt standing. The permission is
 for that call only, so the debt waits for the next eligible fact and its
 ordinary probe stays silent.
+
+A suitable fact can retry an encoding debt with the whole `page_response`. If
+that answer cannot be encoded again while the same debt stands, keep the debt
+and send neither another error frame nor another diagnostic. A successful whole
+answer pays it on its normal worker exit; a new registration closes that cycle
+and starts its own.
 
 A try that fails again writes no new log line: the line was written when the
 debt was set. Set aside a window that could

@@ -7,7 +7,9 @@ namespace Hilos\Core\Router;
 use Closure;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Throwable;
+use WeakReference;
 
 /**
  * Local outcome and queue admission state for one synchronous page answer attempt.
@@ -33,6 +35,9 @@ final class PageAnswerAttempt
 
     /** @var PageAnswerOutcome Main frame accepted into FIFO by this attempt */
     private PageAnswerOutcome $outcome = PageAnswerOutcome::None;
+
+    /** @var ?WeakReference<SignalDTO> Full answer envelope owned by the queue */
+    private ?WeakReference $queuedResponse = null;
 
     /** @var bool Whether a concrete page handler frame has already claimed this attempt */
     private bool $claimed = false;
@@ -133,6 +138,18 @@ final class PageAnswerAttempt
     public function hasAcceptedResponse(): bool
     {
         return !$this->canceled && $this->outcome === PageAnswerOutcome::Response;
+    }
+
+    /** @param SignalDTO $signal First accepted whole page for this attempt */
+    public function rememberQueuedResponse(SignalDTO $signal): void
+    {
+        $this->queuedResponse ??= WeakReference::create($signal);
+    }
+
+    /** @return ?SignalDTO Full answer an early companion depends on */
+    public function queuedResponse(): ?SignalDTO
+    {
+        return $this->hasAcceptedResponse() ? $this->queuedResponse?->get() : null;
     }
 
     /**

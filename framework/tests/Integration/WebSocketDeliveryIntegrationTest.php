@@ -118,6 +118,7 @@ use Hilos\Core\Page\Exception\PageResourceNotFoundException;
 use Hilos\Core\Page\Exception\PageUnauthorizedException;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageDeliveryReleaser;
+use Hilos\Core\Page\PageErrorMessages;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageResource;
 use Hilos\Core\Page\PageResourceAnswer;
@@ -237,8 +238,10 @@ use Hilos\Tests\Unit\SessionViewConnections;
 use Hilos\Tests\Unit\SessionViewStates;
 use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
+use Hilos\Utils\Logger;
 use Closure;
 use Generator;
+use JsonSerializable;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -6355,6 +6358,29 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         yield 'owed resend: full recovery answer keeps own_state before page_response and clears debt' => [
             'resend_owed', 'ok', true, PageResendOutcome::Answered, $fullFrames, false, null,
         ];
+        yield 'resend: a non-finite page payload reports once until a whole reply exits' => [
+            'resend_encoding', 'non_finite', false, null, $errorFrames, true, HttpConstants::HTTP_INTERNAL_ERROR,
+        ];
+        yield 'cold subscribe: refusal for a non-finite page precedes completion and reassess recovers' => [
+            'cold_encoding', 'non_finite', false, null, $coldErrorFrames, true, HttpConstants::HTTP_INTERNAL_ERROR,
+        ];
+        yield 'cold subscribe: a throwing after-hook still leaves one encoding refusal before completion' => [
+            'cold_encoding', 'non_finite_after_hook', false, null, $coldErrorFrames, true, HttpConstants::HTTP_INTERNAL_ERROR,
+        ];
+        $replacedColdFrames = [
+            $before, [SignalTypeConstants::RT_STALENESS, $target], $during, [SignalConstants::DELIVERY_COMPLETE, $target], $after,
+        ];
+        yield 'cold subscribe: a replaced same-page registration receives no refusal from the earlier response' => [
+            'cold_replaced', 'non_finite', false, null, $replacedColdFrames, false, null,
+        ];
+        yield 'cold subscribe: a replaced same-page registration receives no encodable response from the earlier token' => [
+            'cold_replaced', 'ok', false, null, $replacedColdFrames, false, null,
+        ];
+        yield 'standalone whole response: only an admitted whole response can open or pay its debt' => [
+            'standalone_encoding', 'non_finite', false, null, [
+                $before, [SignalConstants::SUBSCRIPTION_PAGE_ERROR, $target], [SignalTypeConstants::PAGE_RESPONSE, $other], $after,
+            ], true, HttpConstants::HTTP_INTERNAL_ERROR,
+        ];
     }
 
     /**
@@ -6389,9 +6415,20 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         };
 
         try {
-            if ($entry !== 'cold') {
-                $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($key, $page, $params));
+            if (!in_array($entry, ['cold', 'cold_encoding', 'cold_replaced'], true)) {
+                $deliveryId = $entry === 'resend_encoding' ? $key . ':1' : null;
+                $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($key, $page, $params, deliveryId: $deliveryId));
                 $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+            }
+            if (in_array($entry, ['resend_encoding', 'cold_encoding', 'cold_replaced'], true)) {
+                $this->assertWorkerPageEncodingDebt(
+                    $router, $worker, $daemon, $reader, $queueIndependent, $expectedFrames, $entry, $outcomeKind,
+                );
+                return;
+            }
+            if ($entry === 'standalone_encoding') {
+                $this->assertStandalonePageEncodingDebt($router, $worker, $daemon, $reader, $queueIndependent, $expectedFrames);
+                return;
             }
             if ($seedDebt) {
                 $router->markPageDeliveryFailure($key);
@@ -6445,25 +6482,13 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
 
             $queueIndependent('independent_before', $key);
             if ($entry === 'cold') {
-                $worker->handleDaemonMessage(new DaemonAgentMessageDTO(
-                    DeliveryFlowAgent::AGENT_TYPE,
-                    new SignalDTO(
-                        new SignalSource(SignalSource::WEBSOCKET),
-                        new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
-                        new SignalName($page),
-                        new WebSocketPageSubscribeSignalDTO($key, $page, $params, deliveryId: $key . ':1'),
-                    ),
-                ));
+                $this->dispatchWorkerPageDelivery(
+                    $worker, SignalTypeConstants::PAGE_SUBSCRIBE,
+                    new WebSocketPageSubscribeSignalDTO($key, $page, $params, deliveryId: $key . ':1'),
+                );
             } elseif ($entry === 'reassess') {
-                $worker->handleDaemonMessage(new DaemonAgentMessageDTO(
-                    DeliveryFlowAgent::AGENT_TYPE,
-                    new SignalDTO(
-                        new SignalSource(SignalSource::WORKER),
-                        new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS),
-                        new SignalName($page),
-                        new WebSocketPageSubscribeSignalDTO($key, $page, $params),
-                    ),
-                ));
+                $this->dispatchWorkerPageDelivery($worker, SignalTypeConstants::PAGE_ACCESS_REASSESS,
+                    new WebSocketPageSubscribeSignalDTO($key, $page, $params));
             } elseif ($entry === 'resend_first_failure') {
                 $this->browser->record(SourceChange::dbUpdated('fixture', 'observed', ['name' => 'updated']));
                 self::assertSame([], $this->browser->flushToSignalRouter());
@@ -6528,6 +6553,261 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $daemon->close();
             socket_close($reader);
             Hilos::$sr = $masterRouter;
+        }
+    }
+
+    private function dispatchWorkerPageDelivery(DeliveryFlowWorker $worker, string $type, WebSocketPageSubscribeSignalDTO $request): void
+    {
+        $worker->handleDaemonMessage(new DaemonAgentMessageDTO(
+            DeliveryFlowAgent::AGENT_TYPE,
+            new SignalDTO(
+                new SignalSource($type === SignalTypeConstants::PAGE_SUBSCRIBE ? SignalSource::WEBSOCKET : SignalSource::WORKER),
+                new SignalType($type),
+                new SignalName($request->page ?? DeliveryFlowPage::PAGE),
+                $request,
+            ),
+        ));
+    }
+
+    /**
+     * @param Closure(string, string): void $queueIndependent Queues a frame outside the page attempt
+     * @param list<array{string, string}> $firstFailureFrames First addressed refusal and neighboring frames
+     */
+    private function assertWorkerPageEncodingDebt(
+        SignalRouter $router,
+        DeliveryFlowWorker $worker,
+        WorkerDaemonClient $daemon,
+        Socket $reader,
+        Closure $queueIndependent,
+        array $firstFailureFrames,
+        string $entry,
+        string $outcomeKind,
+    ): void {
+        $page = $this->factory->page();
+        $key = 'target';
+        $other = 'other';
+        $page->projection = static fn () => $queueIndependent('independent_during', $other);
+        $this->browser->sendWholeOnFact = true;
+        $this->browser->bindPageResender($worker);
+        $this->browser->accessDependsOnIdentity = true;
+        $throwsAfterFirstResponse = $outcomeKind === 'non_finite_after_hook';
+        $throwAfterResponse = $throwsAfterFirstResponse;
+        $left = 0;
+        $page->afterResponse = static function (string $acceptKey) use ($router, &$left, &$throwAfterResponse): void {
+            $router->stagePageAnswerEffect($acceptKey, static function () use (&$left): void {
+                ++$left;
+            });
+            if ($throwAfterResponse) {
+                $throwAfterResponse = false;
+                throw new RuntimeException('after-response callback failed');
+            }
+        };
+        $bad = new PagePayload(data: ['amount' => INF, 'label' => 'private page data']);
+        $amount = new class implements JsonSerializable {
+            public int $encodings = 0;
+
+            public function jsonSerialize(): int
+            {
+                ++$this->encodings;
+                return 42;
+            }
+        };
+        $good = new PagePayload(data: ['amount' => $amount]);
+        $silent = [['independent_during', $other]];
+        $refusal = [...$silent, [SignalConstants::SUBSCRIPTION_PAGE_ERROR, $key]];
+        $answer = [
+            ['own_state', $key],
+            ...$silent,
+            [SignalTypeConstants::PAGE_RESPONSE, $key],
+            [SignalTypeConstants::TABLE_FACET_COUNTS, $key],
+            ['after_response', $key],
+        ];
+
+        $logFile = tempnam(sys_get_temp_dir(), 'hilos-page-answer-encoding');
+        self::assertIsString($logFile);
+        Logger::setLogFile($logFile);
+        try {
+            $cycles = [
+                'first failure' => [[$bad], $firstFailureFrames, true, 1, 0],
+                'repeat of the same payload' => [[$bad], $silent, true, 1, 0],
+                'repeat with a newer payer already queued' => [[$bad, $good], [...$silent, ...$answer], false, 1, 1],
+                'already queued answer pays a newly opened debt' => [[$bad, $good], [...$refusal, ...$answer], false, 2, 2],
+                'failure after payment opens a new cycle' => [[$bad], $refusal, true, 3, 2],
+            ];
+            if ($entry === 'cold_replaced') {
+                $initial = $outcomeKind === 'ok' ? new PagePayload(data: ['amount' => 42]) : $bad;
+                $cycles = ['first failure' => [[$initial], $firstFailureFrames, false, 0, 0]];
+            }
+            foreach ($cycles as $step => [$payloads, $expectedFrames, $owesPage, $diagnostics, $expectedLeaves]) {
+                if ($step === 'first failure') {
+                    $queueIndependent('independent_before', $key);
+                }
+                foreach ($payloads as $payload) {
+                    $page->payload = $payload;
+                    if ($entry !== 'resend_encoding' && $step === 'first failure') {
+                        $this->dispatchWorkerPageDelivery(
+                            $worker, SignalTypeConstants::PAGE_SUBSCRIBE,
+                            new WebSocketPageSubscribeSignalDTO($key, params: ['key' => 'same'], deliveryId: $key . ':1'),
+                        );
+                        if ($entry === 'cold_replaced') {
+                            $router->subscribeToPage($page::PAGE,
+                                new WebSocketPageSubscribeSignalDTO($key, $page::PAGE, deliveryId: $key . ':2'));
+                            $router->bindPageAgent($key, $page::PAGE, DeliveryFlowAgent::AGENT_TYPE, null);
+                        }
+                    } elseif ($entry === 'cold_encoding' && ($step === 'repeat of the same payload'
+                        || $payload === $good || $step === 'failure after payment opens a new cycle')) {
+                        $this->dispatchWorkerPageDelivery(
+                            $worker, SignalTypeConstants::PAGE_ACCESS_REASSESS,
+                            new WebSocketPageSubscribeSignalDTO($key, $page::PAGE, ['key' => 'same']),
+                        );
+                    } else {
+                        $this->browser->record(SourceChange::dbUpdated('fixture', 'observed', ['name' => $step]));
+                        self::assertSame([], $this->browser->flushToSignalRouter());
+                    }
+                }
+                if ($step === 'first failure') {
+                    $queueIndependent('independent_after', $other);
+                    self::assertSame($throwsAfterFirstResponse, $router->hasPageDeliveryFailure($key));
+                }
+
+                $frames = [];
+                foreach ($this->drainWorkerSignals($worker, $daemon, $reader, count($expectedFrames)) as $signal) {
+                    self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                    $frames[] = [$signal->signalName->getName(), $signal->data->targetAcceptKey];
+                    $payload = $signal->data->data;
+                    if ($payload instanceof PageSubscriptionErrorSignalData) {
+                        $error = PageErrorMessages::forStatus(HttpConstants::HTTP_INTERNAL_ERROR);
+                        self::assertSame($page::PAGE, $payload->page);
+                        self::assertSame(HttpConstants::HTTP_INTERNAL_ERROR, $payload->httpCode);
+                        self::assertSame('internal_error', $payload->errorCode);
+                        self::assertSame($error->title, $payload->title);
+                        self::assertSame($error->message, $payload->message);
+                        self::assertSame($page::PAGE, $signal->meta[WebSocketPageSubscribeSignalDTO::PAGE]);
+                        self::assertSame($key . ':1', $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID]);
+                    } elseif ($payload instanceof PageResponseSignalData) {
+                        self::assertSame(['amount' => 42], $payload->payload->data);
+                    } elseif ($payload instanceof DeliveryCompleteSignalData) {
+                        self::assertSame($page::PAGE, $payload->page);
+                        self::assertSame($key . ':1', $payload->deliveryId);
+                    }
+                }
+                self::assertSame($expectedFrames, $frames, $step);
+                self::assertSame($owesPage, $router->hasPageDeliveryFailure($key), $step);
+                self::assertSame($expectedLeaves, $left, $step);
+                self::assertSame($expectedLeaves, $amount->encodings, $step);
+                $log = file_get_contents($logFile);
+                self::assertIsString($log);
+                self::assertSame($diagnostics, substr_count($log, 'Page response encoding failed'), $step);
+                self::assertSame($diagnostics, substr_count($log, 'page=delivery, acceptKey=target, reason=Inf and NaN cannot be JSON encoded'));
+                self::assertStringNotContainsString('private page data', $log);
+                self::assertSame((int) $throwsAfterFirstResponse, substr_count($log, 'exception=after-response callback failed'), $step);
+            }
+        } finally {
+            Logger::resetLogFile();
+            unlink($logFile);
+        }
+    }
+
+    /**
+     * @param Closure(string, string): void $queueIndependent Queues a frame outside the page response
+     * @param list<array{string, string}> $firstFailureFrames First addressed refusal and neighboring frames
+     */
+    private function assertStandalonePageEncodingDebt(
+        SignalRouter $router,
+        DeliveryFlowWorker $worker,
+        WorkerDaemonClient $daemon,
+        Socket $reader,
+        Closure $queueIndependent,
+        array $firstFailureFrames,
+    ): void {
+        $page = DeliveryFlowPage::PAGE;
+        $key = 'target';
+        $other = 'other';
+        $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($other, $page));
+        $router->bindPageAgent($other, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+        $source = new SignalSource(SignalSource::AGENT, DeliveryFlowAgent::AGENT_TYPE);
+        $bad = new PageResponseSignalData($page, new PagePayload(data: ['amount' => INF, 'label' => 'private page data']));
+        $good = new PageResponseSignalData($page, new PagePayload(data: ['amount' => 42]));
+        $delta = static fn (): PagePayload => new PagePayload(data: ['portion' => 'delta']);
+        $otherDelta = static fn (): PagePayload => new PagePayload(data: ['portion' => 'other']);
+        $amount = new class implements JsonSerializable {
+            public int $encodings = 0;
+
+            public function jsonSerialize(): int
+            {
+                ++$this->encodings;
+                return 42;
+            }
+        };
+        $wholeResponse = new PageResponseSignalData($page, new PagePayload(data: ['amount' => $amount]));
+        $logFile = tempnam(sys_get_temp_dir(), 'hilos-page-answer-encoding');
+        self::assertIsString($logFile);
+        Logger::setLogFile($logFile);
+        try {
+            $queueIndependent('independent_before', $key);
+            $router->queueFullPageResponse($source, $key, $bad);
+            $this->browser->publishPageData($page, $key, $delta, []);
+            $this->browser->publishPageData($page, $other, $otherDelta, []);
+            $queueIndependent('independent_after', $other);
+
+            $signals = $this->drainWorkerSignals($worker, $daemon, $reader, count($firstFailureFrames));
+            self::assertSame($firstFailureFrames, array_map(
+                static fn (SignalDTO $signal): array => [$signal->signalName->getName(), $signal->data->targetAcceptKey], $signals,
+            ));
+            $refusal = $signals[1]->data->data;
+            self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $refusal);
+            $error = PageErrorMessages::forStatus(HttpConstants::HTTP_INTERNAL_ERROR);
+            self::assertSame($page, $refusal->page);
+            self::assertSame(HttpConstants::HTTP_INTERNAL_ERROR, $refusal->httpCode);
+            self::assertSame('internal_error', $refusal->errorCode);
+            self::assertSame($error->title, $refusal->title);
+            self::assertSame($error->message, $refusal->message);
+            self::assertArrayNotHasKey(WebSocketPageSubscribeSignalDTO::DELIVERY_ID, $signals[1]->meta);
+            self::assertSame(['portion' => 'other'], $signals[2]->data->data->payload->data);
+            self::assertTrue($router->hasPageDeliveryFailure($key));
+
+            $router->queueFullPageResponse($source, $key, $bad);
+            $this->browser->publishPageData($page, $other, $otherDelta, []);
+            [$independent] = $this->drainWorkerSignals($worker, $daemon, $reader, 1);
+            self::assertSame($other, $independent->data->targetAcceptKey);
+            self::assertSame(['portion' => 'other'], $independent->data->data->payload->data);
+            self::assertTrue($router->hasPageDeliveryFailure($key));
+
+            $router->queueFullPageResponse($source, $key, $wholeResponse);
+            self::assertTrue($router->hasPageDeliveryFailure($key));
+            [$whole] = $this->drainWorkerSignals($worker, $daemon, $reader, 1);
+            self::assertSame($good->toArray(), $whole->data->data->toArray());
+            self::assertSame(1, $amount->encodings);
+            self::assertArrayNotHasKey(WebSocketPageSubscribeSignalDTO::DELIVERY_ID, $whole->meta);
+            self::assertFalse($router->hasPageDeliveryFailure($key));
+
+            $this->browser->publishPageData($page, $key, $delta, []);
+            [$partial] = $this->drainWorkerSignals($worker, $daemon, $reader, 1);
+            self::assertSame($key, $partial->data->targetAcceptKey);
+            self::assertSame(['portion' => 'delta'], $partial->data->data->payload->data);
+
+            $router->queueFullPageResponse($source, $key, $bad);
+            $router->queueFullPageResponse($source, $key, $good);
+            $router->unsubscribeFromPage($page, new WebSocketPageUnsubscribeSignalDTO($key));
+            $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($key, $page));
+            $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+            self::assertSame([], $this->drainWorkerSignals($worker, $daemon, $reader, 0));
+            self::assertFalse($router->hasPageDeliveryFailure($key));
+
+            $log = file_get_contents($logFile);
+            self::assertIsString($log);
+            self::assertSame(1, substr_count($log, 'Page response encoding failed'));
+            self::assertSame(1, substr_count($log, 'page=delivery, acceptKey=target, reason=Inf and NaN cannot be JSON encoded'));
+            self::assertStringNotContainsString('private page data', $log);
+
+            $router->queueFullPageResponse($source, $key, $bad);
+            [$nextRefusal] = $this->drainWorkerSignals($worker, $daemon, $reader, 1);
+            self::assertSame($refusal->toArray(), $nextRefusal->data->data->toArray());
+            self::assertTrue($router->hasPageDeliveryFailure($key));
+            self::assertSame(2, substr_count(file_get_contents($logFile), 'Page response encoding failed'));
+        } finally {
+            Logger::resetLogFile();
+            unlink($logFile);
         }
     }
 
@@ -6696,17 +6976,22 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     }
 
     /** @return list<SignalDTO> Addressed browser frames read back from the worker's actual IPC */
-    private function drainWorkerSignals(DeliveryFlowWorker $worker, WorkerDaemonClient $daemon, Socket $reader): array
+    private function drainWorkerSignals(DeliveryFlowWorker $worker, WorkerDaemonClient $daemon, Socket $reader, ?int $expectedLines = null): array
     {
         new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($worker);
         $daemon->write();
         self::assertFalse($daemon->hasPendingWrite());
-        $bytes = trim($this->readBytes($reader));
-        if ($bytes === '') {
-            return [];
+        $bytes = $this->readBytes($reader);
+        $lines = $bytes === '' ? [] : explode("\n", $bytes);
+        if ($lines !== []) {
+            self::assertSame('', array_pop($lines));
+        }
+        if ($expectedLines !== null) {
+            self::assertCount($expectedLines, $lines);
         }
         $signals = [];
-        foreach (explode("\n", $bytes) as $line) {
+        foreach ($lines as $line) {
+            self::assertNotSame(WorkerAgentMessageDTO::JSON_ENCODING_FAILURE, $line);
             $frame = WorkerDTO::factoryWorkerDTO($line);
             if ($frame instanceof WorkerAgentMessageDTO && $frame->signal->data instanceof WebSocketSignalData) {
                 $signals[] = $frame->signal;
@@ -12580,6 +12865,7 @@ class DeliveryFlowPage extends AbstractPage
     public ?Closure $afterResponse = null;
     public ?Closure $projection = null;
     public ?PageResource $resource = null;
+    public ?PagePayload $payload = null;
     /** @var ?Closure(): void Bookkeeping staged onto the exiting page_response */
     public ?Closure $onQueued = null;
 
@@ -12617,7 +12903,7 @@ class DeliveryFlowPage extends AbstractPage
     {
         $this->projection?->__invoke($acceptKey);
 
-        return null;
+        return $this->payload;
     }
 
     public function onUpdateSubscription(string $acceptKey, PageRouteParams $params): void

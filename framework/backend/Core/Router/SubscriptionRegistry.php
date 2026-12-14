@@ -70,9 +70,12 @@ final class SubscriptionRegistry
     private array $tableFocus = [];
 
     /**
-     * @var array<string, true> Accept keys already told their page could not be delivered, and owed it whole
+     * @var array<string, bool|WeakReference<PageAnswerAttempt>> Page debts by accept key
      *
-     * One bit per subscription, not per failure. A broken declaration or a refused read is
+     * True marks a debt opened at encoding refusal. An attempt reference marks a debt whose
+     * opening error shares that answer's exit. False marks other openings.
+     *
+     * One entry per subscription, not per failure. A broken declaration or a refused read is
      * present on every flush, and the fan-out reaches it once per subscriber per flush; without
      * this the connection would be handed the same error frame ten times a second for as long
      * as the defect lasted. Kept beside the viewports because it is the same kind of state —
@@ -610,9 +613,10 @@ final class SubscriptionRegistry
      * frame's exit leaves the debt standing because that page was assembled before the failure.
      *
      * @param string $acceptKey Client accept key
+     * @param ?PageAnswerAttempt $openingAttempt Answer whose companion error would announce a new debt
      * @return bool Whether this connection is owed the error frame for this failure
      */
-    public function markPageDeliveryFailure(string $acceptKey): bool
+    public function markPageDeliveryFailure(string $acceptKey, ?PageAnswerAttempt $openingAttempt = null): bool
     {
         if (isset($this->pageDeliveryFailurePayers[$acceptKey])) {
             if (isset($this->pageDeliveryFailureRemarks[$acceptKey])) {
@@ -624,6 +628,25 @@ final class SubscriptionRegistry
             return true;
         }
         if ($acceptKey === '' || isset($this->pageDeliveryFailures[$acceptKey])) {
+            return false;
+        }
+
+        $this->pageDeliveryFailures[$acceptKey] = $openingAttempt === null ? false : WeakReference::create($openingAttempt);
+
+        return true;
+    }
+
+    /**
+     * Opens a debt at IPC exit or takes over the first notification dropped with this answer.
+     *
+     * @param string $acceptKey Client accept key of the admitted registration
+     * @param ?PageAnswerAttempt $attempt Answer whose encoding failed, absent for a standalone response
+     * @return bool Whether to report this encoding refusal to the connection
+     */
+    public function markPageEncodingFailure(string $acceptKey, ?PageAnswerAttempt $attempt): bool
+    {
+        $debt = $this->pageDeliveryFailures[$acceptKey] ?? null;
+        if ($acceptKey === '' || ($debt !== null && !($attempt !== null && $debt instanceof WeakReference && $debt->get() === $attempt))) {
             return false;
         }
 
@@ -688,6 +711,33 @@ final class SubscriptionRegistry
     }
 
     /**
+     * Lets an already queued whole page pay a debt that an earlier frame opened at exit.
+     *
+     * @param PageAnswerAttempt $attempt Admitted whole page about to leave
+     */
+    public function payUnclaimedExitFailure(PageAnswerAttempt $attempt): void
+    {
+        $acceptKey = $attempt->acceptKey;
+        if (($this->pageDeliveryFailures[$acceptKey] ?? null) === true && !isset($this->pageDeliveryFailurePayers[$acceptKey])) {
+            $this->payPageDeliveryFailure($attempt);
+        }
+    }
+
+    /**
+     * Settles a debt this standalone response could cover once its frame leaves.
+     *
+     * @param string $acceptKey Connection that received the whole page
+     * @param bool $unclaimedWhenQueued Whether the response was queued with debt outside a paying attempt
+     */
+    public function settleStandalonePageDelivery(string $acceptKey, bool $unclaimedWhenQueued): void
+    {
+        if (!isset($this->pageDeliveryFailurePayers[$acceptKey])
+            && ($unclaimedWhenQueued || ($this->pageDeliveryFailures[$acceptKey] ?? null) === true)) {
+            $this->clearPageDeliveryFailure($acceptKey);
+        }
+    }
+
+    /**
      * Pays the debt once the attempt's main frame has left the worker.
      *
      * The debt ends, unless the page failed again while this frame waited — then it stands. A frame
@@ -705,6 +755,7 @@ final class SubscriptionRegistry
         unset($this->pageDeliveryFailurePayers[$acceptKey]);
         if (isset($this->pageDeliveryFailureRemarks[$acceptKey])) {
             unset($this->pageDeliveryFailureRemarks[$acceptKey]);
+            $this->pageDeliveryFailures[$acceptKey] = false;
 
             return;
         }

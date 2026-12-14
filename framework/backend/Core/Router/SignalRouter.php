@@ -15,6 +15,8 @@ use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\HttpConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\PageHandoffIdentity;
@@ -281,6 +283,9 @@ class SignalRouter
     /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose exit gates this queued companion frame */
     private WeakMap $pageAnswerCompanions;
 
+    /** @var WeakMap<SignalDTO, bool> Standalone full responses and whether they were queued with unclaimed page debt */
+    private WeakMap $standalonePageResponses;
+
     /** @var WeakMap<AgentAddressedDestination, true> Addresses resolved by placement, eligible for a fresh lookup */
     private WeakMap $placementDestinations;
 
@@ -336,6 +341,7 @@ class SignalRouter
         $this->signalGuards = new WeakMap();
         $this->pageAnswerExits = new WeakMap();
         $this->pageAnswerCompanions = new WeakMap();
+        $this->standalonePageResponses = new WeakMap();
         $this->placementDestinations = new WeakMap();
         $this->subscriptions = new SubscriptionRegistry();
         $this->emitter = RandomHelper::hex(self::EMITTER_RANDOM_BYTES);
@@ -603,6 +609,35 @@ class SignalRouter
     }
 
     /**
+     * Queues a whole response from the code that assembled it.
+     *
+     * @internal
+     * @param SignalSourceInterface $source Source of the full response
+     * @param string $acceptKey Connection addressed by the response
+     * @param PageResponseSignalData $response Full page payload
+     * @throws InvalidArgumentException When the signal name is empty
+     */
+    public function queueFullPageResponse(SignalSourceInterface $source, string $acceptKey, PageResponseSignalData $response): void
+    {
+        $type = new SignalType(SignalTypeConstants::WS_USER);
+        $name = new SignalName(SignalTypeConstants::PAGE_RESPONSE);
+        $data = new WebSocketSignalData($response, targetAcceptKey: $acceptKey);
+        $attempt = $this->pageAnswerAttempt;
+        if ($attempt?->acceptKey === $acceptKey && $attempt->matchesPage($response->pageKey)) {
+            $this->queueSignal($source, $type, $name, $data);
+            return;
+        }
+
+        $subscription = $this->pageSubscription($acceptKey);
+        if ($subscription?->page !== $response->pageKey) {
+            return;
+        }
+
+        $address = new PageSubscriptionContext($this, $acceptKey, $subscription);
+        $this->enqueueSignal($source, $type, $name, $data, $address->admitsQueuedAnswer(...), standalonePageResponse: $address);
+    }
+
+    /**
      * @param SignalDataInterface $data Payload being queued at its source
      * @param array<string, mixed> $meta Producer's existing metadata
      * @return array<string, mixed> Metadata with the producer's delivery declaration
@@ -624,6 +659,7 @@ class SignalRouter
      * @param ?LocalAgentSignalSend $localSend IPC correlation supplied at ingress
      * @param ?array<string, mixed> $receivedMeta Metadata already declared on the worker, absent for a fresh send
      * @param ?PageSubscription $tableRegistration Original page registration of an addressed table frame
+     * @param ?PageSubscriptionContext $standalonePageResponse Address of a full response outside an attempt
      * @throws InvalidArgumentException When the signal name is empty
      */
     private function enqueueSignal(
@@ -635,6 +671,7 @@ class SignalRouter
         ?LocalAgentSignalSend $localSend = null,
         ?array $receivedMeta = null,
         ?PageSubscription $tableRegistration = null,
+        ?PageSubscriptionContext $standalonePageResponse = null,
     ): void {
         $commandAttemptId = match ($signalType->getType()) {
             SignalTypeConstants::COMMAND_REQUEST => $signalData instanceof CommandRequestDTO ? $signalData->commandAttemptId : null,
@@ -692,7 +729,11 @@ class SignalRouter
             // Resume and resend keep the authority of the ordinary socket registration they captured.
             $deliveryId = $subscription?->deliveryId
                 ?? ($authority instanceof PageSubscriptionContext ? $authority->subscription?->socketDeliveryId : null);
-            if ($answerPage !== null && $subscription?->page === $answerPage && $deliveryId !== null) {
+            $activeAttempt = $this->pageAnswerAttempt;
+            if ($answerPage !== null && $deliveryId !== null && ($subscription?->page === $answerPage
+                || ($subscription instanceof WebSocketPageSubscribeSignalDTO && $subscription->page === null
+                    && $signalData->data instanceof PageResponseSignalData && $activeAttempt?->acceptKey === $signalData->targetAcceptKey
+                    && $activeAttempt->isClaimed() && $activeAttempt->matchesPage($answerPage)))) {
                 $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
                 $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $answerPage;
                 if ($authority !== null && $this->pageAnswerIdentity !== null) {
@@ -705,7 +746,6 @@ class SignalRouter
                     $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $tableRegistration->page;
                 }
             }
-            $activeAttempt = $this->pageAnswerAttempt;
             if (!$isDeliveryComplete && $activeAttempt !== null && $activeAttempt->acceptKey === $signalData->targetAcceptKey) {
                 if ($answerPage !== null) {
                     if ($activeAttempt->matchesPage($answerPage)) {
@@ -748,6 +788,10 @@ class SignalRouter
             $this->acceptPageAnswerFrame($attempt, $attemptOutcome, $queued);
         } elseif ($companionAttempt !== null) {
             $this->pageAnswerCompanions[$queued] = $companionAttempt;
+        } elseif ($standalonePageResponse !== null) {
+            $acceptKey = $standalonePageResponse->acceptKey;
+            $this->standalonePageResponses[$queued] = $this->subscriptions->hasPageDeliveryFailure($acceptKey)
+                && $this->subscriptions->pageDeliveryFailurePayer($acceptKey) === null;
         }
     }
 
@@ -778,6 +822,9 @@ class SignalRouter
         }
 
         $this->pageAnswerExits[$queued] = $attempt;
+        if ($outcome === PageAnswerOutcome::Response) {
+            $attempt->rememberQueuedResponse($queued);
+        }
         $this->subscriptions->payPageDeliveryFailure($attempt);
         $attempt->stage(fn () => $this->subscriptions->settlePageDeliveryFailure($attempt));
     }
@@ -1877,6 +1924,35 @@ class SignalRouter
     }
 
     /**
+     * @param SignalDTO $signal Queued or held signal envelope
+     * @return bool Whether the source supplied a whole page at this queue entry
+     */
+    public function isFullPageResponse(SignalDTO $signal): bool
+    {
+        return isset($this->standalonePageResponses[$signal])
+            || (isset($this->pageAnswerExits[$signal]) && $signal->data instanceof WebSocketSignalData
+                && $signal->data->data instanceof PageResponseSignalData);
+    }
+
+    /**
+     * @param SignalDTO $signal Full response from the worker FIFO
+     * @return bool Whether its original delivery token, when present, still addresses the current mirror
+     */
+    public function matchesPageResponseDelivery(SignalDTO $signal): bool
+    {
+        if (Hilos::$sr !== $this) {
+            return false;
+        }
+        if (!isset($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])) {
+            return true;
+        }
+
+        $data = $signal->data;
+        return $data instanceof WebSocketSignalData && $data->targetAcceptKey !== null && $data->data instanceof PageResponseSignalData
+            && $this->currentPageResponseRegistration($signal, $data->targetAcceptKey, $data->data->pageKey) !== null;
+    }
+
+    /**
      * @param SignalDTO $signal Queued or taken signal envelope
      * @return ?PageAnswerAttempt Attempt whose exit gates this companion frame, or null
      */
@@ -1912,11 +1988,21 @@ class SignalRouter
             $admitted = $this->isSignalApplicable($signal) && ($answered === null || $this->isPageAnswerCurrent($answered));
             $this->signalGuards[$signal] = static fn (): bool => $admitted;
             if ($attempt === null) {
+                if ($admitted && $answered !== null && isset($this->standalonePageResponses[$signal])) {
+                    $this->subscriptions->settleStandalonePageDelivery(
+                        $answered, $this->standalonePageResponses[$signal],
+                    );
+                }
+                unset($this->standalonePageResponses[$signal]);
                 return;
             }
 
             unset($this->pageAnswerExits[$signal]);
             if ($admitted) {
+                if ($answered !== null && $data->data instanceof PageResponseSignalData
+                    && $this->currentPageResponseRegistration($signal, $answered, $data->data->pageKey) !== null) {
+                    $this->subscriptions->payUnclaimedExitFailure($attempt);
+                }
                 $attempt->leave();
             } else {
                 $attempt->stayBehind();
@@ -1938,6 +2024,7 @@ class SignalRouter
     public function rejectPageAnswerExit(SignalDTO $signal): void
     {
         $this->signalGuards[$signal] = static fn (): bool => false;
+        unset($this->standalonePageResponses[$signal]);
         $attempt = $this->pageAnswerExits[$signal] ?? null;
         if ($attempt === null) {
             return;
@@ -1946,6 +2033,66 @@ class SignalRouter
         unset($this->pageAnswerExits[$signal]);
         $attempt->stayBehind();
         $this->subscriptions->restorePageDeliveryFailure($attempt);
+    }
+
+    /**
+     * Cancels an unencodable full answer and returns the first refusal of its registration's debt cycle.
+     * The caller writes that independent frame in the original frame's turn.
+     *
+     * @param SignalDTO $signal Original answer and its delivery metadata
+     * @param string $reason Encoder diagnostic, without payload values
+     * @return ?SignalDTO Refusal for an open registration that is now owed a page
+     * @throws InvalidArgumentException When the subscription error signal cannot be named
+     * @throws Throwable When the original signal's admission callback fails
+     */
+    public function refusePageAnswerEncoding(SignalDTO $signal, string $reason): ?SignalDTO
+    {
+        $data = $signal->data;
+        $acceptKey = $data instanceof WebSocketSignalData ? $data->targetAcceptKey : null;
+        $page = $data instanceof WebSocketSignalData && $data->data instanceof PageResponseSignalData ? $data->data->pageKey : null;
+        $registration = $acceptKey !== null && $page !== null ? $this->currentPageResponseRegistration($signal, $acceptKey, $page) : null;
+        $admitted = $registration !== null && $this->isSignalApplicable($signal)
+            && $this->isPageAnswerCurrent($acceptKey)
+            && Hilos::$sr === $this && $this->pageSubscription($acceptKey) === $registration;
+        $attempt = $this->pageAnswerExitAttempt($signal);
+
+        $this->rejectPageAnswerExit($signal);
+        if (!$admitted || !$this->subscriptions->markPageEncodingFailure($acceptKey, $attempt)) {
+            return null;
+        }
+
+        Logger::error("Page response encoding failed: page={$page}, acceptKey={$acceptKey}, reason={$reason}");
+
+        return new SignalDTO(
+            $signal->signalSource,
+            $signal->signalType,
+            new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
+            new WebSocketSignalData(
+                PageSubscriptionErrorSignalData::forStatus($page, HttpConstants::HTTP_INTERNAL_ERROR, 'internal_error'),
+                targetAcceptKey: $acceptKey,
+            ),
+            $signal->meta,
+        );
+    }
+
+    /**
+     * @param SignalDTO $signal Answer carrying its original delivery token, if it had one
+     * @param string $acceptKey Connection addressed by the answer
+     * @param string $page Page being answered
+     * @return ?PageSubscription Current mirror matching the original delivery address
+     */
+    private function currentPageResponseRegistration(SignalDTO $signal, string $acceptKey, string $page): ?PageSubscription
+    {
+        $current = $this->pageSubscription($acceptKey);
+        if (Hilos::$sr !== $this || $current?->page !== $page) {
+            return null;
+        }
+        $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+        if ($deliveryId !== null && $deliveryId !== $current->deliveryId && $deliveryId !== $current->socketDeliveryId) {
+            return null;
+        }
+
+        return $current;
     }
 
     /**
@@ -2388,11 +2535,15 @@ class SignalRouter
      * Records that a connection's page could not be delivered, and answers whether to say so.
      *
      * @param string $acceptKey Client accept key
+     * @param ?string $companionPage Page of a just-queued handler refusal, if it may share an active answer's exit
      * @return bool Whether this connection has not been told yet, and is owed the error frame
      */
-    public function markPageDeliveryFailure(string $acceptKey): bool
+    public function markPageDeliveryFailure(string $acceptKey, ?string $companionPage = null): bool
     {
-        return $this->subscriptions->markPageDeliveryFailure($acceptKey);
+        $openingAttempt = $companionPage !== null && $this->hasAcceptedPageResponse($acceptKey, $companionPage)
+            ? $this->pageAnswerAttempt : null;
+
+        return $this->subscriptions->markPageDeliveryFailure($acceptKey, $openingAttempt);
     }
 
     /**

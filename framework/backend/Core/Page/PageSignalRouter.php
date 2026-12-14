@@ -3087,7 +3087,7 @@ class PageSignalRouter
             ),
         );
         if ($httpCode !== HttpConstants::HTTP_UNAUTHORIZED && $router->isPageAnswerCurrent($acceptKey)) {
-            $router->markPageDeliveryFailure($acceptKey);
+            $router->markPageDeliveryFailure($acceptKey, companionPage: $page);
         }
     }
 

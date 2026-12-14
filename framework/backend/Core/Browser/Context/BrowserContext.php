@@ -7584,6 +7584,7 @@ abstract class BrowserContext
                 $name,
                 $addressed,
                 static fn (): bool => ($admitted === null || $admitted())
+                    && (!($data instanceof PageResponseSignalData) || !$router->hasPageDeliveryFailure($acceptKey))
                     && ($behind === null || $behind->hasLeft())
                     && ($window === null || ($current = $router->getTableViewport($acceptKey, $window->tableKey)) !== null
                         && $window->isSameWindow($current)),

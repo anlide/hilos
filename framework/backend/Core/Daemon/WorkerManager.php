@@ -90,6 +90,7 @@ use Hilos\Core\Group\GroupSubscriptionDispatcher;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\Exception\PageSignalRouterNotFoundException;
 use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Page\PageAgentInterface;
@@ -6673,14 +6674,19 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * queue ordinary worker signals into the same router queue.
      *
      * @throws LogicException When a restart control payload or its server return address is invalid
-     * @throws InvalidArgumentException When a local notification carries an empty signal name
+     * @throws InvalidArgumentException When a local notification or page refusal carries an empty signal name
+     * @throws InvalidFormatException When a probed envelope has invalid assignment fields
      * @throws Throwable When a local notification's candidate source or admission callback, or a consequence of a page answer, fails
      */
     private function dispatchQueuedSignalsToDaemon(): void
     {
-        if ($this->daemonClient === null || !$this->daemonClient->isConnected()) {
+        $client = $this->daemonClient;
+        if ($client === null || !$client->isConnected()) {
             return;
         }
+
+        /** @var WeakMap<SignalDTO, string|PageAnswerEncodingFailure|null> $pageAnswerEncodings */
+        $pageAnswerEncodings = new WeakMap();
 
         // A page answer's main frame leaves either immediately (direct path) or behind the socket's
         // waiting RT turn (deferred path); during cleanup any queued page answer is rejected.
@@ -6743,6 +6749,30 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 unset($this->deferredPageAnswers[spl_object_id($directAttempt)]);
             }
 
+            $encodedAnswer = null;
+            if ($router->isFullPageResponse($signal)) {
+                $encodedAnswer = $pageAnswerEncodings[$signal] ??= $this->encodePageAnswer($signal);
+                if ($encodedAnswer === null || $client !== $this->daemonClient || !$client->isConnected() || $this->cleaningUp
+                    || !$router->matchesPageResponseDelivery($signal)) {
+                    $router->rejectPageAnswerExit($signal);
+                    continue;
+                }
+                if ($encodedAnswer instanceof PageAnswerEncodingFailure) {
+                    $this->writePageAnswerEncodingRefusal($client, $router, $signal, $encodedAnswer);
+                    continue;
+                }
+            }
+
+            if ($companion !== null && !$companion->isDecided()) {
+                $answer = $companion->queuedResponse();
+                if ($answer !== null) {
+                    $encoding = $pageAnswerEncodings[$answer] ??= $this->encodePageAnswer($answer);
+                    if (!is_string($encoding) || $client !== $this->daemonClient || !$client->isConnected() || $this->cleaningUp
+                        || !$router->matchesPageResponseDelivery($answer)) {
+                        continue;
+                    }
+                }
+            }
             $router->decidePageAnswerExit($signal);
             if (!$router->isSignalApplicable($signal)) {
                 continue;
@@ -6753,6 +6783,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         $this->sendToDaemon($queuedFrame);
                     }
                 }
+            }
+            if ($encodedAnswer !== null) {
+                $client->sendEncodedLine($encodedAnswer);
+                continue;
             }
             $signalType = $signal->signalType->getType();
 
@@ -6943,6 +6977,60 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
+     * @param SignalDTO $answer Queued full page answer
+     * @return string|PageAnswerEncodingFailure|null IPC bytes or encoding diagnostic, or null if the envelope was held by the probe
+     * @throws InvalidFormatException When a probed envelope has invalid assignment fields
+     */
+    private function encodePageAnswer(SignalDTO $answer): string|PageAnswerEncodingFailure|null
+    {
+        $frame = $this->buildWorkerAgentMessage($answer);
+        if ($frame === null) {
+            return null;
+        }
+
+        return self::encodePageAnswerFrame($frame);
+    }
+
+    /**
+     * @param WorkerAgentMessageDTO $frame Final envelope after applying the worker probe
+     * @return string|PageAnswerEncodingFailure IPC bytes or the saved diagnostic
+     */
+    private static function encodePageAnswerFrame(WorkerAgentMessageDTO $frame): string|PageAnswerEncodingFailure
+    {
+        try {
+            $line = WorkerDaemonClient::encodeLine($frame);
+        } catch (Throwable) {
+            return new PageAnswerEncodingFailure('exception during JSON encoding');
+        }
+
+        return $line === WorkerAgentMessageDTO::JSON_ENCODING_FAILURE . "\n" ? new PageAnswerEncodingFailure(json_last_error_msg()) : $line;
+    }
+
+    /**
+     * @param WorkerDaemonClient $client Current IPC writer at the failed frame's turn
+     * @param SignalRouter $router Router holding the original answer
+     * @param SignalDTO $signal Original answer and its admission
+     * @param PageAnswerEncodingFailure $failure Diagnostic saved when the answer was packed
+     * @throws InvalidArgumentException When the subscription error signal cannot be named
+     * @throws InvalidFormatException When a probed envelope has invalid assignment fields
+     * @throws Throwable When the original signal's admission callback fails
+     */
+    private function writePageAnswerEncodingRefusal(
+        WorkerDaemonClient $client,
+        SignalRouter $router,
+        SignalDTO $signal,
+        PageAnswerEncodingFailure $failure,
+    ): void {
+        $refusal = $router->refusePageAnswerEncoding($signal, $failure->reason);
+        if ($refusal !== null) {
+            $frame = $this->buildWorkerAgentMessage($refusal);
+            if ($frame !== null) {
+                $client->send($frame);
+            }
+        }
+    }
+
+    /**
      * Defers a socket-addressed browser signal behind the RT stream turn already holding that socket.
      *
      * A page answer attempt takes one outgoing turn for its entire frame sequence so its
@@ -6990,22 +7078,20 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $this->waitingInTurn[$orderKey] = ($this->waitingInTurn[$orderKey] ?? 0) + 1;
             $client = $this->daemonClient;
             $stream->writeInTurn(
-                function () use ($router, $deferred, $attemptId, $orderKey, $signal, $client, $stream): void {
+                function () use ($router, $deferred, $attemptId, $orderKey, $signal, $frame, $client, $stream): void {
                     $this->decrementWaitingInTurn($orderKey);
                     if ($deferred->settled) {
                         return;
                     }
                     $deferred->settled = true;
                     unset($this->deferredPageAnswers[$attemptId]);
-                    if (
-                        $this->cleaningUp
-                        || $this->rtSyncStream !== $stream
-                        || Hilos::$sr !== $router
-                        || $client === null
-                        || $this->daemonClient !== $client
-                        || !$client->isConnected()
-                    ) {
+                    if ($client === null || !$this->isDeferredSocketTurnCurrent($router, $client, $stream)) {
                         $router->rejectPageAnswerExit($signal);
+
+                        return;
+                    }
+                    if ($router->isFullPageResponse($signal)) {
+                        $this->writeDeferredPageResponse($router, $client, $stream, $signal, $frame, $deferred->frames);
 
                         return;
                     }
@@ -7041,14 +7127,16 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $stream->writeInTurn(
             function () use ($router, $orderKey, $signal, $frame, $client, $stream): void {
                 $this->decrementWaitingInTurn($orderKey);
-                if (
-                    $this->cleaningUp
-                    || $this->rtSyncStream !== $stream
-                    || Hilos::$sr !== $router
-                    || $client === null
-                    || $this->daemonClient !== $client
-                    || !$client->isConnected()
-                ) {
+                $fullResponse = $router->isFullPageResponse($signal);
+                if ($client === null || !$this->isDeferredSocketTurnCurrent($router, $client, $stream)) {
+                    if ($fullResponse) {
+                        $router->rejectPageAnswerExit($signal);
+                    }
+                    return;
+                }
+                if ($fullResponse) {
+                    $this->writeDeferredPageResponse($router, $client, $stream, $signal, $frame, [[$signal, $frame]]);
+
                     return;
                 }
                 $router->decidePageAnswerExit($signal);
@@ -7056,12 +7144,92 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $client->send($frame);
                 }
             },
-            unwritten: function () use ($orderKey, $stream): void {
+            unwritten: function () use ($router, $orderKey, $signal, $stream): void {
                 if ($this->rtSyncStream === $stream) {
                     $this->decrementWaitingInTurn($orderKey);
                 }
+                if ($router->isFullPageResponse($signal)) {
+                    $router->rejectPageAnswerExit($signal);
+                }
             },
         );
+    }
+
+    /**
+     * @param SignalRouter $router Router holding the original socket signal
+     * @param WorkerDaemonClient $client Client that scheduled the write
+     * @param RtSyncStreamChannel $stream Stream that scheduled the write
+     * @return bool Whether the original worker link still owns the turn
+     */
+    private function isDeferredSocketTurnCurrent(SignalRouter $router, WorkerDaemonClient $client, RtSyncStreamChannel $stream): bool
+    {
+        return !$this->cleaningUp && $this->rtSyncStream === $stream && Hilos::$sr === $router
+            && $this->daemonClient === $client && $client->isConnected();
+    }
+
+    /**
+     * Packs the whole page before any frame of its attempt or consequence leaves. Each companion
+     * is packed only when admitted at its position in the FIFO. If packing throws, the turn skips
+     * that companion and continues writing the remaining frames.
+     * A refusal takes this same turn, ahead of any already queued delivery completion.
+     *
+     * @param SignalRouter $router Router holding the original admission and page debt
+     * @param WorkerDaemonClient $client Client that scheduled the write
+     * @param RtSyncStreamChannel $stream Stream that scheduled the write
+     * @param SignalDTO $answer Main frame of the attempt or a standalone full response
+     * @param WorkerAgentMessageDTO $answerFrame Final IPC envelope of the full response
+     * @param list<array{SignalDTO, WorkerAgentMessageDTO}> $frames Original sequence of probed envelopes
+     * @throws InvalidArgumentException When the subscription error signal cannot be named
+     * @throws InvalidFormatException When a probed refusal has invalid assignment fields
+     * @throws Throwable When the original admission callback or a consequence of the page answer fails
+     */
+    private function writeDeferredPageResponse(
+        SignalRouter $router,
+        WorkerDaemonClient $client,
+        RtSyncStreamChannel $stream,
+        SignalDTO $answer,
+        WorkerAgentMessageDTO $answerFrame,
+        array $frames,
+    ): void {
+        if (!$router->matchesPageResponseDelivery($answer) || !$router->isSignalApplicable($answer)) {
+            $router->rejectPageAnswerExit($answer);
+
+            return;
+        }
+
+        $line = self::encodePageAnswerFrame($answerFrame);
+
+        // Serialization may call application code. The original turn and address still have to hold.
+        if (!$this->isDeferredSocketTurnCurrent($router, $client, $stream) || !$router->matchesPageResponseDelivery($answer)) {
+            $router->rejectPageAnswerExit($answer);
+
+            return;
+        }
+        if ($line instanceof PageAnswerEncodingFailure) {
+            $this->writePageAnswerEncodingRefusal($client, $router, $answer, $line);
+
+            return;
+        }
+
+        $router->decidePageAnswerExit($answer);
+        if (!$router->isSignalApplicable($answer)) {
+            return;
+        }
+        foreach ($frames as [$signal, $frame]) {
+            if ($signal === $answer) {
+                $client->sendEncodedLine($line);
+                continue;
+            }
+            if (!$router->isSignalApplicable($signal)) {
+                continue;
+            }
+            try {
+                $companionLine = WorkerDaemonClient::encodeLine($frame);
+            } catch (Throwable) {
+                continue;
+            }
+            $client->sendEncodedLine($companionLine);
+        }
     }
 
     /**
