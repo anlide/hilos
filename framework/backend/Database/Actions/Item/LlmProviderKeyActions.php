@@ -42,4 +42,23 @@ class LlmProviderKeyActions extends DbActions
         $this->ensureCanWrite();
         $this->object->writeApiKey($apiKey);
     }
+
+    /**
+     * Clears a stored override and refuses a reset that has already happened.
+     *
+     * @throws ValidationException When the provider has no API key
+     * @throws ItemNotFoundForUpdateException When there is no stored override to clear
+     * @throws WriteNotAllowedException When the owner refuses the write
+     * @throws CreateNotAllowedException When an unpersisted item has no create grant
+     * @throws DatabaseException When the connection or write fails
+     * @throws InvalidArgumentException When the DB-sync signal cannot be named
+     * @throws SourceChangeSubscriberException When a subscriber fails
+     * @throws ObjectGetIdStringNotImplementedException When the stored provider has no primary key
+     * @throws ObjectCollectionNullException When the item is detached from its collection
+     */
+    public function clearApiKeyOverride(): void
+    {
+        $this->ensureCanWrite();
+        $this->object->clearApiKeyOverride();
+    }
 }

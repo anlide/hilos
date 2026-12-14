@@ -227,10 +227,10 @@ those writes.
 
 ### Model Provider Keys
 
-The built-in catalog currently presents these rows as read-only. The server
-integration fixture registers the writable owner and exercises the existing
-administrator-only Set action. The index agent's Add and Update claims cover
-the writes. The owner can also clear the stored override internally.
+With Moderation enabled, the built-in catalog presents these rows through the
+writable model-provider owner. Administrators can Set, Replace and Reset a
+provider key in Service keys. Without Moderation, the same rows are read-only
+and use env alone.
 
 Choose the [provider and model in Settings](moderation.md#models-and-settings).
 For the OpenAI image role in that example, find the OpenAI row in
@@ -239,10 +239,11 @@ Use the [shared Set or Replace dialog](#a-settable-key) to enter the key for
 that provider. When the source is **Set here**, open the shared reset dialog
 to see **Current** and **After reset**. Before confirmation, the preview shows
 **From env** if reset will restore the env key or **Not set** if the provider
-will have no key. The preview also shows whether the affected moderation role
-can still run checks after reset. Set, Replace and Reset affect only the
-selected provider's key
-(not in the code yet — HIL-2537).
+will have no key. If a moderation role currently uses that provider and reset
+would leave it without a key, the preview warns that its checks will become
+unavailable. On confirmation, the owner rereads the source and warning
+condition; a stale preview is refused. Set, Replace and Reset affect only the
+selected provider's key.
 
 With Moderation enabled, the owner reads the private `hilos_llm_provider_key`
 table afresh. A stored value gives **Set here** across the cluster. A missing
@@ -258,9 +259,11 @@ provider and the browser receives its presence and source.
 
 The next moderation check reads the current key. An active check keeps its
 resolved profile and client, including the key used to redact its diagnostics.
-To verify rotation or either reset outcome on a cluster, change the key on one
-node and start the next moderation check on another after synchronization
-(not in the code yet — HIL-2542).
+The browser shows **From env** after a reset to an environment key; a PHP
+integration test verifies that the next resident check actually sends that
+environment credential. To verify rotation or either reset outcome on a
+cluster, change the key on one node and start the next moderation check on
+another after synchronization (not in the code yet — HIL-2542).
 
 For an existing `external` role, keep its configured env key during the
 [upgrade](llm-routing.md#upgrading-an-existing-external-role). The existing env

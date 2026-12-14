@@ -82,6 +82,48 @@ class LlmProviderKey extends Object_
     public function writeApiKey(#[SensitiveParameter] ?string $apiKey): void
     {
         self::validateApiKeyLength($apiKey);
+        $this->persistApiKey($apiKey, requireOverride: false);
+    }
+
+    /**
+     * @throws ValidationException When the provider has no API key
+     * @throws ItemNotFoundForUpdateException When there is no stored override to clear
+     * @throws WriteNotAllowedException When the owner guard refuses the write
+     * @throws DatabaseException When storage cannot complete the write
+     * @throws InvalidArgumentException When the DB-sync signal cannot be named
+     * @throws SourceChangeSubscriberException When a subscriber fails
+     * @throws ObjectGetIdStringNotImplementedException When the stored provider has no primary key
+     */
+    public function clearApiKeyOverride(): void
+    {
+        $this->persistApiKey(null, requireOverride: true);
+    }
+
+    /**
+     * @internal Announces only the provider after the targeted SQL has succeeded.
+     * @throws DatabaseException When the Entity database cannot be resolved
+     * @throws InvalidArgumentException When the DB-sync signal cannot be named
+     * @throws SourceChangeSubscriberException When a subscriber fails
+     * @throws ObjectGetIdStringNotImplementedException When the stored provider has no primary key
+     */
+    public function announceApiKeyUpdate(): void
+    {
+        $this->announceUnmappedUpdate();
+    }
+
+    /**
+     * @param ?string $apiKey Validated credential or null to clear the override
+     * @param bool $requireOverride Whether the write requires a currently stored key
+     * @throws ValidationException When the provider has no API key
+     * @throws ItemNotFoundForUpdateException When the row or required override is absent
+     * @throws WriteNotAllowedException When the owner guard refuses the write
+     * @throws DatabaseException When storage cannot complete the write
+     * @throws InvalidArgumentException When the DB-sync signal cannot be named
+     * @throws SourceChangeSubscriberException When a subscriber fails
+     * @throws ObjectGetIdStringNotImplementedException When the stored provider has no primary key
+     */
+    private function persistApiKey(#[SensitiveParameter] ?string $apiKey, bool $requireOverride): void
+    {
         if (!$this->isRelated()) {
             throw new ItemNotFoundForUpdateException('The LLM provider key row is not stored.');
         }
@@ -96,28 +138,23 @@ class LlmProviderKey extends Object_
         try {
             $connectionIndex = $this->entity::getDatabase()->connectionIndex;
             Database::assertCanWrite($connectionIndex);
+            $query = 'UPDATE ' . $this->entity::getSqlTableName() . ' SET `' . EntityLlmProviderKey::api_key . '` = UNHEX(?)'
+                . ' WHERE `' . EntityLlmProviderKey::provider . '` = ?';
+            if ($requireOverride) {
+                $query .= ' AND `' . EntityLlmProviderKey::api_key . '` IS NOT NULL';
+            }
             Database::sql(
-                'UPDATE ' . $this->entity::getSqlTableName() . ' SET `' . EntityLlmProviderKey::api_key . '` = UNHEX(?)'
-                    . ' WHERE `' . EntityLlmProviderKey::provider . '` = ?',
+                $query,
                 [$apiKey === null ? null : bin2hex($apiKey), $this->entity->provider],
                 index: $connectionIndex,
             );
+            if ($requireOverride && Database::affectedRows($connectionIndex) !== 1) {
+                throw new ItemNotFoundForUpdateException('The LLM provider key override is no longer stored.');
+            }
         } catch (DatabaseException) {
             throw new DatabaseException('Could not write the LLM provider API key.');
         }
 
         $this->announceApiKeyUpdate();
-    }
-
-    /**
-     * @internal Announces only the provider after the targeted SQL has succeeded.
-     * @throws DatabaseException When the Entity database cannot be resolved
-     * @throws InvalidArgumentException When the DB-sync signal cannot be named
-     * @throws SourceChangeSubscriberException When a subscriber fails
-     * @throws ObjectGetIdStringNotImplementedException When the stored provider has no primary key
-     */
-    public function announceApiKeyUpdate(): void
-    {
-        $this->announceUnmappedUpdate();
     }
 }

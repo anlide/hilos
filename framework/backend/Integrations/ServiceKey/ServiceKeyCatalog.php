@@ -27,7 +27,7 @@ final class ServiceKeyCatalog
      */
     public function __construct(?array $sources = null)
     {
-        $this->sources = $sources ?? [new CatalogServiceKeys(), new ModelProviderServiceKeys(), new OAuthServiceKeys()];
+        $this->sources = $sources ?? [new CatalogServiceKeys(), new ModelProviderServiceKeys(writable: true), new OAuthServiceKeys()];
     }
 
     /**

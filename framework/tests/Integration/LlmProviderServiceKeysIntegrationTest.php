@@ -9,6 +9,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Execution\ExecutionContext;
@@ -53,20 +54,20 @@ use Hilos\Database\Entity\Item\LlmProviderKey;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos;
-use Hilos\Integrations\ServiceKey\CatalogServiceKeys;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
-use Hilos\Integrations\ServiceKey\ModelProviderServiceKeys;
-use Hilos\Integrations\ServiceKey\OAuthServiceKeys;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
+use Hilos\Integrations\ServiceKey\ServiceKeyResetInfo;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
 use Hilos\Moderation\ModerationLlmConstants;
+use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsOverviewData;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoReplyDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeySetActionDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -117,6 +118,7 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
             EnvConstants::LLM_OPENAI_API_KEY->name => '',
             EnvConstants::LLM_CLAUDE_API_KEY->name => '',
             EnvConstants::HILOS_MODERATION_TEXT_PROVIDER->name => LlmProvider::OPENAI->value,
+            EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER->name => LlmProvider::LOCAL->value,
         ] as $key => $value) {
             $this->previousEnv[$key] = getenv($key);
             putenv($key . '=' . $value);
@@ -147,6 +149,12 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
             HilosAgentType::HILOS_INDEX,
             new TruthSourceOperations(TruthSourceOperation::Add, TruthSourceOperation::Update),
         );
+        TruthSourceRegistry::register(
+            HilosDbContext::settings,
+            TruthSourceKeys::all(),
+            HilosAgentType::HILOS_SETTINGS_LIBRARY,
+            new TruthSourceOperations(TruthSourceOperation::Add, TruthSourceOperation::Update),
+        );
         AccountStandingResolver::forgetAll();
         $this->router = new PageSignalRouter(
             new HilosPageFactory(new LlmProviderServiceKeysTestIndex(), LlmProviderServiceKeysTestHilos::class),
@@ -166,6 +174,7 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
             ClusterServiceKeyPresence::forget();
             AccountStandingResolver::forgetAll();
             TruthSourceRegistry::unregisterAgent(HilosAgentType::HILOS_INDEX);
+            TruthSourceRegistry::unregisterAgent(HilosAgentType::HILOS_SETTINGS_LIBRARY);
             Hilos::$db = $this->previousDb;
             Hilos::$sr = $this->previousRouter;
             Hilos::$table = $this->previousTable;
@@ -212,8 +221,10 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
             HilosIntegrationsServiceKeysTableRow::code,
         );
         self::assertSame(ServiceKeySource::NONE->value, $modelsByCode[$code][$source]);
-        self::assertFalse($modelsByCode[$code][HilosIntegrationsServiceKeysTableRow::settable]);
         self::assertSame(ServiceKeySource::ENV->value, $modelsByCode[EnvConstants::LLM_EXTERNAL_API_KEY->name][$source]);
+        foreach ([$code, EnvConstants::LLM_EXTERNAL_API_KEY->name, EnvConstants::LLM_CLAUDE_API_KEY->name] as $modelCode) {
+            self::assertTrue($modelsByCode[$modelCode][HilosIntegrationsServiceKeysTableRow::settable]);
+        }
 
         $this->assertSuccessfulSet('  ' . self::FIRST . '  ', self::FIRST, created: true);
         $frames = $this->flush();
@@ -263,8 +274,8 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
         putenv($code . '=' . self::OPENAI_ENV);
         self::assertSame(self::OPENAI_ENV, $llm->resolveBase(ModerationLlmConstants::PROFILE_TEXT)->apiKey);
         self::assertSame(self::REPLACEMENT, $llm->resolve(ModerationLlmConstants::PROFILE_TEXT)->apiKey);
-        $this->asIndex(static fn () => (new ModelProviderServiceKeys(writable: true))->clear($code));
-        self::assertNull($this->storedKey());
+        self::assertEquals(ServiceKeyResetInfo::withOverride(ServiceKeySource::ENV, null), $this->preview($code));
+        $this->assertSuccessfulReset($code, ServiceKeySource::ENV, warningShown: false);
         self::assertSame(ServiceKeySource::ENV, (new ServiceKeyCatalog())->row($code)?->source);
         self::assertSame(self::OPENAI_ENV, $llm->resolve(ModerationLlmConstants::PROFILE_TEXT)->apiKey);
         $cleared = $this->frame($this->flush(), SignalTypeConstants::TABLE_VIEWPORT_DELTA, self::ADMIN);
@@ -304,22 +315,91 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
         self::assertArrayHasKey($table, $response->payload->windows);
         self::assertFalse(Hilos::$sr->hasPageDeliveryFailure(self::ADMIN));
 
+        $overview = $this->overview($this->subscribe(self::OVERVIEW, LlmProviderServiceKeysTestOverview::PAGE));
         $code = EnvConstants::LLM_OPENAI_API_KEY->name;
-        $this->asIndex(static fn () => (new ModelProviderServiceKeys(writable: true))->clear($code));
-        $delta = $this->frame($this->flush(), SignalTypeConstants::TABLE_VIEWPORT_DELTA, self::ADMIN);
+        $this->assertSuccessfulReset($code, ServiceKeySource::NONE, warningShown: true);
+        $frames = $this->flush();
+        $delta = $this->frame($frames, SignalTypeConstants::TABLE_VIEWPORT_DELTA, self::ADMIN);
         self::assertInstanceOf(TableViewportDeltaDTO::class, $delta);
         self::assertSame(TableViewportDeltaDTO::KIND_ROW_UPDATED, $delta->kind);
         self::assertSame($code, $delta->rowKey);
         self::assertSame(ServiceKeySource::NONE->value, $delta->row[PagePayload::slots][HilosIntegrationsServiceKeysTable::ROW_SLOT][$source]);
+        $overview[HilosIntegrationsOverviewData::NOT_SET]++;
+        $response = $this->frame($frames, SignalTypeConstants::PAGE_RESPONSE, self::OVERVIEW);
+        self::assertInstanceOf(PageResponseSignalData::class, $response);
+        self::assertSame($overview, $this->overview($response));
     }
 
-    public function testThePageRefusesEmptyInputResetAndAnOrdinaryViewerWrite(): void
+    public function testResetWarningFollowsBothRolesAndStaleConfirmationKeepsTheOverride(): void
+    {
+        $code = EnvConstants::LLM_EXTERNAL_API_KEY->name;
+        $warning = 'Moderation checks configured to use OpenAI-compatible service will become unavailable.';
+        $stale = 'This key has changed. Check the reset details again.';
+        putenv($code . '=');
+        $this->assertSuccessfulSet(self::REPLACEMENT, self::REPLACEMENT, created: true);
+        $this->dispatch(new HilosIntegrationsServiceKeySetActionDTO($code, self::FIRST));
+        $this->setRoleProvider(ModerationSettingsCatalog::TEXT_PROVIDER, LlmProvider::EXTERNAL);
+
+        self::assertEquals(ServiceKeyResetInfo::withOverride(ServiceKeySource::NONE, $warning), $this->preview($code));
+        $this->setRoleProvider(ModerationSettingsCatalog::TEXT_PROVIDER, LlmProvider::LOCAL);
+        $this->setRoleProvider(ModerationSettingsCatalog::IMAGE_PROVIDER, LlmProvider::EXTERNAL);
+        self::assertEquals(ServiceKeyResetInfo::withOverride(ServiceKeySource::NONE, $warning), $this->preview($code));
+        $this->setRoleProvider(ModerationSettingsCatalog::IMAGE_PROVIDER, LlmProvider::LOCAL);
+        $unselected = $this->preview($code);
+        self::assertEquals(ServiceKeyResetInfo::withOverride(ServiceKeySource::NONE, null), $unselected);
+
+        // The confirmation is still open when a key becomes available in the environment.
+        putenv($code . '=' . self::EXTERNAL_ENV);
+        $this->assertRefused($this->dispatch(new HilosIntegrationsServiceKeyResetActionDTO($code, $unselected->afterSource, false)), $stale);
+        self::assertSame(self::FIRST, $this->storedKey(LlmProvider::EXTERNAL));
+        self::assertSame([], $this->changes);
+        putenv($code . '=');
+        // Moderation selects this provider after the preview showed no warning.
+        $this->setRoleProvider(ModerationSettingsCatalog::TEXT_PROVIDER, LlmProvider::EXTERNAL);
+        $this->assertRefused($this->dispatch(new HilosIntegrationsServiceKeyResetActionDTO($code, $unselected->afterSource, false)), $stale);
+        self::assertSame(self::FIRST, $this->storedKey(LlmProvider::EXTERNAL));
+        self::assertSame(self::REPLACEMENT, $this->storedKey());
+        self::assertSame([], $this->changes);
+        self::assertSame([], $this->flush());
+
+        $this->assertSuccessfulReset($code, ServiceKeySource::NONE, warningShown: true, provider: LlmProvider::EXTERNAL);
+        $this->assertRefused($this->dispatch(new HilosIntegrationsServiceKeyResetActionDTO($code, ServiceKeySource::NONE, true)), $stale);
+        self::assertNull($this->storedKey(LlmProvider::EXTERNAL));
+        self::assertSame(self::REPLACEMENT, $this->storedKey());
+        self::assertSame([], $this->changes);
+    }
+
+    public function testAnAlreadyClearedRowDoesNotAnnounceAnotherWrite(): void
+    {
+        $this->assertSuccessfulSet(self::FIRST, self::FIRST, created: true);
+        $code = EnvConstants::LLM_OPENAI_API_KEY->name;
+        $this->assertSuccessfulReset($code, ServiceKeySource::NONE, warningShown: true);
+        $this->flush();
+        $item = Hilos::$db->llmProviderKeys[LlmProvider::OPENAI->value];
+        try {
+            $this->asIndex(static fn () => Database::transaction(LlmProviderKey::getDatabaseName(), $item->actions->clearApiKeyOverride(...)));
+            self::fail('A second update must refuse to clear the same override.');
+        } catch (ItemNotFoundForUpdateException) {
+            self::assertNull($this->storedKey());
+            self::assertSame([], $this->changes);
+            self::assertSame([], $this->flush());
+        }
+    }
+
+    public function testThePageExplainsMissingOverridesAndAnOrdinaryViewerCanOnlyReadThePreview(): void
     {
         $code = EnvConstants::LLM_OPENAI_API_KEY->name;
         $this->assertRefused($this->set('  '), 'An empty value does not set the key.');
-        $this->assertRefused($this->dispatch(new HilosIntegrationsServiceKeyResetInfoActionDTO($code)), 'The reset details could not be read.');
-        $this->assertRefused($this->dispatch(new HilosIntegrationsServiceKeyResetActionDTO($code, ServiceKeySource::NONE, false)),
-            'The service key could not be reset.');
+        self::assertEquals(
+            ServiceKeyResetInfo::withoutOverride(ServiceKeySource::NONE, 'This key has no configured value.'),
+            $this->preview($code),
+        );
+        self::assertEquals(
+            ServiceKeyResetInfo::withoutOverride(ServiceKeySource::ENV, 'This key comes from the environment. No local override is stored.'),
+            $this->preview(EnvConstants::LLM_EXTERNAL_API_KEY->name),
+        );
+        $this->assertSuccessfulSet(self::FIRST, self::FIRST, created: true);
+        $this->flush();
 
         LlmProviderServiceKeysTestHilos::initBrowser(new class (2, false) extends IdentityTestBrowser {
             public function isAdminViewModeViewer(PageAccessLevel $level, string $acceptKey): bool
@@ -328,14 +408,32 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
             }
         });
         $this->subscribe(self::ADMIN, LlmProviderServiceKeysTestPage::PAGE);
-        $error = $this->set(self::FIRST);
-        self::assertCount(1, $error);
-        $reply = $this->frame($error, SignalConstants::ACTION_ERROR, self::ADMIN);
-        self::assertInstanceOf(PageActionErrorSignalData::class, $reply);
-        self::assertSame(ActionViewModeException::ERROR_CODE, $reply->errorCode);
-        self::assertNull($this->storedKey());
+        self::assertEquals(
+            ServiceKeyResetInfo::withOverride(ServiceKeySource::NONE, 'Moderation checks configured to use OpenAI will become unavailable.'),
+            $this->preview($code),
+        );
+        foreach ([$this->set(self::REPLACEMENT), $this->dispatch(new HilosIntegrationsServiceKeyResetActionDTO(
+            $code, ServiceKeySource::NONE, true,
+        ))] as $errors) {
+            self::assertCount(1, $errors);
+            $reply = $this->frame($errors, SignalConstants::ACTION_ERROR, self::ADMIN);
+            self::assertInstanceOf(PageActionErrorSignalData::class, $reply);
+            self::assertSame(ActionViewModeException::ERROR_CODE, $reply->errorCode);
+        }
+        self::assertSame(self::FIRST, $this->storedKey());
         self::assertSame([], $this->changes);
         self::assertSame([], $this->flush());
+    }
+
+    public function testAProjectWithoutModerationListsTheEnvKeyEvenWhenProviderStorageIsUnavailable(): void
+    {
+        self::runStub(LlmProviderKey::_table, down: true);
+        Hilos::initBrowser(new IdentityTestBrowser(1, true));
+
+        $row = (new ServiceKeyCatalog())->row(EnvConstants::LLM_EXTERNAL_API_KEY->name);
+        self::assertNotNull($row);
+        self::assertFalse($row->settable);
+        self::assertSame(ServiceKeySource::ENV, $row->source);
     }
 
     public function testAWriteThatRollsBackSendsOnlyASafeRefusal(): void
@@ -363,6 +461,42 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
         $this->expectException(DatabaseException::class);
         $this->expectExceptionMessage('Could not read the stored API key for LLM provider');
         (new ServiceKeyCatalog())->row(EnvConstants::LLM_EXTERNAL_API_KEY->name);
+    }
+
+    private function preview(string $code): ServiceKeyResetInfo
+    {
+        $signals = $this->dispatch(new HilosIntegrationsServiceKeyResetInfoActionDTO($code));
+        self::assertCount(1, $signals);
+        $ack = $this->frame($signals, SignalConstants::ACTION_SUCCESS, self::ADMIN);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $ack);
+        self::assertSame(self::ADMIN, $ack->requestId);
+        self::assertNotNull($ack->reply);
+
+        return HilosIntegrationsServiceKeyResetInfoReplyDTO::fromArray($ack->reply)->info;
+    }
+
+    private function assertSuccessfulReset(
+        string $code,
+        ServiceKeySource $afterSource,
+        bool $warningShown,
+        LlmProvider $provider = LlmProvider::OPENAI,
+    ): void {
+        $signals = $this->dispatch(new HilosIntegrationsServiceKeyResetActionDTO($code, $afterSource, $warningShown));
+        self::assertCount(2, $signals);
+        $sync = $signals[0];
+        self::assertSame(SignalConstants::DB_SYNC_UPDATED, $sync->signalName->getName());
+        self::assertInstanceOf(DbSyncUpdatedSignalData::class, $sync->data);
+        self::assertSame($provider->value, $sync->data->idString);
+        self::assertSame([], $sync->data->row);
+        $ack = $this->frame($signals, SignalConstants::ACTION_SUCCESS, self::ADMIN);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $ack);
+        self::assertSame(self::ADMIN, $ack->requestId);
+        self::assertNull($ack->reply);
+        self::assertNull($this->storedKey($provider));
+        self::assertCount(1, $this->changes);
+        $change = array_shift($this->changes);
+        self::assertSame($sync->data->idString, $change->sourceId);
+        self::assertSame([], $change->row);
     }
 
     private function assertSuccessfulSet(string $value, string $stored, bool $created): void
@@ -408,17 +542,31 @@ final class LlmProviderServiceKeysIntegrationTest extends FrameworkIntegrationTe
         return $response->payload->data[HilosIntegrationsOverviewData::DATA][HilosIntegrationsOverviewData::SERVICE_KEYS];
     }
 
-    private function storedKey(): ?string
+    private function storedKey(LlmProvider $provider = LlmProvider::OPENAI): ?string
     {
         return Database::sql(
             'SELECT api_key FROM hilos_llm_provider_key WHERE provider = ?',
-            [LlmProvider::OPENAI->value],
+            [$provider->value],
         )->rows()[0][LlmProviderKey::api_key] ?? null;
     }
 
     private function set(string $value): array
     {
         return $this->dispatch(new HilosIntegrationsServiceKeySetActionDTO(EnvConstants::LLM_OPENAI_API_KEY->name, $value));
+    }
+
+    private function setRoleProvider(string $key, LlmProvider $provider): void
+    {
+        ExecutionContext::run(new ExecutionFrame(agentId: HilosAgentType::HILOS_SETTINGS_LIBRARY), static function () use ($key, $provider): void {
+            $setting = Hilos::$db->settings[$key] ?? null;
+            if ($setting === null) {
+                Hilos::$db->settings->actions->add($key, $provider->value, Hilos::$setting->catalog());
+            } else {
+                $setting->actions->updateValue($provider->value);
+            }
+        });
+        $this->flush();
+        $this->changes = [];
     }
 
     private function dispatch(
@@ -504,11 +652,6 @@ final class LlmProviderServiceKeysTestIndex extends AbstractHilosIndexAgent
 final class LlmProviderServiceKeysTestPage extends AbstractHilosIntegrationsSecretsPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
-
-    protected function serviceKeyCatalog(): ServiceKeyCatalog
-    {
-        return new ServiceKeyCatalog([new CatalogServiceKeys(), new ModelProviderServiceKeys(writable: true), new OAuthServiceKeys()]);
-    }
 }
 
 final class LlmProviderServiceKeysTestOverview extends AbstractHilosIntegrationsPage

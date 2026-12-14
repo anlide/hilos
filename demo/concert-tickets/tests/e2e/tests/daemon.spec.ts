@@ -4,6 +4,7 @@ import { setAdminViewMode } from '../../../../../framework/frontend/scripts/admi
 import { PAGE_ERROR_NOT_FOUND } from '../../../../../framework/frontend/core/src/protocol/pageError.js'
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
+import { readDaemonNodeOverview } from '../../../../../framework/frontend/e2e/daemon.js'
 import {
   DAEMON_ROOT_PATH,
   DAEMON_PLACEMENT_PATH,
@@ -969,11 +970,20 @@ test.describe('daemon node pages', () => {
       await expectDaemonNodeFits(expect, cold)
       expect(subscribes()).toBe(1)
       expect(actions()).toBe(0)
+      await reportDaemonNodeUntil(expect, async () => {
+        const displayed = await cold
+          .getByTestId('hilos-daemon-node-connections')
+          .innerText()
+        expect(displayed.trim()).toBe('1 connections')
+        expect(
+          readDaemonNodeOverview(reports.frames.at(-1)!)?.standing?.connections,
+        ).toBe(1)
+      })
       const beforeLive = reports.frames.length
       const visitor = await context.newPage()
       try {
         await gotoPage(expect, visitor, '/', PAGE_READY)
-        await expectDaemonNodeLive(expect, cold, reports.frames, beforeLive)
+        await expectDaemonNodeLive(expect, cold, reports.frames, beforeLive, 2)
         await expectStandaloneNodeOverview(expect, cold, {
           nodeName: DAEMON_STANDALONE_NODE_NAME,
         })

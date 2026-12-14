@@ -61,6 +61,8 @@ use Hilos\Fs\DirectoryScope;
 use Hilos\Fs\FsDirectory;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
+use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
@@ -542,6 +544,11 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         ModerationAgentIntegrationRole $role,
     ): void {
         $this->save($role->providerKey, LLMConstants::PROVIDER_EXTERNAL);
+        $this->as(
+            HilosAgentType::HILOS_INDEX,
+            static fn () => Hilos::$db->llmProviderKeys->actions->createApiKey(LlmProvider::EXTERNAL, self::STORED_EXTERNAL_KEY),
+        );
+        $this->resetExternalKey(ServiceKeySource::NONE, 'Moderation checks configured to use OpenAI-compatible service will become unavailable.');
         $refused = $this->openCheck($role);
         $this->tick();
         self::assertSame([], $this->agent->clients);
@@ -558,6 +565,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         self::assertNull($entries[0]['provider']);
         self::assertNull($entries[0]['model']);
         self::assertNull($entries[0]['raw']);
+        self::assertStringNotContainsString(self::STORED_EXTERNAL_KEY, json_encode($entries[0], JSON_THROW_ON_ERROR));
         $this->close($refused);
 
         $this->save($role->providerKey, LLMConstants::PROVIDER_LOCAL);
@@ -592,16 +600,13 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         self::assertSame(self::STORED_EXTERNAL_KEY, $stored->apiKey);
         self::assertSame(LlmApiKeySource::DATABASE, $stored->apiKeySource);
 
-        $this->as(
-            HilosAgentType::HILOS_INDEX,
-            static fn () => Hilos::$db->llmProviderKeys[$provider->value]->actions->writeApiKey(null),
-        );
+        putenv($keyEnv . '=' . self::EXTERNAL_KEY);
+        $this->resetExternalKey(ServiceKeySource::ENV, null);
         $table = EntityLlmProviderKey::_table;
         self::assertSame([['api_key' => null]], Database::sql(
             "SELECT `api_key` FROM `{$table}` WHERE `provider` = ?",
             [$provider->value],
         )->rows());
-        putenv($keyEnv . '=' . self::EXTERNAL_KEY);
         $fallback = $router->resolve($profileKey);
         self::assertSame(self::EXTERNAL_KEY, $fallback->apiKey);
         self::assertSame(LlmApiKeySource::ENV, $fallback->apiKeySource);
@@ -659,6 +664,42 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             foreach ($previous as $name => $value) {
                 putenv($value === false ? $name : "{$name}={$value}");
             }
+        }
+    }
+
+    public function testTheNextResidentCheckUsesTheEnvCredentialAfterReset(): void
+    {
+        $role = iterator_to_array(self::roles())['text'][0];
+        $urlEnv = EnvConstants::LLM_EXTERNAL_URL->name;
+        $previousUrl = getenv($urlEnv);
+        $this->save($role->providerKey, LlmProvider::EXTERNAL->value);
+        $this->save($role->modelKey, self::SAVED_MODEL);
+        putenv(EnvConstants::LLM_EXTERNAL_API_KEY->name . '=' . self::EXTERNAL_KEY);
+        putenv($urlEnv . '=https://' . self::RESIDENT_HOST . self::RESIDENT_PATH . '/compatible/v1');
+        self::forgetResidentKey(self::NAME);
+        try {
+            $this->rotateExternalKey();
+            $dictation = ['response' => self::ALLOWED];
+            $before = $this->openResidentCheck($role, self::NAME, $dictation);
+            self::assertResidentRequest($role, self::NAME, 'compatible', 'chat-completions', self::SAVED_MODEL, self::ROTATED_EXTERNAL_KEY);
+            $this->assertVerdict($before, true, ModerationReason::OK);
+            $this->close($before);
+
+            $this->resetExternalKey(ServiceKeySource::ENV, null);
+            self::forgetResidentKey(self::NAME);
+            $after = $this->openResidentCheck($role, self::NAME, $dictation, $this->openNextPersonCheck($role));
+            self::assertResidentRequest($role, self::NAME, 'compatible', 'chat-completions', self::SAVED_MODEL, self::EXTERNAL_KEY);
+            $this->assertVerdict($after, true, ModerationReason::OK);
+            $this->assertResidentLlmCalls(
+                $role, LlmProvider::EXTERNAL, self::SAVED_MODEL, self::EXTERNAL_KEY, 'ok', [$before->userId, $after->userId],
+            );
+            foreach ($this->llmCallLines() as $line) {
+                self::assertStringNotContainsString(self::STORED_EXTERNAL_KEY, $line);
+                self::assertStringNotContainsString(self::ROTATED_EXTERNAL_KEY, $line);
+            }
+        } finally {
+            putenv($previousUrl === false ? $urlEnv : "{$urlEnv}={$previousUrl}");
+            self::forgetResidentKey(self::NAME);
         }
     }
 
@@ -1746,6 +1787,19 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             HilosAgentType::HILOS_INDEX,
             static fn () => Hilos::$db->llmProviderKeys[$provider->value]->actions->writeApiKey(self::ROTATED_EXTERNAL_KEY),
         );
+    }
+
+    private function resetExternalKey(ServiceKeySource $afterSource, ?string $warning): void
+    {
+        $code = EnvConstants::LLM_EXTERNAL_API_KEY->name;
+        $catalog = new ServiceKeyCatalog();
+        $this->as(HilosAgentType::HILOS_INDEX, static function () use ($catalog, $code, $afterSource, $warning): void {
+            $info = $catalog->resetInfo($code);
+            self::assertSame(ServiceKeySource::HERE, $info->source);
+            self::assertSame($afterSource, $info->afterSource);
+            self::assertSame($warning, $info->warning);
+            $catalog->reset($code, $afterSource, $warning !== null, new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+        });
     }
 
     /** One tick of the moderator under its own agent id, and the verdicts it queued taken off the router. */

@@ -230,6 +230,9 @@ services:
       - HILOS_MODERATION_IMAGE_URL=https://stand-gateway:18000/model
       - CHAT_BOT_URL=https://stand-gateway:18000/model
       - CHAT_CONTEXT_ANALYZER_URL=https://stand-gateway:18000/model
+      # Service-key tests select the compatible provider explicitly and supply its key in Integrations.
+      - LLM_EXTERNAL_URL=https://stand-gateway:18000/external-model/compatible/v1
+      - LLM_OPENAI_API_KEY=stand-openai-key
       # OAuth (HIL-924): the stand's own provider emulator, which the presets are pointed
       # at as a base - each builds <base>/<github|google>/authorize|token|userinfo from it.
       # https is kept, because the emulator speaks the TLS a real provider speaks (HIL-921).

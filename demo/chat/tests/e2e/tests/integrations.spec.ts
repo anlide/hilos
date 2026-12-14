@@ -4,6 +4,7 @@ import {
   ROWS,
   SERVICE_KEYS_PATH,
   borrowOAuthProvider,
+  borrowSetting,
   cleanupFixtures,
   clickSubmit,
   createTestAdmin,
@@ -24,6 +25,17 @@ import {
 } from '../../../../../framework/frontend/e2e/index.js'
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
+import { createStandCommandChannel } from '../../../../../framework/frontend/scripts/standCommand.mjs'
+import {
+  credentialId,
+  dictateExternalModerationVerdict,
+  forgetExternalModelKey,
+  readExternalModelRequests,
+} from '../../../../../framework/frontend/scripts/standExternalModel.mjs'
+import { modelKey } from '../../../../../framework/frontend/scripts/standModel.mjs'
+import { endSendPause } from '../helpers/sendPause.js'
+
+// spec-owner: demo — Chat sends messages through moderation to check the active provider key.
 
 const standGitHubSecret = 'stand-github-secret'
 
@@ -346,5 +358,188 @@ serviceKeysTest(
     } finally {
       await guestContext.close()
     }
+  },
+)
+
+serviceKeysTest(
+  'replaces a moderation provider key and resets only the confirmed override',
+  async ({ page, cleanup }) => {
+    const openAI = 'LLM_OPENAI_API_KEY'
+    const external = 'LLM_EXTERNAL_API_KEY'
+    const openAIOverride = 'integrations-openai-override'
+    const firstExternalKey = 'integrations-external-first'
+    const replacementExternalKey = 'integrations-external-next'
+    const warning =
+      'Moderation checks configured to use OpenAI-compatible service will become unavailable.'
+    const textProvider = 'moderation.text.provider'
+    const sendCommand = createStandCommandChannel({ timeoutMs: 15_000 })
+    const setTextProvider = (value: 'external' | 'local') =>
+      sendCommand('settings:set', { key: textProvider, value })
+
+    const userId = await createTestAdmin(expect, page)
+    await borrowSetting(cleanup, textProvider)
+
+    const secrets = [
+      'stand-openai-key',
+      openAIOverride,
+      firstExternalKey,
+      replacementExternalKey,
+    ]
+    let sawIncomingFrame = false
+    let leakedKey = false
+    const wire = watchSocketFrames(page, ({ raw }) => {
+      if (raw === undefined) return
+      sawIncomingFrame = true
+      leakedKey ||= secrets.some((secret) => raw.includes(secret))
+    })
+    cleanup.defer(() => wire.stop())
+    await gotoPage(expect, page, SERVICE_KEYS_PATH)
+
+    const modal = page.getByTestId('modal')
+    const input = modal.getByTestId('integrations-service-key-input')
+    const dialog = modal.getByTestId('integrations-service-key-reset-dialog')
+    const confirm = modal.getByTestId('integrations-service-key-reset-confirm')
+    const close = modal.getByTestId('integrations-service-key-reset-close')
+    const reset = (code: string) =>
+      serviceKeyRow(page, code).getByTestId('integrations-service-key-reset')
+    const pendingOverrides = new Set<string>()
+
+    for (const [code, initialSource] of [
+      [openAI, 'From env'],
+      [external, 'Not set'],
+    ] as const) {
+      await expectServiceKeySource(expect, page, code, initialSource)
+      cleanup.defer(async () => {
+        if (!pendingOverrides.has(code)) return
+        await gotoPage(expect, page, SERVICE_KEYS_PATH)
+        const source = serviceKeyRow(page, code).getByTestId(
+          'integrations-service-key-source',
+        )
+        await expect(source).toHaveText(
+          initialSource === 'From env'
+            ? /^(From env|Set here)$/
+            : /^(Not set|Set here)$/,
+        )
+        if ((await source.textContent())?.trim() === 'Set here') {
+          await reset(code).click()
+          await clickSubmit(expect, confirm)
+          await expect(modal).toHaveCount(0)
+        }
+        await expectServiceKeySource(expect, page, code, initialSource)
+      })
+    }
+
+    const editKey = async (code: string, value: string) => {
+      await serviceKeyRow(page, code)
+        .getByTestId('integrations-service-key-set')
+        .click()
+      await expect(input).toHaveValue('')
+      await typeInto(input, value)
+      pendingOverrides.add(code)
+      await clickSubmit(
+        expect,
+        modal.getByTestId('integrations-service-key-submit'),
+      )
+      await expect(modal).toHaveCount(0)
+      await expectServiceKeySource(expect, page, code, 'Set here')
+    }
+    const openExternalReset = async () => {
+      await reset(external).click()
+      await expect(dialog.getByText('Set here', { exact: true })).toBeVisible()
+      await expect(dialog).toContainText('Not set')
+      await expect(dialog).toContainText(warning)
+    }
+
+    await test.step('set both keys and replace the OpenAI-compatible key', async () => {
+      await editKey(openAI, openAIOverride)
+      await editKey(external, firstExternalKey)
+      await setTextProvider('external')
+      await editKey(external, replacementExternalKey)
+    })
+
+    const chat = await page.context().newPage()
+    await gotoPage(expect, chat, '/')
+    const message = chat.getByTestId('message-input')
+    const send = chat.getByTestId('message-send')
+
+    await test.step('send the first message with the replacement credential', async () => {
+      const key = modelKey()
+      cleanup.defer(() => forgetExternalModelKey(key))
+      await dictateExternalModerationVerdict(key, true, 'ok')
+      const text = `A message after replacing the provider key ${key}`
+      await typeInto(message, text)
+      await clickSubmit(expect, send)
+      await expect(
+        chat.getByTestId('event-text').filter({ hasText: key }),
+      ).toHaveText(text)
+      expect(await readExternalModelRequests(key)).toMatchObject([
+        {
+          destination: 'compatible',
+          credential: credentialId(replacementExternalKey),
+        },
+      ])
+    })
+
+    await test.step('decline a stale Reset, cancel a fresh one, then reset the compatible key', async () => {
+      await openExternalReset()
+      await setTextProvider('local')
+      await clickSubmit(expect, confirm)
+      await expect(
+        modal.getByTestId('integrations-service-key-reset-error'),
+      ).toHaveText('This key has changed. Check the reset details again.')
+      await expectServiceKeySource(expect, page, external, 'Set here')
+      await close.click()
+      await expect(modal).toHaveCount(0)
+
+      await setTextProvider('external')
+      await openExternalReset()
+      await close.click()
+      await expect(modal).toHaveCount(0)
+      await expectServiceKeySource(expect, page, external, 'Set here')
+
+      await openExternalReset()
+      await clickSubmit(expect, confirm)
+      await expect(modal).toHaveCount(0)
+      await expectServiceKeySource(expect, page, external, 'Not set')
+      pendingOverrides.delete(external)
+      await expectServiceKeySource(expect, page, openAI, 'Set here')
+    })
+
+    await test.step('keep the next message as a draft without calling the provider', async () => {
+      await endSendPause(userId)
+      const key = modelKey()
+      cleanup.defer(() => forgetExternalModelKey(key))
+      await dictateExternalModerationVerdict(key, true, 'ok')
+      const text = `A message after resetting the provider key ${key}`
+      await typeInto(message, text)
+      await clickSubmit(expect, send)
+      await expect(chat.getByTestId('moderation-text')).toHaveText(
+        'Moderation is unavailable right now. Your message is still here.',
+      )
+      await expect(message).toHaveValue(text)
+      await expect(
+        chat.getByTestId('event-text').filter({ hasText: key }),
+      ).toHaveCount(0)
+      expect(await readExternalModelRequests(key)).toEqual([])
+    })
+
+    await test.step('reset OpenAI to its environment key without a warning', async () => {
+      await reset(openAI).click()
+      await expect(dialog.getByText('Set here', { exact: true })).toBeVisible()
+      await expect(dialog.getByText('From env', { exact: true })).toBeVisible()
+      await expect(dialog).not.toContainText('will become unavailable')
+      await clickSubmit(expect, confirm)
+      await expect(modal).toHaveCount(0)
+      await expectServiceKeySource(expect, page, openAI, 'From env')
+      pendingOverrides.delete(openAI)
+    })
+
+    const dom = await page.content()
+    expect(
+      secrets.some((secret) => dom.includes(secret)),
+      'key in DOM',
+    ).toBe(false)
+    expect(sawIncomingFrame).toBe(true)
+    expect(leakedKey, 'key in a received WebSocket frame').toBe(false)
   },
 )

@@ -1681,6 +1681,7 @@ export async function expectDaemonNodeLive(
   page: Page,
   frames: readonly DaemonPageFrame[],
   after: number,
+  expectedConnections?: number,
 ): Promise<void> {
   // The changed count reaches the master by itself, and a node report carries it
   // on: bring the report to now and repeat until the collector's fan-out has
@@ -1688,10 +1689,21 @@ export async function expectDaemonNodeLive(
   await reportDaemonNodeUntil(expect, () => {
     expect(
       frames.slice(after).some((frame) => {
-        const data = (
-          frame.wire as { data: { payload: Record<string, unknown> } }
-        ).data
-        return Object.keys(data.payload).length === 1 && 'data' in data.payload
+        if (frame.type !== 'page_response') return false
+        const data = deliveryObject(deliveryObject(frame.wire).data)
+        const payload = deliveryObject(data.payload)
+        if (
+          Object.keys(payload).length !== 1 ||
+          !Object.hasOwn(payload, 'data')
+        )
+          return false
+        if (expectedConnections === undefined) return true
+        if (Object.hasOwn(deliveryObject(payload.data), 'pageLabel'))
+          return false
+        return (
+          readDaemonNodeOverview(frame)?.standing?.connections ===
+          expectedConnections
+        )
       }),
     ).toBe(true)
   })

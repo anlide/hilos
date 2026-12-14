@@ -61,6 +61,98 @@ test('catalog edits reach an administrator on the other master', async ({
     }
   })
 
+  const leader = await inspectClusterNode(stand, stand.leader)
+  const { productsNode, stockNode } =
+    await test.step('Products and Stock are owned on separate workers', async () => {
+      const initialProductsNode = await clusterPlacementNode(
+        expect,
+        stand,
+        productsAgent,
+      )
+      const stockNode = await clusterPlacementNode(expect, stand, stockAgent)
+      if (initialProductsNode === stockNode) {
+        const command = clusterCommandChannel(stand, stand.leader)
+        const slotLead = async () => {
+          const view = await inspectClusterNode(stand, stand.leader)
+          await expectClusterLeaderUnchanged(expect, stand, leader)
+          return view.placements
+            .filter(({ state }) => state === 'started' || state === 'placing')
+            .reduce(
+              (lead, { nodeId }) => lead + (nodeId === stockNode ? 1 : -1),
+              0,
+            )
+        }
+        const placeProbe = async (agentType: string, index: number) => {
+          const agentIndex = `catalog-admin-${index}`
+          await command('test:cluster:agent:place', { agentType, agentIndex })
+          await expect
+            .poll(async () => {
+              const view = await inspectClusterNode(stand, stand.leader)
+              return view.placements.filter(
+                ({ agentId }) => agentId === `${agentType}:${agentIndex}`,
+              )
+            })
+            .toMatchObject([{ state: 'started' }])
+        }
+
+        // Restart ranks the slaves with the Products slot removed. A tie favors s1.
+        // Ballast uses RAM to break the slot balance. Slot-only probes catch up the
+        // stock host when a ballast lands on the other slave.
+        const requiredLead = stockNode === 's1' ? 2 : 1
+        let fleetIndex = 0
+        let lead = await slotLead()
+        for (
+          let ballastIndex = 0;
+          lead < requiredLead && ballastIndex < 3;
+          ballastIndex++
+        ) {
+          for (let missingSlots = -lead; missingSlots > 0; missingSlots--) {
+            await placeProbe('hilos_probe_fleet', fleetIndex++)
+          }
+          await placeProbe('hilos_probe_ballast', ballastIndex)
+          lead = await slotLead()
+        }
+        expect(
+          lead,
+          'The stock host has enough load to move Products',
+        ).toBeGreaterThanOrEqual(requiredLead)
+
+        const restart = await command('agent:restart', {
+          agentType: productsAgent,
+          agentIndex: null,
+          nodeId: initialProductsNode,
+        })
+        await info.attach('products-library-restart.json', {
+          body: JSON.stringify({
+            productsNode: initialProductsNode,
+            stockNode,
+            restart,
+          }),
+          contentType: 'application/json',
+        })
+        await expectClusterSingleAgents(expect, stand, [
+          productsAgent,
+          stockAgent,
+        ])
+      }
+      const productsNode = await clusterPlacementNode(
+        expect,
+        stand,
+        productsAgent,
+      )
+      expect(await clusterPlacementNode(expect, stand, stockAgent)).toBe(
+        stockNode,
+      )
+      expect(stand.slaves).toContain(productsNode)
+      expect(stand.slaves).toContain(stockNode)
+      expect(
+        productsNode,
+        `${productsAgent} on ${productsNode}, ${stockAgent} on ${stockNode}`,
+      ).not.toBe(stockNode)
+      await expectClusterLeaderUnchanged(expect, stand, leader)
+      return { productsNode, stockNode }
+    })
+
   const author = await openCatalogAdmin(browser, stand, stand.leader, cleanup)
   const observer = await openCatalogAdmin(
     browser,
@@ -75,7 +167,9 @@ test('catalog edits reach an administrator on the other master', async ({
     await gotoPage(expect, observer.page, '/hilos/warehouses')
     const observedRow = warehouseRow(observer.page, warehouseId)
     await expect(
-      observedRow.getByText('Odesa, 4 Chornomorska Dorohy St', { exact: true }),
+      observedRow.getByText('Odesa, 4 Chornomorska Dorohy St', {
+        exact: true,
+      }),
     ).toBeVisible()
     await gotoPage(expect, author.page, '/hilos/warehouses')
     const row = warehouseRow(author.page, warehouseId)
@@ -125,38 +219,6 @@ test('catalog edits reach an administrator on the other master', async ({
     await expect(observedRow.getByText(name, { exact: true })).toBeVisible()
     await unchanged()
   })
-
-  const leader = await inspectClusterNode(stand, stand.leader)
-  const { productsNode, stockNode } =
-    await test.step('Products and Stock are owned on separate workers', async () => {
-      let productsNode = await clusterPlacementNode(
-        expect,
-        stand,
-        productsAgent,
-      )
-      const stockNode = await clusterPlacementNode(expect, stand, stockAgent)
-      if (productsNode === stockNode) {
-        const command = clusterCommandChannel(stand, productsNode)
-        const restart = await command('agent:restart', {
-          agentType: productsAgent,
-          agentIndex: null,
-          nodeId: productsNode,
-        })
-        await info.attach('products-library-restart.json', {
-          body: JSON.stringify({ productsNode, stockNode, restart }),
-          contentType: 'application/json',
-        })
-        productsNode = await clusterPlacementNode(expect, stand, productsAgent)
-      }
-      expect(stand.slaves).toContain(productsNode)
-      expect(stand.slaves).toContain(stockNode)
-      expect(
-        productsNode,
-        `${productsAgent} on ${productsNode}, ${stockAgent} on ${stockNode}`,
-      ).not.toBe(stockNode)
-      await expectClusterLeaderUnchanged(expect, stand, leader)
-      return { productsNode, stockNode }
-    })
 
   await test.step('setting seven units updates the open Products, Stock and Warehouses windows', async () => {
     const productsWindows = await Promise.all(

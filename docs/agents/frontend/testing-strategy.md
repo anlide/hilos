@@ -1975,10 +1975,23 @@ zero.
 `serviceKeyRow(page, code)` locates a row by its service key code.
 `expectServiceKeySource(expect, page, code, source)` waits for the row to
 show "Set here", "From env" or "Not set". Chat's `integrations.spec.ts`
-checks the overview counts. The Security scenario checks the Source filter
-and the absence of an action for an environment-only key. An OAuth provider
-edit in the Security tab reaches the open Service keys table in the other tab.
-The React component tests cover both Security links to Service keys and keep
+checks the overview counts, filters the Service keys table by Source and
+confirms that an environment-only key such as `MAIL_SMTP_PASSWORD` has no
+actions. In a second tab it changes a key on the Service keys page and checks
+that the open table updates. It sets, replaces and resets the GitHub secret,
+and warns before resetting the Google secret, whose sign-in option then
+disappears from an open guest page. Its moderation-provider scenario
+checks that the first request after Replace uses the replacement key; a role
+change makes an open reset warning stale and the reset is refused while the
+override remains set; cancelling a fresh reset also keeps the override. After
+a confirmed reset of the compatible provider, the next message stays a draft
+without a provider request, while the separate OpenAI override remains set
+until it is reset to From env without a warning. A PHP integration test checks
+that a resident check after reset actually sends the environment credential.
+The React component tests verify that the Security page links both provider
+secret states to Service keys without sending an action. The provider page
+links its masked secret status there without edit or reset controls, and the
+link navigates to Service keys without an action. Separate edit flows keep
 Client ID, Scope and callback editing on the Security pages.
 
 Tasks' `integrations.spec.ts` opens the section from the dashboard card, reads
