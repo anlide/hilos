@@ -42,6 +42,7 @@ interface ClientMesh
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
      * @return bool True when the peer transport accepted the frame
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
+     * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendSignalToClientNode(
         string $nodeId, string $acceptKey, SignalDTO $signal, ?string $pageRecoveryDeliveryId = null,
@@ -60,6 +61,7 @@ interface ClientMesh
      * connected when the signal was sent misses it.
      *
      * @param SignalDTO $signal Signal every node expands against its own subscription registry
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastClientFanout(SignalDTO $signal): void;
 

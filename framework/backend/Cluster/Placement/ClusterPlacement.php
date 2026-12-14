@@ -65,6 +65,7 @@ use Hilos\HilosException;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Logger;
 use LogicException;
+use Random\RandomException;
 use Throwable;
 
 /**
@@ -662,6 +663,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws EventLoopException When a placement or restart deadline cannot be armed or canceled
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function dispatchReady(): void
     {
@@ -1024,6 +1026,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws AgentNotLinkedToWorkerException When a local placement did not link to a worker
      * @throws EventLoopException When the native placement registration or a synchronous port fails
      * @throws HilosException Whatever the project's agent-daemon factory raises
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function placeAgentOnNode(string $agentType, ?string $agentIndex, string $nodeId, ?AgentStartSink $immediateStartSink = null,
         ?Closure $onAttemptFailure = null): void
@@ -1607,6 +1610,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws AgentNotLinkedToWorkerException When a local placement did not link to a worker
      * @throws EventLoopException When the native placement registration or a synchronous port fails
      * @throws HilosException Whatever the project's agent-daemon factory raises
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function placeAgentOnBestNode(string $agentType, ?string $agentIndex, ?AgentStartSink $immediateStartSink = null): ?string
     {
@@ -2399,6 +2403,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?Closure(): void $localStopAdmitted Marks handoff to the local executor with its completion registered
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function refusePlacement(
         string $agentType,
@@ -3506,6 +3511,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function noteAgentStarted(
         string $agentType,
@@ -3991,6 +3997,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function onAgentStatus(string $fromNodeId, PeerAgentStatusDTO $frame, ?PlacementVerdictSink $immediateVerdict = null): void
     {
@@ -5350,6 +5357,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
      * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
      * @throws PeerTransportException When a placement verdict cannot enter the peer session
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function onBecameLeader(float $now, int $term = 0): void
     {
@@ -8057,6 +8065,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws EventLoopException When a placement or restart deadline cannot be armed
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RandomException When admitting a peer stop request or closing its writer encounters an entropy refusal
      */
     public function observeHostedAgents(
         PeerNodeSession $held, ?HostedAgentsPicture $picture, ?HostedAgentsChange $change, ?HostedAgentsPicture $previous = null,

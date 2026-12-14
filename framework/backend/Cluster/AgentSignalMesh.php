@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Random\RandomException;
 
 /**
  * Outbound peer port the daemon hands a signal for an agent on another node through.
@@ -36,6 +37,7 @@ interface AgentSignalMesh
      * @param bool $placementRecoveryRelay Whether this frame has already crossed to an earlier placement
      * @param ?Closure(PeerRequestOutcome): void $onOutcome Receives the confirmed agent signal's outcome on a later turn
      * @return bool True when the transport took responsibility for the request, or accepted or skipped an ordinary send
+     * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendSignalToNode(
         string $targetNodeId,

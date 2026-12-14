@@ -9,6 +9,7 @@ use Closure;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\PeerLink;
+use Random\RandomException;
 
 /**
  * Outbound port the placement coordinator uses to reach nodes and read their
@@ -30,6 +31,7 @@ interface PlacementMesh
      * @param string $nodeId Target node id
      * @param PeerDTO $frame Placement frame to send
      * @return bool True when the peer transport accepted the main frame or queued its RT turn
+     * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendToNode(string $nodeId, PeerDTO $frame): bool;
 
@@ -39,6 +41,7 @@ interface PlacementMesh
      * @param Closure(PeerRequestOutcome): void $onOutcome Completion on a later master turn
      * @param ?Closure(): bool $mayAdmit Permission checked before the request takes its session position
      * @param ?Closure(): void $positionAssigned Told once the request takes its session position
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
@@ -48,6 +51,7 @@ interface PlacementMesh
      * Delivers a placement frame to every handshaked peer.
      *
      * @param PeerDTO $frame Placement frame to broadcast
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToNodes(PeerDTO $frame): void;
 

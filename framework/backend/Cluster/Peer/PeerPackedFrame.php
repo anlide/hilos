@@ -8,15 +8,18 @@ use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerMarkedPayload;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerPreparedPayload;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Utils\Logger;
+use Random\RandomException;
 use Throwable;
 
 /** A validated control or data frame at transport admission. */
@@ -41,6 +44,8 @@ final readonly class PeerPackedFrame
     }
 
     /**
+     * An ordinary failure preparing a tracked browser action's refusal leaves delivery with its sender.
+     *
      * @param PeerServer $server Owner of local refusal callbacks
      * @param ?PeerNodeSession $destination Exact outbound generation, when authenticated
      * @param PeerDTO $frame Original frame determining delivery
@@ -48,6 +53,7 @@ final readonly class PeerPackedFrame
      * @param ?PeerPendingRequest $request Request waiting for its session position
      * @param bool $freezeTransport Whether writer and retirement work shares the freeze budget
      * @return ?self Frame with its original RT mark, or null after a packing refusal
+     * @throws RandomException When preparing the numbered frame cannot obtain entropy
      */
     public static function pack(
         PeerServer $server, ?PeerNodeSession $destination, PeerDTO $frame, string|PeerPreparedPayload $json, ?PeerPendingRequest $request,
@@ -70,8 +76,18 @@ final readonly class PeerPackedFrame
             }
         }
         $lane = $delivery->writeLane();
+        try {
+            $slot = $server->frameSlot($frame, $lane);
+        } catch (Throwable $failure) {
+            if ($failure instanceof RandomException || $request !== null || !$frame instanceof PeerSignalDTO
+                || ActionRequestSource::trackedAction($frame->signal) === null) {
+                throw $failure;
+            }
+            Logger::warning("Peer action send refused during frame preparation: {$failure->getMessage()}");
+            return null;
+        }
         return new self(
-            $json, $lane, $server->frameSlot($frame, $lane), $request, PeerLink::outgoingAgentGroups($frame), $freezeTransport,
+            $json, $lane, $slot, $request, PeerLink::outgoingAgentGroups($frame), $freezeTransport,
         );
     }
 

@@ -30,6 +30,8 @@ use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerPayloadSnapshot;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\RtSyncSink;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerCleanup;
@@ -68,12 +70,14 @@ use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\Transport\TlsSocketTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestStart;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestSession;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Random\RandomException;
 use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
@@ -227,6 +231,66 @@ final class DaemonManagerNativeRetirementTest extends TestCase
             self::assertSame($failure, $raised);
         }
         self::assertTrue($later);
+    }
+
+    public function testRunPrefersTheOriginalWriterEntropyFailureAfterRetiringNeighbors(): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a');
+            $network->addNode('b');
+            $network->addNode('c');
+            $network->link('b', 'a');
+            $network->link('c', 'a');
+            $network->run();
+            $server = $network->server('a');
+            $held = $server->uploadSessionToNode('b');
+            $silent = $held->link();
+            $neighbor = $server->uploadSessionToNode('c')->link();
+            $entropy = new RandomException('Entropy unavailable while retiring a silent writer');
+            $failure = new RuntimeException('Departure readiness failed before retirement');
+            $sink = $this->createMock(RtSyncSink::class);
+            $sink->expects(self::once())->method('noteNodeUnreachable')->with('b')->willThrowException($entropy);
+            $readiness = $this->createMock(ServerInterface::class);
+            $retired = false;
+            $readiness->expects(self::once())->method('isReadyToShutdown')->willReturnCallback(
+                static function () use ($server, $silent, $failure, &$retired): never {
+                    Closure::bind(function (): void {
+                        $this->lastHeardAt -= $this->linkTimeoutSec;
+                        $this->onTick();
+                    }, $silent, PeerLink::class)();
+                    $server->continuePeerCleanup(static function () use (&$retired): bool {
+                        $retired = true;
+                        return false;
+                    });
+                    throw $failure;
+                },
+            );
+            $readiness->expects(self::once())->method('stop')->willThrowException(new RuntimeException('An earlier retirement step failed'));
+            $this->manager->bootstrap = function () use ($network, $readiness, $sink): void {
+                $this->loop = $this->manager->loop();
+                $this->manager->registerServer($readiness);
+                $network->registerMaster('a', $this->manager);
+                Hilos::$cluster->registerRtSyncSink($sink);
+                $this->manager->handleShutdown();
+                new ReflectionProperty(DaemonManager::class, 'shutdownStartTime')->setValue($this->manager, microtime(true));
+            };
+
+            $raised = null;
+            try {
+                $network->within('a', $this->manager->run(...));
+            } catch (Throwable $caught) {
+                $raised = $caught;
+            }
+            self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
+            self::assertNull($silent->getSocket());
+            self::assertNull($neighbor->getSocket());
+            self::assertSame([], $server->getClients());
+            self::assertTrue($retired);
+            self::assertSame($entropy, $raised);
+        } finally {
+            $network->close();
+        }
     }
 
     public function testDirectPeerStopPreservesPreliminaryDetachFailureAndTriesTheOtherOwners(): void

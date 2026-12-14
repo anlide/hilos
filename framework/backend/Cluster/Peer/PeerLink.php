@@ -435,6 +435,8 @@ final class PeerLink extends AbstractClient
 
     /**
      * Queues the opening hello frame; called by the server after a dial connects.
+     *
+     * @throws RandomException When sending the opening frame encounters an entropy refusal
      */
     public function startHandshake(): void
     {
@@ -617,6 +619,7 @@ final class PeerLink extends AbstractClient
 
     /**
      * @param PeerDTO $frame Frame to send through the selected session
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendFrame(PeerDTO $frame): void
     {
@@ -660,6 +663,7 @@ final class PeerLink extends AbstractClient
      * @param ?Closure(): bool $mayAdmit Local permission checked before admission
      * @param ?PeerPendingRequest $request Local request awaiting session numbering
      * @return PeerSendAdmission Disposition at return, with a pending or withdrawn turn counted as accepted
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendPackedFrame(
         PeerDTO $frame,
@@ -772,6 +776,7 @@ final class PeerLink extends AbstractClient
      * @param ?Closure(): bool $mayAdmit Local permission checked before numbering
      * @param ?Closure(PeerSession, int): void $positionAssigned Receives the assigned position
      * @return PeerSendAdmission Disposition in the resend window
+     * @throws RandomException When numbering or closing a failed writer encounters an entropy refusal
      */
     public static function queueForSession(
         PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedFrame $turn, ?Closure $mayAdmit, ?Closure $positionAssigned = null,
@@ -797,6 +802,7 @@ final class PeerLink extends AbstractClient
      * @param PeerPackedFrame $turn Payload whose after mark is already stamped
      * @param Closure(): PeerSendAdmission $write Admits the frame when its publication predecessors are positioned
      * @return PeerSendAdmission Immediate disposition or acceptance into the hosted publication order
+     * @throws RandomException When the admission callback cannot obtain entropy
      */
     private static function afterHostedPublication(
         PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedFrame $turn, Closure $write,
@@ -2056,7 +2062,8 @@ final class PeerLink extends AbstractClient
         if ($this->remoteIdentity !== null && !$this->replaced
             && $silentFor >= $this->keepaliveIntervalSec
             && ($now - $this->lastPingAt) >= $this->keepaliveIntervalSec) {
-            $this->sendFrame(new PeerPingDTO());
+            $ping = new PeerPingDTO();
+            $this->sendEncodedFrame($ping->toJson(), $ping::delivery()->writeLane());
             $this->lastPingAt = $now;
         }
         $this->armLiveness();
@@ -2191,6 +2198,7 @@ final class PeerLink extends AbstractClient
      * @param ?Closure(): bool $mayAdmit Local permission checked before admission
      * @param ?PeerPendingRequest $request Local request awaiting session numbering
      * @return PeerSendAdmission Disposition of the frame in its session
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function sendThroughSession(
         PeerDTO $frame, string $frameJson, bool &$refused, ?Closure $positionAssigned, ?Closure $mayAdmit, ?PeerPendingRequest $request,

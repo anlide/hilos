@@ -6565,6 +6565,9 @@ final class SilentWorkerDeliveryMaster extends DaemonManager
     /** @var ?Closure(): void Runs as the indexed hold returns to local worker selection */
     public ?Closure $afterSignalPark = null;
 
+    /** @var ?Throwable One accounting failure after the dispatch portion releases its signal */
+    public ?Throwable $dispatchAccountingFailure = null;
+
     public ?AgentSignalMesh $mesh = null;
 
     /**
@@ -6598,6 +6601,16 @@ final class SilentWorkerDeliveryMaster extends DaemonManager
     public function dispatch(): void
     {
         new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($this);
+    }
+
+    public function afterSignalDispatch(): void
+    {
+        parent::afterSignalDispatch();
+        if ($this->dispatchAccountingFailure !== null) {
+            $failure = $this->dispatchAccountingFailure;
+            $this->dispatchAccountingFailure = null;
+            throw $failure;
+        }
     }
 
     public function onAgentNotPlaced(

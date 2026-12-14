@@ -91,6 +91,7 @@ use Hilos\Tests\Unit\Cluster\Placement\RestartTestSink;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Random\RandomException;
 use ReflectionProperty;
 use RuntimeException;
 use stdClass;
@@ -2301,6 +2302,45 @@ final class PeerRequestOutcomeTest extends TestCase
             $this->network->within('a', $loop->tick(...));
             $expected = array_fill(0, PeerPayloadSpan::BLOCK_FRAMES + 1, new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
             self::assertEquals($expected, $this->outcomes);
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testNativeLoopContinuesSenderCallbacksAfterEntropyRefusal(): void
+    {
+        $server = $this->network->server('a');
+        $loop = new EventLoop();
+        $entropyFailure = new RandomException('Peer outcome entropy source unavailable');
+        $expected = new PeerRequestOutcome(DeliveryOutcome::NotDelivered);
+        try {
+            $this->network->within('a', function () use ($server, $loop, $entropyFailure): void {
+                $server->attachEventLoop($loop);
+                $server->request(
+                    'missing',
+                    new PeerPlacementRequestDTO('render', '9', 7),
+                    function (PeerRequestOutcome $outcome) use ($entropyFailure): void {
+                        $this->outcomes[] = $outcome;
+                        throw $entropyFailure;
+                    },
+                );
+            });
+            $this->ask('missing');
+            self::assertSame([], $this->outcomes);
+
+            try {
+                $this->network->within('a', $loop->tick(...));
+                self::fail('The native loop must propagate the entropy refusal');
+            } catch (RandomException $failure) {
+                self::assertSame($entropyFailure, $failure);
+            }
+            self::assertEquals([$expected], $this->outcomes);
+            self::assertFalse($server->isReadyToShutdown());
+
+            $this->network->within('a', $loop->tick(...));
+            self::assertEquals([$expected, $expected], $this->outcomes);
+            self::assertTrue($server->isReadyToShutdown());
         } finally {
             $server->detachEventLoop();
             $loop->close();

@@ -877,6 +877,82 @@ final class PeerSessionResumeTest extends TestCase
         self::assertFalse($this->network->server('a')->hasActiveLinkToNode('b'));
     }
 
+    /** @param string $offerFailure Kind of failure when offering an already numbered position */
+    #[TestWith(['ordinary'])]
+    #[TestWith(['entropy'])]
+    #[TestWith(['wrapped entropy'])]
+    public function testNumberedSendPropagatesWriterCloseEntropy(string $offerFailure): void
+    {
+        $this->network->link('b', 'a');
+        $this->network->run();
+        $held = $this->session('a', 'b');
+        $writer = $held->link();
+        $held->announcedLeave = true;
+        $position = $held->session->nextPosition();
+        $written = $held->session->writtenThrough();
+        $acknowledged = $held->session->counters()->acknowledged;
+        $offerEntropy = new RandomException('Entropy unavailable while offering the numbered frame');
+        $closeEntropy = new RandomException('Entropy unavailable at departure');
+        $failure = match ($offerFailure) {
+            'ordinary' => new RuntimeException('Writer could not take the numbered frame'),
+            'entropy' => $offerEntropy,
+            'wrapped entropy' => new ClusterException('Nested peer close failed', previous: $offerEntropy),
+        };
+        new ReflectionProperty(PeerSession::class, 'offer')->setValue($held->session, static function () use ($failure): never {
+            throw $failure;
+        });
+        $sink = $this->createStub(RtSyncSink::class);
+        $sink->method('noteNodeUnreachable')->willThrowException($closeEntropy);
+        try {
+            $this->network->within('a', function () use ($sink): void {
+                Hilos::$cluster->registerRtSyncSink($sink);
+                $this->network->server('a')->sendToNode('b', $this->fact('numbered'));
+            });
+            self::fail('The sender must receive the original entropy failure');
+        } catch (RandomException $raised) {
+            self::assertSame($offerFailure === 'ordinary' ? $closeEntropy : $offerEntropy, $raised);
+        }
+        self::assertSame($position + 1, $held->session->nextPosition());
+        self::assertSame($written, $held->session->writtenThrough());
+        self::assertSame($acknowledged, $held->session->counters()->acknowledged);
+        self::assertSame(PeerSessionEndReason::Left, $held->session->endReason());
+        self::assertNull($writer->getSocket());
+        self::assertNull($held->link());
+        self::assertFalse($this->network->server('a')->hasActiveLinkToNode('b'));
+    }
+
+    public function testStopPropagatesSilentWriterEntropyAfterClosingRemainingLinks(): void
+    {
+        $this->network->addNode('c');
+        $this->network->link('b', 'a');
+        $this->network->link('c', 'a');
+        $this->network->run();
+        $server = $this->network->server('a');
+        $held = $this->session('a', 'b');
+        $silent = $held->link();
+        $remaining = $this->session('a', 'c')->link();
+        Closure::bind(function (): void {
+            $this->lastHeardAt -= $this->linkTimeoutSec;
+            $this->onTick();
+        }, $silent, PeerLink::class)();
+        $entropy = new RandomException('Entropy unavailable while a silent peer departs');
+        $sink = $this->createStub(RtSyncSink::class);
+        $sink->method('noteNodeUnreachable')->willThrowException($entropy);
+        try {
+            $this->network->within('a', static function () use ($sink, $server): void {
+                Hilos::$cluster->registerRtSyncSink($sink);
+                $server->stop();
+            });
+            self::fail('The server must surface the original entropy failure');
+        } catch (RandomException $raised) {
+            self::assertSame($entropy, $raised);
+        }
+        self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
+        self::assertNull($silent->getSocket());
+        self::assertNull($remaining->getSocket());
+        self::assertSame([], $server->getClients());
+    }
+
     /** @param bool $entropy Whether the second interruption also fails to obtain entropy */
     #[TestWith([false])]
     #[TestWith([true])]

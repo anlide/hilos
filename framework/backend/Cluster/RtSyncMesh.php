@@ -14,6 +14,7 @@ use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\TruthSource\RtReplicaOriginMap;
 use Hilos\Core\Router\DTO\SignalDTO;
 use LogicException;
+use Random\RandomException;
 
 /**
  * Outbound peer port the daemon announces its own RT writes through.
@@ -92,6 +93,7 @@ interface RtSyncMesh
      * @param PeerNodeSession $session Exact reader receiving the disposition
      * @param int $version Reader interest version processed
      * @param list<string> $refusedCollections Collections whose snapshots could not be taken
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendSourceInterestAnswered(PeerNodeSession $session, int $version, array $refusedCollections): void;
 
@@ -99,6 +101,7 @@ interface RtSyncMesh
      * @param PeerNodeSession $session Exact node that asked for the repair
      * @param int $repairId Attempt that was served
      * @param bool $refused Whether the snapshot could not be taken
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendRtRepairAnswered(PeerNodeSession $session, int $repairId, bool $refused): void;
 
@@ -113,6 +116,7 @@ interface RtSyncMesh
      *
      * @param PeerNodeSession $session Exact recipient after its interest picture
      * @param list<string> $collectionKeys RT collections this node holds nothing of, each named once
+     * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendRtSnapshotQueryToNode(PeerNodeSession $session, array $collectionKeys): void;
 
@@ -126,6 +130,7 @@ interface RtSyncMesh
      * would drop exactly the node worth asking.
      *
      * @param list<string> $collectionKeys RT collections this node holds nothing of, each named once
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastRtSnapshotQuery(array $collectionKeys): void;
 
@@ -142,6 +147,7 @@ interface RtSyncMesh
      * @param ?string $originNodeId Node that wrote these rows, or null when this node wrote them
      * @param string $collectionKey RT collection the rows belong to
      * @param array<string, array<string, mixed>> $rows Rows by state id, as this node holds them
+     * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendRtReplicaOfferToNode(
         PeerNodeSession $session,

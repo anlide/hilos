@@ -38,28 +38,45 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\ActionRequestSource;
+use Hilos\Core\Daemon\AgentDeliveryOutcome;
+use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\ParkedAgentSignal;
+use Hilos\Core\Daemon\PeerActionRequestSource;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessSessionSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Transport\PlainSocketTransport;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestClient;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestManager;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestServer;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestWorkerServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Random\RandomException;
 use ReflectionMethod;
+use RuntimeException;
 use Socket;
 
 /**
@@ -226,6 +243,142 @@ final class PeerServerClientDeliveryTest extends TestCase
         );
 
         $this->assertSame([['ak-1', 'room_renamed']], $sink->delivered);
+    }
+
+    /**
+     * @param bool $relay Whether the failed hop releases an action held by a previous owner
+     * @param bool $writer Whether the outgoing session still has its writer
+     */
+    #[TestWith([false, true], 'direct')]
+    #[TestWith([true, true], 'relay')]
+    #[TestWith([false, false], 'direct without a writer')]
+    #[TestWith([true, false], 'relay without a writer')]
+    public function testActionPreparationFailureReturnsOneErrorBeforeNumbering(bool $relay, bool $writer): void
+    {
+        $network = new ScriptedPeerNetwork();
+        $browsers = [];
+        try {
+            $network->addNode('socket', router: new SignalRouter());
+            $network->addNode('target');
+            $senderNode = $relay ? 'relay' : 'socket';
+            if ($relay) {
+                $network->addNode('relay', router: new SignalRouter());
+                $network->link('socket', 'relay');
+            }
+            $outgoing = $network->link($senderNode, 'target');
+            $network->run();
+            $socketMaster = $network->within('socket', static fn () => new DeliveryTestManager());
+            $sender = $relay ? $network->within('relay', static fn () => new DeliveryTestManager()) : $socketMaster;
+            $network->registerMaster('socket', $socketMaster);
+            if ($relay) {
+                $network->registerMaster('relay', $sender);
+            }
+            [$client, $neighbor] = $network->within('socket', function () use ($socketMaster, &$browsers): array {
+                $server = new DeliveryTestServer();
+                $socketMaster->registerServer($server);
+                $socketMaster->registerServer(new DeliveryTestWorkerServer());
+                $browsers[] = $this->connectBrowser($server);
+                $browsers[] = $this->connectBrowser($server);
+                Hilos::$cluster->registerClientSignalSink($socketMaster);
+                return [$browsers[0][0], $browsers[1][0]];
+            });
+            $peer = $network->server($senderNode);
+            $outbound = $peer->pageDeliverySession('target');
+            self::assertNotNull($outbound);
+            if (!$writer) {
+                $outgoing->cut();
+                $network->run();
+                self::assertSame($outbound, $peer->pageDeliverySession('target'));
+                self::assertNull($outbound->writer());
+            }
+            $requestId = 'before-numbering';
+            $network->within('socket', static fn () => $client->acceptJson(json_encode([
+                'type' => SignalTypeConstants::ACTION,
+                'action' => 'allowed',
+                'requestId' => $requestId,
+            ], JSON_THROW_ON_ERROR)));
+            $action = $network->within('socket', static fn () => Hilos::$sr->getNextQueuedSignal());
+            self::assertInstanceOf(SignalDTO::class, $action);
+            $source = new ActionRequestSource($action->signalSource, refusalAllowed: true);
+            if ($relay) {
+                $origin = $peer->pageDeliverySession('socket');
+                self::assertNotNull($origin);
+                $source = new PeerActionRequestSource($action->signalSource, $origin, refusalAllowed: true);
+            }
+            $signal = new SignalDTO($source, $action->signalType, $action->signalName, $action->data);
+            $dispatch = SignalDispatcherFixture::direct($signal);
+            if ($relay) {
+                $dispatch->release = new ParkedAgentSignal(
+                    $signal, 'owner', microtime(true), false, localOnly: true,
+                    recovery: new PlacementRecovery(new PlacementId('socket', 1, 1)),
+                );
+            }
+            $position = $outbound->session->nextPosition();
+            $packingAttempts = 0;
+            $peer->setPeerRefusalFactory(static function (PeerDTO $frame) use ($relay, &$packingAttempts): ?Closure {
+                if ($frame instanceof PeerSignalDTO) {
+                    self::assertSame($relay, $frame->placementRecoveryRelay);
+                    ++$packingAttempts;
+                    throw new RuntimeException('Action refusal could not be prepared');
+                }
+                return null;
+            });
+            $network->within($senderNode, static function () use ($sender, $peer, $dispatch, $signal, $relay): void {
+                $outcome = $sender->deliverSignalAgent(
+                    $dispatch, new DeliveryTestWorkerServer(), $peer, new RemoteAgentDestination('target', 'owner'), $signal,
+                );
+                self::assertSame(AgentDeliveryOutcome::RemoteUnreachable, $outcome);
+                $sender->answerSignalAgentOutcome($dispatch, $signal, $outcome, 'owner', $relay);
+                self::dispatchBrowserSignals($sender);
+            });
+            $network->run();
+            $network->within('socket', static fn () => self::dispatchBrowserSignals($socketMaster));
+            self::assertSame(1, $packingAttempts);
+            self::assertSame($position, $outbound->session->nextPosition());
+            self::assertSame([
+                'type' => SignalConstants::ACTION_ERROR,
+                'data' => [
+                    'action' => 'allowed',
+                    'reason' => 'Сейчас это действие недоступно, попробуйте позже',
+                    'requestId' => $requestId,
+                ],
+                'outcome' => 'fail',
+                'requestId' => $requestId,
+            ], $this->readBrowserActionError($client, $browsers[0][1]));
+            $neighbor->write();
+            self::assertSame('', (new PlainSocketTransport($browsers[1][1]))->read(4096));
+        } finally {
+            foreach ($browsers as [$browser, $reader]) {
+                $browser->close();
+                socket_close($reader);
+            }
+            $network->close();
+        }
+    }
+
+    /** Entropy refusal escapes before the action takes a number. */
+    public function testActionPreparationPropagatesRandomException(): void
+    {
+        $peer = $this->makeServer();
+        $session = $this->makeSessionLink($peer)->nodeSession()->session;
+        $position = $session->nextPosition();
+        $failure = new RandomException('Entropy unavailable while preparing action refusal');
+        $peer->setPeerRefusalFactory(static function () use ($failure): never {
+            throw $failure;
+        });
+        $signal = new SignalDTO(
+            new ActionRequestSource(new SignalSource(SignalSource::WEBSOCKET), refusalAllowed: true),
+            new SignalType(SignalTypeConstants::ACTION),
+            new SignalName('rename_room'),
+            new WebSocketActionSignalDTO('browser', 'rename_room', requestId: 'rename-1'),
+        );
+        try {
+            $peer->sendSignalToNode('node-b', 'owner', null, $signal);
+            self::fail('The entropy failure must reach the sender');
+        } catch (RandomException $raised) {
+            self::assertSame($failure, $raised);
+        }
+        self::assertSame($position, $session->nextPosition());
     }
 
     /** A page opening and its outcome keep their admission across a peer link resume. */
@@ -631,6 +784,47 @@ final class PeerServerClientDeliveryTest extends TestCase
             new SignalName('room_renamed'),
             new SignalData(['room' => 'Ada']),
         );
+    }
+
+    /**
+     * @param DeliveryTestServer $server Source browser's socket server
+     * @return array{DeliveryTestClient, Socket} Browser fixture and its physical read end
+     */
+    private function connectBrowser(DeliveryTestServer $server): array
+    {
+        $pair = [];
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[1]);
+        $client = new DeliveryTestClient($pair[0]);
+        $server->attach($client);
+        return [$client, $pair[1]];
+    }
+
+    /** @param DaemonManager $master Master completing its own addressed signal work */
+    private static function dispatchBrowserSignals(DaemonManager $master): void
+    {
+        $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        $runnable = new ReflectionMethod(DaemonManager::class, 'hasRunnableSignalDispatch');
+        do {
+            $dispatch->invoke($master);
+        } while ($runnable->invoke($master));
+    }
+
+    /**
+     * @param DeliveryTestClient $client Source browser with one correlated refusal ready to write
+     * @param Socket $reader Physical read end of that browser
+     * @return array<string, mixed> The sole text frame sent to this browser
+     */
+    private function readBrowserActionError(DeliveryTestClient $client, Socket $reader): array
+    {
+        $client->write();
+        $bytes = (new PlainSocketTransport($reader))->read(4096);
+        self::assertIsString($bytes);
+        self::assertGreaterThanOrEqual(4, strlen($bytes));
+        self::assertSame("\x81\x7e", substr($bytes, 0, 2));
+        $length = unpack('n', substr($bytes, 2, 2))[1];
+        self::assertSame(4 + $length, strlen($bytes));
+        return json_decode(substr($bytes, 4), true, flags: JSON_THROW_ON_ERROR);
     }
 
     /**

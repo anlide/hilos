@@ -6,6 +6,7 @@ namespace Hilos\Cluster;
 
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Random\RandomException;
 
 /**
  * Outbound peer port the daemon announces its own DB writes through.
@@ -31,6 +32,7 @@ interface DbSyncMesh
      * @param string $signalType DB sync signal type being announced
      * @param SignalDTO $signal DB sync signal the other nodes apply
      * @param ?string $collectionKey Collection the fact belongs to, or null when it names none
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastDbSync(string $signalType, SignalDTO $signal, ?string $collectionKey = null): void;
 }

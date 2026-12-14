@@ -8,6 +8,7 @@ use Hilos\Socket\Client\WorkerClient;
 use Hilos\Core\Exception\LogicException;
 use Hilos\HilosException;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
+use Random\RandomException;
 
 /**
  * Master-side entry for socket admission, budget and registered worker consumption reports.
@@ -47,6 +48,7 @@ interface UploadMemoryPoolSink
      * @param WorkerClient $worker Registered channel that supplied the report
      * @param int $memoryPoolBytes Positive effective upload budget in bytes
      * @throws HilosException When the owner cannot reconcile its metadata or queue a grant
+     * @throws RandomException When sending an owner check encounters an entropy refusal
      */
     public function onUploadSettings(WorkerClient $worker, int $memoryPoolBytes): void;
 
@@ -57,6 +59,7 @@ interface UploadMemoryPoolSink
      * @param WorkerClient $worker Registered channel that completed these deliveries
      * @param list<string> $receiptIds Processed or finally discarded raw-byte receipts
      * @throws HilosException When the owner cannot reconcile its metadata or queue a grant
+     * @throws RandomException When sending an owner check encounters an entropy refusal
      */
     public function onUploadConsumed(WorkerClient $worker, array $receiptIds): void;
 }

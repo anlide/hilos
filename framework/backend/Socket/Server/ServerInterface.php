@@ -37,6 +37,7 @@ interface ServerInterface
      *
      * @throws SocketException When socket close fails
      * @throws HilosException When a client fails to announce its close
+     * @throws RandomException When a concrete server encounters an entropy refusal during client cleanup
      */
     public function stop(): void;
 

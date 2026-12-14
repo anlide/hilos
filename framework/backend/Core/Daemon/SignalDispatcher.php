@@ -79,6 +79,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
+use Random\RandomException;
 use Throwable;
 use WeakMap;
 use Hilos\ProtectedMode\ClusterProtectedMode;
@@ -286,15 +287,20 @@ class SignalDispatcher
         ?HttpServer $http, ?PeerServer $peers, bool $shuttingDown): void
     {
         $this->dispatching = true;
+        $entropyFailure = null;
         try {
             if ($this->placementRefusalCleanup->hasPending()) {
                 $this->placementRefusalCleanup->advance();
             }
             $this->captureSignalDispatchPrefixes($workers, $shuttingDown);
             $unusedSteps = $this->drainSignals($workers, $browsers, $commands, $http, $peers);
+        } catch (RandomException $entropyFailure) {
+            throw $entropyFailure;
         } finally {
             try {
                 $this->host->afterSignalDispatch();
+            } catch (Throwable $accountingFailure) {
+                throw $entropyFailure ?? $accountingFailure;
             } finally {
                 $this->dispatching = false;
             }
@@ -744,7 +750,8 @@ class SignalDispatcher
 
     /**
      * @param ?SignalDispatch $dispatch Actual retained owner slot, cleared before receipt accounting
-     * @throws Throwable When an ordinary delivery fails under the existing manager guard
+     * @throws RandomException When delivery encounters an entropy refusal and the master must stop
+     * @throws Throwable When the master guard must handle a delivery or cleanup failure
      */
     private function advanceOwnedSignal(?SignalDispatch &$dispatch): void
     {
@@ -753,10 +760,16 @@ class SignalDispatcher
             $this->runSignalPortion($dispatch, 1);
         } catch (Throwable $failure) {
             $primary = $failure;
+            if ($failure instanceof RandomException) {
+                throw $failure;
+            }
             if (!$dispatch->agentDeliveryParked && !$dispatch->peerReply?->signalAdmitted
                 && ($dispatch->heldId === null || $this->agentSignalHolds()->get($dispatch->heldId)?->dispatch === $dispatch)) {
                 try {
                     $dispatch->peerReply?->refuse(DeliveryRefusalReason::HandlerFailed);
+                } catch (RandomException $replyFailure) {
+                    $primary = $replyFailure;
+                    throw $replyFailure;
                 } catch (Throwable) {
                     throw $failure;
                 }

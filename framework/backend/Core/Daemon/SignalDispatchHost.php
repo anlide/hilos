@@ -25,6 +25,7 @@ use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
+use Random\RandomException;
 use Throwable;
 
 /** Typed master operations needed by retained signal scheduling. */
@@ -34,6 +35,7 @@ interface SignalDispatchHost
      * Release upload accounting after the guarded portion, including on failure.
      *
      * @throws HilosException When the host cannot complete dispatch accounting
+     * @throws RandomException When sending an upload owner check encounters an entropy refusal
      */
     public function afterSignalDispatch(): void;
 

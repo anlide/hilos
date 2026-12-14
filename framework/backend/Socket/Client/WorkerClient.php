@@ -669,6 +669,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @throws AgentDaemonCreationFailedException When agent creation fails during message handling
      * @throws HilosException When buffered wire input refuses to become a DTO, or a re-queued
      *     frame carries an empty signal name
+     * @throws RandomException When an upload report triggers an owner check that cannot obtain entropy
      */
     protected function processReadBuffer(): void
     {
@@ -703,6 +704,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @throws MessageTooLongException When IPC framing exceeds its limits
      * @throws EnvException When socket JSON frame limit env value is missing or invalid
      * @throws HilosException When an accepted frame cannot be decoded or dispatched
+     * @throws RandomException When an upload report triggers an owner check that cannot obtain entropy
      */
     private function processWindowRead(WorkerWindowInput $input): void
     {
@@ -774,6 +776,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @throws ClusterConfigurationException When the local cluster identity is invalid
      * @throws ClusterDisabledException When an enabled cluster refuses its identity
      * @throws HilosException When the master upload owner cannot apply a control report
+     * @throws RandomException When an upload report triggers an owner check that cannot obtain entropy
      */
     private function processMessage(
         string $message, ?WorkerDTO $decoded = null, ?bool $fromRt = null, ?StandaloneWindowAccess $passWindow = null,
@@ -1177,6 +1180,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param WorkerUploadSettingsDTO $dto Effective budget reported by this channel
      * @throws HilosException When the master upload owner cannot apply the report
      * @throws InvalidFormatException When an unregistered connection presents the control frame
+     * @throws RandomException When sending an upload owner check encounters an entropy refusal
      */
     private function handleWorkerUploadSettingsMessage(WorkerUploadSettingsDTO $dto): void
     {
@@ -1191,6 +1195,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param WorkerUploadConsumedDTO $dto Terminal receipts reported by this channel
      * @throws HilosException When the master upload owner cannot apply the report
      * @throws InvalidFormatException When an unregistered connection presents the control frame
+     * @throws RandomException When sending an upload owner check encounters an entropy refusal
      */
     private function handleWorkerUploadConsumedMessage(WorkerUploadConsumedDTO $dto): void
     {

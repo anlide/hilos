@@ -1066,11 +1066,10 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * Ends every wait for answers still held here, in the order the host asked for them: the host's
-     * channel is over - its link closed for good, its node session ended, or its last writer drains with
-     * nothing to follow - and no answer comes any more. Unlike {@see self::releaseWaiting()}
-     * it writes no frame. A wait that raises does not keep the others from being told, nor those
-     * asked from inside: the first failure is raised once the queue is empty, to whoever ended the waits.
+     * Ends the remaining answer waits in request order when the node session ends. The session owns
+     * these waits across link closures and writer queue drains. Completion runs the callbacks without
+     * writing frames, including callbacks added during completion. The first failure reaches the caller
+     * once the queue is empty.
      */
     public function endAnswerWaits(): void
     {

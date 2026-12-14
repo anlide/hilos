@@ -42,6 +42,7 @@ interface ConsensusMesh
      * Delivers a consensus frame to every connected master peer.
      *
      * @param PeerDTO $frame Consensus frame to broadcast
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToMasters(PeerDTO $frame): void;
 
@@ -50,6 +51,7 @@ interface ConsensusMesh
      *
      * @param string $nodeId Target master node id
      * @param PeerDTO $frame Consensus frame to send
+     * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void;
 }

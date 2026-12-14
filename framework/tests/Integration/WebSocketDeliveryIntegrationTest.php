@@ -1562,6 +1562,59 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         }
     }
 
+    /** The first writer's offer still governs refusal when the session ends before replay. */
+    public function testPeerActionSessionEndBeforeReplaySendsNoTransportRefusal(): void
+    {
+        [$client, $socket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH)));
+        [$neighbor, $neighborSocket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH)));
+        $subscription = $this->subscribe($client);
+        $client->completeDelivery($subscription->data->page, $subscription->data->deliveryId);
+        Hilos::$sr->bindPageAgent($client->acceptKey, DeliveryFlowPage::PAGE, 'owner', null, 'remote');
+
+        [$peer, $link, $reader] = $this->connectPeer('socket', 'remote');
+        $this->master->registerServer($peer);
+        $links = [[$link, $reader]];
+        try {
+            $held = $this->installPeerSession($peer, $link, 'remote');
+            $session = $held->session;
+            $requestId = 'peer-action-before-replay';
+            $this->acceptProofAction($client, $requestId);
+            $this->master->drain();
+            self::assertSame(1, $session->writtenThrough());
+            $this->takePeerActionLine($link, $reader, 0, $client->acceptKey, $requestId, 1);
+            self::assertFalse($session->hasReceipt(1));
+
+            $link->close();
+            self::assertNull($held->writer());
+            [, $replacement, $replacementReader] = $this->connectPeer('socket', 'remote', $peer);
+            $links[] = [$replacement, $replacementReader];
+            // Hold the replacement's write turn until the session ends.
+            new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($replacement, 0);
+            self::assertTrue($held->attachTo($replacement, 0));
+            self::assertSame($held, $replacement->nodeSession());
+            self::assertSame($replacement, $held->writer());
+            self::assertTrue($replacement->hasPendingWrite());
+            self::assertSame(0, $session->counters()->resent);
+
+            $session->end(PeerSessionEndReason::Silence);
+            $peer->onTick();
+            $this->master->drain();
+            self::assertSame(PeerSessionEndReason::Silence, $session->endReason());
+            self::assertFalse($session->hasReceipt(1));
+            self::assertSame(0, $session->counters()->resent);
+            $client->write();
+            $neighbor->write();
+            self::assertSame([], $this->read($socket));
+            self::assertSame([], $this->read($neighborSocket));
+            self::assertSame([], $this->worker->requests);
+        } finally {
+            foreach ($links as [$link, $reader]) {
+                $link->close();
+                socket_close($reader);
+            }
+        }
+    }
+
     /**
      * @param PeerServer $server Server owning the session cleanup work
      * @param PeerLink $link Authenticated test transport

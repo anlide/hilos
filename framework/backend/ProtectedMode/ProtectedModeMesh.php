@@ -127,6 +127,7 @@ interface ProtectedModeMesh
      * @param ProtectedModeEnableSignalData $data Initiator identity and operation
      * @param Closure(PeerRequestOutcome): void $onOutcome Completion on the initiator master
      * @param ?int $deadlineAtMs Absolute upper bound supplied by the initiator
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     public function sendEnable(
         PeerNodeSession $held, int $term, ProtectedModeEnableSignalData $data, Closure $onOutcome, ?int $deadlineAtMs = null,
@@ -138,6 +139,7 @@ interface ProtectedModeMesh
      * @param ProtectedModeDisableSignalData $data Initiator identity and release condition
      * @param Closure(PeerRequestOutcome): void $onOutcome Completion on the initiator master
      * @param ?int $deadlineAtMs Absolute upper bound supplied by the initiator
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     public function sendDisable(
         PeerNodeSession $held, int $term, ProtectedModeDisableSignalData $data, Closure $onOutcome, ?int $deadlineAtMs = null,

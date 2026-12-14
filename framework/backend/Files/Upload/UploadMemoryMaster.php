@@ -430,6 +430,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
      * @param SignalDTO $signal Read outcome at the actual worker's master, before any peer forwarding
      * @param Closure(PeerRequestOutcome): void $finish Worker delivery outcome after the socket master consumes the result
      * @throws InvalidArgumentException When the answer cannot be named
+     * @throws RandomException When forwarding the owner result encounters an entropy refusal
      */
     public function returnOwnerResult(SignalDTO $signal, Closure $finish): void
     {
@@ -500,6 +501,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
      * @throws InvalidArgumentException When an internally queued credit signal cannot be named
      * @throws PeerTransportException When an ordered peer reservation is inconsistent
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RandomException When sending an owner check encounters an entropy refusal
      */
     public function requestCredit(UploadCreditRequestSignalData $request): void
     {
@@ -1432,6 +1434,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
      * @throws InvalidArgumentException When an internally queued credit signal cannot be named
      * @throws PeerTransportException When an ordered peer reservation is inconsistent
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RandomException When sending an owner check encounters an entropy refusal
      */
     public function afterDispatch(): void
     {
@@ -1534,6 +1537,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
      * @throws InvalidArgumentException When an internally queued credit signal cannot be named
      * @throws PeerTransportException When an ordered peer reservation is inconsistent
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RandomException When sending an owner check encounters an entropy refusal
      */
     public function onUploadSettings(WorkerClient $worker, int $memoryPoolBytes): void
     {
@@ -1555,6 +1559,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
      * @throws InvalidArgumentException When an internally queued credit signal cannot be named
      * @throws PeerTransportException When an ordered peer reservation is inconsistent
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RandomException When sending an owner check encounters an entropy refusal
      */
     public function onUploadConsumed(WorkerClient $worker, array $receiptIds): void
     {

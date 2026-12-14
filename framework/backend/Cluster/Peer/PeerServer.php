@@ -1106,7 +1106,7 @@ final class PeerServer extends AbstractTlsServer implements
      * vote-reply, or heartbeat that arrived this iteration is already folded in
      * before its ready role duty runs. Registry mutations have already updated quorum.
      *
-     * @throws RandomException When the secure random source refuses a handshake secret
+     * @throws RandomException When a link or live outcome callback encounters an entropy refusal
      * @throws HilosException When native consensus arming or the project's leadership/quorum duties fail
      */
     public function onTick(): void
@@ -1293,6 +1293,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @throws SocketException When a transport cannot close
      * @throws HilosException When an owner fails to detach or release its peer state
+     * @throws RandomException When cleanup of a closing peer cannot obtain entropy
      */
     public function stop(): void
     {
@@ -1324,7 +1325,11 @@ final class PeerServer extends AbstractTlsServer implements
         $this->peerCleanup->bind(null);
         foreach ($this->getClients() as $client) {
             try {
-                $this->dropClient($client);
+                self::dropClientAfterIo($this, $client);
+            } catch (RandomException $fatal) {
+                if (!$failure instanceof RandomException) {
+                    $failure = $fatal;
+                }
             } catch (Throwable $raised) {
                 $failure ??= $raised;
             }
@@ -3861,6 +3866,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $json Packed part
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Pinned logical version
      * @return PeerSendAdmission Disposition of the numbered part
+     * @throws RandomException When the publication or its writer cleanup cannot obtain entropy
      */
     private function numberFreezePart(
         PeerNodeSession $held,
@@ -3944,6 +3950,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(PeerSession, int): void $positionAssigned Receives the numbered position of the frame
      * @param ?Closure(): bool $mayAdmit Permission checked before the frame takes its position
      * @return PeerSendAdmission Disposition in the recipient's resend window
+     * @throws RandomException When the publication or its writer cleanup cannot obtain entropy
      */
     public function membershipWrite(PeerNodeSession $held, PeerPackedFrame $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
@@ -4256,6 +4263,7 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerLink $link Link the probe arrived on
      * @param PeerClockProbeDTO $frame Incoming correlated question
+     * @throws RandomException When sending the clock reply encounters an entropy refusal
      */
     public function onClockProbeReceived(PeerLink $link, PeerClockProbeDTO $frame): void
     {
@@ -4741,6 +4749,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ProtectedModeEnableSignalData $data Initiator identity and operation
      * @param Closure(PeerRequestOutcome): void $onOutcome Completion on the initiator master
      * @param ?int $deadlineAtMs Absolute upper bound supplied by the initiator
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     public function sendEnable(
         PeerNodeSession $held, int $term, ProtectedModeEnableSignalData $data, Closure $onOutcome, ?int $deadlineAtMs = null,
@@ -4754,6 +4763,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ProtectedModeDisableSignalData $data Initiator identity and release condition
      * @param Closure(PeerRequestOutcome): void $onOutcome Completion on the initiator master
      * @param ?int $deadlineAtMs Absolute upper bound supplied by the initiator
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     public function sendDisable(
         PeerNodeSession $held, int $term, ProtectedModeDisableSignalData $data, Closure $onOutcome, ?int $deadlineAtMs = null,
@@ -4771,6 +4781,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Protected-mode request for that authority
      * @param Closure(PeerRequestOutcome): void $onOutcome Delivers the outcome once
      * @param ?int $deadlineAtMs Absolute upper bound supplied by the initiator
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     private function sendProtectedModeRequest(
         PeerNodeSession $held, int $term, PeerDTO $frame, Closure $onOutcome, ?int $deadlineAtMs,
@@ -4811,6 +4822,7 @@ final class PeerServer extends AbstractTlsServer implements
      * that an answer to a superseded announcement is not credited here (HIL-694).
      *
      * @param int $round Number this node opened its own round under
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastDbReHydrate(int $round): void
     {
@@ -4825,6 +4837,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param bool $ok Whether every process on this node re-read successfully
      * @param list<string> $problems This node's own problem lines, empty when it came back whole
      * @param ?PeerNodeSession $peer Original requester generation when answering a received announcement
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendDbReHydrated(string $announcerNodeId, int $round, bool $ok, array $problems, ?PeerNodeSession $peer = null): void
     {
@@ -5260,6 +5273,7 @@ final class PeerServer extends AbstractTlsServer implements
      * Sends a consensus frame to every handshaked master peer.
      *
      * @param PeerDTO $frame Consensus frame to broadcast
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToMasters(PeerDTO $frame): void
     {
@@ -5314,6 +5328,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param string $nodeId Target master node id
      * @param PeerDTO $frame Consensus frame to send
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void
     {
@@ -5327,6 +5342,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(): bool $mayAdmit Permission checked when this request can enter its session
      * @param ?Closure(): void $positionAssigned Told once the request takes its session position
      * @param ?Closure(int): PeerSendAdmission $onWorking Returns a fresh work declaration to an original peer request
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
@@ -5356,6 +5372,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(PeerRequestOutcome, bool): void $onSettled Test probe records whether the original callback finished the send
      * @param ?Closure(int): PeerSendAdmission $onWorking Returns a fresh work declaration through the original reply
      * @return ?string Id of the session chosen for admission, or null when none was available
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     private function admitRequest(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit, ?Closure $positionAssigned,
@@ -5385,6 +5402,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(PeerRequestOutcome, bool): void $onSettled Test probe observation of the completed callback
      * @param ?int $deadlineAtMs Caller's absolute deadline, which can only shorten the transport deadline
      * @param ?Closure(int): PeerSendAdmission $onWorking Returns a fresh work declaration through the original reply
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
      */
     private function sendRequest(
         ?PeerNodeSession $session, PeerDTO $frame, Closure $onOutcome, Closure $send,
@@ -5645,6 +5663,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Placement frame to send
      * @param ?Closure(): bool $mayAdmit Local permission checked at the frame's admission turn
      * @return bool Whether the transport accepted the frame or it was withdrawn by the caller
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendToNode(string $nodeId, PeerDTO $frame, ?Closure $mayAdmit = null): bool
     {
@@ -5656,6 +5675,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Payload supplying the delivery declaration
      * @param ?Closure(): bool $mayAdmit Local permission at admission
      * @return PeerSendAdmission Disposition on the addressed generation
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function sendNodeFrame(string $nodeId, PeerDTO $frame, ?Closure $mayAdmit): PeerSendAdmission
     {
@@ -5679,6 +5699,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?PeerPendingRequest $request Request waiting for its numbered position
      * @param ?Closure(PeerSession, int): void $positionAssigned Receives the numbered position at admission
      * @return PeerSendAdmission Disposition on the current writer or in the resend buffer
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function sendPackedToSession(
         PeerNodeSession $held, PeerDTO $frame, string $json, ?Closure $mayAdmit = null, ?PeerPendingRequest $request = null,
@@ -5706,6 +5727,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $json Original encoding
      * @param Closure(PeerSession, int): void $positionAssigned Receives the actual session position
      * @return PeerSendAdmission Disposition of the numbered frame
+     * @throws RandomException When the publication or its writer cleanup cannot obtain entropy
      */
     private function admitPlacementTopicFrame(
         PeerNodeSession $held,
@@ -5732,6 +5754,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(PeerSession, int): void $positionAssigned Reports the numbered position of the frame
      * @param ?Closure(): bool $mayAdmit Local permission checked before numbering
      * @return PeerSendAdmission Disposition of the main frame in the resend buffer
+     * @throws RandomException When numbering or closing a failed writer encounters an entropy refusal
      */
     public function admitToSession(PeerNodeSession $held, PeerPackedFrame $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
@@ -5758,6 +5781,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param Closure(Closure(?int, PeerSendAdmission): void, Closure(Throwable, bool): void): PeerSendAdmission $send Admits the span
      * @param ?Closure(?int): void $positionAssigned Records acceptance before the writer is notified
      * @return PeerSendAdmission Disposition recorded by the session
+     * @throws RandomException When numbering or closing a failed writer encounters an entropy refusal
      */
     private function admitNumbered(PeerNodeSession $held, Closure $send, ?Closure $positionAssigned): PeerSendAdmission
     {
@@ -5772,31 +5796,47 @@ final class PeerServer extends AbstractTlsServer implements
             }
         };
         $offerFailed = static function (Throwable $failure, bool $overflow) use (&$writer): void {
+            $entropy = self::entropyCause($failure);
             Logger::warning("Peer offer failed after numbering: {$failure->getMessage()}");
             // Overflow already ends the session and withdraws its bindings.
             if (!$overflow && $writer !== null) {
                 try {
                     $writer->close();
                 } catch (Throwable $closeFailure) {
-                    if ($closeFailure instanceof RandomException && !$failure instanceof RandomException) {
-                        throw $closeFailure;
+                    $closeEntropy = self::entropyCause($closeFailure);
+                    if ($entropy === null && $closeEntropy !== null) {
+                        throw $closeEntropy;
                     }
                     Logger::warning("Peer writer close failed: {$closeFailure->getMessage()}");
                 }
             }
-            if ($failure instanceof RandomException) {
-                throw $failure;
+            if ($entropy !== null) {
+                throw $entropy;
             }
         };
         try {
             return $send($record, $offerFailed);
         } catch (Throwable $failure) {
-            if ($numbered || $failure instanceof RandomException) {
+            $entropy = self::entropyCause($failure);
+            if ($entropy !== null) {
+                throw $entropy;
+            }
+            if ($numbered) {
                 throw $failure;
             }
             Logger::warning("Peer admission refused before numbering: {$failure->getMessage()}");
             return PeerSendAdmission::Refused;
         }
+    }
+
+    /**
+     * @param Throwable $failure Admission or close failure
+     * @return ?RandomException Original entropy failure, including one carried by a peer close
+     */
+    private static function entropyCause(Throwable $failure): ?RandomException
+    {
+        $cause = $failure instanceof ClusterException ? $failure->getPrevious() : $failure;
+        return $cause instanceof RandomException ? $cause : null;
     }
 
     /**
@@ -5818,6 +5858,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?PageReturnAdmission $windowSubscribeReturn Exact unnumbered Maintenance subscription's return address
      * @param ?Closure(int): PeerSendAdmission $onWorking Original peer reply's work notice path for a confirmed relay
      * @return bool True when the transport took responsibility for the request, or accepted or skipped an ordinary send
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendSignalToNode(
         string $targetNodeId,
@@ -5940,6 +5981,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerFrameReply $reply First-writer or unwritten outcome
      * @param Closure(): bool $current Original selected address still owns the attempt
      * @return PeerSendAdmission Disposition of the relay on the captured session
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendPageRelayToNode(
         string $nodeId, string $agentType, ?string $agentIndex, SignalDTO $signal, PeerFrameReply $reply, Closure $current,
@@ -6363,6 +6405,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Version being addressed
      * @param string $json Encoded version shared by its recipients
      * @return Generator<int, void, mixed, bool> Debt registration and whether this session remains a recipient
+     * @throws RandomException When the publication or its writer cleanup cannot obtain entropy
      */
     private function sendSourceInterestTopicFrameDelivery(
         PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json,
@@ -6453,6 +6496,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerNodeSession $session Exact reader receiving the disposition
      * @param int $version Reader interest version processed
      * @param list<string> $refusedCollections Collections whose snapshots could not be taken
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendSourceInterestAnswered(PeerNodeSession $session, int $version, array $refusedCollections): void
     {
@@ -6466,6 +6510,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerNodeSession $session Exact node that asked for the repair
      * @param int $repairId Attempt that was served
      * @param bool $refused Whether the snapshot could not be taken
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendRtRepairAnswered(PeerNodeSession $session, int $repairId, bool $refused): void
     {
@@ -6475,6 +6520,7 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerNodeSession $session Exact recipient of the answer behind the same stream's snapshots
      * @param PeerSourceInterestAnsweredDTO $answer Final disposition
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function sendSourceAnswer(PeerNodeSession $session, PeerSourceInterestAnsweredDTO $answer): void
     {
@@ -6551,6 +6597,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerNodeSession $session Exact recipient of a request already registered in the session
      * @param string $collectionKey Collection whose area is missing
      * @param int $repairId Registered attempt
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendRtSnapshotRepair(PeerNodeSession $session, string $collectionKey, int $repairId): void
     {
@@ -6588,6 +6635,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $collectionKey Collection whose snapshot was canceled
      * @param bool $byLiveChange Whether a local change canceled its snapshot
      * @return bool Whether the exact session still awaits a repair
+     * @throws RandomException When sending the snapshot repair request encounters an entropy refusal
      */
     public function requestRtSnapshotAgain(string $nodeId, string $collectionKey, bool $byLiveChange): bool
     {
@@ -6804,6 +6852,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $signalType DB sync signal type being announced
      * @param SignalDTO $signal DB sync signal the other nodes apply
      * @param ?string $collectionKey Collection the fact belongs to, or null when it names none
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastDbSync(string $signalType, SignalDTO $signal, ?string $collectionKey = null): void
     {
@@ -6949,6 +6998,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param list<string> $collectionKeys RT collections this node holds nothing of
      * @param ?RtCopyConfirmation $firstCopy Shared admission of initial and first-confirmation queries
      * @param ?list<RtHolderQuery> $queries Exact cues with their original selection conditions
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendRtSnapshotQueryToNode(
         PeerNodeSession $session, array $collectionKeys, ?RtCopyConfirmation $firstCopy = null, ?array $queries = null,
@@ -6981,6 +7031,7 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerNodeSession $session Exact holder at this slot or on a deferred pass
      * @param list<RtHolderQuery> $queries Original questions still owed at the slot
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function sendSelectedRtHolderQueries(PeerNodeSession $session, array $queries): void
     {
@@ -7040,6 +7091,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param Generator<int, int> $slots Original session slots captured before selection
      * @param list<RtHolderQuery> $queries Selected cues, still to be checked at each slot
      * @return Generator<int, void> One bounded group per admission visit
+     * @throws RandomException When a recipient visit cannot obtain entropy during admission or writer cleanup
      */
     public function rtHolderQueryDelivery(Generator $slots, array $queries): Generator
     {
@@ -7069,6 +7121,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param list<string> $collectionKeys RT collections this node holds nothing of
      * @param ?RtCopyConfirmation $firstCopy Shared admission when this broadcast follows first confirmation
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastRtSnapshotQuery(array $collectionKeys, ?RtCopyConfirmation $firstCopy = null): void
     {
@@ -7103,6 +7156,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $collectionKey RT collection the rows belong to
      * @param array<string, array<string, mixed>> $rows Rows by state id, as this node holds them
      * @param bool $acceptedQuery Whether the offer answers the query currently at the head of the source FIFO
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendRtReplicaOfferToNode(
         PeerNodeSession $session,
@@ -7272,6 +7326,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Snapshot or consecutive change
      * @param string $json Encoded topic frame shared by the recipients
      * @return PeerSendAdmission Disposition on the exact session, after numbering
+     * @throws RandomException When the publication or its writer cleanup cannot obtain entropy
      */
     private function sendRtTopicFrame(
         PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json,
@@ -8522,6 +8577,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
      * @return bool True when the peer transport accepted the frame
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendSignalToClientNode(
         string $nodeId, string $acceptKey, SignalDTO $signal, ?string $pageRecoveryDeliveryId = null,
@@ -8542,6 +8598,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param SignalDTO $signal Correlated refusal proved by this master
      * @param Closure(): void $finish Releases the shutdown obligation after the first offer or failed admission
      * @throws PeerTransportException When the addressed reply cannot be formed
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendActionRefusal(PeerNodeSession $origin, string $acceptKey, SignalDTO $signal, Closure $finish): void
     {
@@ -8568,6 +8625,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?PeerPageAdmission $pageAdmission Original socket session, including for a completion without an admission id on the wire
      * @return PeerSendAdmission Exact disposition, including a retained overflow
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendPageOutcomeToClientNode(
         string $nodeId, string $acceptKey, SignalDTO $signal, ?string $deliveryId, PeerFrameReply $reply, Closure $current,
@@ -8589,6 +8647,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerFrameReply $reply Owner of the outcome if the send is skipped before numbering
      * @param Closure(): bool $current Original application admission check
      * @return PeerSendAdmission Transport disposition of the exact frame
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function sendExactPageFrame(
         string $nodeId, PeerClientSignalDTO|PeerSignalDTO $frame, PeerFrameReply $reply, Closure $current,
@@ -8701,6 +8760,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $nodeId Id of the node holding the parked connection
      * @param SignalDTO $signal HTTP_REPLY signal to write on that node
      * @return bool True when the peer transport accepted the frame
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendHttpReplyToNode(string $nodeId, SignalDTO $signal): bool
     {
@@ -8711,6 +8771,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $nodeId Node holding the console connection
      * @param SignalDTO $signal COMMAND_REPLY signal to write there
      * @return bool True when the peer transport accepted the reply
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendCommandReplyToNode(string $nodeId, SignalDTO $signal): bool
     {
@@ -8803,6 +8864,7 @@ final class PeerServer extends AbstractTlsServer implements
      * delivery outcome to the sending agent.
      *
      * @param SignalDTO $signal Signal every node expands against its own subscription registry
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastClientFanout(SignalDTO $signal): void
     {
@@ -8814,6 +8876,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param SignalDTO $signal Original browser fan-out
      * @return Generator<int, void> Effect-free initial yield, then one recipient visit per step
+     * @throws RandomException When a recipient visit cannot obtain entropy during admission or writer cleanup
      */
     public function clientFanoutDelivery(SignalDTO $signal): Generator
     {
@@ -9484,6 +9547,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Snapshot or consecutive change
      * @param string|PeerPreparedPayload $json Encoded topic frame shared by the recipients
      * @return PeerSendAdmission Disposition on the exact session
+     * @throws RandomException When the publication or its writer cleanup cannot obtain entropy
      */
     private function sendConnectionsTopicFrame(
         PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string|PeerPreparedPayload $json,
@@ -9919,6 +9983,7 @@ final class PeerServer extends AbstractTlsServer implements
      * Backs the leader-change rebuild query, which every node must answer.
      *
      * @param PeerDTO $frame Placement frame to broadcast
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToNodes(PeerDTO $frame): void
     {
@@ -9940,6 +10005,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Frame to deliver
      * @param string $kind Source kind of the collection, KIND_DB or KIND_RT of {@see SourceChange}
      * @param string $collectionKey Collection the frame is about
+     * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToNodesHolding(PeerDTO $frame, string $kind, string $collectionKey): void
     {
@@ -10199,6 +10265,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter evaluated at the visit
      * @param ?RtCopyConfirmation $firstCopy Shared admission for a first-confirmation query
      * @return Generator<int, void> One session visit per step after the initial yield
+     * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function walkSessionFanout(
         Generator $slots, PeerDTO $frame, ?callable $reaches, ?RtCopyConfirmation $firstCopy = null,

@@ -15,6 +15,7 @@ use ErrorException;
 use Generator;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\RtSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
@@ -28,6 +29,9 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
@@ -50,6 +54,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Daemon\AgentSignalHold;
 use Hilos\Core\Daemon\AgentSignalHolds;
+use Hilos\Core\Daemon\DaemonDeparture;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Core\Daemon\ParkedAgentSignal;
@@ -82,6 +87,7 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -109,6 +115,7 @@ use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use Random\RandomException;
 use ReflectionProperty;
 use RuntimeException;
 use Socket;
@@ -4202,6 +4209,193 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         self::assertSame([], $this->agentMessages());
     }
 
+    public function testNumberedPlacementRelayRequestsEntropyStopWithoutAHandlerRefusal(): void
+    {
+        $this->network->addNode('c', requestNowMs: static fn (): int => 100_000);
+        $this->network->link('b', 'c');
+        $this->network->run();
+        $placement = $this->beginPlacementRelay();
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'origin'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('note'), new AgentSignalData(new SignalData()));
+        $this->network->within('a', fn () => $this->network->server('a')->sendSignalToNode('b', 'hosted', null, $signal,
+            onOutcome: static function (PeerRequestOutcome $outcome): void {}));
+        $this->network->run();
+        $this->dispatch();
+        $holds = $this->master->agentSignalHolds();
+        self::assertSame(1, $holds->getParkedCount());
+
+        $server = $this->network->server('b');
+        $running = new ReflectionProperty(AbstractServer::class, 'isRunning');
+        $running->setValue($server, true);
+        $running->setValue($this->workers, true);
+        $onward = $server->uploadSessionToNode('c');
+        $writer = $onward->link();
+        $position = $onward->session->nextPosition();
+        $offeredType = null;
+        new ReflectionProperty(PeerSession::class, 'offer')->setValue($onward->session,
+            function (PeerSession $session, int $first, int $last, int $bytes, bool $paced, ?PeerPayloadSpan $span) use (
+                $onward, &$offeredType,
+            ): never {
+                $offeredType = $span === null ? null : ScriptedPeerTransport::frameType($span->payload(0));
+                $onward->announcedLeave = true;
+                $this->master->dispatchAccountingFailure = new RuntimeException('Dispatch accounting also failed');
+                throw new RuntimeException('Writer could not take the numbered signal');
+            });
+        $entropy = new RandomException('Entropy unavailable while closing the relay writer');
+        $sink = $this->createMock(RtSyncSink::class);
+        $sink->expects(self::once())->method('noteNodeUnreachable')->with('c')->willThrowException($entropy);
+        $this->network->within('b', static fn () => Hilos::$cluster->registerRtSyncSink($sink));
+        $this->recordPlacementRelayOnC($placement);
+        $log = $this->logDuring(fn () => $this->network->within('b', fn () =>
+            new ReflectionMethod(DaemonManager::class, 'runGuardedIteration')->invoke($this->master, microtime(true))));
+
+        self::assertSame($position + 1, $onward->session->nextPosition(), implode("\n", $log));
+        self::assertSame(PeerSignalDTO::MESSAGE_TYPE, $offeredType);
+        self::assertSame(PeerSessionEndReason::Left, $onward->session->endReason());
+        self::assertNull($writer->getSocket());
+        self::assertFalse($holds->hasAgentCandidates('hosted'));
+        self::assertNull($this->master->dispatchAccountingFailure);
+        self::assertSame([DeliveryOutcome::NotDelivered], array_map(
+            static fn (PeerRequestOutcomeDTO $outcome): DeliveryOutcome => $outcome->outcome,
+            $this->outcomes(),
+        ));
+        self::assertTrue(new ReflectionProperty(DaemonManager::class, 'shouldExit')->getValue($this->master));
+        self::assertSame(DaemonDeparture::Failed, new ReflectionProperty(DaemonManager::class, 'departure')->getValue($this->master));
+        self::assertStringContainsString('stopping this node: ' . $entropy->getMessage(), implode("\n", $log));
+    }
+
+    public function testNumberedPlacementRelayOutcomeRequestsEntropyStopOnTheReturnHop(): void
+    {
+        $this->network->addNode('c', requestNowMs: static fn (): int => 100_000);
+        $onward = $this->network->link('b', 'c');
+        $this->network->run();
+        $placement = $this->beginPlacementRelay();
+        $answer = null;
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(
+            static function (
+                string $agent, ?string $index, SignalDTO $signal, bool $relay, bool $upload, PeerRequestReply $reply,
+            ) use (&$answer): void {
+                self::assertTrue($relay);
+                $reply->admitSignal();
+                $reply->finishSignalWait();
+                $answer = $reply;
+            },
+        );
+        $this->network->within('c', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $outcomes = [];
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'origin'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('note'), new AgentSignalData(new SignalData()));
+        $this->network->within('a', function () use ($signal, &$outcomes): void {
+            $this->network->server('a')->sendSignalToNode('b', 'hosted', null, $signal,
+                onOutcome: static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                    $outcomes[] = $outcome;
+                });
+        });
+        $this->network->run();
+        $this->dispatch();
+        $this->movePlacementRelayToC($placement);
+        self::assertInstanceOf(PeerRequestReply::class, $answer);
+        [, $originalRequest] = $this->openRelayHop('a', 'b', $this->pipe);
+        [$onwardSession, $onwardRequest] = $this->openRelayHop('b', 'c', $onward);
+        $server = $this->network->server('b');
+        $requests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($server);
+        self::assertTrue($requests->isOpen($onwardSession, $onwardRequest));
+
+        $origin = $server->uploadSessionToNode('a');
+        $writer = $origin->link();
+        $position = $origin->session->nextPosition();
+        $offered = [];
+        $entropy = new RandomException('Entropy unavailable while closing the relay outcome writer');
+        $this->failOutcomeWriter($origin, $entropy, $offered);
+        $this->network->within('c', function () use ($answer): void {
+            $answer->done();
+            $this->network->server('c')->uploadSessionToNode('b')->link()->write();
+        });
+        $log = $this->runGuardedPeerIteration();
+
+        self::assertSame($position + 1, $origin->session->nextPosition(), implode("\n", $log));
+        self::assertEquals([new PeerRequestOutcomeDTO($originalRequest->id, DeliveryOutcome::Done)], $offered);
+        self::assertSame(PeerSessionEndReason::Left, $origin->session->endReason());
+        self::assertNull($writer->getSocket());
+        self::assertFalse($requests->isOpen($onwardSession, $onwardRequest));
+        self::assertEquals([new PeerRequestOutcomeDTO($onwardRequest->id, DeliveryOutcome::Done)], $this->outcomes($onward, 'c'));
+        self::assertSame([], $this->outcomes());
+        self::assertFalse($requests->hasPending());
+        $this->network->outlast('a', 'b');
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $outcomes);
+        self::assertTrue(new ReflectionProperty(DaemonManager::class, 'shouldExit')->getValue($this->master));
+        self::assertSame(DaemonDeparture::Failed, new ReflectionProperty(DaemonManager::class, 'departure')->getValue($this->master));
+        self::assertStringContainsString('stopping this node: ' . $entropy->getMessage(), implode("\n", $log));
+    }
+
+    public function testNumberedHandlerRefusalRequestsEntropyStopWhenItsWriterCloses(): void
+    {
+        $this->network->registerMaster('b', $this->master);
+        $this->request(38);
+        $holds = $this->master->agentSignalHolds();
+        self::assertSame(1, $holds->getParkedCount());
+        $id = $holds->getWatermark();
+        $this->report(new WorkerAgentStartedDTO('hosted', 'hosted'));
+        $this->workers->atSignalAdmission = function (bool $admitted): never {
+            self::assertFalse($admitted);
+            $this->master->dispatchAccountingFailure = new RuntimeException('Dispatch accounting also failed');
+            throw new RuntimeException('Worker delivery failed before admission');
+        };
+
+        $origin = $this->network->server('b')->uploadSessionToNode('a');
+        $writer = $origin->link();
+        $position = $origin->session->nextPosition();
+        $offered = [];
+        $entropy = new RandomException('Entropy unavailable while closing the handler refusal writer');
+        $this->failOutcomeWriter($origin, $entropy, $offered);
+        $log = $this->runGuardedPeerIteration();
+
+        self::assertSame($position + 1, $origin->session->nextPosition(), implode("\n", $log));
+        self::assertEquals([new PeerRequestOutcomeDTO(38, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)], $offered);
+        self::assertSame(PeerSessionEndReason::Left, $origin->session->endReason());
+        self::assertNull($writer->getSocket());
+        self::assertNull($holds->get($id));
+        self::assertSame(0, $holds->getParkedCount());
+        self::assertNull($this->master->dispatchAccountingFailure);
+        self::assertSame([], $this->agentMessages());
+        self::assertSame([], $this->outcomes());
+        self::assertTrue(new ReflectionProperty(DaemonManager::class, 'shouldExit')->getValue($this->master));
+        self::assertSame(DaemonDeparture::Failed, new ReflectionProperty(DaemonManager::class, 'departure')->getValue($this->master));
+        self::assertStringContainsString('stopping this node: ' . $entropy->getMessage(), implode("\n", $log));
+    }
+
+    /**
+     * @param PeerNodeSession $origin B's return session to A
+     * @param RandomException $entropy Refusal raised by the close observer
+     * @param list<PeerDTO> $offered Frames the writer was asked to take
+     */
+    private function failOutcomeWriter(PeerNodeSession $origin, RandomException $entropy, array &$offered): void
+    {
+        new ReflectionProperty(PeerSession::class, 'offer')->setValue($origin->session,
+            static function (PeerSession $session, int $first, int $last, int $bytes, bool $paced, ?PeerPayloadSpan $span) use (
+                $origin, &$offered,
+            ): never {
+                $offered[] = PeerDTO::fromWire($span->payload(0));
+                $origin->announcedLeave = true;
+                throw new RuntimeException('Writer could not take the numbered outcome');
+            });
+        $sink = $this->createMock(RtSyncSink::class);
+        $sink->expects(self::once())->method('noteNodeUnreachable')->with('a')->willThrowException($entropy);
+        $this->network->within('b', static fn () => Hilos::$cluster->registerRtSyncSink($sink));
+    }
+
+    /** @return list<string> Warnings and errors from one guarded master iteration on B */
+    private function runGuardedPeerIteration(): array
+    {
+        $running = new ReflectionProperty(AbstractServer::class, 'isRunning');
+        $running->setValue($this->network->server('b'), true);
+        $running->setValue($this->workers, true);
+        return $this->logDuring(fn () => $this->network->within('b', fn () =>
+            new ReflectionMethod(DaemonManager::class, 'runGuardedIteration')->invoke($this->master, microtime(true))));
+    }
+
     /** @param bool $loseOriginalSession Whether A reconnects after C has accepted the signal */
     #[TestWith([false])]
     #[TestWith([true])]
@@ -4324,13 +4518,19 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
     /** @param ClusterPlacement $placement Placement on B that is holding the signal */
     private function movePlacementRelayToC(ClusterPlacement $placement): void
     {
+        $this->recordPlacementRelayOnC($placement);
+        $this->dispatch();
+        $this->network->run();
+    }
+
+    /** @param ClusterPlacement $placement Placement on B that is holding the signal */
+    private function recordPlacementRelayOnC(ClusterPlacement $placement): void
+    {
         $this->network->within('b', static function () use ($placement): void {
             $record = new PlacementRecord('hosted', null, 'c', PlacementState::Started, placementId: new PlacementId('a', 7, 2), workerStarted: true);
             PlacementTopicsFixture::receiveView($placement, 'a', new PlacementView('a', ['c' => [new PeerPlacedAgentEntry('hosted', null)]],
                 new PlacementSnapshot('a', 7, 2, [$record])));
         });
-        $this->dispatch();
-        $this->network->run();
     }
 
     private function replaceOriginalRelaySession(): void

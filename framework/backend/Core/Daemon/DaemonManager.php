@@ -1310,6 +1310,7 @@ abstract class DaemonManager extends BaseManager implements
      * Release upload accounting after the guarded portion, including on failure.
      *
      * @throws HilosException When upload admission accounting or its delivery fails
+     * @throws RandomException When sending an upload owner check encounters an entropy refusal
      */
     public function afterSignalDispatch(): void
     {
@@ -1641,7 +1642,8 @@ abstract class DaemonManager extends BaseManager implements
      * What an iteration of the loop throws does not leave here: it is logged and turned
      * into a requested stop, so the node departs by the SIGTERM path rather than by an
      * uncaught throw. Startup can refuse before there is a node to announce a departure;
-     * final cleanup releases independent owners before exposing its first disposal failure.
+     * final cleanup releases independent owners before exposing a failure, giving the first
+     * entropy refusal precedence over earlier ordinary failures.
      * A departure that began with a failure says so on its way out, and the entrypoint
      * turns that into the process code.
      *
@@ -1650,7 +1652,8 @@ abstract class DaemonManager extends BaseManager implements
      * @throws EventLoopException When an original native duty or command wait cannot bind at startup
      * @throws MissingRequiredParameterException When required process functions are unavailable
      * @throws EnvException When the cluster-enabled flag value is invalid
-     * @throws Throwable When a final retained owner fails disposal after independent cleanup
+     * @throws RandomException First entropy refusal that escapes the loop or terminal cleanup
+     * @throws Throwable First ordinary failure when startup, loop control or final disposal fails
      */
     public function run(): DaemonDeparture
     {
@@ -1796,7 +1799,7 @@ abstract class DaemonManager extends BaseManager implements
         try {
             $this->retireNativeOwners();
         } catch (Throwable $retirementFailure) {
-            $failure ??= $retirementFailure;
+            $failure = self::preferEntropyFailure($failure, $retirementFailure);
         }
         if ($failure !== null) {
             throw $failure;
@@ -1804,6 +1807,16 @@ abstract class DaemonManager extends BaseManager implements
         Logger::info("Daemon " . $this->departure->value);
 
         return $this->departure;
+    }
+
+    /**
+     * @param ?Throwable $first Failure already retained by the master
+     * @param Throwable $later Failure from a subsequent attempt
+     * @return Throwable First entropy refusal if present, or the first ordinary failure
+     */
+    private static function preferEntropyFailure(?Throwable $first, Throwable $later): Throwable
+    {
+        return $first === null || ($later instanceof RandomException && !$first instanceof RandomException) ? $later : $first;
     }
 
     /**
@@ -1913,7 +1926,7 @@ abstract class DaemonManager extends BaseManager implements
      * attempt; a failed detach never licenses closing its descriptor under a native watch.
      * Close callbacks still own their bookkeeping, discarded only after all clients leave.
      *
-     * @throws Throwable First retirement failure, after the remaining safe cleanup attempts
+     * @throws Throwable First entropy refusal or first ordinary failure, after the remaining safe cleanup attempts
      */
     private function retireNativeOwners(): void
     {
@@ -1953,7 +1966,7 @@ abstract class DaemonManager extends BaseManager implements
             try {
                 $retire();
             } catch (Throwable $retirementFailure) {
-                $failure ??= $retirementFailure;
+                $failure = self::preferEntropyFailure($failure, $retirementFailure);
             }
         }
         foreach ($this->servers as $server) {
@@ -1964,7 +1977,7 @@ abstract class DaemonManager extends BaseManager implements
                 try {
                     $server->detachEventLoop();
                 } catch (Throwable $retirementFailure) {
-                    $failure ??= $retirementFailure;
+                    $failure = self::preferEntropyFailure($failure, $retirementFailure);
                 }
             }
             try {
@@ -1978,7 +1991,7 @@ abstract class DaemonManager extends BaseManager implements
                     $server->stop();
                 }
             } catch (Throwable $retirementFailure) {
-                $failure ??= $retirementFailure;
+                $failure = self::preferEntropyFailure($failure, $retirementFailure);
             }
         }
         // Workers and other transport owners leave before the remaining browsers, also at the ceiling.
@@ -1990,21 +2003,25 @@ abstract class DaemonManager extends BaseManager implements
                 try {
                     $clients = $server->getClients();
                 } catch (Throwable $retirementFailure) {
-                    $failure ??= $retirementFailure;
+                    $failure = self::preferEntropyFailure($failure, $retirementFailure);
                     continue;
                 }
                 foreach ($clients as $client) {
                     try {
-                        $server->dropClient($client);
+                        if ($server instanceof PeerServer) {
+                            AbstractServer::dropClientAfterIo($server, $client);
+                        } else {
+                            $server->dropClient($client);
+                        }
                         continue;
                     } catch (Throwable $retirementFailure) {
-                        $failure ??= $retirementFailure;
+                        $failure = self::preferEntropyFailure($failure, $retirementFailure);
                     }
                     if ($client instanceof WorkerClient) {
                         try {
                             $client->retireAgentSendsAfterFailedDrop();
-                        } catch (Throwable) {
-                            // The drop failure remains primary while the other clients retire.
+                        } catch (Throwable $retirementFailure) {
+                            $failure = self::preferEntropyFailure($failure, $retirementFailure);
                         }
                     }
                 }
@@ -2016,7 +2033,7 @@ abstract class DaemonManager extends BaseManager implements
                 try {
                     $server->finishPeerCleanup();
                 } catch (Throwable $retirementFailure) {
-                    $failure ??= $retirementFailure;
+                    $failure = self::preferEntropyFailure($failure, $retirementFailure);
                 }
             }
         }
@@ -2034,7 +2051,7 @@ abstract class DaemonManager extends BaseManager implements
             try {
                 $retire();
             } catch (Throwable $retirementFailure) {
-                $failure ??= $retirementFailure;
+                $failure = self::preferEntropyFailure($failure, $retirementFailure);
             }
         }
         if ($failure !== null) {
@@ -2145,7 +2162,12 @@ abstract class DaemonManager extends BaseManager implements
             $this->dispatchMissingRtCollections();
 
             // Spend a bounded work budget on accumulated signals, after all announcements.
-            $this->dispatchSignalsWithinBudget();
+            try {
+                $this->dispatchSignalsWithinBudget();
+            } catch (RandomException $failure) {
+                $this->requestEntropyStop($failure);
+                return;
+            }
 
             // After dispatch on purpose: the last worker's deliveries are in browser buffers now.
             $this->releaseBrowsersOnceWorkersLeft();
@@ -6843,6 +6865,7 @@ abstract class DaemonManager extends BaseManager implements
      * @throws InvalidArgumentException When an internally produced signal cannot be named
      * @throws EnvException When destination configuration is invalid
      * @throws ClusterConfigurationException When a named-node destination cannot resolve its node
+     * @throws RandomException When dispatch encounters an entropy refusal during peer delivery
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      */
     private function dispatchSignalsWithinBudget(): void
@@ -6876,6 +6899,7 @@ abstract class DaemonManager extends BaseManager implements
      * @throws EnvException When resolving a destination reads cluster configuration and it is invalid
      * @throws ClusterConfigurationException When a node-addressed agent signal reads the local node
      *     id and cluster mode is on with a missing or invalid node config
+     * @throws RandomException When dispatch encounters an entropy refusal during peer delivery
      * @throws EventLoopException When the next restart caller deadline cannot be armed or canceled
      */
     private function dispatchSignals(): void
@@ -8004,6 +8028,7 @@ abstract class DaemonManager extends BaseManager implements
      *
      * @param ?DbSyncMesh $mesh Peer server found for this dispatch pass, or null off-cluster
      * @param SignalDTO $signal Signal being dispatched
+     * @throws RandomException When admitting a DB sync frame or closing its writer cannot obtain entropy
      */
     protected function broadcastDbSyncToPeers(?DbSyncMesh $mesh, SignalDTO $signal): void
     {

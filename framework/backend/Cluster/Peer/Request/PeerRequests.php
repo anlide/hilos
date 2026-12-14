@@ -260,10 +260,12 @@ final class PeerRequests
                 try {
                     ($request->onOutcome)($result);
                 } catch (Throwable $failure) {
-                    if ($onRetirementFailure === null) {
-                        Logger::warning("Peer request outcome handler failed: {$failure->getMessage()}");
-                    } else {
+                    if ($onRetirementFailure !== null) {
                         $onRetirementFailure($failure);
+                    } elseif ($failure instanceof RandomException) {
+                        throw $failure;
+                    } else {
+                        Logger::warning("Peer request outcome handler failed: {$failure->getMessage()}");
                     }
                 }
                 return $requests !== [];
@@ -279,16 +281,13 @@ final class PeerRequests
         $this->deadlineReady?->close();
         $this->timer?->close();
         $this->armedAtMs = null;
-        $this->ready = $loop?->createReadyWork($this->advance(...));
+        $this->ready = $loop === null ? null : $this->createOutcomeWork($loop);
         $this->deadlineReady = $loop?->createReadyWork($this->advanceDeadlines(...));
         $this->timer = $loop?->createTimer(function (): void {
             $this->armedAtMs = null;
             $this->deadlineReady->cancel();
             $this->advanceDeadlines();
         });
-        if (!$this->batches->isEmpty()) {
-            $this->ready?->markReady();
-        }
         $this->armNext();
     }
 
@@ -385,7 +384,11 @@ final class PeerRequests
         }
     }
 
-    /** Deliver one bounded portion. Requests opened by a callback wait for the following turn. */
+    /**
+     * Deliver one bounded portion. Requests opened by a callback wait for the following turn.
+     *
+     * @throws RandomException When an outcome callback encounters an entropy refusal
+     */
     public function advance(): void
     {
         if ($this->running || $this->batches->isEmpty()) {
@@ -437,5 +440,31 @@ final class PeerRequests
         if ($failure !== null) {
             throw $failure;
         }
+    }
+
+    /**
+     * Restore the outcome wake on entropy refusal when the callback kept the same binding.
+     *
+     * @param EventLoop $loop Master loop that owns the outcome wake
+     * @return ReadyWork Coalesced outcome work for this binding
+     */
+    private function createOutcomeWork(EventLoop $loop): ReadyWork
+    {
+        $ready = $loop->createReadyWork(function () use ($loop): void {
+            $handle = $this->ready;
+            try {
+                $this->advance();
+            } catch (RandomException $failure) {
+                if ($handle === $this->ready) {
+                    // The loop closes the throwing handle and cancels its pending turn.
+                    $this->ready = $this->createOutcomeWork($loop);
+                }
+                throw $failure;
+            }
+        });
+        if (!$this->batches->isEmpty()) {
+            $ready->markReady();
+        }
+        return $ready;
     }
 }

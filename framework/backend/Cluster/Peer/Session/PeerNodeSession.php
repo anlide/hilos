@@ -913,6 +913,7 @@ final class PeerNodeSession
      * @param string $collectionKey Collection whose snapshot was canceled
      * @param bool $byLiveChange Whether a local change to the area canceled this snapshot
      * @return bool Whether a repair of this collection is still outstanding
+     * @throws RandomException When sending the snapshot repair request encounters an entropy refusal
      */
     public function requestRtSnapshotAgain(string $collectionKey, bool $byLiveChange): bool
     {
@@ -959,6 +960,7 @@ final class PeerNodeSession
      * An elapsed attempt leaves its coordinate usable until the next repair for this collection.
      *
      * @param string $collectionKey Collection to ask a snapshot of
+     * @throws RandomException When sending the snapshot repair request encounters an entropy refusal
      */
     public function requestRtSnapshot(string $collectionKey): void
     {
