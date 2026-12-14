@@ -4,10 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
-use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\DaemonSection\DTO\DaemonClusterPicturePortionSignalData;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
@@ -71,17 +69,6 @@ use Hilos\Tables\Status\HilosStatusWorksTable;
 use Hilos\Tables\Status\HilosStatusHistoryTable;
 use Hilos\Runtime\State\Item\HilosStatusComponent;
 use Hilos\Runtime\State\Item\HilosStatusMaintenance;
-use Hilos\Status\DTO\StatusAddUpdateSignalData;
-use Hilos\Status\DTO\StatusRemoveSubscriberSignalData;
-use Hilos\Status\DTO\StatusScheduleWorkSignalData;
-use Hilos\Status\DTO\StatusChangeWorkSignalData;
-use Hilos\Status\DTO\StatusCancelWorkSignalData;
-use Hilos\Status\DTO\StatusCancelPublicationSignalData;
-use Hilos\Status\DTO\StatusPublishNowSignalData;
-use Hilos\Status\DTO\StatusConfirmSubscriptionActionDTO;
-use Hilos\Status\DTO\StatusSubscribeActionDTO;
-use Hilos\Status\DTO\StatusUnsubscribeActionDTO;
-use Hilos\Status\DTO\StatusUnsubscribePreviewActionDTO;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Status\StatusAgent;
 use Hilos\Status\StatusSettingsCatalog;
@@ -141,34 +128,23 @@ final class StatusFeatureActivationTest extends TestCase
         self::assertFalse((new StatusAgentDaemon())->requiresMonopolisticProcess());
     }
 
+    /**
+     * Checks feature activation and the permissions of the public subscription flow.
+     */
     public function testCompleteDeclarationAndEmptyFallbackPassWithoutInitializingLayers(): void
     {
         (new FeatureActivationValidator(new StatusActivationRegistry()))->validate(StatusEnabledHilos::class);
         (new FeatureActivationValidator(new StatusActivationRegistry()))->validate(StatusDisabledHilos::class);
         (new FeatureActivationValidator(new StatusActivationRegistry()))->validate(StatusMailWithoutStatusHilos::class);
-        self::assertSame([
-            HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION => DaemonClusterPicturePortionSignalData::class,
-            HilosSignalConstants::STATUS_CANCEL_PUBLICATION => StatusCancelPublicationSignalData::class,
-            HilosSignalConstants::STATUS_PUBLISH_NOW => StatusPublishNowSignalData::class,
-            HilosSignalConstants::STATUS_ADD_UPDATE => StatusAddUpdateSignalData::class,
-            HilosSignalConstants::STATUS_REMOVE_SUBSCRIBER => StatusRemoveSubscriberSignalData::class,
-            HilosSignalConstants::STATUS_SCHEDULE_WORK => StatusScheduleWorkSignalData::class,
-            HilosSignalConstants::STATUS_CHANGE_WORK => StatusChangeWorkSignalData::class,
-            HilosSignalConstants::STATUS_CANCEL_WORK => StatusCancelWorkSignalData::class,
-            HilosSignalConstants::STATUS_THROTTLE_VERDICT => ThrottleVerdictSignalData::class,
-        ], StatusAgent::AGENT_SIGNALS);
-        self::assertSame([
-            HilosSignalConstants::STATUS_SUBSCRIBE => StatusSubscribeActionDTO::class,
-            HilosSignalConstants::STATUS_SUBSCRIPTION_CONFIRM => StatusConfirmSubscriptionActionDTO::class,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE_PREVIEW => StatusUnsubscribePreviewActionDTO::class,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE => StatusUnsubscribeActionDTO::class,
-        ], StatusAgent::AGENT_ACTIONS);
-        self::assertSame([
+
+        foreach ([
             HilosSignalConstants::STATUS_SUBSCRIBE,
             HilosSignalConstants::STATUS_SUBSCRIPTION_CONFIRM,
             HilosSignalConstants::STATUS_UNSUBSCRIBE_PREVIEW,
             HilosSignalConstants::STATUS_UNSUBSCRIBE,
-        ], StatusAgent::THROTTLED_ACTIONS);
+        ] as $action) {
+            self::assertContains($action, StatusAgent::THROTTLED_ACTIONS);
+        }
         self::assertSame([], StatusAgent::AUTH_ACTIONS);
         self::assertSame([HilosDbContext::sessions], StatusAgent::READS_DB);
         self::assertSame([HilosClusterNode::RT_COLLECTION], StatusAgent::READS_RT);

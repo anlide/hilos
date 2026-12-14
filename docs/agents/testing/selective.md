@@ -14,7 +14,8 @@ wall-clock, so they are a **deliberate, infrequent** run — never an inner loop
 | What changed | Run | How often |
 |---|---|---|
 | PHP backend logic (framework or a demo) | the affected side's PHPUnit — `test:framework:all` for the framework (the gate's own command: the unit suite beside the four integration pieces), or a demo's `test:phpunit` | every change |
-| A project topology registry — `Hilos::PAGES` / `GROUPS` / `AGENTS` / `TABLES` / `ACTIONS` / `SIGNALS` / `AGENT_SIGNALS` | that demo's `test:unit` — the `*TopologyRegistryTest` snapshot guard stays red until the new page / agent / action / signal is added to it | every registry change |
+| Project topology, including agent registration, page routes, and routes declared by project agents (including their `AGENT_SIGNALS`) | update the project's `*TopologyRegistryTest` and run its `test:unit` | every registry change |
+| A route declared by a framework agent, including one inherited by a project worker | update `FrameworkAgentRouteMapTest` and run `test:framework:unit` | every route change |
 | FE core / SDK or a view (`@hilos/*`, TS) | `test:framework:frontend` (check + vitest + lint + format) | every change |
 | An Angular view's template | `test:framework:frontend` — plain `tsc` does not read templates, so the `@hilos/angular` check runs a second pass, `ngc --noEmit` over the `tsconfig.build.json` the ng-packagr build uses; a template error — and an Angular extended template diagnostic (`NG8xxx`), which `tsconfig.build.json` raises to an error — is red here, not only in `test:framework:frontend:build` | every Angular template change |
 | Wire / signal / subscription **contract** (backend + FE together) | the above **plus** one affected demo's `test:e2e-full` — the cross-boundary path only e2e exercises | when the contract moves |

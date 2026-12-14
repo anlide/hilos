@@ -335,24 +335,24 @@ without one stays without one ([orm/migrations.md](orm/migrations.md)).
     and WebSocket clients read the project registry through their established
     hooks or factory methods instead of adding another local topology list.
     Use `HilosPageFactory` with the project facade class for page routing.
-13. **Update the topology registry test snapshot whenever a project registry
-    changes** — this is a shared, cross-ticket guard, not optional cleanup. Each
-    demo has a `*TopologyRegistryTest` (`ChatTopologyRegistryTest`,
-    `TasksTopologyRegistryTest`, `PollsTopologyRegistryTest`,
-    `BinanceBtcTrackerTopologyRegistryTest`, `EcommerceShopTopologyRegistryTest`,
-    `OnlineTestingTopologyRegistryTest`) whose hardcoded snapshots — e.g.
-    `testComputedPageActionRoutesMatchChatActionOwnership`,
-    `testComputedActionAgentRoutesUseOwningPageSubscriptionAgents`,
-    `testComputedAgentSignalRoutesMatchChatAgentOwnership`,
-    `testAgentSignalDtoRoutesCoverDeclaredAgentSignals` — list every registered
-    page, group, agent, action, and signal. Registering a new one (a page, an
-    agent, an `ACTIONS` / `SIGNALS` / `AGENT_SIGNALS` entry) leaves the snapshot
-    stale and the demo's `test:unit` red until you add the matching line. Run
-    `composer run test:unit` for that demo after the change. Because the snapshot
-    is shared, a red run may already carry another ticket's missing entries: add
-    only your own, and never assume a failing entry is foreign without checking
-    it against your own diff — see `testing/phpunit-gates.md`, "Attributing a red
-    snapshot guard".
+13. **Update the topology snapshot that owns the declaration.** For project
+    topology, update the hand-written expectations in the project's
+    `*TopologyRegistryTest` and run `composer run test:unit` from that project.
+    Keep the complete ordered list of `Hilos::AGENTS` keys there, including
+    registered framework agents. Page routes, including actions and signals
+    derived from `PAGES`, also belong to the project snapshot.
+
+    For routes derived from `AGENTS` (agent signals, actions, commands, and
+    HTTP), follow each entry to its declaring class, including inherited
+    entries. Keep the project's own route entries as a hand-written literal
+    in its `*TopologyRegistryTest`. When a framework agent's declaration
+    changes, update the matching entry once in `FrameworkAgentRouteMapTest`
+    and run `composer run test:framework:unit` from the repository root.
+    A project worker can inherit framework routes and declare project routes
+    in the same map. Keep each entry with its declaring side.
+
+    Attribute red project snapshots per entry and fix the lines your change
+    owns. See [Attributing a red snapshot guard](testing/phpunit-gates.md#attributing-a-red-snapshot-guard).
 
 ## Preferred Shape
 

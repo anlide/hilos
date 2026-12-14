@@ -25,11 +25,10 @@ final class ModerationObserveCommandTest extends TestCase
 {
     public function testRouteAndHydrationUseTheDeclaredTypedDto(): void
     {
-        $this->assertSame([ModerationCommandConstants::TEST_OBSERVE => ModerationAgent::AGENT_TYPE],
-            ModerationObserveCommandTestHilos::getCommandAgentRoutes());
-        $this->assertSame([ModerationCommandConstants::TEST_OBSERVE => ModerationObserveCommandData::class],
-            ModerationObserveCommandTestHilos::getCommandDtoRoutes());
-        $request = new CommandRequestDTO('observe', ModerationCommandConstants::TEST_OBSERVE, ['acceptKey' => 'ak', 'kind' => 'photo']);
+        $command = ModerationCommandConstants::TEST_OBSERVE;
+        $this->assertSame(ModerationAgent::AGENT_TYPE, ModerationObserveCommandTestHilos::getCommandAgentRoutes()[$command]);
+        $this->assertSame(ModerationObserveCommandData::class, ModerationObserveCommandTestHilos::getCommandDtoRoutes()[$command]);
+        $request = new CommandRequestDTO('observe', $command, ['acceptKey' => 'ak', 'kind' => 'photo']);
         $parsed = new ModerationObserveCommandTestRouter()->createCommandPayloadDTO($request->command, $request);
         $this->assertInstanceOf(ModerationObserveCommandData::class, $parsed->parsedPayload);
         $this->assertSame($request->payload, $parsed->parsedPayload->toArray());

@@ -29,6 +29,8 @@ use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Config\AgentSignalConfigKey;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
+use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
+use Hilos\Core\Topology\AgentCommandRouteRegistry;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
@@ -85,12 +87,19 @@ final class ClusterProbeRegistryTest extends TestCase
         $this->assertSame(['3'], (new FleetProbeAgent('3'))->ownedRtRowKeys(HilosProbeFleetStatus::RT_COLLECTION));
     }
 
-    public function testTheFleetCarriesNoCommandOfItsOwn(): void
+    /**
+     * The fleet can run beside the index agent without taking over any of its commands.
+     */
+    public function testTheFleetDoesNotOwnIndexCommands(): void
     {
-        // The protected-mode trio stays with the index agent: a project that lists the fleet
-        // beside its own index agent would declare each of those commands twice, and one command
-        // declared by two agents refuses the start.
-        $this->assertSame([], FleetProbeAgent::AGENT_COMMANDS);
+        $fleetRoutes = AgentCommandRouteRegistry::routes([
+            HilosAgentType::HILOS_PROBE_FLEET => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_FLEET],
+        ]);
+        $indexRoutes = AgentCommandRouteRegistry::routes([
+            HilosAgentType::HILOS_INDEX => [AgentRegistryKey::WORKER => AbstractHilosIndexAgent::class],
+        ]);
+
+        $this->assertSame([], array_intersect_key($fleetRoutes, $indexRoutes));
     }
 
     public function testTheClaimerIsDeclaredSoThatNothingStartsItByItself(): void
@@ -150,6 +159,9 @@ final class ClusterProbeRegistryTest extends TestCase
         $this->assertFalse($daemon->requiresMonopolisticProcess());
     }
 
+    /**
+     * The database probe can perform writes and reads on particular nodes, including coordinators.
+     */
     public function testTheDbProbeIsANodeReplicaAndNothingElse(): void
     {
         $entry = ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_DB];
@@ -172,16 +184,6 @@ final class ClusterProbeRegistryTest extends TestCase
         $daemon = new DbProbeAgentDaemon();
         $this->assertSame([], $daemon->requiredCapabilities());
         $this->assertFalse($daemon->requiresMonopolisticProcess());
-
-        $this->assertSame(
-            [
-                CliCommands::CLUSTER_TEST_DB_WRITE,
-                CliCommands::CLUSTER_TEST_DB_READ,
-                CliCommands::CLUSTER_TEST_DB_SESSION,
-                CliCommands::CLUSTER_TEST_DB_QUERY,
-            ],
-            DbProbeAgent::AGENT_COMMANDS,
-        );
     }
 
     public function testTheDbProbeClaimsOnlyItsNodesProbeValuesSet(): void
@@ -205,6 +207,9 @@ final class ClusterProbeRegistryTest extends TestCase
         $this->assertSame('', (new DbProbeAgent())->ownedDbSetKey(HilosDbContext::probeValues));
     }
 
+    /**
+     * The runtime probe can run on a particular node and owns the note set identified by that node.
+     */
     public function testTheSetProbeIsANodeReplicaThatClaimsItsNodesSet(): void
     {
         $entry = ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_RT_SET];
@@ -221,10 +226,6 @@ final class ClusterProbeRegistryTest extends TestCase
         $daemon = new RtSetProbeAgentDaemon();
         $this->assertSame([], $daemon->requiredCapabilities());
         $this->assertFalse($daemon->requiresMonopolisticProcess());
-        $this->assertSame(
-            [CliCommands::CLUSTER_TEST_RT_WRITE, CliCommands::CLUSTER_TEST_RT_DELETE],
-            RtSetProbeAgent::AGENT_COMMANDS,
-        );
 
         // The claim the scenario stands on: the probe notes, by the set of this node, with every
         // operation - and the set is cut by the node a note belongs to.
@@ -235,6 +236,9 @@ final class ClusterProbeRegistryTest extends TestCase
         $this->assertSame('', (new RtSetProbeAgent())->ownedRtSetKey(HilosProbeNote::RT_COLLECTION));
     }
 
+    /**
+     * Every node can originate the harness's send command.
+     */
     public function testTheSenderRunsOnEveryNodeAndOwnsTheSendCommand(): void
     {
         $entry = ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_SENDER];
@@ -244,13 +248,16 @@ final class ClusterProbeRegistryTest extends TestCase
         $this->assertSame(AgentScope::NODE, AgentRegistry::scope($entry));
         $this->assertFalse(AgentRegistry::requiresIndex($entry));
         $this->assertArrayNotHasKey(AgentRegistryKey::PLACEMENT, $entry);
-        $this->assertSame([CliCommands::CLUSTER_TEST_SIGNAL_SEND], SenderProbeAgent::AGENT_COMMANDS);
+        $this->assertContains(CliCommands::CLUSTER_TEST_SIGNAL_SEND, SenderProbeAgent::AGENT_COMMANDS);
 
         $daemon = new SenderProbeAgentDaemon();
         $this->assertSame([], $daemon->requiredCapabilities());
         $this->assertFalse($daemon->requiresMonopolisticProcess());
     }
 
+    /**
+     * The ping targets a particular addressee instance on the data plane.
+     */
     public function testTheAddresseeIsPlacedOnTheDataPlaneAndReceivesPingsByIndex(): void
     {
         $entry = ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_ADDRESSEE];
@@ -270,12 +277,10 @@ final class ClusterProbeRegistryTest extends TestCase
         );
         $this->assertSame($exclusive->fixedRequiredCapabilities(), $exclusive->requiredCapabilities());
         $this->assertSame('hilos_probe_ping', HilosSignalConstants::HILOS_PROBE_PING);
-        $this->assertSame([
-            HilosSignalConstants::HILOS_PROBE_PING => [
-                AgentSignalConfigKey::INDEX_FIELD => ProbePingSignalData::index,
-                AgentSignalConfigKey::DTO => ProbePingSignalData::class,
-            ],
-        ], AddresseeProbeAgent::AGENT_SIGNALS);
+        $this->assertSame(
+            ProbePingSignalData::index,
+            AddresseeProbeAgent::AGENT_SIGNALS[HilosSignalConstants::HILOS_PROBE_PING][AgentSignalConfigKey::INDEX_FIELD],
+        );
     }
 
     public function testTheRuntimeKeysAreTheOnesTheHarnessReads(): void

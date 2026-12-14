@@ -82,11 +82,12 @@ the recipe before generating code.
    mounted feature denies everyone; `isAdmin()` is the framework's answer from
    `hilos_user.admin` (`docs/agents/architecture/page-access-control.md`).
 6. Pass every DB-entity / RT-item change through the contract gate before writing.
-7. Validate with composer scripts via `$hilos-testing-cli`; keep the project's
-   admin e2e green. Registering the feature's page / agent / table in the
-   topology also means updating the demo's `*TopologyRegistryTest` snapshot and
-   running its `test:unit` — a shared cross-ticket guard
-   (`docs/agents/app-topology.md` step 12).
+7. Validate with composer scripts via `$hilos-testing-cli` and keep the project's
+   admin e2e green. For the project's page, agent, or table registration and
+   project routes, update its `*TopologyRegistryTest` and run its `test:unit`.
+   For a route declared by a framework agent, update `FrameworkAgentRouteMapTest`
+   and run `test:framework:unit`. See
+   [step 13 of the topology workflow](../../docs/agents/app-topology.md#workflow).
 
 ## Hard Rules
 

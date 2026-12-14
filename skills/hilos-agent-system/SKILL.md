@@ -146,9 +146,11 @@ Use this skill for agent business logic and registration work. Start by reading 
    one that did not, and whose next action now fails, is moved by the server —
    see `docs/agents/signals/screen-invalidation.md`.
 10. Add focused tests through composer scripts when behavior changes.
-11. After registering the agent or its `AGENT_SIGNALS` in the topology, update the
-   demo's `*TopologyRegistryTest` snapshot and run its `test:unit` — a shared
-   cross-ticket guard. See `docs/agents/app-topology.md` step 12.
+11. For project agent registration or routes declared by a project agent,
+   update the project's `*TopologyRegistryTest` and run its `test:unit`.
+   For routes declared by a framework agent, including routes a project worker
+   inherits, update `FrameworkAgentRouteMapTest` and run `test:framework:unit`.
+   See [step 13 of the topology workflow](../../docs/agents/app-topology.md#workflow).
 
 ## Hard Rules
 

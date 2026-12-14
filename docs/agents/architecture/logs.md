@@ -1049,7 +1049,8 @@ Remember the outcome, speak on its change, clear on recovery.
   (`HilosLogsPageSubscribeTest`, `HilosLogsRotationsPageSubscribeTest`,
   `LogsViewPageReadLinesTest`, `LogsViewPageFollowTest`,
   `HilosSettingPresetsPageSubscribeTest`). The same suite runs
-  `AgentDocGuardTest` over this file's links.
+  `AgentDocGuardTest` over this file's links and `FrameworkAgentRouteMapTest` over
+  the log agents' framework route declarations.
 - `composer run test:framework:integration` — the write level crossing
   processes without a restart (`LogWriteLevelPropagationTest`).
 - `demo/chat` `composer run test:phpunit` — a preset applied through the settings

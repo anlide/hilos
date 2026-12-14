@@ -445,8 +445,9 @@ theirs to document; these are signposts only.
 (`AgentActionRailsTest`), the trusted-proxy list and the address the handshake
 settles on (`TrustedProxiesTest`, `WebSocketClientHandshakeClientIpTest`), and the
 markdown rules that keep this file's links intact.
-In `demo/chat`, `composer run test:unit` pins the topology snapshot that carries the
-throttle agent, its placement, its signals and its test-only reset command.
+The framework's `FrameworkAgentRouteMapTest` pins the throttle agent's signals
+and test-only reset command. In `demo/chat`, `composer run test:unit` checks the
+agent's registration and placement in `ChatTopologyRegistryTest`.
 In `demo/ecommerce-shop`, `throttle.spec.ts` is the refusal seen in a browser: a run
 of wrong passwords ends in "Too many attempts…", and the right one is refused too
 while the block holds.

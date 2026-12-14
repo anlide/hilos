@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Users;
 
-use Hilos\Users\DTO\UserIdentityAddSignalData;
-use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use ArrayObject;
 use Hilos\Auth\AccountOperation\AccountMergeAdmissionManifest;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
@@ -24,7 +22,6 @@ use Hilos\Database\View\Item\AccountOperation as ViewAccountOperation;
 use Hilos\Database\View\Item\AccountOperationAssignment;
 use Hilos\Database\View\Item\AccountOperationResult;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
-use Hilos\Auth\AccountOperation\DTO\AccountMergeHandoverSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountMergePersonalHandoverSignalData;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
@@ -69,49 +66,9 @@ use Hilos\Hilos;
 use Hilos\Push\PushSubscriptionAction;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\Agent\AbstractUserAgentDaemon;
-use Hilos\Users\DTO\UserAccountDeletionCancelSignalData;
-use Hilos\Users\DTO\UserAddressVerifySignalData;
-use Hilos\Users\DTO\UserAdminCommandSignalData;
-use Hilos\Users\DTO\UserAdminWriteSignalData;
-use Hilos\Users\DTO\UserBlockWriteSignalData;
-use Hilos\Users\DTO\UserBrowserTrustRenewSignalData;
-use Hilos\Users\DTO\UserBrowserTrustRevokeSignalData;
-use Hilos\Users\DTO\UserEmailChangeSignalData;
-use Hilos\Users\DTO\UserIdentityUnlinkSignalData;
-use Hilos\Users\DTO\UserLastBrowserTimeZoneWriteSignalData;
 use Hilos\Users\DTO\UserIdentityProviderNameWriteSignalData;
-use Hilos\Users\DTO\UserNotificationChannelSetSignalData;
-use Hilos\Users\DTO\UserNotificationReadSignalData;
-use Hilos\Users\DTO\UserNotificationTestCleanupSignalData;
-use Hilos\Users\DTO\UserPasskeyUseSignalData;
-use Hilos\Users\DTO\UserPasswordChangeSignalData;
-use Hilos\Users\DTO\UserPasswordRehashSignalData;
-use Hilos\Users\DTO\UserPasswordResetSignalData;
-use Hilos\Users\DTO\UserPhotoPutSignalData;
-use Hilos\Users\DTO\UserPhotoRemoveSignalData;
 use Hilos\Users\DTO\UserPushEndpointGoneSignalData;
 use Hilos\Users\DTO\UserPushReleaseSignalData;
-use Hilos\Users\DTO\UserPushRemoveSignalData;
-use Hilos\Users\DTO\UserPushSubscribeSignalData;
-use Hilos\Users\DTO\UserPushUnsubscribeSignalData;
-use Hilos\Users\DTO\UserRenameSignalData;
-use Hilos\Users\DTO\UserThemePickWriteSignalData;
-use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
-use Hilos\Users\DTO\UserSecondFactorCodesIssueSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetRequestSignalData;
-use Hilos\Users\DTO\UserSecondFactorEnrollConfirmSignalData;
-use Hilos\Users\DTO\UserSecondFactorEnrollStartSignalData;
-use Hilos\Users\DTO\UserSecondFactorProveSignalData;
-use Hilos\Users\DTO\UserSecondFactorRemoveSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetCancelSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetDueSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetRemindSignalData;
-use Hilos\Users\DTO\UserSecondFactorTrustRestrictSignalData;
-use Hilos\Users\DTO\UserSecondFactorUnlockSignalData;
-use Hilos\Users\DTO\UserLegalHoldForgetSignalData;
-use Hilos\Users\DTO\UserSecondFactorWaitWriteSignalData;
-use Hilos\Users\DTO\UserStepUpCreditSignalData;
-use Hilos\Users\DTO\UserStepUpRecordSignalData;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -391,59 +348,6 @@ final class AbstractUserAgentTest extends TestCase
 
     public function testEveryEditFrameIsAddressedByThePersonId(): void
     {
-        self::assertSame([
-            HilosSignalConstants::HILOS_USER_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_HANDOVER => AccountMergeHandoverSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_PERSONAL_HANDOVER => AccountMergePersonalHandoverSignalData::class,
-            HilosSignalConstants::HILOS_USER_RENAME => UserRenameSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_WRITE => UserAdminWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_COMMAND => UserAdminCommandSignalData::class,
-            HilosSignalConstants::HILOS_USER_BLOCK_WRITE => UserBlockWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => UserThemePickWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => UserTimeZoneWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => UserLanguageWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => UserLastBrowserTimeZoneWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => UserIdentityProviderNameWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => UserPasswordRehashSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADDRESS_VERIFY => UserAddressVerifySignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSKEY_USE => UserPasskeyUseSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_RESET => UserPasswordResetSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_ADD => UserIdentityAddSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_CHANGE => UserPasswordChangeSignalData::class,
-            HilosSignalConstants::HILOS_USER_EMAIL_CHANGE => UserEmailChangeSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_UNLINK => UserIdentityUnlinkSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_PROVE => UserSecondFactorProveSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_CONFIRM => UserSecondFactorEnrollConfirmSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_REMOVE => UserSecondFactorRemoveSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_CANCEL => UserSecondFactorResetCancelSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_WAIT_WRITE => UserSecondFactorWaitWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_START => UserSecondFactorEnrollStartSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_CODES_ISSUE => UserSecondFactorCodesIssueSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REQUEST => UserSecondFactorResetRequestSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_DUE => UserSecondFactorResetDueSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REMIND => UserSecondFactorResetRemindSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_UNLOCK => UserSecondFactorUnlockSignalData::class,
-            HilosSignalConstants::HILOS_USER_LEGAL_HOLD_FORGET => UserLegalHoldForgetSignalData::class,
-            HilosSignalConstants::HILOS_USER_STEP_UP_RECORD => UserStepUpRecordSignalData::class,
-            HilosSignalConstants::HILOS_USER_STEP_UP_CREDIT => UserStepUpCreditSignalData::class,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_REVOKE => UserBrowserTrustRevokeSignalData::class,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_RENEW => UserBrowserTrustRenewSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_TRUST_RESTRICT => UserSecondFactorTrustRestrictSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL => UserAccountDeletionCancelSignalData::class,
-            HilosSignalConstants::HILOS_USER_PHOTO_PUT => UserPhotoPutSignalData::class,
-            HilosSignalConstants::HILOS_USER_PHOTO_REMOVE => UserPhotoRemoveSignalData::class,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_READ => UserNotificationReadSignalData::class,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_TEST_CLEANUP => UserNotificationTestCleanupSignalData::class,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_CHANNEL_SET => UserNotificationChannelSetSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_SUBSCRIBE => UserPushSubscribeSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_UNSUBSCRIBE => UserPushUnsubscribeSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_REMOVE => UserPushRemoveSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_ENDPOINT_GONE => UserPushEndpointGoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_RELEASE => UserPushReleaseSignalData::class,
-        ], array_map(
-            static fn (array $config): string => $config[AgentSignalConfigKey::DTO],
-            TestUserAgent::AGENT_SIGNALS,
-        ));
         foreach (TestUserAgent::AGENT_SIGNALS as $name => $config) {
             self::assertSame(
                 in_array($name, [HilosSignalConstants::HILOS_USER_ACCOUNT_OPERATION_STEP,

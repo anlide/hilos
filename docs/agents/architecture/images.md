@@ -212,9 +212,9 @@ cropped profile photo; its upload and row are in [profile-photo.md](profile-phot
 
 ## Validation
 
-Run `composer run test:framework:unit` for declarations, DTO roundtrips and GD
-geometry;
+Run `composer run test:framework:unit` for declarations, DTO roundtrips, and GD
+geometry. `FrameworkAgentRouteMapTest` pins the render request to the images
+agent and the result to the files library. `ChatTopologyRegistryTest` checks
+the images agent's registration and placement in Chat. Run
 `composer run test:framework:integration -- --filter ImageVariantIntegrationTest`
-for the complete library–renderer trip and its failure recovery. The chat's
-`ChatTopologyRegistryTest` pins both frames of the trip: the render request to
-the images agent and the result to the library.
+for the complete library–renderer trip and its failure recovery.

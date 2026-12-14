@@ -5,10 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Moderation;
 
 use Hilos\Constants\HilosAgentType;
-use Hilos\Constants\HilosSignalConstants;
-use Hilos\Moderation\DTO\ModerationRuleAddSignalData;
-use Hilos\Moderation\DTO\ModerationRuleDeleteSignalData;
-use Hilos\Moderation\DTO\ModerationRuleUpdateSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
@@ -52,13 +48,11 @@ final class ModerationRulesLibraryAgentTest extends TestCase
         $this->assertSame([], OwnershipDeclaration::rtSetCollectionsOf(ModerationRulesLibraryAgent::class));
     }
 
+    /**
+     * The rule writer exposes no client actions.
+     */
     public function testOnlyAnInternalAskReachesTheWriter(): void
     {
-        self::assertSame([
-            HilosSignalConstants::MODERATION_RULE_ADD => ModerationRuleAddSignalData::class,
-            HilosSignalConstants::MODERATION_RULE_DELETE => ModerationRuleDeleteSignalData::class,
-            HilosSignalConstants::MODERATION_RULE_UPDATE => ModerationRuleUpdateSignalData::class,
-        ], ModerationRulesLibraryAgent::AGENT_SIGNALS);
         self::assertSame([], ModerationRulesLibraryAgent::AGENT_ACTIONS);
         self::assertSame([], ModerationRulesLibraryAgent::AUTH_ACTIONS);
     }

@@ -88,10 +88,11 @@ Use this skill for every change that affects signal shape, route, subscription, 
    its own source, the browser fan-out already carries it and you send nothing;
    if it did not, and the next action there now fails, read
    `docs/agents/signals/screen-invalidation.md` before choosing a frame.
-11. After changing a topology registry (`ACTIONS`, `SIGNALS`, `AGENT_SIGNALS`,
-   `Hilos::AGENTS`, and peers), update the demo's `*TopologyRegistryTest`
-   snapshot and run its `test:unit` — the snapshot is a shared cross-ticket
-   guard. See `docs/agents/app-topology.md` step 12.
+11. For page routes, project agent routes, or project agent registrations,
+   update the project's `*TopologyRegistryTest` and run its `test:unit`.
+   For routes declared by framework agents, update `FrameworkAgentRouteMapTest`
+   and run `test:framework:unit`. Follow each inherited entry to its declaring
+   class as described in [step 13 of the topology workflow](../../docs/agents/app-topology.md#workflow).
 
 ## Hard Rules
 

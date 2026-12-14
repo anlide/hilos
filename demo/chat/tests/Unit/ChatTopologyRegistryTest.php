@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Unit;
 
+use Composer\InstalledVersions;
 use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
@@ -16,20 +17,7 @@ use Demo\Chat\CLI\DTO\SubmissionObserveCommandData;
 use Demo\Chat\Core\Router\DTO\UserRenameFeedLinkSignalData;
 use Demo\Chat\Core\Router\DTO\UserRenameFeedUnlinkSignalData;
 use Demo\Chat\Core\Router\DTO\UserRenameFeedUnlinkedSignalData;
-use Hilos\Auth\AccountOperation\DTO\AccountOperationAnswerSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
-use Hilos\Auth\AccountOperation\DTO\AccountMergeHandoverSignalData;
-use Hilos\Auth\AccountOperation\DTO\AccountMergePersonalHandoverSignalData;
-use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
-use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
-use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
-use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
-use Hilos\Contacts\DTO\ContactsTestContactCreateCommandData;
-use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
-use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
-use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
-use Hilos\Moderation\ModerationCommandConstants;
-use Hilos\Moderation\DTO\ModerationObserveCommandData;
 
 use Demo\Chat\Pages\Hilos\LicenseDependenciesPage;
 use Demo\Chat\Core\Daemon\ChatWorkerManager;
@@ -61,11 +49,6 @@ use Demo\Chat\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\Chat\Pages\Hilos\Analytics\PeoplePage;
 use Demo\Chat\Pages\Hilos\AnalyticsPage;
 
-use Hilos\Core\Analytics\AnalyticsCommandConstants;
-use Hilos\Auth\Code\DTO\AuthCodeMintSignalData;
-use Hilos\Auth\Code\DTO\AuthCodeMintedSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationHoldExpiredSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationHoldReleaseSignalData;
 use Demo\Chat\Agents\Hilos\DemoHilosLegalAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
@@ -143,7 +126,6 @@ use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
 
 use Hilos\DataExport\DataExportHttp;
-use Hilos\DataExport\DTO\DataExportOrderActionDTO;
 use Hilos\DataExport\DataExportAgentDaemon;
 use Demo\Chat\Agents\Hilos\DataExportAgent;
 use Closure;
@@ -210,142 +192,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
-use Hilos\Auth\AccountDeletion\DTO\AccountDeletionCancelActionDTO;
-use Hilos\Auth\AccountDeletion\DTO\AccountDeletionCodeActionDTO;
-use Hilos\Auth\AccountDeletion\DTO\AccountDeletionOpenActionDTO;
-use Hilos\Auth\AccountDeletion\DTO\AccountDeletionStartActionDTO;
-use Hilos\Auth\Code\DTO\AuthCodeSendSignalData;
-use Hilos\Auth\Code\DTO\CodeSendStepSignalData;
-use Hilos\Auth\Library\DTO\AuthImpersonationOffApplySignalData;
-use Hilos\Auth\Library\DTO\AuthOtherSessionsEndSignalData;
-use Hilos\Auth\Library\DTO\AuthPasswordChangedSignalData;
-use Hilos\Auth\Library\DTO\AuthRecoveryGrantedSignalData;
-use Hilos\Auth\Library\DTO\AuthRecoveryWaitMovedSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationCanceledSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationLandedSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationProvenSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationHoldMovedSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationWaitHeldSignalData;
-use Hilos\Auth\Library\DTO\AuthRegistrationWaitMovedSignalData;
-use Hilos\Auth\Library\DTO\AuthSecondFactorCancelSignalData;
-use Hilos\Auth\Library\DTO\AuthSecondFactorDisableApplySignalData;
-use Hilos\Auth\Library\DTO\AuthSecondFactorMissedSignalData;
-use Hilos\Auth\Library\DTO\AuthSecondFactorOffSignalData;
-use Hilos\Auth\Library\DTO\AuthSecondFactorTrustDaysApplySignalData;
-use Hilos\Auth\Library\DTO\AuthSecondFactorSetupProvenSignalData;
-use Hilos\Auth\Library\DTO\AuthSessionGrantSignalData;
-use Hilos\Auth\Library\DTO\ProfileFlowStepSignalData;
-use Hilos\Auth\Library\DTO\ProfileNameBeginSignalData;
-use Hilos\Auth\Library\DTO\ProfileNameAdvanceSignalData;
-use Hilos\Auth\Library\DTO\ProfileNameContinueSignalData;
-use Hilos\Auth\Library\DTO\ProfileNameSetActionDTO;
-use Hilos\Auth\Library\DTO\ProfilePhotoRemoveActionDTO;
-use Hilos\Auth\Library\DTO\ProfilePhotoSetActionDTO;
-use Hilos\Auth\Library\DTO\CancelRegistrationActionDTO;
-use Hilos\Auth\Library\DTO\CancelSecondFactorActionDTO;
-use Hilos\Auth\Library\DTO\CompletePasswordResetActionDTO;
-use Hilos\Auth\Library\DTO\CompleteRegistrationActionDTO;
-use Hilos\Auth\Library\DTO\CompleteRegistrationPasskeyActionDTO;
-use Hilos\Auth\Library\DTO\CompleteRegistrationPasswordlessActionDTO;
-use Hilos\Auth\Library\DTO\ConfirmMagicLinkActionDTO;
-use Hilos\Auth\Library\DTO\ConfirmMagicLinkCodeActionDTO;
-use Hilos\Auth\Library\DTO\ConfirmPasswordResetActionDTO;
-use Hilos\Auth\Library\DTO\ConfirmPhoneCodeActionDTO;
-use Hilos\Auth\Library\DTO\ConfirmRegisterActionDTO;
-use Hilos\Auth\Library\DTO\ConfirmSecondFactorActionDTO;
-use Hilos\Auth\Library\DTO\DetectIdentifierActionDTO;
-use Hilos\Auth\Library\DTO\ThemeAdoptActionDTO;
-use Hilos\Auth\Library\DTO\ThemePickActionDTO;
-use Hilos\Auth\Library\DTO\LanguageChoiceActionDTO;
-use Hilos\Auth\Library\DTO\TimeZonePickActionDTO;
-use Hilos\Auth\Library\DTO\LegalAcceptActionDTO;
-use Hilos\Auth\Library\DTO\LegalConsentActionDTO;
-use Hilos\Auth\Library\DTO\LegalReconsentActionDTO;
-use Hilos\Auth\Library\DTO\LegalReconsentPreviewActionDTO;
-use Hilos\Auth\Library\DTO\LinkOAuthAfterReauthActionDTO;
-use Hilos\Auth\Library\DTO\LoginActionDTO;
-use Hilos\Auth\Library\DTO\OAuthCallbackActionDTO;
-use Hilos\Auth\Library\DTO\OAuthCreateAccountActionDTO;
-use Hilos\Auth\Library\DTO\OAuthLoginReadySignalData;
-use Hilos\Auth\Library\DTO\OAuthStartActionDTO;
-use Hilos\Auth\Library\DTO\PasskeyDiscoverableLoginOptionsActionDTO;
-use Hilos\Auth\Library\DTO\PasskeyLoginConfirmActionDTO;
-use Hilos\Auth\Library\DTO\PasskeyRegisterConfirmActionDTO;
-use Hilos\Auth\Library\DTO\PasskeyRegisterOptionsActionDTO;
-use Hilos\Auth\Library\DTO\ProfileAddPasswordConfirmActionDTO;
-use Hilos\Auth\Library\DTO\ProfileAddPasswordRequestActionDTO;
-use Hilos\Auth\Library\DTO\ProfileAddSmsConfirmActionDTO;
-use Hilos\Auth\Library\DTO\ProfileAddSmsRequestActionDTO;
-use Hilos\Auth\Library\DTO\ProfileChangePasswordActionDTO;
-use Hilos\Auth\Library\DTO\ProfileChangePasswordCodeConfirmActionDTO;
-use Hilos\Auth\Library\DTO\ProfileChangePasswordCodeRequestActionDTO;
-use Hilos\Auth\Library\DTO\ProfileChangePasswordOpenActionDTO;
-use Hilos\Auth\Library\DTO\ProfileEmailChangeCurrentConfirmActionDTO;
-use Hilos\Auth\Library\DTO\ProfileEmailChangeCurrentRequestActionDTO;
-use Hilos\Auth\Library\DTO\ProfileEmailChangeNewConfirmActionDTO;
-use Hilos\Auth\Library\DTO\ProfileEmailChangeNewRequestActionDTO;
-use Hilos\Auth\Library\DTO\ProfileSetPasswordActionDTO;
-use Hilos\Auth\Library\DTO\ProfileUnlinkIdentityActionDTO;
-use Hilos\Auth\Library\DTO\RegisterActionDTO;
-use Hilos\Auth\Library\DTO\RegistrationPasskeyOptionsActionDTO;
-use Hilos\Auth\Library\DTO\RequestMagicLinkActionDTO;
-use Hilos\Auth\Library\DTO\RequestPasswordResetActionDTO;
-use Hilos\Auth\Library\DTO\RequestPhoneCodeActionDTO;
-use Hilos\Auth\Library\DTO\RequestRegisterConfirmActionDTO;
-use Hilos\Auth\Library\DTO\SecondFactorResetCancelLinkActionDTO;
-use Hilos\Auth\Library\DTO\SecondFactorResetRequestActionDTO;
-use Hilos\Auth\Library\DTO\SecondFactorSetupConfirmActionDTO;
-use Hilos\Auth\Library\DTO\SecondFactorSetupFinishActionDTO;
-use Hilos\Auth\Library\DTO\SecondFactorSetupStartActionDTO;
-use Hilos\Auth\OAuth\DTO\OAuthPendingLoginSignalData;
-use Hilos\Auth\OAuth\DTO\OAuthTripEndedSignalData;
-use Hilos\Auth\OAuth\DTO\OAuthTripOpenedSignalData;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorCodesRenewActionDTO;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorCodesShowActionDTO;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorEnrollConfirmActionDTO;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorEnrollStartActionDTO;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorRemoveActionDTO;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorResetCancelActionDTO;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorResetRequestActionDTO;
-use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorResetWaitSetActionDTO;
-use Hilos\Auth\Session\DTO\AccountBlockChangedSignalData;
-use Hilos\Auth\Session\DTO\BrowserEraseActionDTO;
-use Hilos\Auth\Session\DTO\DeferredSessionCarryoverHandoverSignalData;
-use Hilos\Auth\Session\DTO\DismissAccountBlockedActionDTO;
-use Hilos\Auth\Session\DTO\DismissSessionAckActionDTO;
-use Hilos\Auth\Session\DTO\GuestLanguageChoiceActionDTO;
-use Hilos\Auth\Session\DTO\DismissSessionToastActionDTO;
-use Hilos\Auth\Session\DTO\ImpersonateRequestSignalData;
-use Hilos\Auth\Session\DTO\ImpersonateStopActionDTO;
-use Hilos\Auth\Session\DTO\LogoutActionDTO;
-use Hilos\Auth\Session\DTO\OAuthResumeActionDTO;
-use Hilos\Auth\Session\DTO\ProfileFlowCancelActionDTO;
-use Hilos\Auth\Session\DTO\RaiseSessionToastSignalData;
-use Hilos\Auth\Session\DTO\SessionEndActionDTO;
-use Hilos\Auth\Session\DTO\SessionRebindSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
-use Hilos\Auth\Session\DTO\SessionToastExpiredActionDTO;
-use Hilos\Auth\Session\DTO\SessionToastReadingActionDTO;
-use Hilos\Auth\Session\DTO\SessionsEndOthersActionDTO;
-use Hilos\Auth\Session\DTO\TabSessionsRestateSignalData;
-use Hilos\Auth\Session\DTO\UserSessionsEndRequestSignalData;
-use Hilos\Auth\StepUp\DTO\StepUpConfirmActionDTO;
-use Hilos\Auth\StepUp\DTO\StepUpStartActionDTO;
-use Hilos\Auth\Throttle\DTO\ThrottleCheckSignalData;
-use Hilos\Auth\Throttle\DTO\ThrottleSuccessSignalData;
-use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
-use Hilos\Backup\Agent\DTO\BackupCreateSignalData;
-use Hilos\Backup\Agent\DTO\BackupDeleteSignalData;
-use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
-use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
-use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
-use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
-use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverReturnMonthSignalData;
-use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverSendBackMonthSignalData;
-use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
-use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
-use Hilos\Backup\BackupConstants;
-use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -354,12 +201,8 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
-use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
-use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
-use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
-use Hilos\Core\Agent\Config\AgentSignalConfigKey;
 use Hilos\Core\Agent\DTO\AgentsGoneSignalData;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
@@ -381,52 +224,13 @@ use Hilos\Core\Page\PageReach;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
-use Hilos\Database\Settings\Library\DTO\SettingDeleteSignalData;
-use Hilos\Database\Settings\Library\DTO\SettingPresetApplySignalData;
-use Hilos\Database\Settings\Library\DTO\SettingResetSignalData;
-use Hilos\Database\Settings\Library\DTO\SettingWriteSignalData;
-use Hilos\Files\DTO\FileBindSignalData;
-use Hilos\Files\DTO\FileRemoveSignalData;
 use Hilos\Files\DTO\FilesPublishedSignalData;
-use Hilos\Files\Image\DTO\ImageRenderSignalData;
-use Hilos\Files\Upload\DTO\UploadCancelActionDTO;
-use Hilos\Files\Upload\DTO\UploadInitActionDTO;
-use Hilos\Files\Upload\DTO\UploadPublishSignalData;
-use Hilos\Files\Upload\DTO\UploadHoldSettleSignalData;
-use Hilos\Files\Upload\DTO\UploadOwnerCheckSignalData;
-use Hilos\Files\DTO\FilePublishSignalData;
-use Hilos\Files\Image\DTO\ImageRenderedSignalData;
 use Hilos\Files\HilosFiles;
 use Hilos\DaemonSection\DTO\DaemonClusterPicturePortionSignalData;
 use Hilos\Status\DTO\StatusCancelPublicationSignalData;
 use Hilos\Status\DTO\StatusPublishNowSignalData;
 use Hilos\Status\DTO\StatusAddUpdateSignalData;
-use Hilos\Status\DTO\StatusRemoveSubscriberSignalData;
-use Hilos\Status\DTO\StatusScheduleWorkSignalData;
-use Hilos\Status\DTO\StatusChangeWorkSignalData;
-use Hilos\Status\DTO\StatusCancelWorkSignalData;
-use Hilos\DaemonSection\DTO\DaemonMasterProcessRosterSignalData;
-use Hilos\DaemonSection\DTO\DaemonMasterCronSignalData;
-use Hilos\DaemonSection\DTO\DaemonMasterHttpSignalData;
-use Hilos\DaemonSection\DTO\DaemonMasterStandingSignalData;
-use Hilos\DaemonSection\DTO\DaemonMasterMeasurementsSignalData;
-use Hilos\DaemonSection\DTO\DaemonAgentCronSignalData;
-use Hilos\DaemonSection\DTO\DaemonMasterReportNowSignalData;
-use Hilos\DaemonSection\DTO\DaemonNodePictureSignalData;
 use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
-use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
-use Hilos\Log\DTO\ClusterLogIndexPortionSignalData;
-use Hilos\Log\DTO\LogsFollowStartSignalData;
-use Hilos\Log\DTO\LogsFollowStopSignalData;
-use Hilos\Log\DTO\LogsIndexWatchSignalData;
-use Hilos\Log\DTO\LogsReadLinesSignalData;
-use Hilos\Log\DTO\LogsTakeoutConfirmSignalData;
-use Hilos\Log\DTO\LogsTakeoutUndoSignalData;
-use Hilos\Log\DTO\NodeLogIndexSignalData;
-use Hilos\Mail\DTO\MailSendSignalData;
-use Hilos\Moderation\DTO\ModerationRuleAddSignalData;
-use Hilos\Moderation\DTO\ModerationRuleDeleteSignalData;
-use Hilos\Moderation\DTO\ModerationRuleUpdateSignalData;
 use Hilos\Pages\Moderation\DTO\HilosModerationRuleAddActionDTO;
 use Hilos\Pages\Moderation\DTO\HilosModerationRuleDeleteActionDTO;
 use Hilos\Pages\Moderation\DTO\HilosModerationRuleUpdateActionDTO;
@@ -441,118 +245,7 @@ use Hilos\Moderation\ModerationKindKey;
 use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Tables\Moderation\HilosModerationKindsTable;
 use Hilos\Tables\Moderation\HilosModerationRulesTable;
-use Hilos\Notification\DTO\DeferredNotificationHandoverSignalData;
-use Hilos\Notification\DTO\DeliveryRetrySignalData;
-use Hilos\Notification\DTO\NotificationChannelPreferenceActionDTO;
-use Hilos\Notification\DTO\NotificationEmitSignalData;
-use Hilos\Notification\DTO\NotificationMarkAllReadPayloadDTO;
-use Hilos\Notification\DTO\NotificationMarkReadPayloadDTO;
-use Hilos\Notification\Delivery\DTO\NotificationDeliverSignalData;
-use Hilos\Notification\Delivery\DTO\NotificationDeliveryRetrySignalData;
-use Hilos\Notification\NotificationAction;
-use Hilos\Notification\NotificationPreferenceAction;
-use Hilos\Pages\Logs\DTO\LogsFollowStartActionDTO;
-use Hilos\Pages\Logs\DTO\LogsFollowStopActionDTO;
 use Hilos\Pages\Logs\DTO\LogsReadLinesActionDTO;
-use Hilos\Pages\Logs\DTO\LogsTakeoutConfirmActionDTO;
-use Hilos\Pages\Logs\DTO\LogsTakeoutUndoActionDTO;
-use Hilos\ProtectedMode\DTO\ManualMaintenanceEnableSignalData;
-use Hilos\ProtectedMode\DTO\ManualMaintenanceDisableSignalData;
-use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlSignalData;
-use Hilos\ProtectedMode\DTO\ManualMaintenancePassSignalData;
-use Hilos\Push\DTO\PushRemoveActionDTO;
-use Hilos\Push\DTO\PushSubscribeActionDTO;
-use Hilos\Push\DTO\PushUnsubscribeActionDTO;
-use Hilos\Push\PushSubscriptionAction;
-use Hilos\Sms\DTO\SmsSendSignalData;
-use Hilos\Users\DTO\AccountAdminSetSignalData;
-use Hilos\Users\DTO\AccountBlockSetSignalData;
-use Hilos\Users\DTO\AccountDeletionSetSignalData;
-use Hilos\Users\DTO\AccountMergeCancelSignalData;
-use Hilos\Users\DTO\AccountMergeSignalData;
-use Hilos\Users\DTO\AdminRenameSignalData;
-use Hilos\Users\DTO\UserAccountDeletionCancelDoneSignalData;
-use Hilos\Users\DTO\UserAccountDeletionCancelSignalData;
-use Hilos\Users\DTO\UserAddressVerifyDoneSignalData;
-use Hilos\Users\DTO\UserAddressVerifySignalData;
-use Hilos\Users\DTO\UserAdminCommandDoneSignalData;
-use Hilos\Users\DTO\UserAdminCreateSignalData;
-use Hilos\Users\DTO\UserAdminCreateDoneSignalData;
-use Hilos\Users\DTO\UserAdminCommandSignalData;
-use Hilos\Users\DTO\UserAdminWriteDoneSignalData;
-use Hilos\Users\DTO\UserAdminWriteSignalData;
-use Hilos\Users\DTO\UserBlockWriteDoneSignalData;
-use Hilos\Users\DTO\UserBlockWriteSignalData;
-use Hilos\Users\DTO\UserBrowserTrustRenewDoneSignalData;
-use Hilos\Users\DTO\UserBrowserTrustRenewSignalData;
-use Hilos\Users\DTO\UserBrowserTrustRevokeDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorTrustRestrictDoneSignalData;
-use Hilos\Users\DTO\UserBrowserTrustRevokeSignalData;
-use Hilos\Users\DTO\UserEmailChangeDoneSignalData;
-use Hilos\Users\DTO\UserEmailChangeSignalData;
-use Hilos\Users\DTO\UserIdentityUnlinkDoneSignalData;
-use Hilos\Users\DTO\UserIdentityUnlinkSignalData;
-use Hilos\Users\DTO\UserNotificationChannelSetSignalData;
-use Hilos\Users\DTO\UserNotificationReadSignalData;
-use Hilos\Users\DTO\UserNotificationTestCleanupSignalData;
-use Hilos\Users\DTO\UserPasskeyUseDoneSignalData;
-use Hilos\Users\DTO\UserPasskeyUseSignalData;
-use Hilos\Users\DTO\UserPasswordChangeDoneSignalData;
-use Hilos\Users\DTO\UserPasswordChangeSignalData;
-use Hilos\Users\DTO\UserPasswordRehashDoneSignalData;
-use Hilos\Users\DTO\UserPasswordRehashSignalData;
-use Hilos\Users\DTO\UserPasswordResetDoneSignalData;
-use Hilos\Users\DTO\UserPasswordResetSignalData;
-use Hilos\Users\DTO\UserPhotoPutDoneSignalData;
-use Hilos\Users\DTO\UserPhotoPutSignalData;
-use Hilos\Users\DTO\UserPhotoRemoveDoneSignalData;
-use Hilos\Users\DTO\UserPhotoRemoveSignalData;
-use Hilos\Users\DTO\UserPushEndpointGoneSignalData;
-use Hilos\Users\DTO\UserPushReleaseDoneSignalData;
-use Hilos\Users\DTO\UserPushReleaseSignalData;
-use Hilos\Users\DTO\UserPushSubscribeSignalData;
-use Hilos\Users\DTO\UserPushRemoveSignalData;
-use Hilos\Users\DTO\UserPushUnsubscribeSignalData;
-use Hilos\Users\DTO\UserRenameDoneSignalData;
-use Hilos\Users\DTO\UserRenameSignalData;
-use Hilos\Users\DTO\UserSecondFactorCodesIssueDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetRequestDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorCodesIssueSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetRequestSignalData;
-use Hilos\Users\DTO\UserSecondFactorEnrollConfirmDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorEnrollConfirmSignalData;
-use Hilos\Users\DTO\UserSecondFactorEnrollStartDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorEnrollStartSignalData;
-use Hilos\Users\DTO\UserSecondFactorProveDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorProveSignalData;
-use Hilos\Users\DTO\UserSecondFactorRemoveDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorRemoveSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetCancelDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetCancelSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetDueDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetDueSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetRemindDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorResetRemindSignalData;
-use Hilos\Users\DTO\UserSecondFactorTrustRestrictSignalData;
-use Hilos\Users\DTO\UserSecondFactorUnlockDoneSignalData;
-use Hilos\Users\DTO\UserLegalHoldForgetDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorUnlockSignalData;
-use Hilos\Users\DTO\UserLegalHoldForgetSignalData;
-use Hilos\Users\DTO\UserSecondFactorWaitWriteDoneSignalData;
-use Hilos\Users\DTO\UserSecondFactorWaitWriteSignalData;
-use Hilos\Users\DTO\UserSessionsRestateSignalData;
-use Hilos\Users\DTO\UserStepUpCreditDoneSignalData;
-use Hilos\Users\DTO\UserStepUpCreditSignalData;
-use Hilos\Users\DTO\UserStepUpRecordDoneSignalData;
-use Hilos\Users\DTO\UserStepUpRecordSignalData;
-use Hilos\Users\DTO\UserThemePickWriteSignalData;
-use Hilos\Users\DTO\UserThemePickWriteDoneSignalData;
-use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
-use Hilos\Users\DTO\UserLanguageWriteSignalData;
-use Hilos\Users\DTO\UserTimeZoneWriteDoneSignalData;
-use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
-use Hilos\Users\DTO\UserLastBrowserTimeZoneWriteSignalData;
-use Hilos\Users\DTO\UserIdentityProviderNameWriteSignalData;
 use Hilos\HilosException;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
@@ -575,7 +268,6 @@ use Hilos\Tables\I18n\HilosI18nLanguagesTable;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
-use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
@@ -599,6 +291,7 @@ use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
 use Demo\Chat\Pages\Hilos\ProfileDataPage;
 use Demo\Chat\Pages\Hilos\Contacts\ContactsPage;
 use Demo\Chat\Pages\Hilos\PublicContactsPage;
+use Hilos\Tests\Unit\ProjectAgentRoutes;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use ReflectionClass;
@@ -616,10 +309,8 @@ use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Status\StatusAgent;
 use Hilos\Status\StatusSettingsCatalog;
 use Hilos\Contacts\ContactsSettingsCatalog;
-use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
-use Hilos\Contacts\DTO\ContactsBlockDeleteSignalData;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Core\Feature\Definition\ContactsFeature;
 use Hilos\Database\Entity\Item\Contact;
@@ -808,17 +499,6 @@ final class ChatTopologyRegistryTest extends TestCase
     /** Status owns typed guest actions beside the collector response and internal writes. */
     public function testStatusConsumerAndInternalOperationsHaveTypedRoutes(): void
     {
-        self::assertSame([
-            HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION => DaemonClusterPicturePortionSignalData::class,
-            HilosSignalConstants::STATUS_CANCEL_PUBLICATION => StatusCancelPublicationSignalData::class,
-            HilosSignalConstants::STATUS_PUBLISH_NOW => StatusPublishNowSignalData::class,
-            HilosSignalConstants::STATUS_ADD_UPDATE => StatusAddUpdateSignalData::class,
-            HilosSignalConstants::STATUS_REMOVE_SUBSCRIBER => StatusRemoveSubscriberSignalData::class,
-            HilosSignalConstants::STATUS_SCHEDULE_WORK => StatusScheduleWorkSignalData::class,
-            HilosSignalConstants::STATUS_CHANGE_WORK => StatusChangeWorkSignalData::class,
-            HilosSignalConstants::STATUS_CANCEL_WORK => StatusCancelWorkSignalData::class,
-            HilosSignalConstants::STATUS_THROTTLE_VERDICT => ThrottleVerdictSignalData::class,
-        ], StatusAgent::AGENT_SIGNALS);
         self::assertSame(DaemonPictureWatchSignalData::class,
             Hilos::getAgentSignalDtoRoutes()[HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH]);
         self::assertSame(DaemonClusterPicturePortionSignalData::class,
@@ -835,12 +515,6 @@ final class ChatTopologyRegistryTest extends TestCase
             Hilos::getAgentSignalDtoRoutes()[HilosSignalConstants::STATUS_ADD_UPDATE]);
         self::assertArrayNotHasKey(HilosSignalConstants::STATUS_ADD_UPDATE, Hilos::getActionAgentRoutes());
         self::assertNotContains(HilosSignalConstants::STATUS_ADD_UPDATE, StatusAgent::AUTH_ACTIONS);
-        self::assertSame([
-            HilosSignalConstants::STATUS_SUBSCRIBE => StatusSubscribeActionDTO::class,
-            HilosSignalConstants::STATUS_SUBSCRIPTION_CONFIRM => StatusConfirmSubscriptionActionDTO::class,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE_PREVIEW => StatusUnsubscribePreviewActionDTO::class,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE => StatusUnsubscribeActionDTO::class,
-        ], StatusAgent::AGENT_ACTIONS);
         self::assertSame([
             HilosSignalConstants::STATUS_SUBSCRIBE,
             HilosSignalConstants::STATUS_SUBSCRIPTION_CONFIRM,
@@ -1837,6 +1511,53 @@ final class ChatTopologyRegistryTest extends TestCase
         $this->assertFalse($daemon->requiresMonopolisticProcess());
     }
 
+    /** Every registered agent type in declaration order. */
+    public function testAgentRegistryContainsExactlyTheExpectedTypes(): void
+    {
+        self::assertSame([
+            HilosAgentType::HILOS_DATA_EXPORT,
+            AgentType::CHAT,
+            HilosAgentType::HILOS_USER,
+            HilosAgentType::HILOS_USERS_LIBRARY,
+            HilosAgentType::HILOS_SESSIONS_LIBRARY,
+            HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
+            HilosAgentType::HILOS_FILES_LIBRARY,
+            HilosAgentType::HILOS_UPLOADS,
+            HilosAgentType::HILOS_IMAGES,
+            HilosAgentType::HILOS_SETTINGS_LIBRARY,
+            HilosAgentType::HILOS_I18N_LIBRARY,
+            HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
+            HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            HilosAgentType::HILOS_MODERATOR,
+            AgentType::LIBRARY,
+            AgentType::CHAT_CONTEXT_ANALYZER,
+            AgentType::BOT,
+            HilosAgentType::HILOS_INDEX,
+            HilosAgentType::HILOS_SUPERFANS,
+            HilosAgentType::HILOS_ANALYTICS,
+            HilosAgentType::HILOS_CHANGE_LOG,
+            HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+            HilosAgentType::HILOS_LOGS,
+            HilosAgentType::HILOS_DAEMON,
+            HilosAgentType::HILOS_LEGAL,
+            HilosAgentType::HILOS_BACKUP,
+            HilosAgentType::HILOS_OAUTH,
+            HilosAgentType::HILOS_MAIL,
+            HilosAgentType::HILOS_SMS,
+            HilosAgentType::HILOS_PUSH,
+            HilosAgentType::HILOS_LOG_STORE,
+            HilosAgentType::HILOS_ANALYTICS_JOURNAL,
+            HilosAgentType::HILOS_LOG_CARRIER,
+            HilosAgentType::HILOS_LOG_AGGREGATOR,
+            HilosAgentType::HILOS_DAEMON_NODE,
+            HilosAgentType::HILOS_DAEMON_COLLECTOR,
+            HilosAgentType::HILOS_STATUS,
+            HilosAgentType::HILOS_ANALYTICS_WRITER,
+            HilosAgentType::HILOS_AUTH_THROTTLE,
+            HilosAgentType::HILOS_AUTH_CODE,
+        ], array_keys(Hilos::AGENTS));
+    }
+
     public function testAgentRegistryKeysMatchAgentClassConstants(): void
     {
         foreach (Hilos::AGENTS as $agentType => $registryEntry) {
@@ -2456,937 +2177,59 @@ final class ChatTopologyRegistryTest extends TestCase
         ], Hilos::getPageSignalAgentRoutes());
     }
 
-    public function testComputedAgentSignalRoutesMatchChatAgentOwnership(): void
+    /** The project workers' additions and overrides in the four agent route families. */
+    public function testProjectAgentRoutes(): void
     {
-        $this->assertSame([
-            HilosSignalConstants::HILOS_DATA_EXPORT_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_DATA_EXPORT,
-            ChatSignalConstants::CHAT_ACCOUNT_OPERATION_STEP => AgentType::CHAT,
-            ChatSignalConstants::BOT_MESSAGE => AgentType::CHAT,
-            HilosSignalConstants::HILOS_SESSION_STATE => AgentType::CHAT,
-            ChatSignalConstants::ATTACHMENTS_PUBLISHED => AgentType::CHAT,
-            ChatSignalConstants::USER_RENAME_FEED_UNLINKED => AgentType::CHAT,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_HANDOVER => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_PERSONAL_HANDOVER => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_RENAME => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_ADMIN_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_ADMIN_COMMAND => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_BLOCK_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_ADDRESS_VERIFY => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PASSKEY_USE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PASSWORD_RESET => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_IDENTITY_ADD => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PASSWORD_CHANGE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_EMAIL_CHANGE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_IDENTITY_UNLINK => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_PROVE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_CONFIRM => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_REMOVE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_CANCEL => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_WAIT_WRITE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_START => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_CODES_ISSUE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REQUEST => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_DUE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REMIND => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_UNLOCK => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_LEGAL_HOLD_FORGET => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_STEP_UP_RECORD => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_STEP_UP_CREDIT => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_REVOKE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_RENEW => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_TRUST_RESTRICT => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PHOTO_PUT => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PHOTO_REMOVE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_READ => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_TEST_CLEANUP => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_CHANNEL_SET => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PUSH_SUBSCRIBE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PUSH_UNSUBSCRIBE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PUSH_REMOVE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PUSH_ENDPOINT_GONE => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USER_PUSH_RELEASE => HilosAgentType::HILOS_USER,
-            ChatSignalConstants::USER_RENAME_FEED_LINK => HilosAgentType::HILOS_USER,
-            ChatSignalConstants::USER_RENAME_FEED_UNLINK => HilosAgentType::HILOS_USER,
-            HilosSignalConstants::HILOS_USERS_LIBRARY_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_PROFILE_NAME_CONTINUE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_CODE_MINT => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_RELEASE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_THROTTLE_VERDICT => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_THEME_PICK_ADOPT_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_THEME_PICK_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_OAUTH_LOGIN_READY => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_SET => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_ADMIN_RENAME => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_ADMIN_CREATE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_RENAME_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_PASSWORD_REHASH_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_ADDRESS_VERIFY_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_PASSKEY_USE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_PASSWORD_RESET_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_IDENTITY_ADD_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_PASSWORD_CHANGE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_EMAIL_CHANGE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_IDENTITY_UNLINK_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_PROVE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_CONFIRM_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_REMOVE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_CANCEL_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_WAIT_WRITE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_START_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_CODES_ISSUE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REQUEST_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_DUE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REMIND_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_UNLOCK_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_LEGAL_HOLD_FORGET_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_STEP_UP_RECORD_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_PHOTO_PUT_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_PHOTO_REMOVE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_PROFILE_PHOTO_PUBLISHED => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_SESSION_GRANT => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_PROVEN => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_LANDED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_RECOVERY_GRANTED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_PASSWORD_CHANGED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_CANCELED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_MOVED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_RECOVERY_WAIT_MOVED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_SESSION_REBIND => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_MERGE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_MERGE_CANCEL => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_OPERATION_ANSWER => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_ADMIN_SET => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_BLOCK_SET => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_SESSION_TOAST_RAISE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_IMPERSONATE_REQUEST => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SESSIONS_END_REQUEST => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_CODE_SEND_STEP => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_SESSION_CARRYOVER_HANDOVER => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_OAUTH_TRIP_ENDED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AGENTS_GONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_HELD => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_MOVED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_EXPIRED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_MISSED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_SETUP_PROVEN => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_OFF => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_TRUST_DAYS_APPLY => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_DISABLE_APPLY => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_IMPERSONATION_OFF_APPLY => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_OTHER_SESSIONS_END => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_CANCEL => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_BLOCK_CHANGED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_PROFILE_FLOW_STEP => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_PROFILE_NAME_BEGIN => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_PROFILE_NAME_ADVANCE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_TAB_SESSIONS_RESTATE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_ADMIN_WRITE_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_ADMIN_COMMAND_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_ADMIN_CREATE_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_BLOCK_WRITE_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_STEP_UP_CREDIT_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_REVOKE_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_RENEW_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_TRUST_RESTRICT_DONE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_NOTIFICATION_EMIT => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            HilosSignalConstants::HILOS_DELIVERY_RETRY => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            HilosSignalConstants::HILOS_NOTIFICATION_HANDOVER => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_WRITE_DONE => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            HilosSignalConstants::HILOS_USER_PUSH_RELEASE_DONE => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            HilosSignalConstants::HILOS_FILE_BIND => HilosAgentType::HILOS_FILES_LIBRARY,
-            HilosSignalConstants::HILOS_FILE_REMOVE => HilosAgentType::HILOS_FILES_LIBRARY,
-            HilosSignalConstants::HILOS_FILE_PUBLISH => HilosAgentType::HILOS_FILES_LIBRARY,
-            HilosSignalConstants::HILOS_IMAGE_RENDERED => HilosAgentType::HILOS_FILES_LIBRARY,
-            HilosSignalConstants::HILOS_UPLOAD_PUBLISH => HilosAgentType::HILOS_UPLOADS,
-            HilosSignalConstants::HILOS_UPLOAD_HOLD_SETTLE => HilosAgentType::HILOS_UPLOADS,
-            HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK => HilosAgentType::HILOS_UPLOADS,
-            HilosSignalConstants::HILOS_IMAGE_RENDER => HilosAgentType::HILOS_IMAGES,
-            HilosSignalConstants::HILOS_SETTING_WRITE => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            HilosSignalConstants::HILOS_SETTING_RESET => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            HilosSignalConstants::HILOS_SETTING_DELETE => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            HilosSignalConstants::HILOS_SETTING_PRESET_APPLY => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            HilosSignalConstants::HILOS_SETTING_COMMAND_DONE => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            HilosSignalConstants::MODERATION_RULE_ADD => HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
-            HilosSignalConstants::MODERATION_RULE_DELETE => HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
-            HilosSignalConstants::MODERATION_RULE_UPDATE => HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
-            HilosSignalConstants::CONTACTS_BLOCK_ADD => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            HilosSignalConstants::CONTACTS_BLOCK_DELETE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            HilosSignalConstants::CONTACTS_CONTACT_ADD => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            HilosSignalConstants::CONTACTS_CONTACT_DELETE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            ChatSignalConstants::BOT_AGENT_START => AgentType::BOT,
-            ChatSignalConstants::BOT_ANSWER_NOW => AgentType::BOT,
-            HilosSignalConstants::MAINTENANCE_AGENT_ENABLE => HilosAgentType::HILOS_INDEX,
-            HilosSignalConstants::MAINTENANCE_AGENT_DISABLE => HilosAgentType::HILOS_INDEX,
-            HilosSignalConstants::MAINTENANCE_AGENT_PASS => HilosAgentType::HILOS_INDEX,
-            HilosSignalConstants::INTEGRATIONS_ENV_PORTION => HilosAgentType::HILOS_INDEX,
-            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED => HilosAgentType::HILOS_CHANGE_LOG,
-            HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
-            HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
-            HilosSignalConstants::CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
-            HilosSignalConstants::LOGS_CLUSTER_INDEX_PORTION => HilosAgentType::HILOS_LOGS,
-            HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION => HilosAgentType::HILOS_DAEMON,
-            HilosSignalConstants::HILOS_LEGAL_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_LEGAL,
-            HilosSignalConstants::BACKUP_AGENT_CREATE => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::BACKUP_AGENT_DELETE => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::BACKUP_AGENT_SET_KEEP => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::BACKUP_AGENT_RESTORE => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED => AgentType::HILOS_BACKUP,
-            HilosSignalConstants::HILOS_OAUTH_IDENTITY_ADD_DONE => AgentType::HILOS_OAUTH,
-            HilosSignalConstants::HILOS_OAUTH_AGENTS_GONE => AgentType::HILOS_OAUTH,
-            HilosSignalConstants::HILOS_OAUTH_PENDING => AgentType::HILOS_OAUTH,
-            HilosSignalConstants::HILOS_MAIL_ACCOUNT_OPERATION_STEP => AgentType::HILOS_MAIL,
-            HilosSignalConstants::HILOS_MAIL_DELIVER => AgentType::HILOS_MAIL,
-            HilosSignalConstants::HILOS_MAIL_SEND => AgentType::HILOS_MAIL,
-            HilosSignalConstants::HILOS_MAIL_DELIVERY_RETRY => AgentType::HILOS_MAIL,
-            HilosSignalConstants::HILOS_SMS_ACCOUNT_OPERATION_STEP => AgentType::HILOS_SMS,
-            HilosSignalConstants::HILOS_SMS_DELIVER => AgentType::HILOS_SMS,
-            HilosSignalConstants::HILOS_SMS_SEND => AgentType::HILOS_SMS,
-            HilosSignalConstants::HILOS_SMS_DELIVERY_RETRY => AgentType::HILOS_SMS,
-            HilosSignalConstants::HILOS_PUSH_ACCOUNT_OPERATION_STEP => AgentType::HILOS_PUSH,
-            HilosSignalConstants::HILOS_PUSH_DELIVER => AgentType::HILOS_PUSH,
-            HilosSignalConstants::HILOS_PUSH_DELIVERY_RETRY => AgentType::HILOS_PUSH,
-            HilosSignalConstants::LOGS_AGENT_READ_LINES => HilosAgentType::HILOS_LOG_STORE,
-            HilosSignalConstants::LOGS_AGENT_FOLLOW_START => HilosAgentType::HILOS_LOG_STORE,
-            HilosSignalConstants::LOGS_AGENT_FOLLOW_STOP => HilosAgentType::HILOS_LOG_STORE,
-            HilosSignalConstants::LOGS_AGENT_TAKEOUT_CONFIRM => HilosAgentType::HILOS_LOG_STORE,
-            HilosSignalConstants::LOGS_AGENT_TAKEOUT_UNDO => HilosAgentType::HILOS_LOG_STORE,
-            HilosSignalConstants::ANALYTICS_JOURNAL_APPEND => HilosAgentType::HILOS_ANALYTICS_JOURNAL,
-            HilosSignalConstants::ANALYTICS_JOURNAL_READ => HilosAgentType::HILOS_ANALYTICS_JOURNAL,
-            HilosSignalConstants::ANALYTICS_JOURNAL_LOADED => HilosAgentType::HILOS_ANALYTICS_JOURNAL,
-            HilosSignalConstants::LOGS_NODE_INDEX_REPORT => HilosAgentType::HILOS_LOG_AGGREGATOR,
-            HilosSignalConstants::LOGS_INDEX_WATCH => HilosAgentType::HILOS_LOG_AGGREGATOR,
-            HilosSignalConstants::DAEMON_MASTER_PROCESS_ROSTER => HilosAgentType::HILOS_DAEMON_NODE,
-            HilosSignalConstants::DAEMON_MASTER_CRON => HilosAgentType::HILOS_DAEMON_NODE,
-            HilosSignalConstants::DAEMON_MASTER_STANDING => HilosAgentType::HILOS_DAEMON_NODE,
-            HilosSignalConstants::DAEMON_MASTER_HTTP => HilosAgentType::HILOS_DAEMON_NODE,
-            HilosSignalConstants::DAEMON_MASTER_MEASUREMENTS => HilosAgentType::HILOS_DAEMON_NODE,
-            HilosSignalConstants::DAEMON_AGENT_CRON => HilosAgentType::HILOS_DAEMON_NODE,
-            HilosSignalConstants::DAEMON_MASTER_REPORT_NOW => HilosAgentType::HILOS_DAEMON_NODE,
-            HilosSignalConstants::DAEMON_NODE_PICTURE_REPORT => HilosAgentType::HILOS_DAEMON_COLLECTOR,
-            HilosSignalConstants::DAEMON_PICTURE_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
-            HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
-            HilosSignalConstants::INTEGRATIONS_ENV_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
-            HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_CANCEL_PUBLICATION => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_PUBLISH_NOW => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_ADD_UPDATE => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_REMOVE_SUBSCRIBER => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_SCHEDULE_WORK => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_CHANGE_WORK => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_CANCEL_WORK => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_THROTTLE_VERDICT => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::ANALYTICS_JOURNAL_PORTION => HilosAgentType::HILOS_ANALYTICS_WRITER,
-            HilosSignalConstants::ANALYTICS_JOURNAL_READY => HilosAgentType::HILOS_ANALYTICS_WRITER,
-            HilosSignalConstants::HILOS_AUTH_THROTTLE_CHECK => AgentType::HILOS_AUTH_THROTTLE,
-            HilosSignalConstants::HILOS_AUTH_THROTTLE_SUCCEEDED => AgentType::HILOS_AUTH_THROTTLE,
-            HilosSignalConstants::HILOS_AUTH_CODE_SEND => AgentType::HILOS_AUTH_CODE,
-            HilosSignalConstants::HILOS_AUTH_CODE_MINTED => AgentType::HILOS_AUTH_CODE,
-        ], Hilos::getAgentSignalRoutes());
-    }
+        require_once InstalledVersions::getInstallPath('anlide/hilos') . '/framework/tests/Unit/ProjectAgentRoutes.php';
 
-    public function testComputedCommandRoutesMatchChatAgentOwnership(): void
-    {
-        $this->assertSame([
-            ChatCommandConstants::SUBMISSION_TEST_OBSERVE => AgentType::CHAT,
-            ChatCommandConstants::SEND_PAUSE_TEST_END => AgentType::CHAT,
-            CliCommands::LEGAL_TEST_HOLD => HilosAgentType::HILOS_USERS_LIBRARY,
-            CliCommands::VERIFICATION_TEST_SWEEP => HilosAgentType::HILOS_USERS_LIBRARY,
-            CliCommands::VERIFICATION_TEST_END_PAUSE => HilosAgentType::HILOS_USERS_LIBRARY,
-            CliCommands::SECOND_FACTOR_UNLOCK => HilosAgentType::HILOS_USERS_LIBRARY,
-            CliCommands::USER_TEST_CREATE => HilosAgentType::HILOS_USERS_LIBRARY,
-            CliCommands::ADMIN_CREATE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::ADMIN_GRANT => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::ADMIN_REVOKE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::IMPERSONATE_START => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::IMPERSONATE_STOP => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::ACCOUNT_MERGE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::ACCOUNT_TEST_FORCE_PURGE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::SESSION_TEST_BIND => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::I18N_TEST_CONNECTION_COUNTRY => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            CliCommands::NOTIFICATION_TEST_EMIT => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            CliCommands::NOTIFICATION_TEST_INSPECT => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            CliCommands::NOTIFICATION_TEST_CLEANUP => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            CliCommands::SETTINGS_SET => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            CliCommands::SETTINGS_RESET => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            CliCommands::SETTINGS_TEST_WRITE => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            CliCommands::SETTINGS_TEST_SNAPSHOT => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            CliCommands::SETTINGS_TEST_RESTORE => HilosAgentType::HILOS_SETTINGS_LIBRARY,
-            CliCommands::I18N_TEST_LANGUAGE_CREATE => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_COUNTRY_CREATE => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LOCALE_CREATE => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LANGUAGE_CLEAR => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_COUNTRY_CLEAR => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LOCALE_CLEAR => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LANGUAGE_ON => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LANGUAGE_OFF => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LANGUAGE_DELETE => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LOCALE_DELETE => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LOCALE_ON => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_COUNTRY_OFF => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_COUNTRY_ON => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_COUNTRY_SET => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LANGUAGE_NAMES_SEED => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_LANGUAGE_NAMES_CLEAR => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_COUNTRY_NAMES_SEED => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::I18N_TEST_COUNTRY_NAMES_CLEAR => HilosAgentType::HILOS_I18N_LIBRARY,
-            CliCommands::CONTACTS_TEST_BLOCK_CREATE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            CliCommands::CONTACTS_TEST_CONTACT_CREATE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => HilosAgentType::HILOS_CONTACTS_LIBRARY,
-            ModerationCommandConstants::TEST_OBSERVE => HilosAgentType::HILOS_MODERATOR,
-            ChatCommandConstants::BOT_TEST_ANSWER_NOW => AgentType::LIBRARY,
-            ChatCommandConstants::BOT_TEST_EXTRAS_CREATE => AgentType::LIBRARY,
-            ChatCommandConstants::BOT_TEST_EXTRAS_DELETE => AgentType::LIBRARY,
-            CliCommands::COMMAND_TEST_ECHO => AgentType::HILOS_INDEX,
-            CliCommands::OAUTH_PROVIDER_TEST_SNAPSHOT => AgentType::HILOS_INDEX,
-            CliCommands::OAUTH_PROVIDER_TEST_RESTORE => AgentType::HILOS_INDEX,
-            CliCommands::PROTECTED_MODE_TEST_ENTER => AgentType::HILOS_INDEX,
-            CliCommands::PROTECTED_MODE_TEST_LEAVE => AgentType::HILOS_INDEX,
-            CliCommands::PROTECTED_MODE_TEST_OPEN => AgentType::HILOS_INDEX,
-            CliCommands::PROTECTED_MODE_TEST_PASS => AgentType::HILOS_INDEX,
-            CliCommands::PROTECTED_MODE_TEST_CLOSE => AgentType::HILOS_INDEX,
-            CliCommands::MAINTENANCE_ENABLE => AgentType::HILOS_INDEX,
-            CliCommands::MAINTENANCE_DISABLE => AgentType::HILOS_INDEX,
-            CliCommands::MAINTENANCE_PASS => AgentType::HILOS_INDEX,
-            AnalyticsCommandConstants::TEST_BROWSER_SESSION => AgentType::HILOS_ANALYTICS,
-            CliCommands::CHANGE_LOG_TEST_AGE => HilosAgentType::HILOS_CHANGE_LOG,
-            CliCommands::CHANGE_LOG_TEST_BATCHES => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
-            CliCommands::CHANGE_LOG_TEST_FORGET => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
-            CliCommands::BACKUP_TEST_AGE => AgentType::HILOS_BACKUP,
-            BackupConstants::PRUNE_COMMAND => AgentType::HILOS_BACKUP,
-            BackupConstants::SHIP_COMMAND => AgentType::HILOS_BACKUP,
-            BackupConstants::RUN_SCHEDULE_COMMAND => AgentType::HILOS_BACKUP,
-            BackupConstants::RESTORE_REQUEST_COMMAND => AgentType::HILOS_BACKUP,
-            BackupConstants::RESTORE_STATUS_COMMAND => AgentType::HILOS_BACKUP,
-            CliCommands::PROTECTED_MODE_PASS => AgentType::HILOS_BACKUP,
-            CliCommands::PROTECTED_MODE_OPEN => AgentType::HILOS_BACKUP,
-            CliCommands::PROTECTED_MODE_CLOSE => AgentType::HILOS_BACKUP,
-            CliCommands::BACKUP_TEST_FREEZE_ENTER => AgentType::HILOS_BACKUP,
-            CliCommands::BACKUP_TEST_FREEZE_LEAVE => AgentType::HILOS_BACKUP,
-            CliCommands::BACKUP_TEST_FREEZE_OPEN => AgentType::HILOS_BACKUP,
-            CliCommands::LOG_TEST_APPEND => HilosAgentType::HILOS_LOG_STORE,
-            CliCommands::LOGS_TEST_ROTATE => HilosAgentType::HILOS_LOG_STORE,
-            CliCommands::LOGS_TEST_WALK => HilosAgentType::HILOS_LOG_STORE,
-            CliCommands::ANALYTICS_TEST_ROTATE => HilosAgentType::HILOS_ANALYTICS_JOURNAL,
-            CliCommands::STATUS_TEST_HEARTBEAT_STALE => HilosAgentType::HILOS_STATUS,
-            CliCommands::STATUS_TEST_HEARTBEAT_NOW => HilosAgentType::HILOS_STATUS,
-            CliCommands::STATUS_TEST_WORK_START => HilosAgentType::HILOS_STATUS,
-            CliCommands::STATUS_TEST_SILENCE_REMOVE => HilosAgentType::HILOS_STATUS,
-            CliCommands::THROTTLE_TEST_RESET => AgentType::HILOS_AUTH_THROTTLE,
-        ], Hilos::getCommandAgentRoutes());
-        $this->assertSame([
-            ChatCommandConstants::SUBMISSION_TEST_OBSERVE => SubmissionObserveCommandData::class,
-            ChatCommandConstants::SEND_PAUSE_TEST_END => SendPauseEndCommandData::class,
-            CliCommands::CONTACTS_TEST_BLOCK_CREATE => ContactsTestBlockCreateCommandData::class,
-            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => ContactsTestBlockClearCommandData::class,
-            CliCommands::CONTACTS_TEST_CONTACT_CREATE => ContactsTestContactCreateCommandData::class,
-            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => ContactsTestContactClearCommandData::class,
-            ModerationCommandConstants::TEST_OBSERVE => ModerationObserveCommandData::class,
-            ChatCommandConstants::BOT_TEST_ANSWER_NOW => BotAnswerNowCommandData::class,
-            ChatCommandConstants::BOT_TEST_EXTRAS_CREATE => BotExtrasCreateCommandData::class,
-            ChatCommandConstants::BOT_TEST_EXTRAS_DELETE => BotExtrasDeleteCommandData::class,
-            CliCommands::CHANGE_LOG_TEST_AGE => ChangeLogAgeCommandData::class,
-            CliCommands::CHANGE_LOG_TEST_FORGET => ChangeLogForgetCommandData::class,
-        ], Hilos::getCommandDtoRoutes());
-    }
-
-    /**
-     * The HTTP addresses agents answer, beside the commands: the files library declares its
-     * download address on the abstract class, so it is here because chat declares FILES, and a
-     * second address an agent starts to answer has to land here too (HIL-138).
-     */
-    public function testComputedHttpRoutesMatchChatAgentOwnership(): void
-    {
-        $this->assertSame([
-            HttpConstants::METHOD_GET => [
-                DataExportHttp::DOWNLOAD_PATH => HilosAgentType::HILOS_DATA_EXPORT,
-                HilosFiles::DOWNLOAD_PATH => HilosAgentType::HILOS_FILES_LIBRARY,
-                LegalAcceptancesExportHttp::DOWNLOAD_PATH => HilosAgentType::HILOS_LEGAL,
+        ProjectAgentRoutes::assertMatches(Hilos::class, 'Demo\\Chat\\', [
+            'signals' => [
+                ChatSignalConstants::CHAT_ACCOUNT_OPERATION_STEP => [AgentType::CHAT, AccountOperationAskSignalData::class],
+                ChatSignalConstants::BOT_MESSAGE => [AgentType::CHAT, BotMessageSignalData::class],
+                HilosSignalConstants::HILOS_SESSION_STATE => [AgentType::CHAT, SessionStateSignalData::class],
+                ChatSignalConstants::ATTACHMENTS_PUBLISHED => [AgentType::CHAT, FilesPublishedSignalData::class],
+                ChatSignalConstants::USER_RENAME_FEED_UNLINKED => [AgentType::CHAT, UserRenameFeedUnlinkedSignalData::class],
+                ChatSignalConstants::USER_RENAME_FEED_LINK => [
+                    HilosAgentType::HILOS_USER,
+                    UserRenameFeedLinkSignalData::class,
+                    UserRenameFeedLinkSignalData::userId,
+                ],
+                ChatSignalConstants::USER_RENAME_FEED_UNLINK => [
+                    HilosAgentType::HILOS_USER,
+                    UserRenameFeedUnlinkSignalData::class,
+                    UserRenameFeedUnlinkSignalData::userId,
+                ],
+                ChatSignalConstants::BOT_AGENT_START => [AgentType::BOT, BotAgentSignalData::class, 'botId'],
+                ChatSignalConstants::BOT_ANSWER_NOW => [AgentType::BOT, BotAgentSignalData::class, 'botId'],
             ],
-        ], Hilos::getHttpAgentRoutes());
+            'actions' => [],
+            'commands' => [
+                ChatCommandConstants::SUBMISSION_TEST_OBSERVE => [AgentType::CHAT, SubmissionObserveCommandData::class],
+                ChatCommandConstants::SEND_PAUSE_TEST_END => [AgentType::CHAT, SendPauseEndCommandData::class],
+                ChatCommandConstants::BOT_TEST_ANSWER_NOW => [AgentType::LIBRARY, BotAnswerNowCommandData::class],
+                ChatCommandConstants::BOT_TEST_EXTRAS_CREATE => [AgentType::LIBRARY, BotExtrasCreateCommandData::class],
+                ChatCommandConstants::BOT_TEST_EXTRAS_DELETE => [AgentType::LIBRARY, BotExtrasDeleteCommandData::class],
+            ],
+            'http' => [],
+        ]);
     }
 
-    public function testComputedAgentSignalIndexFieldsMatchBotAgentDeclaration(): void
+    /** Downloads use the framework routes mounted by the export, files and legal agents. */
+    public function testFrameworkDownloadHttpRoutes(): void
     {
-        $this->assertSame([
-            HilosSignalConstants::HILOS_USER_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::ownerIndex,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_HANDOVER => AccountMergeHandoverSignalData::ownerIndex,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_PERSONAL_HANDOVER => AccountMergePersonalHandoverSignalData::ownerIndex,
-            HilosSignalConstants::HILOS_USER_RENAME => 'userId',
-            HilosSignalConstants::HILOS_USER_ADMIN_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_ADMIN_COMMAND => 'userId',
-            HilosSignalConstants::HILOS_USER_BLOCK_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => 'userId',
-            HilosSignalConstants::HILOS_USER_ADDRESS_VERIFY => 'userId',
-            HilosSignalConstants::HILOS_USER_PASSKEY_USE => 'userId',
-            HilosSignalConstants::HILOS_USER_PASSWORD_RESET => 'userId',
-            HilosSignalConstants::HILOS_USER_IDENTITY_ADD => 'userId',
-            HilosSignalConstants::HILOS_USER_PASSWORD_CHANGE => 'userId',
-            HilosSignalConstants::HILOS_USER_EMAIL_CHANGE => 'userId',
-            HilosSignalConstants::HILOS_USER_IDENTITY_UNLINK => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_PROVE => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_CONFIRM => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_REMOVE => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_CANCEL => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_WAIT_WRITE => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_START => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_CODES_ISSUE => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REQUEST => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_DUE => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REMIND => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_UNLOCK => 'userId',
-            HilosSignalConstants::HILOS_USER_LEGAL_HOLD_FORGET => 'userId',
-            HilosSignalConstants::HILOS_USER_STEP_UP_RECORD => 'userId',
-            HilosSignalConstants::HILOS_USER_STEP_UP_CREDIT => 'userId',
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_REVOKE => 'userId',
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_RENEW => 'userId',
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_TRUST_RESTRICT => 'userId',
-            HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL => 'userId',
-            HilosSignalConstants::HILOS_USER_PHOTO_PUT => 'userId',
-            HilosSignalConstants::HILOS_USER_PHOTO_REMOVE => 'userId',
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_READ => 'userId',
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_TEST_CLEANUP => 'userId',
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_CHANNEL_SET => 'userId',
-            HilosSignalConstants::HILOS_USER_PUSH_SUBSCRIBE => 'userId',
-            HilosSignalConstants::HILOS_USER_PUSH_UNSUBSCRIBE => 'userId',
-            HilosSignalConstants::HILOS_USER_PUSH_REMOVE => 'userId',
-            HilosSignalConstants::HILOS_USER_PUSH_ENDPOINT_GONE => 'userId',
-            HilosSignalConstants::HILOS_USER_PUSH_RELEASE => 'userId',
-            ChatSignalConstants::USER_RENAME_FEED_LINK => 'userId',
-            ChatSignalConstants::USER_RENAME_FEED_UNLINK => 'userId',
-            ChatSignalConstants::BOT_AGENT_START => 'botId',
-            ChatSignalConstants::BOT_ANSWER_NOW => 'botId',
-            HilosSignalConstants::HILOS_MAIL_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::ownerIndex,
-            HilosSignalConstants::HILOS_MAIL_DELIVER => NotificationDeliverSignalData::shardKey,
-            HilosSignalConstants::HILOS_MAIL_SEND => MailSendSignalData::shardKey,
-            HilosSignalConstants::HILOS_MAIL_DELIVERY_RETRY => NotificationDeliveryRetrySignalData::shardKey,
-            HilosSignalConstants::HILOS_SMS_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::ownerIndex,
-            HilosSignalConstants::HILOS_SMS_DELIVER => NotificationDeliverSignalData::shardKey,
-            HilosSignalConstants::HILOS_SMS_SEND => SmsSendSignalData::shardKey,
-            HilosSignalConstants::HILOS_SMS_DELIVERY_RETRY => NotificationDeliveryRetrySignalData::shardKey,
-            HilosSignalConstants::HILOS_PUSH_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::ownerIndex,
-            HilosSignalConstants::HILOS_PUSH_DELIVER => NotificationDeliverSignalData::shardKey,
-            HilosSignalConstants::HILOS_PUSH_DELIVERY_RETRY => NotificationDeliveryRetrySignalData::shardKey,
-        ], Hilos::getAgentSignalIndexFields());
+        $getRoutes = Hilos::getHttpAgentRoutes()[HttpConstants::METHOD_GET];
+        self::assertSame(HilosAgentType::HILOS_DATA_EXPORT, $getRoutes[DataExportHttp::DOWNLOAD_PATH]);
+        self::assertSame(HilosAgentType::HILOS_FILES_LIBRARY, $getRoutes[HilosFiles::DOWNLOAD_PATH]);
+        self::assertSame(HilosAgentType::HILOS_LEGAL, $getRoutes[LegalAcceptancesExportHttp::DOWNLOAD_PATH]);
     }
 
-    public function testComputedAgentSignalNodeFieldsMatchLogStoreDeclaration(): void
+    /** Reading a log and loading a journal address the node that holds their files. */
+    public function testFrameworkFileReadersUseNodeAddressing(): void
     {
-        $this->assertSame([
-            HilosSignalConstants::LOGS_AGENT_READ_LINES => LogsReadLinesActionDTO::nodeId,
-            HilosSignalConstants::LOGS_AGENT_FOLLOW_START => LogsFollowStartActionDTO::nodeId,
-            HilosSignalConstants::LOGS_AGENT_FOLLOW_STOP => LogsFollowStopActionDTO::nodeId,
-            HilosSignalConstants::LOGS_AGENT_TAKEOUT_CONFIRM => LogsTakeoutConfirmActionDTO::nodeId,
-            HilosSignalConstants::LOGS_AGENT_TAKEOUT_UNDO => LogsTakeoutUndoActionDTO::nodeId,
-            HilosSignalConstants::ANALYTICS_JOURNAL_READ => AnalyticsJournalReadSignalData::nodeId,
-            HilosSignalConstants::ANALYTICS_JOURNAL_LOADED => AnalyticsJournalLoadedSignalData::nodeId,
-        ], Hilos::getAgentSignalNodeFields());
-    }
-
-    public function testAgentSignalDtoRoutesCoverDeclaredAgentSignals(): void
-    {
-        $declaredRoutes = [];
-        foreach (Hilos::AGENTS as $agentType => $registryEntry) {
-            $agentClass = AgentRegistry::workerClass($registryEntry);
-            $this->assertNotNull($agentClass);
-            foreach ($agentClass::AGENT_SIGNALS as $key => $value) {
-                if (is_string($key) && $key !== '' && is_string($value) && $value !== '') {
-                    $declaredRoutes[$key] = $value;
-                    continue;
-                }
-
-                if (!is_string($key) || $key === '' || !is_array($value)) {
-                    continue;
-                }
-
-                $dtoClass = $value[AgentSignalConfigKey::DTO] ?? null;
-                if (is_string($dtoClass) && $dtoClass !== '') {
-                    $declaredRoutes[$key] = $dtoClass;
-                }
-            }
-        }
-
-        $this->assertSame([
-            HilosSignalConstants::HILOS_DATA_EXPORT_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            ChatSignalConstants::CHAT_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            ChatSignalConstants::BOT_MESSAGE => BotMessageSignalData::class,
-            HilosSignalConstants::HILOS_SESSION_STATE => SessionStateSignalData::class,
-            ChatSignalConstants::ATTACHMENTS_PUBLISHED => FilesPublishedSignalData::class,
-            ChatSignalConstants::USER_RENAME_FEED_UNLINKED => UserRenameFeedUnlinkedSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_HANDOVER => AccountMergeHandoverSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_PERSONAL_HANDOVER => AccountMergePersonalHandoverSignalData::class,
-            HilosSignalConstants::HILOS_USER_RENAME => UserRenameSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_WRITE => UserAdminWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_COMMAND => UserAdminCommandSignalData::class,
-            HilosSignalConstants::HILOS_USER_BLOCK_WRITE => UserBlockWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => UserThemePickWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => UserTimeZoneWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => UserLanguageWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => UserLastBrowserTimeZoneWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => UserIdentityProviderNameWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => UserPasswordRehashSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADDRESS_VERIFY => UserAddressVerifySignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSKEY_USE => UserPasskeyUseSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_RESET => UserPasswordResetSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_ADD => UserIdentityAddSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_CHANGE => UserPasswordChangeSignalData::class,
-            HilosSignalConstants::HILOS_USER_EMAIL_CHANGE => UserEmailChangeSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_UNLINK => UserIdentityUnlinkSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_PROVE => UserSecondFactorProveSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_CONFIRM => UserSecondFactorEnrollConfirmSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_REMOVE => UserSecondFactorRemoveSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_CANCEL => UserSecondFactorResetCancelSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_WAIT_WRITE => UserSecondFactorWaitWriteSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_START => UserSecondFactorEnrollStartSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_CODES_ISSUE => UserSecondFactorCodesIssueSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REQUEST => UserSecondFactorResetRequestSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_DUE => UserSecondFactorResetDueSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REMIND => UserSecondFactorResetRemindSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_UNLOCK => UserSecondFactorUnlockSignalData::class,
-            HilosSignalConstants::HILOS_USER_LEGAL_HOLD_FORGET => UserLegalHoldForgetSignalData::class,
-            HilosSignalConstants::HILOS_USER_STEP_UP_RECORD => UserStepUpRecordSignalData::class,
-            HilosSignalConstants::HILOS_USER_STEP_UP_CREDIT => UserStepUpCreditSignalData::class,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_REVOKE => UserBrowserTrustRevokeSignalData::class,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_RENEW => UserBrowserTrustRenewSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_TRUST_RESTRICT => UserSecondFactorTrustRestrictSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL => UserAccountDeletionCancelSignalData::class,
-            HilosSignalConstants::HILOS_USER_PHOTO_PUT => UserPhotoPutSignalData::class,
-            HilosSignalConstants::HILOS_USER_PHOTO_REMOVE => UserPhotoRemoveSignalData::class,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_READ => UserNotificationReadSignalData::class,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_TEST_CLEANUP => UserNotificationTestCleanupSignalData::class,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_CHANNEL_SET => UserNotificationChannelSetSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_SUBSCRIBE => UserPushSubscribeSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_UNSUBSCRIBE => UserPushUnsubscribeSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_REMOVE => UserPushRemoveSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_ENDPOINT_GONE => UserPushEndpointGoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_RELEASE => UserPushReleaseSignalData::class,
-            ChatSignalConstants::USER_RENAME_FEED_LINK => UserRenameFeedLinkSignalData::class,
-            ChatSignalConstants::USER_RENAME_FEED_UNLINK => UserRenameFeedUnlinkSignalData::class,
-            HilosSignalConstants::HILOS_USERS_LIBRARY_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            HilosSignalConstants::HILOS_PROFILE_NAME_CONTINUE => ProfileNameContinueSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_CODE_MINT => AuthCodeMintSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_RELEASE => AuthRegistrationHoldReleaseSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_THROTTLE_VERDICT => ThrottleVerdictSignalData::class,
-            HilosSignalConstants::HILOS_USER_THEME_PICK_ADOPT_DONE => UserThemePickWriteDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_THEME_PICK_DONE => UserThemePickWriteDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE_DONE => UserTimeZoneWriteDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE => UserLanguageWriteDoneSignalData::class,
-            HilosSignalConstants::HILOS_OAUTH_LOGIN_READY => OAuthLoginReadySignalData::class,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_SET => AccountDeletionSetSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_RENAME => AdminRenameSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_CREATE => UserAdminCreateSignalData::class,
-            HilosSignalConstants::HILOS_USER_RENAME_DONE => UserRenameDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_REHASH_DONE => UserPasswordRehashDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADDRESS_VERIFY_DONE => UserAddressVerifyDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSKEY_USE_DONE => UserPasskeyUseDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_RESET_DONE => UserPasswordResetDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_ADD_DONE => UserIdentityAddDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PASSWORD_CHANGE_DONE => UserPasswordChangeDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_EMAIL_CHANGE_DONE => UserEmailChangeDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_IDENTITY_UNLINK_DONE => UserIdentityUnlinkDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_PROVE_DONE => UserSecondFactorProveDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_CONFIRM_DONE => UserSecondFactorEnrollConfirmDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_REMOVE_DONE => UserSecondFactorRemoveDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_CANCEL_DONE => UserSecondFactorResetCancelDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_WAIT_WRITE_DONE => UserSecondFactorWaitWriteDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_ENROLL_START_DONE => UserSecondFactorEnrollStartDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_CODES_ISSUE_DONE => UserSecondFactorCodesIssueDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REQUEST_DONE => UserSecondFactorResetRequestDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_DUE_DONE => UserSecondFactorResetDueDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_RESET_REMIND_DONE => UserSecondFactorResetRemindDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_UNLOCK_DONE => UserSecondFactorUnlockDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_LEGAL_HOLD_FORGET_DONE => UserLegalHoldForgetDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_STEP_UP_RECORD_DONE => UserStepUpRecordDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_ACCOUNT_DELETION_CANCEL_DONE => UserAccountDeletionCancelDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PHOTO_PUT_DONE => UserPhotoPutDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_PHOTO_REMOVE_DONE => UserPhotoRemoveDoneSignalData::class,
-            HilosSignalConstants::HILOS_PROFILE_PHOTO_PUBLISHED => FilesPublishedSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_SESSION_GRANT => AuthSessionGrantSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_PROVEN => AuthRegistrationProvenSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_LANDED => AuthRegistrationLandedSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_RECOVERY_GRANTED => AuthRecoveryGrantedSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_PASSWORD_CHANGED => AuthPasswordChangedSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_CANCELED => AuthRegistrationCanceledSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_MOVED => AuthRegistrationWaitMovedSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_RECOVERY_WAIT_MOVED => AuthRecoveryWaitMovedSignalData::class,
-            HilosSignalConstants::HILOS_SESSION_REBIND => SessionRebindSignalData::class,
-            HilosSignalConstants::HILOS_ACCOUNT_MERGE => AccountMergeSignalData::class,
-            HilosSignalConstants::HILOS_ACCOUNT_MERGE_CANCEL => AccountMergeCancelSignalData::class,
-            HilosSignalConstants::HILOS_ACCOUNT_OPERATION_ANSWER => AccountOperationAnswerSignalData::class,
-            HilosSignalConstants::HILOS_ACCOUNT_ADMIN_SET => AccountAdminSetSignalData::class,
-            HilosSignalConstants::HILOS_ACCOUNT_BLOCK_SET => AccountBlockSetSignalData::class,
-            HilosSignalConstants::HILOS_SESSION_TOAST_RAISE => RaiseSessionToastSignalData::class,
-            HilosSignalConstants::HILOS_IMPERSONATE_REQUEST => ImpersonateRequestSignalData::class,
-            HilosSignalConstants::HILOS_USER_SESSIONS_END_REQUEST => UserSessionsEndRequestSignalData::class,
-            HilosSignalConstants::HILOS_CODE_SEND_STEP => CodeSendStepSignalData::class,
-            HilosSignalConstants::HILOS_SESSION_CARRYOVER_HANDOVER => DeferredSessionCarryoverHandoverSignalData::class,
-            HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED => OAuthTripOpenedSignalData::class,
-            HilosSignalConstants::HILOS_OAUTH_TRIP_ENDED => OAuthTripEndedSignalData::class,
-            HilosSignalConstants::HILOS_AGENTS_GONE => AgentsGoneSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_HELD => AuthRegistrationWaitHeldSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_MOVED => AuthRegistrationHoldMovedSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_EXPIRED => AuthRegistrationHoldExpiredSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_MISSED => AuthSecondFactorMissedSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_SETUP_PROVEN => AuthSecondFactorSetupProvenSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_OFF => AuthSecondFactorOffSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_TRUST_DAYS_APPLY => AuthSecondFactorTrustDaysApplySignalData::class,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_DISABLE_APPLY => AuthSecondFactorDisableApplySignalData::class,
-            HilosSignalConstants::HILOS_AUTH_IMPERSONATION_OFF_APPLY => AuthImpersonationOffApplySignalData::class,
-            HilosSignalConstants::HILOS_AUTH_OTHER_SESSIONS_END => AuthOtherSessionsEndSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_CANCEL => AuthSecondFactorCancelSignalData::class,
-            HilosSignalConstants::HILOS_ACCOUNT_BLOCK_CHANGED => AccountBlockChangedSignalData::class,
-            HilosSignalConstants::HILOS_PROFILE_FLOW_STEP => ProfileFlowStepSignalData::class,
-            HilosSignalConstants::HILOS_PROFILE_NAME_BEGIN => ProfileNameBeginSignalData::class,
-            HilosSignalConstants::HILOS_PROFILE_NAME_ADVANCE => ProfileNameAdvanceSignalData::class,
-            HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE => UserSessionsRestateSignalData::class,
-            HilosSignalConstants::HILOS_TAB_SESSIONS_RESTATE => TabSessionsRestateSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_WRITE_DONE => UserAdminWriteDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_COMMAND_DONE => UserAdminCommandDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_ADMIN_CREATE_DONE => UserAdminCreateDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_BLOCK_WRITE_DONE => UserBlockWriteDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_STEP_UP_CREDIT_DONE => UserStepUpCreditDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_REVOKE_DONE => UserBrowserTrustRevokeDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_BROWSER_TRUST_RENEW_DONE => UserBrowserTrustRenewDoneSignalData::class,
-            HilosSignalConstants::HILOS_USER_SECOND_FACTOR_TRUST_RESTRICT_DONE => UserSecondFactorTrustRestrictDoneSignalData::class,
-            HilosSignalConstants::HILOS_NOTIFICATION_EMIT => NotificationEmitSignalData::class,
-            HilosSignalConstants::HILOS_DELIVERY_RETRY => DeliveryRetrySignalData::class,
-            HilosSignalConstants::HILOS_NOTIFICATION_HANDOVER => DeferredNotificationHandoverSignalData::class,
-            HilosSignalConstants::HILOS_USER_NOTIFICATION_WRITE_DONE => HandoverAnswerSignalData::class,
-            HilosSignalConstants::HILOS_USER_PUSH_RELEASE_DONE => UserPushReleaseDoneSignalData::class,
-            HilosSignalConstants::HILOS_FILE_BIND => FileBindSignalData::class,
-            HilosSignalConstants::HILOS_FILE_REMOVE => FileRemoveSignalData::class,
-            HilosSignalConstants::HILOS_FILE_PUBLISH => FilePublishSignalData::class,
-            HilosSignalConstants::HILOS_IMAGE_RENDERED => ImageRenderedSignalData::class,
-            HilosSignalConstants::HILOS_UPLOAD_PUBLISH => UploadPublishSignalData::class,
-            HilosSignalConstants::HILOS_UPLOAD_HOLD_SETTLE => UploadHoldSettleSignalData::class,
-            HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK => UploadOwnerCheckSignalData::class,
-            HilosSignalConstants::HILOS_IMAGE_RENDER => ImageRenderSignalData::class,
-            HilosSignalConstants::HILOS_SETTING_WRITE => SettingWriteSignalData::class,
-            HilosSignalConstants::HILOS_SETTING_RESET => SettingResetSignalData::class,
-            HilosSignalConstants::HILOS_SETTING_DELETE => SettingDeleteSignalData::class,
-            HilosSignalConstants::HILOS_SETTING_PRESET_APPLY => SettingPresetApplySignalData::class,
-            HilosSignalConstants::HILOS_SETTING_COMMAND_DONE => HandoverAnswerSignalData::class,
-            HilosSignalConstants::MODERATION_RULE_ADD => ModerationRuleAddSignalData::class,
-            HilosSignalConstants::MODERATION_RULE_DELETE => ModerationRuleDeleteSignalData::class,
-            HilosSignalConstants::MODERATION_RULE_UPDATE => ModerationRuleUpdateSignalData::class,
-            HilosSignalConstants::CONTACTS_BLOCK_ADD => ContactsBlockAddSignalData::class,
-            HilosSignalConstants::CONTACTS_BLOCK_DELETE => ContactsBlockDeleteSignalData::class,
-            HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
-            HilosSignalConstants::CONTACTS_CONTACT_DELETE => ContactsContactDeleteSignalData::class,
-            ChatSignalConstants::BOT_AGENT_START => BotAgentSignalData::class,
-            ChatSignalConstants::BOT_ANSWER_NOW => BotAgentSignalData::class,
-            HilosSignalConstants::MAINTENANCE_AGENT_ENABLE => ManualMaintenanceEnableSignalData::class,
-            HilosSignalConstants::MAINTENANCE_AGENT_DISABLE => ManualMaintenanceDisableSignalData::class,
-            HilosSignalConstants::MAINTENANCE_AGENT_PASS => ManualMaintenancePassSignalData::class,
-            HilosSignalConstants::INTEGRATIONS_ENV_PORTION => IntegrationsEnvPortionSignalData::class,
-            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED => CustomTriggerFiredSignalData::class,
-            HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => ChangeLogArchiverPrepareBackupSignalData::class,
-            HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => ChangeLogArchiverReturnMonthSignalData::class,
-            HilosSignalConstants::CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH => ChangeLogArchiverSendBackMonthSignalData::class,
-            HilosSignalConstants::LOGS_CLUSTER_INDEX_PORTION => ClusterLogIndexPortionSignalData::class,
-            HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION => DaemonClusterPicturePortionSignalData::class,
-            HilosSignalConstants::HILOS_LEGAL_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            HilosSignalConstants::BACKUP_AGENT_CREATE => BackupCreateSignalData::class,
-            HilosSignalConstants::BACKUP_AGENT_DELETE => BackupDeleteSignalData::class,
-            HilosSignalConstants::BACKUP_AGENT_SET_KEEP => BackupSetKeepSignalData::class,
-            HilosSignalConstants::BACKUP_AGENT_RESTORE => BackupRestoreSignalData::class,
-            HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => MaintenanceRestoreControlSignalData::class,
-            HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => DeferredSessionsCarriedSignalData::class,
-            HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => DeferredNoticesSentSignalData::class,
-            HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED => BackupJournalSnapshotPreparedSignalData::class,
-            HilosSignalConstants::HILOS_OAUTH_IDENTITY_ADD_DONE => UserIdentityAddDoneSignalData::class,
-            HilosSignalConstants::HILOS_OAUTH_AGENTS_GONE => AgentsGoneSignalData::class,
-            HilosSignalConstants::HILOS_OAUTH_PENDING => OAuthPendingLoginSignalData::class,
-            HilosSignalConstants::HILOS_MAIL_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            HilosSignalConstants::HILOS_MAIL_DELIVER => NotificationDeliverSignalData::class,
-            HilosSignalConstants::HILOS_MAIL_SEND => MailSendSignalData::class,
-            HilosSignalConstants::HILOS_MAIL_DELIVERY_RETRY => NotificationDeliveryRetrySignalData::class,
-            HilosSignalConstants::HILOS_SMS_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            HilosSignalConstants::HILOS_SMS_DELIVER => NotificationDeliverSignalData::class,
-            HilosSignalConstants::HILOS_SMS_SEND => SmsSendSignalData::class,
-            HilosSignalConstants::HILOS_SMS_DELIVERY_RETRY => NotificationDeliveryRetrySignalData::class,
-            HilosSignalConstants::HILOS_PUSH_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
-            HilosSignalConstants::HILOS_PUSH_DELIVER => NotificationDeliverSignalData::class,
-            HilosSignalConstants::HILOS_PUSH_DELIVERY_RETRY => NotificationDeliveryRetrySignalData::class,
-            HilosSignalConstants::LOGS_AGENT_READ_LINES => LogsReadLinesSignalData::class,
-            HilosSignalConstants::LOGS_AGENT_FOLLOW_START => LogsFollowStartSignalData::class,
-            HilosSignalConstants::LOGS_AGENT_FOLLOW_STOP => LogsFollowStopSignalData::class,
-            HilosSignalConstants::LOGS_AGENT_TAKEOUT_CONFIRM => LogsTakeoutConfirmSignalData::class,
-            HilosSignalConstants::LOGS_AGENT_TAKEOUT_UNDO => LogsTakeoutUndoSignalData::class,
-            HilosSignalConstants::ANALYTICS_JOURNAL_APPEND => AnalyticsJournalAppendSignalData::class,
-            HilosSignalConstants::ANALYTICS_JOURNAL_READ => AnalyticsJournalReadSignalData::class,
-            HilosSignalConstants::ANALYTICS_JOURNAL_LOADED => AnalyticsJournalLoadedSignalData::class,
-            HilosSignalConstants::LOGS_NODE_INDEX_REPORT => NodeLogIndexSignalData::class,
-            HilosSignalConstants::LOGS_INDEX_WATCH => LogsIndexWatchSignalData::class,
-            HilosSignalConstants::DAEMON_MASTER_PROCESS_ROSTER => DaemonMasterProcessRosterSignalData::class,
-            HilosSignalConstants::DAEMON_MASTER_CRON => DaemonMasterCronSignalData::class,
-            HilosSignalConstants::DAEMON_MASTER_STANDING => DaemonMasterStandingSignalData::class,
-            HilosSignalConstants::DAEMON_MASTER_HTTP => DaemonMasterHttpSignalData::class,
-            HilosSignalConstants::DAEMON_MASTER_MEASUREMENTS => DaemonMasterMeasurementsSignalData::class,
-            HilosSignalConstants::DAEMON_AGENT_CRON => DaemonAgentCronSignalData::class,
-            HilosSignalConstants::DAEMON_MASTER_REPORT_NOW => DaemonMasterReportNowSignalData::class,
-            HilosSignalConstants::DAEMON_NODE_PICTURE_REPORT => DaemonNodePictureSignalData::class,
-            HilosSignalConstants::DAEMON_PICTURE_WATCH => DaemonPictureWatchSignalData::class,
-            HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH => DaemonPictureWatchSignalData::class,
-            HilosSignalConstants::INTEGRATIONS_ENV_WATCH => DaemonPictureWatchSignalData::class,
-            HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION => DaemonClusterPicturePortionSignalData::class,
-            HilosSignalConstants::STATUS_CANCEL_PUBLICATION => StatusCancelPublicationSignalData::class,
-            HilosSignalConstants::STATUS_PUBLISH_NOW => StatusPublishNowSignalData::class,
-            HilosSignalConstants::STATUS_ADD_UPDATE => StatusAddUpdateSignalData::class,
-            HilosSignalConstants::STATUS_REMOVE_SUBSCRIBER => StatusRemoveSubscriberSignalData::class,
-            HilosSignalConstants::STATUS_SCHEDULE_WORK => StatusScheduleWorkSignalData::class,
-            HilosSignalConstants::STATUS_CHANGE_WORK => StatusChangeWorkSignalData::class,
-            HilosSignalConstants::STATUS_CANCEL_WORK => StatusCancelWorkSignalData::class,
-            HilosSignalConstants::STATUS_THROTTLE_VERDICT => ThrottleVerdictSignalData::class,
-            HilosSignalConstants::ANALYTICS_JOURNAL_PORTION => AnalyticsJournalPortionSignalData::class,
-            HilosSignalConstants::ANALYTICS_JOURNAL_READY => AnalyticsJournalReadySignalData::class,
-            HilosSignalConstants::HILOS_AUTH_THROTTLE_CHECK => ThrottleCheckSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_THROTTLE_SUCCEEDED => ThrottleSuccessSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_CODE_SEND => AuthCodeSendSignalData::class,
-            HilosSignalConstants::HILOS_AUTH_CODE_MINTED => AuthCodeMintedSignalData::class,
-        ], $declaredRoutes);
-        $this->assertSame($declaredRoutes, Hilos::getAgentSignalDtoRoutes());
-    }
-
-    public function testComputedAgentActionRoutesMatchChatAgentOwnership(): void
-    {
-        $this->assertSame([
-            HilosSignalConstants::HILOS_DATA_EXPORT_ORDER => HilosAgentType::HILOS_DATA_EXPORT,
-            HilosSignalConstants::HILOS_DETECT_IDENTIFIER => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_THEME_ADOPT => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_THEME_PICK => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_TIME_ZONE_PICK => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LANGUAGE_CHOICE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LEGAL_CONSENT => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LEGAL_RECONSENT => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LEGAL_ACCEPT => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LEGAL_RECONSENT_PREVIEW => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LOGIN => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_REGISTER => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_REQUEST_PASSWORD_RESET => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CONFIRM_PASSWORD_RESET => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_COMPLETE_PASSWORD_RESET => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_REQUEST_REGISTER_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CONFIRM_REGISTER => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_COMPLETE_REGISTRATION => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_COMPLETE_REGISTRATION_PASSWORDLESS => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_COMPLETE_REGISTRATION_PASSKEY => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CANCEL_REGISTRATION => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_REQUEST_PHONE_CODE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CONFIRM_PHONE_CODE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_REQUEST_MAGIC_LINK => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CONFIRM_MAGIC_LINK => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CONFIRM_MAGIC_LINK_CODE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_OAUTH_START => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_OAUTH_CALLBACK => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LINK_OAUTH_AFTER_REAUTH => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_OAUTH_CREATE_ACCOUNT => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_PASSKEY_REGISTER_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_REGISTRATION_PASSKEY_OPTIONS => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_PASSKEY_DISCOVERABLE_LOGIN_OPTIONS => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_PASSKEY_LOGIN_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CONFIRM_SECOND_FACTOR => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_CANCEL_SECOND_FACTOR => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_START => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_FINISH => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_REQUEST => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_CANCEL_LINK => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_ENROLL_START => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_ENROLL_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_REMOVE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_CODES_SHOW => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_CODES_RENEW => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_RESET_WAIT_SET => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_RESET_REQUEST => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_RESET_CANCEL => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_STEP_UP_START => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_STEP_UP_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_SET_PASSWORD => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_UNLINK_IDENTITY => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_ADD_SMS_REQUEST => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_ADD_SMS_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_ADD_PASSWORD_REQUEST => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_ADD_PASSWORD_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_CURRENT_REQUEST => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_CURRENT_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_NEW_REQUEST => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_NEW_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_NAME_SET => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_PHOTO_SET => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_PHOTO_REMOVE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD_OPEN => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_REQUEST => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_CONFIRM => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_OPEN => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_CODE => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_START => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_CANCEL => HilosAgentType::HILOS_USERS_LIBRARY,
-            HilosSignalConstants::HILOS_LOGOUT => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_SESSION_END => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_SESSIONS_END_OTHERS => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_BROWSER_ERASE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_DISMISS_SESSION_ACK => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_DISMISS_ACCOUNT_BLOCKED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_IMPERSONATE_STOP => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_TOAST_DISMISS => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_TOAST_EXPIRED => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_TOAST_READING => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_OAUTH_RESUME => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_PROFILE_FLOW_CANCEL => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
-            NotificationAction::MARK_READ => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            NotificationAction::MARK_ALL_READ => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            NotificationPreferenceAction::CHANNEL_SET => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            PushSubscriptionAction::SUBSCRIBE => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            PushSubscriptionAction::UNSUBSCRIBE => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            PushSubscriptionAction::REMOVE => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
-            HilosSignalConstants::HILOS_UPLOAD_INIT => HilosAgentType::HILOS_UPLOADS,
-            HilosSignalConstants::HILOS_UPLOAD_CANCEL => HilosAgentType::HILOS_UPLOADS,
-            HilosSignalConstants::STATUS_SUBSCRIBE => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_SUBSCRIPTION_CONFIRM => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE_PREVIEW => HilosAgentType::HILOS_STATUS,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE => HilosAgentType::HILOS_STATUS,
-        ], Hilos::getAgentActionRoutes());
-    }
-
-    public function testAgentActionDtoRoutesCoverDeclaredAgentActions(): void
-    {
-        $declaredRoutes = [];
-        foreach (Hilos::AGENTS as $agentType => $registryEntry) {
-            $agentClass = AgentRegistry::workerClass($registryEntry);
-            $this->assertNotNull($agentClass);
-            foreach ($agentClass::AGENT_ACTIONS as $action => $dtoClass) {
-                $declaredRoutes[$action] = $dtoClass;
-            }
-        }
-
-        $this->assertSame([
-            HilosSignalConstants::HILOS_DATA_EXPORT_ORDER => DataExportOrderActionDTO::class,
-            HilosSignalConstants::HILOS_DETECT_IDENTIFIER => DetectIdentifierActionDTO::class,
-            HilosSignalConstants::HILOS_THEME_ADOPT => ThemeAdoptActionDTO::class,
-            HilosSignalConstants::HILOS_THEME_PICK => ThemePickActionDTO::class,
-            HilosSignalConstants::HILOS_TIME_ZONE_PICK => TimeZonePickActionDTO::class,
-            HilosSignalConstants::HILOS_LANGUAGE_CHOICE => LanguageChoiceActionDTO::class,
-            HilosSignalConstants::HILOS_LEGAL_CONSENT => LegalConsentActionDTO::class,
-            HilosSignalConstants::HILOS_LEGAL_RECONSENT => LegalReconsentActionDTO::class,
-            HilosSignalConstants::HILOS_LEGAL_ACCEPT => LegalAcceptActionDTO::class,
-            HilosSignalConstants::HILOS_LEGAL_RECONSENT_PREVIEW => LegalReconsentPreviewActionDTO::class,
-            HilosSignalConstants::HILOS_LOGIN => LoginActionDTO::class,
-            HilosSignalConstants::HILOS_REGISTER => RegisterActionDTO::class,
-            HilosSignalConstants::HILOS_REQUEST_PASSWORD_RESET => RequestPasswordResetActionDTO::class,
-            HilosSignalConstants::HILOS_CONFIRM_PASSWORD_RESET => ConfirmPasswordResetActionDTO::class,
-            HilosSignalConstants::HILOS_COMPLETE_PASSWORD_RESET => CompletePasswordResetActionDTO::class,
-            HilosSignalConstants::HILOS_REQUEST_REGISTER_CONFIRM => RequestRegisterConfirmActionDTO::class,
-            HilosSignalConstants::HILOS_CONFIRM_REGISTER => ConfirmRegisterActionDTO::class,
-            HilosSignalConstants::HILOS_COMPLETE_REGISTRATION => CompleteRegistrationActionDTO::class,
-            HilosSignalConstants::HILOS_COMPLETE_REGISTRATION_PASSWORDLESS =>
-                CompleteRegistrationPasswordlessActionDTO::class,
-            HilosSignalConstants::HILOS_COMPLETE_REGISTRATION_PASSKEY => CompleteRegistrationPasskeyActionDTO::class,
-            HilosSignalConstants::HILOS_CANCEL_REGISTRATION => CancelRegistrationActionDTO::class,
-            HilosSignalConstants::HILOS_REQUEST_PHONE_CODE => RequestPhoneCodeActionDTO::class,
-            HilosSignalConstants::HILOS_CONFIRM_PHONE_CODE => ConfirmPhoneCodeActionDTO::class,
-            HilosSignalConstants::HILOS_REQUEST_MAGIC_LINK => RequestMagicLinkActionDTO::class,
-            HilosSignalConstants::HILOS_CONFIRM_MAGIC_LINK => ConfirmMagicLinkActionDTO::class,
-            HilosSignalConstants::HILOS_CONFIRM_MAGIC_LINK_CODE => ConfirmMagicLinkCodeActionDTO::class,
-            HilosSignalConstants::HILOS_OAUTH_START => OAuthStartActionDTO::class,
-            HilosSignalConstants::HILOS_OAUTH_CALLBACK => OAuthCallbackActionDTO::class,
-            HilosSignalConstants::HILOS_LINK_OAUTH_AFTER_REAUTH => LinkOAuthAfterReauthActionDTO::class,
-            HilosSignalConstants::HILOS_OAUTH_CREATE_ACCOUNT => OAuthCreateAccountActionDTO::class,
-            HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS => PasskeyRegisterOptionsActionDTO::class,
-            HilosSignalConstants::HILOS_PASSKEY_REGISTER_CONFIRM => PasskeyRegisterConfirmActionDTO::class,
-            HilosSignalConstants::HILOS_REGISTRATION_PASSKEY_OPTIONS => RegistrationPasskeyOptionsActionDTO::class,
-            HilosSignalConstants::HILOS_PASSKEY_DISCOVERABLE_LOGIN_OPTIONS => PasskeyDiscoverableLoginOptionsActionDTO::class,
-            HilosSignalConstants::HILOS_PASSKEY_LOGIN_CONFIRM => PasskeyLoginConfirmActionDTO::class,
-            HilosSignalConstants::HILOS_CONFIRM_SECOND_FACTOR => ConfirmSecondFactorActionDTO::class,
-            HilosSignalConstants::HILOS_CANCEL_SECOND_FACTOR => CancelSecondFactorActionDTO::class,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_START => SecondFactorSetupStartActionDTO::class,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_CONFIRM => SecondFactorSetupConfirmActionDTO::class,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_SETUP_FINISH => SecondFactorSetupFinishActionDTO::class,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_REQUEST => SecondFactorResetRequestActionDTO::class,
-            HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_CANCEL_LINK => SecondFactorResetCancelLinkActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_ENROLL_START => ProfileSecondFactorEnrollStartActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_ENROLL_CONFIRM => ProfileSecondFactorEnrollConfirmActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_REMOVE => ProfileSecondFactorRemoveActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_CODES_SHOW => ProfileSecondFactorCodesShowActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_CODES_RENEW => ProfileSecondFactorCodesRenewActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_RESET_WAIT_SET => ProfileSecondFactorResetWaitSetActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_RESET_REQUEST => ProfileSecondFactorResetRequestActionDTO::class,
-            HilosSignalConstants::PROFILE_SECOND_FACTOR_RESET_CANCEL => ProfileSecondFactorResetCancelActionDTO::class,
-            HilosSignalConstants::HILOS_STEP_UP_START => StepUpStartActionDTO::class,
-            HilosSignalConstants::HILOS_STEP_UP_CONFIRM => StepUpConfirmActionDTO::class,
-            HilosSignalConstants::PROFILE_SET_PASSWORD => ProfileSetPasswordActionDTO::class,
-            HilosSignalConstants::PROFILE_UNLINK_IDENTITY => ProfileUnlinkIdentityActionDTO::class,
-            HilosSignalConstants::PROFILE_ADD_SMS_REQUEST => ProfileAddSmsRequestActionDTO::class,
-            HilosSignalConstants::PROFILE_ADD_SMS_CONFIRM => ProfileAddSmsConfirmActionDTO::class,
-            HilosSignalConstants::PROFILE_ADD_PASSWORD_REQUEST => ProfileAddPasswordRequestActionDTO::class,
-            HilosSignalConstants::PROFILE_ADD_PASSWORD_CONFIRM => ProfileAddPasswordConfirmActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_CURRENT_REQUEST => ProfileEmailChangeCurrentRequestActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_CURRENT_CONFIRM => ProfileEmailChangeCurrentConfirmActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_NEW_REQUEST => ProfileEmailChangeNewRequestActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_EMAIL_NEW_CONFIRM => ProfileEmailChangeNewConfirmActionDTO::class,
-            HilosSignalConstants::PROFILE_NAME_SET => ProfileNameSetActionDTO::class,
-            HilosSignalConstants::PROFILE_PHOTO_SET => ProfilePhotoSetActionDTO::class,
-            HilosSignalConstants::PROFILE_PHOTO_REMOVE => ProfilePhotoRemoveActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD_OPEN => ProfileChangePasswordOpenActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_REQUEST => ProfileChangePasswordCodeRequestActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_CONFIRM => ProfileChangePasswordCodeConfirmActionDTO::class,
-            HilosSignalConstants::PROFILE_CHANGE_PASSWORD => ProfileChangePasswordActionDTO::class,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_OPEN => AccountDeletionOpenActionDTO::class,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_CODE => AccountDeletionCodeActionDTO::class,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_START => AccountDeletionStartActionDTO::class,
-            HilosSignalConstants::HILOS_ACCOUNT_DELETION_CANCEL => AccountDeletionCancelActionDTO::class,
-            HilosSignalConstants::HILOS_LOGOUT => LogoutActionDTO::class,
-            HilosSignalConstants::HILOS_SESSION_END => SessionEndActionDTO::class,
-            HilosSignalConstants::HILOS_SESSIONS_END_OTHERS => SessionsEndOthersActionDTO::class,
-            HilosSignalConstants::HILOS_BROWSER_ERASE => BrowserEraseActionDTO::class,
-            HilosSignalConstants::HILOS_DISMISS_SESSION_ACK => DismissSessionAckActionDTO::class,
-            HilosSignalConstants::HILOS_DISMISS_ACCOUNT_BLOCKED => DismissAccountBlockedActionDTO::class,
-            HilosSignalConstants::HILOS_IMPERSONATE_STOP => ImpersonateStopActionDTO::class,
-            HilosSignalConstants::HILOS_TOAST_DISMISS => DismissSessionToastActionDTO::class,
-            HilosSignalConstants::HILOS_TOAST_EXPIRED => SessionToastExpiredActionDTO::class,
-            HilosSignalConstants::HILOS_TOAST_READING => SessionToastReadingActionDTO::class,
-            HilosSignalConstants::HILOS_OAUTH_RESUME => OAuthResumeActionDTO::class,
-            HilosSignalConstants::HILOS_PROFILE_FLOW_CANCEL => ProfileFlowCancelActionDTO::class,
-            HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE => GuestLanguageChoiceActionDTO::class,
-            NotificationAction::MARK_READ => NotificationMarkReadPayloadDTO::class,
-            NotificationAction::MARK_ALL_READ => NotificationMarkAllReadPayloadDTO::class,
-            NotificationPreferenceAction::CHANNEL_SET => NotificationChannelPreferenceActionDTO::class,
-            PushSubscriptionAction::SUBSCRIBE => PushSubscribeActionDTO::class,
-            PushSubscriptionAction::UNSUBSCRIBE => PushUnsubscribeActionDTO::class,
-            PushSubscriptionAction::REMOVE => PushRemoveActionDTO::class,
-            HilosSignalConstants::HILOS_UPLOAD_INIT => UploadInitActionDTO::class,
-            HilosSignalConstants::HILOS_UPLOAD_CANCEL => UploadCancelActionDTO::class,
-            HilosSignalConstants::STATUS_SUBSCRIBE => StatusSubscribeActionDTO::class,
-            HilosSignalConstants::STATUS_SUBSCRIPTION_CONFIRM => StatusConfirmSubscriptionActionDTO::class,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE_PREVIEW => StatusUnsubscribePreviewActionDTO::class,
-            HilosSignalConstants::STATUS_UNSUBSCRIBE => StatusUnsubscribeActionDTO::class,
-        ], $declaredRoutes);
-        $this->assertSame($declaredRoutes, Hilos::getAgentActionDtoRoutes());
+        $nodeFields = Hilos::getAgentSignalNodeFields();
+        self::assertSame(LogsReadLinesActionDTO::nodeId, $nodeFields[HilosSignalConstants::LOGS_AGENT_READ_LINES]);
+        self::assertSame(AnalyticsJournalReadSignalData::nodeId, $nodeFields[HilosSignalConstants::ANALYTICS_JOURNAL_READ]);
+        self::assertSame(AnalyticsJournalLoadedSignalData::nodeId, $nodeFields[HilosSignalConstants::ANALYTICS_JOURNAL_LOADED]);
     }
 
     public function testPageActionRoutesCoverDeclaredPageActions(): void
@@ -3443,26 +2286,6 @@ final class ChatTopologyRegistryTest extends TestCase
         }
 
         $this->assertSame($declaredRoutes, Hilos::getPageSignalRoutes());
-    }
-
-    public function testAgentSignalRoutesCoverDeclaredAgentSignals(): void
-    {
-        $declaredRoutes = [];
-        foreach (Hilos::AGENTS as $agentType => $registryEntry) {
-            $agentClass = AgentRegistry::workerClass($registryEntry);
-            $this->assertNotNull($agentClass);
-            foreach ($agentClass::AGENT_SIGNALS as $key => $value) {
-                if (is_int($key) && is_string($value) && $value !== '') {
-                    $declaredRoutes[$value] = $agentType;
-                } elseif (is_string($key) && $key !== '' && is_string($value) && $value !== '') {
-                    $declaredRoutes[$key] = $agentType;
-                } elseif (is_string($key) && $key !== '' && is_array($value)) {
-                    $declaredRoutes[$key] = $agentType;
-                }
-            }
-        }
-
-        $this->assertSame($declaredRoutes, Hilos::getAgentSignalRoutes());
     }
 
     public function testActionRouteConfigUsesComputedPageActionRoutes(): void

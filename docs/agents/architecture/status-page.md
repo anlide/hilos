@@ -1653,9 +1653,11 @@ only in the commit that lands its behavior, following
 
 Status checks are split across these existing layers:
 
-- The feature contract and page/table binding are guarded by
-  `framework/tests/Unit/StatusFeatureActivationTest.php` and the six demo
-  `*TopologyRegistryTest` files.
+- The framework unit suite checks feature activation in
+  `StatusFeatureActivationTest` and agent route declarations in
+  `FrameworkAgentRouteMapTest`. The demo `*TopologyRegistryTest` files check
+  project activation, agent registration and placement, and page/table wiring
+  where the project mounts Status.
 - Scheduled-work schema, storage, actions, table membership, maintenance import,
   and mail paths are covered by
   `framework/tests/Integration/StatusWorksSchemaIntegrationTest.php`,
