@@ -1,0 +1,52 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_retention_set",
+        "data": {
+          "retentionMonths": 12
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_change_log_retention_set",
+          "requestId": "1",
+          "message": "Rule saved — the transfer runs tonight."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "unsupported-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_retention_set",
+        "data": {
+          "retentionMonths": 7
+        },
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_change_log_retention_set",
+          "requestId": "1",
+          "reason": "Retention must be 0 (forever), 3, 6, 12, 24 or 60 months"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

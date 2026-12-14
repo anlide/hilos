@@ -1,15 +1,20 @@
 import { describe, expect, it, vi } from 'vitest'
 import { type HilosChangeLogOverview } from '../../../src/admin/changeLog/hilosChangeLogOverview.js'
 import {
+  CHANGE_LOG_RETENTION_SET_ACTION,
   createHilosChangeLogRetentionActions,
   createHilosChangeLogRetentionEdit,
 } from '../../../src/admin/changeLog/hilosChangeLogRetentionEdit.js'
 import {
+  ActionError,
   type ActionHandle,
   type ActionLifecycle,
 } from '../../../src/connection/actionLifecycle.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { openChangeLogWireSocket } from './changeLogWireSocket.js'
 
 const OVERVIEW: HilosChangeLogOverview = {
   journalEntries: 12,
@@ -123,5 +128,85 @@ describe('Change Log retention window', () => {
     await edit.save(vi.fn())
     expect(dispatch).not.toHaveBeenCalled()
     edit.dispose()
+  })
+})
+
+it('proves the Change Log retention action on the wire', async () => {
+  function unsupported(client: ReturnType<typeof openChangeLogWireSocket>) {
+    // The edit offers only supported terms. The server also judges requests from other clients.
+    return client.context.actions.dispatch(CHANGE_LOG_RETENTION_SET_ACTION, {
+      retentionMonths: 7,
+    })
+  }
+
+  await readWireContract('action/hilos_change_log_retention_set.json').prove({
+    request: async (wire) => {
+      const client = openChangeLogWireSocket(HilosPages.CHANGE_LOG)
+      const actions = createHilosChangeLogRetentionActions(client.context)
+      const { done } = actions.sendRetentionSet(12)
+      const closed = expect(done).rejects.toBeInstanceOf(ActionError)
+      try {
+        wire.expectSent(client.lastRequest())
+      } finally {
+        client.close()
+        await closed
+      }
+    },
+    saved: async (wire) => {
+      const client = openChangeLogWireSocket(HilosPages.CHANGE_LOG)
+      const overview = createSignal<HilosChangeLogOverview | null>(OVERVIEW)
+      const edit = createHilosChangeLogRetentionEdit(
+        overview,
+        createHilosChangeLogRetentionActions(client.context),
+      )
+      edit.start()
+      const accepted = vi.fn()
+      try {
+        expect(edit.open()).toBe(true)
+        edit.patchForm({ retentionMonths: 12 })
+        const pending = edit.save(async (handle) => {
+          accepted(await handle.done)
+          return true
+        })
+        void pending.catch(() => {})
+        client.receive(wire, 'success')
+        await pending
+        expect(accepted).toHaveBeenCalledExactlyOnceWith({
+          message: 'Rule saved — the transfer runs tonight.',
+          reply: undefined,
+        })
+        expect(edit.opened.get()).toBe(false)
+      } finally {
+        edit.dispose()
+        client.close()
+      }
+    },
+    'unsupported-request': async (wire) => {
+      const client = openChangeLogWireSocket(HilosPages.CHANGE_LOG)
+      const { done } = unsupported(client)
+      const closed = expect(done).rejects.toBeInstanceOf(ActionError)
+      try {
+        wire.expectSent(client.lastRequest())
+      } finally {
+        client.close()
+        await closed
+      }
+    },
+    refused: async (wire) => {
+      const client = openChangeLogWireSocket(HilosPages.CHANGE_LOG)
+      const { done } = unsupported(client)
+      void done.catch(() => {})
+      try {
+        client.receive(wire, 'fail')
+        await expect(done).rejects.toBeInstanceOf(ActionError)
+        await expect(done).rejects.toMatchObject({
+          action: CHANGE_LOG_RETENTION_SET_ACTION,
+          outcome: 'fail',
+          message: 'Retention must be 0 (forever), 3, 6, 12, 24 or 60 months',
+        })
+      } finally {
+        client.close()
+      }
+    },
   })
 })

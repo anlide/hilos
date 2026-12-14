@@ -1,0 +1,328 @@
+{
+  "cases": {
+    "table-columns": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_change_log_table_columns",
+          "payload": {
+            "data": {
+              "changeLogTable": {
+                "name": "hilos_user",
+                "owner": "framework",
+                "journaled": true,
+                "changesLast24h": 0,
+                "lastChangeAt": "2020-01-15T10:00:00.000Z",
+                "columns": [
+                  {
+                    "name": "id",
+                    "sqlType": "int",
+                    "mode": "record_key",
+                    "storage": null,
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "name",
+                    "sqlType": "varchar",
+                    "mode": "personal",
+                    "storage": "fact",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "admin",
+                    "sqlType": "tinyint",
+                    "mode": "value",
+                    "storage": "inline",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "block",
+                    "sqlType": "tinyint",
+                    "mode": "value",
+                    "storage": "inline",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "last_activity",
+                    "sqlType": "bigint",
+                    "mode": "noise",
+                    "storage": "ignored",
+                    "noiseReason": "Changes on every user request"
+                  },
+                  {
+                    "name": "theme_pick",
+                    "sqlType": "enum",
+                    "mode": "value",
+                    "storage": "inline",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "theme_pick_initialized",
+                    "sqlType": "tinyint",
+                    "mode": "value",
+                    "storage": "inline",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "time_zone",
+                    "sqlType": "varchar",
+                    "mode": "personal",
+                    "storage": "fact",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "last_browser_time_zone",
+                    "sqlType": "varchar",
+                    "mode": "personal",
+                    "storage": "fact",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "language_id",
+                    "sqlType": "int",
+                    "mode": "personal",
+                    "storage": "fact",
+                    "noiseReason": null
+                  },
+                  {
+                    "name": "locale_id",
+                    "sqlType": "int",
+                    "mode": "personal",
+                    "storage": "fact",
+                    "noiseReason": null
+                  }
+                ],
+                "triggers": [
+                  {
+                    "name": "hilos_cl_hilos_user_after_insert",
+                    "owner": "service",
+                    "timing": "AFTER",
+                    "event": "INSERT",
+                    "table": "hilos_user",
+                    "writesTo": [],
+                    "validFromMigration": 1
+                  },
+                  {
+                    "name": "hilos_cl_hilos_user_after_update",
+                    "owner": "service",
+                    "timing": "AFTER",
+                    "event": "UPDATE",
+                    "table": "hilos_user",
+                    "writesTo": [],
+                    "validFromMigration": 1
+                  },
+                  {
+                    "name": "hilos_cl_hilos_user_after_delete",
+                    "owner": "service",
+                    "timing": "AFTER",
+                    "event": "DELETE",
+                    "table": "hilos_user",
+                    "writesTo": [],
+                    "validFromMigration": 1
+                  }
+                ]
+              },
+              "pageLabel": "Columns",
+              "pageLead": "How each column enters the journal.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_change_log",
+                  "label": "Change Log"
+                },
+                {
+                  "page": "hilos_change_log_tables",
+                  "label": "Tracked tables"
+                },
+                {
+                  "page": "hilos_change_log_table",
+                  "label": "Tracked table"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_change_log_table",
+                "label": "Tracked table",
+                "lead": "One table: its journal label, columns and triggers."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_change_log_table",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_change_log_table_columns",
+                  "label": "Columns"
+                },
+                {
+                  "page": "hilos_change_log_table_triggers",
+                  "label": "Triggers"
+                },
+                {
+                  "page": "hilos_change_log_table_history",
+                  "label": "History"
+                }
+              ]
+            },
+            "windows": {
+              "hilosChangeLogTableColumns": {
+                "rows": [
+                  {
+                    "rowKey": "id",
+                    "slots": {
+                      "column": {
+                        "name": "id",
+                        "sqlType": "int",
+                        "mode": "record_key",
+                        "storage": null,
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "name",
+                    "slots": {
+                      "column": {
+                        "name": "name",
+                        "sqlType": "varchar",
+                        "mode": "personal",
+                        "storage": "fact",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "admin",
+                    "slots": {
+                      "column": {
+                        "name": "admin",
+                        "sqlType": "tinyint",
+                        "mode": "value",
+                        "storage": "inline",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "block",
+                    "slots": {
+                      "column": {
+                        "name": "block",
+                        "sqlType": "tinyint",
+                        "mode": "value",
+                        "storage": "inline",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "last_activity",
+                    "slots": {
+                      "column": {
+                        "name": "last_activity",
+                        "sqlType": "bigint",
+                        "mode": "noise",
+                        "storage": "ignored",
+                        "noiseReason": "Changes on every user request"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "theme_pick",
+                    "slots": {
+                      "column": {
+                        "name": "theme_pick",
+                        "sqlType": "enum",
+                        "mode": "value",
+                        "storage": "inline",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "theme_pick_initialized",
+                    "slots": {
+                      "column": {
+                        "name": "theme_pick_initialized",
+                        "sqlType": "tinyint",
+                        "mode": "value",
+                        "storage": "inline",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "time_zone",
+                    "slots": {
+                      "column": {
+                        "name": "time_zone",
+                        "sqlType": "varchar",
+                        "mode": "personal",
+                        "storage": "fact",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "last_browser_time_zone",
+                    "slots": {
+                      "column": {
+                        "name": "last_browser_time_zone",
+                        "sqlType": "varchar",
+                        "mode": "personal",
+                        "storage": "fact",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "language_id",
+                    "slots": {
+                      "column": {
+                        "name": "language_id",
+                        "sqlType": "int",
+                        "mode": "personal",
+                        "storage": "fact",
+                        "noiseReason": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "locale_id",
+                    "slots": {
+                      "column": {
+                        "name": "locale_id",
+                        "sqlType": "int",
+                        "mode": "personal",
+                        "storage": "fact",
+                        "noiseReason": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {
+                  "table": "hilos_user"
+                },
+                "limit": 25,
+                "totalCount": 11,
+                "totalExact": true,
+                "firstAnchor": {
+                  "name": "id"
+                },
+                "lastAnchor": {
+                  "name": "locale_id"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

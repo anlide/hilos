@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_batch_send_back",
+        "data": {
+          "month": "2025-08"
+        },
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_change_log_batch_send_back",
+          "requestId": "1",
+          "message": "Month 2025-08 stays in the database while the journal is kept forever"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_change_log_batch_send_back",
+          "requestId": "1",
+          "reason": "Month 2025-08 has already been sent back"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

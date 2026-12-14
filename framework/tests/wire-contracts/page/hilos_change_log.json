@@ -1,0 +1,101 @@
+{
+  "cases": {
+    "journal-overview": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_change_log",
+          "payload": {
+            "data": {
+              "changeLogOverview": {
+                "journalEntries": 1,
+                "journalBytes": 294912,
+                "oldestAt": "2020-01-15T10:00:00.000Z",
+                "journaledTables": [
+                  "hilos_setting",
+                  "hilos_user"
+                ],
+                "liveTables": 6,
+                "archive": {
+                  "batchCount": 2,
+                  "databaseBytes": 828375040,
+                  "fileBytes": 120586240,
+                  "oldestMonth": "2025-08"
+                },
+                "retentionMonths": 0,
+                "retentionPreview": [
+                  {
+                    "months": 3,
+                    "batches": 1,
+                    "newestMonth": "2020-01"
+                  },
+                  {
+                    "months": 6,
+                    "batches": 1,
+                    "newestMonth": "2020-01"
+                  },
+                  {
+                    "months": 12,
+                    "batches": 1,
+                    "newestMonth": "2020-01"
+                  },
+                  {
+                    "months": 24,
+                    "batches": 1,
+                    "newestMonth": "2020-01"
+                  },
+                  {
+                    "months": 60,
+                    "batches": 1,
+                    "newestMonth": "2020-01"
+                  }
+                ]
+              },
+              "pageLabel": "Change Log",
+              "pageLead": "Who changed what in the tracked tables, and through which action.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_change_log",
+                  "label": "Change Log"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_change_log",
+                "label": "Change Log",
+                "lead": "Who changed what in the tracked tables, and through which action."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_change_log",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_change_log_feed",
+                  "label": "Feed"
+                },
+                {
+                  "page": "hilos_change_log_tables",
+                  "label": "Tracked tables"
+                },
+                {
+                  "page": "hilos_change_log_noisy",
+                  "label": "Noisy columns"
+                },
+                {
+                  "page": "hilos_change_log_archive",
+                  "label": "Archive"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

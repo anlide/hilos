@@ -1,0 +1,191 @@
+{
+  "cases": {
+    "live-tables": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_change_log_tables",
+          "payload": {
+            "data": {
+              "pageLabel": "Tracked tables",
+              "pageLead": "Database tables, their journal label and column rules.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_change_log",
+                  "label": "Change Log"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_change_log",
+                "label": "Change Log",
+                "lead": "Who changed what in the tracked tables, and through which action."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_change_log",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_change_log_feed",
+                  "label": "Feed"
+                },
+                {
+                  "page": "hilos_change_log_tables",
+                  "label": "Tracked tables"
+                },
+                {
+                  "page": "hilos_change_log_noisy",
+                  "label": "Noisy columns"
+                },
+                {
+                  "page": "hilos_change_log_archive",
+                  "label": "Archive"
+                }
+              ]
+            },
+            "windows": {
+              "hilosChangeLogTables": {
+                "rows": [
+                  {
+                    "rowKey": "hilos_setting",
+                    "slots": {
+                      "table": {
+                        "name": "hilos_setting",
+                        "owner": "framework",
+                        "journaled": true,
+                        "columns": {
+                          "value": 2,
+                          "personal": 1,
+                          "binary": 0,
+                          "secret": 0,
+                          "noise": 0,
+                          "trig": 0
+                        },
+                        "changesLast24h": 0,
+                        "lastChangeAt": null,
+                        "customTriggersOn": 0,
+                        "customTriggersInto": 0,
+                        "changesSort": 0,
+                        "lastChangeSort": ""
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "hilos_user",
+                    "slots": {
+                      "table": {
+                        "name": "hilos_user",
+                        "owner": "framework",
+                        "journaled": true,
+                        "columns": {
+                          "value": 4,
+                          "personal": 5,
+                          "binary": 0,
+                          "secret": 0,
+                          "noise": 1,
+                          "trig": 0
+                        },
+                        "changesLast24h": 0,
+                        "lastChangeAt": "2020-01-15T10:00:00.000Z",
+                        "customTriggersOn": 0,
+                        "customTriggersInto": 0,
+                        "changesSort": 0,
+                        "lastChangeSort": "2020-01-15T10:00:00.000Z"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "hilos_account_deletion",
+                    "slots": {
+                      "table": {
+                        "name": "hilos_account_deletion",
+                        "owner": "framework",
+                        "journaled": false,
+                        "columns": null,
+                        "changesLast24h": null,
+                        "lastChangeAt": null,
+                        "customTriggersOn": 0,
+                        "customTriggersInto": 0,
+                        "changesSort": -1,
+                        "lastChangeSort": ""
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "hilos_second_factor_trust",
+                    "slots": {
+                      "table": {
+                        "name": "hilos_second_factor_trust",
+                        "owner": "framework",
+                        "journaled": false,
+                        "columns": null,
+                        "changesLast24h": null,
+                        "lastChangeAt": null,
+                        "customTriggersOn": 0,
+                        "customTriggersInto": 0,
+                        "changesSort": -1,
+                        "lastChangeSort": ""
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "hilos_second_factor_trust_restriction",
+                    "slots": {
+                      "table": {
+                        "name": "hilos_second_factor_trust_restriction",
+                        "owner": "framework",
+                        "journaled": false,
+                        "columns": null,
+                        "changesLast24h": null,
+                        "lastChangeAt": null,
+                        "customTriggersOn": 0,
+                        "customTriggersInto": 0,
+                        "changesSort": -1,
+                        "lastChangeSort": ""
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "hilos_user_merge",
+                    "slots": {
+                      "table": {
+                        "name": "hilos_user_merge",
+                        "owner": "framework",
+                        "journaled": false,
+                        "columns": null,
+                        "changesLast24h": null,
+                        "lastChangeAt": null,
+                        "customTriggersOn": 0,
+                        "customTriggersInto": 0,
+                        "changesSort": -1,
+                        "lastChangeSort": ""
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 6,
+                "totalExact": true,
+                "firstAnchor": {
+                  "name": "hilos_setting"
+                },
+                "lastAnchor": {
+                  "name": "hilos_user_merge"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

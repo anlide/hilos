@@ -1,0 +1,126 @@
+{
+  "cases": {
+    "journal-receipt": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_change_log_feed",
+          "payload": {
+            "data": {
+              "changeLogOverview": {
+                "journalEntries": 1,
+                "journalBytes": 294912,
+                "oldestAt": "2020-01-15T10:00:00.000Z",
+                "journaledTables": [
+                  "hilos_setting",
+                  "hilos_user"
+                ],
+                "liveTables": 6
+              },
+              "pageLabel": "Feed",
+              "pageLead": "Every action on the tracked tables, newest first.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_change_log",
+                  "label": "Change Log"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_change_log",
+                "label": "Change Log",
+                "lead": "Who changed what in the tracked tables, and through which action."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_change_log",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_change_log_feed",
+                  "label": "Feed"
+                },
+                {
+                  "page": "hilos_change_log_tables",
+                  "label": "Tracked tables"
+                },
+                {
+                  "page": "hilos_change_log_noisy",
+                  "label": "Noisy columns"
+                },
+                {
+                  "page": "hilos_change_log_archive",
+                  "label": "Archive"
+                }
+              ]
+            },
+            "windows": {
+              "hilosChangeLogFeed": {
+                "rows": [
+                  {
+                    "rowKey": "receipt:1",
+                    "slots": {
+                      "feed": {
+                        "rowKey": "receipt:1",
+                        "kind": "receipt",
+                        "receiptId": 1,
+                        "entryId": null,
+                        "createdAt": "2020-01-15T10:00:00.000Z",
+                        "actorId": 7,
+                        "actorLabel": "Section actor",
+                        "actorDeleted": false,
+                        "subjectId": 8,
+                        "subjectLabel": "Section subject",
+                        "subjectDeleted": false,
+                        "channel": "web",
+                        "action": "user.update",
+                        "touched": [
+                          {
+                            "table": "hilos_user",
+                            "records": 1,
+                            "recordKey": [
+                              8
+                            ],
+                            "mutation": "update",
+                            "changedFields": 0
+                          }
+                        ],
+                        "archivedReceiptMonth": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  {
+                    "field": "createdAt",
+                    "direction": "desc"
+                  }
+                ],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "createdAt": 1579082400000,
+                  "kind": "receipt",
+                  "id": 1
+                },
+                "lastAnchor": {
+                  "createdAt": 1579082400000,
+                  "kind": "receipt",
+                  "id": 1
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

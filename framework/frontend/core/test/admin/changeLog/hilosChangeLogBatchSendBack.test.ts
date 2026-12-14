@@ -2,16 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createHilosChangeLogBatchesTable,
   createHilosChangeLogBatchSendBack,
-  type HilosChangeLogReceiptContext,
 } from '../../../src/admin/changeLog/index.js'
 import { type HilosActionRun } from '../../../src/conflict/rowEditSession.js'
-import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
-import {
-  HilosConnection,
-  type WebSocketLike,
-} from '../../../src/connection/HilosConnection.js'
+import { ActionError } from '../../../src/connection/actionLifecycle.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
-import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { openChangeLogWireSocket } from './changeLogWireSocket.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -36,20 +32,12 @@ function wireBatch(
 }
 
 function setup() {
-  const listeners = new Map<string, (event: { data?: unknown }) => void>()
-  const sent: Array<Record<string, unknown>> = []
-  const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
-    close: () => {},
-    addEventListener: (name, listener) => listeners.set(name, listener),
-  }
-  const connection = new HilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
-  const actions = new ActionLifecycle(connection)
-  const scopes = new ScopeManager()
-  const context: HilosChangeLogReceiptContext = { connection, scopes, actions }
+  const client = openChangeLogWireSocket(HilosPages.CHANGE_LOG_ARCHIVE)
+  const { context, socket } = client
+  const frames = () =>
+    socket.send.mock.calls.map(
+      ([text]) => JSON.parse(String(text)) as Record<string, unknown>,
+    )
   const batches = createHilosChangeLogBatchesTable(context)
   const confirmation = createHilosChangeLogBatchSendBack(context, batches)
 
@@ -70,30 +58,30 @@ function setup() {
     }
   })
 
-  connection.connect()
-  listeners.get('open')?.({})
-  scopes.openPage(HilosPages.CHANGE_LOG_ARCHIVE)
   batches.start()
   confirmation.start()
   show()
   cleanups.push(() => {
     confirmation.dispose()
     batches.dispose()
-    connection.close()
+    client.close()
   })
 
-  const requests = () => sent.filter((frame) => frame.type === 'action')
+  const requests = () => frames().filter((frame) => frame.type === 'action')
   return {
     confirmation,
     controller: batches.controller,
     show,
-    sent,
+    client,
+    get sent() {
+      return frames()
+    },
     requests,
     run,
     failures,
     successes,
     reply(requestId = requests().at(-1)?.requestId, reason?: string) {
-      listeners.get('message')?.({
+      socket.emit('message', {
         data: JSON.stringify({
           type: reason ? 'action_error' : 'action_success',
           requestId,
@@ -227,5 +215,49 @@ describe('createHilosChangeLogBatchSendBack', () => {
     h.reply()
     await retry
     expect(h.confirmation.openState.get()).toBe(false)
+  })
+})
+
+it('proves the Change Log send-back action on the wire', async () => {
+  await readWireContract('action/hilos_change_log_batch_send_back.json').prove({
+    request: async (wire) => {
+      const h = setup()
+      h.confirmation.open('2025-08')
+      const pending = h.confirmation.submit(h.run)
+      try {
+        wire.expectSent(h.client.lastRequest())
+      } finally {
+        h.client.close()
+        await pending
+      }
+    },
+    accepted: async (wire) => {
+      const h = setup()
+      h.confirmation.open('2025-08')
+      const pending = h.confirmation.submit(h.run)
+      h.client.receive(wire, 'success')
+      await pending
+      expect(h.successes).toEqual([
+        'Month 2025-08 stays in the database while the journal is kept forever',
+      ])
+      expect(h.confirmation.openState.get()).toBe(false)
+    },
+    refused: async (wire) => {
+      const h = setup()
+      h.confirmation.open('2025-08')
+      const pending = h.confirmation.submit(h.run)
+      h.client.receive(wire, 'fail')
+      await pending
+      expect(h.failures).toEqual([expect.any(ActionError)])
+      expect(h.failures).toMatchObject([
+        {
+          action: 'hilos_change_log_batch_send_back',
+          outcome: 'fail',
+          message: 'Month 2025-08 has already been sent back',
+        },
+      ])
+      expect(h.confirmation.openState.get()).toBe(true)
+      expect(h.confirmation.canSubmit.get()).toBe(true)
+    },
   })
 })

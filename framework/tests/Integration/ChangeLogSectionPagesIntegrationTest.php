@@ -18,6 +18,7 @@ use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\AbstractPageFactory;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\Exception\ActionViewModeException;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageAccessLevel;
@@ -25,9 +26,13 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageResender;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\Context\TableContext;
+use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
@@ -43,23 +48,33 @@ use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
-use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogArchivePage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogFeedPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogNoisyPage;
+use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableColumnsPage;
+use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableHistoryPage;
+use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTablePage;
+use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableTriggersPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTablesPage;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTableRow;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
+use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Fixtures\TriggerSourceState;
-use Hilos\Testing\IntegrationTest;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 require_once __DIR__ . '/BrowserContextAdminViewModeWireIntegrationTest.php';
 
@@ -104,10 +119,68 @@ abstract class ChangeLogSectionPagesEnvironment extends BrowserContextAdminViewM
             fn () => $this->triggerSource?->restore(),
             function (): void {
                 if ($this->triggerDirectory !== null) {
-                    FsPath::removeDirectory($this->triggerDirectory);
+                    FixtureCleanup::removeTree($this->triggerDirectory);
                 }
             },
         );
+    }
+
+    /** Seeds the people and journal entry the subscriptions read. */
+    protected function setUpInTransaction(): void
+    {
+        Database::sqlRun("INSERT INTO hilos_user (id, name, admin, block) VALUES (7, 'Section actor', 1, 0), (8, 'Section subject', 0, 0)");
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log_table (id, name) VALUES (1, 'hilos_user')");
+        // This month is older than every finite retention term in the overview.
+        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log_receipt"
+            . " (id, created_at, actor_user_id, subject_user_id, channel, action) VALUES (1, 1579082400000, 7, 8, 'web', 'user.update')");
+        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log"
+            . " (id, created_at, receipt_id, table_id, record_key, mutation_type) VALUES (1, 1579082400000, 1, 1, '[8]', 'update')");
+    }
+
+    /**
+     * @param class-string<AbstractPage> $pageClass Subscribed page
+     * @param PageRouteParams $params Requested route
+     * @param array<string, TableWindowDescriptorDTO> $windows Windows reported on subscription
+     * @return string The complete encoded answer
+     */
+    protected function pageAnswer(
+        string $pageClass,
+        PageRouteParams $params,
+        array $windows = [],
+    ): string {
+        $acceptKey = 'section-wire';
+        Hilos::$sr = new ChangeLogSectionWireRouter();
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_CHANGE_LOG));
+        $factory = new HilosPageFactory($agent, ChangeLogSectionWireHilos::class);
+        $router = new PageSignalRouter($factory, new ActionRouteConfig([]));
+        $request = new WebSocketPageSubscribeSignalDTO($acceptKey, $pageClass::PAGE, $params->toArray(), $windows);
+
+        ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), function () use ($router, $request, $pageClass): void {
+            Hilos::$sr->subscribeToPage($pageClass::PAGE, $request);
+            $router->dispatchPageSubscribe($request, '', $pageClass::PAGE);
+        });
+
+        $signal = $this->takePageResponseSignal();
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
+
+        return WireContractServer::frame($signal);
+    }
+
+    /** @return SignalDTO The single page response in the router queue */
+    protected function takePageResponseSignal(): SignalDTO
+    {
+        $responses = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
+                $responses[] = $signal;
+            }
+        }
+        self::assertCount(1, $responses);
+
+        return $responses[0];
     }
 
     /** @param bool $down Whether to release the unchanged journal stub */
@@ -129,13 +202,37 @@ abstract class ChangeLogSectionPagesEnvironment extends BrowserContextAdminViewM
 #[IntegrationTest]
 final class ChangeLogSectionPagesIntegrationTest extends ChangeLogSectionPagesEnvironment
 {
+    /** @return iterable<string, array{string, string, class-string<AbstractPage>, bool}> Section contracts and their inputs */
+    public static function sectionPageContracts(): iterable
+    {
+        yield 'overview' => ['page/hilos_change_log.json', 'journal-overview', ChangeLogSectionWireOverviewPage::class, true];
+        yield 'archive' => ['page/hilos_change_log_archive.json', 'archive-batches', ChangeLogSectionWireArchivePage::class, true];
+        yield 'feed' => ['page/hilos_change_log_feed.json', 'journal-receipt', ChangeLogSectionWireFeedPage::class, false];
+        yield 'noisy' => ['page/hilos_change_log_noisy.json', 'noisy-columns', ChangeLogSectionWireNoisyPage::class, false];
+        yield 'tables' => ['page/hilos_change_log_tables.json', 'live-tables', ChangeLogSectionWireTablesPage::class, false];
+    }
+
+    /**
+     * @param string $address Contract address
+     * @param string $caseName Case within the contract
+     * @param class-string<AbstractPage> $pageClass Subscribed section page
+     * @param bool $withArchive Whether the page reads seeded archive batches
+     */
+    #[DataProvider('sectionPageContracts')]
+    public function testSendsSectionPageAnswer(string $address, string $caseName, string $pageClass, bool $withArchive): void
+    {
+        if ($withArchive) {
+            $this->seedArchiveBatches();
+        }
+
+        WireContract::read($address)->prove([
+            $caseName => fn (WireContractCase $case) => $case->assertSent($this->pageAnswer($pageClass, new PageRouteParams([]))),
+        ]);
+    }
+
     public function testDirectPagesAnswerOnceWithTheirOwnDataWindowsAndIdentity(): void
     {
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log_batch"
-            . " (month, state, protected_from_night, entries, database_bytes, file_bytes) VALUES"
-            . " ('2025-08', 'archived', 0, 1100000, 398458880, 120586240),"
-            . " ('2025-09', 'transferring', 0, 1200000, 429916160, NULL)");
+        $this->seedArchiveBatches();
 
         $adminBatches = [];
         foreach ([false, true] as $viewer) {
@@ -311,15 +408,14 @@ final class ChangeLogSectionPagesIntegrationTest extends ChangeLogSectionPagesEn
         self::assertSame($expected, $response->payload->data);
     }
 
-    protected function setUpInTransaction(): void
+    /** Seeds archived and in-progress batches, including both known and unknown file sizes. */
+    private function seedArchiveBatches(): void
     {
-        Database::sqlRun("INSERT INTO hilos_user (id, name, admin, block) VALUES (7, 'Section actor', 1, 0), (8, 'Section subject', 0, 0)");
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log_table (id, name) VALUES (1, 'hilos_user')");
-        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log_receipt"
-            . " (id, created_at, actor_user_id, subject_user_id, channel, action) VALUES (1, 1793095200000, 7, 8, 'web', 'user.update')");
-        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log"
-            . " (id, created_at, receipt_id, table_id, record_key, mutation_type) VALUES (1, 1793095200000, 1, 1, '[8]', 'update')");
+        Database::sqlRun("INSERT INTO {$journal}.hilos_change_log_batch"
+            . " (month, state, protected_from_night, entries, database_bytes, file_bytes) VALUES"
+            . " ('2025-08', 'archived', 0, 1100000, 398458880, 120586240),"
+            . " ('2025-09', 'transferring', 0, 1200000, 429916160, NULL)");
     }
 
     /**
@@ -349,16 +445,11 @@ final class ChangeLogSectionPagesIntegrationTest extends ChangeLogSectionPagesEn
     /** @return PageResponseSignalData The single complete response in the router queue */
     private function takePageResponse(): PageResponseSignalData
     {
-        $responses = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                $responses[] = $signal->data->data;
-            }
-        }
-        self::assertCount(1, $responses);
-        self::assertInstanceOf(PageResponseSignalData::class, $responses[0]);
-        self::assertSame([], $responses[0]->payload->refusedWindows);
-        return $responses[0];
+        $response = $this->takePageResponseSignal()->data->data;
+        self::assertInstanceOf(PageResponseSignalData::class, $response);
+        self::assertSame([], $response->payload->refusedWindows);
+
+        return $response;
     }
 }
 
@@ -372,6 +463,10 @@ abstract class ChangeLogSectionWireHilos extends Hilos
         ChangeLogSectionWireTablesPage::PAGE => ChangeLogSectionWireTablesPage::class,
         ChangeLogSectionWireNoisyPage::PAGE => ChangeLogSectionWireNoisyPage::class,
         ChangeLogSectionWireArchivePage::PAGE => ChangeLogSectionWireArchivePage::class,
+        ChangeLogSectionWireTablePage::PAGE => ChangeLogSectionWireTablePage::class,
+        ChangeLogSectionWireTableColumnsPage::PAGE => ChangeLogSectionWireTableColumnsPage::class,
+        ChangeLogSectionWireTableHistoryPage::PAGE => ChangeLogSectionWireTableHistoryPage::class,
+        ChangeLogSectionWireTableTriggersPage::PAGE => ChangeLogSectionWireTableTriggersPage::class,
     ];
 
     public const array PAGE_TABLES = [
@@ -379,6 +474,9 @@ abstract class ChangeLogSectionWireHilos extends Hilos
         ChangeLogSectionWireTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
         ChangeLogSectionWireNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
         ChangeLogSectionWireArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
+        ChangeLogSectionWireTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
+        ChangeLogSectionWireTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
+        ChangeLogSectionWireTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
     ];
     protected const array FEATURES = [HilosFeature::CHANGE_LOG];
 
@@ -398,10 +496,16 @@ final class ChangeLogSectionWireCatalog implements PageCatalogProviderInterface
     /** @return array<string, array<string, mixed>> Change Log owner with the shared head enabled */
     public static function pages(): array
     {
-        return [HilosPageConstants::HILOS_CHANGE_LOG => array_replace(
-            HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG],
-            [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
-        )];
+        return [
+            HilosPageConstants::HILOS_CHANGE_LOG => array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE => array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG_TABLE],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+        ];
     }
 
     /** @return array Empty project sections */
@@ -450,6 +554,9 @@ final class ChangeLogSectionWireTables extends TableContext
         $this->register(HilosChangeLogTablesTable::TABLE, new HilosChangeLogTablesTable());
         $this->register(HilosChangeLogNoisyColumnsTable::TABLE, new HilosChangeLogNoisyColumnsTable());
         $this->register(HilosChangeLogBatchesTable::TABLE, new HilosChangeLogBatchesTable());
+        $this->register(HilosChangeLogTableColumnsTable::TABLE, new HilosChangeLogTableColumnsTable());
+        $this->register(HilosChangeLogHistoryTable::TABLE, new HilosChangeLogHistoryTable());
+        $this->register(HilosChangeLogTableTriggersTable::TABLE, new HilosChangeLogTableTriggersTable());
     }
 }
 
@@ -474,6 +581,26 @@ final class ChangeLogSectionWireNoisyPage extends AbstractHilosChangeLogNoisyPag
 }
 
 final class ChangeLogSectionWireArchivePage extends AbstractHilosChangeLogArchivePage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG;
+}
+
+final class ChangeLogSectionWireTablePage extends AbstractHilosChangeLogTablePage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG;
+}
+
+final class ChangeLogSectionWireTableColumnsPage extends AbstractHilosChangeLogTableColumnsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG;
+}
+
+final class ChangeLogSectionWireTableHistoryPage extends AbstractHilosChangeLogTableHistoryPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG;
+}
+
+final class ChangeLogSectionWireTableTriggersPage extends AbstractHilosChangeLogTableTriggersPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG;
 }

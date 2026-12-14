@@ -1,0 +1,170 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_receipt_read",
+        "data": {
+          "receiptId": 42,
+          "afterEntryId": null
+        },
+        "requestId": "1"
+      }
+    },
+    "first-window": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_change_log_receipt_read",
+          "requestId": "1",
+          "reply": {
+            "receipt": {
+              "receiptId": 42,
+              "createdAt": "2026-10-27T10:00:00.000Z",
+              "actorId": 7,
+              "actorLabel": "Journal admin",
+              "actorDeleted": false,
+              "subjectId": null,
+              "subjectLabel": null,
+              "subjectDeleted": false,
+              "sessionId": 11,
+              "channel": "web",
+              "action": "setting.batch",
+              "agent": "hilos_index",
+              "source": "11",
+              "entryCount": 51
+            },
+            "entries": [
+              {"entryId": 1, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.1"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 2, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.2"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 3, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.3"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 4, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.4"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 5, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.5"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 6, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.6"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 7, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.7"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 8, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.8"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 9, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.9"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 10, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.10"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 11, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.11"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 12, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.12"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 13, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.13"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 14, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.14"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 15, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.15"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 16, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.16"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 17, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.17"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 18, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.18"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 19, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.19"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 20, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.20"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 21, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.21"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 22, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.22"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 23, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.23"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 24, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.24"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 25, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.25"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 26, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.26"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 27, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.27"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 28, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.28"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 29, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.29"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 30, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.30"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 31, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.31"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 32, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.32"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 33, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.33"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 34, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.34"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 35, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.35"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 36, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.36"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 37, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.37"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 38, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.38"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 39, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.39"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 40, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.40"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 41, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.41"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 42, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.42"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 43, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.43"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 44, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.44"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 45, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.45"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 46, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.46"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 47, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.47"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 48, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.48"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 49, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.49"], "mutation": "create", "changes": [], "archivedReceiptMonth": null},
+              {"entryId": 50, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.50"], "mutation": "create", "changes": [], "archivedReceiptMonth": null}
+            ],
+            "nextAfterEntryId": 50
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "continuation-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_receipt_read",
+        "data": {
+          "receiptId": 42,
+          "afterEntryId": 50
+        },
+        "requestId": "2"
+      }
+    },
+    "last-window": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_change_log_receipt_read",
+          "requestId": "2",
+          "reply": {
+            "receipt": {
+              "receiptId": 42,
+              "createdAt": "2026-10-27T10:00:00.000Z",
+              "actorId": 7,
+              "actorLabel": "Journal admin",
+              "actorDeleted": false,
+              "subjectId": null,
+              "subjectLabel": null,
+              "subjectDeleted": false,
+              "sessionId": 11,
+              "channel": "web",
+              "action": "setting.batch",
+              "agent": "hilos_index",
+              "source": "11",
+              "entryCount": 51
+            },
+            "entries": [
+              {"entryId": 51, "createdAt": "2026-10-27T10:00:00.000Z", "receiptId": 42, "table": "hilos_setting", "recordKey": ["setting.51"], "mutation": "create", "changes": [], "archivedReceiptMonth": null}
+            ],
+            "nextAfterEntryId": null
+          }
+        },
+        "outcome": "success",
+        "requestId": "2"
+      }
+    },
+    "missing-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_receipt_read",
+        "data": {
+          "receiptId": 999,
+          "afterEntryId": null
+        },
+        "requestId": "1"
+      }
+    },
+    "missing": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_change_log_receipt_read",
+          "requestId": "1",
+          "reason": "Receipt not found"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

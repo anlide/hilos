@@ -1,0 +1,112 @@
+{
+  "cases": {
+    "archive-batches": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_change_log_archive",
+          "payload": {
+            "data": {
+              "pageLabel": "Archive",
+              "pageLead": "Months of the journal moved out of its database, and brought back.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_change_log",
+                  "label": "Change Log"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_change_log",
+                "label": "Change Log",
+                "lead": "Who changed what in the tracked tables, and through which action."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_change_log",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_change_log_feed",
+                  "label": "Feed"
+                },
+                {
+                  "page": "hilos_change_log_tables",
+                  "label": "Tracked tables"
+                },
+                {
+                  "page": "hilos_change_log_noisy",
+                  "label": "Noisy columns"
+                },
+                {
+                  "page": "hilos_change_log_archive",
+                  "label": "Archive"
+                }
+              ]
+            },
+            "windows": {
+              "hilosChangeLogBatches": {
+                "rows": [
+                  {
+                    "rowKey": "2025-09",
+                    "slots": {
+                      "batch": {
+                        "month": "2025-09",
+                        "state": "transferring",
+                        "entries": 1200000,
+                        "databaseBytes": 429916160,
+                        "fileBytes": null,
+                        "protectedFromNight": false,
+                        "canReturn": false,
+                        "canSendBack": false,
+                        "returnRefusal": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "2025-08",
+                    "slots": {
+                      "batch": {
+                        "month": "2025-08",
+                        "state": "archived",
+                        "entries": 1100000,
+                        "databaseBytes": 398458880,
+                        "fileBytes": 120586240,
+                        "protectedFromNight": false,
+                        "canReturn": true,
+                        "canSendBack": false,
+                        "returnRefusal": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  {
+                    "field": "month",
+                    "direction": "desc"
+                  }
+                ],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": {
+                  "month": "2025-09"
+                },
+                "lastAnchor": {
+                  "month": "2025-08"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

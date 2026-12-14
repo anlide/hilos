@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "cold-people": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_analytics_people",
+          "payload": {
+            "data": {
+              "pageLabel": "People",
+              "pageLead": "People who last signed into browser sessions seen in the selected period.",
+              "pageBreadcrumb": [
+                {"page": "hilos", "label": "Hilos"},
+                {"page": "hilos_analytics", "label": "Analytics"}
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_analytics",
+                "label": "Analytics",
+                "lead": "What a browser session did, in order, and which sessions a person signed into."
+              },
+              "pageTabs": [
+                {"page": "hilos_analytics", "label": "Overview"},
+                {"page": "hilos_analytics_browser_sessions", "label": "Browser sessions"},
+                {"page": "hilos_analytics_people", "label": "People"}
+              ]
+            },
+            "windows": {
+              "hilosAnalyticsPeople": {
+                "rows": [],
+                "sort": [{"field": "lastSeenTs", "direction": "desc"}],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 0,
+                "totalExact": true,
+                "firstAnchor": null,
+                "lastAnchor": null,
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_batch_return",
+        "data": {
+          "month": "2025-08"
+        },
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_change_log_batch_return",
+          "requestId": "1",
+          "message": "Month 2025-08 is returning to the database"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_change_log_batch_return",
+          "requestId": "1",
+          "reason": "Month 2025-08 is already returning to the database"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

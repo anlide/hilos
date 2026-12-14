@@ -1,0 +1,76 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_entry_read",
+        "data": {
+          "entryId": 71
+        },
+        "requestId": "1"
+      }
+    },
+    "found": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_change_log_entry_read",
+          "requestId": "1",
+          "reply": {
+            "entry": {
+              "entryId": 71,
+              "createdAt": "2026-10-27T10:00:00.000Z",
+              "receiptId": null,
+              "table": "hilos_setting",
+              "recordKey": [
+                "site.caption"
+              ],
+              "mutation": "update",
+              "changes": [
+                {
+                  "field": "value",
+                  "kind": "inline",
+                  "oldPresent": true,
+                  "newPresent": true,
+                  "oldValue": "Before review",
+                  "newValue": "After review",
+                  "customTriggerName": null,
+                  "bodyOmitted": false
+                }
+              ],
+              "archivedReceiptMonth": null
+            }
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "missing-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_change_log_entry_read",
+        "data": {
+          "entryId": 999
+        },
+        "requestId": "1"
+      }
+    },
+    "missing": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_change_log_entry_read",
+          "requestId": "1",
+          "reason": "Change not found"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "cases": {
+    "signed-in-browser": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_analytics_browser_session",
+          "payload": {
+            "data": {
+              "pageLabel": "Browser session #41",
+              "browserSession": {
+                "id": 41,
+                "browser": "Chrome 128 · Windows",
+                "lastSignedInUserId": 8,
+                "lastSignedInUserLabel": "Olena Kovalenko"
+              },
+              "pageLead": "Actions recorded in one browser session, in source-time order.",
+              "pageBreadcrumb": [
+                {"page": "hilos", "label": "Hilos"},
+                {"page": "hilos_analytics", "label": "Analytics"},
+                {"page": "hilos_analytics_browser_sessions", "label": "Browser sessions"},
+                {"page": "hilos_analytics_browser_session", "label": "Browser session"}
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_analytics_browser_session",
+                "label": "Browser session",
+                "lead": "Actions recorded in one browser session, in source-time order."
+              },
+              "pageTabs": [
+                {"page": "hilos_analytics_browser_session", "label": "Overview"}
+              ]
+            },
+            "windows": {
+              "hilosAnalyticsActions": {
+                "rows": [],
+                "sort": [{"field": "createdTs", "direction": "asc"}],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 0,
+                "totalExact": true,
+                "firstAnchor": null,
+                "lastAnchor": null,
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

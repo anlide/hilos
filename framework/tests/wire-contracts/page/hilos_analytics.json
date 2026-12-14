@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "attendance": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_analytics",
+          "payload": {
+            "data": {
+              "analyticsOverview": {
+                "timeZone": "America/New_York",
+                "weekStartTs": 1735534800000,
+                "dayStartTs": 1735794000000,
+                "hourStartTs": 1735866000000,
+                "asOfTs": 1735866900000,
+                "visitorsThisWeek": 3,
+                "visitorsToday": 2,
+                "visitorsThisHour": 1
+              },
+              "pageLabel": "Analytics",
+              "pageLead": "What a browser session did, in order, and which sessions a person signed into.",
+              "pageBreadcrumb": [
+                {"page": "hilos", "label": "Hilos"},
+                {"page": "hilos_analytics", "label": "Analytics"}
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_analytics",
+                "label": "Analytics",
+                "lead": "What a browser session did, in order, and which sessions a person signed into."
+              },
+              "pageTabs": [
+                {"page": "hilos_analytics", "label": "Overview"},
+                {"page": "hilos_analytics_browser_sessions", "label": "Browser sessions"},
+                {"page": "hilos_analytics_people", "label": "People"}
+              ]
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/data/analyticsOverview/asOfTs": "time"
+      }
+    }
+  }
+}

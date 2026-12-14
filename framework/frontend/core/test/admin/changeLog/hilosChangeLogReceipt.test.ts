@@ -29,8 +29,14 @@ import {
   type ActionErrorSignal,
   type ActionSuccessSignal,
 } from '../../../src/protocol/parseSignal.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../../wireContract/wireContract.js'
+import { openChangeLogWireSocket } from './changeLogWireSocket.js'
 
 interface Events {
   actionSuccess: ActionSuccessSignal
@@ -1085,5 +1091,242 @@ describe('change-log detail copy and projections', () => {
     expect(formatChangeLogReceiptTitle(confirmedWithoutReceipt, true)).toBe(
       'Change #11 past the application',
     )
+  })
+})
+
+const WIRE_RECEIPT_ID = 42
+const WIRE_ENTRY_ID = 71
+const WIRE_MISSING_ID = 999
+const WIRE_MOMENT = '2026-10-27T10:00:00.000Z'
+
+function detailWireReader() {
+  const client = openChangeLogWireSocket(HilosPages.CHANGE_LOG_FEED)
+  const reader = createHilosChangeLogReceiptReader(client.context)
+
+  return {
+    ...client,
+    reader,
+    async moreAfterFirstWindow() {
+      const reading = reader.openReceipt(WIRE_RECEIPT_ID)
+      client.socket.emit('message', {
+        data: JSON.stringify({
+          type: 'action_success',
+          outcome: 'success',
+          requestId: '1',
+          data: {
+            action: HILOS_CHANGE_LOG_RECEIPT_READ,
+            requestId: '1',
+            reply: portion(51),
+          },
+        }),
+      })
+      await reading
+      expect(reader.dialog.get()?.nextAfterEntryId).toBe(50)
+
+      return { pending: reader.more() }
+    },
+    close() {
+      reader.dispose()
+      client.close()
+    },
+  }
+}
+
+function proveDetailRequest(
+  open: (
+    reader: ReturnType<typeof createHilosChangeLogReceiptReader>,
+  ) => Promise<void>,
+) {
+  return async (wire: WireContractCase) => {
+    const client = detailWireReader()
+    const pending = open(client.reader)
+    try {
+      wire.expectSent(client.lastRequest())
+    } finally {
+      client.close()
+      await pending
+    }
+  }
+}
+
+it('proves the bare Change Log entry action on the wire', async () => {
+  await readWireContract('action/hilos_change_log_entry_read.json').prove({
+    request: proveDetailRequest((reader) => reader.openEntry(WIRE_ENTRY_ID)),
+    found: async (wire) => {
+      const client = detailWireReader()
+      try {
+        const pending = client.reader.openEntry(WIRE_ENTRY_ID)
+        client.receive(wire, 'success')
+        await pending
+
+        const dialog = client.reader.dialog.get()
+        const expected = entry(WIRE_ENTRY_ID, {
+          createdAt: WIRE_MOMENT,
+          receiptId: null,
+          table: 'hilos_setting',
+          recordKey: ['site.caption'],
+          changes: [
+            change({
+              field: 'value',
+              kind: 'inline',
+              oldValue: 'Before review',
+              newValue: 'After review',
+            }),
+          ],
+        })
+        expect(dialog).toMatchObject({
+          kind: 'entry',
+          entryId: WIRE_ENTRY_ID,
+          busyInitial: false,
+          refusal: null,
+          entries: [expected],
+        })
+        expect(changeLogEntryDetails(dialog!.entries[0]!)).toMatchObject({
+          record: 'hilos_setting #site.caption',
+          fields: [
+            {
+              field: 'value',
+              oldValue: { kind: 'value', text: 'Before review' },
+              newValue: { kind: 'value', text: 'After review' },
+            },
+          ],
+        })
+      } finally {
+        client.close()
+      }
+    },
+    'missing-request': proveDetailRequest((reader) =>
+      reader.openEntry(WIRE_MISSING_ID),
+    ),
+    missing: async (wire) => {
+      const client = detailWireReader()
+      try {
+        const pending = client.reader.openEntry(WIRE_MISSING_ID)
+        client.receive(wire, 'fail')
+        await pending
+        expect(client.reader.dialog.get()).toMatchObject({
+          busyInitial: false,
+          entries: [],
+          outcome: 'fail',
+          refusal: 'Change not found',
+        })
+      } finally {
+        client.close()
+      }
+    },
+  })
+})
+
+it('proves the Change Log receipt and its continuation on the wire', async () => {
+  const receiptHeader = header({
+    createdAt: WIRE_MOMENT,
+    actorLabel: 'Journal admin',
+    action: 'setting.batch',
+    agent: 'hilos_index',
+    entryCount: 51,
+  })
+  const receiptEntry = (id: number) =>
+    entry(id, {
+      createdAt: WIRE_MOMENT,
+      table: 'hilos_setting',
+      recordKey: [`setting.${id}`],
+      mutation: 'create',
+      changes: [],
+    })
+
+  await readWireContract('action/hilos_change_log_receipt_read.json').prove({
+    request: proveDetailRequest((reader) =>
+      reader.openReceipt(WIRE_RECEIPT_ID),
+    ),
+    'first-window': async (wire) => {
+      const client = detailWireReader()
+      try {
+        const pending = client.reader.openReceipt(WIRE_RECEIPT_ID)
+        client.receive(wire, 'success')
+        await pending
+
+        const dialog = client.reader.dialog.get()
+        expect(dialog).toMatchObject({
+          kind: 'receipt',
+          receiptId: WIRE_RECEIPT_ID,
+          busyInitial: false,
+          refusal: null,
+          nextAfterEntryId: 50,
+        })
+        expect(dialog?.header).toEqual(receiptHeader)
+        expect(dialog?.entries).toEqual(
+          Array.from({ length: 50 }, (_, index) => receiptEntry(index + 1)),
+        )
+        expect(changeLogReceiptPagination(dialog!)).toEqual({
+          count: 'Shown 50 of 51',
+          showMore: true,
+          showHide: false,
+        })
+      } finally {
+        client.close()
+      }
+    },
+    'continuation-request': async (wire) => {
+      const client = detailWireReader()
+      try {
+        const { pending } = await client.moreAfterFirstWindow()
+        try {
+          wire.expectSent(client.lastRequest())
+        } finally {
+          client.close()
+          await pending
+        }
+      } finally {
+        client.close()
+      }
+    },
+    'last-window': async (wire) => {
+      const client = detailWireReader()
+      try {
+        const { pending } = await client.moreAfterFirstWindow()
+        client.receive(wire, 'success')
+        await pending
+
+        const dialog = client.reader.dialog.get()
+        expect(dialog).toMatchObject({
+          busyMore: false,
+          refusal: null,
+          nextAfterEntryId: null,
+          expanded: true,
+        })
+        expect(dialog?.header).toEqual(receiptHeader)
+        expect(dialog?.entries).toEqual([
+          ...portion(51).entries,
+          receiptEntry(51),
+        ])
+        expect(changeLogReceiptPagination(dialog!)).toEqual({
+          count: 'Shown 51 of 51',
+          showMore: false,
+          showHide: true,
+        })
+      } finally {
+        client.close()
+      }
+    },
+    'missing-request': proveDetailRequest((reader) =>
+      reader.openReceipt(WIRE_MISSING_ID),
+    ),
+    missing: async (wire) => {
+      const client = detailWireReader()
+      try {
+        const pending = client.reader.openReceipt(WIRE_MISSING_ID)
+        client.receive(wire, 'fail')
+        await pending
+        expect(client.reader.dialog.get()).toMatchObject({
+          busyInitial: false,
+          header: null,
+          entries: [],
+          outcome: 'fail',
+          refusal: 'Receipt not found',
+        })
+      } finally {
+        client.close()
+      }
+    },
   })
 })

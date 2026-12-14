@@ -1,0 +1,49 @@
+{
+  "cases": {
+    "person-with-sessions": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_analytics_person",
+          "payload": {
+            "data": {
+              "pageLabel": "Olena Kovalenko (#8)",
+              "name": "Olena Kovalenko",
+              "photo": null,
+              "pageLead": "Browser sessions where this person signed in last. Other people may have performed actions in the same browser.",
+              "pageBreadcrumb": [
+                {"page": "hilos", "label": "Hilos"},
+                {"page": "hilos_analytics", "label": "Analytics"},
+                {"page": "hilos_analytics_people", "label": "People"},
+                {"page": "hilos_analytics_person", "label": "Person"}
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_analytics_person",
+                "label": "Person",
+                "lead": "Browser sessions where this person signed in last. Other people may have performed actions in the same browser."
+              },
+              "pageTabs": [
+                {"page": "hilos_analytics_person", "label": "Overview"}
+              ]
+            },
+            "windows": {
+              "hilosAnalyticsBrowserSessions": {
+                "rows": [],
+                "sort": [{"field": "lastSeenTs", "direction": "desc"}],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 0,
+                "totalExact": true,
+                "firstAnchor": null,
+                "lastAnchor": null,
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

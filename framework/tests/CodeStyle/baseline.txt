@@ -153,25 +153,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_settings.json 1 # H
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_view.json 1 # HIL-2588
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_workers.json 1 # HIL-2588
 # HIL-2589 Change Log and Analytics
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_change_log_batch_return.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_change_log_batch_send_back.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_change_log_entry_read.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_change_log_receipt_read.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_change_log_retention_set.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_analytics.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_analytics_browser_session.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_analytics_browser_sessions.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_analytics_people.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_analytics_person.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_archive.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_feed.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_noisy.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_table.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_table_columns.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_table_history.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_table_triggers.json 1 # HIL-2589
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_tables.json 1 # HIL-2589
 # HIL-2590 Status
 # HIL-2591 Communications, notification center, push
 # HIL-2592 Settings, Appearance, presets, Integrations, Moderation

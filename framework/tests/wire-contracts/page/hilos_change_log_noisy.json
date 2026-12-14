@@ -1,0 +1,93 @@
+{
+  "cases": {
+    "noisy-columns": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_change_log_noisy",
+          "payload": {
+            "data": {
+              "changeLogNoisyColumns": [
+                {
+                  "table": "hilos_user",
+                  "column": "last_activity",
+                  "reason": "Changes on every user request"
+                }
+              ],
+              "pageLabel": "Noisy columns",
+              "pageLead": "Columns the journal skips because they change on their own.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_change_log",
+                  "label": "Change Log"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_change_log",
+                "label": "Change Log",
+                "lead": "Who changed what in the tracked tables, and through which action."
+              },
+              "pageTabs": [
+                {
+                  "page": "hilos_change_log",
+                  "label": "Overview"
+                },
+                {
+                  "page": "hilos_change_log_feed",
+                  "label": "Feed"
+                },
+                {
+                  "page": "hilos_change_log_tables",
+                  "label": "Tracked tables"
+                },
+                {
+                  "page": "hilos_change_log_noisy",
+                  "label": "Noisy columns"
+                },
+                {
+                  "page": "hilos_change_log_archive",
+                  "label": "Archive"
+                }
+              ]
+            },
+            "windows": {
+              "hilosChangeLogNoisyColumns": {
+                "rows": [
+                  {
+                    "rowKey": "hilos_user.last_activity",
+                    "slots": {
+                      "noisyColumn": {
+                        "columnKey": "hilos_user.last_activity",
+                        "table": "hilos_user",
+                        "column": "last_activity",
+                        "reason": "Changes on every user request"
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "columnKey": "hilos_user.last_activity"
+                },
+                "lastAnchor": {
+                  "columnKey": "hilos_user.last_activity"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
