@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_sil",
+          "payload": {
+            "data": {
+              "pageLabel": "System Intelligence Layer",
+              "pageLead": "SIL dashboard, requests, and elevated automation.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_sil",
+                  "label": "System Intelligence Layer"
+                }
+              ],
+              "pageChildren": [
+                {
+                  "page": "hilos_sil_requests",
+                  "label": "Requests",
+                  "lead": "Queued and completed SIL requests."
+                },
+                {
+                  "page": "hilos_sil_user_history",
+                  "label": "User history",
+                  "lead": "SIL activity for a single user."
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_billing_payments",
+          "payload": {
+            "data": {
+              "pageLabel": "Payments",
+              "pageLead": "Payments processed by a provider.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_billing",
+                  "label": "Billing"
+                },
+                {
+                  "page": "hilos_billing_provider",
+                  "label": "Provider"
+                },
+                {
+                  "page": "hilos_billing_payments",
+                  "label": "Payments"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

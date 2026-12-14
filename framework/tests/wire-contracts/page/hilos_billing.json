@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_billing",
+          "payload": {
+            "data": {
+              "pageLabel": "Billing",
+              "pageLead": "Payment providers, payments, and refunds.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_billing",
+                  "label": "Billing"
+                }
+              ],
+              "pageChildren": [
+                {
+                  "page": "hilos_billing_provider",
+                  "label": "Provider",
+                  "lead": "A single payment provider configuration."
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

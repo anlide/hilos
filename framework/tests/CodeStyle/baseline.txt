@@ -192,21 +192,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_works.json 1 # HI
 # HIL-2591 Communications, notification center, push
 # HIL-2592 Settings, Appearance, presets, Integrations, Moderation
 # HIL-2593 placeholder sections
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_billing.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_billing_payments.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_billing_provider.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_billing_refunds.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_mcp_skills.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_mcp_skills_mcp.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_mcp_skills_mcp_logs.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_mcp_skills_mcp_logs_view.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_roles.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_sil.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_sil_requests.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_sil_user_history.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_superfan.json 1 # HIL-2593
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_superfans.json 1 # HIL-2593
 # HIL-2594 chat
 # HIL-2595 ecommerce-shop
 # HIL-2596 strict guard

@@ -1,0 +1,13 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_superfan"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_mcp_skills",
+          "payload": {
+            "data": {
+              "pageLabel": "MCP & Skills",
+              "pageLead": "MCP servers, skills, and their usage logs.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_mcp_skills",
+                  "label": "MCP & Skills"
+                }
+              ],
+              "pageChildren": [
+                {
+                  "page": "hilos_mcp_skills_mcp",
+                  "label": "MCP server",
+                  "lead": "A single MCP server: tools and configuration."
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_billing_refunds",
+          "payload": {
+            "data": {
+              "pageLabel": "Refunds",
+              "pageLead": "Refunds issued by a provider.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_billing",
+                  "label": "Billing"
+                },
+                {
+                  "page": "hilos_billing_provider",
+                  "label": "Provider"
+                },
+                {
+                  "page": "hilos_billing_refunds",
+                  "label": "Refunds"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

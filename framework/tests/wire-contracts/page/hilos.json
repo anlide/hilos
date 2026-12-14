@@ -1,0 +1,87 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos",
+          "payload": {
+            "data": {
+              "dashboardSections": [
+                {
+                  "title": "People",
+                  "description": "Who uses the project, what they may do, and what they agreed to.",
+                  "items": [
+                    {
+                      "page": "hilos_roles",
+                      "label": "Roles",
+                      "lead": "Role catalog and the permission groups assigned to users."
+                    }
+                  ]
+                },
+                {
+                  "title": "Intelligence",
+                  "description": "AI tooling, superfans, and automation.",
+                  "items": [
+                    {
+                      "page": "hilos_mcp_skills",
+                      "label": "MCP & Skills",
+                      "lead": "MCP servers, skills, and their usage logs."
+                    },
+                    {
+                      "page": "hilos_sil",
+                      "label": "System Intelligence Layer",
+                      "lead": "SIL dashboard, requests, and elevated automation."
+                    }
+                  ]
+                },
+                {
+                  "title": "Money",
+                  "description": "What people pay the project, and what its AI costs.",
+                  "items": [
+                    {
+                      "page": "hilos_billing",
+                      "label": "Billing",
+                      "lead": "Payment providers, payments, and refunds."
+                    }
+                  ]
+                }
+              ],
+              "pageLabel": "Hilos",
+              "pageLead": "Administrative sections for the project.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                }
+              ],
+              "pageChildren": [
+                {
+                  "page": "hilos_roles",
+                  "label": "Roles",
+                  "lead": "Role catalog and the permission groups assigned to users."
+                },
+                {
+                  "page": "hilos_billing",
+                  "label": "Billing",
+                  "lead": "Payment providers, payments, and refunds."
+                },
+                {
+                  "page": "hilos_mcp_skills",
+                  "label": "MCP & Skills",
+                  "lead": "MCP servers, skills, and their usage logs."
+                },
+                {
+                  "page": "hilos_sil",
+                  "label": "System Intelligence Layer",
+                  "lead": "SIL dashboard, requests, and elevated automation."
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

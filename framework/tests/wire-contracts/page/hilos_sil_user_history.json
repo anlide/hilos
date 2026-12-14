@@ -1,0 +1,34 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_sil_user_history",
+          "payload": {
+            "data": {
+              "pageLabel": "User history",
+              "pageLead": "SIL activity for a single user.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_sil",
+                  "label": "System Intelligence Layer"
+                },
+                {
+                  "page": "hilos_sil_user_history",
+                  "label": "User history"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

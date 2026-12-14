@@ -1,0 +1,42 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_mcp_skills_mcp_logs_view",
+          "payload": {
+            "data": {
+              "pageLabel": "Log entry",
+              "pageLead": "A single MCP invocation in detail.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_mcp_skills",
+                  "label": "MCP & Skills"
+                },
+                {
+                  "page": "hilos_mcp_skills_mcp",
+                  "label": "MCP server"
+                },
+                {
+                  "page": "hilos_mcp_skills_mcp_logs",
+                  "label": "Usage logs"
+                },
+                {
+                  "page": "hilos_mcp_skills_mcp_logs_view",
+                  "label": "Log entry"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

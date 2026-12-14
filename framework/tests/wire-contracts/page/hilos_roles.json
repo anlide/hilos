@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_roles",
+          "payload": {
+            "data": {
+              "pageLabel": "Roles",
+              "pageLead": "Role catalog and the permission groups assigned to users.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_roles",
+                  "label": "Roles"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}
