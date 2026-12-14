@@ -1,0 +1,82 @@
+{
+  "cases": {
+    "first-response": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_status_works",
+          "payload": {
+            "data": {
+              "statusWorks": {
+                "components": [
+                  { "componentKey": "service", "name": "Service" },
+                  { "componentKey": "mail", "name": "Mail" }
+                ],
+                "upcomingCount": 1,
+                "nextWork": {
+                  "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "title": "Database upgrade",
+                  "description": null,
+                  "componentKeys": ["service"],
+                  "startsAt": 1925089445000,
+                  "endsAt": 1925093106000
+                }
+              },
+              "pageLabel": "Scheduled maintenance",
+              "pageLead": "Announced maintenance windows and subscriber mail handoffs.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_status", "label": "Status" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_status",
+                "label": "Status",
+                "lead": "A public status page: service health, incidents, and planned work."
+              },
+              "pageTabs": [
+                { "page": "hilos_status", "label": "Overview" },
+                { "page": "hilos_status_works", "label": "Scheduled maintenance" },
+                { "page": "hilos_status_history", "label": "History" }
+              ]
+            },
+            "windows": {
+              "hilosStatusWorks": {
+                "rows": [
+                  {
+                    "rowKey": 7,
+                    "slots": {
+                      "work": {
+                        "id": 7,
+                        "publicId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "title": "Database upgrade",
+                        "description": null,
+                        "componentKeys": ["service"],
+                        "startsAt": 1925089445000,
+                        "endsAt": 1925093106000,
+                        "version": 1,
+                        "canceledAt": null,
+                        "consumedAt": null,
+                        "expiredAt": null,
+                        "lastMailQueuedAt": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "startsAt", "direction": "asc" }],
+                "filter": {},
+                "limit": 32,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "starts_at": 1925089445000, "id": 7 },
+                "lastAnchor": { "starts_at": 1925089445000, "id": 7 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

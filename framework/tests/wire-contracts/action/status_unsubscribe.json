@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "status_unsubscribe",
+        "data": {
+          "token": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        },
+        "requestId": "2"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "status_unsubscribe",
+          "reply": {
+            "status": "unsubscribed"
+          },
+          "requestId": "2"
+        },
+        "outcome": "success",
+        "requestId": "2"
+      }
+    }
+  }
+}

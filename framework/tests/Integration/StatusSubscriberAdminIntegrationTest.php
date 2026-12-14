@@ -32,6 +32,8 @@ use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
@@ -72,7 +74,11 @@ use Hilos\Status\DTO\StatusSubscriberCountsData;
 use Hilos\Status\StatusAgent;
 use Hilos\Tables\Status\HilosStatusSubscribersTable;
 use Hilos\Tests\Fixtures\StatusPublicVolume;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use ReflectionProperty;
@@ -488,6 +494,51 @@ final class StatusSubscriberAdminIntegrationTest extends FrameworkIntegrationTes
         self::assertCount(1, Database::sql('SELECT id FROM hilos_status_subscriber WHERE id = ?', [$id])->rows());
     }
 
+    public function testRemoveSubscriberWireContract(): void
+    {
+        self::assertSame(1, $this->subscriber('reader@example.test', 1_735_689_600_000, confirmed: true));
+        $removed = null;
+        $missing = null;
+        $this->probe->watch = true;
+        WireContract::read('action/hilos_status_subscriber_remove.json')->prove([
+            'request' => function (WireContractCase $case) use (&$removed): void {
+                $removed = $this->removeSubscriberFromWire($case, '1');
+                self::assertSame([false], $this->probe->afterCommitTransactions);
+                self::assertNull($this->probe->writes[0]['queued']);
+                self::assertFalse(isset(Hilos::$db->statusSubscribers[1]));
+            },
+            'success' => static function (WireContractCase $case) use (&$removed): void {
+                self::assertInstanceOf(SignalDTO::class, $removed);
+                $case->assertSent(WireContractServer::frame($removed));
+            },
+            'refused-request' => function (WireContractCase $case) use (&$missing): void {
+                $missing = $this->removeSubscriberFromWire($case, '2');
+                self::assertCount(1, $this->probe->writes);
+            },
+            'refused' => static function (WireContractCase $case) use (&$missing): void {
+                self::assertInstanceOf(SignalDTO::class, $missing);
+                $case->assertSent(WireContractServer::frame($missing));
+            },
+        ]);
+    }
+
+    public function testSubscribersFirstResponseWireContract(): void
+    {
+        self::assertSame(1, $this->subscriber('reader@example.test', 1_735_689_600_000, confirmed: true));
+        WireContract::read('page/hilos_status_subscribers.json')->prove([
+            'first-response' => function (WireContractCase $case): void {
+                $this->drain();
+                $this->open();
+                $frames = $this->drain();
+                self::assertCount(1, $frames);
+                self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
+                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
+                $case->assertSent(WireContractServer::frame($frames[0]));
+            },
+        ]);
+    }
+
     public function testRemovalCommitsBeforeAckRevokesOldLinksAndNeverTargetsARecreatedAddress(): void
     {
         $id = $this->subscriber('one@example.net', 1000);
@@ -656,6 +707,29 @@ final class StatusSubscriberAdminIntegrationTest extends FrameworkIntegrationTes
     }
 
     /**
+     * @param WireContractCase $case Browser sample request
+     * @param string $requestId Expected browser correlation
+     * @return SignalDTO Actual queued browser acknowledgment
+     */
+    private function removeSubscriberFromWire(WireContractCase $case, string $requestId): SignalDTO
+    {
+        $this->drain();
+        $action = HilosSignalConstants::HILOS_STATUS_SUBSCRIBER_REMOVE;
+        $socket = WebSocketClientTestProbe::createSocketless();
+        $socket->acceptKey = 'ak-status';
+        $socket->acceptedActions = [$action];
+        $socket->acceptJson($case->json());
+        $frames = $this->drain();
+        self::assertCount(1, $frames);
+        self::assertSame(SignalTypeConstants::ACTION, $frames[0]->signalType->getType());
+        $request = $frames[0]->data;
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+        self::assertSame(new WebSocketActionSignalDTO('ak-status', $action, ['subscriberId' => 1], $requestId)->toArray(), $request->toArray());
+
+        return $this->acknowledgeRemoval($this->dispatchRemoval($request));
+    }
+
+    /**
      * @param string $action Production page action name
      * @param array<string, mixed> $payload Raw client body
      * @param string $requestId Original correlation
@@ -664,22 +738,46 @@ final class StatusSubscriberAdminIntegrationTest extends FrameworkIntegrationTes
     private function submit(string $action, array $payload, string $requestId = 'button-1'): HandoverAnswerSignalData
     {
         $this->drain();
-        $this->gatekeeper->dispatchAction(new WebSocketActionSignalDTO('ak-status', $action, $payload, $requestId), 'websocket');
+        $answer = $this->dispatchRemoval(new WebSocketActionSignalDTO('ak-status', $action, $payload, $requestId));
+        $this->acknowledgeRemoval($answer);
+        return $answer;
+    }
+
+    /**
+     * @param WebSocketActionSignalDTO $request Request received by the page
+     * @return HandoverAnswerSignalData Committed owner outcome
+     */
+    private function dispatchRemoval(WebSocketActionSignalDTO $request): HandoverAnswerSignalData
+    {
+        $this->gatekeeper->dispatchAction($request, SignalSource::WEBSOCKET);
         $forwarded = $this->drain();
         self::assertCount(1, $forwarded, 'No ack at forwarding time');
-        self::assertSame($requestId, $forwarded[0]->data->data->requestId);
-        self::assertSame($payload['subscriberId'], $forwarded[0]->data->data->subscriberId);
+        $ask = $forwarded[0]->data->data;
+        self::assertInstanceOf(StatusRemoveSubscriberSignalData::class, $ask);
+        self::assertSame($request->requestId, $ask->requestId);
+        self::assertSame($request->data['subscriberId'], $ask->subscriberId);
         $this->deliver($forwarded[0]);
         $answer = $this->answer($this->drain());
-        self::assertSame($requestId, $answer->requestId);
-        self::assertSame($action, $answer->action);
+        self::assertSame($request->requestId, $answer->requestId);
+        self::assertSame($request->action, $answer->action);
+        return $answer;
+    }
+
+    /**
+     * @param HandoverAnswerSignalData $answer Real owner outcome
+     * @return SignalDTO Correlated browser acknowledgment
+     */
+    private function acknowledgeRemoval(HandoverAnswerSignalData $answer): SignalDTO
+    {
         $this->deliverAnswer($answer);
         $acks = $this->drain();
         self::assertCount(1, $acks);
         self::assertSame($answer->error === null ? SignalConstants::ACTION_SUCCESS : SignalConstants::ACTION_ERROR,
             $acks[0]->signalName->getName());
-        self::assertSame($requestId, $acks[0]->data->data->requestId);
-        return $answer;
+        self::assertInstanceOf(WebSocketSignalData::class, $acks[0]->data);
+        self::assertSame($answer->acceptKey, $acks[0]->data->targetAcceptKey);
+        self::assertSame($answer->requestId, $acks[0]->data->data->requestId);
+        return $acks[0];
     }
 
     /** @param SignalDTO $frame Transport frame to route and deliver to its declared Status owner */

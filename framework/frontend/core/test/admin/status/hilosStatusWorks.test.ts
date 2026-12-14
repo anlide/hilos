@@ -14,6 +14,7 @@ import {
   HILOS_STATUS_WORK_ACTION_COPY,
   type HilosStatusWorkCreate,
   type HilosStatusWorkForm,
+  type HilosStatusWorkRequest,
   type HilosStatusWorkRow,
 } from '../../../src/admin/status/index.js'
 import { HILOS_VIEW_MODE_COPY } from '../../../src/state/viewMode.js'
@@ -29,8 +30,13 @@ import {
 import { bindTimeZoneState } from '../../../src/timeZone/timeZoneState.js'
 import { bindTabLanguageState } from '../../../src/language/tabLanguageState.js'
 import { Socket } from '../../status/fixtures.js'
-import { harness, overview } from './fixtures.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../../wireContract/wireContract.js'
+import { harness, openStatusWireSocket, overview } from './fixtures.js'
 import { normalizeTableRow } from '../../../src/state/normalizer.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import type { DateTimePickerController } from '../../../src/primitives/dateTimePicker.js'
 import type {
@@ -154,6 +160,133 @@ function fillForm(
   form.patchForm(filledForm)
   typeWindow(form, 'start', '2031-01-02T03:04:05')
   typeWindow(form, 'end', '2031-01-02T04:05:06')
+}
+
+const wireWorksCatalog = {
+  components: [
+    { componentKey: 'service', name: 'Service' },
+    { componentKey: 'mail', name: 'Mail' },
+  ],
+  upcomingCount: 1,
+  nextWork: {
+    ...work,
+    id: announcement.publicId,
+    title: announcement.title,
+    startsAt: announcement.startsAt,
+    endsAt: announcement.endsAt,
+  },
+}
+
+function openWorksWirePage() {
+  const { context, socket } = openStatusWireSocket()
+  const { connection, scopes } = context
+  const user = { type: 'users', id: '1' }
+  scopes.session.data.set('currentUser', user)
+  scopes.session.entities.upsert(user, { admin: true })
+  const releaseAccess = bindAdminAccess(scopes)
+  const releaseZone = bindTimeZoneState(connection)
+  socket.push('handshake_response', {
+    entities: { currentUser: { id: 1, timeZone: 'UTC' } },
+  })
+  const pages = bindPageScope(connection, scopes)
+  pages.releaseOnSession()
+  pages.subscribe(HilosPages.STATUS_WORKS)
+  const state = createHilosStatusWorksState(context)
+  const table = createHilosStatusWorksTable(context)
+  state.start()
+  table.start()
+  return {
+    context,
+    socket,
+    state,
+    table,
+    showWork(value = announcement) {
+      socket.push('page_response', {
+        page,
+        payload: {
+          data: { statusWorks: wireWorksCatalog },
+          windows: {
+            [tableKey]: {
+              rows: [row(value)],
+              sort: openingSort,
+              filter: {},
+              limit: 25,
+              totalCount: 1,
+              totalExact: true,
+              firstAnchor: null,
+              lastAnchor: null,
+            },
+          },
+        },
+      })
+    },
+    dispose() {
+      table.dispose()
+      state.dispose()
+      pages.unsubscribe()
+      releaseZone()
+      releaseAccess()
+      connection.close()
+    },
+  }
+}
+
+function workWireProofs(
+  { context, socket }: ReturnType<typeof openWorksWirePage>,
+  controller: HilosStatusWorkRequest & {
+    submit(): Promise<boolean>
+  },
+  prepare: (refused: boolean) => void,
+  message: string,
+  reason: string,
+) {
+  let pending: Promise<boolean>
+  const request = (refused: boolean) => (wire: WireContractCase) => {
+    prepare(refused)
+    socket.send.mockClear()
+    pending = controller.submit()
+    expect(socket.send).toHaveBeenCalledTimes(1)
+    wire.expectSent(String(socket.send.mock.lastCall?.[0]))
+  }
+  return {
+    request: request(false),
+    'refused-request': request(true),
+    async success({ text }: WireContractCase) {
+      const received = vi.fn()
+      const off = context.connection.on('actionSuccess', received)
+      try {
+        socket.emit('message', { data: text })
+        expect(received).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            requestId: controller.requestId.get(),
+            message,
+          }),
+        )
+        expect(await pending).toBe(true)
+        expect(controller.success.get()).toBe(message)
+      } finally {
+        off()
+      }
+    },
+    async refused({ text }: WireContractCase) {
+      const received = vi.fn()
+      const off = context.connection.on('actionError', received)
+      try {
+        socket.emit('message', { data: text })
+        expect(received).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            requestId: controller.requestId.get(),
+            reason,
+          }),
+        )
+        expect(await pending).toBe(false)
+        expect(controller.error.get()).toBe(reason)
+        expect(controller.failure.get()?.outcome).toBe('fail')
+      } finally {
+        off()
+      }
+    },
+  }
 }
 
 function setup(zone = 'UTC') {
@@ -374,6 +507,38 @@ describe('scheduled maintenance wire readers', () => {
 })
 
 describe('Works page state and viewport', () => {
+  it('applies the complete Works wire response and its first window', async () => {
+    await readWireContract('page/hilos_status_works.json').prove({
+      'first-response'({ text }) {
+        const h = openWorksWirePage()
+        try {
+          expect(h.state.data.get()).toBeNull()
+          h.socket.emit('message', { data: text })
+
+          expect(h.context.scopes.page()?.key).toBe(HilosPages.STATUS_WORKS)
+          expect(pageIdentity(h.context.scopes).get()).toMatchObject({
+            label: 'Scheduled maintenance',
+            pageHeadOwner: { page: HilosPages.STATUS, label: 'Status' },
+            pageTabs: [
+              { page: HilosPages.STATUS, label: 'Overview' },
+              { page: HilosPages.STATUS_WORKS, label: 'Scheduled maintenance' },
+              { page: HilosPages.STATUS_HISTORY, label: 'History' },
+            ],
+          })
+          expect(h.state.data.get()).toEqual(wireWorksCatalog)
+          expect(
+            h.table.controller.rows.get().map((entry) => entry.row),
+          ).toEqual([announcement])
+          expect(h.context.connection.tableWindowDescriptors()).toHaveProperty(
+            tableKey,
+          )
+        } finally {
+          h.dispose()
+        }
+      },
+    })
+  })
+
   it('replays the opening answer at mount and disposes observed rows before the next scope opens', async () => {
     const socket = new Socket()
     const connection = new HilosConnection({
@@ -576,6 +741,91 @@ describe('Works page state and viewport', () => {
 })
 
 describe('Works create, edit and cancel', () => {
+  it('sends schedule and applies its success and overlap refusal on the wire', async () => {
+    const h = openWorksWirePage()
+    const create = createHilosStatusWorkCreate(h.context, h.state)
+    try {
+      h.showWork()
+      create.start()
+      await readWireContract('action/hilos_status_work_schedule.json').prove(
+        workWireProofs(
+          h,
+          create,
+          () => {
+            expect(create.open()).toBe(true)
+            fillForm(create)
+          },
+          'Maintenance scheduled.',
+          'This maintenance window overlaps another announcement. Choose a different time.',
+        ),
+      )
+      expect(create.opened.get()).toBe(true)
+      expect(create.form.get().title).toBe(filledForm.title)
+    } finally {
+      create.dispose()
+      h.dispose()
+    }
+  })
+
+  it('sends changes and retains the draft on a stale-version wire refusal', async () => {
+    const h = openWorksWirePage()
+    const edit = createHilosStatusWorkEdit(h.context, h.table, h.state)
+    try {
+      h.showWork()
+      edit.start()
+      await readWireContract('action/hilos_status_work_change.json').prove(
+        workWireProofs(
+          h,
+          edit,
+          (refused) => {
+            expect(edit.open('7')).toBe(true)
+            edit.patchForm({
+              title: refused ? 'Earlier draft' : 'Database upgrade revised',
+              description: 'Read-only for an hour.',
+              componentKeys: ['mail'],
+            })
+          },
+          'Maintenance changed.',
+          'This maintenance announcement changed in another window. Review its current values before saving.',
+        ),
+      )
+      expect(edit.opened.get()).toBe(true)
+      expect(edit.form.get().title).toBe('Earlier draft')
+    } finally {
+      edit.dispose()
+      h.dispose()
+    }
+  })
+
+  it('sends cancellation from stale and refreshed work windows on the wire', async () => {
+    const h = openWorksWirePage()
+    const cancel = createHilosStatusWorkCancel(h.context, h.table)
+    try {
+      h.showWork()
+      cancel.start()
+      await readWireContract('action/hilos_status_work_cancel.json').prove(
+        workWireProofs(
+          h,
+          cancel,
+          (refused) => {
+            if (!refused) {
+              expect(cancel.opened.get()).toBe(true)
+              cancel.close()
+              h.showWork({ ...announcement, version: 2 })
+            }
+            expect(cancel.open('7')).toBe(true)
+          },
+          'Maintenance canceled.',
+          'This maintenance announcement changed in another window. Review its current values before saving.',
+        ),
+      )
+      expect(cancel.opened.get()).toBe(false)
+    } finally {
+      cancel.dispose()
+      h.dispose()
+    }
+  })
+
   it('refuses missing inputs, unknown or duplicate component keys and reversed times without changing the form', async () => {
     const h = setup()
     try {

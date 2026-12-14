@@ -1,0 +1,56 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_status_work_schedule",
+        "data": {
+          "title": "Database upgrade",
+          "description": null,
+          "componentKeys": ["service"],
+          "startsAt": 1925089445000,
+          "endsAt": 1925093106000
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_status_work_schedule", "requestId": "1", "message": "Maintenance scheduled." },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_status_work_schedule",
+        "data": {
+          "title": "Database upgrade",
+          "description": null,
+          "componentKeys": ["service"],
+          "startsAt": 1925089445000,
+          "endsAt": 1925093106000
+        },
+        "requestId": "2"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_status_work_schedule",
+          "reason": "This maintenance window overlaps another announcement. Choose a different time.",
+          "requestId": "2"
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    }
+  }
+}

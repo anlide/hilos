@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Closure;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -29,19 +33,32 @@ use Hilos\Hilos;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Status\DTO\StatusChangeWorkSignalData;
 use Hilos\Status\StatusAgent;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
 use Hilos\Tests\Fixtures\StatusWorksEnvironment;
 use Hilos\Tests\Fixtures\StatusWorksHilos;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Utils\Helpers\TimeHelper;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use ReflectionProperty;
 
 /** Real page -> worker -> owner -> SQL -> page ack; real commits are essential for mail/announcement assertions. */
 final class StatusWorksActionsIntegrationTest extends FrameworkIntegrationTestCase
 {
+    use IsolatedTestTimeLimit;
+
     private StatusWorksEnvironment $env;
 
+    /** Loads the wire clock in its PHPUnit child before the owner can read TimeHelper. */
     protected function setUp(): void
     {
+        if (str_ends_with($this->name(), 'WireContract')) {
+            require __DIR__ . '/StatusWorksWireClock.php';
+        }
         parent::setUp();
         $this->env = new StatusWorksEnvironment();
     }
@@ -55,6 +72,83 @@ final class StatusWorksActionsIntegrationTest extends FrameworkIntegrationTestCa
         } finally {
             parent::tearDown();
         }
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testScheduleWorkWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_STATUS_WORK_SCHEDULE;
+        $payload = $this->wireWorkForm();
+        WireContract::read('action/hilos_status_work_schedule.json')->prove([
+            ...$this->workWireAttempt($action, '1', $payload, 'request', 'success'),
+            ...$this->workWireAttempt($action, '2', $payload, 'refused-request', 'refused'),
+        ]);
+        self::assertCount(1, Database::sql('SELECT id FROM hilos_status_work')->rows());
+        $row = $this->row();
+        self::assertSame('Database upgrade', $row['title']);
+        self::assertNull($row['description']);
+        self::assertSame('1925089445000', $row['starts_at']);
+        self::assertSame('1925093106000', $row['ends_at']);
+        self::assertSame('1767225600000', $row['created_at']);
+        self::assertSame([['component_key' => 'service']], Database::sql('SELECT component_key FROM hilos_status_work_component')->rows());
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testChangeWorkWireContract(): void
+    {
+        $this->seedWireWork(version: 1);
+        $action = HilosSignalConstants::HILOS_STATUS_WORK_CHANGE;
+        $payload = $this->target() + array_replace($this->wireWorkForm(), [
+            'title' => 'Database upgrade revised', 'description' => 'Read-only for an hour.', 'componentKeys' => ['mail'],
+        ]);
+        $stale = array_replace($payload, ['title' => 'Earlier draft']);
+        WireContract::read('action/hilos_status_work_change.json')->prove([
+            ...$this->workWireAttempt($action, '1', $payload, 'request', 'success'),
+            ...$this->workWireAttempt($action, '2', $stale, 'refused-request', 'refused'),
+        ]);
+        $row = $this->row();
+        self::assertSame('Database upgrade revised', $row['title']);
+        self::assertSame('Read-only for an hour.', $row['description']);
+        self::assertSame('1767225600000', $row['updated_at']);
+        self::assertSame('2', $row['version']);
+        self::assertSame([['component_key' => 'mail']], Database::sql('SELECT component_key FROM hilos_status_work_component')->rows());
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testCancelWorkWireContract(): void
+    {
+        $this->seedWireWork(version: 2);
+        $action = HilosSignalConstants::HILOS_STATUS_WORK_CANCEL;
+        $current = $this->target();
+        $stale = array_replace($current, ['expectedVersion' => 1]);
+        WireContract::read('action/hilos_status_work_cancel.json')->prove([
+            ...$this->workWireAttempt($action, '1', $stale, 'refused-request', 'refused'),
+            ...$this->workWireAttempt($action, '2', $current, 'request', 'success'),
+        ]);
+        $row = $this->row();
+        self::assertSame('1767225600000', $row['canceled_at']);
+        self::assertSame('3', $row['version']);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testWorksFirstResponseWireContract(): void
+    {
+        $this->seedWireWork(version: 1);
+        WireContract::read('page/hilos_status_works.json')->prove([
+            'first-response' => function (WireContractCase $case): void {
+                $this->env->open();
+                $frames = $this->env->drain();
+                self::assertCount(1, $frames);
+                self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
+                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
+                $case->assertSent(WireContractServer::frame($frames[0]));
+            },
+        ]);
     }
 
     public function testScheduleChangeNoopConflictCancelAndStaleIdentityUseRealHandover(): void
@@ -448,6 +542,85 @@ final class StatusWorksActionsIntegrationTest extends FrameworkIntegrationTestCa
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
         self::assertSame([], $this->env->drain());
         self::assertSame(0, StatusWorksData::read()->upcomingCount);
+    }
+
+    /** @return array{title: string, description: ?string, componentKeys: list<string>, startsAt: int, endsAt: int} Example form */
+    private function wireWorkForm(): array
+    {
+        return [
+            'title' => 'Database upgrade',
+            'description' => null,
+            'componentKeys' => ['service'],
+            'startsAt' => 1_925_089_445_000,
+            'endsAt' => 1_925_093_106_000,
+        ];
+    }
+
+    /** @param int $version Persisted version from which the test opens its first window */
+    private function seedWireWork(int $version): void
+    {
+        $form = $this->wireWorkForm();
+        Database::sql(
+            'INSERT INTO hilos_status_work (id, public_id, title, starts_at, ends_at, created_at, updated_at, version)'
+            . ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [7, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', $form['title'], $form['startsAt'], $form['endsAt'],
+                1_735_689_600_000, 1_735_689_600_000, $version],
+        );
+        Database::sql('INSERT INTO hilos_status_work_component (work_id, component_key) VALUES (?, ?)', [7, 'service']);
+        Hilos::$db->forgetLoadedDataForTest();
+    }
+
+    /**
+     * @param string $action Status work action
+     * @param string $requestId Browser correlation for this attempt
+     * @param array<string, mixed> $payload Expected form fields
+     * @param string $requestCase Browser sample case
+     * @param string $replyCase Server sample case
+     * @return array<string, Closure(WireContractCase): void> Proofs for the request and its queued answer
+     */
+    private function workWireAttempt(string $action, string $requestId, array $payload, string $requestCase, string $replyCase): array
+    {
+        $ack = null;
+        return [
+            $requestCase => function (WireContractCase $case) use ($action, $requestId, $payload, &$ack): void {
+                self::assertSame([], $this->env->drain());
+                $socket = WebSocketClientTestProbe::createSocketless();
+                $socket->acceptKey = 'ak-status';
+                $socket->acceptedActions = [$action];
+                $socket->acceptJson($case->json());
+                $frames = $this->env->drain();
+                self::assertCount(1, $frames);
+                self::assertSame(SignalTypeConstants::ACTION, $frames[0]->signalType->getType());
+                $request = $frames[0]->data;
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+                self::assertSame(new WebSocketActionSignalDTO('ak-status', $action, $payload, $requestId)->toArray(), $request->toArray());
+
+                $this->env->gatekeeper->dispatchAction($request, SignalSource::WEBSOCKET);
+                $forwarded = $this->env->drain();
+                self::assertCount(1, $forwarded, 'No ack at forwarding time');
+                self::assertInstanceOf(AgentSignalData::class, $forwarded[0]->data);
+                $ask = $forwarded[0]->data->data;
+                self::assertSame($requestId, $ask->requestId);
+                foreach ($payload as $field => $value) {
+                    self::assertSame($value, $ask->$field, $field);
+                }
+                $answer = $this->env->land($forwarded[0]);
+                self::assertSame($action, $answer->action);
+                self::assertSame($requestId, $answer->requestId);
+                $this->env->gatekeeper->dispatchAgentSignal(new AgentSignalData($answer), HilosAgentType::HILOS_STATUS,
+                    HilosSignalConstants::HILOS_STATUS_WORK_WRITE_DONE);
+                $acks = $this->env->drain();
+                self::assertCount(1, $acks);
+                self::assertInstanceOf(WebSocketSignalData::class, $acks[0]->data);
+                self::assertSame('ak-status', $acks[0]->data->targetAcceptKey);
+                self::assertSame($requestId, $acks[0]->data->data->requestId);
+                $ack = $acks[0];
+            },
+            $replyCase => static function (WireContractCase $case) use (&$ack): void {
+                self::assertInstanceOf(SignalDTO::class, $ack);
+                $case->assertSent(WireContractServer::frame($ack));
+            },
+        ];
     }
 
     /** @return array<string, mixed> Whole-second future form values */

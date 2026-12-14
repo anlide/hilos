@@ -1,16 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SIGNAL_TYPE_ACTION_SUCCESS } from '../../src/protocol/constants.js'
 import {
   createStatusSubscription,
   STATUS_SUBSCRIPTION_COPY,
+  STATUS_UNSUBSCRIBE_PREVIEW_ACTION,
 } from '../../src/status/index.js'
 import { hilosToasts } from '../../src/state/toasts.js'
 import { subscribeSignal } from '../../src/state/signal.js'
-import { harness } from '../admin/status/fixtures.js'
+import { harness, openStatusWireSocket } from '../admin/status/fixtures.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../wireContract/wireContract.js'
 
 const token = 'ab'.repeat(32)
 const fragment = (kind: string) => `#status-${kind}=${token}`
-function setup(hash = '') {
-  const h = harness()
+function testAddress(hash: string) {
   const location = { hash, pathname: '/status', search: '?theme=system' }
   const history = {
     state: { entry: 1 },
@@ -29,14 +34,8 @@ function setup(hash = '') {
       offAddress()
     }
   })
-  const address = { location, history, onChange }
-  const controller = createStatusSubscription(h.context, {
-    address,
-  })
   return {
-    ...h,
-    address,
-    controller,
+    address: { location, history, onChange },
     history,
     location,
     onChange,
@@ -45,6 +44,19 @@ function setup(hash = '') {
       location.hash = hash
       for (const listener of addressListeners) listener()
     },
+  }
+}
+
+function setup(hash = '') {
+  const h = harness()
+  const address = testAddress(hash)
+  const controller = createStatusSubscription(h.context, {
+    address: address.address,
+  })
+  return {
+    ...h,
+    ...address,
+    controller,
     answer(reply: unknown, index = h.sent.length - 1) {
       const sent = h.sent[index]!
       h.emit('actionSuccess', {
@@ -63,10 +75,167 @@ function setup(hash = '') {
     },
   }
 }
+
+const wireEmail = 'reader@example.test'
+const wireUnsubscribeLink = `#status-unsubscribe=${'cd'.repeat(32)}`
+const wireMaskedEmail = 'r****ader@example.test'
+const unavailableReason =
+  'Status subscriptions are unavailable. Try again later.'
+const staleLinkReason =
+  'This subscription link is invalid or has expired. Request a new link.'
+
+function openSubscriptionWire() {
+  const { context, socket } = openStatusWireSocket()
+  const { address, navigate } = testAddress('')
+  const controller = createStatusSubscription(context, { address })
+  controller.start()
+  return {
+    controller,
+    navigate,
+    expectRequest(sample: WireContractCase) {
+      expect(controller.step.get()).toBe('pending')
+      const sent = socket.send.mock.lastCall?.[0]
+      if (typeof sent !== 'string')
+        throw new Error('No action sent to the socket')
+      sample.expectSent(sent)
+    },
+    async receive(text: string) {
+      socket.emit('message', { data: text })
+      await vi.advanceTimersByTimeAsync(0)
+    },
+    dispose() {
+      controller.dispose()
+      context.connection.close()
+    },
+  }
+}
+
 beforeEach(() => vi.useFakeTimers())
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
+})
+
+describe('public Status subscription wire contracts', () => {
+  it('sends the subscription email and applies the check-inbox reply or service refusal', async () => {
+    const h = openSubscriptionWire()
+    const submit = (sample: WireContractCase) => {
+      h.controller.open()
+      h.controller.setDraft({ email: wireEmail })
+      void h.controller.submit()
+      h.expectRequest(sample)
+    }
+    try {
+      await readWireContract('action/status_subscribe.json').prove({
+        request: submit,
+        async success({ text }) {
+          await h.receive(text)
+          expect(h.controller.step.get()).toBe('success')
+          expect(h.controller.success.get()).toBe(
+            STATUS_SUBSCRIPTION_COPY.checkInbox,
+          )
+        },
+        'refused-request': submit,
+        async refused({ text }) {
+          await h.receive(text)
+          expect(h.controller.step.get()).toBe('error')
+          expect(h.controller.error.get()).toBe(unavailableReason)
+        },
+      })
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('confirms a delivered link and reports the refusal when the link is reopened', async () => {
+    const h = openSubscriptionWire()
+    const confirm = (sample: WireContractCase) => {
+      h.navigate(fragment('confirm'))
+      h.expectRequest(sample)
+    }
+    try {
+      await readWireContract('action/status_subscription_confirm.json').prove({
+        request: confirm,
+        async success({ text }) {
+          await h.receive(text)
+          expect(h.controller.step.get()).toBe('success')
+          expect(h.controller.success.get()).toBe(
+            STATUS_SUBSCRIPTION_COPY.subscribed,
+          )
+        },
+        'refused-request': confirm,
+        async refused({ text }) {
+          await h.receive(text)
+          expect(h.controller.step.get()).toBe('error')
+          expect(h.controller.error.get()).toBe(staleLinkReason)
+        },
+      })
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('previews the masked recipient and reports the refusal when the subscription has ended', async () => {
+    const h = openSubscriptionWire()
+    const preview = (sample: WireContractCase) => {
+      h.navigate(wireUnsubscribeLink)
+      h.expectRequest(sample)
+    }
+    try {
+      await readWireContract('action/status_unsubscribe_preview.json').prove({
+        request: preview,
+        async success({ text }) {
+          await h.receive(text)
+          expect(h.controller.step.get()).toBe('ready')
+          expect(h.controller.maskedEmail.get()).toBe(wireMaskedEmail)
+          h.controller.close()
+        },
+        'refused-request': preview,
+        async refused({ text }) {
+          await h.receive(text)
+          expect(h.controller.step.get()).toBe('error')
+          expect(h.controller.error.get()).toBe(staleLinkReason)
+          expect(h.controller.maskedEmail.get()).toBeNull()
+        },
+      })
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('sends the unsubscribe token after preview and applies the correlated result', async () => {
+    const h = openSubscriptionWire()
+    try {
+      h.navigate(wireUnsubscribeLink)
+      await h.receive(
+        JSON.stringify({
+          type: SIGNAL_TYPE_ACTION_SUCCESS,
+          data: {
+            action: STATUS_UNSUBSCRIBE_PREVIEW_ACTION,
+            reply: { maskedEmail: wireMaskedEmail },
+          },
+          outcome: 'success',
+          requestId: '1',
+        }),
+      )
+      expect(h.controller.step.get()).toBe('ready')
+      await readWireContract('action/status_unsubscribe.json').prove({
+        request(sample) {
+          void h.controller.submit()
+          h.expectRequest(sample)
+        },
+        async success({ text }) {
+          await h.receive(text)
+          expect(h.controller.step.get()).toBe('success')
+          expect(h.controller.success.get()).toBe(
+            STATUS_SUBSCRIPTION_COPY.unsubscribed,
+          )
+        },
+      })
+    } finally {
+      h.dispose()
+    }
+  })
 })
 
 describe('public Status subscription', () => {

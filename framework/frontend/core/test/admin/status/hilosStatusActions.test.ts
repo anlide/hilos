@@ -6,8 +6,18 @@ import {
   type HilosStatusIncidentOperation,
 } from '../../../src/admin/status/index.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
+import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { hilosToasts } from '../../../src/state/toasts.js'
-import { harness, incident, overview } from './fixtures.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../../wireContract/wireContract.js'
+import {
+  harness,
+  incident,
+  openStatusWireSocket,
+  overview,
+} from './fixtures.js'
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -300,4 +310,163 @@ describe('Status mutation controller', () => {
       h.dispose()
     },
   )
+})
+
+function statusWireAction(
+  operation: HilosStatusIncidentOperation,
+  incidentId: number,
+  draft = '',
+) {
+  const { context, socket } = openStatusWireSocket()
+  const page = context.scopes.openPage(HilosPages.STATUS)
+  page.data.set(
+    'status',
+    overview({
+      incidents: [
+        incident({
+          incidentId,
+          publishedAt: operation === 'add-update' ? 1_800_000_000_000 : null,
+        }),
+      ],
+    }),
+  )
+  const user = { type: 'users', id: '1' }
+  context.scopes.session.data.set('currentUser', user)
+  context.scopes.session.entities.upsert(user, { admin: true })
+  const releaseAccess = bindAdminAccess(context.scopes)
+  const state = createHilosStatusState(context)
+  state.start()
+  const controller = createHilosStatusIncidentController(context, state)
+  controller.start()
+  controller.open(operation, incidentId)
+  controller.setDraft(draft)
+  return {
+    context,
+    socket,
+    controller,
+    dispose() {
+      controller.dispose()
+      state.dispose()
+      releaseAccess()
+      context.connection.close()
+    },
+  }
+}
+
+function proveStatusAction(
+  operation: HilosStatusIncidentOperation,
+  action: string,
+  incidentId: number,
+  draft = '',
+) {
+  return {
+    request: async (wire: WireContractCase) => {
+      const { socket, controller, dispose } = statusWireAction(
+        operation,
+        incidentId,
+        draft,
+      )
+      const pending = controller.submit()
+      try {
+        expect(socket.send).toHaveBeenCalledTimes(1)
+        wire.expectSent(String(socket.send.mock.lastCall?.[0]))
+      } finally {
+        dispose()
+        await pending
+      }
+    },
+    success: (message: string) => async (wire: WireContractCase) => {
+      const { context, socket, controller, dispose } = statusWireAction(
+        operation,
+        incidentId,
+        draft,
+      )
+      const received = vi.fn()
+      context.connection.on('actionSuccess', received)
+      const pending = controller.submit()
+      try {
+        socket.emit('message', { data: wire.text })
+        expect(received).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ action, requestId: '1', message }),
+        )
+        expect(await pending).toBe(true)
+        expect(controller.dialog.get()).toBeNull()
+      } finally {
+        dispose()
+        await pending
+      }
+    },
+    refusal: (reason: string) => async (wire: WireContractCase) => {
+      const { context, socket, controller, dispose } = statusWireAction(
+        operation,
+        incidentId,
+        draft,
+      )
+      const received = vi.fn()
+      context.connection.on('actionError', received)
+      const pending = controller.submit()
+      try {
+        socket.emit('message', { data: wire.text })
+        expect(received).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ action, requestId: '1', reason }),
+        )
+        expect(await pending).toBe(false)
+        expect(controller.failure.get()).toMatchObject({
+          action,
+          message: reason,
+          outcome: 'fail',
+        })
+        expect(controller.dialog.get()?.incident.incidentId).toBe(incidentId)
+        expect(controller.draft.get()).toBe(draft)
+      } finally {
+        dispose()
+        await pending
+      }
+    },
+  }
+}
+
+describe('Status incident wire contracts', () => {
+  it('sends publication cancellation and reads the correlated replies', async () => {
+    const proof = proveStatusAction(
+      'cancel-publication',
+      'hilos_status_cancel_publication',
+      1,
+    )
+    await readWireContract('action/hilos_status_cancel_publication.json').prove(
+      {
+        request: proof.request,
+        success: proof.success('Publication canceled.'),
+        ended: proof.refusal('This incident has already ended.'),
+      },
+    )
+  })
+
+  it('sends immediate publication and reads the correlated replies', async () => {
+    const action = 'hilos_status_publish_now'
+    const proof = proveStatusAction('publish-now', action, 1)
+    const canceled = proveStatusAction('publish-now', action, 2)
+    await readWireContract('action/hilos_status_publish_now.json').prove({
+      request: proof.request,
+      success: proof.success('Outage published.'),
+      'canceled-request': canceled.request,
+      canceled: canceled.refusal('Publication of this incident was canceled.'),
+    })
+  })
+
+  it('sends a team update and reads the correlated replies', async () => {
+    const proof = proveStatusAction(
+      'add-update',
+      'hilos_status_add_update',
+      1,
+      '  Service is recovering. Спасибо!  ',
+    )
+    await readWireContract('action/hilos_status_add_update.json').prove({
+      unpublished: proof.refusal(
+        'Publish this incident before adding a team update.',
+      ),
+      request: proof.request,
+      success: proof.success('Update published.'),
+    })
+  })
 })

@@ -10,6 +10,7 @@ import {
 } from '../../../src/admin/status/hilosStatusHistory.js'
 import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { normalizeTableRow } from '../../../src/state/normalizer.js'
@@ -20,7 +21,8 @@ import {
 } from '../../../src/subscription/bindPageScope.js'
 import { bindTimeZoneState } from '../../../src/timeZone/timeZoneState.js'
 import { Socket } from '../../status/fixtures.js'
-import { harness } from './fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { harness, openStatusWireSocket } from './fixtures.js'
 
 const page = HilosPages.STATUS_HISTORY
 const tableKey = 'hilosStatusHistory'
@@ -222,6 +224,69 @@ describe('Status History exact readers', () => {
 })
 
 describe('Status History standard viewport', () => {
+  it('applies the complete History wire response, catalog and first window', async () => {
+    await readWireContract('page/hilos_status_history.json').prove({
+      'first-response'({ text }) {
+        const { context, socket } = openStatusWireSocket()
+        const { connection, scopes } = context
+        const pages = bindPageScope(connection, scopes)
+        pages.releaseOnSession()
+        pages.subscribe(page)
+        const state = createHilosStatusHistoryState(context)
+        const table = createHilosStatusHistoryTable(context)
+        try {
+          state.start()
+          table.start()
+          socket.emit('message', { data: text })
+
+          expect(scopes.page()?.key).toBe(page)
+          expect(pageIdentity(scopes).get()).toMatchObject({
+            label: 'History',
+            pageHeadOwner: { page: HilosPages.STATUS, label: 'Status' },
+            pageTabs: [
+              { page: HilosPages.STATUS, label: 'Overview' },
+              { page: HilosPages.STATUS_WORKS, label: 'Scheduled maintenance' },
+              { page, label: 'History' },
+            ],
+          })
+          expect(state.data.get()).toEqual({
+            components: [
+              { componentKey: 'service', name: 'Service' },
+              { componentKey: 'mail', name: 'Mail' },
+              { componentKey: 'retired', name: 'retired' },
+            ],
+          })
+          expect(table.controller.rows.get().map((entry) => entry.row)).toEqual(
+            [
+              {
+                id: 'incident:1',
+                kind: 'incident',
+                sourceId: 1,
+                startedAt: 1000,
+                endedAt: 3000,
+                completionObservedAt: null,
+                publishedAt: null,
+                outcome: 'recovered_before_publication',
+                title: 'Saved component',
+                componentKeys: ['retired'],
+                severity: 'partial_outage',
+                announcementKnown: null,
+                workPublicId: null,
+              },
+            ],
+          )
+          expect(table.controller.order.get()).toEqual(sort)
+          expect(connection.tableWindowDescriptors()).toHaveProperty(tableKey)
+        } finally {
+          table.dispose()
+          state.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
   it('takes the first answer without extra asks, keeping page data, focus and pending independent', () => {
     const h = setup()
     h.state.start()

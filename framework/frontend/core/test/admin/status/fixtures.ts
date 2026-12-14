@@ -1,17 +1,37 @@
 import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import {
-  type HilosConnection,
+  HilosConnection,
   type ConnectionState,
 } from '../../../src/connection/HilosConnection.js'
 import { PROTECTED_MODE_INACTIVE } from '../../../src/protocol/protectedMode.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { PAGE_SIGNAL_SCHEMAS } from '../../../src/subscription/bindPageScope.js'
 import {
   type HilosStatusContext,
   type HilosStatusIncident,
   type HilosStatusOverviewData,
 } from '../../../src/admin/status/index.js'
+import { Socket } from '../../status/fixtures.js'
+
+export function openStatusWireSocket() {
+  const socket = new Socket()
+  const connection = new HilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+    projectSchemas: PAGE_SIGNAL_SCHEMAS,
+  })
+  const context: HilosStatusContext = {
+    connection,
+    scopes: new ScopeManager(),
+    actions: new ActionLifecycle(connection),
+  }
+  connection.connect()
+  socket.emit('open')
+
+  return { context, socket }
+}
 
 export function incident(
   overrides: Partial<HilosStatusIncident> = {},

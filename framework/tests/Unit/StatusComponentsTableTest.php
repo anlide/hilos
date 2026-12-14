@@ -13,7 +13,9 @@ use Hilos\Core\Browser\Config\BrowserTableFieldKey;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -28,15 +30,22 @@ use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Topology\TopologyValidator;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
+use Hilos\Pages\Status\AbstractHilosStatusComponentsPage;
+use Hilos\Pages\Status\AbstractHilosStatusPage;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\HilosStatusComponent;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\Status\HilosStatusComponentsTable;
 use Hilos\Tables\Status\HilosStatusComponentsTableRow;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Tests\Unit\Status\StatusFallbackHilos;
 use Hilos\Tests\Unit\Status\StatusProjectionHilos;
 use Hilos\Tests\Unit\Status\StatusReadTestCase;
+use PHPUnit\Framework\Attributes\TestWith;
 use ReflectionProperty;
 
 /** Real table declarations, read queries and BrowserContext viewport delivery. */
@@ -175,6 +184,34 @@ final class StatusComponentsTableTest extends StatusReadTestCase
         self::assertTrue(Hilos::$sr->getTableViewport(self::ACCEPT_KEY, HilosStatusComponentsTable::TABLE)->hasRow('alpha'));
     }
 
+    /** @param bool $withForeignBrowser Whether a different application already owns the context */
+    #[TestWith([false], 'unset browser')]
+    #[TestWith([true], 'foreign browser')]
+    public function testComponentsFirstResponseWireContract(bool $withForeignBrowser): void
+    {
+        $originalBrowser = Hilos::$browser;
+        $previousBrowser = null;
+        if ($withForeignBrowser) {
+            $previousBrowser = new IdentityTestBrowser(5, false);
+            $previousBrowser->bindHilosFacade(StatusFallbackHilos::class);
+        }
+
+        Hilos::$browser = $previousBrowser;
+        try {
+            $this->proveComponentsFirstResponse();
+            self::assertSame($previousBrowser, Hilos::$browser);
+            self::assertSame(StatusProjectionHilos::class, Hilos::appClass());
+            if ($previousBrowser !== null) {
+                self::assertSame(
+                    StatusFallbackHilos::class,
+                    (new ReflectionProperty(BrowserContext::class, 'hilosClass'))->getValue($previousBrowser),
+                );
+            }
+        } finally {
+            Hilos::$browser = $originalBrowser;
+        }
+    }
+
     public function testCountsIncidentsAndFreezeAllReachTheRealBrowserWithoutWholeWindowFrames(): void
     {
         $context = $this->browser();
@@ -232,6 +269,47 @@ final class StatusComponentsTableTest extends StatusReadTestCase
         self::assertArrayNotHasKey(PagePayload::staleSources, $rows[1]);
     }
 
+    private function proveComponentsFirstResponse(): void
+    {
+        $this->observe('zeta', 2);
+        $this->observe('alpha', 0);
+        $this->incident(3, 'alpha', 1_700_000_000_040);
+
+        $previousBrowser = Hilos::$browser;
+        $previousApp = Hilos::appClass();
+        try {
+            Hilos::$sr = new class extends SignalRouter {
+                /** @return class-string<Hilos> Project mounting the component page */
+                protected function hilosClass(): string
+                {
+                    return StatusComponentsWireApp::class;
+                }
+            };
+            Hilos::$table = new StatusComponentsTableFixture();
+            Hilos::$table->configure();
+            StatusComponentsWireApp::initBrowser(new IdentityTestBrowser(7, true));
+
+            $pageKey = StatusComponentsWirePage::PAGE;
+            $this->readySources(Hilos::$browser, $pageKey);
+            Hilos::$sr->subscribeToPage($pageKey, new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, $pageKey));
+            $page = new HilosPageFactory($this->owner, StatusComponentsWireApp::class)->getPage($pageKey);
+            WireContract::read('page/hilos_status_components.json')->prove([
+                'first-response' => function (WireContractCase $case) use ($page): void {
+                    $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+                    $frames = $this->drain();
+                    self::assertCount(1, $frames);
+                    self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
+                    self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+                    self::assertSame(self::ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
+                    $case->assertSent(WireContractServer::frame($frames[0]));
+                },
+            ]);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+            (new ReflectionProperty(Hilos::class, 'appClass'))->setValue(null, $previousApp);
+        }
+    }
+
     /** @return StatusComponentsBrowserFixture Browser bound to the real unactivated table */
     private function browser(): StatusComponentsBrowserFixture
     {
@@ -239,16 +317,25 @@ final class StatusComponentsTableTest extends StatusReadTestCase
         Hilos::$table->configure();
         $context = new StatusComponentsBrowserFixture();
         $context->bindHilosFacade(StatusProjectionHilos::class);
-        foreach ([SourceChange::KIND_RT => $context->rtSourceKeysOfPage(StatusComponentsBrowserFixture::PAGE),
-            SourceChange::KIND_DB => $context->dbSourceKeysOfPage(StatusComponentsBrowserFixture::PAGE)] as $kind => $keys) {
+        $this->readySources($context, StatusComponentsBrowserFixture::PAGE);
+        Hilos::$sr->subscribeToPage(StatusComponentsBrowserFixture::PAGE,
+            new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, StatusComponentsBrowserFixture::PAGE));
+        return $context;
+    }
+
+    /**
+     * @param BrowserContext $context Browser holding the page bindings
+     * @param string $page Subscribed page key
+     */
+    private function readySources(BrowserContext $context, string $page): void
+    {
+        foreach ([SourceChange::KIND_RT => $context->rtSourceKeysOfPage($page),
+            SourceChange::KIND_DB => $context->dbSourceKeysOfPage($page)] as $kind => $keys) {
             foreach ($keys as $key) {
                 SourceInterestRegistry::register($kind, $key, self::CONSUMER);
                 SourceInterestRegistry::markReady($kind, $key);
             }
         }
-        Hilos::$sr->subscribeToPage(StatusComponentsBrowserFixture::PAGE,
-            new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, StatusComponentsBrowserFixture::PAGE));
-        return $context;
     }
 
     /**
@@ -272,6 +359,23 @@ final class StatusComponentsTableTest extends StatusReadTestCase
         }
         return $deltas;
     }
+}
+
+abstract class StatusComponentsWireApp extends StatusProjectionHilos
+{
+    public const array PAGES = [
+        StatusComponentsWireOverviewPage::PAGE => StatusComponentsWireOverviewPage::class,
+        StatusComponentsWirePage::PAGE => StatusComponentsWirePage::class,
+    ];
+    public const array PAGE_TABLES = [StatusComponentsWirePage::PAGE => [HilosStatusComponentsTable::TABLE => []]];
+}
+
+final class StatusComponentsWireOverviewPage extends AbstractHilosStatusPage
+{
+}
+
+final class StatusComponentsWirePage extends AbstractHilosStatusComponentsPage
+{
 }
 
 final class StatusComponentsTableFixture extends TableContext

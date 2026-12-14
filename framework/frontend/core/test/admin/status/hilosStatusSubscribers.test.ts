@@ -12,6 +12,7 @@ import {
 import { HILOS_VIEW_MODE_COPY } from '../../../src/state/viewMode.js'
 import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
@@ -26,7 +27,11 @@ import {
   PAGE_SIGNAL_SCHEMAS,
 } from '../../../src/subscription/bindPageScope.js'
 import { Socket } from '../../status/fixtures.js'
-import { harness } from './fixtures.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../../wireContract/wireContract.js'
+import { harness, openStatusWireSocket } from './fixtures.js'
 
 const subscriber = {
   id: 7,
@@ -41,6 +46,44 @@ const row = (value = subscriber) => ({
 const page = 'hilos_status_subscribers'
 const tableKey = 'hilosStatusSubscribers'
 const openingSort = [{ field: 'subscribedAt', direction: 'desc' as const }]
+
+const wireSubscriber = {
+  id: 1,
+  email: 'reader@example.test',
+  subscribedAt: 1_735_689_600_000,
+  confirmed: true,
+}
+const wireSubscriberCounts = { confirmedCount: 1, pendingCount: 0 }
+
+function openSubscribersWirePage() {
+  const { context, socket } = openStatusWireSocket()
+  const { connection, scopes } = context
+  const user = { type: 'users', id: '1' }
+  scopes.session.data.set('currentUser', user)
+  scopes.session.entities.upsert(user, { admin: true })
+  const releaseAccess = bindAdminAccess(scopes)
+  const pages = bindPageScope(connection, scopes)
+  pages.releaseOnSession()
+  pages.subscribe(HilosPages.STATUS_SUBSCRIBERS)
+  const state = createHilosStatusSubscribersState(context)
+  const table = createHilosStatusSubscribersTable(context)
+  state.start()
+  table.start()
+  return {
+    context,
+    socket,
+    state,
+    table,
+    dispose() {
+      table.dispose()
+      state.dispose()
+      pages.unsubscribe()
+      releaseAccess()
+      connection.close()
+    },
+  }
+}
+
 function setup(viewer = false) {
   const h = harness(HilosPages.STATUS_SUBSCRIBERS)
   if (viewer) h.viewer()
@@ -198,6 +241,39 @@ describe('Status subscriber wire', () => {
 })
 
 describe('Status subscribers viewport and page state', () => {
+  it('applies the complete Subscribers wire response and its first window', async () => {
+    await readWireContract('page/hilos_status_subscribers.json').prove({
+      'first-response'({ text }) {
+        const h = openSubscribersWirePage()
+        try {
+          expect(h.state.counts.get()).toBeNull()
+          h.socket.emit('message', { data: text })
+
+          expect(h.context.scopes.page()?.key).toBe(
+            HilosPages.STATUS_SUBSCRIBERS,
+          )
+          expect(pageIdentity(h.context.scopes).get()).toMatchObject({
+            label: 'Subscribers',
+            pageHeadOwner: { page: HilosPages.STATUS, label: 'Status' },
+            pageTabs: [
+              { page: HilosPages.STATUS, label: 'Overview' },
+              { page: HilosPages.STATUS_SUBSCRIBERS, label: 'Subscribers' },
+            ],
+          })
+          expect(h.state.counts.get()).toEqual(wireSubscriberCounts)
+          expect(
+            h.table.controller.rows.get().map((entry) => entry.row),
+          ).toEqual([wireSubscriber])
+          expect(h.context.connection.tableWindowDescriptors()).toHaveProperty(
+            tableKey,
+          )
+        } finally {
+          h.dispose()
+        }
+      },
+    })
+  })
+
   it.each([false, true])(
     'leaves replayed observed rows before the next subscription with pending removal = %s',
     async (removing) => {
@@ -539,6 +615,76 @@ describe('Status subscribers viewport and page state', () => {
 })
 
 describe('Status remove subscriber controller', () => {
+  it('sends removal and applies its success and missing-subscriber refusal on the wire', async () => {
+    const h = openSubscribersWirePage()
+    const controller = createHilosStatusSubscriberController(h.context, h.table)
+    try {
+      h.socket.push('page_response', {
+        page,
+        payload: {
+          data: { statusSubscribers: wireSubscriberCounts },
+          windows: {
+            [tableKey]: {
+              rows: [row(wireSubscriber)],
+              sort: openingSort,
+              filter: {},
+              limit: 25,
+              totalCount: 1,
+              totalExact: true,
+              firstAnchor: null,
+              lastAnchor: null,
+            },
+          },
+        },
+      })
+      controller.start()
+      let pending: Promise<boolean>
+      const submit = (wire: WireContractCase) => {
+        controller.open('1')
+        h.socket.send.mockClear()
+        pending = controller.submit()
+        expect(h.socket.send).toHaveBeenCalledTimes(1)
+        wire.expectSent(String(h.socket.send.mock.lastCall?.[0]))
+      }
+      const success = vi.fn()
+      const refusal = vi.fn()
+      h.context.connection.on('actionSuccess', success)
+      h.context.connection.on('actionError', refusal)
+      await readWireContract(
+        'action/hilos_status_subscriber_remove.json',
+      ).prove({
+        request: submit,
+        async success({ text }) {
+          h.socket.emit('message', { data: text })
+          expect(success).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              requestId: '1',
+              message: 'Subscriber removed.',
+            }),
+          )
+          expect(await pending).toBe(true)
+          expect(controller.dialog.get()).toBeNull()
+          expect(controller.success.get()).toBe('Subscriber removed.')
+        },
+        'refused-request': submit,
+        async refused({ text }) {
+          h.socket.emit('message', { data: text })
+          const reason = 'This status subscriber no longer exists.'
+          expect(refusal).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ requestId: '2', reason }),
+          )
+          expect(await pending).toBe(false)
+          expect(controller.error.get()).toBe(reason)
+          expect(controller.failure.get()?.outcome).toBe('fail')
+          expect(controller.dialog.get()?.subscriberId).toBe(1)
+        },
+      })
+    } finally {
+      controller.dispose()
+      h.dispose()
+    }
+  })
+
   it('captures id/caption, locks busy close/double-submit and closes on its page ack without optimistic deletion', async () => {
     const h = setup()
     h.window()

@@ -1,0 +1,54 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "status_subscription_confirm",
+        "data": {
+          "token": "abababababababababababababababababababababababababababababababab"
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "status_subscription_confirm",
+          "reply": {
+            "status": "subscribed"
+          },
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "status_subscription_confirm",
+        "data": {
+          "token": "abababababababababababababababababababababababababababababababab"
+        },
+        "requestId": "2"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "status_subscription_confirm",
+          "reason": "This subscription link is invalid or has expired. Request a new link.",
+          "requestId": "2"
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    }
+  }
+}

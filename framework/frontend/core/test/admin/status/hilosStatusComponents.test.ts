@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
   createHilosStatusComponentsTable,
+  HILOS_STATUS_COMPONENTS_TABLE,
   resolveHilosStatusComponentRow,
   statusComponentSchema,
   statusComponentStateSchema,
 } from '../../../src/admin/status/index.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
-import { harness } from './fixtures.js'
+import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { harness, openStatusWireSocket } from './fixtures.js'
 
 const component = {
   componentKey: 'service',
@@ -21,6 +25,58 @@ const row = (slot: unknown = component) => ({
 })
 
 describe('Status Components', () => {
+  it('applies the complete Components wire response and its first window', async () => {
+    await readWireContract('page/hilos_status_components.json').prove({
+      'first-response'({ text }) {
+        const { context, socket } = openStatusWireSocket()
+        const { connection, scopes } = context
+        const pages = bindPageScope(connection, scopes)
+        pages.releaseOnSession()
+        pages.subscribe(HilosPages.STATUS_COMPONENTS)
+        const table = createHilosStatusComponentsTable(context)
+        try {
+          table.start()
+          socket.emit('message', { data: text })
+
+          expect(scopes.page()?.key).toBe(HilosPages.STATUS_COMPONENTS)
+          expect(pageIdentity(scopes).get()).toMatchObject({
+            label: 'Components',
+            pageHeadOwner: { page: HilosPages.STATUS, label: 'Status' },
+            pageTabs: [
+              { page: HilosPages.STATUS, label: 'Overview' },
+              { page: HilosPages.STATUS_COMPONENTS, label: 'Components' },
+            ],
+          })
+          expect(table.controller.rows.get().map((entry) => entry.row)).toEqual(
+            [
+              {
+                componentKey: 'zeta',
+                name: 'Zeta API',
+                description: 'Public endpoints',
+                agentType: 'hilos_index',
+                state: 'operational',
+              },
+              {
+                componentKey: 'alpha',
+                name: 'Alpha mail',
+                description: null,
+                agentType: 'mail',
+                state: 'major_outage',
+              },
+            ],
+          )
+          expect(connection.tableWindowDescriptors()).toHaveProperty(
+            HILOS_STATUS_COMPONENTS_TABLE,
+          )
+        } finally {
+          table.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
   it('strictly parses every state and requires nullable description', () => {
     for (const state of [
       'operational',

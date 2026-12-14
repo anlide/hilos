@@ -4,12 +4,20 @@ import {
   hilosStatusIncidentCard,
   statusOverviewSchema,
 } from '../../../src/admin/status/index.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { applyServerTime } from '../../../src/session/serverClock.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { subscribeSignal } from '../../../src/state/signal.js'
+import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
 import { bindTimeZoneState } from '../../../src/timeZone/timeZoneState.js'
-import { harness, incident, overview } from './fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  harness,
+  incident,
+  openStatusWireSocket,
+  overview,
+} from './fixtures.js'
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -22,6 +30,93 @@ afterEach(() => {
 })
 
 describe('Status wire schema', () => {
+  it('applies the first Status overview response to the page and incident cards', async () => {
+    await readWireContract('page/hilos_status.json').prove({
+      overview({ text }) {
+        const { context, socket } = openStatusWireSocket()
+        const { connection, scopes } = context
+        const pages = bindPageScope(connection, scopes)
+        const state = createHilosStatusState(context)
+        try {
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.STATUS)
+          state.start()
+          expect(state.overview.get()).toBeNull()
+          socket.emit('message', { data: text })
+
+          expect(scopes.page()?.key).toBe(HilosPages.STATUS)
+          const lead =
+            'A public status page: service health, incidents, and planned work.'
+          expect(pageIdentity(scopes).get()).toEqual({
+            label: 'Status',
+            lead,
+            breadcrumb: [
+              { page: HilosPages.DASHBOARD, label: 'Hilos' },
+              { page: HilosPages.STATUS, label: 'Status' },
+            ],
+            children: [],
+            pageHeadOwner: {
+              page: HilosPages.STATUS,
+              label: 'Status',
+              lead,
+              icon: null,
+            },
+            pageTabs: [{ page: HilosPages.STATUS, label: 'Overview' }],
+          })
+          expect(state.overview.get()).toEqual({
+            healthKnown: true,
+            components: { operationalCount: 0, totalCount: 1 },
+            publishDelaySeconds: 300,
+            maintenance: null,
+            historyCount: 0,
+            subscribers: { confirmedCount: 0, pendingCount: 1 },
+            scheduledWorks: { count: 0, nextWork: null },
+            incidents: [
+              {
+                incidentId: 1,
+                componentKey: 'service',
+                componentName: 'Service',
+                agentType: 'probe',
+                severity: 'major_outage',
+                detectedAt: 1_735_689_600_000,
+                publishAt: 1_735_689_900_000,
+                publishedAt: 1_735_689_660_000,
+                suppressedAt: null,
+                expectedInstances: 2,
+                liveInstances: 0,
+                observedAt: 1_735_689_600_000,
+                updates: [
+                  {
+                    id: 2,
+                    kind: 'team',
+                    severity: 'major_outage',
+                    text: 'Service is recovering.',
+                    at: 1_735_689_720_000,
+                  },
+                  {
+                    id: 1,
+                    kind: 'published',
+                    severity: 'major_outage',
+                    text: 'Major outage.',
+                    at: 1_735_689_660_000,
+                  },
+                ],
+              },
+            ],
+          })
+          expect(state.summary.get()).toBe('incidents')
+          expect(state.cards.get()).toMatchObject([
+            { state: 'major_outage', canAddUpdate: true },
+          ])
+        } finally {
+          state.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
   it('preserves readonly nullable facts, multiple incidents, timeline order and hidden values', () => {
     const wire = overview({
       publishDelaySeconds: HIDDEN_VALUE,

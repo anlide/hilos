@@ -1,0 +1,75 @@
+{
+  "cases": {
+    "first-response": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_status_history",
+          "payload": {
+            "data": {
+              "statusHistory": {
+                "components": [
+                  { "componentKey": "service", "name": "Service" },
+                  { "componentKey": "mail", "name": "Mail" },
+                  { "componentKey": "retired", "name": "retired" }
+                ]
+              },
+              "pageLabel": "History",
+              "pageLead": "Completed incidents and maintenance periods.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_status", "label": "Status" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_status",
+                "label": "Status",
+                "lead": "A public status page: service health, incidents, and planned work."
+              },
+              "pageTabs": [
+                { "page": "hilos_status", "label": "Overview" },
+                { "page": "hilos_status_works", "label": "Scheduled maintenance" },
+                { "page": "hilos_status_history", "label": "History" }
+              ]
+            },
+            "windows": {
+              "hilosStatusHistory": {
+                "rows": [
+                  {
+                    "rowKey": "incident:1",
+                    "slots": {
+                      "history": {
+                        "id": "incident:1",
+                        "kind": "incident",
+                        "sourceId": 1,
+                        "startedAt": 1000,
+                        "endedAt": 3000,
+                        "completionObservedAt": null,
+                        "publishedAt": null,
+                        "outcome": "recovered_before_publication",
+                        "title": "Saved component",
+                        "componentKeys": ["retired"],
+                        "severity": "partial_outage",
+                        "announcementKnown": null,
+                        "workPublicId": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "startedAt", "direction": "desc" }],
+                "filter": {},
+                "limit": 32,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "startedAt": 1000, "kindRank": 0, "sourceId": 1 },
+                "lastAnchor": { "startedAt": 1000, "kindRank": 0, "sourceId": 1 },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

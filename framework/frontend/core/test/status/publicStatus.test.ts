@@ -14,6 +14,7 @@ import {
   bindTimeZoneState,
   hilosTimeZone,
 } from '../../src/timeZone/timeZoneState.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 import {
   component,
   deferred,
@@ -140,6 +141,22 @@ describe('public reader lifecycle and scheduling', () => {
     expect(fetchFile).toHaveBeenCalledTimes(4)
     await vi.advanceTimersByTimeAsync(1)
     expect(fetchFile).toHaveBeenCalledTimes(6)
+  })
+
+  it('rereads both public files on the registered Status publication frame', async () => {
+    const h = mount(true)
+    await h.start()
+    expect(h.fetchFile).toHaveBeenCalledTimes(2)
+    const firstRead = h.fetchFile.mock.calls.map(([url]) => url)
+    await readWireContract('frame/status_files_changed.json').prove({
+      async published({ text }) {
+        h.socket.emit('message', { data: text })
+        await settle()
+        expect(h.fetchFile.mock.calls.slice(2).map(([url]) => url)).toEqual(
+          firstRead,
+        )
+      },
+    })
   })
 
   it('reads hints, remains event-driven when live, and rereads immediately on recovery', async () => {

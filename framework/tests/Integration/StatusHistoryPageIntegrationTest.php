@@ -7,6 +7,7 @@ namespace Hilos\Tests\Integration;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -23,6 +24,9 @@ use Hilos\Status\DTO\StatusOverviewData;
 use Hilos\Status\StatusSeverity;
 use Hilos\Tables\Status\HilosStatusHistoryTable;
 use Hilos\Tests\Fixtures\StatusWorksEnvironment;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -73,6 +77,23 @@ final class StatusHistoryPageIntegrationTest extends FrameworkIntegrationTestCas
         }
         self::assertContains(ProtectedModeRuntime::RT_ITEM,
             SourceInterestRegistry::collectionsOfConsumer(SourceConsumer::page('ak-status'), SourceChange::KIND_RT));
+    }
+
+    public function testHistoryFirstResponseWireContract(): void
+    {
+        $this->completedIncident('retired');
+        $this->env->drain();
+        WireContract::read('page/hilos_status_history.json')->prove([
+            'first-response' => function (WireContractCase $case): void {
+                $this->env->open(HilosPageConstants::HILOS_STATUS_HISTORY);
+                $frames = $this->env->drain();
+                self::assertCount(1, $frames);
+                self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
+                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
+                $case->assertSent(WireContractServer::frame($frames[0]));
+            },
+        ]);
     }
 
     public function testViewerReceivesTheSameNonpersonalCatalogAndHistoryRows(): void

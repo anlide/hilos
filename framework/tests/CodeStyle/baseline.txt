@@ -173,22 +173,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_table_history
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_table_triggers.json 1 # HIL-2589
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_change_log_tables.json 1 # HIL-2589
 # HIL-2590 Status
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_status_add_update.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_status_cancel_publication.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_status_publish_now.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_status_subscriber_remove.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_status_work_cancel.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_status_work_change.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_status_work_schedule.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/status_subscribe.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/status_subscription_confirm.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/status_unsubscribe.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/action/status_unsubscribe_preview.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_components.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_history.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_subscribers.json 1 # HIL-2590
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_status_works.json 1 # HIL-2590
 # HIL-2591 Communications, notification center, push
 # HIL-2592 Settings, Appearance, presets, Integrations, Moderation
 # HIL-2593 placeholder sections

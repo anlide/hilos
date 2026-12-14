@@ -23,12 +23,15 @@ use Hilos\Core\Feature\Definition\StatusFeature;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Page\SignalRouteConfig;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
@@ -65,9 +68,16 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Status\StatusAgent;
-use Hilos\Tests\Fixtures\StatusPublicVolume;
+use Hilos\Status\StatusSettingsCatalog;
 use Hilos\Status\StatusSeverity;
+use Hilos\Status\StatusUpdateKind;
+use Hilos\Status\StatusUpdateText;
+use Hilos\Tests\Fixtures\StatusPublicVolume;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -79,7 +89,7 @@ final class StatusAdminPageIntegrationTest extends FrameworkIntegrationTestCase
     private const array TABLES = [
         'hilos_user', 'hilos_user_merge', 'hilos_account_deletion', 'hilos_status_incident', 'hilos_status_incident_update',
         'hilos_status_work', 'hilos_status_work_component', 'hilos_status_maintenance_period', 'hilos_status_silence_period',
-        'hilos_status_observed_component',
+        'hilos_status_observed_component', 'hilos_status_subscriber', 'hilos_setting',
     ];
 
     private ?HilosDbContext $previousDb = null;
@@ -221,6 +231,89 @@ final class StatusAdminPageIntegrationTest extends FrameworkIntegrationTestCase
         self::assertSame('Outage published.', $ack[0]->data->data->message);
     }
 
+    public function testCancelPublicationWireContract(): void
+    {
+        $incident = $this->candidate();
+        $request = new WebSocketActionSignalDTO('ak-status', HilosSignalConstants::HILOS_STATUS_CANCEL_PUBLICATION,
+            ['incidentId' => $incident->id], '1');
+        $success = null;
+        WireContract::read('action/hilos_status_cancel_publication.json')->prove([
+            'request' => function (WireContractCase $case) use ($request, $incident, &$success): void {
+                $success = $this->incidentWireAnswer($this->receiveIncidentAction($case, $request));
+                self::assertNotNull($this->row($incident->id)['suppressed_at']);
+                self::assertNull($this->row($incident->id)['published_at']);
+            },
+            'success' => static function (WireContractCase $case) use (&$success): void {
+                self::assertIsString($success);
+                $case->assertSent($success);
+            },
+            'ended' => function (WireContractCase $case) use ($request, $incident): void {
+                $this->asOwner(fn () => $incident->actions->resolve(TimeHelper::nowMs()));
+                $case->assertSent($this->incidentWireAnswer($request));
+            },
+        ]);
+    }
+
+    public function testPublishNowWireContract(): void
+    {
+        $incident = $this->candidate();
+        $request = new WebSocketActionSignalDTO('ak-status', HilosSignalConstants::HILOS_STATUS_PUBLISH_NOW,
+            ['incidentId' => $incident->id], '1');
+        $success = null;
+        $refusal = null;
+        WireContract::read('action/hilos_status_publish_now.json')->prove([
+            'request' => function (WireContractCase $case) use ($request, $incident, &$success): void {
+                $success = $this->incidentWireAnswer($this->receiveIncidentAction($case, $request));
+                self::assertNotNull($this->row($incident->id)['published_at']);
+                self::assertSame(['published'], array_column($this->updates($incident->id), 'kind'));
+            },
+            'success' => static function (WireContractCase $case) use (&$success): void {
+                self::assertIsString($success);
+                $case->assertSent($success);
+            },
+            'canceled-request' => function (WireContractCase $case) use ($incident, &$refusal): void {
+                $this->asOwner(fn () => $incident->actions->resolve(TimeHelper::nowMs()));
+                $canceled = $this->candidate();
+                $this->asOwner(fn () => $canceled->actions->suppress(TimeHelper::nowMs()));
+                $request = new WebSocketActionSignalDTO('ak-status', HilosSignalConstants::HILOS_STATUS_PUBLISH_NOW,
+                    ['incidentId' => $canceled->id], '1');
+                $refusal = $this->incidentWireAnswer($this->receiveIncidentAction($case, $request));
+                self::assertNull($this->row($canceled->id)['published_at']);
+                self::assertSame([], $this->updates($canceled->id));
+            },
+            'canceled' => static function (WireContractCase $case) use (&$refusal): void {
+                self::assertIsString($refusal);
+                $case->assertSent($refusal);
+            },
+        ]);
+    }
+
+    public function testAddUpdateWireContract(): void
+    {
+        $incident = $this->candidate();
+        $request = new WebSocketActionSignalDTO('ak-status', HilosSignalConstants::HILOS_STATUS_ADD_UPDATE,
+            ['incidentId' => $incident->id, 'text' => '  Service is recovering. Спасибо!  '], '1');
+        $success = null;
+        WireContract::read('action/hilos_status_add_update.json')->prove([
+            'unpublished' => function (WireContractCase $case) use ($request, $incident): void {
+                $case->assertSent($this->incidentWireAnswer($request));
+                self::assertSame([], $this->updates($incident->id));
+            },
+            'request' => function (WireContractCase $case) use ($request, $incident, &$success): void {
+                $this->success($this->submit(HilosSignalConstants::HILOS_STATUS_PUBLISH_NOW, ['incidentId' => $incident->id]));
+                $success = $this->incidentWireAnswer($this->receiveIncidentAction($case, $request));
+                $updates = $this->updates($incident->id);
+                self::assertSame(['published', 'team'], array_column($updates, 'kind'));
+                self::assertSame('Service is recovering. Спасибо!', $updates[1]['text']);
+                self::assertSame('1', $updates[1]['request_id']);
+            },
+            'success' => static function (WireContractCase $case) use (&$success): void {
+                self::assertIsString($success);
+                $case->assertSent($success);
+            },
+        ]);
+    }
+
     public function testCancelTargetsTheOriginalIncidentAndSuppressionRefusesPublication(): void
     {
         $incident = $this->candidate();
@@ -336,6 +429,45 @@ final class StatusAdminPageIntegrationTest extends FrameworkIntegrationTestCase
         $this->assertHiddenOverview();
     }
 
+    public function testStatusOverviewWireContract(): void
+    {
+        $detectedAt = 1_735_689_600_000;
+        $severity = StatusSeverity::MAJOR_OUTAGE;
+        Hilos::$setting = new SettingsAccessor(StatusSettingsCatalog::class);
+        $this->asOwner(static function () use ($detectedAt, $severity): void {
+            Hilos::$rt->hilosStatusComponents->actions->ensure('service', 2);
+            Hilos::$rt->hilosStatusComponents['service']->actions->update(2, 0, $detectedAt);
+            Database::transaction(DatabaseNames::PRIMARY, static function () use ($detectedAt, $severity): void {
+                $incident = Hilos::$db->statusIncidents->actions->candidate('service', 'Service', $severity, $detectedAt, $detectedAt + 300_000);
+                $incident->actions->publish($detectedAt + 60_000);
+                Hilos::$db->statusIncidentUpdates->actions->append(
+                    $incident->id, StatusUpdateKind::PUBLISHED, $severity, new StatusUpdateText('Major outage.'), $detectedAt + 60_000,
+                );
+                Hilos::$db->statusIncidentUpdates->actions->append(
+                    $incident->id, StatusUpdateKind::TEAM, $severity,
+                    new StatusUpdateText('Service is recovering.'), $detectedAt + 120_000,
+                );
+                Hilos::$db->statusSubscribers->actions->create('reader@example.test', $detectedAt);
+            });
+        });
+        WireContract::read('page/hilos_status.json')->prove([
+            'overview' => function (WireContractCase $case): void {
+                $this->drain();
+                $page = new HilosPageFactory(new StatusAdminPageGatekeeperAgent(), StatusAdminPageHilos::class)
+                    ->getPage(AbstractHilosStatusPage::PAGE);
+                self::assertInstanceOf(AbstractHilosStatusPage::class, $page);
+                $page->onSubscribe('ak-status', new PageRouteParams([]));
+
+                $frames = $this->drain();
+                self::assertCount(1, $frames);
+                self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
+                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
+                $case->assertSent(WireContractServer::frame($frames[0]));
+            },
+        ]);
+    }
+
     /** @param int $id Published incident target
      * @return HandoverAnswerSignalData Outcome after another admin appends text
      */
@@ -364,6 +496,38 @@ final class StatusAdminPageIntegrationTest extends FrameworkIntegrationTestCase
     }
 
     /**
+     * @param WireContractCase $case Browser's sample request
+     * @param WebSocketActionSignalDTO $expected Independently prepared request
+     * @return WebSocketActionSignalDTO Request queued by the actual JSON reader
+     */
+    private function receiveIncidentAction(WireContractCase $case, WebSocketActionSignalDTO $expected): WebSocketActionSignalDTO
+    {
+        $this->drain();
+        $socket = WebSocketClientTestProbe::createSocketless();
+        $socket->acceptKey = $expected->acceptKey;
+        $socket->acceptedActions = [$expected->action];
+        $socket->acceptJson($case->json());
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+        self::assertSame($expected->toArray(), $signal->data->toArray(), "Status request in case {$case->name}");
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        return $signal->data;
+    }
+
+    /**
+     * @param WebSocketActionSignalDTO $request Incoming action with original correlation
+     * @return string Final browser acknowledgment encoded after the owner's transaction
+     */
+    private function incidentWireAnswer(WebSocketActionSignalDTO $request): string
+    {
+        $answer = $this->dispatchIncidentAction($request);
+        return WireContractServer::frame($this->acknowledgeIncidentAction($answer));
+    }
+
+    /**
      * @param string $action Production page action name
      * @param array<string, mixed> $payload Raw client body
      * @param string $requestId Original correlation
@@ -371,23 +535,47 @@ final class StatusAdminPageIntegrationTest extends FrameworkIntegrationTestCase
      */
     private function submit(string $action, array $payload, string $requestId = 'button-1'): HandoverAnswerSignalData
     {
+        $answer = $this->dispatchIncidentAction(new WebSocketActionSignalDTO('ak-status', $action, $payload, $requestId));
+        $this->acknowledgeIncidentAction($answer);
+        return $answer;
+    }
+
+    /**
+     * @param WebSocketActionSignalDTO $request Incoming action with original correlation
+     * @return HandoverAnswerSignalData Real owner's answer after dispatch and durable write
+     */
+    private function dispatchIncidentAction(WebSocketActionSignalDTO $request): HandoverAnswerSignalData
+    {
         $this->drain();
-        $this->gatekeeper->dispatchAction(new WebSocketActionSignalDTO('ak-status', $action, $payload, $requestId), 'websocket');
+        $this->gatekeeper->dispatchAction($request, SignalSource::WEBSOCKET);
         $forwarded = $this->drain();
         self::assertCount(1, $forwarded, 'No ack at forwarding time');
-        self::assertSame($requestId, $forwarded[0]->data->data->requestId);
-        self::assertSame($payload['incidentId'], $forwarded[0]->data->data->incidentId);
+        $ask = $forwarded[0]->data->data;
+        self::assertSame($request->requestId, $ask->requestId);
+        self::assertSame($request->data['incidentId'], $ask->incidentId);
+        if ($request->action === HilosSignalConstants::HILOS_STATUS_ADD_UPDATE) {
+            self::assertSame($request->data['text'], $ask->text);
+        }
         $this->deliver($forwarded[0]);
         $answer = $this->answer($this->drain());
-        self::assertSame($requestId, $answer->requestId);
-        self::assertSame($action, $answer->action);
+        self::assertSame($request->requestId, $answer->requestId);
+        self::assertSame($request->action, $answer->action);
+        return $answer;
+    }
+
+    /**
+     * @param HandoverAnswerSignalData $answer Real owner's outcome
+     * @return SignalDTO Correlated browser acknowledgment queued by the gatekeeper
+     */
+    private function acknowledgeIncidentAction(HandoverAnswerSignalData $answer): SignalDTO
+    {
         $this->deliverAnswer($answer);
         $acks = $this->drain();
         self::assertCount(1, $acks);
         self::assertSame($answer->error === null ? SignalConstants::ACTION_SUCCESS : SignalConstants::ACTION_ERROR,
             $acks[0]->signalName->getName());
-        self::assertSame($requestId, $acks[0]->data->data->requestId);
-        return $answer;
+        self::assertSame($answer->requestId, $acks[0]->data->data->requestId);
+        return $acks[0];
     }
 
     /** @param SignalDTO $frame Transport frame to route and deliver to its declared Status owner */

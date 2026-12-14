@@ -1,0 +1,62 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_status_work_change",
+        "data": {
+          "workId": 7,
+          "publicId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expectedVersion": 1,
+          "title": "Database upgrade revised",
+          "description": "Read-only for an hour.",
+          "componentKeys": ["mail"],
+          "startsAt": 1925089445000,
+          "endsAt": 1925093106000
+        },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_status_work_change", "requestId": "1", "message": "Maintenance changed." },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_status_work_change",
+        "data": {
+          "workId": 7,
+          "publicId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expectedVersion": 1,
+          "title": "Earlier draft",
+          "description": "Read-only for an hour.",
+          "componentKeys": ["mail"],
+          "startsAt": 1925089445000,
+          "endsAt": 1925093106000
+        },
+        "requestId": "2"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_status_work_change",
+          "reason": "This maintenance announcement changed in another window. Review its current values before saving.",
+          "requestId": "2"
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    }
+  }
+}

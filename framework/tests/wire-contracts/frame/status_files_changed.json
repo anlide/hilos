@@ -1,0 +1,11 @@
+{
+  "cases": {
+    "published": {
+      "from": "server",
+      "frame": {
+        "type": "status_files_changed",
+        "data": {}
+      }
+    }
+  }
+}

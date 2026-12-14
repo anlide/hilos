@@ -37,6 +37,9 @@ use Hilos\Status\StatusPublicSnapshotBuilder;
 use Hilos\Status\StatusPublicUpdate;
 use Hilos\Status\StatusSnapshot;
 use Hilos\Status\StatusTestCommandConstants;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Status\StatusReadTestCase;
 use Hilos\Utils\Helpers\TimeHelper;
 
@@ -724,6 +727,13 @@ final class StatusPublicFilesTest extends StatusReadTestCase
                     self::assertSame(SignalTypeConstants::WS_ALL_CONNECTED, $hint->signalType->getType());
                     self::assertSame([], $hint->data->data->toArray());
                 }
+                WireContract::read('frame/status_files_changed.json')->prove([
+                    'published' => static function (WireContractCase $case) use ($hints): void {
+                        foreach ($hints as $hint) {
+                            $case->assertSent(WireContractServer::frame($hint));
+                        }
+                    },
+                ]);
             }
         } finally {
             Hilos::$db = $database;

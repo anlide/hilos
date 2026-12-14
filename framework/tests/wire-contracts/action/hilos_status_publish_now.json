@@ -1,0 +1,48 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_status_publish_now",
+        "data": { "incidentId": 1 },
+        "requestId": "1"
+      }
+    },
+    "success": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_status_publish_now",
+          "requestId": "1",
+          "message": "Outage published."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "canceled-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_status_publish_now",
+        "data": { "incidentId": 2 },
+        "requestId": "1"
+      }
+    },
+    "canceled": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_status_publish_now",
+          "reason": "Publication of this incident was canceled.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

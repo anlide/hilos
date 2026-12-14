@@ -18,6 +18,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
@@ -66,12 +67,17 @@ use Hilos\Runtime\State\Collection\HilosSessionConnections;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Status\DTO\StatusConfirmSubscriptionActionDTO;
 use Hilos\Status\DTO\StatusSubscribeActionDTO;
 use Hilos\Status\DTO\StatusUnsubscribeActionDTO;
 use Hilos\Status\DTO\StatusUnsubscribePreviewActionDTO;
 use Hilos\Status\StatusAgent;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -86,6 +92,8 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
     private const string ACCEPT_KEY = 'status-guest';
     private const string SESSION_TOKEN = '0123456789abcdef0123456789abcdef';
     private const string EMAIL = 'reader@example.test';
+    private const string WIRE_CONFIRM_TOKEN = 'abababababababababababababababababababababababababababababababab';
+    private const string WIRE_UNSUBSCRIBE_TOKEN = 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd';
 
     private StatusAgent $owner;
     private StatusGuestRuntime $runtime;
@@ -411,6 +419,72 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
         self::assertStringNotContainsString(self::EMAIL, json_encode($failure, JSON_THROW_ON_ERROR));
     }
 
+    /** Subscriptions answer after saving the address or report an unavailable public link. */
+    public function testSubscribeWireContract(): void
+    {
+        $this->proveGuestWire(
+            WireContract::read('action/status_subscribe.json'),
+            new StatusSubscribeActionDTO(self::EMAIL),
+            ['status' => 'check_inbox'],
+            refusal: 'Status subscriptions are unavailable. Try again later.',
+            prepareRefusal: function (): void {
+                self::assertSame(self::EMAIL, $this->rows()[0]['email']);
+                self::assertSame(self::EMAIL, $this->mail()->to);
+                putenv(EnvConstants::HILOS_STATUS_URL->name . '=');
+            },
+        );
+        self::assertCount(1, $this->rows());
+        self::assertSame([], $this->drain());
+    }
+
+    /** A confirmation succeeds once and a second visit receives the correlated stale-link refusal. */
+    public function testConfirmSubscriptionWireContract(): void
+    {
+        $this->seedWireSubscriber();
+        $this->proveGuestWire(
+            WireContract::read('action/status_subscription_confirm.json'),
+            new StatusConfirmSubscriptionActionDTO(self::WIRE_CONFIRM_TOKEN),
+            ['status' => 'subscribed'],
+            refusal: 'This subscription link is invalid or has expired. Request a new link.',
+        );
+        self::assertSame(1, (int)$this->rows()[0]['confirmed']);
+        self::assertNull($this->rows()[0]['confirmation_token_hash']);
+        self::assertSame([], $this->drain());
+    }
+
+    /** Preview leaves the row intact and refuses a link whose subscription has since ended. */
+    public function testUnsubscribePreviewWireContract(): void
+    {
+        $this->seedWireSubscriber();
+        $before = $this->rows();
+        $this->proveGuestWire(
+            WireContract::read('action/status_unsubscribe_preview.json'),
+            new StatusUnsubscribePreviewActionDTO(self::WIRE_UNSUBSCRIBE_TOKEN),
+            ['maskedEmail' => 'r****ader@example.test'],
+            refusal: 'This subscription link is invalid or has expired. Request a new link.',
+            prepareRefusal: function () use ($before): void {
+                self::assertSame($before, $this->rows());
+                $this->act(new StatusUnsubscribeActionDTO(self::WIRE_UNSUBSCRIBE_TOKEN));
+            },
+        );
+        self::assertSame([], $this->rows());
+        self::assertSame([], $this->drain());
+    }
+
+    /** Unsubscribe answers only after removing the subscription named by the link. */
+    public function testUnsubscribeWireContract(): void
+    {
+        $this->seedWireSubscriber();
+        $this->proveGuestWire(
+            WireContract::read('action/status_unsubscribe.json'),
+            new StatusUnsubscribeActionDTO(self::WIRE_UNSUBSCRIBE_TOKEN),
+            ['status' => 'unsubscribed'],
+            requestId: '2',
+        );
+        self::assertSame([], $this->rows());
+        self::assertSame([], $this->drain());
+    }
+
     public function testProductionThrottleDenialCarriesRetryAndDoesNotRotateThePendingChallenge(): void
     {
         putenv(EnvConstants::HILOS_AUTH_THROTTLE_MAX_SESSION->name . '=1');
@@ -537,6 +611,94 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
         return substr($mail->params[StatusSubscriptionConfirmMailTemplate::PARAM_CONFIRM_URL], strlen($prefix));
     }
 
+    /** Seed a pending subscription with synthetic links known independently of the sample. */
+    private function seedWireSubscriber(): void
+    {
+        Database::sql(
+            'INSERT INTO hilos_status_subscriber (email, subscribed_at, confirmation_token_hash, confirmation_expires_at, unsubscribe_token)
+                VALUES (?, ?, ?, ?, ?)',
+            [self::EMAIL, 1792929600000, hash('sha256', self::WIRE_CONFIRM_TOKEN), 4102444800000, self::WIRE_UNSUBSCRIBE_TOKEN],
+        );
+    }
+
+    /**
+     * @param WireContract $contract Named guest request and reply frames
+     * @param ActionPayloadDTO $expected Expected action payload after socket and DTO parsing
+     * @param array<string, string> $reply Approved guest result
+     * @param string $requestId Expected browser correlation for the approved attempt
+     * @param ?string $refusal Expected reason from a second attempt, if the contract has one
+     * @param ?Closure(): void $prepareRefusal Fixture change between the two attempts
+     */
+    private function proveGuestWire(
+        WireContract $contract,
+        ActionPayloadDTO $expected,
+        array $reply,
+        string $requestId = '1',
+        ?string $refusal = null,
+        ?Closure $prepareRefusal = null,
+    ): void {
+        $gate = new AuthThrottleAgent();
+        OwnershipDeclaration::claimAll($gate);
+        $gate->onStart();
+        $router = new PageSignalRouter(new StatusGuestPageFactory($this->owner), new ActionRouteConfig(),
+            throttleVerdictSignal: StatusAgent::THROTTLE_VERDICT_SIGNAL);
+        $scopes = $expected instanceof StatusSubscribeActionDTO ? 3 : 2;
+        $ack = null;
+        $proofs = [
+            'request' => function (WireContractCase $case) use ($router, $gate, $expected, $requestId, $scopes, &$ack): void {
+                $request = $this->receiveGuestWire($case, $expected, $requestId);
+                $ack = $this->dispatchGuestRequest($router, $gate, $request, $scopes, true, false);
+            },
+            'success' => static function (WireContractCase $case) use ($reply, &$ack): void {
+                self::assertInstanceOf(SignalDTO::class, $ack);
+                self::assertSame($reply, $ack->data->data->reply);
+                $case->assertSent(WireContractServer::frame($ack));
+            },
+        ];
+        if ($refusal !== null) {
+            $proofs['refused-request'] = function (WireContractCase $case) use ($router, $gate, $expected, $scopes, $prepareRefusal, &$ack): void {
+                $prepareRefusal?->__invoke();
+                $request = $this->receiveGuestWire($case, $expected, '2');
+                $ack = $this->dispatchGuestRequest($router, $gate, $request, $scopes, false, false);
+            };
+            $proofs['refused'] = static function (WireContractCase $case) use ($refusal, &$ack): void {
+                self::assertInstanceOf(SignalDTO::class, $ack);
+                self::assertSame($refusal, $ack->data->data->reason);
+                $case->assertSent(WireContractServer::frame($ack));
+            };
+        }
+        $contract->prove($proofs);
+    }
+
+    /**
+     * @param WireContractCase $case Browser's sample request
+     * @param ActionPayloadDTO $expected Independently prepared guest action
+     * @param string $requestId Expected browser correlation
+     * @return WebSocketActionSignalDTO Request from the real socket queue
+     */
+    private function receiveGuestWire(WireContractCase $case, ActionPayloadDTO $expected, string $requestId): WebSocketActionSignalDTO
+    {
+        $socket = WebSocketClientTestProbe::createSocketless();
+        $socket->acceptKey = self::ACCEPT_KEY;
+        $socket->acceptedActions = [$expected->getAction()];
+        $ip = '203.0.113.7';
+        $identity = ThrottleIdentity::forSession(self::SESSION_TOKEN);
+        new ReflectionProperty(WebSocketClient::class, 'handshakeClientIp')->setValue($socket, $ip);
+        new ReflectionProperty(WebSocketClient::class, 'sessionIdentity')->setValue($socket, $identity);
+        $socket->acceptJson($case->json());
+        $frames = $this->drain();
+        self::assertCount(1, $frames);
+        self::assertSame(SignalTypeConstants::ACTION, $frames[0]->signalType->getType());
+        $request = $frames[0]->data;
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+        self::assertSame(
+            new WebSocketActionSignalDTO(self::ACCEPT_KEY, $expected->getAction(), $expected->toArray(), $requestId, $ip, $identity)->toArray(),
+            $request->toArray(),
+        );
+        self::assertEquals($expected, Hilos::$sr->createAgentActionPayloadDTO($request->action, $request->data, HilosAgentType::HILOS_STATUS));
+        return $request;
+    }
+
     /**
      * @param PageSignalRouter $router Production Status dispatch and parking pool
      * @param AuthThrottleAgent $gate Production single counter owner
@@ -556,10 +718,32 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
         bool $success = true,
         bool $throttled = false,
     ): array {
-        $router->dispatchAction(new WebSocketActionSignalDTO(
+        $request = new WebSocketActionSignalDTO(
             acceptKey: self::ACCEPT_KEY, action: $dto->getAction(), data: $dto->toArray(), requestId: $requestId,
             clientIp: '203.0.113.7', sessionIdentity: ThrottleIdentity::forSession(self::SESSION_TOKEN),
-        ), SignalSource::WEBSOCKET);
+        );
+        $ack = $this->dispatchGuestRequest($router, $gate, $request, $scopes, $success, $throttled);
+        return $success ? $ack->data->data->reply : $ack->data->data->toArray();
+    }
+
+    /**
+     * @param PageSignalRouter $router Production Status dispatch and parking pool
+     * @param AuthThrottleAgent $gate Production single counter owner
+     * @param WebSocketActionSignalDTO $request Accepted browser request
+     * @param int $scopes Expected checks before execution
+     * @param bool $success Expected domain outcome
+     * @param bool $throttled Whether the session and email scopes deny a second attempt
+     * @return SignalDTO Correlated ack from the outbound queue
+     */
+    private function dispatchGuestRequest(
+        PageSignalRouter $router,
+        AuthThrottleAgent $gate,
+        WebSocketActionSignalDTO $request,
+        int $scopes,
+        bool $success,
+        bool $throttled,
+    ): SignalDTO {
+        $router->dispatchAction($request, SignalSource::WEBSOCKET);
         $checks = $this->drain();
         self::assertCount($scopes, $checks, 'No action may pass through grace');
         $expected = $scopes === 3 ? [ThrottleScope::IP, ThrottleScope::SESSION, ThrottleScope::EMAIL] : [ThrottleScope::IP, ThrottleScope::SESSION];
@@ -594,13 +778,14 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
         self::assertSame($expected, $seen);
         $ack = array_pop($frames);
         self::assertNotNull($ack);
-        self::assertSame($requestId, $ack->data->data->getEnvelopeRequestId());
+        self::assertSame($request->acceptKey, $ack->data->targetAcceptKey);
+        self::assertSame($request->requestId, $ack->data->data->getEnvelopeRequestId());
         self::assertSame($success ? 'success' : 'fail', $ack->data->data->getEnvelopeOutcome());
         self::assertSame($success ? SignalConstants::ACTION_SUCCESS : SignalConstants::ACTION_ERROR, $ack->signalName->getName());
         foreach ($frames as $frame) {
             Hilos::$sr->queueSignal($frame->signalSource, $frame->signalType, $frame->signalName, $frame->data);
         }
-        return $success ? $ack->data->data->reply : $ack->data->data->toArray();
+        return $ack;
     }
 
     /**
