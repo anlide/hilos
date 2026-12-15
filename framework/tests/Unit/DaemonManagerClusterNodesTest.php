@@ -4,25 +4,39 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerAddress;
+use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use ReflectionProperty;
 
 /**
  * Unit tests for the cluster roster the master publishes into runtime state (HIL-337).
@@ -143,6 +157,10 @@ final class DaemonManagerClusterNodesTest extends TestCase
         $this->enableCluster();
         $this->startMaster($manager);
         $peer = NodeIdentity::of(self::PEER, 'Node ' . self::PEER, NodeRole::Slave, ['gpu'], PeerAddress::fromString(self::PEER_ADDRESS));
+        $offline = $this->recordOfflineNode('node-c', 'Learned offline');
+        $manager->onNodeRecordChanged($offline);
+        $this->assertNull(Hilos::$rt->hilosClusterNodes[$offline->nodeId]);
+        $this->recordingRouter()->rtFrames = [];
         $seenAt = microtime(true);
         Hilos::$cluster?->registry()->merge($peer, true, $seenAt);
 
@@ -156,6 +174,107 @@ final class DaemonManagerClusterNodesTest extends TestCase
         $this->assertSame(self::PEER_ADDRESS, $row->address);
         $this->assertTrue($row->online);
         $this->assertSame($seenAt, $row->lastSeen);
+        $this->assertFalse(Hilos::$rt->hilosClusterNodes[$offline->nodeId]?->online);
+        $this->assertSame([], $this->recordingRouter()->rtFrames, 'Neither new row should cause an update to an existing row');
+    }
+
+    /** Offline rows share a publication pass up to the join in a mixed snapshot. */
+    public function testMembershipSnapshotPublishesOfflineRowsTogetherAndAChangeRenamesTheSameRow(): void
+    {
+        $manager = new ClusterNodesTestManager();
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        $run = new ReflectionMethod(DaemonManager::class, 'runGuardedIteration');
+        $network = new ScriptedPeerNetwork();
+        $rt = Hilos::$rt;
+
+        try {
+            $network->addNode(self::SELF, router: $this->recordingRouter());
+            $network->addNode(self::PEER);
+            $network->link(self::PEER, self::SELF);
+            $network->run();
+            $network->within(self::SELF, function () use ($manager, $network, $run, $rt): void {
+                Hilos::$rt = $rt;
+                $this->startMaster($manager);
+                Hilos::$cluster->registerMembershipObserver($manager);
+                $this->recordingRouter()->rtFrames = [];
+
+                $server = $network->server(self::SELF);
+                $link = array_values($server->getClients())[0];
+                $introduced = NodeIdentity::of('node-c', 'First offline node', NodeRole::Slave, []);
+                $other = NodeIdentity::of('node-d', 'Second offline node', NodeRole::Slave, []);
+                $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot([
+                    PeerNodeEntry::fromIdentity($introduced),
+                    PeerNodeEntry::fromIdentity($other),
+                ]));
+
+                $this->assertNull(Hilos::$rt->hilosClusterNodes[$introduced->nodeId]);
+                $this->assertNull(Hilos::$rt->hilosClusterNodes[$other->nodeId]);
+                $run->invoke($manager, microtime(true));
+
+                $row = Hilos::$rt->hilosClusterNodes[$introduced->nodeId];
+                $this->assertNotNull($row);
+                $this->assertSame($introduced->name, $row->name);
+                $this->assertFalse($row->online);
+                $seenAt = Hilos::$cluster->registry()->node($introduced->nodeId)->lastSeen;
+                $this->assertSame($seenAt, $row->lastSeen);
+                $this->assertFalse(Hilos::$rt->hilosClusterNodes[$other->nodeId]?->online);
+
+                $this->recordingRouter()->rtFrames = [];
+                $renamed = NodeIdentity::of($introduced->nodeId, 'Renamed offline node', $introduced->role, $introduced->capabilities);
+                $server->onTopicChangeReceived($link, PeerTestMembership::change(2, PeerNodeEntry::fromIdentity($renamed)));
+                $run->invoke($manager, microtime(true));
+
+                $this->assertSame($row, Hilos::$rt->hilosClusterNodes[$introduced->nodeId]);
+                $this->assertSame($renamed->name, $row->name);
+                $this->assertFalse($row->online);
+                $this->assertSame($seenAt, $row->lastSeen);
+                $this->assertCount(1, $this->recordingRouter()->rtFrames);
+                $frame = $this->recordingRouter()->rtFrames[0];
+                $this->assertInstanceOf(RtSyncUpdatedSignalData::class, $frame);
+                $this->assertSame($introduced->nodeId, $frame->stateId);
+                $this->assertSame([StateHilosClusterNode::name => $renamed->name], $frame->row);
+
+                $peer = Hilos::$cluster->registry()->node(self::PEER);
+                $this->assertNotNull($peer);
+                $this->assertTrue($peer->online);
+                $updatedPeer = NodeIdentity::of($peer->nodeId, 'Renamed live peer', $peer->role, $peer->capabilities, $peer->address);
+                $beforeJoin = NodeIdentity::of('node-e', 'Offline before join', NodeRole::Slave, []);
+                $afterJoin = NodeIdentity::of('node-f', 'Offline after join', NodeRole::Slave, []);
+                $rowAtJoin = null;
+                $manager->afterNodeJoined = function (ClusterNode $joined) use ($updatedPeer, $beforeJoin, $afterJoin, &$rowAtJoin): void {
+                    $this->assertSame($updatedPeer->nodeId, $joined->nodeId);
+                    $rowAtJoin = Hilos::$rt->hilosClusterNodes[$beforeJoin->nodeId];
+                    $this->assertSame($beforeJoin->name, $rowAtJoin?->name);
+                    $this->assertFalse($rowAtJoin?->online);
+                    $this->assertSame($updatedPeer->name, Hilos::$rt->hilosClusterNodes[$joined->nodeId]?->name);
+                    $this->assertTrue(Hilos::$rt->hilosClusterNodes[$joined->nodeId]?->online);
+                    $this->assertNull(Hilos::$rt->hilosClusterNodes[$afterJoin->nodeId]);
+                };
+
+                $server->onTopicSnapshotReceived($link, new PeerTopicSnapshotDTO(
+                    PeerTopicName::Membership,
+                    3,
+                    new MembershipPicture([
+                        PeerNodeEntry::fromIdentity($beforeJoin),
+                        PeerNodeEntry::fromIdentity($updatedPeer),
+                        PeerNodeEntry::fromIdentity($afterJoin),
+                    ], null, null),
+                ));
+
+                $this->assertNotNull($rowAtJoin, 'The live record update called the join hook');
+                $this->assertSame($afterJoin->name, Hilos::$cluster->registry()->node($afterJoin->nodeId)?->name);
+                $this->assertNull(Hilos::$rt->hilosClusterNodes[$afterJoin->nodeId]);
+                $run->invoke($manager, microtime(true));
+
+                $this->assertSame($afterJoin->name, Hilos::$rt->hilosClusterNodes[$afterJoin->nodeId]?->name);
+                $this->assertFalse(Hilos::$rt->hilosClusterNodes[$afterJoin->nodeId]?->online);
+                $this->assertSame($rowAtJoin, Hilos::$rt->hilosClusterNodes[$beforeJoin->nodeId]);
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
     }
 
     public function testPublishingARenameUpdatesTheSameRowAndSyncsOnlyItsName(): void
@@ -233,6 +352,10 @@ final class DaemonManagerClusterNodesTest extends TestCase
         Hilos::$cluster?->registry()->merge($peer, true, microtime(true));
         $manager->onNodeJoined(ClusterNode::fromIdentity($peer, true, microtime(true)));
         $joinedAt = Hilos::$rt->hilosClusterNodes[self::PEER]?->lastSeen;
+        $offline = $this->recordOfflineNode('node-c', 'Learned offline');
+        $manager->onNodeRecordChanged($offline);
+        $this->assertNull(Hilos::$rt->hilosClusterNodes[$offline->nodeId]);
+        $this->recordingRouter()->rtFrames = [];
         $leftAt = microtime(true);
         Hilos::$cluster?->registry()->markOffline(self::PEER, $leftAt);
 
@@ -242,6 +365,9 @@ final class DaemonManagerClusterNodesTest extends TestCase
         $this->assertNotNull($row, 'A node that was here and fell over is data, not the absence of it');
         $this->assertFalse($row->online);
         $this->assertGreaterThan((float)$joinedAt, $row->lastSeen, 'The row carries when the node was last seen, not when it joined');
+        $this->assertFalse(Hilos::$rt->hilosClusterNodes[$offline->nodeId]?->online);
+        $framedNodes = array_map(static fn (RtSyncSignalDataInterface $frame): string => $frame->stateId, $this->recordingRouter()->rtFrames);
+        $this->assertSame([self::PEER], $framedNodes);
     }
 
     public function testAReloadOfTheLocalRecordReachesTheRow(): void
@@ -288,6 +414,196 @@ final class DaemonManagerClusterNodesTest extends TestCase
         $this->publish($manager);
 
         $this->assertCount(0, Hilos::$rt->hilosClusterNodes, 'The refused write leaves nothing behind, and nothing escapes');
+    }
+
+    public function testTimedPassesFinishAPartialPublicationUsingTheLatestRegistry(): void
+    {
+        $this->enableCluster();
+        $manager = new ClusterNodesTestManager();
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        $this->recordOfflineNode(self::PEER, 'First node');
+        $this->recordOfflineNode('node-c', 'Second node');
+        $this->recordOfflineNode('node-d', 'Third node');
+        $this->startMaster($manager);
+        $router = $this->recordingRouter();
+        $router->rtFrames = [];
+        $publishedVersion = new ReflectionProperty(DaemonManager::class, 'publishedClusterVersion');
+        $oldVersion = $publishedVersion->getValue($manager);
+
+        RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1));
+        RtOrdinaryAdmission::consumeBy(static fn (): bool => false);
+        try {
+            $manager->onNodeRecordChanged($this->recordOfflineNode(self::PEER, 'First renamed'));
+            $manager->onNodeRecordChanged($this->recordOfflineNode('node-c', 'Second renamed'));
+            $manager->onNodeRecordChanged($this->recordOfflineNode('node-d', 'Third renamed'));
+            $beforeRefusal = hrtime(true) / 1e9;
+            $this->runMasterIteration($manager);
+            $this->assertRetryDeadline($this->retryTimer($manager), $beforeRefusal, hrtime(true) / 1e9);
+            $this->assertSame($oldVersion, $publishedVersion->getValue($manager));
+            $this->assertSame('First renamed', Hilos::$rt->hilosClusterNodes[self::PEER]?->name);
+            $this->assertSame('Second node', Hilos::$rt->hilosClusterNodes['node-c']?->name);
+            $this->assertSame('Third node', Hilos::$rt->hilosClusterNodes['node-d']?->name);
+            $this->assertCount(1, $router->rtFrames);
+
+            RtOrdinaryAdmission::consumeBy(null);
+            RtOrdinaryAdmission::handOnCommitted();
+            RtOrdinaryAdmission::consumeBy(static fn (): bool => false);
+
+            $this->retryTimer($manager)->armAt(hrtime(true) / 1e9);
+            $beforeRefusal = hrtime(true) / 1e9;
+            $this->runMasterIteration($manager);
+            $this->assertRetryDeadline($this->retryTimer($manager), $beforeRefusal, hrtime(true) / 1e9);
+            $this->assertSame($oldVersion, $publishedVersion->getValue($manager));
+            $this->assertSame('Second renamed', Hilos::$rt->hilosClusterNodes['node-c']?->name);
+            $this->assertSame('Third node', Hilos::$rt->hilosClusterNodes['node-d']?->name);
+            $this->assertCount(2, $router->rtFrames);
+
+            RtOrdinaryAdmission::consumeBy(null);
+            RtOrdinaryAdmission::handOnCommitted();
+            $this->recordOfflineNode('node-d', 'Latest name');
+            $this->runMasterIteration($manager);
+            $this->assertSame('Third node', Hilos::$rt->hilosClusterNodes['node-d']?->name);
+
+            $this->retryTimer($manager)->armAt(hrtime(true) / 1e9);
+            $this->runMasterIteration($manager);
+
+            $this->assertSame('Latest name', Hilos::$rt->hilosClusterNodes['node-d']?->name);
+            $this->assertSame(Hilos::$cluster->registry()->version(), $publishedVersion->getValue($manager));
+            $this->assertCount(3, $router->rtFrames);
+            foreach ([self::PEER => 'First renamed', 'node-c' => 'Second renamed', 'node-d' => 'Latest name'] as $nodeId => $name) {
+                $frame = array_shift($router->rtFrames);
+                $this->assertInstanceOf(RtSyncUpdatedSignalData::class, $frame);
+                $this->assertSame($nodeId, $frame->stateId);
+                $this->assertSame([StateHilosClusterNode::name => $name], $frame->row);
+            }
+            $this->assertSame([], new ReflectionProperty(EventLoop::class, 'timers')->getValue($loop));
+        } finally {
+            $loop->close();
+            RtOrdinaryAdmission::reset();
+        }
+    }
+
+    public function testEventsCanRepairTheRosterEarlyWithoutPostponingOrDuplicatingTheRetry(): void
+    {
+        $this->enableCluster();
+        $manager = new ClusterNodesTestManager();
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        $this->startMaster($manager);
+
+        try {
+            RtTruthSourceRegistry::unregisterDaemon(StateHilosClusterNode::RT_COLLECTION);
+            $manager->onNodeRecordChanged($this->recordOfflineNode(self::PEER, 'First name'));
+            $this->runMasterIteration($manager);
+            $timer = $this->retryTimer($manager);
+            $deadline = $timer->getDeadline();
+            $this->assertNotNull($deadline);
+
+            RtTruthSourceRegistry::registerDaemon(StateHilosClusterNode::RT_COLLECTION);
+            RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1));
+            RtOrdinaryAdmission::consumeBy(static fn (): bool => false);
+            $manager->onNodeRecordChanged($this->recordOfflineNode(self::PEER, 'Second name'));
+            $manager->onNodeRecordChanged($this->recordOfflineNode('node-c', 'Another node'));
+            $this->runMasterIteration($manager);
+            $this->assertSame('Second name', Hilos::$rt->hilosClusterNodes[self::PEER]?->name);
+            $this->assertNull(Hilos::$rt->hilosClusterNodes['node-c']);
+            $this->assertSame($timer, $this->retryTimer($manager));
+            $this->assertSame($deadline, $timer->getDeadline());
+            $this->assertCount(1, new ReflectionProperty(EventLoop::class, 'timers')->getValue($loop));
+
+            RtOrdinaryAdmission::consumeBy(null);
+            RtOrdinaryAdmission::handOnCommitted();
+            $manager->onNodeRecordChanged($this->recordOfflineNode(self::PEER, 'Current name'));
+            $this->runMasterIteration($manager);
+
+            $this->assertSame('Current name', Hilos::$rt->hilosClusterNodes[self::PEER]?->name);
+            $this->assertSame('Another node', Hilos::$rt->hilosClusterNodes['node-c']?->name);
+            $this->assertNull($timer->getDeadline());
+            $this->assertSame([], new ReflectionProperty(EventLoop::class, 'timers')->getValue($loop));
+            $this->assertFalse(new ReflectionProperty(DaemonManager::class, 'clusterNodesPublicationPending')->getValue($manager));
+        } finally {
+            $loop->close();
+            RtOrdinaryAdmission::reset();
+        }
+    }
+
+    public function testTheInitialWriteRefusalSurvivesBindingTheLoopAndShutdownRetiresTheCue(): void
+    {
+        $this->enableCluster();
+        $manager = new ClusterNodesTestManager();
+        $queue = new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1);
+        RtOrdinaryAdmission::bindSourceQueue($queue);
+        $slot = $queue->reserve(1);
+        $loop = new EventLoop();
+
+        try {
+            $beforeRefusal = hrtime(true) / 1e9;
+            $this->startMaster($manager);
+            $afterRefusal = hrtime(true) / 1e9;
+            $this->assertCount(0, Hilos::$rt->hilosClusterNodes);
+            $queue->cancel($slot);
+            $queue->advance(new RtWorkBudget());
+
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+            new ReflectionMethod(DaemonManager::class, 'armClusterNodesPublicationRetry')->invoke($manager);
+            $timer = $this->retryTimer($manager);
+            $this->assertRetryDeadline($timer, $beforeRefusal, $afterRefusal);
+
+            $timer->armAt(hrtime(true) / 1e9);
+            $loop->tick();
+            $this->assertCount(0, Hilos::$rt->hilosClusterNodes, 'Only the guarded pass may publish the roster');
+            $this->runMasterIteration($manager);
+
+            $this->assertSame('Local node', Hilos::$rt->hilosClusterNodes[self::SELF]?->name);
+            $this->assertNull($timer->getDeadline());
+
+            RtTruthSourceRegistry::unregisterDaemon(StateHilosClusterNode::RT_COLLECTION);
+            $manager->onNodeRecordChanged($this->recordOfflineNode(self::PEER, 'Offline node'));
+            $this->runMasterIteration($manager);
+            $timer = $this->retryTimer($manager);
+            $callback = new ReflectionProperty(EventLoopTimer::class, 'callback')->getValue($timer);
+
+            new ReflectionMethod(DaemonManager::class, 'retireNativeOwners')->invoke($manager);
+            $callback();
+
+            $this->assertNull($timer->getDeadline());
+            $this->assertSame([], new ReflectionProperty(EventLoop::class, 'timers')->getValue($loop));
+            $this->assertFalse(new ReflectionProperty(DaemonManager::class, 'clusterNodesPublicationPending')->getValue($manager));
+            $this->assertNull(Hilos::$rt->hilosClusterNodes[self::PEER]);
+        } finally {
+            $loop->close();
+            RtOrdinaryAdmission::reset();
+        }
+    }
+
+    private function recordOfflineNode(string $nodeId, string $name): ClusterNode
+    {
+        $registry = Hilos::$cluster->registry();
+        $registry->mergeMembership(NodeIdentity::of($nodeId, $name, NodeRole::Slave, []), microtime(true));
+
+        return $registry->node($nodeId);
+    }
+
+    private function runMasterIteration(DaemonManager $manager): void
+    {
+        new ReflectionMethod(DaemonManager::class, 'runGuardedIteration')->invoke($manager, microtime(true));
+    }
+
+    private function retryTimer(DaemonManager $manager): EventLoopTimer
+    {
+        $timer = new ReflectionProperty(DaemonManager::class, 'clusterNodesPublicationRetryTimer')->getValue($manager);
+        $this->assertInstanceOf(EventLoopTimer::class, $timer);
+
+        return $timer;
+    }
+
+    private function assertRetryDeadline(EventLoopTimer $timer, float $beforeRefusal, float $afterRefusal): void
+    {
+        $deadline = $timer->getDeadline();
+        $this->assertNotNull($deadline);
+        $this->assertGreaterThanOrEqual($beforeRefusal + 60, $deadline);
+        $this->assertLessThanOrEqual($afterRefusal + 60, $deadline);
     }
 
     /**
@@ -364,10 +680,24 @@ final class ClusterNodesTestRtContext extends RtContext
 }
 
 /**
- * Daemon manager with the factory wiring the base needs and nothing else.
+ * Daemon manager with the test factories and an observation point after join.
  */
 final class ClusterNodesTestManager extends DaemonManager
 {
+    /** @var (Closure(ClusterNode): void)|null Observer after the base join returns */
+    public ?Closure $afterNodeJoined = null;
+
+    /**
+     * Lets the test read the published rows at the point a project override sees them.
+     *
+     * @param ClusterNode $node Node reported by membership
+     */
+    public function onNodeJoined(ClusterNode $node): void
+    {
+        parent::onNodeJoined($node);
+        ($this->afterNodeJoined)?->__invoke($node);
+    }
+
     /**
      * The manager binds the router the whole process then uses, so the recording one has to come
      * from here rather than be planted beside it - {@see DaemonManager::__construct()} would

@@ -8,10 +8,7 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\MembershipObserver;
 
 /**
- * Membership observer that records the node id of every transition it hears, in order.
- *
- * Stands in for the daemon behind {@see MembershipObserver} in the suites that drive a real peer
- * server, so a case can say exactly which joins and leaves the transport reported.
+ * Records joins, departures and accepted offline records from a real peer server.
  */
 final class RecordingMembershipObserver implements MembershipObserver
 {
@@ -20,6 +17,9 @@ final class RecordingMembershipObserver implements MembershipObserver
 
     /** @var list<string> Node ids reported left */
     public array $left = [];
+
+    /** @var list<ClusterNode> Accepted offline records in notification order */
+    public array $recordsChanged = [];
 
     /**
      * @param ClusterNode $node Node that joined
@@ -35,5 +35,13 @@ final class RecordingMembershipObserver implements MembershipObserver
     public function onNodeLeft(ClusterNode $node): void
     {
         $this->left[] = $node->nodeId;
+    }
+
+    /**
+     * @param ClusterNode $node Accepted offline record
+     */
+    public function onNodeRecordChanged(ClusterNode $node): void
+    {
+        $this->recordsChanged[] = $node;
     }
 }

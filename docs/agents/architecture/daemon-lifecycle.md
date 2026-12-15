@@ -343,7 +343,8 @@ drives guarded iterations without a fixed sleep. The order within
    eligibility still requires leadership and ready workers.
 5. Dispatch protected-mode and leader-page recovery work, then process roster,
    command deadlines, cron/standing/HTTP reports, measurements and the completed
-   whole node report.
+   whole node report. Run the pending cluster node list publication after the
+   report. See [Publishing the cluster node list](#publishing-the-cluster-node-list).
 6. Publish connection changes, offer changed RT ownership, announce complete
    reader interest, then ask for missing collections, in that order. Spend the
    signal-delivery budget after these announcements. Release browsers only
@@ -538,26 +539,43 @@ own signal and wait mechanisms; the master API does not change their cadence.
 
 ### Membership hooks
 
-The daemon registers itself as the cluster `MembershipObserver` at start. The peer
-transport reports mesh transitions through the cluster context, which calls:
+`DaemonManager` registers itself as the cluster `MembershipObserver` at startup.
+The peer transport reports accepted membership events through `ClusterContext`.
+The registry stores the records and the observer runs on the master loop.
 
-- `onNodeJoined(ClusterNode $node)` — a node joined (or came back online)
-- `onNodeLeft(ClusterNode $node)` — a node went offline
+- `onNodeJoined(ClusterNode $node): void` runs when a node joins, comes back online,
+  or changes its membership record through its own session while online here.
+  The default notifies placement so the leader can cancel failover on return and
+  retry unplaced work when the node is capable. It also notifies the cluster clock
+  and reroutes pages addressed to the node.
+- `onNodeLeft(ClusterNode $node): void` runs when a node goes offline. The default
+  notifies pending agent restarts and lets placement arm failover or self-fencing
+  where applicable. It forgets the node's browser connections, command reply
+  origins and RT claims, reroutes pages addressed to it, and recovers pending
+  page deliveries.
+- `onNodeRecordChanged(ClusterNode $node): void` reports each accepted new or changed
+  offline record once, provided it is still current after synchronous membership
+  work. `ClusterContext::notifyNodeRecordChanged(ClusterNode $node): void` forwards
+  the immutable `ClusterNode` from the local registry. If a subsequent membership
+  step throws an ordinary exception, the current offline record is still reported
+  before the failure propagates. The default only requests a list publication pass.
+  Join and departure duties belong to the first two hooks.
 
-Both default to no-ops and both run on the master loop, so overrides must stay
-non-blocking. The registry stays a pure data structure — there is no per-tick
-membership polling; transitions are pushed to the observer.
+Direct implementations of `MembershipObserver` must implement `onNodeRecordChanged()`.
+`DaemonManager` subclasses inherit the public implementation. Keep overrides
+non-blocking and call the parent first to retain the framework duties.
 
-Liveness is born of this node's own link and of nothing else (HIL-1059): its own
-handshake with a node puts it online (`onNodeJoined`), and the end of its session with
-the node or a membership `leaving` change from that node puts it offline
-(`onNodeLeft`). A cut link alone puts nothing offline: the session waits for the node
-to resume ([transport.md](transport.md#the-node-session)). The membership topic carries node entries with id,
-name, role, capabilities and address. A node
-heard of only from a neighbour lies in the registry offline, known and not yet seen,
-until its own handshake. `onNodeJoined` also fires on a membership change of a node
-that is online here: the node announced its own new capability, and a leader retries
-what it could not place.
+Only this node's own handshake puts a peer online (HIL-1059). The end of that
+peer's session or its own membership `leaving` announcement puts it offline.
+After a cut link the session waits for the peer to resume. See
+[The Node Session](transport.md#the-node-session).
+
+The membership topic carries node entries with id, name, role, capabilities and
+address. A node first heard of from a neighbour enters the registry offline and
+stays offline until its own handshake confirms direct contact. Its initial
+`lastSeen` is the local receipt time. Membership updates to a known record keep
+its previous `lastSeen` and `online` values. Identical entries leave the record
+untouched.
 
 An observation published by one of this node's neighbors can carry the exact
 `(nodeId, start)` of a process it authenticated directly. That pair can
@@ -574,6 +592,43 @@ node's RT copy is ready; that readiness is covered by
 
 If a node announced its leave while its old link was still open, the handshake on the
 replacement link brings it back online. A resumed session keeps its membership copy.
+
+#### Publishing the cluster node list
+
+In cluster mode, each node's master with an RT context publishes its local registry
+to `hilosClusterNodes`. The rows carry `nodeId`, `name`, `role`, `capabilities`,
+`address`, `online` and `lastSeen`. After their other duties, the base `onNodeJoined()`
+and `onNodeLeft()` hooks attempt to publish the applied registry before returning.
+On success, a project override sees the applied changes immediately after calling
+the parent hook. If publication is already running, a nested request stays pending.
+
+The master applies snapshot entries in the order received. Each accepted offline
+record that is still current gets its own project notification. The master groups
+consecutive offline changes into the next publication pass. If a snapshot supplies
+an offline record, an updated live peer record that invokes `onNodeJoined()`, and
+then another offline record, a successful join publication includes the first
+offline record and the updated peer. The later offline record is applied after
+the hook and stays pending for the next guarded iteration. Pending work makes the
+master's next wait non-blocking.
+
+Each attempt checks the current registry version and reads a fresh snapshot when
+the version needs publishing. `HilosClusterNodesActions::publish()` adds missing rows
+and applies the usual field diff to existing rows. Departed nodes retain their
+offline rows. The master advances the published version only after the entire pass
+succeeds. A new request or registry change during publication keeps another pass
+pending.
+
+A publication failure is logged and leaves one retry deadline per master, 60 seconds
+after the failure on the monotonic clock. A new membership event can prompt an
+earlier pass. If that pass fails before the deadline, the original deadline holds.
+Success cancels the timer and invalidates its callback while preserving new
+publication requests. At the deadline the callback clears the timer and requests
+a guarded pass. If that pass fails, it sets a fresh 60-second deadline. A healthy
+list with no membership events needs no periodic wakeup.
+
+A failure during initial mounting retains its deadline until startup binds the event
+loop. Wait-source reconciliation arms any newly retained deadline. Terminal master
+cleanup clears pending work, cancels the timer and invalidates its callback.
 
 ### Leadership hooks
 
@@ -721,9 +776,10 @@ A missing or empty value stops startup and names the key. `NodeName` trims it an
 one line of at most 64 Unicode characters with no control characters. It is a plain,
 untranslated display label, not a secret or personal-data field; duplicate names are
 allowed, and the per-node environment value is not compared across nodes for mismatch.
-In cluster mode, `NodeIdentity` reads the value; hello/welcome and membership entries carry it
-as `name`, and the registry publishes it through the `hilosClusterNodes` runtime
-collection to page data. The readable name was introduced in peer protocol 25.
+In cluster mode, `NodeIdentity` reads the value. Hello/welcome and membership entries
+carry it as `name`. The master publishes the name through the `hilosClusterNodes`
+runtime collection to page data. The readable name was introduced in peer protocol 25.
+See [Publishing the cluster node list](#publishing-the-cluster-node-list).
 
 To rename a clustered node, edit its environment and run `cluster:reload`. A rejected
 value leaves the current identity in place; the existing node revision carries a valid

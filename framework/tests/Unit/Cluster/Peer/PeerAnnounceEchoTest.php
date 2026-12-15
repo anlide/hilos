@@ -7,8 +7,10 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\ConnectionPolicy;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
@@ -17,6 +19,7 @@ use Hilos\Hilos;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
+use RuntimeException;
 use Socket;
 
 /**
@@ -96,6 +99,8 @@ final class PeerAnnounceEchoTest extends TestCase
 
         $this->assertSame([], $server->nodeCapabilities('node-c'), 'A linked node told its make-up itself');
         $this->assertSame([], $observer->joined);
+        $this->assertSame([], $observer->recordsChanged);
+        $this->assertTrue(Hilos::$cluster->registry()->node('node-c')?->online);
     }
 
     public function testAnnouncementFromThePeerItDescribesIsAccepted(): void
@@ -103,6 +108,8 @@ final class PeerAnnounceEchoTest extends TestCase
         $observer = $this->registerObserver();
         $server = $this->makeServer();
         [$linkB] = $this->makeHandshakedLink($server, 'node-b');
+        $this->assertSame(['node-b'], $observer->joined);
+        $this->assertSame([], $observer->recordsChanged);
         $observer->joined = [];
 
         // A peer speaks authoritatively about itself, so its own new make-up is merged.
@@ -111,6 +118,73 @@ final class PeerAnnounceEchoTest extends TestCase
 
         $this->assertSame(['gpu-local'], $server->nodeCapabilities('node-b'));
         $this->assertSame(['node-b'], $observer->joined, 'A peer online here announcing its own make-up is heard');
+        $this->assertSame([], $observer->recordsChanged);
+        $this->assertTrue(Hilos::$cluster->registry()->node('node-b')?->online);
+    }
+
+    public function testNeighborReportsEachAcceptedOfflineRecordWithItsLocalLiveness(): void
+    {
+        $observer = $this->registerObserver();
+        $server = $this->makeServer();
+        [$linkB] = $this->makeHandshakedLink($server, 'node-b');
+        $nodeId = 'node-d';
+        $registry = Hilos::$cluster->registry();
+
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot([$this->entry($nodeId)]));
+
+        $first = $registry->node($nodeId);
+        $this->assertNotNull($first);
+        $this->assertSame('Node ' . $nodeId, $first->name);
+        $this->assertFalse($first->online);
+        $this->assertSame([$first], $observer->recordsChanged);
+
+        $renamed = PeerNodeEntry::fromIdentity(NodeIdentity::of($nodeId, 'Renamed node', NodeRole::Master, []));
+        $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $renamed));
+        $updated = $registry->node($nodeId);
+        $this->assertNotNull($updated);
+        $this->assertSame('Renamed node', $updated->name);
+        $this->assertFalse($updated->online);
+        $this->assertSame($first->lastSeen, $updated->lastSeen);
+        $this->assertSame([$first, $updated], $observer->recordsChanged);
+
+        $server->onTopicChangeReceived($linkB, PeerTestMembership::change(3, $renamed));
+
+        $this->assertSame($updated, $registry->node($nodeId));
+        $this->assertSame([$first, $updated], $observer->recordsChanged);
+        $this->assertSame(['node-b'], $observer->joined);
+        $this->assertSame([], $observer->left);
+    }
+
+    public function testAcceptedOfflineRecordIsReportedWhenTheDialPolicyThrows(): void
+    {
+        $observer = $this->registerObserver();
+        $failure = new RuntimeException('Dial policy could not choose a route');
+        $policy = $this->createMock(ConnectionPolicy::class);
+        $policy->expects(self::once())->method('shouldDial')->willThrowException($failure);
+        $server = $this->makeServer($policy);
+        [$link] = $this->makeHandshakedLink($server, 'node-b');
+        $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot());
+
+        $node = NodeIdentity::of('node-d', 'Offline node', NodeRole::Slave, [], PeerAddress::fromString('10.0.0.4:7000'));
+        $entry = PeerNodeEntry::fromIdentity($node);
+        try {
+            $server->onTopicChangeReceived($link, PeerTestMembership::change(2, $entry));
+            self::fail('The dial policy failure must still escape');
+        } catch (RuntimeException $raised) {
+            self::assertSame($failure, $raised);
+        }
+
+        $record = Hilos::$cluster->registry()->node($node->nodeId);
+        self::assertNotNull($record);
+        self::assertFalse($record->online);
+        self::assertSame([$record], $observer->recordsChanged);
+
+        $server->onTopicChangeReceived($link, PeerTestMembership::change(3, $entry));
+
+        self::assertSame($record, Hilos::$cluster->registry()->node($node->nodeId));
+        self::assertSame([$record], $observer->recordsChanged);
+        self::assertSame(['node-b'], $observer->joined);
+        self::assertSame([], $observer->left);
     }
 
     public function testMergedAnnouncementIsNotForwardedToTheOtherPeers(): void
@@ -134,7 +208,7 @@ final class PeerAnnounceEchoTest extends TestCase
     /**
      * Registers a membership observer that records the reported transitions.
      *
-     * @return RecordingMembershipObserver Observer exposing `joined` and `left` node id lists
+     * @return RecordingMembershipObserver Observer exposing transitions and accepted offline records
      */
     private function registerObserver(): RecordingMembershipObserver
     {
@@ -216,11 +290,12 @@ final class PeerAnnounceEchoTest extends TestCase
     }
 
     /**
+     * @param ?ConnectionPolicy $policy Project override for selecting peers to dial
      * @return PeerServer Peer server backing the links under test
      */
-    private function makeServer(): PeerServer
+    private function makeServer(?ConnectionPolicy $policy = null): PeerServer
     {
-        return new PeerServer('127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        return new PeerServer('127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared(), $policy);
     }
 
     /**

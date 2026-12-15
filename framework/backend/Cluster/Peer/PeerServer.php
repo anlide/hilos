@@ -5151,19 +5151,43 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
 
-        $online = $writer === null ? null : $this->onlineNodeById($registry, $identity->nodeId);
+        $record = $registry->node($identity->nodeId);
+        $online = $record?->online === true ? $record : null;
         $canNotify = fn (): bool => $writer === null || $this->isCurrentMembershipObservation($source, $registry, $online);
-        $this->coordinator?->noteMembershipChanged();
-        if (!$canNotify()) {
-            return;
+        $failure = null;
+        try {
+            $this->coordinator?->noteMembershipChanged();
+            if (!$canNotify()) {
+                return;
+            }
+            $this->reconcilePeerDial(ClusterNode::fromIdentity($identity, $registry->isOnline($identity->nodeId), $now));
+            if (!$canNotify()) {
+                return;
+            }
+            $this->wakeNodeDials($identity->nodeId);
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $raised) {
+            $failure = $raised;
         }
-        $this->reconcilePeerDial(ClusterNode::fromIdentity($identity, $registry->isOnline($identity->nodeId), $now));
-        if (!$canNotify()) {
-            return;
+
+        // Synchronous effects can replace this exact record, including by completing a direct join.
+        if ($record !== null && $registry->node($identity->nodeId) === $record) {
+            if ($record->online && $failure === null) {
+                $this->notifyJoined($identity, $now);
+            } elseif (!$record->online && $canNotify()) {
+                // The observer is owed the stored record even if a later membership step failed.
+                try {
+                    Hilos::$cluster?->notifyNodeRecordChanged($record);
+                } catch (RandomException $fatal) {
+                    throw $fatal;
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
+            }
         }
-        $this->wakeNodeDials($identity->nodeId);
-        if ($this->onlineNodeById($registry, $entry->nodeId) !== null) {
-            $this->notifyJoined($identity, $now);
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 

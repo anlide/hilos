@@ -16,12 +16,10 @@ use Hilos\Core\Daemon\DaemonManager;
  *
  * The peer transport owns the membership side effects (it merges peers into the
  * master registry and gossips the change), while the daemon wants to react to
- * nodes joining and leaving without polling the registry every tick. This
- * interface lets {@see ClusterContext} forward a transition to whoever registered
- * as the observer — the {@see DaemonManager} does so at start,
- * exposing project-overridable {@see DaemonManager::onNodeJoined}
- * / {@see DaemonManager::onNodeLeft} hooks — keeping the
- * registry a pure data structure with no observer wired inside it.
+ * joins, departures and offline records without polling the registry.
+ * {@see ClusterContext} forwards each observation to the registered observer.
+ * The {@see DaemonManager} registers at start and exposes project-overridable
+ * hooks. The registry remains a data structure with no observer of its own.
  */
 interface MembershipObserver
 {
@@ -39,4 +37,11 @@ interface MembershipObserver
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
      */
     public function onNodeLeft(ClusterNode $node): void;
+
+    /**
+     * Reports an accepted new or changed record for a node that is offline here.
+     *
+     * @param ClusterNode $node Current record from the local registry
+     */
+    public function onNodeRecordChanged(ClusterNode $node): void;
 }

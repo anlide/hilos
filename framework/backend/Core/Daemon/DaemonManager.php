@@ -508,6 +508,8 @@ abstract class DaemonManager extends BaseManager implements
     private const float PROCESS_ROSTER_REANNOUNCE_SECONDS = 60.0;
     private const int PROCESS_ROSTER_ROWS_PER_PASS = 100;
 
+    private const float CLUSTER_NODES_PUBLICATION_RETRY_SECONDS = 60.0;
+
     /** Maximum sockets examined by the leader-page recovery walk in one master pass. */
     private const int PAGE_RECOVERY_SOCKETS_PER_PASS = 64;
 
@@ -833,6 +835,19 @@ abstract class DaemonManager extends BaseManager implements
      *      which has no registry to count versions of (HIL-337)
      */
     private ?int $publishedClusterVersion = null;
+
+    /** A local request for one roster pass, shared by all pending offline records. */
+    private bool $clusterNodesPublicationPending = false;
+
+    /** Runtime writes can call back into membership before this pass finishes. */
+    private bool $publishingClusterNodes = false;
+
+    /** Monotonic deadline retained even if the event loop has yet to bind. */
+    private ?float $clusterNodesPublicationRetryAt = null;
+
+    private ?EventLoopTimer $clusterNodesPublicationRetryTimer = null;
+
+    private int $clusterNodesPublicationRetryGeneration = 0;
 
     /** Last available consensus fact observed by this source master. */
     private ?int $leaderPageRecoveryRevision = null;
@@ -1676,6 +1691,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->bindPageMirrorReader();
             $this->attachRoleTickEventLoop();
             $this->attachProcessRosterEventLoop();
+            $this->armClusterNodesPublicationRetry();
             $this->attachReportFramesEventLoop();
             $this->attachMeasurementsEventLoop();
             $this->attachRtOwnershipEventLoop();
@@ -1693,7 +1709,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->setupErrorHandling();
             $this->setupSignalHandlers();
 
-            // Receive membership transitions (onNodeJoined/onNodeLeft) from the peer transport
+            // Receive joins, departures and accepted offline records from the peer transport.
             Hilos::$cluster?->registerMembershipObserver($this);
 
             // Receive leadership/quorum transitions from the consensus coordinator
@@ -1853,6 +1869,7 @@ abstract class DaemonManager extends BaseManager implements
         $this->runMasterDuty($this->reconcileAnalyticsSource(...), $this->detachAnalyticsEventLoop(...));
         $this->runMasterDuty($this->reconcileRoleTickSource(...), $this->detachRoleTickEventLoop(...));
         $this->runMasterDuty($this->reconcileProcessRosterSources(...), $this->detachProcessRosterEventLoop(...));
+        $this->runMasterDuty($this->armClusterNodesPublicationRetry(...), $this->cancelClusterNodesPublicationRetry(...));
         $this->runMasterDuty($this->reconcileMeasurementSources(...), $this->detachMeasurementsEventLoop(...));
         $this->runMasterDuty($this->reconcileReportFrameSources(...), $this->detachReportFramesEventLoop(...));
         $this->runMasterDuty($this->reconcileRtOwnershipSources(...), $this->detachRtOwnershipEventLoop(...));
@@ -1873,6 +1890,7 @@ abstract class DaemonManager extends BaseManager implements
             || $this->hasRunnableProcessRoster() || $this->hasRunnableReportFrames() || $this->hasRunnableMeasurements()
             || $this->hasRunnableRtOwnership() || $this->hasRunnableReaderInterest() || $this->hasRunnableConnectionChanges()
             || $this->hasRunnableSingletonStart() || $this->hasRunnableDeclarations()
+            || $this->clusterNodesPublicationPending
             || $this->cronMinuteDue || $this->analyticsFlushDue || $this->clientReadSummaryDue || $this->masterHeartbeatDue
             || $this->agentRestartDeadlineDue || $this->pageAgentRestartDeadlineDue || $this->ormForgetDeadlineDue
             || $this->nodeReportDeadlineDue || $this->cronFireDeadlineDue || $this->accountOperationProbeDeadlineDue
@@ -1965,6 +1983,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->detachMeasurementsEventLoop(...),
             $this->detachReportFramesEventLoop(...),
             $this->detachProcessRosterEventLoop(...),
+            $this->retireClusterNodesPublication(...),
             $this->protectedModeEntryGate->detachEventLoop(...),
             $this->protectedModeWatchdog->detachEventLoop(...),
             fn() => $this->protectedModeSourceBinding->removeWatchdog($this->protectedModeWatchdog),
@@ -2144,6 +2163,10 @@ abstract class DaemonManager extends BaseManager implements
             $this->runMasterDuty($this->dispatchHttpFrame(...), $this->detachReportFramesEventLoop(...));
             $this->runMasterDuty($this->dispatchMeasurements(...), $this->detachMeasurementsEventLoop(...));
             $this->dispatchCompletedNodeReport();
+
+            if ($this->clusterNodesPublicationPending) {
+                $this->publishClusterNodes();
+            }
 
             // Tell the other nodes which browser connections this node has gained and lost
             // (HIL-668). Ahead of the dispatch on purpose: a signal resolved below is addressed
@@ -18965,6 +18988,17 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * Requests a roster pass for a new or changed offline record. Overrides must
+     * call the parent first and keep their work non-blocking on the master loop.
+     *
+     * @param ClusterNode $node Current record from the local registry
+     */
+    public function onNodeRecordChanged(ClusterNode $node): void
+    {
+        $this->clusterNodesPublicationPending = true;
+    }
+
+    /**
      * Binds the persistent consensus cue independently of startup readiness.
      *
      * @throws EnvException When cluster configuration cannot be read
@@ -20181,14 +20215,53 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * Binds the retained deadline once, leaving a queued native cue intact until it runs.
+     *
+     * @throws EventLoopException When the retry deadline cannot be armed
+     */
+    private function armClusterNodesPublicationRetry(): void
+    {
+        if ($this->clusterNodesPublicationRetryAt === null || $this->clusterNodesPublicationRetryTimer !== null) {
+            return;
+        }
+
+        $owner = WeakReference::create($this);
+        $generation = ++$this->clusterNodesPublicationRetryGeneration;
+        $this->clusterNodesPublicationRetryTimer = $this->eventLoop->createTimer(static function () use ($owner, $generation): void {
+            $manager = $owner->get();
+            if ($manager !== null && $manager->clusterNodesPublicationRetryGeneration === $generation) {
+                $manager->cancelClusterNodesPublicationRetry();
+                $manager->clusterNodesPublicationPending = true;
+            }
+        });
+        $this->clusterNodesPublicationRetryTimer->armAt($this->clusterNodesPublicationRetryAt);
+    }
+
+    /** Releases the deadline and its native cue while preserving pending membership work. */
+    private function cancelClusterNodesPublicationRetry(): void
+    {
+        $this->clusterNodesPublicationRetryAt = null;
+        ++$this->clusterNodesPublicationRetryGeneration;
+        $this->clusterNodesPublicationRetryTimer?->close();
+        $this->clusterNodesPublicationRetryTimer = null;
+    }
+
+    /** Retires the native cue and its guarded work before the master closes the event base. */
+    private function retireClusterNodesPublication(): void
+    {
+        $this->clusterNodesPublicationPending = false;
+        $this->cancelClusterNodesPublicationRetry();
+    }
+
+    /**
      * Brings the runtime roster level with what the registry says right now (HIL-337).
      *
      * Rebuilt from {@see ClusterRegistry::snapshot()} rather than from whatever the event that
      * called it carried: the registry also changes where no observer is invoked - a reload merges
      * this node's own re-read record - and a mirror assembled from caught events would drift from
      * its source exactly there, which is to say silently and permanently. The membership version
-     * is the guard, and it only saves the walk: an unmoved row queues no frame anyway, because
-     * {@see RtState::sync()} diffs it against the baseline it kept.
+     * skips a redundant walk. During a walk the collection action diffs each row and queues
+     * frames only for new or changed rows.
      *
      * Rows are only ever written, never dropped. That is the registry's own contract - it marks a
      * departed node offline instead of forgetting it - and a roster that dropped rows would answer
@@ -20200,18 +20273,23 @@ abstract class DaemonManager extends BaseManager implements
      *
      * Nothing is thrown out of here either. A write this master is not (or no longer) the source
      * for raises, and an exception escaping the master loop ends {@see run()} and takes the node
-     * down - so the failure is written and the node goes on serving, the same contract
-     * {@see sendToAgent()} keeps for the same reason. That contract is why the catch below wears
-     * the read-refusal marker rather than letting the wiring refusal past it: everywhere else a
-     * refusal is raised so it cannot be mistaken for an answer, and here there is no caller to
-     * raise it to - only the loop, which would end.
+     * down. A refusal is logged and leaves one deadline for another guarded pass. A membership
+     * event may request a pass sooner. A full success cancels the deadline.
      */
     private function publishClusterNodes(): void
     {
+        if ($this->publishingClusterNodes) {
+            $this->clusterNodesPublicationPending = true;
+            return;
+        }
+
+        $this->clusterNodesPublicationPending = false;
         if (Hilos::$rt === null) {
             return;
         }
 
+        $this->publishingClusterNodes = true;
+        $retryAt = null;
         try {
             if (Hilos::$cluster?->isEnabled() !== true) {
                 $nodeId = Hilos::$cluster?->localNodeId() ?? StateHilosClusterNode::STANDALONE_NODE_ID;
@@ -20252,17 +20330,28 @@ abstract class DaemonManager extends BaseManager implements
                 );
             }
 
-            // Stamped only once the whole snapshot is through, so a publication that broke halfway
-            // is retried by the next membership event rather than remembered as done.
+            // A partial publication leaves the version untouched for the next snapshot pass.
             $this->publishedClusterVersion = $version;
+            if ($registry->version() !== $version) {
+                $this->clusterNodesPublicationPending = true;
+            }
         // The master loop is the one place a refusal may not leave by a throw, and the line
         // below names its species and its message, so nothing about it is hidden either.
         // read-refusal-swallowed: a throw here would end run() and take the node down
         } catch (Throwable $e) {
+            $retryAt = $this->clusterNodesPublicationRetryAt
+                ?? hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND + self::CLUSTER_NODES_PUBLICATION_RETRY_SECONDS;
             Logger::error(
                 'Cluster nodes: publishing ' . StateHilosClusterNode::RT_COLLECTION . ' failed: '
                 . get_class($e) . ': ' . $e->getMessage(),
             );
+        } finally {
+            $this->publishingClusterNodes = false;
+            if ($retryAt === null) {
+                $this->cancelClusterNodesPublicationRetry();
+            } else {
+                $this->clusterNodesPublicationRetryAt = $retryAt;
+            }
         }
     }
 

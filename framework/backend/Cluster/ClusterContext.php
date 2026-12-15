@@ -367,14 +367,10 @@ final class ClusterContext
     }
 
     /**
-     * Registers the observer notified of cluster membership transitions.
+     * The daemon registers itself at start so peer membership observations reach
+     * its project-overridable hooks. Symmetric to {@see registerLocalAnnouncer()}.
      *
-     * The peer transport reports joins and leaves through {@see notifyNodeJoined()}
-     * / {@see notifyNodeLeft()}; the daemon registers itself here at start so those
-     * transitions reach its project-overridable hooks. Symmetric to
-     * {@see registerLocalAnnouncer()}.
-     *
-     * @param MembershipObserver $observer Observer to receive membership transitions
+     * @param MembershipObserver $observer Observer of joins, departures and accepted offline records
      */
     public function registerMembershipObserver(MembershipObserver $observer): void
     {
@@ -1083,6 +1079,16 @@ final class ClusterContext
     public function notifyNodeLeft(ClusterNode $node): void
     {
         $this->membershipObserver?->onNodeLeft($node);
+    }
+
+    /**
+     * Forwards an accepted offline record to the registered observer, if any.
+     *
+     * @param ClusterNode $node Current record from the local registry
+     */
+    public function notifyNodeRecordChanged(ClusterNode $node): void
+    {
+        $this->membershipObserver?->onNodeRecordChanged($node);
     }
 
     /**

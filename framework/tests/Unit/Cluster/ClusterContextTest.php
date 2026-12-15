@@ -685,6 +685,9 @@ final class ClusterContextTest extends TestCase
             /** @var list<string> Node ids reported left */
             public array $left = [];
 
+            /** @var list<ClusterNode> Accepted offline records */
+            public array $recordsChanged = [];
+
             public function onNodeJoined(ClusterNode $node): void
             {
                 $this->joined[] = $node->nodeId;
@@ -694,6 +697,12 @@ final class ClusterContextTest extends TestCase
             {
                 $this->left[] = $node->nodeId;
             }
+
+            /** @param ClusterNode $node Accepted offline record */
+            public function onNodeRecordChanged(ClusterNode $node): void
+            {
+                $this->recordsChanged[] = $node;
+            }
         };
 
         $context = new ClusterContext();
@@ -702,9 +711,12 @@ final class ClusterContextTest extends TestCase
         $node = ClusterNode::fromIdentity(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []), true, 100.0);
         $context->notifyNodeJoined($node);
         $context->notifyNodeLeft($node->asOffline(200.0));
+        $offlineRecord = $node->asOffline(300.0);
+        $context->notifyNodeRecordChanged($offlineRecord);
 
         $this->assertSame(['node-b'], $observer->joined);
         $this->assertSame(['node-b'], $observer->left);
+        $this->assertSame([$offlineRecord], $observer->recordsChanged);
     }
 
     public function testMembershipNotificationsAreSafeWithoutAnObserver(): void
@@ -714,6 +726,7 @@ final class ClusterContextTest extends TestCase
         $context = new ClusterContext();
         $context->notifyNodeJoined($node);
         $context->notifyNodeLeft($node);
+        $context->notifyNodeRecordChanged($node->asOffline(200.0));
 
         $this->expectNotToPerformAssertions();
     }
