@@ -361,49 +361,57 @@ list outstanding orders in publisher-issued id order, and actions by one
 publisher against the same target keep their order through deltas and partial
 execution.
 
-The publisher fixes the address set when it issues an order, including nodes
-in the registry that are temporarily offline and its authenticated direct
-neighbors, and retains the debt for the lifetime of its process. A node that
-joins later is not added as a recipient. A close for an
-addressed accept key names its one master; an older key form is addressed to
-every remote master then known. Reassessment is addressed to every remote node
-then known, including slaves. Group removal is addressed only to an exact
-`(nodeId, start)` known from a direct authenticated handshake or a published
-membership observation of a neighbor that handshook with that process. Local
-work stays at the issuing master. If only a `nodeId` is known, the publisher
-does not backfill a `leaveGroups` order when a later handshake reveals its
-start.
+Known recipients come from the node registry, including nodes temporarily
+offline, and authenticated direct neighbors. A close for an addressed accept
+key names its one master. An older key form is addressed to every remote
+master then known. Reassessment is addressed to every remote node then known,
+including slaves.
 
-On a fresh snapshot, a recipient acts only on open orders addressed to its
-node; `leaveGroups` also requires the exact target start. A resumed session
-uses ordinary replay. A gap or stale session does not start work and cannot
-clear an applied record. The recipient records its effect locally before
-publishing `applied`. If that publication is lost, the same process remembers
-the effect across a new logical session and includes the record in its
-snapshot, so it does not repeat the effect. The publisher removes its order
-only after seeing that record. The recipient removes its record only after a
-fresh publisher snapshot confirms the order is absent, or the publisher's
-process start changes. The authenticated start selects the recipient's order
-numbers and applied records before the first incoming picture, even while the
-local outbound freeze snapshot is still in progress. A link cut, session end,
-timeout, or TTL does not settle either side's debt.
+Before queuing group-removal work, the publisher captures all nonempty process
+starts known for each remote node. The union draws on four sources.
 
-For `leaveGroups`, the target start is immutable. On first direct contact,
-compare the authenticated process start with that target. A match executes the
-order once and uses the ordinary applied record. A direct handshake proving a
-new start for the same node confirms that the previous target is absent; the
-new process preserves its own groups even when it reused the same accept key.
-An indirect membership observation or a single link cut does not prove
-absence. When the old process and its resources are known to have ended, the
-new master can confirm the old target's absence; if a live subscription still
-needs reassessment, issue a reassessment to the new process. The issuer's own
-restart is the boundary of this in-memory debt (HIL-2349).
+- The node's current session.
+- A usable candidate connection with an authenticated node identity and process
+  start.
+- The last process start the publisher authenticated directly for the node.
+- Every start for the node in a neighbor's fresh, continuous membership copy
+  for that neighbor's exact current session.
 
-Closing a rotated session's sibling socket completes only after closing the
-exact physical socket or verifying that it is absent. A group-removal order
-completes after the recipient's master cleanup and complete writes to every
-original worker link, or verified absence of those IPCs; partial completion
-keeps the order and its progress. A reassessment also keeps partial progress.
+For each accept key, the publisher assigns one immutable `leaveGroups` order
+number to each distinct `(nodeId, start)` pair in the union. A node known only
+by name contributes no order. The set stays fixed when later handshakes or
+membership updates reveal other addresses. Local cleanup stays at the issuing
+master.
+
+A fresh snapshot presents open orders addressed to the recipient's node. A
+resumed session uses ordinary replay. A gap or stale session does not start
+work and cannot clear an applied record. When the recipient processes a
+`close` or `leaveGroups` order on a direct session, the order's immutable
+target start must match the recipient's authenticated process start for the
+effect to run. A mismatch completes as `Absent` with the ordinary `applied`
+record. Order sequencing and partial execution can defer processing to a
+later session. Indirect membership observations leave the order debt open.
+
+The recipient records its outcome locally before publishing `applied`. If
+that publication is lost, the same process includes the record in its snapshot
+on a new logical session and does not repeat the effect. The publisher removes
+each numbered order only after seeing its applied record. The recipient
+removes its record only after a fresh publisher snapshot confirms the order is
+absent, or the publisher's process start changes. The authenticated start
+selects the recipient's order numbers and applied records before the first
+incoming picture, even while the local outbound freeze snapshot is still in
+progress. Link cuts, session ends, timeouts, and TTLs leave the debt open. The
+issuer's own restart is the boundary of this in-memory debt (HIL-2349).
+
+A matching close for a rotated session's sibling socket completes after
+closing the exact physical socket or verifying its absence. A matching
+`leaveGroups` order removes memberships through its target generation and
+preserves memberships from later generations. It completes after the
+recipient's master cleanup and complete writes to every original worker link,
+or verified absence of those IPCs. Partial completion keeps the order and its
+progress. A reassessment also keeps partial progress.
+An open `reassessConnection` or `reassessUser` order continues in the current
+process under the same order number after the restored RT copy becomes ready.
 Its local completion requires the full frame and delimiter to be written to
 the original worker links, or verified absence of the original IPC. The
 recipient publishes `applied` only after its local effect is complete.
@@ -2082,7 +2090,7 @@ The ordinary session ACK covers the numbered position.
 | `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |
 | `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | today |
-| close order in `browser_connections` | the recipient closes the exact physical socket or confirms that it is absent | `state` | `control` | no | exact recipient and topic version | today |
+| close order in `browser_connections` | the exact process start closes the physical socket or verifies its absence. A different start completes the order as `Absent` | `state` | `control` | no | exact recipient start and topic version | today |
 | `leaveGroups` order in `browser_connections` | the exact process start removes memberships through the previous membership generation; partial local-worker completion remains owed | `state` | `control` | no | exact recipient start and topic version | today |
 | reassessment orders in `browser_connections` | local readers wait for the restored RT copy. Complete writes to the original workers precede the applied record | `state` | `control` | yes when a snapshot contains one or a change adds one | exact recipient and topic version | today |
 | `peer_upload_reserve` | `request`, correlated by the upload itself | `data` | no | — | today |

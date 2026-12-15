@@ -517,6 +517,99 @@ final class PeerConnectionsTopicTest extends TestCase
         self::assertSame([$orders[0]->id], $fromA[1]->change->removeOrders);
     }
 
+    /**
+     * @param bool $lastDirect Whether the publisher authenticated the original process
+     * @param bool $currentDirect Whether the publisher has a session with the current process at issue
+     * @param bool $restart Whether the witnesses saw different processes
+     */
+    #[TestWith([true, false, true], 'last direct start and a neighbor')]
+    #[TestWith([false, false, true], 'two neighbors with different starts')]
+    #[TestWith([false, true, true], 'current session and a neighbor')]
+    #[TestWith([false, false, false], 'two neighbors with the same start')]
+    public function testGroupRemovalAddressesEveryWitnessedStart(bool $lastDirect, bool $currentDirect, bool $restart): void
+    {
+        $key = 'group-tab';
+        $original = $this->network->server('b')->localStart();
+        if ($lastDirect) {
+            $this->network->link('a', 'b');
+        } else {
+            $this->network->addNode('c');
+            $this->registerIndex('c');
+            $this->network->link('a', 'c');
+            $this->network->link('b', 'c');
+        }
+        $this->network->run();
+
+        if ($restart) {
+            $this->network->restart('b');
+            $this->registerIndex('b');
+        }
+        $current = $this->network->server('b')->localStart();
+        if (!$currentDirect) {
+            $witness = $lastDirect ? 'c' : 'd';
+            $this->network->addNode($witness);
+            $this->registerIndex($witness);
+            $this->network->link('a', $witness);
+            $this->network->link('b', $witness);
+        }
+        $direct = $currentDirect ? $this->network->link('a', 'b') : null;
+        $this->network->run();
+        if ($lastDirect) {
+            $this->network->outlast('a', 'b');
+        }
+        if (!$currentDirect) {
+            self::assertNull($this->network->server('a')->sessionClaimFor('b'));
+        }
+
+        $registry = new SubscriptionRegistry();
+        $registry->subscribeToGroup($key, 'previous-group', [], 2);
+        $registry->subscribeToGroup($key, 'later-group', [], 3);
+        $this->registerGroupSink('b', $registry, 1);
+        $this->issueGroupLeave($key, 2);
+        $this->network->run();
+        if ($direct === null) {
+            $direct = $this->network->link('a', 'b');
+            $this->network->run();
+        }
+
+        $orders = [];
+        $removals = [];
+        foreach ($this->publications($direct) as $frame) {
+            $issued = $frame instanceof PeerTopicSnapshotDTO ? $frame->picture->orders : $frame->change->putOrders;
+            foreach ($issued as $order) {
+                if ($order->to === 'b') {
+                    $orders[] = $order;
+                }
+            }
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change->removeOrders !== []) {
+                $removals[] = $frame->change->removeOrders;
+            }
+        }
+
+        $addresses = $restart ? [$original, $current] : [$original];
+        $issuedStarts = array_column($orders, 'toStart');
+        sort($addresses, SORT_STRING);
+        sort($issuedStarts, SORT_STRING);
+        self::assertSame($addresses, $issuedStarts);
+        $acknowledgments = [];
+        foreach ($this->publications($direct, 'b') as $frame) {
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change->putApplied !== []) {
+                $acknowledgments[] = array_column($frame->change->putApplied, 'id');
+            }
+        }
+        $ids = array_column($orders, 'id');
+        self::assertCount(count($orders), array_unique($ids));
+        $settled = array_map(static fn (int $id): array => [$id], $ids);
+        self::assertEqualsCanonicalizing($settled, $acknowledgments);
+        self::assertEqualsCanonicalizing($settled, $removals);
+        foreach ($orders as $order) {
+            self::assertSame($key, $order->acceptKey);
+            self::assertSame(2, $order->throughMembershipGeneration);
+        }
+        self::assertSame([], $registry->acceptKeysForGroup('previous-group'));
+        self::assertSame([$key], $registry->acceptKeysForGroup('later-group'));
+    }
+
     public function testAnOfflineSlaveReceivesTheGroupRemovalOnItsFreshSession(): void
     {
         $key = 'group-tab';
@@ -832,11 +925,13 @@ final class PeerConnectionsTopicTest extends TestCase
 
     private function registerGroupSink(string $node, SubscriptionRegistry $registry, int $expectedApplies): void
     {
+        $start = $this->network->server($node)->localStart();
         $sink = $this->createMock(ClientSignalSink::class);
         $sink->expects(self::exactly($expectedApplies))->method('applyConnectionOrder')->willReturnCallback(
-            static function (ConnectionsOrder $order, ConnectionsApplied $identity) use ($registry, $node): Generator {
+            static function (ConnectionsOrder $order, ConnectionsApplied $identity) use ($registry, $node, $start): Generator {
                 yield;
                 self::assertSame($node, $order->to);
+                self::assertSame($start, $order->toStart);
                 self::assertSame('a', $identity->originNodeId);
                 self::assertSame(ConnectionsOrderKind::LeaveGroups, $order->kind);
                 self::assertNotNull($order->acceptKey);

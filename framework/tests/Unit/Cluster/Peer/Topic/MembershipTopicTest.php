@@ -68,6 +68,7 @@ final class MembershipTopicTest extends TestCase
         $withoutStart = new PeerNodeEntry('d', 'D', NodeRole::Slave, [], null);
         $picture = new MembershipPicture([$owner, $neighbor, $withoutStart], null, null);
         $copy = $topic->copyFor($first);
+        self::assertSame(['c' => []], $topic->witnessedStarts(['c'], ['b' => $first]));
         $copy->applySnapshot($first, new PeerTopicSnapshotDTO(PeerTopicName::Membership, 8, $picture));
         foreach ($picture->nodes as $entry) {
             $topic->recordFirstHand($first, $entry);
@@ -76,13 +77,16 @@ final class MembershipTopicTest extends TestCase
         self::assertEquals([$local, $owner->withStart('start')], $topic->publisher->snapshot()->picture->nodes);
         self::assertSame(2, $topic->publisher->snapshot()->version);
         self::assertSame('start', $topic->directStart('b'));
-        self::assertSame('neighbor-start', $topic->observedStart('c', ['b' => $first]));
         self::assertNull($topic->directStart('c'));
-        self::assertNull($topic->observedStart('d', ['b' => $first]));
+        self::assertSame(
+            ['b' => ['start'], 'c' => ['neighbor-start'], 'd' => []],
+            $topic->witnessedStarts(['b', 'c', 'd'], ['b' => $first]),
+        );
+        self::assertSame(['d' => []], $topic->witnessedStarts(['d'], ['b' => $first]));
 
         $copy->applyChange($first, PeerTestMembership::change(10, $neighbor));
         self::assertFalse($copy->fresh);
-        self::assertNull($topic->observedStart('c', ['b' => $first]));
+        self::assertSame(['c' => []], $topic->witnessedStarts(['c'], ['b' => $first]));
         self::assertSame('start', $topic->directStart('b'));
         $topic->markStale($first);
         $current = new PeerNodeSession($server, 'b', 'next', 'restart', static function (): void {});
@@ -91,6 +95,8 @@ final class MembershipTopicTest extends TestCase
         $copy->applySnapshot($current, new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, $picture));
         $topic->markStale($first);
         self::assertTrue($copy->fresh);
+        self::assertSame(['c' => []], $topic->witnessedStarts(['c'], ['b' => $first]));
+        self::assertSame(['c' => ['neighbor-start']], $topic->witnessedStarts(['c'], ['b' => $current]));
         $topic->recordFirstHand($current, $owner);
         self::assertSame(3, $topic->publisher->snapshot()->version);
         self::assertSame('restart', $topic->directStart('b'));

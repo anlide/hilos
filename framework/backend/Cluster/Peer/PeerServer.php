@@ -9323,7 +9323,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Issues group removal to every remote node with a witnessed process start, including slaves.
+     * Captures every witnessed remote process address before queuing group removal.
      *
      * @param list<string> $acceptKeys Connections whose memberships changed
      * @param int $throughMembershipGeneration Largest membership generation to remove
@@ -9336,24 +9336,26 @@ final class PeerServer extends AbstractTlsServer implements
 
         $recipients = [];
         foreach ($this->registry()?->snapshot() ?? [] as $node) {
-            $start = $this->membershipTopic->observedStart($node->nodeId, $this->sessions);
-            if ($start !== null) {
-                $recipients[$node->nodeId] = $start;
-            }
+            $recipients[$node->nodeId] = [];
         }
         foreach ($this->candidateLinks as $link) {
             $identity = $link->candidateIdentity();
             $start = $link->remoteStart();
-            if ($identity !== null && $start !== null && !$link->shouldClose()) {
-                $recipients[$identity->nodeId] = $start;
+            if ($identity !== null && $start !== null && $start !== '' && !$link->shouldClose()) {
+                $recipients[$identity->nodeId][] = $start;
             }
         }
         foreach ($this->sessions as $held) {
-            if ($this->isCurrentPeerSession($held)) {
-                $recipients[$held->nodeId] = $held->remoteStart;
+            if ($this->isCurrentPeerSession($held) && $held->remoteStart !== '') {
+                $recipients[$held->nodeId][] = $held->remoteStart;
             }
         }
         unset($recipients[$this->localIdentity->nodeId]);
+
+        $witnessedStarts = $this->membershipTopic->witnessedStarts(array_keys($recipients), $this->sessions);
+        foreach ($recipients as $nodeId => $starts) {
+            $recipients[$nodeId] = array_values(array_unique(array_merge($witnessedStarts[$nodeId], $starts)));
+        }
 
         $this->queueSourceInterestWork(
             fn (): Generator => $this->issueGroupLeaves($acceptKeys, $recipients, $throughMembershipGeneration),
@@ -9363,9 +9365,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param list<string> $acceptKeys Connections whose memberships changed
-     * @param array<string, string> $recipients Starts witnessed at issue time
+     * @param array<array-key, list<string>> $recipients Distinct starts per remote node captured at the broadcast
      * @param int $throughMembershipGeneration Largest generation removed by each order
-     * @return Generator<int, void> One recipient's group removal per portion
+     * @return Generator<int, void> One exact-address order per portion
      * @throws ClusterException When the topic publication fails
      * @throws PeerTransportException When an order target is invalid
      * @throws RandomException When session cleanup encounters an entropy refusal
@@ -9373,13 +9375,15 @@ final class PeerServer extends AbstractTlsServer implements
     private function issueGroupLeaves(array $acceptKeys, array $recipients, int $throughMembershipGeneration): Generator
     {
         foreach ($acceptKeys as $acceptKey) {
-            foreach ($recipients as $recipient => $start) {
-                if ($this->peerOwnersRetired) {
-                    return;
+            foreach ($recipients as $recipient => $starts) {
+                foreach ($starts as $start) {
+                    if ($this->peerOwnersRetired) {
+                        return;
+                    }
+                    $order = $this->connectionsOrders->leaveGroups((string)$recipient, $start, $acceptKey, $throughMembershipGeneration);
+                    $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+                    yield;
                 }
-                $order = $this->connectionsOrders->leaveGroups((string)$recipient, $start, $acceptKey, $throughMembershipGeneration);
-                $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
-                yield;
             }
         }
     }

@@ -165,7 +165,7 @@ final class PeerMembershipTopicTest extends TestCase
         $topic = $this->topic('a');
         $viaC = ['c' => $this->session('a', 'c')];
         $witnessed = $this->session('c', 'b')->remoteStart;
-        self::assertSame($witnessed, $topic->observedStart('b', $viaC));
+        self::assertSame(['b' => [$witnessed]], $topic->witnessedStarts(['b'], $viaC));
         self::assertNull($topic->directStart('b'));
         self::assertSame(['a', 'c'], array_column($topic->publisher->snapshot()->picture->nodes, 'nodeId'));
         self::assertSame(['c'], $this->network->membership('a')->joined);
@@ -179,7 +179,10 @@ final class PeerMembershipTopicTest extends TestCase
         $direct = $this->session('a', 'b');
         self::assertSame($restart, $witnessed !== $direct->remoteStart);
         self::assertSame($direct->remoteStart, $topic->directStart('b'));
-        self::assertSame($direct->remoteStart, $topic->observedStart('b', $viaC + ['b' => $direct]));
+        $starts = $restart ? [$direct->remoteStart, $witnessed] : [$direct->remoteStart];
+        $witnessedByNode = $topic->witnessedStarts(['b'], $viaC + ['b' => $direct]);
+        self::assertSame(['b'], array_keys($witnessedByNode));
+        self::assertEqualsCanonicalizing($starts, $witnessedByNode['b']);
     }
 
     /** Leadership changes made between writers arrive on the resumed session. */

@@ -78,35 +78,35 @@ final class MembershipTopic
     }
 
     /**
-     * @param string $nodeId Node whose start is needed for an order
+     * @param list<array-key> $nodeIds Recipients selected by the peer server
      * @param array<string, PeerNodeSession> $sessions Current generations held by the peer server
-     * @return ?string Witnessed start, absent when there is no evidence or the indirect evidence disagrees
+     * @return array<array-key, list<string>> Distinct direct and witnessed starts for each requested node
      */
-    public function observedStart(string $nodeId, array $sessions): ?string
+    public function witnessedStarts(array $nodeIds, array $sessions): array
     {
-        $direct = $this->directStart($nodeId);
-        if ($direct !== null) {
-            return $direct;
+        if ($nodeIds === []) {
+            return [];
         }
 
-        $observed = null;
+        $startsByNode = [];
+        foreach ($nodeIds as $nodeId) {
+            $direct = $this->directStart((string)$nodeId);
+            $startsByNode[$nodeId] = $direct !== null && $direct !== '' ? [$direct => $direct] : [];
+        }
+
         foreach ($sessions as $owner) {
             $copy = $this->copies[$owner->nodeId] ?? null;
             if (!$copy?->isFreshFor($owner) || !($this->isCurrent)($owner) || !$copy->picture instanceof MembershipPicture) {
                 continue;
             }
             foreach ($copy->picture->nodes as $entry) {
-                if ($entry->nodeId !== $nodeId || $entry->start === null) {
-                    continue;
+                if (isset($startsByNode[$entry->nodeId]) && $entry->start !== null && $entry->start !== '') {
+                    $startsByNode[$entry->nodeId][$entry->start] = $entry->start;
                 }
-                if ($observed !== null && $observed !== $entry->start) {
-                    return null;
-                }
-                $observed = $entry->start;
             }
         }
 
-        return $observed;
+        return array_map(array_values(...), $startsByNode);
     }
 
     /**
