@@ -15,7 +15,7 @@ import erasure
 import scenarios
 from account_operations import AccountOperationRun, ArchiveAddress, RestoreAttempt, StandUnusable
 from erasure import EMAIL_ENABLED, ErasureRun
-from merge import FULL_FREEZE, USERS_LIBRARY, MergeRun
+from merge import FULL_FREEZE, PLACEMENT_RELEASE, USERS_LIBRARY, MergeRun
 
 
 REAL_INCARNATION = AccountOperationRun.incarnation
@@ -2408,7 +2408,12 @@ class AccountOperationRunTest(unittest.TestCase):
         self.assertIn("s1 term 5 revision 10, started", evidence)
 
     def test_61_requires_original_placement_and_exact_worker_confirmation(self):
-        for reason in ("retained donor", "no worker confirmation", "same millisecond", "leadership release"):
+        leadership_losses = (
+            "Consensus: lost leadership held in term 1: quorum lost",
+            "Consensus: lost leadership held in term 1: term 3 seen from node 'c'",
+            "Consensus: lost leadership held in term 1: another leader 'b' heartbeats in the same term",
+        )
+        for reason in ("retained donor", "no worker confirmation", "same millisecond", *leadership_losses):
             with self.subTest(reason=reason):
                 run, before, replayed_at, views = self.users_library_restore_fixture()
                 self.log("s1", "daemon", f"Agent '{USERS_LIBRARY}' started on worker #2", seconds=7)
@@ -2417,19 +2422,24 @@ class AccountOperationRunTest(unittest.TestCase):
                     placement["placementSnapshot"]["term"] -= 1
                 elif reason == "no worker confirmation":
                     placement["placementSnapshot"]["records"][0]["workerStarted"] = False
-                elif reason == "leadership release":
-                    self.log("m1", "daemon", "Placement release: this node no longer leads, telling every linked node",
-                             seconds=8)
+                elif reason in leadership_losses:
+                    self.log("m1", "daemon", reason, seconds=8)
                 clock = self.library_cut("2026-01-01T00:00:08.000Z")
                 if reason == "same millisecond":
                     observed = round(scenarios.log_time("2026-01-01T00:00:08.000Z").timestamp() * 1000)
                     clock = patch("merge.time.time_ns", return_value=observed * 1_000_000)
                 with clock:
                     evidence = run.users_library_restore_evidence(before, replayed_at, views)
+                if reason in leadership_losses:
+                    self.assertIn("Placement at the common cut is unconfirmed", evidence)
                 self.assertRegex(evidence, r"^limit: ")
                 self.assertIn("One UsersLibrary instance in the journals at the common cut 2026-01-01T00:00:08.000Z",
                               evidence)
                 self.assertNotIn("Placement at the common cut agrees", evidence)
+
+    def test_placement_release_prefix_matches_coordinator(self):
+        coordinator = Path(__file__).resolve().parents[2] / "backend/Cluster/Consensus/ClusterCoordinator.php"
+        self.assertIn(PLACEMENT_RELEASE, coordinator.read_text(encoding="utf-8"))
 
     def test_61_keeps_a_confirmed_start_when_a_journal_tail_is_incomplete(self):
         for node in self.logs:
