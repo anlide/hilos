@@ -24,12 +24,14 @@ use Hilos\Database\Settings\Library\SettingsLibraryAgent;
  * at the moment it writes. What the screen keeps is what it can judge without reading a row - an
  * empty key, an unknown channel, a value its descriptor refuses.
  *
- * The return address travels in the frame rather than being pinned to the name, because this one
- * writer has three gatekeepers. A fixed pair of names would make the library know each screen by
- * name, and the next screen that writes a setting would edit its body to be let in.
+ * A caller may condition the write on the effective string it last read.
+ *
+ * The return address travels in the frame so each gatekeeper can name its page-owned reply.
  */
 final class SettingWriteSignalData extends BaseDTO implements HandoverAskInterface
 {
+    private const string expectedString = 'expectedString';
+
     /**
      * @param string $replySignal Agent-signal name the library reports back under
      * @param string $acceptKey Initiating connection accept key to answer
@@ -38,6 +40,7 @@ final class SettingWriteSignalData extends BaseDTO implements HandoverAskInterfa
      * @param ?string $successMessage Sentence to speak on success, or null where the gesture has none
      * @param string $key Setting key the value stands under
      * @param mixed $value Value to store as the override (never null: a row without a value does not exist)
+     * @param ?string $expectedString Effective string required at the write, or null for an unconditional write
      */
     public function __construct(
         public readonly string $replySignal,
@@ -47,6 +50,7 @@ final class SettingWriteSignalData extends BaseDTO implements HandoverAskInterfa
         public readonly ?string $successMessage,
         public readonly string $key,
         public readonly mixed $value,
+        public readonly ?string $expectedString = null,
     ) {
     }
 
@@ -65,6 +69,7 @@ final class SettingWriteSignalData extends BaseDTO implements HandoverAskInterfa
             'successMessage' => $this->successMessage,
             'key' => $this->key,
             'value' => $this->value,
+            ...($this->expectedString === null ? [] : [self::expectedString => $this->expectedString]),
         ];
     }
 
@@ -73,7 +78,7 @@ final class SettingWriteSignalData extends BaseDTO implements HandoverAskInterfa
      *
      * @param array<string, mixed> $data Source data
      * @return static DTO instance
-     * @throws InvalidFormatException When the payload names no key, no value, or nobody to answer
+     * @throws InvalidFormatException When the payload names no key, no value, nobody to answer, or a mistyped expectation
      */
     public static function fromArray(array $data): static
     {
@@ -92,6 +97,7 @@ final class SettingWriteSignalData extends BaseDTO implements HandoverAskInterfa
             successMessage: self::optionalString($data, 'successMessage'),
             key: self::requireString($data, 'key'),
             value: $value,
+            expectedString: array_key_exists(self::expectedString, $data) ? self::requireString($data, self::expectedString) : null,
         );
     }
 }

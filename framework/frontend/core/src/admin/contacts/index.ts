@@ -43,6 +43,12 @@ export {
   type HilosContactsBlockEdit,
 } from './hilosContactsBlockEdit.js'
 export {
+  HILOS_CONTACTS_INTRO_LINE_UPDATE_ACTION,
+  HILOS_CONTACTS_INTRO_LINE_EDIT_COPY,
+  createHilosContactsIntroLineEdit,
+  type HilosContactsIntroLineEdit,
+} from './hilosContactsIntroLineEdit.js'
+export {
   HILOS_CONTACTS_CONTACT_DELETE_ACTION,
   HILOS_CONTACT_DELETE_COPY,
   createHilosContactDelete,

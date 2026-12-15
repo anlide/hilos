@@ -270,6 +270,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
@@ -757,6 +758,7 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
         ], ContactsPage::ACTIONS);
         self::assertSame([], ContactsPage::READING_ACTIONS);
         self::assertSame([

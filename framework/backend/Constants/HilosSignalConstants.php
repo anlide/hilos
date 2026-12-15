@@ -3746,6 +3746,9 @@ final class HilosSignalConstants
     /** Contacts gatekeeper → Contacts library: update a contact block and report its outcome. */
     public const string CONTACTS_BLOCK_UPDATE = 'contacts_block_update';
 
+    /** Browser → Contacts admin page: replace the section intro line. */
+    public const string HILOS_CONTACTS_INTRO_LINE_UPDATE = 'hilos_contacts_intro_line_update';
+
     /** Browser → Contacts page: add a contact to an existing block. */
     public const string HILOS_CONTACT_ADD = 'hilos_contact_add';
 

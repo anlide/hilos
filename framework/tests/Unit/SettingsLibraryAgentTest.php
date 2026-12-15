@@ -126,17 +126,41 @@ final class SettingsLibraryAgentTest extends TestCase
 
     public function testAValueAskIsAnsweredWithTheTableRefusalRatherThanThrown(): void
     {
-        $this->ask(HilosSignalConstants::HILOS_SETTING_WRITE, new SettingWriteSignalData(
-            replySignal: self::REPLY_SIGNAL,
-            acceptKey: self::ACCEPT_KEY,
-            requestId: self::REQUEST_ID,
-            action: HilosSignalConstants::SETTING_ADD,
-            successMessage: self::SUCCESS_SENTENCE,
-            key: 'example',
-            value: 'on',
-        ));
+        $legacy = [
+            'replySignal' => self::REPLY_SIGNAL,
+            'acceptKey' => self::ACCEPT_KEY,
+            'requestId' => self::REQUEST_ID,
+            'action' => HilosSignalConstants::SETTING_ADD,
+            'successMessage' => self::SUCCESS_SENTENCE,
+            'key' => 'example',
+            'value' => 'on',
+        ];
+        $ask = SettingWriteSignalData::fromArray($legacy);
+        $this->assertNull($ask->expectedString);
+        $this->assertSame($legacy, $ask->toArray());
+        $this->ask(HilosSignalConstants::HILOS_SETTING_WRITE, $ask);
 
         $this->assertSame(self::NO_TABLE, $this->answer()->error);
+    }
+
+    public function testStringExpectationRoundTripsWithoutLosingEmptyTextOrWhitespace(): void
+    {
+        foreach (['', '  Observed text.  '] as $expectedString) {
+            $ask = new SettingWriteSignalData(
+                replySignal: self::REPLY_SIGNAL,
+                acceptKey: self::ACCEPT_KEY,
+                requestId: self::REQUEST_ID,
+                action: HilosSignalConstants::SETTING_ADD,
+                successMessage: self::SUCCESS_SENTENCE,
+                key: 'example',
+                value: '',
+                expectedString: $expectedString,
+            );
+            $wire = $ask->toArray();
+            $this->assertSame($expectedString, $wire['expectedString']);
+            $this->assertSame($expectedString, SettingWriteSignalData::fromArray($wire)->expectedString);
+            $this->assertSame($wire, SettingWriteSignalData::fromArray($wire)->toArray());
+        }
     }
 
     /**

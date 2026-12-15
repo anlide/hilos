@@ -76,6 +76,7 @@ use Hilos\Database\Object\Collection\Settings as ObjectSettings;
 use Hilos\Database\Object\Item\Contact as ObjectContact;
 use Hilos\Database\Object\Item\ContactBlock as ObjectContactBlock;
 use Hilos\Database\Object\Item\Setting as ObjectSetting;
+use Hilos\Database\Settings\Library\DTO\SettingWriteSignalData;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
 use Hilos\Database\Settings\SettingsAccessor;
@@ -92,6 +93,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
@@ -164,6 +166,7 @@ final class AbstractHilosContactsPageTest extends TestCase
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
         ], AbstractHilosContactsPage::ACTIONS);
         self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
         self::assertSame([
@@ -768,6 +771,103 @@ final class AbstractHilosContactsPageTest extends TestCase
                 );
                 MaintenanceActionWireProof::answer($case, $acceptKey);
             },
+        ]);
+    }
+
+    public function testIntroLineDtoReadsWrappedStringsAndRefusesIncompleteOrMistypedFields(): void
+    {
+        $clear = [
+            HilosContactsIntroLineUpdateActionDTO::introLine => '',
+            HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => '  Earlier text.  ',
+        ];
+        self::assertSame($clear, HilosContactsIntroLineUpdateActionDTO::fromArray([
+            SignalPayloadConstants::FIELD_DATA => $clear,
+        ])->toArray());
+
+        foreach ([
+            [HilosContactsIntroLineUpdateActionDTO::introLine => 'New text.'],
+            [HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => ''],
+            [HilosContactsIntroLineUpdateActionDTO::introLine => 123, HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => ''],
+            [HilosContactsIntroLineUpdateActionDTO::introLine => '', HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => null],
+        ] as $invalid) {
+            try {
+                HilosContactsIntroLineUpdateActionDTO::fromArray($invalid);
+                self::fail('Both fields must carry strings.');
+            } catch (InvalidFormatException $failure) {
+                self::assertNotSame('', $failure->getMessage());
+            }
+        }
+    }
+
+    public function testProvesIntroLineUpdateActionWireContractSample(): void
+    {
+        $acceptKey = 'contacts-intro-admin';
+        $action = HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE;
+        $introLine = '  Reach our team here.  ';
+        $saved = [
+            HilosContactsIntroLineUpdateActionDTO::introLine => $introLine,
+            HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => '',
+        ];
+        $cleared = [
+            HilosContactsIntroLineUpdateActionDTO::introLine => '',
+            HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => $introLine,
+        ];
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, AdminContactsUnitTestHilos::class);
+        Hilos::$sr = new AdminContactsUnitTestRouter();
+        Hilos::$db = null;
+        AdminContactsUnitTestHilos::initBrowser(new AdminContactsUnitTestBrowser(viewer: false));
+
+        $factory = new HilosPageFactory(new AdminContactsUnitTestAgent(), AdminContactsUnitTestHilos::class);
+        $router = new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(AdminContactsUnitTestHilos::getPageActionRoutes()),
+            new SignalRouteConfig(AdminContactsUnitTestHilos::getPageSignalRoutes()),
+        );
+        $answer = static function (WireContractCase $case, array $body, ?ActionRefusal $refusal) use ($router, $acceptKey, $action): void {
+            $router->dispatchAction(
+                new WebSocketActionSignalDTO($acceptKey, $action, $body, MaintenanceActionWireProof::REQUEST_ID),
+                SignalSource::WEBSOCKET,
+            );
+            $frame = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($frame);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame(HilosSignalConstants::HILOS_SETTING_WRITE, $frame->signalName->getName());
+            self::assertInstanceOf(AgentSignalData::class, $frame->data);
+            $ask = $frame->data->data;
+            self::assertInstanceOf(SettingWriteSignalData::class, $ask);
+            self::assertSame(ContactsSettingsCatalog::INTRO_LINE_KEY, $ask->key);
+            self::assertSame($body[HilosContactsIntroLineUpdateActionDTO::introLine], $ask->value);
+            self::assertSame($body[HilosContactsIntroLineUpdateActionDTO::expectedIntroLine], $ask->expectedString);
+
+            $router->dispatchAgentSignal(
+                new AgentSignalData(HandoverAnswerSignalData::to($ask, $refusal)),
+                HilosAgentType::HILOS_SETTINGS_LIBRARY,
+                $ask->replySignal,
+            );
+            MaintenanceActionWireProof::answer($case, $acceptKey);
+        };
+
+        WireContract::read('action/hilos_contacts_intro_line_update.json')->prove([
+            'request' => static fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case, $factory, $acceptKey, $action, HilosContactsIntroLineUpdateActionDTO::class, $saved,
+            ),
+            'request-clear-intro-line' => static fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case, $factory, $acceptKey, $action, HilosContactsIntroLineUpdateActionDTO::class, $cleared,
+            ),
+            'reply' => static fn (WireContractCase $case) => $answer($case, $saved, null),
+            'refused-invalid-value' => static fn (WireContractCase $case) => $answer(
+                $case,
+                [
+                    HilosContactsIntroLineUpdateActionDTO::introLine => "First line.\nSecond line.",
+                    HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => $introLine,
+                ],
+                ActionRefusal::said('Intro line must be a single line without control characters.'),
+            ),
+            'refused-stale' => static fn (WireContractCase $case) => $answer(
+                $case,
+                $cleared,
+                ActionRefusal::said('This setting changed. Review the current value and try again.'),
+            ),
         ]);
     }
 

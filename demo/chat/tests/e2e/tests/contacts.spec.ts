@@ -38,6 +38,8 @@ import {
 //   (including empty blocks) with Add contact actions, block delete controls,
 //   visible/hidden contacts, intro-line updates, live return to empty, and
 //   contact deletion with confirmation modal and live guest fan-out.
+// - Admin intro-line edit: saving and clearing the text reaches an open guest
+//   /contacts page without reloading either document.
 // - Admin block creation: adding blocks with and without a description in a
 //   modal without reload, server validation refusal inside the open dialog,
 //   persistence in display order across reload, and view-mode submission block.
@@ -502,7 +504,7 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
       'No contact blocks yet.',
     )
     const addBlockOpen = content.getByTestId('contacts-admin-block-add-open')
-    await expect(content.getByRole('button')).toHaveCount(1)
+    await expect(content.getByRole('button')).toHaveCount(2)
     await expect(addBlockOpen).toBeVisible()
     await expect(addBlockOpen).toHaveText('Add block')
     await document.unchanged()
@@ -625,7 +627,7 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
       emptySection.getByTestId('contacts-admin-block-empty'),
     ).toHaveText('No contacts in this block yet.')
 
-    await expect(content.getByRole('button')).toHaveCount(11)
+    await expect(content.getByRole('button')).toHaveCount(12)
     await expect(addBlockOpen).toBeVisible()
     await expect(addBlockOpen).toHaveText('Add block')
     await expect(supportSection.getByRole('button')).toHaveCount(7)
@@ -690,13 +692,86 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
     await expect(introLine).toHaveText(UPDATED_INTRO_LINE)
     await expect(supportSection).toHaveCount(0)
     await expect(emptySection).toHaveCount(0)
-    await expect(content.getByRole('button')).toHaveCount(1)
+    await expect(content.getByRole('button')).toHaveCount(2)
     await expect(addBlockOpen).toBeVisible()
     await expect(page.getByTestId('conn-state')).toHaveText('connected')
     await document.unchanged()
     expect(fullLoads).toBe(loadsAfterDashboard)
   } finally {
     await document.dispose()
+  }
+})
+
+test('admin intro-line changes reach an open guest contacts page without reload', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  await contacts.introLine('')
+  await createTestAdmin(expect, page)
+  await gotoPage(
+    expect,
+    page,
+    resolveHilosPath(HilosPages.CONTACTS),
+    PAGE_READY,
+  )
+
+  const guestContext = await browser.newContext()
+  try {
+    const guestPage = await guestContext.newPage()
+    await gotoPage(
+      expect,
+      guestPage,
+      resolveHilosPath(HilosPages.PUBLIC_CONTACTS),
+      PAGE_READY,
+    )
+
+    const adminIntro = page.getByTestId('contacts-admin-intro-line')
+    const emptyIntro = page.getByTestId('contacts-admin-intro-empty')
+    const guestIntro = guestPage.getByTestId('contacts-intro-line')
+    await expect(emptyIntro).toBeVisible()
+    await expect(guestIntro).toHaveCount(0)
+
+    const adminDocument = await watchClientDocument(page)
+    try {
+      const guestDocument = await watchClientDocument(guestPage)
+      const edit = page.getByTestId('contacts-intro-line-edit-open')
+      const dialog = page.getByRole('dialog', { name: 'Edit intro line' })
+      const input = dialog.getByTestId('contacts-intro-line-edit-input')
+      const save = dialog.getByTestId('contacts-intro-line-edit-submit')
+      const introLine = 'Contact the team for support.'
+
+      await test.step('save the intro line', async () => {
+        await edit.click()
+        await expect(dialog).toBeVisible()
+        await expect(input).toHaveValue('')
+        await typeInto(input, introLine)
+        await clickSubmit(expect, save)
+        await expect(dialog).toBeHidden()
+        await expect(adminIntro).toHaveText(introLine)
+        await expect(guestIntro).toHaveText(introLine)
+        await expect(guestIntro).toBeVisible()
+        await adminDocument.unchanged()
+        await guestDocument.unchanged()
+      })
+
+      await test.step('clear the saved intro line', async () => {
+        await edit.click()
+        await expect(dialog).toBeVisible()
+        await expect(input).toHaveValue(introLine)
+        await input.fill('')
+        await clickSubmit(expect, save)
+        await expect(dialog).toBeHidden()
+        await expect(emptyIntro).toBeVisible()
+        await expect(guestIntro).toHaveCount(0)
+        await adminDocument.unchanged()
+        await guestDocument.unchanged()
+      })
+    } finally {
+      await adminDocument.dispose()
+    }
+  } finally {
+    await guestContext.close()
   }
 })
 

@@ -9,6 +9,7 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Contacts\ContactType;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsBlockDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
@@ -34,12 +35,14 @@ use Hilos\Core\Router\Exception\InvalidActionPayloadException;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Settings\Exception\SettingException;
+use Hilos\Database\Settings\Library\DTO\SettingWriteSignalData;
 use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
 
 /**
  * Abstract base for the Hilos admin `/hilos/contacts` section page.
@@ -49,7 +52,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
  * answers with the current intro-line and contact-type catalog page data (both open to
  * admin-view-mode viewers), shared catalog page-head identity, and both live lists covering empty
  * blocks and hidden contacts. Acts as the ADMIN gatekeeper handing block and contact writes to
- * the Contacts library.
+ * the Contacts library and intro-line writes to the settings library.
  */
 abstract class AbstractHilosContactsPage extends AbstractHilosPage
 {
@@ -72,6 +75,7 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
         HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
         HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
         HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
+        HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
     ];
 
     public const array SIGNALS = [
@@ -105,7 +109,7 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
      * @param string $acceptKey Initiating connection
      * @param string $action Browser action name
      * @param ActionPayloadDTO $dto Typed action payload
-     * @return ?ActionReplyDTO Deferred until the contacts library answers
+     * @return ?ActionReplyDTO Deferred until the owning library answers
      * @throws AgentUnknownActionException When the action is not declared here
      * @throws InvalidActionPayloadException When the action has the wrong DTO
      * @throws InvalidArgumentException When forwarding fails
@@ -167,6 +171,14 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
                     throw new InvalidActionPayloadException($action, HilosContactsContactUpdateActionDTO::class, $dto);
                 }
                 $this->handleContactUpdate($acceptKey, $dto);
+
+                break;
+
+            case HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE:
+                if (!$dto instanceof HilosContactsIntroLineUpdateActionDTO) {
+                    throw new InvalidActionPayloadException($action, HilosContactsIntroLineUpdateActionDTO::class, $dto);
+                }
+                $this->handleIntroLineUpdate($acceptKey, $dto);
 
                 break;
 
@@ -337,5 +349,27 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
             action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE,
             successMessage: 'Contact saved.',
         ));
+    }
+
+    /**
+     * @param string $acceptKey Initiating connection
+     * @param HilosContactsIntroLineUpdateActionDTO $dto Replacement text and the last observed intro line
+     * @throws InvalidArgumentException When forwarding to the settings library fails
+     */
+    private function handleIntroLineUpdate(string $acceptKey, HilosContactsIntroLineUpdateActionDTO $dto): void
+    {
+        $this->forward(
+            HilosSignalConstants::HILOS_SETTING_WRITE,
+            new SettingWriteSignalData(
+                replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                acceptKey: $acceptKey,
+                requestId: $this->currentActionRequestId(),
+                action: HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE,
+                successMessage: 'Intro line saved.',
+                key: ContactsSettingsCatalog::INTRO_LINE_KEY,
+                value: $dto->introLine,
+                expectedString: $dto->expectedIntroLine,
+            ),
+        );
     }
 }

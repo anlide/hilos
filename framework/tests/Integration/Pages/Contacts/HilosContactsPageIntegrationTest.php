@@ -72,6 +72,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime;
@@ -381,6 +382,7 @@ final class HilosContactsPageIntegrationTest extends FrameworkIntegrationTestCas
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
         ];
         $expectedSignals = [
             SignalTypeConstants::AGENT_SIGNAL => [

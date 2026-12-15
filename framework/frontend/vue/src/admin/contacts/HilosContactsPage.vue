@@ -12,11 +12,13 @@ import {
   createHilosContactsBlockAdd,
   createHilosContactsBlockDelete,
   createHilosContactsBlockEdit,
+  createHilosContactsIntroLineEdit,
   HILOS_CONTACT_ADD_COPY,
   HILOS_CONTACT_DELETE_COPY,
   HILOS_CONTACTS_BLOCK_ADD_COPY,
   HILOS_CONTACTS_BLOCK_DELETE_COPY,
   HILOS_CONTACTS_BLOCK_EDIT_COPY,
+  HILOS_CONTACTS_INTRO_LINE_EDIT_COPY,
   type HilosContactsAdminContext,
 } from '@hilos/core/admin/contacts'
 import {
@@ -34,6 +36,7 @@ import HilosContactModal from './HilosContactModal.vue'
 import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
 import HilosContactsBlockDelete from './HilosContactsBlockDelete.vue'
 import HilosContactsBlockEdit from './HilosContactsBlockEdit.vue'
+import HilosContactsIntroLineEdit from './HilosContactsIntroLineEdit.vue'
 
 const props = defineProps<{
   /** The project's current page scopes and action lifecycle. */
@@ -42,6 +45,11 @@ const props = defineProps<{
 
 const stateSignal = createHilosContactsAdmin(props.context)
 const state = useSignal(stateSignal)
+const introLineEdit = createHilosContactsIntroLineEdit(
+  props.context,
+  stateSignal,
+)
+const introLineEditOpened = useSignal(introLineEdit.opened)
 const blockAdd = createHilosContactsBlockAdd(
   props.context,
   computedSignal(() => stateSignal.get().loading),
@@ -95,6 +103,7 @@ watch(
 )
 
 onMounted(() => {
+  introLineEdit.start()
   blockAdd.start()
   addContact.start()
   blockDelete.start()
@@ -103,6 +112,7 @@ onMounted(() => {
   contactEdit.start()
 })
 onUnmounted(() => {
+  introLineEdit.dispose()
   blockAdd.dispose()
   addContact.dispose()
   blockDelete.dispose()
@@ -115,14 +125,29 @@ onUnmounted(() => {
 <template>
   <HilosAdminPage :page="HilosPages.CONTACTS" head-kind="section">
     <HilosSkeleton v-if="state.loading" />
+    <!-- Preserve the open dialog's focus return target during a temporary load. -->
     <div
-      v-else
+      v-if="!state.loading || introLineEditOpened"
+      v-show="!state.loading"
       ref="contentRoot"
       tabindex="-1"
       data-id="contacts-admin-content"
     >
       <section class="border rounded-3 p-3 mb-4" data-id="contacts-admin-intro">
-        <h2 class="h6 text-uppercase text-body-secondary mb-1">Intro line</h2>
+        <div
+          class="d-flex align-items-center justify-content-between gap-2 mb-1"
+        >
+          <h2 class="h6 text-uppercase text-body-secondary mb-0">Intro line</h2>
+          <button
+            type="button"
+            class="btn btn-sm btn-outline-secondary"
+            :aria-label="HILOS_CONTACTS_INTRO_LINE_EDIT_COPY.title"
+            data-id="contacts-intro-line-edit-open"
+            @click="introLineEdit.open()"
+          >
+            {{ HILOS_CONTACTS_INTRO_LINE_EDIT_COPY.open }}
+          </button>
+        </div>
         <p
           v-if="state.introLine !== ''"
           class="mb-0 text-break"
@@ -294,6 +319,7 @@ onUnmounted(() => {
         </section>
       </template>
     </div>
+    <HilosContactsIntroLineEdit :edit="introLineEdit" />
     <HilosContactsBlockAdd :add="blockAdd" />
     <HilosContactsBlockEdit :edit="blockEdit" />
     <HilosContactsBlockDelete :remove="blockDelete" />

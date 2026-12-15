@@ -730,6 +730,9 @@ final class SettingsLibraryAgent extends AbstractAgent
      * key, and whether a row already stands under it, are questions the table answers as it
      * writes; its idempotence is what lets two administrators press the same button.
      *
+     * An expected string is checked against the effective value inside the write transaction.
+     * This includes a catalog default when there is no override.
+     *
      * Turning the second factor off asks the administrator's fresh confirmation first
      * ({@see confirmSecondFactorOff()}), whichever screen forwarded it.
      *
@@ -742,6 +745,9 @@ final class SettingsLibraryAgent extends AbstractAgent
         try {
             return $this->saveWithRestriction($ask, $policyBefore, function () use ($ask): void {
                 $this->confirmSecondFactorOff($ask);
+                if ($ask->expectedString !== null && Hilos::$setting[$ask->key]->string() !== $ask->expectedString) {
+                    throw new ValidationException('This setting changed. Review the current value and try again.');
+                }
                 $this->settingsTable()->actions->add($ask->key, $ask->value);
             });
         } catch (HilosException $e) {

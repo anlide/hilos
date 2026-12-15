@@ -21,6 +21,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
@@ -31,16 +32,21 @@ use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
 use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Object\Item\User;
+use Hilos\Database\Settings\Library\DTO\SettingWriteSignalData;
 use Hilos\Log\ClusterLogIndexMirror;
 use Hilos\Log\ClusterLogNodeSlot;
 use Hilos\Log\DTO\ClusterLogIndexPortionSignalData;
 use Hilos\Log\LogKeySummary;
 use Hilos\Log\NodeLogIndex;
+use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
 use Hilos\Pages\Logs\AbstractHilosLogsKeysPage;
 use Hilos\Pages\Logs\DTO\HilosLogsKeysSignalData;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime;
@@ -117,6 +123,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_contacts_block_update',
         'hilos_contacts_contact_delete',
         'hilos_contacts_contact_update',
+        'hilos_contacts_intro_line_update',
         'hilos_daemon_agent_restart',
         'hilos_i18n_country_add',
         'hilos_i18n_country_delete',
@@ -288,6 +295,46 @@ final class AdminViewModeGateTest extends IntegrationTestCase
             self::assertSame(PageUnauthorizedException::class, self::refusalOf($pageClass, self::ANONYMOUS_KEY, $action), $action);
             self::assertSame(PageForbiddenException::class, self::refusalOf($pageClass, self::VISITOR_KEY, $action), $action);
         }
+    }
+
+    public function testAnAdminCanForwardAnIntroLineEditWhileViewModeIsOn(): void
+    {
+        $this->switchMode(true);
+        $this->drainSignals();
+        $action = HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE;
+        $requestId = 'contacts-intro-save';
+        $introLine = 'Reach our team here.';
+        self::assertSame(HilosPageConstants::HILOS_CONTACTS, Hilos::getPageActionRoutes()[$action]);
+        $this->dispatch(
+            HilosPageConstants::HILOS_CONTACTS,
+            self::ADMIN_KEY,
+            $action,
+            [
+                HilosContactsIntroLineUpdateActionDTO::introLine => $introLine,
+                HilosContactsIntroLineUpdateActionDTO::expectedIntroLine => ContactsSettingsCatalog::DEFAULT_INTRO_LINE,
+            ],
+            $requestId,
+        );
+
+        $frames = [];
+        while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($frame->data instanceof DbSyncSignalDataInterface && $frame->data->collectionKey === HilosDbContext::changeLogReceipts) {
+                continue;
+            }
+            $frames[] = $frame;
+        }
+        self::assertCount(1, $frames, 'The settings writer owes the browser reply.');
+        $frame = $frames[0];
+        self::assertSame(HilosSignalConstants::HILOS_SETTING_WRITE, $frame->signalName->getName());
+        self::assertInstanceOf(AgentSignalData::class, $frame->data);
+        $ask = $frame->data->data;
+        self::assertInstanceOf(SettingWriteSignalData::class, $ask);
+        self::assertSame(self::ADMIN_KEY, $ask->acceptKey);
+        self::assertSame($requestId, $ask->requestId);
+        self::assertSame($action, $ask->action);
+        self::assertSame(ContactsSettingsCatalog::INTRO_LINE_KEY, $ask->key);
+        self::assertSame($introLine, $ask->value);
+        self::assertSame(ContactsSettingsCatalog::DEFAULT_INTRO_LINE, $ask->expectedString);
     }
 
     public function testSubscriberRemoveIsKnownAndRefusedBeforeTheWriter(): void

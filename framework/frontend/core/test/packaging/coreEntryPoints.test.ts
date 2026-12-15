@@ -38,6 +38,7 @@ import * as contactsBlockAdd from '../../src/admin/contacts/hilosContactsBlockAd
 import * as contactsBlockDelete from '../../src/admin/contacts/hilosContactsBlockDelete.js'
 import * as contactsBlockEdit from '../../src/admin/contacts/hilosContactsBlockEdit.js'
 import * as contactsDelete from '../../src/admin/contacts/hilosContactDelete.js'
+import * as contactsIntroLineEdit from '../../src/admin/contacts/hilosContactsIntroLineEdit.js'
 import * as daemon from '../../src/admin/daemon/index.js'
 import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
@@ -605,6 +606,11 @@ const contactsBlockEditValues = [
   'HILOS_CONTACTS_BLOCK_EDIT_COPY',
   'createHilosContactsBlockEdit',
 ]
+const contactsIntroLineEditValues = [
+  'HILOS_CONTACTS_INTRO_LINE_UPDATE_ACTION',
+  'HILOS_CONTACTS_INTRO_LINE_EDIT_COPY',
+  'createHilosContactsIntroLineEdit',
+]
 const contactsDeleteValues = [
   'HILOS_CONTACTS_CONTACT_DELETE_ACTION',
   'HILOS_CONTACT_DELETE_COPY',
@@ -1135,6 +1141,7 @@ describe('core public entries', () => {
         ...contactsBlockAddValues,
         ...contactsBlockDeleteValues,
         ...contactsBlockEditValues,
+        ...contactsIntroLineEditValues,
         ...contactsDeleteValues,
       ].sort(),
     )
@@ -1145,6 +1152,7 @@ describe('core public entries', () => {
       [contactsBlockAddValues, contactsBlockAdd],
       [contactsBlockDeleteValues, contactsBlockDelete],
       [contactsBlockEditValues, contactsBlockEdit],
+      [contactsIntroLineEditValues, contactsIntroLineEdit],
       [contactsDeleteValues, contactsDelete],
     ] as const) {
       for (const name of names) {
@@ -1166,6 +1174,7 @@ describe('core public entries', () => {
     expectTypeOf<contacts.HilosContactsBlockDelete>().toEqualTypeOf<contactsBlockDelete.HilosContactsBlockDelete>()
     expectTypeOf<contacts.HilosContactsBlockDeleteTarget>().toEqualTypeOf<contactsBlockDelete.HilosContactsBlockDeleteTarget>()
     expectTypeOf<contacts.HilosContactsBlockEdit>().toEqualTypeOf<contactsBlockEdit.HilosContactsBlockEdit>()
+    expectTypeOf<contacts.HilosContactsIntroLineEdit>().toEqualTypeOf<contactsIntroLineEdit.HilosContactsIntroLineEdit>()
     expectTypeOf<contacts.HilosContactDeleteTarget>().toEqualTypeOf<contactsDelete.HilosContactDeleteTarget>()
     expectTypeOf<contacts.HilosContactDelete>().toEqualTypeOf<contactsDelete.HilosContactDelete>()
   })

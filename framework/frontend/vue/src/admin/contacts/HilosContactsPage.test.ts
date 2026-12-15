@@ -381,8 +381,8 @@ describe('HilosContactsPage (admin)', () => {
     expect(view.find('[data-id="hilos-page-tabs"]').exists()).toBe(false)
   })
 
-  it('renders the empty intro placeholder and empty section state when unset', async () => {
-    const { view, answer } = harness()
+  it('opens the empty intro line and retains its opener during a temporary load', async () => {
+    const { view, answer, scope } = harness()
     answer({ introLine: '', blocks: [], contacts: [] })
     await nextTick()
 
@@ -415,7 +415,37 @@ describe('HilosContactsPage (admin)', () => {
     ).toHaveLength(0)
     expect(
       view.findAll('button').map((button) => button.attributes('data-id')),
-    ).toEqual(['contacts-admin-block-add-open'])
+    ).toEqual([
+      'contacts-intro-line-edit-open',
+      'contacts-admin-block-add-open',
+    ])
+
+    const edit = intro.get<HTMLButtonElement>(
+      '[data-id="contacts-intro-line-edit-open"]',
+    )
+    expect(edit.text()).toBe('Edit')
+    expect(edit.attributes('aria-label')).toBe('Edit intro line')
+    edit.element.focus()
+    await edit.trigger('click')
+    expect(
+      document.querySelector<HTMLInputElement>(
+        '[data-id="contacts-intro-line-edit-input"]',
+      )?.value,
+    ).toBe('')
+    await flushPromises()
+
+    scope.data.set(HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY, undefined)
+    await nextTick()
+    expect(view.find('[data-id="hilos-skeleton"]').exists()).toBe(true)
+    answer()
+    await nextTick()
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-id="contacts-intro-line-edit-cancel"]',
+      )!
+      .click()
+    await flushPromises()
+    expect(document.activeElement).toBe(edit.element)
   })
 
   it('renders intro line, Blocks heading with Add block button, ordered blocks with Add contact and accessible block delete buttons, empty blocks, and visible/hidden contacts with accessible markup and contact delete buttons', async () => {
@@ -676,6 +706,7 @@ describe('HilosContactsPage (admin)', () => {
     ]
     const buttons = view.findAll('button')
     expect(buttons.map((btn) => btn.attributes('data-id'))).toEqual([
+      'contacts-intro-line-edit-open',
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
       'contacts-block-edit-open-1',
@@ -726,6 +757,15 @@ describe('HilosContactsPage (admin)', () => {
       expect(deleteBtn.get('i').attributes('aria-hidden')).toBe('true')
     }
     expect(view.find('[data-id="hilos-hidden"]').exists()).toBe(false)
+
+    const edit = intro.get('[data-id="contacts-intro-line-edit-open"]')
+    expect(edit.attributes('aria-label')).toBe('Edit intro line')
+    await edit.trigger('click')
+    expect(
+      document.querySelector<HTMLInputElement>(
+        '[data-id="contacts-intro-line-edit-input"]',
+      )?.value,
+    ).toBe('Questions or ideas — reach out directly.')
   })
 
   it('opens the contact delete modal from a row button and removes the contact live after confirmation', async () => {
@@ -1078,6 +1118,7 @@ describe('HilosContactsPage (admin)', () => {
     // Viewers can open each modal and read it with submission disabled.
     const openers = adminPage.findAll('button')
     expect(openers.map((button) => button.attributes('data-id'))).toEqual([
+      'contacts-intro-line-edit-open',
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
       'contacts-block-edit-open-1',

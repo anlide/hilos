@@ -976,19 +976,21 @@ marked leaves. Activate it in five steps:
    `ContactsPage::PAGE` in `Hilos::PAGE_LISTS`, holding up the
    [admin view mode](admin-view-mode.md).
 5. Mount the `/contacts` and `/hilos/contacts` views of the chosen SDK through
-   thin wrappers: Vue `/contacts` (`HilosContactsPage` from `@hilos/vue/base`
-   under `HilosPages.PUBLIC_CONTACTS`, passing `:scopes="scopes"`) and Vue
+   thin wrappers. Vue uses `/contacts` (`HilosContactsPage` from `@hilos/vue/base`
+   under `HilosPages.PUBLIC_CONTACTS`, passing `:scopes="scopes"`) and
    `/hilos/contacts` (`HilosContactsPage` from `@hilos/vue/admin/contacts` over
    `@hilos/core/admin/contacts` under `HilosPages.CONTACTS`, mounted outside
    `hilosAdminViews()` via a lazy project wrapper `Contacts.vue` passing
-   `:context="{ scopes, actions }"`, already mounted in `chat`,
-   `binance-btc-tracker`, `pmd` and `roblox-game-server`, with `Add block`,
-   block edit, block deletion, `Add contact`, `Edit contact`, and contact
-   deletion live and the remaining three actions
-   (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
-   (not in the code yet — HIL-2500)), React
-   (not in the code yet — HIL-2501) (not in the code yet — HIL-2502), and
-   Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
+   `:context="{ scopes, actions }"`). The Vue views are mounted in `chat`,
+   `binance-btc-tracker`, `pmd` and `roblox-game-server`. The admin view
+   supports `Add block`, block edit, block deletion, `Add contact`,
+   `Edit contact`, contact deletion, and `Edit intro line`. It saves the intro
+   line through the page's actions and `SettingsLibraryAgent`. Inline ordering
+   (not in the code yet — HIL-2498) and visibility toggles
+   (not in the code yet — HIL-2499) remain planned. React
+   (not in the code yet — HIL-2501) (not in the code yet — HIL-2502) and
+   Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504)
+   follow in their own rollout steps.
 
 Do not generate against unbuilt class names for the unbuilt parts of step 5:
 each marked leaf supplies its concrete contract, and the detailed behavior

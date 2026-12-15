@@ -1,0 +1,69 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_contacts_intro_line_update",
+        "data": {
+          "introLine": "  Reach our team here.  ",
+          "expectedIntroLine": ""
+        },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "request-clear-intro-line": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_contacts_intro_line_update",
+        "data": {
+          "introLine": "",
+          "expectedIntroLine": "  Reach our team here.  "
+        },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_contacts_intro_line_update",
+          "requestId": "1",
+          "message": "Intro line saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-invalid-value": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_intro_line_update",
+          "reason": "Intro line must be a single line without control characters.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "refused-stale": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_intro_line_update",
+          "reason": "This setting changed. Review the current value and try again.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}
