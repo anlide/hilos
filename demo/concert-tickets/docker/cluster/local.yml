@@ -136,6 +136,8 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      LLM_PROVIDER_ENDPOINT_URL: https://stand-gateway:18000/external-model
+      LLM_OPENAI_API_KEY: stand-openai-key
       OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
       OAUTH_GITHUB_CLIENT_ID: stand-github-client
       OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
@@ -177,6 +179,8 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      LLM_PROVIDER_ENDPOINT_URL: https://stand-gateway:18000/external-model
+      LLM_OPENAI_API_KEY: stand-openai-key
       OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
       OAUTH_GITHUB_CLIENT_ID: stand-github-client
       OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
@@ -213,6 +217,8 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      LLM_PROVIDER_ENDPOINT_URL: https://stand-gateway:18000/external-model
+      LLM_OPENAI_API_KEY: stand-openai-key
       OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
       OAUTH_GITHUB_CLIENT_ID: stand-github-client
       OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
@@ -248,6 +254,8 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      LLM_PROVIDER_ENDPOINT_URL: https://stand-gateway:18000/external-model
+      LLM_OPENAI_API_KEY: stand-openai-key
       OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
       OAUTH_GITHUB_CLIENT_ID: stand-github-client
       OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
@@ -283,6 +291,8 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      LLM_PROVIDER_ENDPOINT_URL: https://stand-gateway:18000/external-model
+      LLM_OPENAI_API_KEY: stand-openai-key
       OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
       OAUTH_GITHUB_CLIENT_ID: stand-github-client
       OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret

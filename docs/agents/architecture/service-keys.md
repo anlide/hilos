@@ -259,11 +259,18 @@ provider and the browser receives its presence and source.
 
 The next moderation check reads the current key. An active check keeps its
 resolved profile and client, including the key used to redact its diagnostics.
-The browser shows **From env** after a reset to an environment key; a PHP
-integration test verifies that the next resident check actually sends that
-environment credential. To verify rotation or either reset outcome on a
-cluster, change the key on one node and start the next moderation check on
-another after synchronization (not in the code yet — HIL-2542).
+A PHP integration test verifies that the next resident check sends the
+environment credential after a reset.
+
+On the Concert Tickets cluster, a person submits a profile name through the
+master hosting the moderator as soon as another master acknowledges the key
+change. For OpenAI, the first check after Set uses the saved key, the first
+after Replace uses its replacement, and the first after a Reset preview of
+**From env** uses the environment key. Each check publishes the name.
+For Claude with an empty environment key, Reset previews **Not set** and warns
+that checks using Claude will become unavailable. The next rename reports
+“Names cannot be checked right now.” The person keeps their previous name
+and neither model service receives a request.
 
 For an existing `external` role, keep its configured env key during the
 [upgrade](llm-routing.md#upgrading-an-existing-external-role). The existing env

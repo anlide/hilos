@@ -507,6 +507,19 @@ singleton placements and the current journal agents on all nodes. The leader
 and term remain unchanged. The removal is not expected to disappear from A's
 view before A applies it.
 
+`cluster/live/moderation-service-keys.spec.ts` runs once in the live phase.
+It locates the sole started `hilos_moderator`, pins each person's profile
+to that master and the administrator's Service keys page to another, and
+verifies their WebSocket upgrades. Each person has a rename ready to submit
+when the administrator receives the write acknowledgement. The external
+model records one request per published name, identifying the destination,
+protocol, model and credential fingerprint. OpenAI uses the saved,
+replacement and environment credentials in turn. The first Claude request
+uses its saved key. After Reset leaves Claude without a key, the moderator
+refuses the rename and both model services still have the same arrivals for
+the test rule's marker. Placement and lifecycle records verify that the same
+moderator served the scenario, and the cluster kept its leader and term.
+
 Like online-testing, this stand has only a live phase: no fault request, no
 after-loss phase, no `e2e.capabilities` and no slaves. The entry serves
 Angular's `dist/index.csr.html`; global setup waits for the shell and for every
