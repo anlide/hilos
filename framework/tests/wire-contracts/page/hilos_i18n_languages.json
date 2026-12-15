@@ -1,0 +1,141 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n_languages",
+          "payload": {
+            "data": {
+              "builtInCatalog": {
+                "languageCount": 50,
+                "countryCount": 51
+              },
+              "builtInLanguages": [
+                { "code": "en", "nativeName": "English", "rtl": false },
+                { "code": "zh", "nativeName": "中文", "rtl": false },
+                { "code": "es", "nativeName": "Español", "rtl": false },
+                { "code": "hi", "nativeName": "हिन्दी", "rtl": false },
+                { "code": "ar", "nativeName": "العربية", "rtl": true },
+                { "code": "bn", "nativeName": "বাংলা", "rtl": false },
+                { "code": "ru", "nativeName": "Русский", "rtl": false },
+                { "code": "pt", "nativeName": "Português", "rtl": false },
+                { "code": "id", "nativeName": "Bahasa Indonesia", "rtl": false },
+                { "code": "fr", "nativeName": "Français", "rtl": false },
+                { "code": "de", "nativeName": "Deutsch", "rtl": false },
+                { "code": "ja", "nativeName": "日本語", "rtl": false },
+                { "code": "ko", "nativeName": "한국어", "rtl": false },
+                { "code": "tr", "nativeName": "Türkçe", "rtl": false },
+                { "code": "it", "nativeName": "Italiano", "rtl": false },
+                { "code": "nl", "nativeName": "Nederlands", "rtl": false },
+                { "code": "pl", "nativeName": "Polski", "rtl": false },
+                { "code": "uk", "nativeName": "Українська", "rtl": false },
+                { "code": "th", "nativeName": "ภาษาไทย", "rtl": false },
+                { "code": "vi", "nativeName": "Tiếng Việt", "rtl": false },
+                { "code": "fa", "nativeName": "فارسی", "rtl": true },
+                { "code": "he", "nativeName": "עברית", "rtl": true },
+                { "code": "ro", "nativeName": "Română", "rtl": false },
+                { "code": "hu", "nativeName": "Magyar", "rtl": false },
+                { "code": "el", "nativeName": "Ελληνικά", "rtl": false },
+                { "code": "sv", "nativeName": "Svenska", "rtl": false },
+                { "code": "da", "nativeName": "Dansk", "rtl": false },
+                { "code": "fi", "nativeName": "Suomi", "rtl": false },
+                { "code": "cs", "nativeName": "Čeština", "rtl": false },
+                { "code": "sk", "nativeName": "Slovenčina", "rtl": false },
+                { "code": "bg", "nativeName": "Български", "rtl": false },
+                { "code": "hr", "nativeName": "Hrvatski", "rtl": false },
+                { "code": "sr", "nativeName": "Српски", "rtl": false },
+                { "code": "lv", "nativeName": "Latviešu", "rtl": false },
+                { "code": "lt", "nativeName": "Lietuvių", "rtl": false },
+                { "code": "et", "nativeName": "Eesti", "rtl": false },
+                { "code": "sl", "nativeName": "Slovenščina", "rtl": false },
+                { "code": "no", "nativeName": "Norsk", "rtl": false },
+                { "code": "ur", "nativeName": "اردو", "rtl": true },
+                { "code": "ta", "nativeName": "தமிழ்", "rtl": false },
+                { "code": "mr", "nativeName": "मराठी", "rtl": false },
+                { "code": "kn", "nativeName": "ಕನ್ನಡ", "rtl": false },
+                { "code": "ml", "nativeName": "മലയാളം", "rtl": false },
+                { "code": "te", "nativeName": "తెలుగు", "rtl": false },
+                { "code": "pa", "nativeName": "ਪੰਜਾਬੀ", "rtl": false },
+                { "code": "my", "nativeName": "မြန်မာ", "rtl": false },
+                { "code": "am", "nativeName": "አማርኛ", "rtl": false },
+                { "code": "sw", "nativeName": "Kiswahili", "rtl": false },
+                { "code": "yo", "nativeName": "Yorùbá", "rtl": false },
+                { "code": "zu", "nativeName": "isiZulu", "rtl": false }
+              ],
+              "pageLabel": "Languages",
+              "pageLead": "Supported interface languages and their locales.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_i18n", "label": "Internationalization" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n",
+                "label": "Internationalization",
+                "lead": "Languages, countries, locales, and translation screens."
+              },
+              "pageTabs": [
+                { "page": "hilos_i18n", "label": "Overview" },
+                { "page": "hilos_i18n_languages", "label": "Languages" }
+              ]
+            },
+            "windows": {
+              "hilosI18nLanguages": {
+                "rows": [
+                  {
+                    "rowKey": "19",
+                    "slots": {
+                      "language": {
+                        "languageId": 19,
+                        "code": "en",
+                        "nativeName": "English",
+                        "rtl": false,
+                        "enabled": false,
+                        "rowKey": "19",
+                        "isDefault": true,
+                        "isOwn": false,
+                        "canDelete": false,
+                        "deleteReason": "default",
+                        "deleteDisabledReason": "This language cannot be deleted because it is the default language."
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "20",
+                    "slots": {
+                      "language": {
+                        "languageId": 20,
+                        "code": "qx",
+                        "nativeName": "Subject",
+                        "rtl": true,
+                        "enabled": false,
+                        "rowKey": "20",
+                        "isDefault": false,
+                        "isOwn": true,
+                        "canDelete": false,
+                        "deleteReason": "locales",
+                        "deleteDisabledReason": "This language cannot be deleted because it has locales."
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  { "field": "code", "direction": "asc" }
+                ],
+                "filter": {},
+                "limit": 100,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": { "code": "en", "rowKey": "19" },
+                "lastAnchor": { "code": "qx", "rowKey": "20" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

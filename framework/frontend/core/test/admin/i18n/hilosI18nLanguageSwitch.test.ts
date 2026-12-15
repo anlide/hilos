@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { countryActionProofs as actionProofs } from './countryActionWireContract.js'
 
 import {
   HILOS_I18N_LANGUAGE_SWITCH_OFF_ACTION,
@@ -149,4 +151,30 @@ describe('language switch-on', () => {
       },
     ])
   })
+})
+
+it.each([
+  ['action/hilos_i18n_language_switch_on.json', 'on'],
+  ['action/hilos_i18n_language_switch_off.json', 'off'],
+] as const)('exchanges %s and its replies', async (address, direction) => {
+  await readWireContract(address).prove(
+    actionProofs(
+      (context) =>
+        direction === 'on'
+          ? createHilosI18nLanguageSwitchOn(context).switchOn(19)
+          : createHilosI18nLanguageSwitchOff(context).switchOff(19),
+      '',
+      {
+        action:
+          direction === 'on'
+            ? HILOS_I18N_LANGUAGE_SWITCH_ON_ACTION
+            : HILOS_I18N_LANGUAGE_SWITCH_OFF_ACTION,
+        message:
+          direction === 'on'
+            ? 'Language Українська (uk) switched on.'
+            : 'Language Українська (uk) switched off. Tabs moved to English: 0',
+        reason: 'Unknown language: 19',
+      },
+    ),
+  )
 })

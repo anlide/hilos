@@ -1,0 +1,102 @@
+{
+  "cases": {
+    "language-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_i18n_locale_update",
+        "data": {
+          "languageId": 19,
+          "countryId": null,
+          "localeId": 501,
+          "formats": {
+            "date": "YYYY-MM-DD",
+            "time": "HH:mm:ss",
+            "number": "1,000.00",
+            "phone": "+XX-XXXX-XXXX",
+            "address": "Street, House, City, Index",
+            "measurement": "metric",
+            "collation": "und",
+            "firstWeekday": 1
+          }
+        },
+        "requestId": "1"
+      }
+    },
+    "language-saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_i18n_locale_update",
+          "requestId": "1",
+          "message": "Locale qx saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "language-refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_i18n_locale_update",
+          "reason": "Unknown locale: 501",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "country-request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_i18n_locale_update",
+        "data": {
+          "languageId": 19,
+          "countryId": 101,
+          "localeId": 502,
+          "formats": {
+            "date": "YYYY-MM-DD",
+            "time": "HH:mm:ss",
+            "number": "1,000.00",
+            "phone": "+XX-XXXX-XXXX",
+            "address": "Street, House, City, Index",
+            "measurement": "metric",
+            "collation": "und",
+            "firstWeekday": 1
+          }
+        },
+        "requestId": "1"
+      }
+    },
+    "country-saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_i18n_locale_update",
+          "requestId": "1",
+          "message": "Locale qx-GB saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "country-refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_i18n_locale_update",
+          "reason": "Unknown locale: 502",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

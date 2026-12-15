@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  countryActionProofs as actionProofs,
+  submitCountryForm as submitForm,
+} from './countryActionWireContract.js'
 import { type HilosI18nBuiltInLanguage } from '../../../src/admin/i18n/hilosI18nBuiltInCatalog.js'
 import { type HilosI18nLanguageContext } from '../../../src/admin/i18n/hilosI18nLanguage.js'
 import {
@@ -227,4 +232,24 @@ describe('createHilosI18nLanguageAdd', () => {
     add.dispose()
     expect(add.step.get()).toBe('closed')
   })
+})
+
+it('exchanges the language add request and its replies', async () => {
+  await readWireContract('action/hilos_i18n_language_add.json').prove(
+    actionProofs(
+      (context) => {
+        const add = createHilosI18nLanguageAdd(context, createSignal(languages))
+        add.open()
+        add.setCode('AR')
+        context.onClose(add.dispose)
+        return submitForm(add.submit)
+      },
+      '',
+      {
+        action: HILOS_I18N_LANGUAGE_ADD_ACTION,
+        message: 'Language العربية (ar) added and switched off for now.',
+        reason: "Language 'ar' already exists.",
+      },
+    ),
+  )
 })

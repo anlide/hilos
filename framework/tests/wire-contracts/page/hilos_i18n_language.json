@@ -1,0 +1,53 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n_language",
+          "payload": {
+            "data": {
+              "languageCard": {
+                "languageId": 20,
+                "code": "qx",
+                "nativeName": "Subject",
+                "rtl": true,
+                "enabled": false,
+                "summary": {
+                  "isDefault": false,
+                  "isOwn": true,
+                  "localeCount": 1,
+                  "enabledLocaleCount": 0,
+                  "nameCount": 1,
+                  "countrylessLocale": "missing",
+                  "canDelete": false,
+                  "deleteReason": "locales"
+                }
+              },
+              "pageLabel": "Language",
+              "pageLead": "A single language: code, native name, and writing direction.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_i18n", "label": "Internationalization" },
+                { "page": "hilos_i18n_languages", "label": "Languages" },
+                { "page": "hilos_i18n_language", "label": "Language" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n_language",
+                "label": "Language",
+                "lead": "A single language: code, native name, and writing direction."
+              },
+              "pageTabs": [
+                { "page": "hilos_i18n_language", "label": "Overview" },
+                { "page": "hilos_i18n_language_names", "label": "Names" },
+                { "page": "hilos_i18n_language_locales", "label": "Locales" }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

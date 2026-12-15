@@ -3,19 +3,31 @@ import { assert, describe, expect, it, vi } from 'vitest'
 import {
   BUILT_IN_CATALOG_DATA,
   BUILT_IN_COUNTRY_CODES_DATA,
+  BUILT_IN_LANGUAGES_DATA,
   COUNTRY_CARD_DATA,
   createHilosI18nBuiltInCatalog,
   createHilosI18nBuiltInCountryCodes,
+  createHilosI18nBuiltInLanguages,
   createHilosI18nCountriesTable,
   createHilosI18nCountryCard,
+  createHilosI18nLanguageCard,
+  createHilosI18nLanguageLocalesTable,
+  createHilosI18nLanguagesTable,
+  createHilosI18nLocaleTemplates,
   createHilosI18nNamesTable,
+  createHilosI18nOverview,
   HILOS_I18N_COUNTRIES_TABLE,
   HILOS_I18N_COUNTRY_NAMES,
   HILOS_I18N_COUNTRY_NAMES_TABLE,
+  HILOS_I18N_LANGUAGE_LOCALES_TABLE,
+  HILOS_I18N_LANGUAGE_NAMES,
+  LANGUAGE_CARD_DATA,
+  LOCALE_TEMPLATES_DATA,
   type HilosI18nCountryContext,
 } from '../../../src/admin/i18n/index.js'
 import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
+import { SIGNAL_TYPE_PAGE_SUBSCRIBE } from '../../../src/protocol/constants.js'
 import { createAppPageRouter } from '../../../src/routing/appPageRouter.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
@@ -40,6 +52,7 @@ function withPageAnswer(
     payload: WireJsonObject,
     socket: Socket,
   ) => void,
+  languageTable?: string,
 ): void {
   const route = createAppPageRouter({}).match(path)
   const socket = new Socket()
@@ -60,13 +73,34 @@ function withPageAnswer(
     connection.connect()
     socket.emit('open')
     pages.releaseOnSession()
-    pages.subscribe(route.page, route.params)
+    if (languageTable) {
+      connection.registerTableWindow(languageTable, {
+        descriptor: () => ({
+          filter: { language: Number(route.params.languageId) },
+          limit: 100,
+          sort: null,
+          anchor: null,
+          anchorDirection: 'after',
+          pageIndex: null,
+        }),
+      })
+    }
+    const scope = pages.subscribe(route.page, route.params)
+    expect(JSON.parse(socket.send.mock.calls.at(-1)![0])).toMatchObject({
+      type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+      page: route.page,
+      params: route.params,
+      ...(languageTable && {
+        tableWindows: { [languageTable]: { filter: { language: 20 } } },
+      }),
+    })
     expect(pages.pageLoading.get()).toBe(true)
     socket.emit('message', { data: example.text })
 
     expect(pages.pageLoading.get()).toBe(false)
     expect(pages.pageError.get()).toBeNull()
-    expect(scopes.page()?.key).toBe(route.page)
+    expect(scopes.page()).toBe(scope)
+    expect(scope.key).toBe(route.page)
     expect(pageIdentity(scopes).get()).toStrictEqual({
       label: data.pageLabel,
       lead: data.pageLead,
@@ -128,6 +162,185 @@ describe('I18n page wire contracts', () => {
   ])('applies the catalog identity for %s', async (sample, path) => {
     await readWireContract(sample).prove({
       admin: (example) => withPageAnswer(example, path),
+    })
+  })
+
+  it('applies the installation overview', async () => {
+    await readWireContract('page/hilos_i18n.json').prove({
+      admin: (example) =>
+        withPageAnswer(example, '/hilos/i18n', (context) => {
+          expect(createHilosI18nOverview(context).get()).toStrictEqual({
+            languages: {
+              enabledCount: 0,
+              totalCount: 2,
+              defaultLanguageCode: 'en',
+              defaultLanguageName: 'English',
+            },
+            countries: {
+              enabledCount: 0,
+              totalCount: 1,
+              builtInCount: 1,
+              ownCount: 0,
+            },
+          })
+        }),
+    })
+  })
+
+  it('applies the built-in catalog and the installed languages window', async () => {
+    await readWireContract('page/hilos_i18n_languages.json').prove({
+      admin: (example) =>
+        withPageAnswer(example, '/hilos/i18n/languages', (context, data) => {
+          expect(createHilosI18nBuiltInCatalog(context).get()).toStrictEqual({
+            languageCount: 50,
+            countryCount: 51,
+          })
+          expect(createHilosI18nBuiltInLanguages(context).get()).toStrictEqual(
+            data[BUILT_IN_LANGUAGES_DATA],
+          )
+          const table = createHilosI18nLanguagesTable(context, {
+            openAdd: vi.fn(),
+          })
+          try {
+            table.start()
+            expect(
+              table.controller.rows.get().map(({ row }) => row),
+            ).toMatchObject([
+              {
+                rowKey: '19',
+                languageId: 19,
+                code: 'en',
+                nativeName: 'English',
+                isDefault: true,
+              },
+              {
+                rowKey: '20',
+                languageId: 20,
+                code: 'qx',
+                nativeName: 'Subject',
+                rtl: true,
+                deleteReason: 'locales',
+              },
+            ])
+            expect(table.controller.frame.footer.get()).toMatchObject({
+              totalCount: 2,
+              totalExact: true,
+            })
+          } finally {
+            table.dispose()
+          }
+        }),
+    })
+  })
+
+  it('applies the summary of the language addressed by the route', async () => {
+    await readWireContract('page/hilos_i18n_language.json').prove({
+      admin: (example) =>
+        withPageAnswer(example, '/hilos/i18n/language/20', (context, data) => {
+          const card = createHilosI18nLanguageCard(context).get()
+          expect(card).toStrictEqual(data[LANGUAGE_CARD_DATA])
+          expect(card).toMatchObject({
+            languageId: 20,
+            code: 'qx',
+            nativeName: 'Subject',
+            summary: { nameCount: 1, localeCount: 1, deleteReason: 'locales' },
+          })
+        }),
+    })
+  })
+
+  it('applies the language names window and its locale correction', async () => {
+    await readWireContract('page/hilos_i18n_language_names.json').prove({
+      admin: (example) =>
+        withPageAnswer(
+          example,
+          '/hilos/i18n/language/20/names',
+          (context, data) => {
+            const card = createHilosI18nLanguageCard(context)
+            expect(card.get()).toStrictEqual(data[LANGUAGE_CARD_DATA])
+            const table = createHilosI18nNamesTable(
+              context,
+              HILOS_I18N_LANGUAGE_NAMES,
+              computedSignal(() => card.get()?.languageId ?? null),
+            )
+            try {
+              table.start()
+              expect(table.controller.filter.get()).toStrictEqual({
+                language: 20,
+              })
+              expect(
+                table.controller.rows.get().map(({ row }) => row),
+              ).toMatchObject([
+                {
+                  rowKey: '19',
+                  inLanguageId: 19,
+                  nameId: 301,
+                  name: 'Sample language',
+                  corrections: [
+                    {
+                      localeId: 501,
+                      localeCode: 'en-GB',
+                      nameId: 302,
+                      name: 'British name',
+                    },
+                  ],
+                },
+              ])
+            } finally {
+              table.dispose()
+            }
+          },
+          HILOS_I18N_LANGUAGE_NAMES.tableKey,
+        ),
+    })
+  })
+
+  it('applies the language locales window and its format templates', async () => {
+    await readWireContract('page/hilos_i18n_language_locales.json').prove({
+      admin: (example) =>
+        withPageAnswer(
+          example,
+          '/hilos/i18n/language/20/locales',
+          (context, data) => {
+            const card = createHilosI18nLanguageCard(context)
+            expect(card.get()).toStrictEqual(data[LANGUAGE_CARD_DATA])
+            expect(createHilosI18nLocaleTemplates(context).get()).toStrictEqual(
+              data[LOCALE_TEMPLATES_DATA],
+            )
+            const table = createHilosI18nLanguageLocalesTable(
+              context,
+              computedSignal(() => card.get()?.languageId ?? null),
+            )
+            try {
+              table.start()
+              expect(table.controller.filter.get()).toStrictEqual({
+                language: 20,
+              })
+              expect(
+                table.controller.rows.get().map(({ row }) => row),
+              ).toMatchObject([
+                {
+                  rowKey: '20:null',
+                  languageId: 20,
+                  countryId: null,
+                  localeId: null,
+                  formats: null,
+                },
+                {
+                  rowKey: '20:101',
+                  languageId: 20,
+                  countryId: 101,
+                  localeId: 502,
+                  localeCode: 'qx-GB',
+                  formats: { date: 'DD.MM.YYYY', firstWeekday: 1 },
+                },
+              ])
+            } finally {
+              table.dispose()
+            }
+          },
+          HILOS_I18N_LANGUAGE_LOCALES_TABLE,
+        ),
     })
   })
 

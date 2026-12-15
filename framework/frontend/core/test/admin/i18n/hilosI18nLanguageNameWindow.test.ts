@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  countryActionProofs as actionProofs,
+  submitCountryForm as submitForm,
+} from './countryActionWireContract.js'
 
 import {
   type HilosI18nLanguageCard,
@@ -56,7 +61,7 @@ const originalCard: HilosI18nLanguageCard = {
     deleteReason: 'names',
   },
 }
-function harness(row = original) {
+function harness(row = original, wireContext?: HilosI18nLanguageContext) {
   const sendFocus = vi.fn()
   const controller = new TableViewportController<HilosI18nNameRow>({
     resolve: resolveHilosI18nNameRow,
@@ -82,7 +87,7 @@ function harness(row = original) {
     controller,
     card,
     language,
-    context,
+    wireContext ?? context,
   )
   window.start()
   function update(next: HilosI18nNameRow) {
@@ -837,3 +842,53 @@ describe('language name window', () => {
     expect(h.controller.focusedRow.get()?.code).toBe('qw')
   })
 })
+
+it.each([
+  ['action/hilos_i18n_language_name_add.json', 'add'],
+  ['action/hilos_i18n_language_name_update.json', 'update'],
+] as const)(
+  'exchanges base and correction frames for %s',
+  async (address, operation) => {
+    const adding = operation === 'add'
+    const proofs = (correction: boolean) => {
+      const label = correction
+        ? 'Correction qw-GB of the name of Subject (qx)'
+        : 'Name of Subject (qx) in Writing (qw)'
+      return actionProofs(
+        (context) => {
+          const row = {
+            ...original,
+            rowKey: '20',
+            inLanguageId: 20,
+            nameId: adding && !correction ? null : 301,
+            name: adding && !correction ? null : 'Original',
+            corrections: [
+              {
+                ...original.corrections[0]!,
+                nameId: adding ? null : 302,
+                name: adding ? null : 'Correction',
+              },
+            ],
+          }
+          const { window, card } = harness(row, context)
+          card.set({ ...originalCard, languageId: 19 })
+          expect(window.open(row.rowKey, correction ? 501 : null)).toBe(true)
+          window.patchForm({
+            name: adding ? (correction ? 'Correction' : 'Original') : 'Edited',
+          })
+          context.onClose(window.dispose)
+          return submitForm(window.save)
+        },
+        correction ? 'correction-' : 'base-',
+        {
+          action: `hilos_i18n_language_name_${operation}`,
+          message: `${label} ${adding ? 'added' : 'saved'}.`,
+          reason: adding
+            ? 'A name already exists for this language or locale.'
+            : 'The name changed elsewhere. Review the current value and save again.',
+        },
+      )
+    }
+    await readWireContract(address).prove({ ...proofs(false), ...proofs(true) })
+  },
+)

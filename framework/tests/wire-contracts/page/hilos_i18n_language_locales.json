@@ -1,0 +1,171 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n_language_locales",
+          "payload": {
+            "data": {
+              "languageCard": {
+                "languageId": 20,
+                "code": "qx",
+                "nativeName": "Subject",
+                "rtl": true,
+                "enabled": false,
+                "summary": {
+                  "isDefault": false,
+                  "isOwn": true,
+                  "localeCount": 1,
+                  "enabledLocaleCount": 0,
+                  "nameCount": 1,
+                  "countrylessLocale": "missing",
+                  "canDelete": false,
+                  "deleteReason": "locales"
+                }
+              },
+              "localeTemplates": {
+                "date": [
+                  "DD.MM.YYYY",
+                  "DD/MM/YYYY",
+                  "DD-MM-YYYY",
+                  "YYYY.MM.DD",
+                  "YYYY/MM/DD",
+                  "YYYY-MM-DD",
+                  "MM/DD/YYYY"
+                ],
+                "time": [
+                  "HH:mm:ss",
+                  "hh:mm:ss a"
+                ],
+                "number": [
+                  "1,000.00",
+                  "1 000,00",
+                  "1 000.00",
+                  "1.000,00"
+                ],
+                "phone": [
+                  "+X (XXX) XXX-XXXX",
+                  "+XX (X) XXXX XXXX",
+                  "+XX-XXXX-XXXX",
+                  "+XX XX XXXX XXXX",
+                  "+XX-XXXXX-XXXXX",
+                  "+XXX X XXX XXXX"
+                ],
+                "address": [
+                  "House, Street, State, Index",
+                  "Street, House, Index, City",
+                  "Index, Prefecture, City, Region, House",
+                  "Index, Province, City, Region, Street, House",
+                  "House, Street, Region, City, State, Index",
+                  "Street, House, City, Index"
+                ],
+                "measurement": [
+                  "metric",
+                  "imperial"
+                ],
+                "collation": [
+                  "und"
+                ],
+                "firstWeekday": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  0
+                ]
+              },
+              "pageLabel": "Language locales",
+              "pageLead": "Formats of this language, per country.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_i18n", "label": "Internationalization" },
+                { "page": "hilos_i18n_languages", "label": "Languages" },
+                { "page": "hilos_i18n_language", "label": "Language" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n_language",
+                "label": "Language",
+                "lead": "A single language: code, native name, and writing direction."
+              },
+              "pageTabs": [
+                { "page": "hilos_i18n_language", "label": "Overview" },
+                { "page": "hilos_i18n_language_names", "label": "Names" },
+                { "page": "hilos_i18n_language_locales", "label": "Locales" }
+              ]
+            },
+            "windows": {
+              "hilosI18nLanguageLocales": {
+                "rows": [
+                  {
+                    "rowKey": "20:null",
+                    "slots": {
+                      "locale": {
+                        "rowKey": "20:null",
+                        "languageId": 20,
+                        "countryId": null,
+                        "localeId": null,
+                        "countryCode": null,
+                        "countryName": null,
+                        "localeCode": null,
+                        "enabled": null,
+                        "isCountryDefault": false,
+                        "formats": null,
+                        "catalogFormats": null
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "20:101",
+                    "slots": {
+                      "locale": {
+                        "rowKey": "20:101",
+                        "languageId": 20,
+                        "countryId": 101,
+                        "localeId": 502,
+                        "countryCode": "gb",
+                        "countryName": null,
+                        "localeCode": "qx-GB",
+                        "enabled": false,
+                        "isCountryDefault": false,
+                        "formats": {
+                          "date": "DD.MM.YYYY",
+                          "time": "HH:mm:ss",
+                          "number": "1,000.00",
+                          "phone": "+X (XXX) XXX-XXXX",
+                          "address": "House, Street, State, Index",
+                          "measurement": "metric",
+                          "collation": "und",
+                          "firstWeekday": 1
+                        },
+                        "catalogFormats": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {
+                  "language": 20
+                },
+                "limit": 100,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": {
+                  "rowKey": "20:null"
+                },
+                "lastAnchor": {
+                  "rowKey": "20:101"
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

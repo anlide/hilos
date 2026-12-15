@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  countryActionProofs as actionProofs,
+  submitCountryForm as submitForm,
+} from './countryActionWireContract.js'
 import {
   HILOS_I18N_LOCALE_ADD_ACTION,
   HILOS_I18N_LOCALE_UPDATE_ACTION,
@@ -823,3 +828,75 @@ describe('locale window core', () => {
     add.dispose()
   })
 })
+
+it.each([
+  ['action/hilos_i18n_locale_add.json', 'add', 'added'],
+  ['action/hilos_i18n_locale_update.json', 'update', 'saved'],
+  ['action/hilos_i18n_locale_switch_on.json', 'switch_on', 'switched on'],
+  ['action/hilos_i18n_locale_switch_off.json', 'switch_off', 'switched off'],
+] as const)(
+  'exchanges both locale forms for %s',
+  async (address, operation, verb) => {
+    const proofs = (countryId: number | null, localeId: number, code: string) =>
+      actionProofs(
+        (context) => {
+          if (operation === 'switch_on')
+            return createHilosI18nLocaleSwitchOn(context).switchOn(
+              19,
+              countryId,
+              localeId,
+            )
+          if (operation === 'switch_off')
+            return createHilosI18nLocaleSwitchOff(context).switchOff(
+              19,
+              countryId,
+              localeId,
+            )
+
+          const adding = operation === 'add'
+          const locale = {
+            ...row(
+              countryId === null ? 'en' : 'en-GB',
+              adding ? null : formats,
+              formats,
+            ),
+            rowKey: `19:${countryId}`,
+            languageId: 19,
+            countryId,
+            localeId: adding ? null : localeId,
+            localeCode: adding ? null : code,
+          }
+          const { controller } = setup([locale])
+          context.scopes
+            .openPage(HilosPages.I18N_LANGUAGE_LOCALES)
+            .data.set(LOCALE_TEMPLATES_DATA, templates)
+          if (adding) {
+            const window = createHilosI18nLocaleAdd(controller, context)
+            window.start()
+            expect(window.open(locale.rowKey)).toBe(true)
+            context.onClose(window.dispose)
+            return submitForm(window.add)
+          }
+          const window = createHilosI18nLocaleEdit(controller, context)
+          window.start()
+          expect(window.open(locale.rowKey)).toBe(true)
+          window.patchForm({ date: 'YYYY-MM-DD' })
+          context.onClose(window.dispose)
+          return submitForm(window.save)
+        },
+        countryId === null ? 'language-' : 'country-',
+        {
+          action: `hilos_i18n_locale_${operation}`,
+          message: `Locale ${code} ${verb}.`,
+          reason:
+            operation === 'add'
+              ? `Locale '${code}' already exists.`
+              : `Unknown locale: ${localeId}`,
+        },
+      )
+    await readWireContract(address).prove({
+      ...proofs(null, 501, 'qx'),
+      ...proofs(101, 502, 'qx-GB'),
+    })
+  },
+)

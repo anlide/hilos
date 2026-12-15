@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { countryActionProofs as actionProofs } from './countryActionWireContract.js'
 
 import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
@@ -74,5 +76,26 @@ describe('language deletion', () => {
       ).toBe(handle)
       expect(sent).toEqual([{ action, payload: { languageId: 13 } }])
     },
+  )
+})
+
+it.each([
+  ['action/hilos_i18n_language_delete.json', HILOS_I18N_LANGUAGE_DELETE_ACTION],
+  [
+    'action/hilos_i18n_language_row_delete.json',
+    HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
+  ],
+] as const)('exchanges %s and its replies', async (address, action) => {
+  await readWireContract(address).prove(
+    actionProofs(
+      (context) =>
+        createHilosI18nLanguageDelete(context, action).deleteLanguage(19),
+      '',
+      {
+        action,
+        message: 'Language Українська (uk) deleted.',
+        reason: 'Unknown language: 19',
+      },
+    ),
   )
 })

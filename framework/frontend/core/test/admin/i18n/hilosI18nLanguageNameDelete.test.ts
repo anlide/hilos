@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { countryActionProofs as actionProofs } from './countryActionWireContract.js'
 
 import {
   createHilosI18nLanguageNameDelete,
@@ -65,3 +67,48 @@ describe('language name deletion', () => {
     },
   )
 })
+
+it.each([
+  [
+    'action/hilos_i18n_language_name_delete.json',
+    'base',
+    'hilos_i18n_language_name_delete',
+    'Name of Subject (qx) in Writing (qw) deleted.',
+  ],
+  [
+    'action/hilos_i18n_language_name_override_delete.json',
+    'override',
+    'hilos_i18n_language_name_override_delete',
+    'Correction qw-GB of the name of Subject (qx) removed.',
+  ],
+] as const)(
+  'exchanges %s and its replies',
+  async (address, kind, action, message) => {
+    const target = {
+      ...coordinates,
+      languageId: 19,
+      languageCode: 'qx',
+      languageNativeName: 'Subject',
+      inLanguageId: 20,
+    }
+    await readWireContract(address).prove(
+      actionProofs(
+        (context) =>
+          createHilosI18nLanguageNameDelete(context).deleteName(
+            kind === 'base'
+              ? { ...target, kind, nameId: 301, expectedName: 'Original' }
+              : {
+                  ...target,
+                  kind,
+                  nameId: 302,
+                  localeId: 501,
+                  localeCode: 'qw-GB',
+                  expectedName: 'Correction',
+                },
+          ),
+        '',
+        { action, message, reason: 'The name no longer exists.' },
+      ),
+    )
+  },
+)

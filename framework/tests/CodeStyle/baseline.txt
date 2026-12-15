@@ -65,27 +65,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_credit_request.j
 # HIL-2582 account deletion, data export, agreements
 # HIL-2583 Users and Security
 # HIL-2584 I18n languages and locales
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_add.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_delete.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_name_add.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_name_delete.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_name_override_delete.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_name_update.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_row_delete.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_row_update.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_switch_off.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_switch_on.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_language_update.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_locale_add.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_locale_delete.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_locale_switch_off.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_locale_switch_on.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_i18n_locale_update.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_language.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_language_locales.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_language_names.json 1 # HIL-2584
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_languages.json 1 # HIL-2584
 # HIL-2585 I18n countries and translations
 # HIL-2586 Legal administration
 # HIL-2587 Maintenance and Backup

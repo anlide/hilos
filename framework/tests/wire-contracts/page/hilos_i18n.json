@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_i18n",
+          "payload": {
+            "data": {
+              "i18nOverview": {
+                "languages": {
+                  "enabledCount": 0,
+                  "totalCount": 2,
+                  "defaultLanguageCode": "en",
+                  "defaultLanguageName": "English"
+                },
+                "countries": {
+                  "enabledCount": 0,
+                  "totalCount": 1,
+                  "builtInCount": 1,
+                  "ownCount": 0
+                }
+              },
+              "pageLabel": "Internationalization",
+              "pageLead": "Languages, countries, locales, and translation screens.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_i18n", "label": "Internationalization" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_i18n",
+                "label": "Internationalization",
+                "lead": "Languages, countries, locales, and translation screens."
+              },
+              "pageTabs": [
+                { "page": "hilos_i18n", "label": "Overview" },
+                { "page": "hilos_i18n_languages", "label": "Languages" }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

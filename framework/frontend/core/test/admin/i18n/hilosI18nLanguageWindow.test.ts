@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import {
+  countryActionProofs as actionProofs,
+  submitCountryForm as submitForm,
+} from './countryActionWireContract.js'
 
 import {
   type HilosI18nLanguageCard,
@@ -50,7 +55,7 @@ const originalCard: HilosI18nLanguageCard = {
   },
 }
 
-function setup(row = original) {
+function rowController(row: HilosI18nLanguageRow) {
   const focused = createSignal<HilosI18nLanguageRow | undefined>(undefined)
   const releaseFocus = vi.fn(() => focused.set(undefined))
   const controller = {
@@ -62,6 +67,11 @@ function setup(row = original) {
     focusedRow: focused,
     releaseFocus,
   } as unknown as TableViewportController<HilosI18nLanguageRow>
+  return { controller, focused, releaseFocus }
+}
+
+function setup(row = original) {
+  const { controller, focused, releaseFocus } = rowController(row)
   const dispatch = vi.fn(() => ({}) as ActionHandle)
   const context = {
     actions: { dispatch } as unknown as ActionLifecycle,
@@ -265,4 +275,40 @@ describe('language window core', () => {
     expect(h.window.mode.get()).toBeNull()
     h.window.dispose()
   })
+})
+
+it.each([
+  ['action/hilos_i18n_language_update.json', 'card'],
+  ['action/hilos_i18n_language_row_update.json', 'row'],
+] as const)('exchanges %s and its replies', async (address, door) => {
+  await readWireContract(address).prove(
+    actionProofs(
+      (context) => {
+        const window =
+          door === 'row'
+            ? createHilosI18nLanguageRowWindow(
+                rowController(original).controller,
+                context,
+              )
+            : createHilosI18nLanguageCardWindow(
+                createSignal(originalCard),
+                context,
+              )
+        window.start()
+        window.open(original.rowKey)
+        window.patchForm({ nativeName: '  Edited name  ', rtl: true })
+        context.onClose(window.dispose)
+        return submitForm(window.save)
+      },
+      '',
+      {
+        action:
+          door === 'row'
+            ? HILOS_I18N_LANGUAGE_ROW_UPDATE_ACTION
+            : HILOS_I18N_LANGUAGE_UPDATE_ACTION,
+        message: 'Language Edited name (uk) saved.',
+        reason: 'Unknown language: 19',
+      },
+    ),
+  )
 })

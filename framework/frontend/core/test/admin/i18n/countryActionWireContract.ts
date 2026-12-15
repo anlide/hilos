@@ -26,13 +26,32 @@ export function submitCountryForm(
   return run.mock.calls[0]![0]
 }
 
+interface ActionReplies {
+  action: string
+  message: string
+  reason: string
+  reply?: unknown
+  errorCode?: string
+}
+
 /** Exercise the same pending action in each of the sample's three cases. */
-export function countryActionProofs(send: SessionActionSender, prefix = '') {
+export function countryActionProofs(
+  send: SessionActionSender,
+  prefix = '',
+  expected?: ActionReplies,
+) {
   const answered =
     (success: boolean): WireContractProof =>
     async (sample) => {
       const frame = sample.frame
       const data = frame.data as WireJsonObject
+      const replies = expected ?? {
+        action: data.action as string,
+        message: data.message as string,
+        reason: data.reason as string,
+        reply: data.reply,
+        errorCode: data.errorCode as string | undefined,
+      }
       const received = vi.fn()
       let requestId: string | undefined
       const proof = sessionActionProof(
@@ -46,18 +65,18 @@ export function countryActionProofs(send: SessionActionSender, prefix = '') {
           return handle
         },
         success
-          ? { message: data.message as string, reply: data.reply }
+          ? { message: replies.message, reply: replies.reply }
           : {
-              action: data.action as string,
-              reason: data.reason as string,
-              errorCode: data.errorCode as string | undefined,
+              action: replies.action,
+              reason: replies.reason,
+              errorCode: replies.errorCode,
             },
       )
 
       await proof(sample)
       expect(requestId).toBe(frame.requestId)
       expect(received).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ action: data.action, requestId }),
+        expect.objectContaining({ action: replies.action, requestId }),
       )
     }
   return {

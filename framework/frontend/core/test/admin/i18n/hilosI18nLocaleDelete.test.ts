@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { countryActionProofs as actionProofs } from './countryActionWireContract.js'
 
 import {
   createHilosI18nLocaleDelete,
@@ -54,5 +56,27 @@ describe('locale deletion', () => {
     expect(copy.note).toContain('choose another locale for that country first')
     expect(copy.note).toContain('language or country name overrides')
     expect(copy.note).toContain('deletion never removes them')
+  })
+})
+
+it('exchanges language and country locale deletions and their replies', async () => {
+  const proofs = (countryId: number | null, localeId: number, code: string) =>
+    actionProofs(
+      (context) =>
+        createHilosI18nLocaleDelete(context).deleteLocale(
+          19,
+          countryId,
+          localeId,
+        ),
+      countryId === null ? 'language-' : 'country-',
+      {
+        action: 'hilos_i18n_locale_delete',
+        message: `Locale ${code} deleted.`,
+        reason: `Unknown locale: ${localeId}`,
+      },
+    )
+  await readWireContract('action/hilos_i18n_locale_delete.json').prove({
+    ...proofs(null, 501, 'qx'),
+    ...proofs(101, 502, 'qx-GB'),
   })
 })

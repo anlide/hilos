@@ -1,0 +1,43 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_i18n_language_add",
+        "data": {
+          "languageCode": "ar",
+          "nativeName": "العربية",
+          "rtl": true
+        },
+        "requestId": "1"
+      }
+    },
+    "saved": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_i18n_language_add",
+          "requestId": "1",
+          "message": "Language العربية (ar) added and switched off for now."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_i18n_language_add",
+          "reason": "Language 'ar' already exists.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}
