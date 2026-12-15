@@ -109,7 +109,8 @@ final class PeerPlacementTopicSession
      * @param PeerPlacementTopic $topic Local binding for the named topic
      * @param PeerNodeSession $held Exact peer owning both directions
      * @param Closure(
-     *     PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO|PeerTopicResyncDTO, string, Closure(PeerSession, int): void
+     *     PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO|PeerTopicResyncDTO, string, list<string>,
+     *     Closure(PeerSession, int): void
      * ): PeerSendAdmission $admit Admits at the actual turn, reporting the acquired position separately
      * @param Closure(Closure(): bool): void $discard Releases discarded control turns in bounded portions
      */
@@ -394,6 +395,13 @@ final class PeerPlacementTopicSession
         return $this->copy->isFreshFor($this->held) ? $this->copy->picture : null;
     }
 
+    /** @return ?HostedAgentsPicture Last picture applied on this exact session, including across a version gap */
+    public function lastAppliedHostedPicture(): ?HostedAgentsPicture
+    {
+        return !$this->closed && $this->held->session->endReason() === null && $this->copy->picture instanceof HostedAgentsPicture
+            ? $this->copy->picture : null;
+    }
+
     /** @return ?int First version of the current uninterrupted usable copy */
     public function freshSinceVersion(): ?int
     {
@@ -625,11 +633,16 @@ final class PeerPlacementTopicSession
         $this->sendReady = false;
         $this->sending = $frame;
         $this->sendingKeys = $keys;
+        // Capture the numbered prefix and the changes this turn covers before admission replaces the known picture.
+        $additionalAgentKeys = $frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof HostedAgentsPicture
+            ? array_map('strval', array_keys($this->knownAgents + $this->knownFailures + $keys))
+            : [];
         try {
             $admission = ($this->admit)(
                 $this->held,
                 $frame,
                 $json,
+                $additionalAgentKeys,
                 function (PeerSession $session, int $position) use ($frame): void {
                     if ($this->closed || $session !== $this->held->session || $this->sending !== $frame) {
                         return;
@@ -748,7 +761,7 @@ final class PeerPlacementTopicSession
             if (!$this->closed && $this->resyncReady) {
                 $this->resyncReady = false;
                 $request = new PeerTopicResyncDTO($this->topic->name);
-                $admission = ($this->admit)($this->held, $request, $request->toJson(), function (PeerSession $session): void {
+                $admission = ($this->admit)($this->held, $request, $request->toJson(), [], function (PeerSession $session): void {
                     if (!$this->closed && $session === $this->held->session && $this->copy->needsResync()) {
                         $this->resyncOutstanding = true;
                         $this->resyncReady = false;

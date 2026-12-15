@@ -12,10 +12,10 @@ use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Socket\DeliveryClass;
 
 /**
- * Placement frame a leader sends to ask a node to launch an agent of a given type.
+ * Placement request a leader sends to ask a node to launch an agent of a given type.
  *
- * The recipient runs its local start path and answers the request with its first
- * {@see PeerAgentStatusDTO}. Later statuses travel on their own.
+ * The recipient runs its local start path; the request outcome carries the initial
+ * {@see PeerAgentStatusDTO} as a nested reply. Later hosted facts use the HostedAgents topic.
  */
 final class PeerPlaceAgentDTO extends PeerDTO
 {

@@ -35,10 +35,11 @@ use Throwable;
  * framework's ({@see ClusterProbe::FLEET_SIZE}). It does nothing where the fleet is not listed in
  * the project's AGENTS or where no probe may start ({@see ClusterProbe::mayRunHere()}).
  *
- * A fresh leader's placements wait for its rebuild - every node's report, or its failover grace
- * ({@see ClusterPlacement}, HIL-1217) - so a leader inheriting a placed member adopts it instead
- * of placing a copy. The wait is the placement coordinator's, not this pass's: it waits for the
- * fact rather than for a number of heartbeats.
+ * On election, the placement coordinator ({@see ClusterPlacement}) uses local facts, fresh
+ * hosted_agents facts from exact peer sessions, and the best confirmed inherited placement view.
+ * It holds a member's address while a possible former host lacks a fresh picture or the address
+ * awaits departure grace or a local stop. Fresh hosting evidence lets it adopt an inherited live
+ * member. New placement can proceed once the possible former hosts are ruled out for that address.
  *
  * Held by the {@see DaemonManager} and driven from its master loop, by the block that runs only
  * on the leader.

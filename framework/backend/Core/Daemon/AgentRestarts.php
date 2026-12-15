@@ -125,7 +125,7 @@ final class AgentRestarts
     /**
      * Gives native placement work the guarded recovery path for an accepted command outcome.
      *
-     * @internal Used by this master's peer server for placement ticks and standalone status and report frames.
+     * @internal Used by this master's peer server for placement ticks and HostedAgents publications.
      * @param Closure(): void $operation Current native peer placement operation
      * @throws Throwable When the operation fails outside the first deadline arm of an accepted outcome
      */

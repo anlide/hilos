@@ -416,14 +416,14 @@ lists the types that carry `after`.
 | What the receiver relies on | Worker → master | Master → worker | Node → node |
 |---|---|---|---|
 | (a) A signal to an agent | an agent's signal | a signal to an agent (`DaemonAgentMessageDTO`) | ordinary `PeerSignalDTO`. Upload portions use the upload stream |
-| (b) Work or a role is over, and another may start writing the same rows | the release of what a stopped agent owned in RT, the report of its stop | an agent's start (`AgentStartDTO`) | the status of an agent of the node (`PeerAgentStatusDTO`), the report of what the node hosts (`PeerPlacementReportDTO`), RT claims and claim refusals, an order to place an agent (`PeerPlaceAgentDTO`) |
+| (b) Work or a role is over, and another may start writing the same rows | the release of what a stopped agent owned in RT, the report of its stop | an agent's start (`AgentStartDTO`) | a Place or Stop outcome (`PeerRequestOutcomeDTO` carrying `PeerAgentStatusDTO`), the node's hosted-agent picture (`hosted_agents` snapshot or change), RT claims and claim refusals, an order to place an agent (`PeerPlaceAgentDTO`) |
 | (c) An answer confirming the work is done | an agent's command reply, the outcome of a cron rule a console asked to fire, the response to a browser's handshake and what goes to the same socket behind it | - | a forwarded command reply (`PeerCommandReplyDTO`), the answer to a node's announcement of what it reads (`PeerSourceInterestAnsweredDTO`), behind the snapshots it owed |
 | (d) A decision that reads RT | an access re-decision of pages by user or connection; the master turns a session criterion into its exact accept keys | the relays of those re-decisions | `reassessUser` or `reassessConnection` orders in the `browser_connections` topic |
 | (e) The freshness the write gave back | - | the thaw of a row (`WorkerRtStalenessMessageDTO` without a moment) | - |
 | (f) A DB change whose reader also reads RT | DB sync (`WorkerDbSyncCreatedMessageDTO`, `WorkerDbSyncUpdatedMessageDTO`, `WorkerDbSyncDeletedMessageDTO`, `WorkerDbSyncClearedMessageDTO`) | DB sync (`WorkerDbSyncCreatedMessageDTO`, `WorkerDbSyncUpdatedMessageDTO`, `WorkerDbSyncDeletedMessageDTO`, `WorkerDbSyncClearedMessageDTO`) | DB sync (`PeerDbSyncDTO`) |
 | A replica holder offers rows | - | - | the holder's offer (`PeerRtReplicaOfferDTO`), after the preceding writes and snapshots on the holder's exact session have settled |
 | Only behind a waiting frame of the same agent | the report of its start or stop | its stop, the answer to its protected-mode entry, the verdict on its re-hydrate announcement | a placement verdict (`PeerRequestOutcomeDTO` carrying `PeerPlacementVerdictDTO`) |
-| Only behind a waiting placement frame | - | - | a placement query (`PeerPlacementQueryDTO`) behind pending placement orders from that sender |
+| Only behind a waiting placement frame | - | - | - |
 
 The peer receiver makes Stop and Restart wait behind pending frames for the
 same agent and behind pending placement orders from the same sender.

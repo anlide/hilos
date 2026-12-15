@@ -357,10 +357,9 @@ final class ClusterPlacement implements WorkerPlacement
     private ?PlacementSnapshot $capturedHostedRecovery = null;
 
     /**
-     * Node id of the leader this node answers to: the one that placed its hosted agents or took
-     * them over with a rebuild query; null on a leader, after a self-fence, after a lost quorum
-     * and after its leader's release. Stop reports go to it, the self-fence is armed against it,
-     * and a new leader takes over this work through a placement order or rebuild query.
+     * Leader whose placement authority this node follows for its hosted agents. Null on a leader
+     * or after that authority is fenced, released, or lost with quorum. Losing its peer session
+     * arms the self-fence.
      *
      * @var ?string
      */
@@ -3728,7 +3727,7 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Launches the accepted order, reporting a worker address as soon as one is available.
+     * Launches the accepted order and completes its peer request with the worker address as soon as one is available.
      *
      * @param string $fromNodeId Id of the leader node that requested the placement
      * @param PeerPlaceAgentDTO $frame Received place-agent frame
@@ -3737,7 +3736,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the existing executor cannot arm a stop or restart deadline
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
-     * @throws PeerTransportException When the placement status cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the placement status
      */
     public function onPlaceAgent(string $fromNodeId, PeerPlaceAgentDTO $frame, PeerRequestReply $reply): void
     {
@@ -3804,7 +3803,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws InvalidFormatException When waiting placement work cannot be addressed
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the existing executor cannot arm a stop or restart deadline
-     * @throws PeerTransportException When the placement status cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the placement status
      */
     private function startPeerPlacement(PlacementRecord $order, ?PlacementRecord $oldOrder, int $generation, int $attempt): void
     {
@@ -3994,7 +3993,7 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * @param PeerAgentStatusDTO $frame Status for the exact local order
-     * @throws PeerTransportException When the placement status cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the placement status
      */
     private function finishLocalPlaceReply(PeerAgentStatusDTO $frame): void
     {
@@ -4013,7 +4012,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param PeerRequestReply $reply Answer on the requesting session
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws PeerTransportException When the stopped status cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the stopped status
      */
     public function onStopAgent(string $fromNodeId, PeerStopAgentDTO $frame, PeerRequestReply $reply): void
     {
@@ -4107,8 +4106,8 @@ final class ClusterPlacement implements WorkerPlacement
      * Late starts of canceled work repeat the stop, and late failures cannot restore its intent.
      * Late stops cannot cancel Failed/Unplaced waiting intent. Followers ignore leader-side outcomes.
      *
-     * Stops after a host's departure preserve its live placement until failover or a returning
-     * host's report reconciles it. Graceful shutdown reports the workers' stops after node_leaving;
+     * Stops after a host's departure preserve its live placement until failover or fresh
+     * HostedAgents facts from a returning host reconcile it. Graceful shutdown reports the workers' stops after node_leaving;
      * those stops end the hosted instances, not the work that must survive the node's restart.
      *
      * A failed status is recorded with its error and the node's refusals, kept as the agent's last
@@ -4116,14 +4115,14 @@ final class ClusterPlacement implements WorkerPlacement
      * drops the last refusal, and so does a stopped one with the record.
      *
      * A status from a node the record no longer names moves nothing: the record was re-placed
-     * while this frame was in flight, so writing it by sender would point the agent back at the
+     * while the status was in flight, so writing it by sender would point the agent back at the
      * node it left while the new copy runs unnamed. A late `started` earns the same stop
      * hosted_agents records another copy; a late `stopped` or `failed` is dropped in
-     * silence. A stop sent back at a stopped status would loop legacy peers. A failed status
+     * silence. A stopped status already confirms its result and needs no stop retry. A failed status
      * already says that its start left no running instance.
      *
-     * @param string $fromNodeId Id of the node that reported the status
-     * @param PeerAgentStatusDTO $frame Received agent-status frame
+     * @param string $fromNodeId Node whose placement result is being applied
+     * @param PeerAgentStatusDTO $frame Placement status to apply
      * @param ?PlacementVerdictSink $immediateVerdict Negative answer for this call only
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
@@ -4137,8 +4136,8 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param string $fromNodeId Id of the node that reported the status
-     * @param PeerAgentStatusDTO $frame Exact status from that host
+     * @param string $fromNodeId Node whose placement result is being applied
+     * @param PeerAgentStatusDTO $frame Exact placement status to apply
      * @param ?PlacementVerdictSink $immediateVerdict Negative answer for this call only
      * @param ?PlacementSelection $continuation Issuing attempt for a synchronous admission
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
@@ -4338,7 +4337,7 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param PeerAgentStatusDTO $frame Reported Failed status
+     * @param PeerAgentStatusDTO $frame Failed placement status
      * @return PlacementRefusalSnapshot Diagnosis used by the registry and retry
      */
     private function placementStatusFailure(PeerAgentStatusDTO $frame): PlacementRefusalSnapshot
@@ -4349,7 +4348,7 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * @param string $agentId Address whose current order may have superseded the reported one
-     * @param string $fromNodeId Host reporting the previous order
+     * @param string $fromNodeId Host that supplied the previous order's status
      * @param PeerAgentStatusDTO $frame Exact fact about that order
      */
     private function observeRollbackStatus(string $agentId, string $fromNodeId, PeerAgentStatusDTO $frame): void
@@ -4382,8 +4381,8 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param PeerAgentStatusDTO $frame Report for a placement with a rollback basis
-     * @return bool Whether the report settles a placement rather than a particular Stop
+     * @param PeerAgentStatusDTO $frame Status for a placement with a rollback basis
+     * @return bool Whether the status settles a placement rather than a particular Stop
      */
     private function isRollbackTerminal(PeerAgentStatusDTO $frame): bool
     {
@@ -4413,7 +4412,7 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param PlacementRecord $record Exact reservation on the reporting host
+     * @param PlacementRecord $record Exact reservation on the host
      * @param PeerAgentStatusDTO $frame Separate Started fact for that reservation
      * @return bool Whether the host can update its worker proof in this session
      */
@@ -4748,8 +4747,8 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param string $nodeId Node reporting a start or refusal
-     * @param PeerAgentStatusDTO $frame Reported event
+     * @param string $nodeId Node that supplied the start or refusal
+     * @param PeerAgentStatusDTO $frame Placement status being checked
      * @param ?PlacementRecord $current Current record for the agent
      * @return bool Whether this result can be applied to the current registry
      */
@@ -5657,14 +5656,14 @@ final class ClusterPlacement implements WorkerPlacement
      *
      * Leader side — for every placed agent the offline node hosted, arms a failover deadline
      * one grace period out, absorbing a brief flap before {@see tick()} re-places it. Node
-     * side — if this node does not lead and the offline node is the leader it answers to (the
-     * one that placed its work or took it over with a rebuild query), arms the self-fence
-     * deadline so those agents stop before the leader could start copies elsewhere.
+     * side — if this node does not lead and the offline node is its current placing leader,
+     * arms the self-fence deadline so those agents stop before another leader could start copies
+     * elsewhere.
      * Both are idempotent: a deadline already armed is left as it stands.
      *
-     * Every node remembers when the node went away, so that winning a term later it knows whose
-     * failover grace its rebuild has to wait out; a leader whose rebuild waits for this node's
-     * report waits out that grace instead, from now (HIL-1217).
+     * Every node remembers when a peer went away, so a later leader waits out the former host's
+     * failover grace before replacing its agents. A leader waiting on this node's departure
+     * starts that wait from now (HIL-1217).
      *
      * @param string $nodeId Node id the transport just marked offline
      * @param float $now Local monotonic observation in seconds
@@ -9980,7 +9979,7 @@ final class ClusterPlacement implements WorkerPlacement
      *
      * A placement diagnosis goes to the waiting askers. An incoming request also owns
      * the synchronous send of its order. A transport exception reaches that request's
-     * handler unless a reentrant placement report already prepared its verdict.
+     * handler unless a reentrant reply already prepared its verdict.
      * Deferred demand follows the registry when a placing record settles or a fresh
      * addressed hosted evidence allows the selected request to proceed.
      *
@@ -10400,7 +10399,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param PlacementSelection $selection Basis captured before the tombstone or any reply port
      * @param PlacementCancellation $group Original waiters whose canceled intent is already settled
      * @param PeerPlacementVerdictDTO $verdict Committed cancellation
-     * @throws PeerTransportException When the verdict cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the verdict
      */
     private function answerCanceledPlacementAskers(
         PlacementSelection $selection, PlacementCancellation $group, PeerPlacementVerdictDTO $verdict,
@@ -10514,7 +10513,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?int $binding Current binding settling an exact order from a retired pass
      * @param ?PlacementSelection $diagnosis Exact negative fact still owed to each live waiter
      * @param ?PlacementSelection $admission Exact positive fact after a status was accepted
-     * @throws PeerTransportException When the verdict cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the verdict
      */
     private function answerPlacementAskers(
         string $agentId,

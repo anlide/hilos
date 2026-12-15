@@ -4088,7 +4088,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the existing executor cannot arm an abandoned start stop deadline
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
-     * @throws PeerTransportException When the placement status cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the placement status
      */
     private function onPlaceAgentReceived(PeerNodeSession $held, PeerPlaceAgentDTO $frame, PeerRequestReply $reply): void
     {
@@ -4107,7 +4107,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerRequestReply $reply Answer on the requesting session
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws PeerTransportException When the stopped status cannot be carried as a control reply
+     * @throws PeerTransportException When the request outcome cannot carry the stopped status
      */
     private function onStopAgentReceived(PeerNodeSession $held, PeerStopAgentDTO $frame, PeerRequestReply $reply): void
     {
@@ -5732,6 +5732,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerNodeSession $held Exact recipient
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO|PeerTopicResyncDTO $frame Opted-in control frame
      * @param string $json Original encoding
+     * @param list<string> $additionalAgentKeys Agent addresses covered by this recipient's full snapshot
      * @param Closure(PeerSession, int): void $positionAssigned Receives the actual session position
      * @return PeerSendAdmission Disposition of the numbered frame
      * @throws RandomException When the publication or its writer cleanup cannot obtain entropy
@@ -5740,12 +5741,13 @@ final class PeerServer extends AbstractTlsServer implements
         PeerNodeSession $held,
         PeerTopicSnapshotDTO|PeerTopicChangeDTO|PeerTopicResyncDTO $frame,
         string $json,
+        array $additionalAgentKeys,
         Closure $positionAssigned,
     ): PeerSendAdmission {
         if (!$this->isCurrentPeerSession($held)) {
             return PeerSendAdmission::Refused;
         }
-        $turn = PeerPackedFrame::pack($this, $held, $frame, $json, null);
+        $turn = PeerPackedFrame::pack($this, $held, $frame, $json, null, additionalAgentKeys: $additionalAgentKeys);
         if ($turn === null || $held->writer()?->hasPlacementTopicWriteSpace() === false
             || !$held->session->canRetainPayload(strlen($turn->json))) {
             return PeerSendAdmission::Refused;
@@ -9995,11 +9997,12 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Delivers a placement frame to every handshaked peer, master or slave alike.
+     * Delivers a peer frame to every handshaked peer, master or slave alike.
      *
-     * Backs the leader-change rebuild query, which every node must answer.
+     * The peer server uses this for DB sync without a collection key, RT snapshot queries
+     * without a candidate copy, and client-signal fan-out.
      *
-     * @param PeerDTO $frame Placement frame to broadcast
+     * @param PeerDTO $frame Peer frame to broadcast
      * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToNodes(PeerDTO $frame): void
@@ -10010,10 +10013,9 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Delivers a frame about one collection only to the peers that said they read it.
      *
-     * The addressed form of {@see broadcastToNodes()}, and the reason the two are separate rather
-     * than one method with an optional key: membership decides who gets a placement frame, while
-     * interest decides who gets a replica, and a frame sent by the wrong question either wakes a
-     * node that has no use for it or never reaches one that does.
+     * Collection replicas use reader interest; placement and client fan-out use every handshaked
+     * peer. Keeping those recipient rules explicit avoids waking an irrelevant node or omitting
+     * a reader.
      *
      * A node absent from the map reads nothing of this kind and is skipped, which is the same
      * answer the map gives for a node that has not spoken yet. That silence is not a gap: a node

@@ -33,6 +33,8 @@ final class PeerAfterHold
     private array $blockedGroups = [];
     /** @var array<string, SignalHoldIndex> Admission order of each group */
     private array $groups = [];
+    /** @var array<string, int> Held publications naming each hosted agent key among their charged groups */
+    private array $hostedAgentReferences = [];
     private readonly SignalHoldIndex $admissions;
     private readonly SignalHoldIndex $heads;
     private int $lastAdmission = 0;
@@ -124,6 +126,9 @@ final class PeerAfterHold
                 ++$blocked;
             }
             $group->add($id);
+            if (isset($frame->hostedAgentGroups[$key])) {
+                $this->hostedAgentReferences[$key] = ($this->hostedAgentReferences[$key] ?? 0) + 1;
+            }
         }
         $this->blockedGroups[$id] = $blocked;
         if ($blocked === 0 && (!$waiting || $woken)) {
@@ -158,6 +163,12 @@ final class PeerAfterHold
     public function holdsGroup(string $key): bool
     {
         return isset($this->groups[$key]);
+    }
+
+    /** @return array<string, true> Agent keys named by publications awaiting dispatch */
+    public function heldHostedAgentGroups(): array
+    {
+        return $this->closed ? [] : array_fill_keys(array_keys($this->hostedAgentReferences), true);
     }
 
     /** Revoke dispatch immediately and surrender the physical entries to the master's cleanup budget. */
@@ -311,6 +322,9 @@ final class PeerAfterHold
         $this->groupReferences -= count($frame->groups);
         foreach ($frame->groups as $key => $_) {
             $this->groupKeyBytes -= strlen((string) $key);
+            if (isset($frame->hostedAgentGroups[$key]) && --$this->hostedAgentReferences[$key] === 0) {
+                unset($this->hostedAgentReferences[$key]);
+            }
             $group = $this->groups[$key];
             $head = $group->successor(null);
             $group->remove($id);

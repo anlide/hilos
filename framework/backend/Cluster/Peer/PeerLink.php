@@ -1760,13 +1760,23 @@ final class PeerLink extends AbstractClient
         }
 
         $groups = self::incomingOrderGroups($frame, $topic, $held->nodeId);
-        $hosted = $frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof HostedAgentsPicture
-            ? $held->placementTopic(PeerTopicName::HostedAgents) : null;
-        $previousHosted = $hosted?->freshPicture();
-        if ($previousHosted instanceof HostedAgentsPicture) {
-            // A full version can withdraw addresses that appear only in the preceding picture.
-            foreach (array_keys($previousHosted->entriesByOrderKey() + $previousHosted->failuresByAddress()) as $key) {
-                $groups[PeerOrderGroup::Agent->value . ':' . $key] = true;
+        $hostedPublication = $topic === PeerTopicName::HostedAgents
+            && ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO);
+        $hostedAgentGroups = $hostedPublication
+            ? array_filter(
+                $groups,
+                static fn (string $key): bool => str_starts_with($key, PeerOrderGroup::Agent->value . ':'),
+                ARRAY_FILTER_USE_KEY,
+            ) : [];
+        $hosted = null;
+        if ($hostedPublication && $frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof HostedAgentsPicture) {
+            $hosted = $held->placementTopic(PeerTopicName::HostedAgents);
+            $groups += $held->heldHostedAgentGroups();
+            $previousHosted = $hosted?->lastAppliedHostedPicture();
+            if ($previousHosted !== null) {
+                foreach (array_keys($previousHosted->entriesByOrderKey() + $previousHosted->failuresByAddress()) as $key) {
+                    $groups[PeerOrderGroup::Agent->value . ':' . $key] = true;
+                }
             }
         }
         if ($after === null && $groups === [] && $request === null
@@ -1817,6 +1827,7 @@ final class PeerLink extends AbstractClient
                 ? static fn (): bool => $server->placementReleaseTerm($held, $frame) !== null
                 : null,
             awaitCapacity: $awaitCapacity,
+            hostedAgentGroups: $hostedAgentGroups,
         ), $accepted);
     }
 
@@ -1843,13 +1854,14 @@ final class PeerLink extends AbstractClient
      * Unconfirmed control can share the agent group with numbered control.
      *
      * @param PeerDTO $frame Frame packed for this writer
+     * @param list<string> $additionalAgentKeys Recipient-local agent addresses covered by the frame
      * @return array<string, true> The outbound keys that can contend across the two writer queues
      */
-    public static function outgoingAgentGroups(PeerDTO $frame): array
+    public static function outgoingAgentGroups(PeerDTO $frame, array $additionalAgentKeys = []): array
     {
         $groups = [];
         if (in_array(PeerOrderGroup::Agent, $frame->frameDelivery()->orderGroups, true)) {
-            self::addAgentOrderGroups($groups, $frame);
+            self::addAgentOrderGroups($groups, $frame, $additionalAgentKeys);
         }
         return $groups;
     }
@@ -1857,10 +1869,11 @@ final class PeerLink extends AbstractClient
     /**
      * @param array<string, true> $groups Group keys being collected for this frame
      * @param PeerDTO $frame Frame naming one or more agents
+     * @param list<string> $additionalAgentKeys Recipient-local agent addresses covered by the frame
      */
-    private static function addAgentOrderGroups(array &$groups, PeerDTO $frame): void
+    private static function addAgentOrderGroups(array &$groups, PeerDTO $frame, array $additionalAgentKeys = []): void
     {
-        foreach (self::agentIdsOf($frame) as $agentId) {
+        foreach (array_merge(self::agentIdsOf($frame), $additionalAgentKeys) as $agentId) {
             $groups[PeerOrderGroup::Agent->value . ':' . $agentId] = true;
         }
     }

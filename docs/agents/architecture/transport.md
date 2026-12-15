@@ -1009,11 +1009,9 @@ stop ID and placement ID even if a rejoin has already numbered a retry. A
 refused per-node instance without a placement ID also belongs to the recipient
 process that published its claim. A new process's decision has its own Stop ID.
 Negative outcomes apply to their own position. The request owner records the
-accepted answer before queuing the application callback. A Report or Started
-from the same session and leave epoch can renew a refused Stop if the incoming
-position follows that answer. A held report retains its original position.
-A correlated closing report can also renew a direct replay when it still
-names the exact instance.
+accepted answer before queuing the application callback. Placement Stop
+progress follows the rules in the
+[Addressed Placement And Stop](#addressed-placement-and-stop) section.
 
 A Stop offer reserves one basis and consumes it on acceptance. An offer that
 never took a position leaves its live basis for the next eligible turn. An
@@ -1024,9 +1022,11 @@ picture, a temporarily unavailable refusal remains a candidate for the next
 offer. Numbering still needs the live verdict and the accepted picture in the
 exact session and leave epoch. A cleanup Stop whose exact request expired can
 issue again while its original basis still describes the stray copy. An open
-request stays with its position across a writer change, including when
-placement first queries an established session. A new session or leave epoch
-can supply its own authority for a returning attempt.
+request keeps its original position across a writer change within the same
+session. A later usable `hosted_agents` fact about the same copy can wake a
+cleanup Stop that never took a position, as described in
+[Addressed Placement And Stop](#addressed-placement-and-stop). A new session or
+leave epoch can supply its own authority for a returning attempt.
 
 A master that relays a held signal to its new placement opens a request to
 that node and returns its outcome to the original session, preserving the
@@ -1750,10 +1750,16 @@ with `afterWrites` and the `agent` order group.
   `{agentType, agentIndex, placementId}`.
 - A full picture replaces entries and failures together. Both full pictures
   and deltas follow the relevant RT writes. A full picture waits for the
-  older local stops and their writes to finish. Its address order includes
-  current entries and failures as well as addresses dropped since the
-  recipient's previous copy. A later signal or order for such an address
-  waits behind the removal or the snapshot that covers it.
+  older local stops and their writes to finish. On send, its `agent` order
+  keys cover the snapshot's entries and failures, the entries and failures
+  in the picture already numbered for that recipient, and the address
+  changes covered by this publication. At admission, the receiver combines
+  the snapshot's own addresses, the last applied copy's entries and failures,
+  and the addresses named by `hosted_agents` publications already admitted
+  and still held in that exact session. The snapshot waits for its own `after`
+  mark and its turn in those groups. A later signal, order, or nested
+  placement verdict sharing an `agent` key waits behind the removal or the
+  snapshot that covers it. Independent addresses can progress.
 - The master holds failures across session changes and without subscribers.
   It clears each failure once a fresh authoritative `placement_view` (the
   published original on the leader) records `Failed` for the same host,

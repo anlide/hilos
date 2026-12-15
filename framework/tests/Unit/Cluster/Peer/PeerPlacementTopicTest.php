@@ -16,6 +16,7 @@ use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
+use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
@@ -37,6 +38,8 @@ use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Topic\FreezeWindowInput;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
 use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsCover;
@@ -306,6 +309,177 @@ final class PeerPlacementTopicTest extends TestCase
         if ($behindRt) {
             self::assertSame([1, 1], array_column($numbered, PeerSessionWire::FIELD_AFTER));
         }
+    }
+
+    /** A numbered full picture orders the addresses it removes until the writer puts the picture on the wire. */
+    public function testUnconfirmedSignalsFollowTheNumberedHostedSnapshotThatDropsTheirAddresses(): void
+    {
+        $pipe = $this->connect();
+        $entry = new PeerPlacedAgentEntry('render', '9');
+        $failure = new HostedAgentFailure(
+            new HostedAgentFailureKey('render', '10', new PlacementId('b', 1, 1)), 'worker unavailable', 1, false,
+        );
+        $this->register('a', self::HOSTED, new HostedAgentsPicture([$entry], null, [$failure]));
+        $this->hosted('b');
+        $this->start('a', 'b', self::HOSTED);
+        $this->awaitHostedSnapshot('b', 'a');
+        $held = $this->session('a', 'b');
+        $last = $held->session->admittedThrough();
+        self::assertTrue($held->session->hasReceipt($last));
+        $old = $this->fresh('b', $this->session('b', 'a'), self::HOSTED);
+        self::assertEquals([$entry], $old->agents);
+        self::assertEquals([$failure], $old->failures());
+
+        $writer = $held->writer();
+        $offset = count($pipe->deliveredFrames('a'));
+        $bytes = $pipe->movedBytes();
+        new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($writer, 0);
+        $snapshot = new PeerTopicSnapshotDTO(self::HOSTED, 2, new HostedAgentsPicture([], null));
+        $this->network->within('a', static fn () => $held->placementTopic(self::HOSTED)->offer($snapshot, $snapshot->toJson(), []));
+        self::assertSame($last + 1, $held->session->admittedThrough());
+
+        $server = $this->network->server('a');
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('after-hosted-snapshot'), new SignalData(), [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value],
+        );
+        $this->network->within('a', static function () use ($server, $signal): void {
+            foreach (['9', '10', 'independent'] as $index) {
+                self::assertTrue($server->sendSignalToNode('b', 'render', $index, $signal));
+            }
+        });
+        self::assertSame($bytes, $pipe->movedBytes());
+        $this->network->within('a', $writer->write(...));
+        $this->network->run();
+
+        $frames = array_map(
+            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            array_slice($pipe->deliveredFrames('a'), $offset),
+        );
+        self::assertSame(
+            [PeerSignalDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerSignalDTO::MESSAGE_TYPE, PeerSignalDTO::MESSAGE_TYPE],
+            array_column($frames, PeerDTO::TYPE),
+        );
+        self::assertSame($last + 1, $frames[1][PeerSessionWire::FIELD_SEQUENCE]);
+        $sent = PeerTopicSnapshotDTO::fromArray($frames[1]);
+        self::assertSame(self::HOSTED, $sent->topic);
+        self::assertSame(2, $sent->version);
+        self::assertSame([], $sent->picture->agents);
+        self::assertSame([], $sent->picture->failures());
+        foreach ([0 => 'independent', 2 => '9', 3 => '10'] as $offset => $index) {
+            self::assertArrayNotHasKey(PeerSessionWire::FIELD_SEQUENCE, $frames[$offset]);
+            $sentSignal = PeerSignalDTO::fromArray($frames[$offset]);
+            self::assertSame('render', $sentSignal->agentType);
+            self::assertSame($index, $sentSignal->agentIndex);
+            self::assertSame($signal->toArray(), $sentSignal->signal->toArray());
+        }
+    }
+
+    /**
+     * @param bool $deltas Publish the first addresses as deltas instead of a full picture
+     */
+    #[TestWith([false], 'held snapshot')]
+    #[TestWith([true], 'held address deltas')]
+    public function testTheNextHostedSnapshotOrdersVerdictsForHeldAddresses(bool $deltas): void
+    {
+        $pipe = $this->connect();
+        $this->hosted('a');
+        $this->hosted('b');
+        $this->start('a', 'b', self::HOSTED);
+        $this->awaitHostedSnapshot('b', 'a');
+        $source = $this->session('b', 'a');
+        $stream = $this->session('a', 'b')->rtSyncStream();
+        $settle = $this->holdHostedOrderWrites();
+        $entry = new PeerPlacedAgentEntry('render', 'active');
+        $failure = new HostedAgentFailure(new HostedAgentFailureKey('render', 'failed', new PlacementId('a', 1, 1)), 'No worker', 1, false);
+        $first = new HostedAgentsPicture([$entry], null, [$failure]);
+        $empty = new HostedAgentsPicture([], null);
+        $version = PeerTopicSnapshotDTO::FIRST_VERSION;
+        $this->sendHostedOrderWrite($stream, 'first');
+        if ($deltas) {
+            $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::HOSTED, ++$version, new HostedAgentsChange($entry)));
+            $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::HOSTED, ++$version, new HostedAgentsChange($failure)));
+        } else {
+            $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, ++$version, $first));
+        }
+        $this->sendHostedOrderWrite($stream, 'second');
+        $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, ++$version, $empty));
+
+        $observed = [];
+        $onOutcome = function (PeerRequestOutcome $outcome) use ($source, &$observed): void {
+            self::assertSame(DeliveryOutcome::Done, $outcome->outcome);
+            self::assertInstanceOf(PeerPlacementVerdictDTO::class, $outcome->reply);
+            $observed[$outcome->reply->agentIndex][] = $this->fresh('b', $source, self::HOSTED);
+        };
+        foreach ([$entry->agentIndex, $failure->key->agentIndex, 'independent'] as $index) {
+            $this->sendHostedVerdict($source, $index, $onOutcome);
+        }
+        $this->flushHostedOrderControls();
+        $snapshots = array_filter(
+            $this->framesOf($pipe, 'a', PeerTopicSnapshotDTO::MESSAGE_TYPE),
+            static fn (array $header): bool => $header[PeerTopicSnapshotDTO::FIELD_TOPIC] === self::HOSTED->value,
+        );
+        self::assertSame($deltas ? [0, 2] : [0, 1, 2], array_column($snapshots, PeerSessionWire::FIELD_AFTER));
+        if ($deltas) {
+            self::assertSame([1, 1], array_column($this->framesOf($pipe, 'a', PeerTopicChangeDTO::MESSAGE_TYPE), PeerSessionWire::FIELD_AFTER));
+        }
+        foreach ($this->framesOf($pipe, 'a', PeerRequestOutcomeDTO::MESSAGE_TYPE) as $outcome) {
+            self::assertArrayNotHasKey(PeerSessionWire::FIELD_AFTER, $outcome);
+        }
+        self::assertEquals(['independent' => [$empty]], $observed);
+
+        $settle('first');
+        self::assertEquals($first, $this->fresh('b', $source, self::HOSTED));
+        self::assertEquals(['independent' => [$empty]], $observed, 'Both removed addresses still wait for the second snapshot');
+
+        $settle('second');
+        self::assertSame($version, $source->placementTopic(self::HOSTED)->copyVersion());
+        self::assertEquals(['independent' => [$empty], 'active' => [$empty], 'failed' => [$empty]], $observed);
+
+        $this->sendHostedOrderWrite($stream, 'third');
+        $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, ++$version, $empty));
+        $this->sendHostedVerdict($source, $entry->agentIndex, $onOutcome);
+        $this->flushHostedOrderControls();
+        self::assertSame($version - 1, $source->placementTopic(self::HOSTED)->copyVersion());
+        self::assertEquals([$empty, $empty], $observed[$entry->agentIndex], 'Released publications no longer cover the address');
+        $settle('third');
+        self::assertSame($version, $source->placementTopic(self::HOSTED)->copyVersion());
+    }
+
+    /** A repair covers the last applied addresses while its copy is stale. */
+    public function testTheRepairOrdersAVerdictForAnAddressInTheStaleHostedCopy(): void
+    {
+        $this->connect();
+        $entry = new PeerPlacedAgentEntry('render', 'active');
+        $this->hosted('a', [$entry]);
+        $this->hosted('b');
+        $this->start('a', 'b', self::HOSTED);
+        $this->awaitHostedSnapshot('b', 'a');
+        $source = $this->session('b', 'a');
+        $version = PeerTopicSnapshotDTO::FIRST_VERSION + 2;
+        $change = new HostedAgentsChange(new PeerPlacedAgentEntry('render', 'later'));
+        $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::HOSTED, $version, $change));
+        $this->network->run();
+        self::assertNull($this->fresh('b', $source, self::HOSTED));
+        self::assertSame(PeerTopicSnapshotDTO::FIRST_VERSION, $source->placementTopic(self::HOSTED)->copyVersion());
+
+        $settle = $this->holdHostedOrderWrites();
+        $this->sendHostedOrderWrite($this->session('a', 'b')->rtSyncStream(), 'repair');
+        $empty = new HostedAgentsPicture([], null);
+        $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, $version, $empty));
+        $observed = [];
+        $this->sendHostedVerdict($source, $entry->agentIndex, function (PeerRequestOutcome $outcome) use ($source, &$observed): void {
+            self::assertSame(DeliveryOutcome::Done, $outcome->outcome);
+            self::assertInstanceOf(PeerPlacementVerdictDTO::class, $outcome->reply);
+            $observed[] = $this->fresh('b', $source, self::HOSTED);
+        });
+        $this->flushHostedOrderControls();
+        self::assertNull($this->fresh('b', $source, self::HOSTED));
+        self::assertSame([], $observed);
+
+        $settle('repair');
+        self::assertSame($version, $source->placementTopic(self::HOSTED)->copyVersion());
+        self::assertEquals([$empty], $observed);
     }
 
     #[TestWith([true], 'an already offered fact orders the commands')]
@@ -1911,6 +2085,59 @@ final class PeerPlacementTopicTest extends TestCase
             $this->network->run();
         }
         self::fail("{$receiver} did not receive hosted picture {$version} from {$publisher}");
+    }
+
+    /** @return Closure(string): void Settles a delivered write and runs the receiver's ready work */
+    private function holdHostedOrderWrites(): Closure
+    {
+        $settlements = [];
+        $sink = $this->createStub(RtSyncSink::class);
+        $sink->method('captureRtSyncReceipt')->willReturnCallback(static fn (string $node) =>
+            new RtReplicaOriginMap()->captureConfirmation($node, new RtNodeSourceMap()));
+        $sink->method('applyRemoteRtSync')->willReturnCallback(
+            static function (string $node, string $type, SignalDTO $signal) use (&$settlements): void {
+                $settlements[$signal->data->stateId] = static fn () => RtSyncStreamSettle::settle($signal->data, true);
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerRtSyncSink($sink));
+        return function (string $row) use (&$settlements): void {
+            self::assertArrayHasKey($row, $settlements);
+            $this->network->within('b', $settlements[$row]);
+            $this->tick('b');
+            $this->network->run();
+            $this->flushHostedOrderControls();
+        };
+    }
+
+    /**
+     * @param RtSyncStreamChannel $stream Sending direction of the hosted publisher
+     * @param string $row Identifies the write whose settlement the scenario controls
+     */
+    private function sendHostedOrderWrite(RtSyncStreamChannel $stream, string $row): void
+    {
+        $this->network->within('a', static fn () => $stream->send(new RtSyncCreatedSignalData('orders', $row, []), 'a'));
+    }
+
+    /**
+     * @param PeerNodeSession $source Hosted publisher's exact session at the reader
+     * @param string $index Address answered by the nested verdict
+     * @param Closure(PeerRequestOutcome): void $onOutcome Callback of the waiting request
+     */
+    private function sendHostedVerdict(PeerNodeSession $source, string $index, Closure $onOutcome): void
+    {
+        $requests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($this->network->server('b'));
+        $pending = $requests->open($source, $onOutcome);
+        $verdict = PeerPlacementVerdictDTO::notPlaced('render', $index, PlacementState::Unplaced, 'No host')->withAuthorityTerm(1);
+        $this->sendFrame('a', 'b', new PeerRequestOutcomeDTO($pending->id, DeliveryOutcome::Done, reply: $verdict));
+    }
+
+    /** Reads the offered writes and control frames and delivers any ready outcomes. */
+    private function flushHostedOrderControls(): void
+    {
+        $this->tick('a');
+        $this->network->run();
+        $this->tick('b');
+        $this->network->run();
     }
 
     /** @param string $node Node owning the loop */

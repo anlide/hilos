@@ -52,12 +52,14 @@ final readonly class PeerPackedFrame
      * @param string|PeerPreparedPayload $json Serialized payload or shared fragments of a numbered publication
      * @param ?PeerPendingRequest $request Request waiting for its session position
      * @param bool $freezeTransport Whether writer and retirement work shares the freeze budget
+     * @param list<string> $additionalAgentKeys Recipient-local agent addresses covered by the frame
      * @return ?self Frame with its original RT mark, or null after a packing refusal
      * @throws RandomException When preparing the numbered frame cannot obtain entropy
      */
     public static function pack(
         PeerServer $server, ?PeerNodeSession $destination, PeerDTO $frame, string|PeerPreparedPayload $json, ?PeerPendingRequest $request,
         bool $freezeTransport = false,
+        array $additionalAgentKeys = [],
     ): ?self {
         if ($json === PeerDTO::JSON_ENCODING_FAILURE) {
             Logger::warning("Peer send refused: JSON encoding failed for {$frame->getType()}");
@@ -87,7 +89,7 @@ final readonly class PeerPackedFrame
             return null;
         }
         return new self(
-            $json, $lane, $slot, $request, PeerLink::outgoingAgentGroups($frame), $freezeTransport,
+            $json, $lane, $slot, $request, PeerLink::outgoingAgentGroups($frame, $additionalAgentKeys), $freezeTransport,
         );
     }
 

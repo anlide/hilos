@@ -9,14 +9,13 @@ use Closure;
 /**
  * Leader-side soft-state map of hosted, waiting and explicitly canceled agents, keyed by id.
  *
- * Only an elected leader writes this view; it is coordination state, never persisted,
- * and is rebuilt on a leadership change from real hosted reports and one complete retained
- * snapshot, after the rebuild/self-fence barrier. Keyed by agent
- * id so a placement is upserted and forgotten by the one key the agent manager uses.
- * Stopped tombstones count as tracked intent, so automatic declaration passes leave them alone;
- * they hold no capacity and are excluded from working placement inspection. Waiting records are
- * the source for a local, derived retry schedule, recreated by the new leader. Inheritance
- * is limited to the latest complete copy available from surviving nodes, not a durable log.
+ * Only an elected leader writes this in-memory coordination state. On election it rebuilds the
+ * view from local facts, fresh hosted_agents facts from exact peer sessions, and the best confirmed
+ * complete placement_view available. The inherited view supplies history and intent. Fresh hosting
+ * facts establish live worker state. Records use the agent manager's id for updates and removal.
+ * Stopped tombstones count as tracked intent, so automatic declaration passes leave them alone.
+ * They hold no capacity and are excluded from working placement inspection. Waiting records supply
+ * the local retry schedule that the new leader recreates.
  */
 final class PlacementRegistry
 {
@@ -141,7 +140,8 @@ final class PlacementRegistry
     }
 
     /**
-     * Discards the whole view; used before a leader rebuilds it from node reports.
+     * Discards the whole view. On election the leader rebuilds it from fresh hosting facts
+     * and confirmed placement history.
      */
     public function clear(): void
     {

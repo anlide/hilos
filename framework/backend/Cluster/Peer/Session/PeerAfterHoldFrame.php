@@ -18,6 +18,7 @@ final readonly class PeerAfterHoldFrame
      * @param ?PeerRequestReply $reply Original session reply, if the frame is a request
      * @param ?Closure(): bool $isPlacementRelease Whether this membership frame can pass the placement group when first on its topic
      * @param ?Closure(Closure(): void): bool $awaitCapacity Parks an eligible frame until its dispatch capacity is available
+     * @param array<string, true> $hostedAgentGroups Agent keys named by a direct hosted publication, a subset of its admission groups
      */
     public function __construct(
         public int $bytes,
@@ -27,6 +28,7 @@ final readonly class PeerAfterHoldFrame
         public ?PeerRequestReply $reply = null,
         public ?Closure $isPlacementRelease = null,
         public ?Closure $awaitCapacity = null,
+        public array $hostedAgentGroups = [],
     ) {
     }
 }

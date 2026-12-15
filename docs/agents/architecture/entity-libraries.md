@@ -640,7 +640,7 @@ invisible until a second node exists. Three are now closed; the third is not.
    owner-to-holder announcement worked from the leader and silently did not from
    anywhere else. Of the two ways out the page named — followers learn
    placements, or the frame is relayed through the leader — the first was taken.
-   The leader publishes its whole placement view (`peer_placement_view`) whenever
+   The leader publishes its whole placement view (`placement_view`) whenever
    it changes and to every node that links, and the lookup answers from the registry
    it owns or, off the leader, from that published copy. A node that has not been
    handed one yet knows of no placement — which HIL-670 then made a distinct answer

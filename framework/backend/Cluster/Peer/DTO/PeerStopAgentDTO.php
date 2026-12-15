@@ -16,8 +16,8 @@ use Hilos\Socket\DeliveryClass;
  * Placement frame a leader sends to ask a node to stop a placed agent.
  *
  * The mirror of {@see PeerPlaceAgentDTO}: the recipient runs its local stop path and
- * answers with a {@see PeerAgentStatusDTO} in the stopped state. A move or rebalance is
- * a stop followed by a place; the rebalance policy itself is HIL-182 / HIL-183.
+ * returns a {@see PeerAgentStatusDTO} in the request outcome's nested reply. A move or
+ * rebalance is a stop followed by a place; the rebalance policy itself is HIL-182 / HIL-183.
  */
 final class PeerStopAgentDTO extends PeerDTO
 {
@@ -52,7 +52,7 @@ final class PeerStopAgentDTO extends PeerDTO
     ) {
     }
 
-    /** @return PeerAgentStatusDTO Receipt carrying the exact command's coordinates */
+    /** @return PeerAgentStatusDTO Stopped status carrying the exact command's coordinates */
     public function stoppedStatus(): PeerAgentStatusDTO
     {
         return PeerAgentStatusDTO::stopped($this->agentType, $this->agentIndex, $this->placementId, $this->authorityTerm, $this->stopId);

@@ -15,13 +15,12 @@ use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Socket\DeliveryClass;
 
 /**
- * Placement frame a node sends back to the leader reporting the outcome of a placement.
+ * Placement status returned inside a numbered request outcome.
  *
- * The reply to {@see PeerPlaceAgentDTO} / {@see PeerStopAgentDTO}: {@see PlacementState::Started}
- * carries the worker id the agent landed on, {@see PlacementState::Failed} carries the
- * reason, and {@see PlacementState::Stopped} confirms a revoke. The leader folds it into
- * its placement view. The provisional {@see PlacementState::Placing} is leader-local and
- * never travels the wire.
+ * A Place or Stop outcome carries this DTO as the nested reply in {@see PeerRequestOutcomeDTO}.
+ * With a placement ID, the reply accepts only Started, Failed, or Stopped. Started carries the
+ * worker ID, Failed carries the reason, and Stopped confirms a revoke. The leader applies the
+ * status to the exact order. Managed hosted_agents entries can carry placing while a start is pending.
  *
  * A failure also carries the gate's refusals (HIL-447) when it was the node's own end of the
  * placement gate that refused — one refusal, for this node — and an empty list for any other
@@ -30,7 +29,7 @@ use Hilos\Socket\DeliveryClass;
  */
 final class PeerAgentStatusDTO extends PeerDTO
 {
-    /** @var string Wire message type for the agent-status frame */
+    /** @var string Wire type for the nested agent-status payload */
     public const string MESSAGE_TYPE = 'peer_agent_status';
 
     /** @var string Payload key: agent type */
@@ -174,7 +173,7 @@ final class PeerAgentStatusDTO extends PeerDTO
     /**
      * The status answers a placement order inside its numbered request outcome.
      *
-     * @return PeerFrameDelivery Delivery of the agent status frame
+     * @return PeerFrameDelivery Delivery declaration for a Place or Stop status reply
      */
     public static function delivery(): PeerFrameDelivery
     {
@@ -187,7 +186,7 @@ final class PeerAgentStatusDTO extends PeerDTO
     }
 
     /**
-     * Serializes the agent-status frame to its wire array.
+     * Serializes the nested agent-status payload.
      *
      * @return array<string, mixed> Frame payload
      */
@@ -211,7 +210,7 @@ final class PeerAgentStatusDTO extends PeerDTO
     }
 
     /**
-     * Restores an agent-status frame from its wire array.
+     * Restores the nested agent-status payload from its wire array.
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored frame

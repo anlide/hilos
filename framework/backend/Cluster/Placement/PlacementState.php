@@ -5,28 +5,25 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Placement;
 
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 
 /**
  * Lifecycle state of a placed agent as the leader tracks it.
  *
- * {@see Placing}, {@see Unplaced} and {@see Refused} are leader-local: {@see Placing} means the
- * leader has an outstanding assignment to the target node. A request outcome can settle it,
- * or an unknown outcome leaves it to failover or a correlated rejoin report. {@see Unplaced}
- * means no capable+online node could host new or lost work. Failed and Unplaced share the leader's bounded retry queue (HIL-446), with joins and
- * released reservations waking only Unplaced. Refused means the agent claimed the right to
- * write an RT collection another node already holds (HIL-696). These three are not node status
- * reports. The other three are the states a node reports back in a {@see PeerAgentStatusDTO}:
- * {@see Started} when the local agent launched, {@see Failed} when it could not, and
- * {@see Stopped} when it was revoked. The value is string-backed for the wire and for logging;
- * placement tracking is soft-state and never persisted. Complete snapshots retain waiting
- * intent and cancellation across terms; inherited Placing/Started without a confirmed host
- * becomes Unplaced only after the rebuild/self-fence barrier.
+ * Placing tracks an outstanding assignment. Managed entries in hosted_agents snapshots and
+ * changes can carry placing or started. A terminal request outcome can settle the assignment.
+ * An unknown outcome keeps it pending for failover or fresh hosting evidence from the host.
+ * A reply with a placement ID uses Started, Failed, or Stopped in the {@see PeerAgentStatusDTO}
+ * nested in a {@see PeerRequestOutcomeDTO} for the exact order.
  *
- * {@see Refused} is the one state nothing brings an agent out of. It is not a failure to retry:
- * the configuration declares two owners of one collection, and re-placing the loser somewhere
- * else would only move the split. The mark dies with the term, so a fresh leader re-derives it
- * from the reports and says so again — which is also how an administrator who has not fixed the
- * declaration is told a second time.
+ * Unplaced means no capable online node could host new or lost work. Failed and Unplaced share
+ * the leader's bounded retry queue (HIL-446), with joins and released reservations waking only
+ * Unplaced. Refused means the agent lost a conflicting RT claim (HIL-696). The refusal suppresses
+ * placement for that term. A new leader can record a new refusal if the conflict recurs.
+ *
+ * A confirmed placement view carries waiting intent and cancellation across terms. An inherited
+ * assignment can reserve an address while its host is uncertain. Fresh hosting facts establish
+ * live worker state.
  */
 enum PlacementState: string
 {

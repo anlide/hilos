@@ -1354,6 +1354,12 @@ final class PeerNodeSession
         ($this->incomingHold ??= $this->openIncomingHold())->accept($frame, $accepted);
     }
 
+    /** @return array<string, true> Agent order keys named by hosted facts still held on this generation */
+    public function heldHostedAgentGroups(): array
+    {
+        return $this->incomingHold?->heldHostedAgentGroups() ?? [];
+    }
+
     /** @return PeerAfterHold Receive hold for this generation, seeded from any RT work it already read */
     private function openIncomingHold(): PeerAfterHold
     {
