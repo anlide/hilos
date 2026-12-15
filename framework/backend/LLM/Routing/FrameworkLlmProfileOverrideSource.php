@@ -20,14 +20,13 @@ use Hilos\Moderation\ModerationSettingsCatalog;
  * The router runs this source on every resolve, after the project's own override source if the
  * project set one, so for the built-in keys the framework settings have the last word. The two
  * profiles of the common moderator, `hilos.moderation.text` and `hilos.moderation.image`, take
- * their provider, model, local address and timeout from the `moderation.text.*` and
+ * their provider, model, local and compatible service addresses, and timeout from the `moderation.text.*` and
  * `moderation.image.*` keys of {@see ModerationSettingsCatalog}; every other key, `default`
  * included, passes through unchanged.
  *
  * Each resolve reads the settings afresh through `Hilos::$setting`. The router attaches the
- * selected provider's credential after this source returns. An empty URL setting leaves
- * the role's own local address from env in use, and
- * LLM_LOCAL_URL behind it, also for a role the settings switched from a remote provider to local.
+ * selected provider's credential after this source returns. An empty local URL uses the role's
+ * env address, then LLM_LOCAL_URL. An empty compatible service URL uses LLM_EXTERNAL_URL.
  */
 final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSource
 {
@@ -46,6 +45,7 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
                 $profile,
                 ModerationSettingsCatalog::TEXT_PROVIDER,
                 ModerationSettingsCatalog::TEXT_URL,
+                ModerationSettingsCatalog::TEXT_EXTERNAL_URL,
                 ModerationSettingsCatalog::TEXT_MODEL,
                 ModerationSettingsCatalog::TEXT_TIMEOUT_SEC,
                 EnvConstants::HILOS_MODERATION_TEXT_URL,
@@ -54,6 +54,7 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
                 $profile,
                 ModerationSettingsCatalog::IMAGE_PROVIDER,
                 ModerationSettingsCatalog::IMAGE_URL,
+                ModerationSettingsCatalog::IMAGE_EXTERNAL_URL,
                 ModerationSettingsCatalog::IMAGE_MODEL,
                 ModerationSettingsCatalog::IMAGE_TIMEOUT_SEC,
                 EnvConstants::HILOS_MODERATION_IMAGE_URL,
@@ -68,6 +69,7 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
      * @param LlmProfile $profile Profile the settings replace (source of the key and placement)
      * @param string $providerKey Provider setting key
      * @param string $urlKey Local URL setting key
+     * @param string $externalUrlKey OpenAI-compatible base URL setting key
      * @param string $modelKey Model setting key
      * @param string $timeoutKey Timeout setting key
      * @param EnvConstants $roleUrlEnv Role local URL env key an empty URL setting falls back to
@@ -81,6 +83,7 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
         LlmProfile $profile,
         string $providerKey,
         string $urlKey,
+        string $externalUrlKey,
         string $modelKey,
         string $timeoutKey,
         EnvConstants $roleUrlEnv,
@@ -94,6 +97,11 @@ final class FrameworkLlmProfileOverrideSource implements LlmProfileOverrideSourc
             $url = $settings[$urlKey]->string();
             if ($url === '') {
                 $url = Hilos::$env->normalizedLlmUrl($roleUrlEnv, EnvConstants::LLM_LOCAL_URL);
+            }
+        } elseif ($provider === LlmProvider::EXTERNAL) {
+            $url = $settings[$externalUrlKey]->string();
+            if ($url === '') {
+                $url = $provider->remoteUrl();
             }
         } else {
             $url = $provider->remoteUrl();

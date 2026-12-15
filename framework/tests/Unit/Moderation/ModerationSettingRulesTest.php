@@ -9,7 +9,9 @@ use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Database\Settings\Validation\SettingValueRules;
 use Hilos\Hilos;
+use Hilos\LLM\Routing\LlmProvider;
 use Hilos\Moderation\ModerationSettingsCatalog;
+use Hilos\Moderation\Validation\ModerationExternalUrlRule;
 use Hilos\Moderation\Validation\ModerationModelRule;
 use Hilos\Moderation\Validation\ModerationProviderRule;
 use Hilos\Moderation\Validation\ModerationTimeoutRule;
@@ -18,12 +20,9 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Unit tests for the four rules a moderation role setting is written through (HIL-1625).
+ * Unit tests for the rules applied when a moderation role setting is written.
  *
- * What is pinned is each condition the rule states: the provider is exactly one of the two names,
- * the model says something, the address is empty or an absolute http(s) one as it stands, and the
- * timeout is a finite number above zero. The last cases show the settings write gate refusing with
- * the rule's own words.
+ * The last cases exercise the settings write gate and its field errors.
  */
 final class ModerationSettingRulesTest extends TestCase
 {
@@ -44,11 +43,13 @@ final class ModerationSettingRulesTest extends TestCase
         parent::tearDown();
     }
 
-    /** @return iterable<string, array{mixed}> */
+    /** @return iterable<string, array{string, string}> Exact provider values and labels */
     public static function acceptedProviders(): iterable
     {
-        yield 'local' => ['local'];
-        yield 'external' => ['external'];
+        yield 'local' => ['local', 'Local (Ollama)'];
+        yield 'external' => ['external', 'OpenAI-compatible service'];
+        yield 'openai' => ['openai', 'OpenAI'];
+        yield 'claude' => ['claude', 'Claude'];
     }
 
     /** @return iterable<string, array{mixed}> */
@@ -109,6 +110,33 @@ final class ModerationSettingRulesTest extends TestCase
     }
 
     /** @return iterable<string, array{mixed}> */
+    public static function acceptedExternalUrls(): iterable
+    {
+        yield 'empty uses the environment' => [''];
+        yield 'HTTPS host only' => ['https://models.example'];
+        yield 'port and API path' => ['https://models.example:8443/chat/v1'];
+        yield 'trailing slash' => ['https://models.example/v1/'];
+        yield 'upper case scheme' => ['HTTPS://models.example'];
+    }
+
+    /** @return iterable<string, array{mixed}> */
+    public static function refusedExternalUrls(): iterable
+    {
+        yield 'whitespace' => [' '];
+        yield 'padded URL' => ['https://models.example '];
+        yield 'local HTTP address' => ['http://models.example'];
+        yield 'bare host' => ['models.example'];
+        yield 'missing host' => ['https:///v1'];
+        yield 'copied URL with user name' => ['https://demo@models.example/v1'];
+        yield 'copied URL with query' => ['https://models.example/v1?format=json'];
+        yield 'copied documentation anchor' => ['https://models.example/v1#examples'];
+        yield 'trailing query marker' => ['https://models.example/v1?'];
+        yield 'trailing fragment marker' => ['https://models.example/v1#'];
+        yield 'null' => [null];
+        yield 'number' => [8443];
+    }
+
+    /** @return iterable<string, array{mixed}> */
     public static function acceptedTimeouts(): iterable
     {
         yield 'whole seconds' => [20];
@@ -140,15 +168,16 @@ final class ModerationSettingRulesTest extends TestCase
     }
 
     #[DataProvider('acceptedProviders')]
-    public function testProviderRuleAcceptsTheTwoProviderNames(mixed $value): void
+    public function testProviderRuleAcceptsTheFourProviderNames(string $value, string $label): void
     {
         $this->assertNull(ModerationProviderRule::validate($value));
+        $this->assertSame($label, LlmProvider::fromValue($value)->label());
     }
 
     #[DataProvider('refusedProviders')]
     public function testProviderRuleRefusesAnythingElse(mixed $value): void
     {
-        $this->assertSame('Value must be "local" or "external"', ModerationProviderRule::validate($value));
+        $this->assertSame('Value must be one of: local, external, openai, claude', ModerationProviderRule::validate($value));
     }
 
     #[DataProvider('acceptedModels')]
@@ -175,6 +204,21 @@ final class ModerationSettingRulesTest extends TestCase
         $this->assertSame('Value must be empty or an absolute http or https URL', ModerationUrlRule::validate($value));
     }
 
+    #[DataProvider('acceptedExternalUrls')]
+    public function testExternalUrlRuleAcceptsEmptyOrAnHttpsBaseUrl(mixed $value): void
+    {
+        $this->assertNull(ModerationExternalUrlRule::validate($value));
+    }
+
+    #[DataProvider('refusedExternalUrls')]
+    public function testExternalUrlRuleRefusesOtherValues(mixed $value): void
+    {
+        $this->assertSame(
+            'Value must be empty or an absolute HTTPS URL without user info, query or fragment',
+            ModerationExternalUrlRule::validate($value),
+        );
+    }
+
     #[DataProvider('acceptedTimeouts')]
     public function testTimeoutRuleAcceptsAFiniteNumberAboveZero(mixed $value): void
     {
@@ -190,9 +234,12 @@ final class ModerationSettingRulesTest extends TestCase
     public function testTheWriteGateRefusesARoleValueWithTheRulesOwnWords(): void
     {
         $refused = [
-            ModerationSettingsCatalog::TEXT_PROVIDER => ['ollama', 'Value must be "local" or "external"'],
+            ModerationSettingsCatalog::TEXT_PROVIDER => ['ollama', 'Value must be one of: local, external, openai, claude'],
             ModerationSettingsCatalog::IMAGE_MODEL => [' ', 'Value must be a model name'],
             ModerationSettingsCatalog::TEXT_URL => ['model:8080', 'Value must be empty or an absolute http or https URL'],
+            ModerationSettingsCatalog::IMAGE_EXTERNAL_URL => [
+                'http://models.example', 'Value must be empty or an absolute HTTPS URL without user info, query or fragment',
+            ],
             ModerationSettingsCatalog::IMAGE_TIMEOUT_SEC => [0.0, 'Value must be a number of seconds above 0'],
             ModerationSettingsCatalog::CHECK_TIMEOUT_SEC => [0, 'Value must be a positive integer'],
         ];
@@ -209,7 +256,13 @@ final class ModerationSettingRulesTest extends TestCase
 
     public function testTheWriteGateTakesAnEmptyUrl(): void
     {
-        foreach ([ModerationSettingsCatalog::TEXT_URL, ModerationSettingsCatalog::IMAGE_URL] as $key) {
+        $keys = [
+            ModerationSettingsCatalog::TEXT_URL,
+            ModerationSettingsCatalog::TEXT_EXTERNAL_URL,
+            ModerationSettingsCatalog::IMAGE_URL,
+            ModerationSettingsCatalog::IMAGE_EXTERNAL_URL,
+        ];
+        foreach ($keys as $key) {
             SettingValueRules::assertValid($key, '');
             $this->assertNull(Hilos::$setting->ruleFor($key)::validate(''), $key);
         }

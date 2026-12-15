@@ -96,17 +96,22 @@ Each moderation role can select any provider of that list. The selection
 determines the protocol, the address and the API key variable, as
 [§2](#2-resolution-env-defaults-settings-override) lays out. A role takes any of
 the four from its `HILOS_MODERATION_*_PROVIDER` env variable. A saved role
-setting wins over env, and Settings saves only `local` and `external` today;
-choosing `openai` or `claude` in the browser settings comes later
-(not in the code yet — HIL-2538).
+setting wins over env. Vue Settings offers Local (Ollama), OpenAI, Claude and
+OpenAI-compatible service in the provider editor. The model stays a separate
+free-text setting for that role.
 
 ### 2. Resolution: env defaults, settings override
 
-`LlmRouter::resolve()` first resolves the catalog entry from env. Once the env
-base resolves successfully, the router applies the project's optional
-`LLM_PROFILE_OVERRIDE` source, then `FrameworkLlmProfileOverrideSource` for
-the two moderation roles. That source reads the
-[role settings](moderation.md#models-and-settings) afresh through
+`LlmRouter::resolve()` first selects the catalog entry's env provider. If the
+text or image moderation role's own provider env names an unknown provider, a
+valid saved provider setting supplies the provider for the base profile. Reset clears
+that choice and restores the env configuration error. `resolveBase()` always
+checks the env provider directly.
+
+The router builds the base profile from the catalog using the selected provider,
+then applies the project's optional `LLM_PROFILE_OVERRIDE` source and finally
+`FrameworkLlmProfileOverrideSource` for the two moderation roles. That source
+reads the [role settings](moderation.md#models-and-settings) afresh through
 `Hilos::$setting`. Profile resolution makes no request to a model.
 
 Each provider has its own protocol, address and API key variable:
@@ -114,7 +119,7 @@ Each provider has its own protocol, address and API key variable:
 | Provider | Protocol | Address | API key variable |
 |---|---|---|---|
 | `local` | `ollama` | the role's local URL, below | none |
-| `external` | `openai-chat` | `LLM_EXTERNAL_URL` | `LLM_EXTERNAL_API_KEY` |
+| `external` | `openai-chat` | the moderation role's compatible service URL, or `LLM_EXTERNAL_URL` | `LLM_EXTERNAL_API_KEY` |
 | `openai` | `openai-chat` | `https://api.openai.com` | `LLM_OPENAI_API_KEY` |
 | `claude` | `claude-messages` | `https://api.anthropic.com` | `LLM_CLAUDE_API_KEY` |
 
@@ -122,16 +127,25 @@ Each provider has its own protocol, address and API key variable:
 is set, their addresses are `<base>/openai/v1` and `<base>/claude`, and a trailing
 slash on the base is forgiven. It is empty by default and never moves `external`
 or `local`. The `openai` provider then sends Chat Completions to
-`<base>/openai/v1/chat/completions`; `external` uses its full `LLM_EXTERNAL_URL`
-base and appends `/chat/completions` to a nonempty path, or `/v1/chat/completions`
-when that path is empty. The router and the framework and chat override sources
-take a remote provider's address from `LlmProvider::remoteUrl()`.
+`<base>/openai/v1/chat/completions`. The `external` provider appends
+`/chat/completions` to a nonempty path on its resolved base URL, or
+`/v1/chat/completions` when that path is empty.
+
+`LlmProvider::remoteUrl()` supplies the remote addresses for env profiles and
+the Chat override source. `FrameworkLlmProfileOverrideSource::fromSettings()`
+also uses it for named OpenAI and Claude. For `external` it first reads
+`moderation.text.external_url` or `moderation.image.external_url` for the
+respective role. A saved address must be an absolute HTTPS URL with a host and
+without user info, a query or a fragment. An empty value or Reset falls back to
+`LLM_EXTERNAL_URL`.
 
 The working router first selects the provider from the saved profile settings
-and env defaults. With Moderation enabled, it reads that provider's stored API
-key afresh. A missing row or SQL `NULL` falls back to the same provider's env
-variable via `LlmProvider::requireApiKey()`. Projects without Moderation use
-env for remote keys. A storage read failure raises
+and env defaults, then attaches the credential for the effective provider.
+A saved `local` choice needs no key even if the env profile selects a remote
+provider. With Moderation enabled, the router reads a selected remote provider's
+stored API key afresh. A missing row or SQL `NULL` falls back to the same
+provider's env variable via `LlmProvider::requireApiKey()`. Projects without
+Moderation use env for remote keys. A storage read failure raises
 `LLMConfigurationException` before dispatch.
 
 The provider name and key also have these configuration refusals:
@@ -174,10 +188,11 @@ source. Retain the saved role settings or role env defaults and the existing
 `LLM_EXTERNAL_*` values in their current roles. Keep the key value out of the
 record.
 
-In the provider list, `external` keeps its name and its sources. An existing
-`external` choice in settings or the role's env still reaches the same
-configured URL with the same role model and env credential, without asking the
-administrator to enter the key again.
+An existing `external` choice in settings or the role's env still uses
+`LLM_EXTERNAL_URL` while the new `external_url` setting is empty. The role keeps
+its configured model and uses the existing `LLM_EXTERNAL_API_KEY` when no
+stored key overrides it. Resetting the role's `external_url` restores this
+address.
 
 To verify the upgrade end to end, compare the effective address, model and
 key source and confirm that a moderation check reaches the same destination

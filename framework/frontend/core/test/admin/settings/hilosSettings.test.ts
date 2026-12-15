@@ -429,7 +429,14 @@ describe('Settings wire contracts', () => {
               { page: HilosPages.SETTINGS, label: 'Settings' },
             ],
           })
-          expect(table.controller.rows.get().map(({ row }) => row)).toEqual([
+          const valueOptions = [
+            { value: 'local', label: 'Local (Ollama)' },
+            { value: 'external', label: 'OpenAI-compatible service' },
+            { value: 'openai', label: 'OpenAI' },
+            { value: 'claude', label: 'Claude' },
+          ]
+          const rows = table.controller.rows.get().map(({ row }) => row)
+          expect(rows).toEqual([
             {
               key,
               type: 'integer',
@@ -440,7 +447,55 @@ describe('Settings wire contracts', () => {
               valueSource: 'override',
               resetDisabledReason: null,
             },
+            {
+              key: 'moderation.image.provider',
+              type: 'string',
+              value: 'claude',
+              overrideValue: 'claude',
+              defaultValue: 'local',
+              defaultReferenceKey: null,
+              valueSource: 'override',
+              resetDisabledReason: null,
+              valueOptions,
+            },
+            {
+              key: 'moderation.text.provider',
+              type: 'string',
+              value: 'local',
+              overrideValue: null,
+              defaultValue: 'local',
+              defaultReferenceKey: null,
+              valueSource: 'default',
+              resetDisabledReason:
+                'This setting already uses its default value, so there is no override to reset.',
+              valueOptions,
+            },
           ])
+          expect(rows[0]).not.toHaveProperty('valueOptions')
+
+          const imageKey = 'moderation.image.provider'
+          socket.emit('message', {
+            data: JSON.stringify({
+              type: 'table_viewport_delta',
+              data: {
+                page: HilosPages.SETTINGS,
+                tableKey: 'settings',
+                kind: 'row_updated',
+                rowKey: imageKey,
+                row: settingsRow(imageKey, {
+                  ...rows[1],
+                  value: 'openai',
+                  overrideValue: 'openai',
+                }),
+              },
+            }),
+          })
+          expect(table.controller.rows.get()[1]?.row).toEqual({
+            ...rows[1],
+            value: 'openai',
+            overrideValue: 'openai',
+            valueOptions,
+          })
         } finally {
           table.dispose()
           pages.unsubscribe()

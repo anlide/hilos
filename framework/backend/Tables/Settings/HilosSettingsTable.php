@@ -69,6 +69,7 @@ final class HilosSettingsTable extends TableDefinition implements SelfSnapshotTa
                     HilosSettingTableRow::defaultReferenceKey,
                     HilosSettingTableRow::valueSource,
                     HilosSettingTableRow::resetDisabledReason,
+                    HilosSettingTableRow::valueOptions,
                 ],
             ],
         ],
@@ -232,6 +233,7 @@ final class HilosSettingsTable extends TableDefinition implements SelfSnapshotTa
             defaultReferenceKey: $defaultReferenceKey,
             valueSource: $valueSource,
             resetDisabledReason: self::resetDisabledReason($valueSource),
+            valueOptions: $catalog[$setting->key][SettingsCatalogConstants::CATALOG_ENTRY_VALUE_OPTIONS] ?? null,
         );
     }
 
@@ -268,6 +270,7 @@ final class HilosSettingsTable extends TableDefinition implements SelfSnapshotTa
      * value and overrideValue come from the value column (hidden by MASK verdict); defaultValue and defaultReferenceKey
      * are omitted and hidden, as defaults are also setting values and all setting values are hidden from viewers (HIL-1258).
      * resetDisabledReason follows the same key's verdict as value: the sentence is about where the value stands.
+     * valueOptions carries public catalog choices.
      *
      * @return array<string, WireField>
      */
@@ -283,6 +286,7 @@ final class HilosSettingsTable extends TableDefinition implements SelfSnapshotTa
                 ObjectSetting::type,
             ),
             HilosSettingTableRow::valueSource => WireField::notPersonal(),
+            HilosSettingTableRow::valueOptions => WireField::notPersonal(),
             HilosSettingTableRow::value => WireField::settingFrom(HilosSettingTableRow::key),
             HilosSettingTableRow::overrideValue => WireField::settingFrom(HilosSettingTableRow::key),
             HilosSettingTableRow::defaultValue => WireField::settingFrom(HilosSettingTableRow::key),
@@ -451,6 +455,7 @@ final class HilosSettingsTable extends TableDefinition implements SelfSnapshotTa
             defaultReferenceKey: $defaultReferenceKey,
             valueSource: $valueSource,
             resetDisabledReason: self::resetDisabledReason($valueSource),
+            valueOptions: $entry[SettingsCatalogConstants::CATALOG_ENTRY_VALUE_OPTIONS] ?? null,
         );
     }
 

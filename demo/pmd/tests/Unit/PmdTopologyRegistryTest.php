@@ -89,6 +89,7 @@ use Hilos\Database\Object\Item\Session;
 use Hilos\Database\Object\Item\User;
 use Hilos\Database\Pages\HilosPageCatalog;
 use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Notification\Delivery\DTO\NotificationDeliveryRetrySignalData;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
@@ -676,6 +677,15 @@ final class PmdTopologyRegistryTest extends TestCase
         Hilos::validateFeatureActivation();
 
         $this->addToAssertionCount(1);
+    }
+
+    /** Both roles retain the framework defaults, validation rules and provider options in Settings. */
+    public function testModerationSettingsUseFrameworkCatalog(): void
+    {
+        $catalog = PmdSettingsCatalog::getCatalog();
+        foreach (ModerationSettingsCatalog::getCatalog() as $key => $settingEntry) {
+            self::assertSame($settingEntry, $catalog[$key] ?? null, $key);
+        }
     }
 
     /** Migrations, CLI commands and runtime presence satisfy the deferred feature obligations. */

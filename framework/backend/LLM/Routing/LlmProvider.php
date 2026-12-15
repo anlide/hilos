@@ -20,19 +20,17 @@ use Hilos\LLM\Exception\LLMConfigurationException;
  * The provider a resolved LLM profile runs on, from a closed list in code.
  *
  * An explicit dimension of a profile, decoupled from credentials: a profile
- * states its provider directly rather than having it inferred from whether an
- * API key is present. The address and the API key of a remote provider are
- * properties of the provider, not of the profile: each remote provider speaks one
- * protocol and has its own address and its own API key variable, so two roles on two
- * providers never share a key. The local provider takes its address from the
- * profile's role and needs no key; callers branch it off before asking for either.
+ * states its provider directly. Each remote provider speaks one protocol and owns
+ * its API key source and default address. A moderation role can supply its own
+ * OpenAI-compatible base URL. The local provider takes its address from the role
+ * and needs no key.
  */
 enum LlmProvider: string
 {
     /** A local Ollama at the address of the profile's role. */
     case LOCAL = LLMConstants::PROVIDER_LOCAL;
 
-    /** An OpenAI-compatible service at the address LLM_EXTERNAL_URL names. */
+    /** An OpenAI-compatible service that defaults to the address in LLM_EXTERNAL_URL. */
     case EXTERNAL = LLMConstants::PROVIDER_EXTERNAL;
 
     /** OpenAI's own API. */
@@ -63,6 +61,17 @@ enum LlmProvider: string
             "Unknown LLM provider '{$value}'; expected one of: "
             . implode(', ', array_map(static fn (self $provider): string => $provider->value, self::cases())),
         );
+    }
+
+    /** @return string Display name of this provider */
+    public function label(): string
+    {
+        return match ($this) {
+            self::LOCAL => 'Local (Ollama)',
+            self::EXTERNAL => 'OpenAI-compatible service',
+            self::OPENAI => 'OpenAI',
+            self::CLAUDE => 'Claude',
+        };
     }
 
     /**

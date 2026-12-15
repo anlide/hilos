@@ -10,6 +10,7 @@ use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Database\Settings\Validation\PositiveIntegerRule;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Moderation\Validation\ModerationExternalUrlRule;
 use Hilos\Moderation\Validation\ModerationModelRule;
 use Hilos\Moderation\Validation\ModerationProviderRule;
 use Hilos\Moderation\Validation\ModerationTimeoutRule;
@@ -103,6 +104,15 @@ final class SettingsAccessorCatalogCacheTest extends TestCase
     /** @return array<string, array<string, mixed>> Exact framework and project catalog */
     private function expectedCatalog(): array
     {
+        $providerMetadata = [
+            'value_options' => [
+                ['value' => 'local', 'label' => 'Local (Ollama)'],
+                ['value' => 'external', 'label' => 'OpenAI-compatible service'],
+                ['value' => 'openai', 'label' => 'OpenAI'],
+                ['value' => 'claude', 'label' => 'Claude'],
+            ],
+        ];
+
         return [
             'websocket.delivery_window_ms' => [
                 'type' => 'integer',
@@ -110,13 +120,15 @@ final class SettingsAccessorCatalogCacheTest extends TestCase
                 'default_value' => 1000,
                 'rule' => PositiveIntegerRule::class,
             ],
-            'moderation.text.provider' => $this->moderationEntry('string', 'local', ModerationProviderRule::class),
+            'moderation.text.provider' => $this->moderationEntry('string', 'local', ModerationProviderRule::class) + $providerMetadata,
             'moderation.text.model' => $this->moderationEntry('string', 'qwen2.5:0.5b', ModerationModelRule::class),
             'moderation.text.url' => $this->moderationEntry('string', '', ModerationUrlRule::class),
+            'moderation.text.external_url' => $this->moderationEntry('string', '', ModerationExternalUrlRule::class),
             'moderation.text.timeout_sec' => $this->moderationEntry('float', 20.0, ModerationTimeoutRule::class),
-            'moderation.image.provider' => $this->moderationEntry('string', 'local', ModerationProviderRule::class),
+            'moderation.image.provider' => $this->moderationEntry('string', 'local', ModerationProviderRule::class) + $providerMetadata,
             'moderation.image.model' => $this->moderationEntry('string', 'qwen2.5vl:3b', ModerationModelRule::class),
             'moderation.image.url' => $this->moderationEntry('string', '', ModerationUrlRule::class),
+            'moderation.image.external_url' => $this->moderationEntry('string', '', ModerationExternalUrlRule::class),
             'moderation.image.timeout_sec' => $this->moderationEntry('float', 20.0, ModerationTimeoutRule::class),
             'moderation.check_timeout_sec' => $this->moderationEntry('integer', 90, PositiveIntegerRule::class),
             'test_string_key' => [

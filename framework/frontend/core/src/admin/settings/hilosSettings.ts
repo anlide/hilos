@@ -42,6 +42,12 @@ const VALUE_SOURCES: readonly SettingValueSource[] = [
   'orphan',
 ]
 
+/** A public value and its editor label from the settings catalog. */
+interface SettingValueOption {
+  readonly value: string
+  readonly label: string
+}
+
 /** One row of the Hilos settings table — the framework settings view-model. */
 export interface HilosSettingRow {
   /** The setting key; also the table row key. */
@@ -60,6 +66,8 @@ export interface HilosSettingRow {
   readonly valueSource: SettingValueSource
   /** The server's sentence why reset is off for this setting, or null when reset applies. */
   readonly resetDisabledReason: Hideable<string | null>
+  /** The public choices for a setting that has a catalog of values. */
+  readonly valueOptions?: readonly SettingValueOption[]
 }
 
 // Wire keys: the framework settings table and its single inline `settings` slot
@@ -100,6 +108,13 @@ const SETTING_VALUE_SOURCE_FIELD = 'valueSource'
 
 /** Row payload key of the server's sentence why reset is off. */
 const SETTING_RESET_DISABLED_REASON_FIELD = 'resetDisabledReason'
+
+/** Row payload key of the public value choices. */
+const SETTING_VALUE_OPTIONS_FIELD = 'valueOptions'
+
+/** Payload keys inside a catalog value choice. */
+const VALUE_OPTION_VALUE_FIELD = 'value'
+const VALUE_OPTION_LABEL_FIELD = 'label'
 
 /**
  * The project-supplied context the settings admin reads from: the scope-partitioned
@@ -161,6 +176,25 @@ function toValueSource(value: unknown): SettingValueSource {
     : 'orphan'
 }
 
+/** Read the choices the server supplied for the editor. */
+function readValueOptions(payload: unknown): SettingValueOption[] | undefined {
+  if (!Array.isArray(payload)) {
+    return undefined
+  }
+
+  const options: SettingValueOption[] = []
+  for (const entry of payload) {
+    const option = recordSlot(entry)
+    const value = option?.[VALUE_OPTION_VALUE_FIELD]
+    const label = option?.[VALUE_OPTION_LABEL_FIELD]
+    if (typeof value !== 'string' || typeof label !== 'string') {
+      return undefined
+    }
+    options.push({ value, label })
+  }
+  return options
+}
+
 /**
  * Resolve one raw settings table row into its view-model. The catalog-merged
  * fields ride a single inline `settings` slot (no entity reference — a setting is
@@ -170,6 +204,7 @@ function toValueSource(value: unknown): SettingValueSource {
  */
 export function resolveHilosSettingRow(row: TableRow): HilosSettingRow {
   const slot = recordSlot(row.slots[SETTINGS_SLOT]) ?? {}
+  const valueOptions = readValueOptions(slot[SETTING_VALUE_OPTIONS_FIELD])
 
   return {
     key: readString(slot, SETTING_KEY_FIELD) || String(row.rowKey),
@@ -186,6 +221,7 @@ export function resolveHilosSettingRow(row: TableRow): HilosSettingRow {
       slot,
       SETTING_RESET_DISABLED_REASON_FIELD,
     ),
+    ...(valueOptions === undefined ? {} : { valueOptions }),
   }
 }
 
@@ -248,6 +284,7 @@ const SETTINGS_COLUMNS: HilosTableColumnOf<HilosSettingRow>[] = [
       SETTING_DEFAULT_VALUE_FIELD,
       SETTING_DEFAULT_REFERENCE_KEY_FIELD,
       SETTING_RESET_DISABLED_REASON_FIELD,
+      SETTING_VALUE_OPTIONS_FIELD,
     ],
   },
 ]

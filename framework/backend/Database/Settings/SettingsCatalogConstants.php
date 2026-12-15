@@ -16,7 +16,12 @@ final class SettingsCatalogConstants
     public const string CATALOG_ENTRY_DEFAULT_VALUE = 'default_value';
     public const string CATALOG_ENTRY_RULE = 'rule';
     public const string CATALOG_ENTRY_ADMIN_VIEW_VISIBLE = 'admin_view_visible';
+    public const string CATALOG_ENTRY_VALUE_OPTIONS = 'value_options';
     public const string CATALOG_DEFAULT_SETTING_KEY = 'setting_key';
+
+    // Public catalog value option fields
+    public const string VALUE_OPTION_VALUE = 'value';
+    public const string VALUE_OPTION_LABEL = 'label';
 
     // Setting value types
     public const string TYPE_STRING = 'string';

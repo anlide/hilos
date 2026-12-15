@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises'
 import type { Page } from '@playwright/test'
 import { test, expect } from '../test.js'
 import {
+  cleanupFixtures,
   clickSubmit,
   typeInto,
   createTestUserJoined,
@@ -20,9 +21,18 @@ import {
   armSocketDrop,
   dropSocket,
   type SocketReconnectControl,
+  type TestCleanup,
   DAEMON_STANDALONE_NODE_NAME,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
+import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
 
+import {
+  dictateExternalModelError,
+  dictateExternalModerationVerdict,
+  forgetExternalModelKey,
+  readExternalModelRequests,
+} from '../../../../../framework/frontend/scripts/standExternalModel.mjs'
 import {
   dictateModerationVerdict,
   modelKey,
@@ -46,6 +56,10 @@ import {
   UPLOADS_WORKER_AGENT,
   withStoppedUploadWorker,
 } from '../../../../../framework/frontend/scripts/stoppedUploadWorker.mjs'
+import {
+  borrowCompatibleModerationKey,
+  saveCompatibleModerationSettings,
+} from '../helpers/externalModeration.js'
 import { queuedPicture, pictureControls } from '../helpers/queuedPicture.js'
 import { endSendPause } from '../helpers/sendPause.js'
 import { logout } from '../helpers/session.js'
@@ -60,6 +74,12 @@ import { logout } from '../helpers/session.js'
 // Recovery ends the original re-send lockout by command and then waits for the
 // control's state. A model answer the gateway holds leaves only when the spec
 // releases it, after the state that stands while it is held has been checked.
+
+// Keep the synthetic Integrations key out of trace artifacts.
+const externalModerationTest = test.extend<{ cleanup: TestCleanup }>({
+  cleanup: cleanupFixtures,
+  trace: 'off',
+})
 
 const PNG_MIME = 'image/png'
 
@@ -366,62 +386,101 @@ test('the second picture refusal releases both inputs and a new selection can pu
     )
 })
 
-test('an unavailable picture returns its chip and a corrected retry publishes once', async ({
-  page,
-}) => {
-  const { userId } = await createTestUserJoined(expect, page)
+externalModerationTest(
+  'an unavailable picture returns its chip and a corrected retry publishes once',
+  async ({ browser, page, cleanup }) => {
+    const { userId } = await createTestUserJoined(expect, page)
+    const admin = await browser.newPage()
+    cleanup.defer(() => admin.close())
+    await createTestAdmin(expect, admin)
+    const credential = await borrowCompatibleModerationKey(
+      expect,
+      admin,
+      cleanup,
+    )
+    const model = 'chat-stand-vision'
+    await test.step('save the compatible provider and image model in Settings', async () => {
+      await gotoPage(expect, admin, resolveHilosPath(HilosPages.SETTINGS))
+      await saveCompatibleModerationSettings(admin, cleanup, 'image', model)
+    })
 
-  const key = modelKey()
-  const filename = `${key}.png`
-  // The text is allowed. The picture call finds the key in the file name and
-  // the queue is empty, so the model answers 503.
-  await dictateModerationVerdict(key, true, 'ok')
+    const key = modelKey()
+    cleanup.defer(() => forgetExternalModelKey(key))
+    cleanup.defer(() => forgetModelKey(key))
+    const filename = `${key}.png`
+    const localTextRequest = { imageHashes: [] }
+    const externalImageRequest = {
+      destination: 'compatible',
+      protocol: 'chat-completions',
+      model,
+      credential,
+      imageHashes: [expect.any(String)],
+    }
 
-  await attachPngs(page, [{ name: filename, buffer: PICTURE_PNG }])
-  await typeInto(page.getByTestId('message-input'), key)
-  await clickSubmit(expect, page.getByTestId('message-send'))
+    await test.step('allow the text locally and return the draft on an external image error', async () => {
+      await dictateModerationVerdict(key, true, 'ok')
+      await dictateExternalModelError(key, 503)
+      await attachPngs(page, [{ name: filename, buffer: PICTURE_PNG }])
+      await typeInto(page.getByTestId('message-input'), key)
+      await clickSubmit(expect, page.getByTestId('message-send'))
 
-  await expect(page.getByTestId('moderation-text')).toHaveText(
-    'Moderation is unavailable right now. Your message is still here.',
-  )
-  await expect(
-    page.getByTestId('event-text').filter({ hasText: key }),
-  ).toHaveCount(0)
-  await expect(page.getByTestId('message-input')).toHaveValue(key)
-  await expect(page.getByTestId('attachments-file')).toHaveAttribute(
-    'data-state',
-    'received',
-  )
-  await expect(page.getByTestId('attachments-file-name')).toHaveText(filename)
+      await expect(page.getByTestId('moderation-text')).toHaveText(
+        'Moderation is unavailable right now. Your message is still here.',
+      )
+      await expect(
+        page.getByTestId('event-text').filter({ hasText: key }),
+      ).toHaveCount(0)
+      await expect(page.getByTestId('message-input')).toHaveValue(key)
+      await expect(page.getByTestId('attachments-file')).toHaveAttribute(
+        'data-state',
+        'received',
+      )
+      await expect(page.getByTestId('attachments-file-name')).toHaveText(
+        filename,
+      )
+      expect(await readModelRequests(key)).toMatchObject([localTextRequest])
+      expect(await readExternalModelRequests(key)).toMatchObject([
+        externalImageRequest,
+      ])
 
-  await openBell(page)
-  await expect(page.getByTestId('hilos-notification-empty')).toBeVisible()
-  await expect(page.getByTestId(/^hilos-notification-item-/)).toHaveCount(0)
-  await expect(unreadBadge(page)).toBeHidden()
-  await page.getByTestId('hilos-notification-toggle').click()
+      await openBell(page)
+      await expect(page.getByTestId('hilos-notification-empty')).toBeVisible()
+      await expect(page.getByTestId(/^hilos-notification-item-/)).toHaveCount(0)
+      await expect(unreadBadge(page)).toBeHidden()
+      await page.getByTestId('hilos-notification-toggle').click()
+    })
 
-  const corrected = `a corrected picture message ${key}`
-  await dictateModerationVerdict(key, true, 'ok')
-  await dictateModerationVerdict(key, true, 'ok')
-  await typeInto(page.getByTestId('message-input'), corrected)
-  // Unavailable does not clear the original ten-second submit lockout; a
-  // command ends it.
-  await endSendPause(userId)
-  await expect(page.getByTestId('message-send')).toBeEnabled()
-  await clickSubmit(expect, page.getByTestId('message-send'))
-  await expect(page.getByTestId('moderation-text')).toHaveCount(0)
-  await expect(page.getByTestId('message-input')).toHaveValue('')
-  await expect(page.getByTestId('attachments-file')).toHaveCount(0)
-  const messages = page.getByTestId('event-text').filter({ hasText: key })
-  await expect(messages).toHaveCount(1)
-  await expect(messages).toHaveText(corrected)
-  const event = page.getByTestId('event').filter({ has: messages })
-  await expect(event.getByTestId('event-attachment')).toHaveCount(1)
-  await expect(event.getByTestId('event-attachment-image')).toHaveAttribute(
-    'alt',
-    filename,
-  )
-})
+    await test.step('publish the returned picture once after external approval', async () => {
+      const corrected = `a corrected picture message ${key}`
+      await dictateModerationVerdict(key, true, 'ok')
+      await dictateExternalModerationVerdict(key, true, 'ok')
+      await typeInto(page.getByTestId('message-input'), corrected)
+      await endSendPause(userId)
+      await expect(page.getByTestId('message-send')).toBeEnabled()
+      await clickSubmit(expect, page.getByTestId('message-send'))
+      await expect(page.getByTestId('moderation-text')).toHaveCount(0)
+      await expect(page.getByTestId('message-input')).toHaveValue('')
+      await expect(page.getByTestId('attachments-file')).toHaveCount(0)
+      const messages = page.getByTestId('event-text').filter({ hasText: key })
+      await expect(messages).toHaveCount(1)
+      await expect(messages).toHaveText(corrected)
+      const event = page.getByTestId('event').filter({ has: messages })
+      await expect(event.getByTestId('event-attachment')).toHaveCount(1)
+      await expect(event.getByTestId('event-attachment-image')).toHaveAttribute(
+        'alt',
+        filename,
+      )
+      expect(await readModelRequests(key)).toMatchObject([
+        localTextRequest,
+        localTextRequest,
+      ])
+      expect(await readExternalModelRequests(key)).toMatchObject([
+        externalImageRequest,
+        externalImageRequest,
+      ])
+    })
+  },
+)
 
 test('a truncated picture is refused as one that cannot be checked', async ({
   page,

@@ -15,6 +15,7 @@ use Hilos\Environment\EnvCatalogStub;
 use Hilos\Hilos;
 use Hilos\Moderation\ModerationLlmConstants;
 use Hilos\Moderation\ModerationSettingsCatalog;
+use Hilos\Moderation\Validation\ModerationExternalUrlRule;
 use Hilos\Moderation\Validation\ModerationModelRule;
 use Hilos\Moderation\Validation\ModerationProviderRule;
 use Hilos\Moderation\Validation\ModerationTimeoutRule;
@@ -24,7 +25,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * Unit tests for the framework moderation settings fragment and the env its defaults come from (HIL-1625).
  *
- * What is pinned is the declared shape: nine keys, each open to an admin view mode viewer, the role
+ * What is pinned is the declared shape: eleven keys, each open to an admin view mode viewer, the role
  * defaults read from the framework env with the literals under them, an empty address that means no
  * override, no key a secret could be written to, and the fragment present under any project catalog.
  */
@@ -78,10 +79,12 @@ final class ModerationSettingsCatalogTest extends TestCase
             'moderation.text.provider',
             'moderation.text.model',
             'moderation.text.url',
+            'moderation.text.external_url',
             'moderation.text.timeout_sec',
             'moderation.image.provider',
             'moderation.image.model',
             'moderation.image.url',
+            'moderation.image.external_url',
             'moderation.image.timeout_sec',
             'moderation.check_timeout_sec',
         ], array_keys(ModerationSettingsCatalog::getCatalog()));
@@ -126,10 +129,12 @@ final class ModerationSettingsCatalogTest extends TestCase
         $this->assertSame('external', $this->defaultOf($catalog, ModerationSettingsCatalog::TEXT_PROVIDER));
         $this->assertSame('gpt-4o-mini', $this->defaultOf($catalog, ModerationSettingsCatalog::TEXT_MODEL));
         $this->assertSame('http://text-model:11434', $this->defaultOf($catalog, ModerationSettingsCatalog::TEXT_URL));
+        $this->assertSame('', $this->defaultOf($catalog, ModerationSettingsCatalog::TEXT_EXTERNAL_URL));
         $this->assertSame(7.5, $this->defaultOf($catalog, ModerationSettingsCatalog::TEXT_TIMEOUT_SEC));
         $this->assertSame('local', $this->defaultOf($catalog, ModerationSettingsCatalog::IMAGE_PROVIDER));
         $this->assertSame('llava:7b', $this->defaultOf($catalog, ModerationSettingsCatalog::IMAGE_MODEL));
         $this->assertSame('http://image-model:11434', $this->defaultOf($catalog, ModerationSettingsCatalog::IMAGE_URL));
+        $this->assertSame('', $this->defaultOf($catalog, ModerationSettingsCatalog::IMAGE_EXTERNAL_URL));
         $this->assertSame(45.0, $this->defaultOf($catalog, ModerationSettingsCatalog::IMAGE_TIMEOUT_SEC));
         $this->assertSame(
             ModerationSettingsCatalog::DEFAULT_CHECK_TIMEOUT_SEC,
@@ -171,7 +176,7 @@ final class ModerationSettingsCatalogTest extends TestCase
         }
     }
 
-    public function testTheAccessorHoldsTheNineKeysUnderAnyProjectCatalog(): void
+    public function testTheAccessorHoldsTheElevenKeysUnderAnyProjectCatalog(): void
     {
         $bare = new SettingsAccessor(ModerationProjectTestCatalog::class);
         ModerationProjectTestCatalog::$catalog = [
@@ -199,12 +204,16 @@ final class ModerationSettingsCatalogTest extends TestCase
         $this->assertSame(ModerationProviderRule::class, $settings->ruleFor(ModerationSettingsCatalog::TEXT_PROVIDER));
         $this->assertSame(ModerationModelRule::class, $settings->ruleFor(ModerationSettingsCatalog::TEXT_MODEL));
         $this->assertSame(ModerationUrlRule::class, $settings->ruleFor(ModerationSettingsCatalog::TEXT_URL));
+        $this->assertSame(ModerationExternalUrlRule::class, $settings->ruleFor(ModerationSettingsCatalog::TEXT_EXTERNAL_URL));
         $this->assertSame(ModerationTimeoutRule::class, $settings->ruleFor(ModerationSettingsCatalog::TEXT_TIMEOUT_SEC));
         $this->assertSame(ModerationProviderRule::class, $settings->ruleFor(ModerationSettingsCatalog::IMAGE_PROVIDER));
         $this->assertSame(ModerationModelRule::class, $settings->ruleFor(ModerationSettingsCatalog::IMAGE_MODEL));
         $this->assertSame(ModerationUrlRule::class, $settings->ruleFor(ModerationSettingsCatalog::IMAGE_URL));
+        $this->assertSame(ModerationExternalUrlRule::class, $settings->ruleFor(ModerationSettingsCatalog::IMAGE_EXTERNAL_URL));
         $this->assertSame(ModerationTimeoutRule::class, $settings->ruleFor(ModerationSettingsCatalog::IMAGE_TIMEOUT_SEC));
         $this->assertSame(PositiveIntegerRule::class, $settings->ruleFor(ModerationSettingsCatalog::CHECK_TIMEOUT_SEC));
+        $this->assertSame(SettingsCatalogConstants::TYPE_STRING, $settings->typeFor(ModerationSettingsCatalog::TEXT_EXTERNAL_URL));
+        $this->assertSame(SettingsCatalogConstants::TYPE_STRING, $settings->typeFor(ModerationSettingsCatalog::IMAGE_EXTERNAL_URL));
         $this->assertSame(SettingsCatalogConstants::TYPE_FLOAT, $settings->typeFor(ModerationSettingsCatalog::TEXT_TIMEOUT_SEC));
         $this->assertSame(SettingsCatalogConstants::TYPE_INTEGER, $settings->typeFor(ModerationSettingsCatalog::CHECK_TIMEOUT_SEC));
     }
@@ -235,14 +244,25 @@ final class ModerationSettingsCatalogTest extends TestCase
     /** @return array<string, array<string, mixed>> The exact fragment when the environment adds nothing */
     private function expectedCatalog(): array
     {
+        $providerMetadata = [
+            'value_options' => [
+                ['value' => 'local', 'label' => 'Local (Ollama)'],
+                ['value' => 'external', 'label' => 'OpenAI-compatible service'],
+                ['value' => 'openai', 'label' => 'OpenAI'],
+                ['value' => 'claude', 'label' => 'Claude'],
+            ],
+        ];
+
         return [
-            'moderation.text.provider' => $this->entry('string', 'local', ModerationProviderRule::class),
+            'moderation.text.provider' => $this->entry('string', 'local', ModerationProviderRule::class) + $providerMetadata,
             'moderation.text.model' => $this->entry('string', 'qwen2.5:0.5b', ModerationModelRule::class),
             'moderation.text.url' => $this->entry('string', '', ModerationUrlRule::class),
+            'moderation.text.external_url' => $this->entry('string', '', ModerationExternalUrlRule::class),
             'moderation.text.timeout_sec' => $this->entry('float', 20.0, ModerationTimeoutRule::class),
-            'moderation.image.provider' => $this->entry('string', 'local', ModerationProviderRule::class),
+            'moderation.image.provider' => $this->entry('string', 'local', ModerationProviderRule::class) + $providerMetadata,
             'moderation.image.model' => $this->entry('string', 'qwen2.5vl:3b', ModerationModelRule::class),
             'moderation.image.url' => $this->entry('string', '', ModerationUrlRule::class),
+            'moderation.image.external_url' => $this->entry('string', '', ModerationExternalUrlRule::class),
             'moderation.image.timeout_sec' => $this->entry('float', 20.0, ModerationTimeoutRule::class),
             'moderation.check_timeout_sec' => $this->entry('integer', 90, PositiveIntegerRule::class),
         ];

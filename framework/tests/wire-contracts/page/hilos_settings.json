@@ -39,15 +39,57 @@
                         "resetDisabledReason": null
                       }
                     }
+                  },
+                  {
+                    "rowKey": "moderation.image.provider",
+                    "slots": {
+                      "settings": {
+                        "key": "moderation.image.provider",
+                        "type": "string",
+                        "value": "claude",
+                        "overrideValue": "claude",
+                        "defaultValue": "local",
+                        "defaultReferenceKey": null,
+                        "valueSource": "override",
+                        "resetDisabledReason": null,
+                        "valueOptions": [
+                          { "value": "local", "label": "Local (Ollama)" },
+                          { "value": "external", "label": "OpenAI-compatible service" },
+                          { "value": "openai", "label": "OpenAI" },
+                          { "value": "claude", "label": "Claude" }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "moderation.text.provider",
+                    "slots": {
+                      "settings": {
+                        "key": "moderation.text.provider",
+                        "type": "string",
+                        "value": "local",
+                        "overrideValue": null,
+                        "defaultValue": "local",
+                        "defaultReferenceKey": null,
+                        "valueSource": "default",
+                        "resetDisabledReason": "This setting already uses its default value, so there is no override to reset.",
+                        "valueOptions": [
+                          { "value": "local", "label": "Local (Ollama)" },
+                          { "value": "external", "label": "OpenAI-compatible service" },
+                          { "value": "openai", "label": "OpenAI" },
+                          { "value": "claude", "label": "Claude" }
+                        ]
+                      }
+                    }
                   }
                 ],
                 "sort": [{ "field": "key", "direction": "asc" }],
                 "filter": {},
                 "limit": 10,
-                "totalCount": 1,
+                "totalCount": 3,
                 "totalExact": true,
                 "firstAnchor": { "key": "example_integer" },
-                "lastAnchor": { "key": "example_integer" },
+                "lastAnchor": { "key": "moderation.text.provider" },
                 "rowsBefore": 0
               }
             }

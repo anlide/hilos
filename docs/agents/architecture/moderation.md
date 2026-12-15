@@ -405,26 +405,26 @@ separate `IMAGE` check; callers request a rendered JPEG copy with `imageCopy`
 when they need that behavior.
 
 [ModerationSettingsCatalog](../../../framework/backend/Moderation/ModerationSettingsCatalog.php)
-declares four settings for each role. The text settings are
-`moderation.text.provider`, `moderation.text.model`, `moderation.text.url` and
-`moderation.text.timeout_sec`. The image role uses the same suffixes under
-`moderation.image.*`.
-Each defaults to its env value, `HILOS_MODERATION_TEXT_*` or
-`HILOS_MODERATION_IMAGE_*` (`PROVIDER`, `MODEL`, `URL`, `TIMEOUT_SEC`). The
-built-in defaults select `local` with `ModerationLlmConstants::DEFAULT_TEXT_MODEL`
-or `DEFAULT_IMAGE_MODEL`. See [profile resolution](llm-routing.md#2-resolution-env-defaults-settings-override)
+declares five settings for each role. The text settings are
+`moderation.text.provider`, `moderation.text.model`, `moderation.text.url`,
+`moderation.text.external_url` and `moderation.text.timeout_sec`. The image role
+uses the same suffixes under `moderation.image.*`.
+Provider, model, local URL and request timeout default to the role's
+`HILOS_MODERATION_TEXT_*` or `HILOS_MODERATION_IMAGE_*` env values. An
+`external` role uses its `external_url` setting. An empty value or Reset
+uses `LLM_EXTERNAL_URL`. The built-in defaults select `local` with
+`ModerationLlmConstants::DEFAULT_TEXT_MODEL` or `DEFAULT_IMAGE_MODEL`.
+See [profile resolution](llm-routing.md#2-resolution-env-defaults-settings-override)
 for the address and credential rules.
 `moderation.check_timeout_sec` (default 90) is how long a whole check may wait.
 
-For a keyless text setup, use `HILOS_MODERATION_TEXT_PROVIDER=local` (the
-default). In Settings, select `local` for `moderation.text.provider` and set
-`moderation.text.model` to an installed Ollama model. The image role resolves
-independently, so an external image profile without a key fails only image
-checks. To run both roles without an external key, also use
-`HILOS_MODERATION_IMAGE_PROVIDER=local` and set `moderation.image.provider`
-to `local` with an Ollama model that supports images. If the image env provider
-is `external` and the key is empty, the image check returns `service_unavailable`
-even with `local` saved in Settings. See [§2](llm-routing.md#2-resolution-env-defaults-settings-override).
+For a keyless text setup, select `local` for `moderation.text.provider` in
+Settings and set `moderation.text.model` to an installed Ollama model. The image
+role resolves independently. To run it locally as well, save `local` for
+`moderation.image.provider` and choose an Ollama model that supports images.
+A saved `local` choice works even when the role's env provider is `external`
+and its API key is absent. If the effective role selects a remote provider and
+its key is absent, that role's check returns `service_unavailable`.
 Moderation shows the configured model for a kind in **Checked by** even when
 its profile fails to resolve.
 
@@ -436,10 +436,10 @@ moderator rebuilds its client when the effective profile differs.
 For a mixed setup with named providers, keep text on Ollama and choose OpenAI
 for images in Settings. Enter the model name for each role as free text and
 choose a model with image support for the image role. If you choose the
-OpenAI-compatible service instead, enter that service's separate address in
-Settings. Named OpenAI and Claude use their provider addresses. Saving the
-image role changes its own **Checked by** model and leaves the text role's
-settings in place (not in the code yet — HIL-2538).
+OpenAI-compatible service, enter its HTTPS base URL in the role's
+`external_url` setting. Named OpenAI and Claude use their provider addresses.
+Saving the image model updates **Checked by** for image kinds in the list and
+details.
 
 Use [Integrations → Service keys](service-keys.md#model-provider-keys) to
 check the credential source for the selected external provider. The

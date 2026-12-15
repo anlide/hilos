@@ -118,6 +118,11 @@ const editValue = computed({
   get: () => editForm.value.text,
   set: (typed: string | number) => editor.patchForm({ text: String(typed) }),
 })
+const editValueOptions = computed(() => editRow.value?.valueOptions ?? [])
+const editValueOutsideOptions = computed(
+  () =>
+    !editValueOptions.value.some((option) => option.value === editValue.value),
+)
 const editValueBool = computed({
   get: () => editForm.value.text === '1',
   set: (on: boolean) => editor.patchForm({ text: on ? '1' : '0' }),
@@ -418,7 +423,37 @@ async function submitReset(): Promise<void> {
               <label class="form-label" for="hilos-settings-edit-value">
                 {{ editRow.key }}
               </label>
+              <select
+                v-if="editValueOptions.length > 0"
+                id="hilos-settings-edit-value"
+                v-model="editValue"
+                class="form-select"
+                :class="{ 'is-invalid': editValueInvalid }"
+                :disabled="!editUseCustom"
+                :aria-invalid="editValueInvalid ? true : undefined"
+                :aria-describedby="
+                  editValueInvalid ? 'hilos-settings-edit-error' : undefined
+                "
+                data-id="hilos-settings-edit-value"
+                data-autofocus
+              >
+                <option
+                  v-if="editValueOutsideOptions"
+                  :value="editValue"
+                  disabled
+                >
+                  {{ editValue }}
+                </option>
+                <option
+                  v-for="option in editValueOptions"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </option>
+              </select>
               <input
+                v-else
                 id="hilos-settings-edit-value"
                 v-model="editValue"
                 :type="editInputType"

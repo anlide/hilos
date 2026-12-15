@@ -6,7 +6,9 @@ namespace Hilos\LLM\Agent;
 
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Database\DatabaseException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
@@ -47,6 +49,8 @@ abstract class AbstractLlmChatAgent extends AbstractAgent
      * @throws EnvException When an env variable the profile names is missing, outside the
      *                      catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting
+     * @throws DatabaseException When the persisted provider lookup fails
+     * @throws InvalidArgumentException When a setting object has the wrong collection type
      */
     public function __construct()
     {
@@ -105,6 +109,8 @@ abstract class AbstractLlmChatAgent extends AbstractAgent
      * @throws LLMConfigurationException When the profile or client configuration is invalid
      * @throws EnvException When an env variable the profile names is missing or invalid
      * @throws SettingException When a profile override cannot read its setting
+     * @throws DatabaseException When the persisted provider lookup fails
+     * @throws InvalidArgumentException When a setting object has the wrong collection type
      */
     protected function refreshChatClientForNextRequest(): void
     {

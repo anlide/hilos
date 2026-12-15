@@ -78,6 +78,7 @@ interface SettingSlot {
   defaultReferenceKey: Hideable<string | null>
   valueSource: string
   resetDisabledReason?: Hideable<string | null>
+  valueOptions?: readonly { value: string; label: string }[]
 }
 
 function slot(
@@ -1007,6 +1008,113 @@ describe('HilosSettingsPage typed edit and refusals', () => {
 
     expect(modalEl('hilos-settings-edit-type')).toBeNull()
     expect(valueInput().type).toBe('text')
+  })
+
+  it('keeps an unlisted provider until a choice is made and retains a refused draft for retry', async () => {
+    const key = 'moderation.text.provider'
+    const valueOptions = [
+      { value: 'local', label: 'Local (Ollama)' },
+      { value: 'external', label: 'OpenAI-compatible service' },
+      { value: 'openai', label: 'OpenAI' },
+      { value: 'claude', label: 'Claude' },
+    ]
+    const { context, sent, answer } = seededContext([
+      slot({
+        key,
+        valueSource: 'override',
+        value: 'retired-provider',
+        overrideValue: 'retired-provider',
+        defaultValue: 'local',
+        valueOptions,
+      }),
+    ])
+    await mountPage(context)
+    editButton(key).click()
+    await settle()
+
+    const select = modalEl('hilos-settings-edit-value') as HTMLSelectElement
+    expect(select).toBeInstanceOf(HTMLSelectElement)
+    expect(select.labels?.[0]?.textContent?.trim()).toBe(key)
+    expect(select.value).toBe('retired-provider')
+    expect(select.selectedOptions[0]?.text).toBe('retired-provider')
+    expect(select.selectedOptions[0]?.disabled).toBe(true)
+    expect(sent).toHaveLength(0)
+    expect(
+      Array.from(select.options)
+        .filter((option) => !option.disabled)
+        .map(({ value, text }) => ({ value, label: text })),
+    ).toEqual(valueOptions)
+
+    select.value = 'claude'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await settle()
+    customSwitch().click()
+    await settle()
+    expect(select.disabled).toBe(true)
+    customSwitch().click()
+    await settle()
+    expect(select.disabled).toBe(false)
+    expect(select.value).toBe('claude')
+
+    submitEdit()
+    await settle()
+    expect(sent[0]).toMatchObject({
+      action: 'setting_add',
+      payload: { key, value: 'claude' },
+    })
+    answer('fail')
+    await settle()
+    expect(select.value).toBe('claude')
+    expect(select.getAttribute('aria-invalid')).toBe('true')
+    expect(select.getAttribute('aria-describedby')).toBe(
+      'hilos-settings-edit-error',
+    )
+    expect(modalEl('hilos-action-error')).not.toBeNull()
+
+    select.value = 'openai'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await settle()
+    expect(select.hasAttribute('aria-invalid')).toBe(false)
+    submitEdit()
+    await settle()
+    expect(sent[1]).toMatchObject({
+      action: 'setting_add',
+      payload: { key, value: 'openai' },
+    })
+    answer('success')
+    await settle()
+    expect(modalEl('modal')).toBeNull()
+  })
+
+  it('edits a moderation model as free text', async () => {
+    const key = 'moderation.image.model'
+    const { context, sent, answer } = seededContext([
+      slot({
+        key,
+        valueSource: 'default',
+        value: 'vision-default',
+        defaultValue: 'vision-default',
+      }),
+    ])
+    await mountPage(context)
+    editButton(key).click()
+    await settle()
+    expect(valueInput()).toBeInstanceOf(HTMLInputElement)
+    expect(valueInput().type).toBe('text')
+    expect(valueInput().value).toBe('vision-default')
+    customSwitch().click()
+    await settle()
+
+    await type('my-team/vision-v2')
+    submitEdit()
+    await settle()
+    expect(sent[0]).toMatchObject({
+      action: 'setting_add',
+      payload: { key, value: 'my-team/vision-v2' },
+    })
+    answer('success')
+    await settle()
+    expect(modalEl('modal')).toBeNull()
   })
 
   it.each(['string', 'integer', 'float'])(

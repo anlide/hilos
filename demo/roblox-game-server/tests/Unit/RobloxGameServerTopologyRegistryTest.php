@@ -148,6 +148,7 @@ use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgentDaemon;
 use Hilos\Moderation\ModerationAgent;
 use Hilos\Moderation\ModerationAgentDaemon;
+use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Notification\Delivery\DTO\NotificationDeliveryRetrySignalData;
 use Hilos\Pages\Maintenance\DTO\MaintenanceCircleAddActionDTO;
 use Hilos\Pages\Maintenance\DTO\MaintenanceCircleRemoveActionDTO;
@@ -708,7 +709,7 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
         self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($writer));
     }
 
-    /** Moderation: the framework moderator and rules library, the three thin pages on the index agent and both tables. */
+    /** Moderation uses the framework agents, pages, tables and settings entries. */
     public function testModerationSectionIsActivated(): void
     {
         self::assertContains(HilosFeature::MODERATION, Hilos::features());
@@ -735,6 +736,11 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
             RobloxGameServerTableContext::hilosModerationKinds => [],
             RobloxGameServerTableContext::hilosModerationRules => [],
         ], Hilos::PAGE_TABLES[ModerationKindRulesPage::PAGE]);
+
+        $catalog = RobloxGameServerSettingsCatalog::getCatalog();
+        foreach (ModerationSettingsCatalog::getCatalog() as $key => $settingEntry) {
+            self::assertSame($settingEntry, $catalog[$key] ?? null, $key);
+        }
     }
 
     /** Contacts activates its framework library pair, settings fragment, and schema units. */

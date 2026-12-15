@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tables\Settings;
 
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Database\Object\Item\Setting as ObjectSetting;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -36,7 +37,9 @@ final class HilosSettingTableRow extends AbstractTableRow
     public const string defaultReferenceKey = 'defaultReferenceKey';
     public const string valueSource = 'valueSource';
     public const string resetDisabledReason = 'resetDisabledReason';
+    public const string valueOptions = 'valueOptions';
 
+    /** @param ?list<array{value: string, label: string}> $valueOptions Public choices from the catalog */
     public function __construct(
         public ?int $id,
         public string $key,
@@ -47,6 +50,7 @@ final class HilosSettingTableRow extends AbstractTableRow
         public ?string $defaultReferenceKey,
         public string $valueSource,
         public ?string $resetDisabledReason,
+        public ?array $valueOptions = null,
     ) {
     }
 
@@ -85,6 +89,7 @@ final class HilosSettingTableRow extends AbstractTableRow
             self::defaultReferenceKey => $this->defaultReferenceKey,
             self::valueSource => $this->valueSource,
             self::resetDisabledReason => $this->resetDisabledReason,
+            ...($this->valueOptions === null ? [] : [self::valueOptions => $this->valueOptions]),
         ];
     }
 
@@ -92,6 +97,7 @@ final class HilosSettingTableRow extends AbstractTableRow
      * Builds a settings row from raw table payload.
      *
      * @param array<string, mixed> $data Raw row payload
+     * @throws InvalidFormatException When the public value options are present as a non-array
      */
     public static function fromArray(array $data): static
     {
@@ -105,6 +111,7 @@ final class HilosSettingTableRow extends AbstractTableRow
             defaultReferenceKey: isset($data[self::defaultReferenceKey]) ? (string) $data[self::defaultReferenceKey] : null,
             valueSource: (string) ($data[self::valueSource] ?? self::VALUE_SOURCE_ORPHAN),
             resetDisabledReason: isset($data[self::resetDisabledReason]) ? (string) $data[self::resetDisabledReason] : null,
+            valueOptions: self::optionalArray($data, self::valueOptions),
         );
     }
 }

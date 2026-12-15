@@ -371,12 +371,11 @@ OpenAI-compatible gateway instead.
 > compatibility endpoint above is reached through `external`. The standard
 > `claude` provider uses Anthropic Messages and the Claude API address; on a
 > stand, `LLM_PROVIDER_ENDPOINT_URL` routes it through the resident's
-> `/claude` endpoint, with `/v1/messages` added by the client. Select `openai`
-> or `claude` with `HILOS_MODERATION_TEXT_PROVIDER` /
-> `HILOS_MODERATION_IMAGE_PROVIDER` in `.env`, recreate the container, and set
-> the role's model to one that provider serves. Settings still save only
-> `local` and `external` for a role (more names to come — HIL-2538), so use env
-> for `openai` or `claude`. A saved `moderation.*.provider` row wins over env.
+> `/claude` endpoint, with `/v1/messages` added by the client. Select OpenAI
+> or Claude in the role's provider setting and save the model that provider
+> serves in the role's model setting. The env defaults are
+> `HILOS_MODERATION_TEXT_PROVIDER` and `HILOS_MODERATION_IMAGE_PROVIDER`.
+> A saved `moderation.*.provider` row wins over env.
 
 ## 5. Profile photo and own name — the framework moderator
 

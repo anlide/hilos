@@ -26,9 +26,11 @@ use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\Object\Item\Setting as ObjectSetting;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\SettingsAccessor;
@@ -36,6 +38,7 @@ use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Hilos;
 use Hilos\Log\LogSettingsCatalog;
 use Hilos\Log\LogSettingsPresets;
+use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Pages\AbstractHilosSettingsPage;
 use Hilos\Pages\DTO\SettingPresetApplyActionDTO;
 use Hilos\Pages\Logs\AbstractHilosLogsSettingsPage;
@@ -156,10 +159,15 @@ final class HilosSettingsWireContractTest extends SettingsWireEnvironment
             /** @return array<string, array<string, mixed>> Fixture catalog for the initial window */
             protected function getCatalog(): array
             {
-                return SettingsWireCatalog::getCatalog();
+                return SettingsWireCatalog::getCatalog() + array_intersect_key(
+                    ModerationSettingsCatalog::getCatalog(),
+                    array_fill_keys([ModerationSettingsCatalog::TEXT_PROVIDER, ModerationSettingsCatalog::IMAGE_PROVIDER], true),
+                );
             }
         };
         $this->storeOverride();
+        $imageKey = ModerationSettingsCatalog::IMAGE_PROVIDER;
+        $imageProvider = Hilos::$db->settings->actions->add($imageKey, 'claude', Hilos::$setting->catalog());
 
         WireContract::read('page/hilos_settings.json')->prove([
             'subscribed' => function (WireContractCase $case): void {
@@ -183,16 +191,43 @@ final class HilosSettingsWireContractTest extends SettingsWireEnvironment
                 self::assertSame([], $answer->payload->refusedWindows);
 
                 $rows = $answer->payload->windows[HilosSettingsTable::TABLE][PagePayload::rows];
-                self::assertCount(1, $rows);
+                self::assertCount(3, $rows);
                 self::assertSame(self::KEY, $rows[0][PagePayload::rowKey]);
                 $setting = $rows[0][PagePayload::slots][HilosDbContext::settings];
                 self::assertSame('7', $setting[HilosSettingTableRow::value]);
                 self::assertSame('3', $setting[HilosSettingTableRow::defaultValue]);
                 self::assertSame(HilosSettingTableRow::VALUE_SOURCE_OVERRIDE, $setting[HilosSettingTableRow::valueSource]);
+                self::assertArrayNotHasKey(HilosSettingTableRow::valueOptions, $setting);
 
                 $case->assertSent(WireContractServer::frame($response));
             },
         ]);
+
+        $imageProvider->actions->updateValue('openai');
+        Hilos::$browser->record(SourceChange::dbUpdated(HilosDbContext::settings, (string) $imageProvider->id, [
+            ObjectSetting::value => 'openai',
+        ]));
+        self::assertSame([], Hilos::$browser->flushToSignalRouter());
+
+        $deltas = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === SignalTypeConstants::TABLE_VIEWPORT_DELTA) {
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
+                $deltas[] = $signal->data->data->toArray();
+            }
+        }
+        self::assertCount(1, $deltas);
+        self::assertSame('row_updated', $deltas[0]['kind']);
+        self::assertSame($imageKey, $deltas[0]['rowKey']);
+        $slot = $deltas[0]['row'][PagePayload::slots][HilosDbContext::settings];
+        self::assertSame('openai', $slot['value']);
+        self::assertSame([
+            ['value' => 'local', 'label' => 'Local (Ollama)'],
+            ['value' => 'external', 'label' => 'OpenAI-compatible service'],
+            ['value' => 'openai', 'label' => 'OpenAI'],
+            ['value' => 'claude', 'label' => 'Claude'],
+        ], $slot['valueOptions']);
     }
 
     /**

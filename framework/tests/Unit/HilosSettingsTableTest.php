@@ -11,6 +11,7 @@ use Hilos\Core\Source\SourceChange;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Object\Item\Setting as ObjectSetting;
 use Hilos\Hilos;
+use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Tables\Settings\HilosSettingTableRow;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use PHPUnit\Framework\TestCase;
@@ -48,6 +49,29 @@ final class HilosSettingsTableTest extends TestCase
         $this->assertSame('on', $slot[HilosSettingTableRow::overrideValue]);
         $this->assertArrayHasKey(HilosSettingTableRow::resetDisabledReason, $slot);
         $this->assertNull($slot[HilosSettingTableRow::resetDisabledReason]);
+        $this->assertArrayNotHasKey(HilosSettingTableRow::valueOptions, $slot);
+    }
+
+    public function testProviderOptionsSurviveTheRowRoundTripAndArePublic(): void
+    {
+        $raw = [
+            'key' => ModerationSettingsCatalog::TEXT_PROVIDER,
+            'type' => 'string',
+            'value' => 'local',
+            'defaultValue' => 'local',
+            'valueSource' => HilosSettingTableRow::VALUE_SOURCE_DEFAULT,
+            'valueOptions' => [
+                ['value' => 'local', 'label' => 'Local (Ollama)'],
+                ['value' => 'openai', 'label' => 'OpenAI'],
+            ],
+        ];
+        $table = new HilosSettingsTable();
+        $slot = $table->browserRow(HilosSettingTableRow::fromArray($raw))[BrowserPageSignalData::sources][HilosDbContext::settings];
+        $visible = ViewerFields::hide($slot, $table->wireFields(), static fn (): bool => true, static fn (): bool => false);
+
+        $this->assertSame($raw['valueOptions'], $slot['valueOptions']);
+        $this->assertSame($raw['valueOptions'], $visible['valueOptions']);
+        $this->assertSame(HiddenValue::mark(), $visible[HilosSettingTableRow::value]);
     }
 
     public function testViewerValueDefaultAndReferenceFollowTheRowKeyButCannotBeSearchedOrSorted(): void
@@ -91,7 +115,7 @@ final class HilosSettingsTableTest extends TestCase
             $this->assertSame(HiddenValue::mark(), $hidden[$name]);
         }
         $this->assertSame(
-            [HilosSettingTableRow::key, HilosSettingTableRow::type, HilosSettingTableRow::valueSource],
+            [HilosSettingTableRow::key, HilosSettingTableRow::type, HilosSettingTableRow::valueSource, HilosSettingTableRow::valueOptions],
             ViewerFields::shownNames($fields, $columnShown),
         );
     }

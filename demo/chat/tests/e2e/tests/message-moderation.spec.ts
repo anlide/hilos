@@ -7,6 +7,7 @@ import {
   unreadBadge,
   clickSubmit,
   typeInto,
+  createTestAdmin,
   createTestUserJoined,
   expectModerationKindHead,
   expectModerationKindOverview,
@@ -15,11 +16,24 @@ import {
   shownByTestId,
   type ModerationKindDeclaration,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
+import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
+import {
+  dictateExternalModelError,
+  dictateExternalModerationVerdict,
+  forgetExternalModelKey,
+  readExternalModelRequests,
+} from '../../../../../framework/frontend/scripts/standExternalModel.mjs'
 import {
   dictateModerationVerdict,
   forgetModelKey,
   modelKey,
+  readModelRequests,
 } from '../../../../../framework/frontend/scripts/standModel.mjs'
+import {
+  borrowCompatibleModerationKey,
+  saveCompatibleModerationSettings,
+} from '../helpers/externalModeration.js'
 import { endSendPause } from '../helpers/sendPause.js'
 
 // spec-owner: demo — chat consumes framework moderation verdicts for its messages
@@ -28,11 +42,8 @@ import { endSendPause } from '../helpers/sendPause.js'
 // ChatAgent applies the verdict before the browser sees publication or a refusal.
 // Invalid answers and unavailable calls return the draft without a content notice.
 //
-// The framework moderator asks the stand gateway's model, which says only what
-// a spec dictated (framework/frontend/scripts/standModel.mjs). Each test coins
-// its own key and puts it into the text of its message, so it disturbs no other
-// spec. /test/reset is never called here — it would wipe what the other workers
-// dictated.
+// The stand's local and OpenAI-compatible models play the verdicts each
+// scenario dictates for the key in its message.
 //
 // Recovery ends the original re-send lockout by command and then waits for the
 // control's state; room.spec.ts holds the lockout itself.
@@ -43,6 +54,9 @@ import { endSendPause } from '../helpers/sendPause.js'
 // in roblox-game-server.
 
 const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
+
+// Keep the synthetic Integrations key out of trace artifacts.
+const externalModerationTest = test.extend({ trace: 'off' })
 
 // The two kinds the chat declares on top of the framework's.
 const CHAT_MESSAGE: ModerationKindDeclaration = {
@@ -112,75 +126,107 @@ test('a rejected message stays out of the room and its author is told', async ({
   await expect(menu.getByTestId(/^hilos-notification-item-/)).toHaveCount(1)
 })
 
-test('chat.text-unavailable', async ({ page, cleanup }) => {
-  const { userId } = await createTestUserJoined(expect, page)
-
-  await test.step('An unanswered moderation returns the draft, then a corrected retry publishes once and clears the banner', async () => {
-    // No verdict is dictated: the model refuses the call with a 503, which for the
-    // product is a model that is not answering.
-    const key = modelKey()
-    cleanup.defer(() => forgetModelKey(key))
-    const text = `a message nobody moderates ${key}`
-
-    await typeInto(page.getByTestId('message-input'), text)
-    await clickSubmit(expect, page.getByTestId('message-send'))
-
-    await expect(page.getByTestId('moderation-text')).toHaveText(
-      'Moderation is unavailable right now. Your message is still here.',
+externalModerationTest(
+  'chat.text-unavailable',
+  async ({ browser, page, cleanup }) => {
+    const { userId } = await createTestUserJoined(expect, page)
+    const admin = await browser.newPage()
+    cleanup.defer(() => admin.close())
+    await createTestAdmin(expect, admin)
+    const credential = await borrowCompatibleModerationKey(
+      expect,
+      admin,
+      cleanup,
     )
-    await expect(
-      page.getByTestId('event-text').filter({ hasText: key }),
-    ).toHaveCount(0)
-    await expect(page.getByTestId('message-input')).toHaveValue(text)
+    const model = 'chat-stand-text'
+    await test.step('save the compatible provider and text model in Settings', async () => {
+      await gotoPage(expect, admin, resolveHilosPath(HilosPages.SETTINGS))
+      await saveCompatibleModerationSettings(admin, cleanup, 'text', model)
+    })
 
-    await openBell(page)
-    await expect(page.getByTestId('hilos-notification-empty')).toBeVisible()
-    await expect(page.getByTestId(/^hilos-notification-item-/)).toHaveCount(0)
-    await expect(unreadBadge(page)).toBeHidden()
-    await page.getByTestId('hilos-notification-toggle').click()
+    await test.step('a provider error returns the draft and an allowed retry publishes once', async () => {
+      const key = modelKey()
+      cleanup.defer(() => forgetExternalModelKey(key))
+      cleanup.defer(() => forgetModelKey(key))
+      const text = `a message nobody moderates ${key}`
+      const externalRequest = {
+        destination: 'compatible',
+        protocol: 'chat-completions',
+        model,
+        credential,
+        imageHashes: [],
+      }
+      await dictateExternalModelError(key, 503)
+      await dictateModerationVerdict(key, true, 'ok')
 
-    const corrected = `a corrected message ${key}`
-    await dictateModerationVerdict(key, true, 'ok')
-    await typeInto(page.getByTestId('message-input'), corrected)
-    // Unavailable does not clear the original ten-second submit lockout; a
-    // command ends it.
-    await endSendPause(userId)
-    await expect(page.getByTestId('message-send')).toBeEnabled()
-    await clickSubmit(expect, page.getByTestId('message-send'))
-    await expect(page.getByTestId('message-input')).toHaveValue('')
-    const messages = page.getByTestId('event-text').filter({ hasText: key })
-    await expect(messages).toHaveCount(1)
-    await expect(messages).toHaveText(corrected)
-    await expect(page.getByTestId('moderation-text')).toHaveCount(0)
-  })
+      await typeInto(page.getByTestId('message-input'), text)
+      await clickSubmit(expect, page.getByTestId('message-send'))
 
-  await test.step('A new message with an undeclared refusal shows a new unavailable banner without a content notice', async () => {
-    await endSendPause(userId)
-    const key = modelKey()
-    cleanup.defer(() => forgetModelKey(key))
-    const text = `a message blocked without category ${key}`
-    await dictateModerationVerdict(key, false, 'blocked')
+      await expect(page.getByTestId('moderation-text')).toHaveText(
+        'Moderation is unavailable right now. Your message is still here.',
+      )
+      await expect(
+        page.getByTestId('event-text').filter({ hasText: key }),
+      ).toHaveCount(0)
+      await expect(page.getByTestId('message-input')).toHaveValue(text)
+      expect(await readExternalModelRequests(key)).toMatchObject([
+        externalRequest,
+      ])
+      expect(await readModelRequests(key)).toEqual([])
 
-    await typeInto(page.getByTestId('message-input'), text)
-    await clickSubmit(expect, page.getByTestId('message-send'))
+      await openBell(page)
+      await expect(page.getByTestId('hilos-notification-empty')).toBeVisible()
+      await expect(page.getByTestId(/^hilos-notification-item-/)).toHaveCount(0)
+      await expect(unreadBadge(page)).toBeHidden()
+      await page.getByTestId('hilos-notification-toggle').click()
 
-    await expect(page.getByTestId('moderation-text')).toHaveText(
-      'Moderation is unavailable right now. Your message is still here.',
-    )
-    await expect(page.getByTestId('moderation-text')).not.toContainText(
-      'blocked',
-    )
-    await expect(
-      page.getByTestId('event-text').filter({ hasText: key }),
-    ).toHaveCount(0)
-    await expect(page.getByTestId('message-input')).toHaveValue(text)
+      const corrected = `a corrected message ${key}`
+      await dictateExternalModerationVerdict(key, true, 'ok')
+      await typeInto(page.getByTestId('message-input'), corrected)
+      // Unavailable does not clear the original ten-second submit lockout; a
+      // command ends it.
+      await endSendPause(userId)
+      await expect(page.getByTestId('message-send')).toBeEnabled()
+      await clickSubmit(expect, page.getByTestId('message-send'))
+      await expect(page.getByTestId('message-input')).toHaveValue('')
+      const messages = page.getByTestId('event-text').filter({ hasText: key })
+      await expect(messages).toHaveCount(1)
+      await expect(messages).toHaveText(corrected)
+      await expect(page.getByTestId('moderation-text')).toHaveCount(0)
+      expect(await readExternalModelRequests(key)).toMatchObject([
+        externalRequest,
+        externalRequest,
+      ])
+    })
 
-    await openBell(page)
-    await expect(page.getByTestId('hilos-notification-empty')).toBeVisible()
-    await expect(page.getByTestId(/^hilos-notification-item-/)).toHaveCount(0)
-    await expect(unreadBadge(page)).toBeHidden()
-  })
-})
+    await test.step('A new message with an undeclared refusal shows a new unavailable banner without a content notice', async () => {
+      await endSendPause(userId)
+      const key = modelKey()
+      cleanup.defer(() => forgetExternalModelKey(key))
+      const text = `a message blocked without category ${key}`
+      await dictateExternalModerationVerdict(key, false, 'blocked')
+
+      await typeInto(page.getByTestId('message-input'), text)
+      await clickSubmit(expect, page.getByTestId('message-send'))
+
+      await expect(page.getByTestId('moderation-text')).toHaveText(
+        'Moderation is unavailable right now. Your message is still here.',
+      )
+      await expect(page.getByTestId('moderation-text')).not.toContainText(
+        'blocked',
+      )
+      await expect(
+        page.getByTestId('event-text').filter({ hasText: key }),
+      ).toHaveCount(0)
+      await expect(page.getByTestId('message-input')).toHaveValue(text)
+
+      await openBell(page)
+      await expect(page.getByTestId('hilos-notification-empty')).toBeVisible()
+      await expect(page.getByTestId(/^hilos-notification-item-/)).toHaveCount(0)
+      await expect(unreadBadge(page)).toBeHidden()
+    })
+  },
+)
 
 test("the Moderation section lists the chat's two message kinds as its own", async ({
   page,

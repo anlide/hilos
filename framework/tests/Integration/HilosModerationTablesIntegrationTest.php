@@ -850,6 +850,15 @@ final class HilosModerationTablesIntegrationTest extends FrameworkIntegrationTes
         $this->assertRoutes($frames, [['selected', HilosModerationKindsTable::TABLE, SignalTypeConstants::TABLE_VIEWPORT_DELTA]]);
         $this->assertKindDelta($frames[0]['data'], 'test_note', 1);
         $this->assertSame('selected-model', $frames[0]['data']['row']['slots']['kind']['model']);
+
+        $image = $this->openWindow($browser, 'image', HilosModerationKindsTable::TABLE, ModerationTablesTestDirectory::PICTURE, limit: 1);
+        $this->assertSame('foreign-model', $image->rows[0]['slots']['kind']['model']);
+        Hilos::$db->settings[ModerationSettingsCatalog::IMAGE_MODEL]->actions->updateValue('selected-vision-model');
+        $frames = $this->flushBrowser($browser);
+        $this->assertRoutes($frames, [['image', HilosModerationKindsTable::TABLE, SignalTypeConstants::TABLE_VIEWPORT_DELTA]]);
+        $this->assertKindDelta($frames[0]['data'], ModerationTablesTestDirectory::PICTURE, 0);
+        $this->assertSame('selected-vision-model', $frames[0]['data']['row']['slots']['kind']['model']);
+
         $own->actions->delete();
         $frames = $this->flushBrowser($browser);
         $this->assertRoutes($frames, [['selected', HilosModerationKindsTable::TABLE, SignalTypeConstants::TABLE_VIEWPORT_DELTA]]);

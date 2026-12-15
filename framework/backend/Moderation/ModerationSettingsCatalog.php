@@ -12,7 +12,9 @@ use Hilos\Database\Settings\Validation\PositiveIntegerRule;
 use Hilos\Database\Settings\Validation\SettingValueRuleInterface;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\LLM\Routing\LlmProvider;
 use Hilos\Log\LogSettingsCatalog;
+use Hilos\Moderation\Validation\ModerationExternalUrlRule;
 use Hilos\Moderation\Validation\ModerationModelRule;
 use Hilos\Moderation\Validation\ModerationProviderRule;
 use Hilos\Moderation\Validation\ModerationTimeoutRule;
@@ -20,44 +22,47 @@ use Hilos\Moderation\Validation\ModerationUrlRule;
 
 /**
  * The framework settings-catalog fragment for the common moderator: the provider, model, local
- * address and request timeout of its two LLM profiles, and how long one check may take (HIL-1625).
+ * and compatible service addresses and request timeout of its two LLM profiles, and the total
+ * timeout of a check.
  *
- * The text role and the image role each own four keys, so an administrator can move one to another
- * model without touching the other. The environment stays the default under every role key, the way
- * it does under {@see LogSettingsCatalog}: with no row written the key reads what the node's
- * env says, and a written row overrides it for every node of the cluster. The value is shown as the
- * environment gives it, judged by nothing: a misspelled provider reads as misspelled, rather than
- * as a local one nobody asked for.
+ * The text and image roles own separate keys. Like {@see LogSettingsCatalog}, this catalog uses
+ * environment defaults and lets a saved row override its key for every node of the cluster.
+ * The provider default retains the exact value from the environment, including an unknown name.
  *
- * An empty URL is a value of its own and means no override: the profile keeps the address its
- * environment resolved. There is no key for an API key. A secret stays in the environment, and the
- * settings of a role can only choose which provider uses it.
+ * An empty URL keeps the address from the environment. The router reads the selected provider's
+ * credentials separately from these settings.
  *
  * The fragment is part of every settings catalog the way the delivery-window fragment is: the
  * accessor folds it in under the project's own catalog.
  */
 final class ModerationSettingsCatalog implements CatalogProviderInterface
 {
-    /** Provider of the text profile: local or external. */
+    /** Provider of the text profile. */
     public const string TEXT_PROVIDER = 'moderation.text.provider';
 
-    /** Model the text profile asks, for either provider. */
+    /** Model the text profile asks on its selected provider. */
     public const string TEXT_MODEL = 'moderation.text.model';
 
     /** Local address of the text profile; empty keeps the address its environment resolved. */
     public const string TEXT_URL = 'moderation.text.url';
 
+    /** OpenAI-compatible base URL of the text profile; empty uses LLM_EXTERNAL_URL. */
+    public const string TEXT_EXTERNAL_URL = 'moderation.text.external_url';
+
     /** Seconds one request of the text profile may take. */
     public const string TEXT_TIMEOUT_SEC = 'moderation.text.timeout_sec';
 
-    /** Provider of the image profile: local or external. */
+    /** Provider of the image profile. */
     public const string IMAGE_PROVIDER = 'moderation.image.provider';
 
-    /** Vision model the image profile asks, for either provider. */
+    /** Vision model the image profile asks on its selected provider. */
     public const string IMAGE_MODEL = 'moderation.image.model';
 
     /** Local address of the image profile; empty keeps the address its environment resolved. */
     public const string IMAGE_URL = 'moderation.image.url';
+
+    /** OpenAI-compatible base URL of the image profile; empty uses LLM_EXTERNAL_URL. */
+    public const string IMAGE_EXTERNAL_URL = 'moderation.image.external_url';
 
     /** Seconds one request of the image profile may take. */
     public const string IMAGE_TIMEOUT_SEC = 'moderation.image.timeout_sec';
@@ -69,18 +74,28 @@ final class ModerationSettingsCatalog implements CatalogProviderInterface
     public const int DEFAULT_CHECK_TIMEOUT_SEC = 90;
 
     /**
-     * Builds the moderation settings entries, each role key defaulting to its environment value.
+     * Builds the moderation settings entries with their defaults and write rules.
      *
      * @return array<string, array<string, mixed>> Catalog keyed by setting key
      */
     public static function getCatalog(): array
     {
+        $providerMetadata = [
+            SettingsCatalogConstants::CATALOG_ENTRY_VALUE_OPTIONS => array_map(
+                static fn (LlmProvider $provider): array => [
+                    SettingsCatalogConstants::VALUE_OPTION_VALUE => $provider->value,
+                    SettingsCatalogConstants::VALUE_OPTION_LABEL => $provider->label(),
+                ],
+                LlmProvider::cases(),
+            ),
+        ];
+
         return [
             self::TEXT_PROVIDER => self::entry(
                 SettingsCatalogConstants::TYPE_STRING,
                 self::envString(EnvConstants::HILOS_MODERATION_TEXT_PROVIDER, LLMConstants::PROVIDER_LOCAL),
                 ModerationProviderRule::class,
-            ),
+            ) + $providerMetadata,
             self::TEXT_MODEL => self::entry(
                 SettingsCatalogConstants::TYPE_STRING,
                 self::envString(EnvConstants::HILOS_MODERATION_TEXT_MODEL, ModerationLlmConstants::DEFAULT_TEXT_MODEL),
@@ -91,6 +106,7 @@ final class ModerationSettingsCatalog implements CatalogProviderInterface
                 self::envString(EnvConstants::HILOS_MODERATION_TEXT_URL, ''),
                 ModerationUrlRule::class,
             ),
+            self::TEXT_EXTERNAL_URL => self::entry(SettingsCatalogConstants::TYPE_STRING, '', ModerationExternalUrlRule::class),
             self::TEXT_TIMEOUT_SEC => self::entry(
                 SettingsCatalogConstants::TYPE_FLOAT,
                 self::envFloat(EnvConstants::HILOS_MODERATION_TEXT_TIMEOUT_SEC, LLMConstants::DEFAULT_TIMEOUT_SEC),
@@ -100,7 +116,7 @@ final class ModerationSettingsCatalog implements CatalogProviderInterface
                 SettingsCatalogConstants::TYPE_STRING,
                 self::envString(EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER, LLMConstants::PROVIDER_LOCAL),
                 ModerationProviderRule::class,
-            ),
+            ) + $providerMetadata,
             self::IMAGE_MODEL => self::entry(
                 SettingsCatalogConstants::TYPE_STRING,
                 self::envString(EnvConstants::HILOS_MODERATION_IMAGE_MODEL, ModerationLlmConstants::DEFAULT_IMAGE_MODEL),
@@ -111,6 +127,7 @@ final class ModerationSettingsCatalog implements CatalogProviderInterface
                 self::envString(EnvConstants::HILOS_MODERATION_IMAGE_URL, ''),
                 ModerationUrlRule::class,
             ),
+            self::IMAGE_EXTERNAL_URL => self::entry(SettingsCatalogConstants::TYPE_STRING, '', ModerationExternalUrlRule::class),
             self::IMAGE_TIMEOUT_SEC => self::entry(
                 SettingsCatalogConstants::TYPE_FLOAT,
                 self::envFloat(EnvConstants::HILOS_MODERATION_IMAGE_TIMEOUT_SEC, LLMConstants::DEFAULT_TIMEOUT_SEC),

@@ -104,6 +104,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\StandGateway\ExternalModelRoutes;
 use Hilos\StandGateway\GatewayRoutes;
 use Hilos\StandGateway\StandGatewayHttpClient;
+use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Testing\IntegrationTest;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -355,6 +356,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     private const string ALLOWED = '{"allow":true,"reason":"ok"}';
     private const string SAVED_MODEL = 'moderation-model-saved';
     private const string SAVED_URL = 'http://moderation.test:11434';
+    private const string SAVED_EXTERNAL_URL = 'https://models.example:8443/moderation/v1';
     private const float SAVED_TIMEOUT_SEC = 7.5;
     private const string EXTERNAL_KEY = 'moderation-test-key';
     private const string STORED_EXTERNAL_KEY = 'moderation-db-test-key';
@@ -383,6 +385,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             ModerationSettingsCatalog::TEXT_PROVIDER,
             ModerationSettingsCatalog::TEXT_MODEL,
             ModerationSettingsCatalog::TEXT_URL,
+            ModerationSettingsCatalog::TEXT_EXTERNAL_URL,
             ModerationSettingsCatalog::TEXT_TIMEOUT_SEC,
         )];
         yield 'image' => [new ModerationAgentIntegrationRole(
@@ -391,6 +394,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             ModerationSettingsCatalog::IMAGE_PROVIDER,
             ModerationSettingsCatalog::IMAGE_MODEL,
             ModerationSettingsCatalog::IMAGE_URL,
+            ModerationSettingsCatalog::IMAGE_EXTERNAL_URL,
             ModerationSettingsCatalog::IMAGE_TIMEOUT_SEC,
         )];
         yield 'text with files' => [new ModerationAgentIntegrationRole(
@@ -399,6 +403,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             ModerationSettingsCatalog::TEXT_PROVIDER,
             ModerationSettingsCatalog::TEXT_MODEL,
             ModerationSettingsCatalog::TEXT_URL,
+            ModerationSettingsCatalog::TEXT_EXTERNAL_URL,
             ModerationSettingsCatalog::TEXT_TIMEOUT_SEC,
         )];
         yield 'image copy' => [new ModerationAgentIntegrationRole(
@@ -407,6 +412,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             ModerationSettingsCatalog::IMAGE_PROVIDER,
             ModerationSettingsCatalog::IMAGE_MODEL,
             ModerationSettingsCatalog::IMAGE_URL,
+            ModerationSettingsCatalog::IMAGE_EXTERNAL_URL,
             ModerationSettingsCatalog::IMAGE_TIMEOUT_SEC,
         )];
     }
@@ -522,21 +528,47 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         $this->assertVerdict($second, true, ModerationReason::OK);
         $this->close($second);
 
-        $this->openCheck($role);
+        $this->save($role->externalUrlKey, '');
+        $third = $this->openCheck($role);
         $this->tick();
         self::assertCount(3, $this->agent->clients);
-        self::assertEquals(
-            new LlmProfile(
-                $role->profileKey,
-                LlmProvider::EXTERNAL,
-                Hilos::$env[EnvConstants::LLM_EXTERNAL_URL]->string(),
-                self::SAVED_MODEL,
-                self::EXTERNAL_KEY,
-                self::SAVED_TIMEOUT_SEC,
-                apiKeySource: LlmApiKeySource::ENV,
-            ),
-            $this->model()->profile,
+        $fromEnv = new LlmProfile(
+            $role->profileKey,
+            LlmProvider::EXTERNAL,
+            Hilos::$env[EnvConstants::LLM_EXTERNAL_URL]->string(),
+            self::SAVED_MODEL,
+            self::EXTERNAL_KEY,
+            self::SAVED_TIMEOUT_SEC,
+            apiKeySource: LlmApiKeySource::ENV,
         );
+        $externalClient = $this->model();
+        self::assertEquals($fromEnv, $externalClient->profile);
+
+        $this->save($role->externalUrlKey, self::SAVED_EXTERNAL_URL);
+        $this->tick();
+        self::assertSame($externalClient, $this->model());
+        $externalClient->answer(self::ALLOWED);
+        $this->tick();
+        $this->assertVerdict($third, true, ModerationReason::OK);
+        $this->close($third);
+
+        $this->openCheck($role);
+        $this->tick();
+        self::assertCount(4, $this->agent->clients);
+        self::assertEquals(new LlmProfile(
+            $role->profileKey,
+            LlmProvider::EXTERNAL,
+            self::SAVED_EXTERNAL_URL,
+            self::SAVED_MODEL,
+            self::EXTERNAL_KEY,
+            self::SAVED_TIMEOUT_SEC,
+            apiKeySource: LlmApiKeySource::ENV,
+        ), $this->model()->profile);
+
+        new HilosSettingsTable()->actions->reset($role->externalUrlKey);
+        self::assertFalse(isset(Hilos::$db->settings[$role->externalUrlKey]));
+        self::assertSame(self::SAVED_URL, Hilos::$setting[$role->urlKey]->string());
+        self::assertEquals($fromEnv, Hilos::$llm->resolve($role->profileKey));
     }
 
     #[DataProvider('roles')]
@@ -627,6 +659,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
                 putenv("{$name}={$value}");
             }
             $this->save($role->providerKey, LlmProvider::EXTERNAL->value);
+            $this->save($role->externalUrlKey, self::SAVED_EXTERNAL_URL);
             putenv(EnvConstants::LLM_EXTERNAL_API_KEY->name . '=' . self::EXTERNAL_KEY);
             $first = $this->openCheck($role);
             $this->tick();
@@ -655,6 +688,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             $third = $this->openCheck($roles['image'][0]);
             $this->tick();
             self::assertSame(LlmProvider::OPENAI, $this->model()->profile->provider);
+            self::assertSame(LlmProvider::OPENAI->remoteUrl(), $this->model()->profile->url);
             self::assertSame(self::OPENAI_RESIDENT_KEY, $this->model()->profile->apiKey);
             self::assertSame(LlmApiKeySource::ENV, $this->model()->profile->apiKeySource);
             $this->model()->answer(self::ALLOWED);
@@ -794,13 +828,11 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         string $reason,
     ): void {
         $model = 'claude-moderation-' . $role->profileKey;
-        $provider = $role->profileKey === ModerationLlmConstants::PROFILE_IMAGE
-            ? EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER
-            : EnvConstants::HILOS_MODERATION_TEXT_PROVIDER;
+        $baseUrl = 'https://' . self::RESIDENT_HOST . self::RESIDENT_PATH;
         $environment = [
-            EnvConstants::LLM_PROVIDER_ENDPOINT_URL->name => 'https://' . self::RESIDENT_HOST . self::RESIDENT_PATH,
+            EnvConstants::LLM_PROVIDER_ENDPOINT_URL->name => $baseUrl,
             EnvConstants::LLM_CLAUDE_API_KEY->name => self::CLAUDE_KEY,
-            $provider->name => LLMConstants::PROVIDER_CLAUDE,
+            EnvConstants::LLM_EXTERNAL_API_KEY->name => self::EXTERNAL_RESIDENT_KEY,
         ];
         $previous = [];
         $status = $dictation['status'] ?? null;
@@ -811,6 +843,8 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
                 $previous[$name] = getenv($name);
                 putenv("{$name}={$value}");
             }
+            $this->save($role->externalUrlKey, $baseUrl . '/compatible/v1');
+            $this->save($role->providerKey, LlmProvider::CLAUDE->value);
             $this->save($role->modelKey, $model);
             $check = $this->openResidentCheck($role, self::PERSON_NAME, $dictation);
             self::assertResidentRequest($role, self::PERSON_NAME, 'claude', 'messages', $model, self::CLAUDE_KEY);
@@ -883,7 +917,7 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     }
 
     /**
-     * @param LlmProvider $provider Provider to select through the role's environment variable
+     * @param LlmProvider $provider Provider to save in the role's settings
      * @param string $destination Expected provider entrance observed by the resident
      * @param string $credential Expected API key of the selected provider
      * @param ModerationAgentIntegrationRole $role Kind and profile to exercise
@@ -903,16 +937,12 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     ): void {
         $model = $provider->value . '-moderation-' . $role->profileKey;
         $isImage = $role->profileKey === ModerationLlmConstants::PROFILE_IMAGE;
-        $providerEnv = $isImage
-            ? EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER
-            : EnvConstants::HILOS_MODERATION_TEXT_PROVIDER;
         $baseUrl = 'https://' . self::RESIDENT_HOST . self::RESIDENT_PATH;
         $environment = [
             EnvConstants::LLM_PROVIDER_ENDPOINT_URL->name => $baseUrl,
             EnvConstants::LLM_OPENAI_API_KEY->name => self::OPENAI_RESIDENT_KEY,
-            EnvConstants::LLM_EXTERNAL_URL->name => $baseUrl . '/compatible/v1',
+            EnvConstants::LLM_EXTERNAL_URL->name => $baseUrl,
             EnvConstants::LLM_EXTERNAL_API_KEY->name => self::EXTERNAL_RESIDENT_KEY,
-            $providerEnv->name => $provider->value,
         ];
         $previous = [];
 
@@ -926,6 +956,8 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
                 $previous[$name] = getenv($name);
                 putenv("{$name}={$value}");
             }
+            $this->save($role->externalUrlKey, $baseUrl . '/compatible/v1');
+            $this->save($role->providerKey, $provider->value);
             $this->save($role->modelKey, $model);
             $check = $this->openResidentCheck($role, $residentKey, $dictation);
             self::assertResidentRequest($role, $residentKey, $destination, 'chat-completions', $model, $credential);
@@ -1997,7 +2029,7 @@ final class ModerationIntegrationUploadTarget extends AbstractUploadTarget
 }
 
 /**
- * One moderator role: the framework kind it judges, its LLM profile and the four settings keys of that profile.
+ * One moderator role with its framework kind, LLM profile and settings keys.
  */
 final readonly class ModerationAgentIntegrationRole
 {
@@ -2007,6 +2039,7 @@ final readonly class ModerationAgentIntegrationRole
      * @param string $providerKey Provider setting of the profile
      * @param string $modelKey Model setting of the profile
      * @param string $urlKey Local address setting of the profile
+     * @param string $externalUrlKey OpenAI-compatible base URL setting of the profile
      * @param string $timeoutKey Request timeout setting of the profile
      */
     public function __construct(
@@ -2015,6 +2048,7 @@ final readonly class ModerationAgentIntegrationRole
         public string $providerKey,
         public string $modelKey,
         public string $urlKey,
+        public string $externalUrlKey,
         public string $timeoutKey,
     ) {
     }

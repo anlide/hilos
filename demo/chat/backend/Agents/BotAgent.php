@@ -34,6 +34,7 @@ use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
+use Hilos\Database\DatabaseException;
 use Hilos\HilosException;
 use Hilos\LLM\Agent\AbstractLlmChatAgent;
 use Hilos\LLM\DTO\ChatGenerateOptions;
@@ -115,6 +116,8 @@ final class BotAgent extends AbstractLlmChatAgent
      * @throws HilosLogicException When routing asks the local provider for a remote address or key
      * @throws EnvException When a required environment value is unavailable
      * @throws SettingException When a setting cannot be read
+     * @throws DatabaseException When a persisted profile setting lookup fails
+     * @throws InvalidArgumentException When a setting object has the wrong collection type
      */
     public function __construct(string $agentIndex)
     {

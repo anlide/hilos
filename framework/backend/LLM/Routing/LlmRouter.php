@@ -4,15 +4,21 @@ declare(strict_types=1);
 
 namespace Hilos\LLM\Routing;
 
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\LLM\ClientFactory;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\LLM\Exception\LLMConfigurationException;
+use Hilos\Moderation\ModerationLlmConstants;
+use Hilos\Moderation\ModerationSettingsCatalog;
 
 /**
  * Resolves named LLM profiles and builds chat clients for them.
@@ -73,10 +79,9 @@ class LlmRouter
     /**
      * Resolves a profile key to its effective profile, applying the overrides.
      *
-     * The project's override source runs first, the framework's last. The
-     * framework's reads its settings afresh on every call, so the next resolve
-     * after a saved change already returns the changed built-in profile. The
-     * selected provider's credential is read after both overrides.
+     * A saved moderation provider can supply the base provider when the role env names an unknown one.
+     * The project override still runs before the framework override, which reads its settings afresh.
+     * The selected provider's credential is read after both overrides.
      *
      * @param string $profileKey Profile key, e.g. 'default'
      * @return LlmProfile Effective profile (base plus the runtime overrides)
@@ -86,10 +91,17 @@ class LlmRouter
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting
+     * @throws DatabaseException When the persisted provider lookup fails
+     * @throws InvalidArgumentException When a setting object has the wrong collection type
      */
     public function resolve(string $profileKey): LlmProfile
     {
-        $base = $this->profileFromEnv($profileKey);
+        $entry = $this->profileEntry($profileKey);
+        $providerEnv = $entry[LlmProfileCatalogConstants::PROVIDER_ENV];
+        $envProvider = Hilos::$env[$providerEnv]->string();
+        $provider = LlmProvider::tryFrom($envProvider)
+            ?? LlmProvider::fromValue($this->savedModerationProvider($profileKey, $providerEnv) ?? $envProvider);
+        $base = $this->profileFromEnv($profileKey, $entry, $provider);
         $profile = $this->frameworkOverrides->override($this->overrides?->override($base) ?? $base);
 
         return $this->withApiKey($profile, effective: true);
@@ -110,7 +122,10 @@ class LlmRouter
      */
     public function resolveBase(string $profileKey): LlmProfile
     {
-        return $this->withApiKey($this->profileFromEnv($profileKey), effective: false);
+        $entry = $this->profileEntry($profileKey);
+        $provider = LlmProvider::fromValue(Hilos::$env[$entry[LlmProfileCatalogConstants::PROVIDER_ENV]]->string());
+
+        return $this->withApiKey($this->profileFromEnv($profileKey, $entry, $provider), effective: false);
     }
 
     /**
@@ -124,6 +139,8 @@ class LlmRouter
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting
+     * @throws DatabaseException When the persisted provider lookup fails
+     * @throws InvalidArgumentException When a setting object has the wrong collection type
      */
     public function chatClientFor(string $profileKey): AsyncChatLLMInterface
     {
@@ -131,24 +148,62 @@ class LlmRouter
     }
 
     /**
-     * Builds the routing inputs shared by env-only resolution and runtime overrides.
-     *
      * @param string $profileKey Profile key in the catalog
-     * @return LlmProfile Profile before any credential is attached
-     * @throws LLMConfigurationException When the profile or its provider is unknown
-     * @throws LogicException When the local provider is asked for a remote address
-     * @throws EnvException When a profile environment variable cannot be read
+     * @return array<string, mixed> Profile catalog entry
+     * @throws LLMConfigurationException When the profile key is unknown
      */
-    private function profileFromEnv(string $profileKey): LlmProfile
+    private function profileEntry(string $profileKey): array
     {
         $catalog = $this->catalog();
         if (!array_key_exists($profileKey, $catalog)) {
             throw new LLMConfigurationException("LLM profile '{$profileKey}' is not declared in the catalog");
         }
-        $entry = $catalog[$profileKey];
 
-        $provider = LlmProvider::fromValue(Hilos::$env[$entry[LlmProfileCatalogConstants::PROVIDER_ENV]]->string());
+        return $catalog[$profileKey];
+    }
 
+    /**
+     * Recovers a built-in role's provider from a persisted setting. A catalog default alone leaves the env refusal in place.
+     *
+     * @param string $profileKey Profile that selects the provider
+     * @param EnvConstants|string $providerEnv Catalog variable that names the unknown provider
+     * @return ?string Saved role setting, or null when the env refusal should stand
+     * @throws DatabaseException When the persisted provider lookup fails
+     * @throws InvalidArgumentException When a setting object has the wrong collection type
+     * @throws LogicException When the settings collection is misconfigured
+     * @throws SettingException When the typed reader rejects the provider setting
+     */
+    private function savedModerationProvider(string $profileKey, EnvConstants|string $providerEnv): ?string
+    {
+        $providerEnvName = $providerEnv instanceof EnvConstants ? $providerEnv->name : $providerEnv;
+        $settingKey = match (true) {
+            $profileKey === ModerationLlmConstants::PROFILE_TEXT && $providerEnvName === EnvConstants::HILOS_MODERATION_TEXT_PROVIDER->name
+                => ModerationSettingsCatalog::TEXT_PROVIDER,
+            $profileKey === ModerationLlmConstants::PROFILE_IMAGE && $providerEnvName === EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER->name
+                => ModerationSettingsCatalog::IMAGE_PROVIDER,
+            default => null,
+        };
+
+        if ($settingKey === null || Hilos::$setting === null || !(Hilos::$db instanceof HilosDbContext)
+            || !isset(Hilos::$db->settings[$settingKey]) || Hilos::$db->settings[$settingKey]->value === null) {
+            return null;
+        }
+
+        return Hilos::$setting[$settingKey]->string();
+    }
+
+    /**
+     * Builds the routing inputs shared by env-only resolution and runtime overrides.
+     *
+     * @param string $profileKey Profile key in the catalog
+     * @param array<string, mixed> $entry Profile catalog entry
+     * @param LlmProvider $provider Provider to use when reading the catalog entry
+     * @return LlmProfile Profile before any credential is attached
+     * @throws LogicException When the local provider is asked for a remote address
+     * @throws EnvException When a profile environment variable cannot be read
+     */
+    private function profileFromEnv(string $profileKey, array $entry, LlmProvider $provider): LlmProfile
+    {
         if ($provider === LlmProvider::LOCAL) {
             $url = Hilos::$env->normalizedLlmUrl(
                 $entry[LlmProfileCatalogConstants::LOCAL_URL_ENV],

@@ -9,6 +9,7 @@ use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Demo\SolarSystemModel\Constants\AgentType;
 use Demo\SolarSystemModel\Database\Pages\PageCatalog;
+use Demo\SolarSystemModel\Database\Settings\SolarSystemModelSettingsCatalog;
 use Demo\SolarSystemModel\Hilos;
 use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsSecretsPage;
@@ -40,6 +41,7 @@ use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Notification\Delivery\DTO\NotificationDeliveryRetrySignalData;
 use Hilos\Users\DTO\UserPushReleaseDoneSignalData;
 use Hilos\Users\DTO\UserPushReleaseSignalData;
@@ -284,6 +286,15 @@ final class SolarSystemModelTopologyRegistryTest extends TestCase
         Hilos::validateFeatureActivation();
 
         $this->addToAssertionCount(1);
+    }
+
+    /** Both roles retain the framework defaults, validation rules and provider options in Settings. */
+    public function testModerationSettingsUseFrameworkCatalog(): void
+    {
+        $catalog = SolarSystemModelSettingsCatalog::getCatalog();
+        foreach (ModerationSettingsCatalog::getCatalog() as $key => $settingEntry) {
+            self::assertSame($settingEntry, $catalog[$key] ?? null, $key);
+        }
     }
 
     /** Migrations, CLI commands and runtime presence satisfy the deferred feature obligations. */

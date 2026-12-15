@@ -11,6 +11,8 @@ use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\View\Collection\LlmProviderKeys;
+use Hilos\Database\View\Collection\Settings;
+use Hilos\Database\View\Item\Setting;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -27,6 +29,7 @@ use Hilos\LLM\Routing\LlmRouter;
 use Hilos\Moderation\ModerationLlmConstants;
 use Hilos\Moderation\ModerationSettingsCatalog;
 use Hilos\Tests\Fixtures\LlmModerationTestHilos;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -429,6 +432,68 @@ final class LlmRouterTest extends TestCase
         self::assertSame('http://image-saved.test:11434', $image->url);
         self::assertSame(12.0, $image->timeoutSec);
         self::assertSame(ModerationLlmConstants::DEFAULT_TEXT_MODEL, $router->resolveBase(ModerationLlmConstants::PROFILE_TEXT)->model);
+    }
+
+    /** @return iterable<string, array{string, EnvConstants, string}> Role profile, provider env and provider setting */
+    public static function moderationProviders(): iterable
+    {
+        yield 'text' => [
+            ModerationLlmConstants::PROFILE_TEXT,
+            EnvConstants::HILOS_MODERATION_TEXT_PROVIDER,
+            ModerationSettingsCatalog::TEXT_PROVIDER,
+        ];
+        yield 'image' => [
+            ModerationLlmConstants::PROFILE_IMAGE,
+            EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER,
+            ModerationSettingsCatalog::IMAGE_PROVIDER,
+        ];
+    }
+
+    /**
+     * @param string $profileKey Moderation role profile
+     * @param EnvConstants $providerEnv Env variable that contains the typo
+     * @param string $providerSetting Setting that corrects the provider
+     */
+    #[DataProvider('moderationProviders')]
+    public function testASavedLocalProviderCorrectsTheRoleEnvTypoUntilReset(
+        string $profileKey,
+        EnvConstants $providerEnv,
+        string $providerSetting,
+    ): void {
+        putenv($providerEnv->name . '=loacl');
+        $row = $this->createMock(Setting::class);
+        $row->method('__get')->with('value')->willReturn(LLMConstants::PROVIDER_LOCAL);
+        $hasOverride = true;
+        $settings = $this->createMock(Settings::class);
+        $settings->method('offsetExists')->willReturnCallback(static function (string $key) use ($providerSetting, &$hasOverride): bool {
+            return $hasOverride && $key === $providerSetting;
+        });
+        $settings->method('offsetGet')->with($providerSetting)->willReturn($row);
+        $db = $this->createMock(HilosDbContext::class);
+        $db->method('__get')->with(HilosDbContext::settings)->willReturn($settings);
+        Hilos::$db = $db;
+        Hilos::$setting = new SettingsAccessor();
+        $router = new LlmRouter();
+        $unknownProviderMessage = "Unknown LLM provider 'loacl'; expected one of: local, external, openai, claude";
+
+        $profile = $router->resolve($profileKey);
+
+        self::assertSame(LlmProvider::LOCAL, $profile->provider);
+        self::assertNull($profile->apiKey);
+
+        try {
+            $router->resolveBase($profileKey);
+            self::fail('The env-only profile should refuse an unknown provider');
+        } catch (LLMConfigurationException $exception) {
+            self::assertSame($unknownProviderMessage, $exception->getMessage());
+        }
+
+        $hasOverride = false;
+
+        $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage($unknownProviderMessage);
+
+        $router->resolve($profileKey);
     }
 
     public function testAnEmptyUrlFallsBackToTheRoleUrlThenToTheGlobalLocalUrl(): void
