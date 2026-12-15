@@ -49,3 +49,8 @@ export {
   type HilosContactDeleteTarget,
   type HilosContactDelete,
 } from './hilosContactDelete.js'
+export {
+  HILOS_CONTACTS_CONTACT_UPDATE_ACTION,
+  createHilosContactEdit,
+  type HilosContactEdit,
+} from './hilosContactEdit.js'

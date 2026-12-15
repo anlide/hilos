@@ -43,10 +43,10 @@ Edit text and membership through modal dialogs only: adding blocks
 blocks (`HilosContactsBlockEdit.vue` over `createHilosContactsBlockEdit`),
 deleting blocks (`HilosContactsBlockDelete.vue` over
 `createHilosContactsBlockDelete`), adding contacts (`HilosContactModal.vue`
-over `createHilosContactAdd`), and deleting contacts (`HilosContactDelete`
-over `createHilosContactDelete`) are live, while editing contacts
-(not in the code yet — HIL-2496) and editing the intro line
-(not in the code yet — HIL-2500) stay marked. Reorder blocks and contacts with
+over `createHilosContactAdd`), editing contacts (`HilosContactModal.vue` over
+`createHilosContactEdit`), and deleting contacts (`HilosContactDelete` over
+`createHilosContactDelete`) are live. Edit the intro line in its own modal
+(not in the code yet — HIL-2500). Reorder blocks and contacts with
 inline `↑` and `↓` row buttons without a modal and without drag-and-drop
 (not in the code yet — HIL-2498). Hide or show a contact with an inline row
 toggle without a modal (not in the code yet — HIL-2499). Contacts carries
@@ -70,8 +70,8 @@ neither a feedback form nor multilingual labels.
   block (`position`, `>= 1`), and a visibility flag (`visible`: shown or hidden).
   When a label is set, a guest on `/contacts` sees the type icon and the label as
   the link; when the label is empty, the contact value itself is rendered as
-  the link alongside the icon. Contact creation allows an empty label under that
-  rule; contact editing does the same (not in the code yet — HIL-2496).
+  the link alongside the icon. Both creation and editing allow an empty label
+  and send it as `null`.
 - **Intro line:** A single section-level string with no table of its own,
   stored under `ContactsSettingsCatalog::INTRO_LINE_KEY` (`contacts.intro_line`,
   default `''`, `CATALOG_ENTRY_ADMIN_VIEW_VISIBLE => true`) in the settings
@@ -105,9 +105,8 @@ Each `ContactType` case owns three responsibilities:
    scheme never passes through the value.
 3. **Server-side value validation:** `ContactType::normalizeValue()` validates
    and normalizes the value on the server against the rules of its type,
-   throwing `ValidationException` with server refusal words; the admin surface
-   returns those refusal words to show inside the open add modal, and will do
-   the same for the edit modal (not in the code yet — HIL-2496).
+   throwing `ValidationException` with server refusal words. The admin surface
+   displays those words inside the open Add contact or Edit contact modal.
 
 ## Storage, Single Writer, Journal And Classification
 
@@ -159,15 +158,19 @@ block delete (`hilos_contacts_block_delete` /
 `ContactsBlockDeleteSignalData`), contact add (`hilos_contact_add` /
 `HilosSignalConstants::HILOS_CONTACT_ADD`, `HilosContactAddActionDTO` →
 `contacts_contact_add` / `HilosSignalConstants::CONTACTS_CONTACT_ADD`,
-`ContactsContactAddSignalData`), and contact delete
+`ContactsContactAddSignalData`), contact edit
+(`hilos_contacts_contact_update` /
+`HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE`,
+`HilosContactsContactUpdateActionDTO` → `contacts_contact_update` /
+`HilosSignalConstants::CONTACTS_CONTACT_UPDATE`, `ContactsContactUpdateSignalData`,
+answering `'Contact saved.'` on success), and contact delete
 (`hilos_contacts_contact_delete` /
 `HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE`,
 `HilosContactsContactDeleteActionDTO` → `contacts_contact_delete` /
 `HilosSignalConstants::CONTACTS_CONTACT_DELETE`,
 `ContactsContactDeleteSignalData`, answering `'Contact deleted.'` on success
 or refusing with `'This contact no longer exists.'` when the row is gone) are
-live, while contact edit (not in the code yet — HIL-2496), inline ordering
-and visibility toggles (not in the code yet — HIL-2498)
+live. Inline ordering (not in the code yet — HIL-2498), visibility toggles
 (not in the code yet — HIL-2499), and intro-line editing
 (not in the code yet — HIL-2500) stay marked. Neither the
 page nor ordinary demo migration seeds write either table directly.
@@ -233,7 +236,8 @@ top to bottom (including empty blocks), and inside each block all of its
 contacts in display order with hidden contacts visible and marked; when no
 blocks exist, render an explicit empty-section state saying there are no blocks.
 
-The section provides nine actions:
+The section provides six actions in Vue. The list also records the three
+planned actions.
 
 1. **Add block:** Modal (`HilosContactsBlockAdd.vue` over
    `createHilosContactsBlockAdd` and `HILOS_CONTACTS_BLOCK_ADD_ACTION` /
@@ -269,9 +273,40 @@ The section provides nine actions:
    exported from `admin/contacts/index.ts`, exempt from `SHELL-PARITY` via
    `HILOS_UNBUILT_PAGES`), opened from each block's header button and sending
    `HilosSignalConstants::HILOS_CONTACT_ADD`.
-5. **Edit contact:** Modal editing all fields with three-way `rowEditSession`
-   merge; changing the block moves the contact to the end of the target block
-   (not in the code yet — HIL-2496).
+5. **Edit contact:** The row's Edit button opens the internal
+   `HilosContactModal` with `createHilosContactEdit` from
+   `@hilos/core/admin/contacts`. It follows the contact by id across all blocks
+   in the current page scope. The form opens with the saved Type, Value,
+   Label and Block. Changing Type updates the hint and icon and preserves
+   the value for server validation.
+
+   The standard [three-way merge](../frontend/conflict-resolution.md)
+   treats Type and Value as one address, with Label and Block as separate
+   fields. An untouched field takes the incoming value, independent edits
+   combine, and equal changes converge. A conflict shows both versions,
+   using type and value for the address and the block title when available.
+   **Keep mine** and **Take theirs** advance the baseline to the live row
+   for that field. If the selected block disappears, the form retains the
+   draft, shows **Deleted block**, and requires an existing block. If the
+   contact disappears, the draft remains available to copy, conflict choices
+   disappear, and the disabled primary button reads **Deleted**. Closing a
+   changed draft asks for the standard unsaved-changes confirmation.
+
+   Save and Enter share one verdict. The draft must have changes, a
+   non-empty value, an available type and block, and write permission.
+   Unresolved conflicts and a pending request block both. The action sends
+   the id, the four draft values and the four expected live values. The
+   library compares all four expected values before writing and refuses a
+   stale or missing row. A refusal stays in the modal with the draft and
+   the server's message. The normal live merge takes over as updates arrive.
+   Any retry requires a new submission.
+
+   Saving in the same block preserves its position. A move keeps the same id
+   and visibility and puts the contact last in its destination block. A
+   successful reply closes the current edit and shows **Contact saved.**
+   A late reply applies only to its own opening and page scope. Live lists
+   update open admin and guest pages without reload. A block disappears from
+   the guest page when its last visible contact leaves.
 6. **Delete contact:** Confirmation modal (`HilosContactDelete` driven by
    `createHilosContactDelete` in `@hilos/core/admin/contacts`) sending
    `hilos_contacts_contact_delete` (`HilosContactsContactDeleteActionDTO`) to
@@ -301,12 +336,14 @@ forwarding it to the owner: block creation
 `hilos_contacts_block_update`), block deletion
 (`HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE` /
 `hilos_contacts_block_delete`), contact creation
-(`HilosSignalConstants::HILOS_CONTACT_ADD` / `hilos_contact_add`), and contact
+(`HilosSignalConstants::HILOS_CONTACT_ADD` / `hilos_contact_add`), contact editing
+(`HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE` /
+`hilos_contacts_contact_update`), and contact
 deletion (`HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE` /
-`hilos_contacts_contact_delete`) are gated in the code, while contact edit
-(not in the code yet — HIL-2496), inline ordering and visibility toggles
-(not in the code yet — HIL-2498) (not in the code yet — HIL-2499), and
-intro-line writes (not in the code yet — HIL-2500) stay marked.
+`hilos_contacts_contact_delete`) are gated in the code. Inline ordering
+(not in the code yet — HIL-2498), visibility toggles
+(not in the code yet — HIL-2499), and intro-line writes
+(not in the code yet — HIL-2500) stay marked.
 
 ## Switching It On, Front Rollout And Carriers
 
@@ -337,10 +374,10 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   edit (`HilosContactsBlockEdit.vue` over `createHilosContactsBlockEdit`),
   block deletion (`HilosContactsBlockDelete.vue` over
   `createHilosContactsBlockDelete`), `Add contact` (`HilosContactModal.vue`
-  over `createHilosContactAdd`, exempt from `SHELL-PARITY` via
-  `HILOS_UNBUILT_PAGES`), and contact deletion (`HilosContactDelete` over
-  `createHilosContactDelete`) are live, while the remaining four admin actions
-  stay marked (not in the code yet — HIL-2496)
+  over `createHilosContactAdd`), `Edit contact` (the same internal modal over
+  `createHilosContactEdit`), and contact deletion (`HilosContactDelete` over
+  `createHilosContactDelete`) are live. The contact modal belongs to the page
+  under `HILOS_UNBUILT_PAGES`. The remaining three admin actions stay marked
   (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
   (not in the code yet — HIL-2500).
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,

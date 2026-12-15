@@ -14,6 +14,7 @@ use Hilos\Contacts\DTO\ContactsBlockDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
+use Hilos\Contacts\DTO\ContactsContactUpdateSignalData;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
@@ -38,6 +39,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
 
 /**
  * Abstract base for the Hilos admin `/hilos/contacts` section page.
@@ -69,6 +71,7 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
         HilosSignalConstants::HILOS_CONTACTS_BLOCK_UPDATE => HilosContactsBlockUpdateActionDTO::class,
         HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
         HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
+        HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
     ];
 
     public const array SIGNALS = [
@@ -156,6 +159,14 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
                     throw new InvalidActionPayloadException($action, HilosContactsContactDeleteActionDTO::class, $dto);
                 }
                 $this->handleContactDelete($acceptKey, $dto);
+
+                break;
+
+            case HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE:
+                if (!$dto instanceof HilosContactsContactUpdateActionDTO) {
+                    throw new InvalidActionPayloadException($action, HilosContactsContactUpdateActionDTO::class, $dto);
+                }
+                $this->handleContactUpdate($acceptKey, $dto);
 
                 break;
 
@@ -299,6 +310,32 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
             requestId: $this->currentActionRequestId(),
             action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE,
             successMessage: 'Contact deleted.',
+        ));
+    }
+
+    /**
+     * @param string $acceptKey Initiating connection
+     * @param HilosContactsContactUpdateActionDTO $dto Replacement values and the snapshot last seen
+     * @throws InvalidArgumentException When forwarding to the contacts library fails
+     * @throws InvalidFormatException When handover metadata is invalid
+     */
+    private function handleContactUpdate(string $acceptKey, HilosContactsContactUpdateActionDTO $dto): void
+    {
+        $this->forward(HilosSignalConstants::CONTACTS_CONTACT_UPDATE, new ContactsContactUpdateSignalData(
+            id: $dto->id,
+            blockId: $dto->blockId,
+            type: $dto->type,
+            value: $dto->value,
+            label: $dto->label,
+            expectedBlockId: $dto->expectedBlockId,
+            expectedType: $dto->expectedType,
+            expectedValue: $dto->expectedValue,
+            expectedLabel: $dto->expectedLabel,
+            replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            acceptKey: $acceptKey,
+            requestId: $this->currentActionRequestId(),
+            action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE,
+            successMessage: 'Contact saved.',
         ));
     }
 }

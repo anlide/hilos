@@ -17,6 +17,7 @@ use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
 use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
+use Hilos\Contacts\DTO\ContactsContactUpdateSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Action\ActionRefusal;
@@ -90,6 +91,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
@@ -161,6 +163,7 @@ final class AbstractHilosContactsPageTest extends TestCase
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_UPDATE => HilosContactsBlockUpdateActionDTO::class,
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
         ], AbstractHilosContactsPage::ACTIONS);
         self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
         self::assertSame([
@@ -768,6 +771,107 @@ final class AbstractHilosContactsPageTest extends TestCase
         ]);
     }
 
+    public function testProvesContactUpdateActionWireContractSample(): void
+    {
+        $acceptKey = 'contacts-contact-update-admin';
+        $action = HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE;
+        $saved = [
+            'id' => 1,
+            'blockId' => 2,
+            'type' => ContactType::EMAIL->value,
+            'value' => 'help@example.com',
+            'label' => 'Help desk',
+            'expectedBlockId' => 1,
+            'expectedType' => ContactType::EMAIL->value,
+            'expectedValue' => 'support@example.com',
+            'expectedLabel' => 'Support',
+        ];
+        $cleared = array_replace($saved, ['label' => null]);
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, AdminContactsUnitTestHilos::class);
+        Hilos::$sr = new AdminContactsUnitTestRouter();
+        Hilos::$db = null;
+        AdminContactsUnitTestHilos::initBrowser(new AdminContactsUnitTestBrowser(viewer: false));
+
+        $factory = new HilosPageFactory(new AdminContactsUnitTestAgent(), AdminContactsUnitTestHilos::class);
+        $router = new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(AdminContactsUnitTestHilos::getPageActionRoutes()),
+            new SignalRouteConfig(AdminContactsUnitTestHilos::getPageSignalRoutes()),
+        );
+        $forward = static function (array $body) use ($router, $acceptKey, $action): ContactsContactUpdateSignalData {
+            $router->dispatchAction(
+                new WebSocketActionSignalDTO($acceptKey, $action, $body, MaintenanceActionWireProof::REQUEST_ID),
+                SignalSource::WEBSOCKET,
+            );
+            $frame = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($frame);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'The gatekeeper defers the browser reply');
+            self::assertSame(HilosSignalConstants::CONTACTS_CONTACT_UPDATE, $frame->signalName->getName());
+            self::assertInstanceOf(AgentSignalData::class, $frame->data);
+            self::assertInstanceOf(ContactsContactUpdateSignalData::class, $frame->data->data);
+            self::assertSame($body + [
+                'replySignal' => HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+                'acceptKey' => $acceptKey,
+                'requestId' => MaintenanceActionWireProof::REQUEST_ID,
+                'action' => $action,
+                'successMessage' => 'Contact saved.',
+            ], $frame->data->data->toArray());
+
+            return $frame->data->data;
+        };
+        $answer = static function (
+            WireContractCase $case,
+            ContactsContactUpdateSignalData $ask,
+            ?ActionRefusal $refusal,
+        ) use ($router, $acceptKey): void {
+            $router->dispatchAgentSignal(
+                new AgentSignalData(HandoverAnswerSignalData::to($ask, $refusal)),
+                HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                $ask->replySignal,
+            );
+            MaintenanceActionWireProof::answer($case, $acceptKey);
+        };
+
+        WireContract::read('action/hilos_contacts_contact_update.json')->prove([
+            'request' => static fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $factory,
+                $acceptKey,
+                $action,
+                HilosContactsContactUpdateActionDTO::class,
+                $saved,
+            ),
+            'request-clear-label' => static fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $factory,
+                $acceptKey,
+                $action,
+                HilosContactsContactUpdateActionDTO::class,
+                $cleared,
+            ),
+            'reply' => static fn (WireContractCase $case) => $answer($case, $forward($saved), null),
+            'refused-invalid-value' => static function (WireContractCase $case) use ($forward, $answer, $saved): void {
+                $ask = $forward(array_replace($saved, ['value' => 'help desk']));
+                try {
+                    ContactType::fromKey($ask->type)->normalizeValue($ask->value);
+                    self::fail('An invalid address must be refused.');
+                } catch (ValidationException $failure) {
+                    $answer($case, $ask, ActionRefusal::fromThrowable($failure));
+                }
+            },
+            'refused-stale' => static fn (WireContractCase $case) => $answer(
+                $case,
+                $forward($cleared),
+                ActionRefusal::said('The contact changed elsewhere. Review the current values and save again.'),
+            ),
+            'refused-missing' => static fn (WireContractCase $case) => $answer(
+                $case,
+                $forward($saved),
+                ActionRefusal::said('This contact no longer exists.'),
+            ),
+        ]);
+    }
+
     public function testContactAddActionWireContractSample(): void
     {
         $this->mountInMemoryEnvironment(blocks: [], contacts: [], introLine: null, viewer: false);
@@ -896,11 +1000,13 @@ final class AbstractHilosContactsPageTest extends TestCase
             }
         };
 
-        try {
-            $page->onAction('conn', HilosSignalConstants::HILOS_CONTACT_ADD, $wrongDto);
-            self::fail('Expected InvalidActionPayloadException.');
-        } catch (InvalidActionPayloadException) {
-            self::assertTrue(true);
+        foreach ([HilosSignalConstants::HILOS_CONTACT_ADD, HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE] as $action) {
+            try {
+                $page->onAction('conn', $action, $wrongDto);
+                self::fail("Expected InvalidActionPayloadException for {$action}.");
+            } catch (InvalidActionPayloadException) {
+                self::assertTrue(true);
+            }
         }
 
         try {

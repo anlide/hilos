@@ -983,8 +983,8 @@ marked leaves. Activate it in five steps:
    `hilosAdminViews()` via a lazy project wrapper `Contacts.vue` passing
    `:context="{ scopes, actions }"`, already mounted in `chat`,
    `binance-btc-tracker`, `pmd` and `roblox-game-server`, with `Add block`,
-   block edit, block deletion, `Add contact`, and contact deletion live and
-   the remaining four actions (not in the code yet — HIL-2496)
+   block edit, block deletion, `Add contact`, `Edit contact`, and contact
+   deletion live and the remaining three actions
    (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
    (not in the code yet — HIL-2500)), React
    (not in the code yet — HIL-2501) (not in the code yet — HIL-2502), and

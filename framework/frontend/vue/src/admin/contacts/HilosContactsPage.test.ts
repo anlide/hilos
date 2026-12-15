@@ -10,6 +10,7 @@ import {
   HILOS_CONTACTS_BLOCK_ADD_ACTION,
   HILOS_CONTACTS_BLOCK_DELETE_ACTION,
   HILOS_CONTACTS_CONTACT_DELETE_ACTION,
+  HILOS_CONTACTS_CONTACT_UPDATE_ACTION,
   type HilosContactTypeOption,
 } from '@hilos/core/admin/contacts'
 import {
@@ -300,9 +301,10 @@ function harness(options: { viewer?: boolean; withLayout?: boolean } = {}) {
     })
   }
 
-  const replyContactDelete = (
+  const replyContact = (
+    action: string,
+    message: string,
     requestId = String(requests().at(-1)?.requestId),
-    message = 'Contact deleted.',
   ): void => {
     listeners.get('message')?.({
       data: JSON.stringify({
@@ -310,13 +312,19 @@ function harness(options: { viewer?: boolean; withLayout?: boolean } = {}) {
         requestId,
         outcome: 'success',
         data: {
-          action: HILOS_CONTACTS_CONTACT_DELETE_ACTION,
+          action,
           requestId,
           message,
         },
       }),
     })
   }
+  const replyContactDelete = (
+    requestId?: string,
+    message = 'Contact deleted.',
+  ) => replyContact(HILOS_CONTACTS_CONTACT_DELETE_ACTION, message, requestId)
+  const replyContactUpdate = () =>
+    replyContact(HILOS_CONTACTS_CONTACT_UPDATE_ACTION, 'Contact saved.')
 
   return {
     scopes,
@@ -329,6 +337,7 @@ function harness(options: { viewer?: boolean; withLayout?: boolean } = {}) {
     replyBlockAdd,
     replyBlockDelete,
     replyContactDelete,
+    replyContactUpdate,
   }
 }
 
@@ -671,16 +680,21 @@ describe('HilosContactsPage (admin)', () => {
       'contacts-admin-add-contact-1',
       'contacts-block-edit-open-1',
       'contacts-block-delete-open-1',
+      'contacts-admin-contact-edit-10',
       'contacts-admin-contact-delete-10',
+      'contacts-admin-contact-edit-12',
       'contacts-admin-contact-delete-12',
+      'contacts-admin-contact-edit-11',
       'contacts-admin-contact-delete-11',
       'contacts-admin-add-contact-2',
       'contacts-block-edit-open-2',
       'contacts-block-delete-open-2',
+      'contacts-admin-contact-edit-20',
       'contacts-admin-contact-delete-20',
       'contacts-admin-add-contact-4',
       'contacts-block-edit-open-4',
       'contacts-block-delete-open-4',
+      'contacts-admin-contact-edit-40',
       'contacts-admin-contact-delete-40',
       'contacts-admin-add-contact-3',
       'contacts-block-edit-open-3',
@@ -1061,13 +1075,14 @@ describe('HilosContactsPage (admin)', () => {
         .text(),
     ).toBe('Hidden')
     expect(adminPage.find('[data-id="hilos-hidden"]').exists()).toBe(false)
-    // Add block, Add contact, Edit, block delete, and row delete openers stay clickable in view mode, while submission inside each modal is disabled.
+    // Viewers can open each modal and read it with submission disabled.
     const openers = adminPage.findAll('button')
     expect(openers.map((button) => button.attributes('data-id'))).toEqual([
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
       'contacts-block-edit-open-1',
       'contacts-block-delete-open-1',
+      'contacts-admin-contact-edit-1',
       'contacts-admin-contact-delete-1',
       'contacts-admin-add-contact-2',
       'contacts-block-edit-open-2',
@@ -1481,4 +1496,132 @@ describe('HilosContactsPage (admin)', () => {
     expect(view.find('[data-id="contacts-admin-block-1"]').exists()).toBe(false)
     expect(document.activeElement).toBe(content)
   })
+})
+
+describe('HilosContactsPage contact editing', () => {
+  it('opens the visible and hidden contacts by their named Edit buttons and returns focus on Cancel', async () => {
+    const { view, answer } = harness({ viewer: true })
+    answer({
+      blocks: [blockRow({ id: 1 })],
+      contacts: [
+        contactRow({ id: 10, blockId: 1, label: 'General desk' }),
+        contactRow({
+          id: 11,
+          blockId: 1,
+          label: 'Private desk',
+          visible: false,
+        }),
+      ],
+    })
+    await nextTick()
+
+    for (const [id, label] of [
+      [10, 'General desk'],
+      [11, 'Private desk'],
+    ] as const) {
+      const row = view.get(`[data-id="contacts-admin-contact-${id}"]`)
+      expect(
+        row.findAll('button').map((button) => button.attributes('aria-label')),
+      ).toEqual([`Edit contact ${label}`, `Delete contact ${label}`])
+      const opener = row.get(`[data-id="contacts-admin-contact-edit-${id}"]`)
+        .element as HTMLButtonElement
+      expect(opener.textContent?.trim()).toBe('Edit')
+      opener.focus()
+      opener.click()
+      await flushPromises()
+      expect(
+        document.querySelector('[data-id="modal"]')?.getAttribute('aria-label'),
+      ).toBe('Edit contact')
+      expect(
+        document.querySelector<HTMLInputElement>(
+          '[data-id="hilos-contact-modal-label"]',
+        )?.value,
+      ).toBe(label)
+      expect(
+        document.querySelector<HTMLButtonElement>(
+          '[data-id="hilos-contact-modal-submit"]',
+        )?.disabled,
+      ).toBe(true)
+
+      document
+        .querySelector<HTMLButtonElement>(
+          '[data-id="hilos-contact-modal-cancel"]',
+        )!
+        .click()
+      await flushPromises()
+      expect(
+        document.querySelector('[data-id="hilos-contact-modal"]'),
+      ).toBeNull()
+      expect(document.activeElement).toBe(opener)
+    }
+  })
+
+  it.each(['delta first', 'reply first'] as const)(
+    'returns focus to the page when a saved contact moves (%s)',
+    async (order) => {
+      const { view, scope, answer, requests, replyContactUpdate } = harness()
+      answer({
+        blocks: [blockRow({ id: 1 }), blockRow({ id: 2 })],
+        contacts: [contactRow({ id: 10, blockId: 1 })],
+      })
+      await nextTick()
+
+      const root = view.get('[data-id="contacts-admin-content"]').element
+      const opener = view.get('[data-id="contacts-admin-contact-edit-10"]')
+        .element as HTMLButtonElement
+      opener.focus()
+      opener.click()
+      await flushPromises()
+
+      const blockSelect = document.querySelector<HTMLSelectElement>(
+        '[data-id="hilos-contact-modal-block"]',
+      )!
+      blockSelect.value = '2'
+      blockSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      await nextTick()
+      document
+        .querySelector<HTMLButtonElement>(
+          '[data-id="hilos-contact-modal-submit"]',
+        )!
+        .click()
+      await nextTick()
+      expect(requests()).toHaveLength(1)
+      expect(requests()[0]).toMatchObject({
+        action: HILOS_CONTACTS_CONTACT_UPDATE_ACTION,
+        data: { id: 10, blockId: 2, expectedBlockId: 1 },
+      })
+
+      const delta = async () => {
+        ingest(scope, { entities: { [CONTACTS_SLOT]: { id: 10, blockId: 2 } } })
+        await flushPromises()
+        expect(opener.isConnected).toBe(false)
+        expect(
+          view
+            .get('[data-id="contacts-admin-block-2"]')
+            .find('[data-id="contacts-admin-contact-10"]')
+            .exists(),
+        ).toBe(true)
+      }
+      const reply = async () => {
+        replyContactUpdate()
+        await flushPromises()
+        expect(
+          document.querySelector('[data-id="hilos-contact-modal"]'),
+        ).toBeNull()
+      }
+
+      if (order === 'delta first') {
+        await delta()
+        expect(
+          document.querySelector('[data-id="hilos-contact-modal"]'),
+        ).not.toBeNull()
+        await reply()
+      } else {
+        await reply()
+        expect(document.activeElement).toBe(opener)
+        await delta()
+      }
+      expect(document.activeElement).toBe(root)
+    },
+  )
 })

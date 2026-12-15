@@ -116,6 +116,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_contacts_block_delete',
         'hilos_contacts_block_update',
         'hilos_contacts_contact_delete',
+        'hilos_contacts_contact_update',
         'hilos_daemon_agent_restart',
         'hilos_i18n_country_add',
         'hilos_i18n_country_delete',
@@ -568,6 +569,50 @@ final class AdminViewModeGateTest extends IntegrationTestCase
                     self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
                     self::assertSame($requestId, $frames[0]->data->data->requestId);
                     self::assertSame(HilosSignalConstants::HILOS_CONTACTS_BLOCK_UPDATE, $frames[0]->data->data->action);
+                    $expectedCode = $viewMode ? 'view_mode' : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden');
+                    self::assertSame(
+                        $requestId === null && $expectedCode === 'forbidden' ? null : $expectedCode,
+                        $frames[0]->data->data->errorCode,
+                    );
+                    self::assertNull($frames[0]->data->data->errorType);
+                    self::assertNull($frames[0]->data->data->errorDetail);
+                }
+            }
+        }
+    }
+
+    public function testContactsContactUpdateIsRefusedBeforeTheWriterForGuestAndNonAdmin(): void
+    {
+        foreach ([true, false] as $viewMode) {
+            $this->switchMode($viewMode);
+            foreach ([self::ANONYMOUS_KEY, self::VISITOR_KEY] as $acceptKey) {
+                foreach ([null, 'contacts-contact-update'] as $requestId) {
+                    $this->drainSignals();
+                    $this->dispatch(
+                        HilosPageConstants::HILOS_CONTACTS,
+                        $acceptKey,
+                        HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE,
+                        [
+                            'id' => 1,
+                            'blockId' => 2,
+                            'type' => 'email',
+                            'value' => 'help@example.com',
+                            'label' => 'Help desk',
+                            'expectedBlockId' => 1,
+                            'expectedType' => 'email',
+                            'expectedValue' => 'support@example.com',
+                            'expectedLabel' => 'Support',
+                        ],
+                        $requestId,
+                    );
+                    $frames = [];
+                    while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                        $frames[] = $frame;
+                    }
+                    self::assertCount(1, $frames, 'Only a gate refusal; no ask forwarded to ContactsLibraryAgent');
+                    self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
+                    self::assertSame($requestId, $frames[0]->data->data->requestId);
+                    self::assertSame(HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE, $frames[0]->data->data->action);
                     $expectedCode = $viewMode ? 'view_mode' : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden');
                     self::assertSame(
                         $requestId === null && $expectedCode === 'forbidden' ? null : $expectedCode,

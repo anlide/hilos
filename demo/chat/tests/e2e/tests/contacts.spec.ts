@@ -49,6 +49,8 @@ import {
 //   adding a label-free Telegram contact last in its block, switching to an
 //   empty block for a labeled GitHub contact, live guest /contacts delivery
 //   without reload, and persistence across reload.
+// - Edit contact modal: an open block draft takes another admin's saved label,
+//   then the same contact moves to the end of the destination block live.
 // - Admin block edit: two admins and an open guest page merge a title draft
 //   with a live description clear and show the saved block without reload.
 
@@ -623,10 +625,10 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
       emptySection.getByTestId('contacts-admin-block-empty'),
     ).toHaveText('No contacts in this block yet.')
 
-    await expect(content.getByRole('button')).toHaveCount(9)
+    await expect(content.getByRole('button')).toHaveCount(11)
     await expect(addBlockOpen).toBeVisible()
     await expect(addBlockOpen).toHaveText('Add block')
-    await expect(supportSection.getByRole('button')).toHaveCount(5)
+    await expect(supportSection.getByRole('button')).toHaveCount(7)
     const supportAddButton = supportSection.getByTestId(
       `contacts-admin-add-contact-${supportBlock.id}`,
     )
@@ -1694,6 +1696,173 @@ test('admin adds contacts in a modal with type validation, live guest delivery, 
         await guestContext.close()
       }
     }
+  }
+})
+
+test('two admins merge a live contact label into an open move draft without reload', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  const sourceTitle = 'Support channels'
+  const destinationTitle = 'Project channels'
+  const contactLabel = 'Support inbox'
+  const updatedLabel = 'Project support inbox'
+  const residentLabel = 'Project inbox'
+  const contactValue = 'support@example.com'
+
+  const source = await contacts.block({
+    title: sourceTitle,
+    description: null,
+    position: 1,
+  })
+  const destination = await contacts.block({
+    title: destinationTitle,
+    description: null,
+    position: 2,
+  })
+  const contact = await contacts.contact({
+    blockId: source.id,
+    type: 'email',
+    value: contactValue,
+    label: contactLabel,
+    visible: true,
+    position: 1,
+  })
+  await contacts.contact({
+    blockId: destination.id,
+    type: 'email',
+    value: 'project@example.com',
+    label: residentLabel,
+    visible: true,
+    position: 1,
+  })
+
+  const secondPage = await browser.newPage()
+  try {
+    const guestPage = await browser.newPage()
+    try {
+      for (const adminPage of [page, secondPage]) {
+        await createTestAdmin(expect, adminPage)
+        await gotoPage(
+          expect,
+          adminPage,
+          resolveHilosPath(HilosPages.CONTACTS),
+          PAGE_READY,
+        )
+      }
+      await gotoPage(
+        expect,
+        guestPage,
+        resolveHilosPath(HilosPages.PUBLIC_CONTACTS),
+        PAGE_READY,
+      )
+
+      const documents = await Promise.all(
+        [page, secondPage, guestPage].map(watchClientDocument),
+      )
+      try {
+        const sourceId = `contacts-admin-block-${source.id}`
+        const destinationId = `contacts-admin-block-${destination.id}`
+        const rowId = `contacts-admin-contact-${contact.id}`
+        const editId = `contacts-admin-contact-edit-${contact.id}`
+        const guestBlocks = guestPage.getByTestId('contacts-block')
+        const guestSource = guestBlocks.filter({
+          has: guestPage.getByRole('heading', {
+            name: sourceTitle,
+            exact: true,
+          }),
+        })
+        const guestDestination = guestBlocks.filter({
+          has: guestPage.getByRole('heading', {
+            name: destinationTitle,
+            exact: true,
+          }),
+        })
+        const firstDialog = page.getByRole('dialog', { name: 'Edit contact' })
+        const secondDialog = secondPage.getByRole('dialog', {
+          name: 'Edit contact',
+        })
+        const firstBlock = firstDialog.getByTestId('hilos-contact-modal-block')
+        const firstLabel = firstDialog.getByTestId('hilos-contact-modal-label')
+
+        await test.step('the first admin drafts a move from the current block', async () => {
+          await expect(guestSource.getByTestId('contacts-link')).toHaveText([
+            contactLabel,
+          ])
+          await expect(
+            guestDestination.getByTestId('contacts-link'),
+          ).toHaveText([residentLabel])
+          await page.getByTestId(sourceId).getByTestId(editId).click()
+          await expect(firstDialog).toBeVisible()
+          await expect(firstLabel).toHaveValue(contactLabel)
+          await expect(firstBlock).toHaveValue(String(source.id))
+          await firstBlock.selectOption(String(destination.id))
+        })
+
+        await test.step('the second admin saves a label that reaches the open move draft', async () => {
+          await secondPage.getByTestId(sourceId).getByTestId(editId).click()
+          await expect(secondDialog).toBeVisible()
+          await typeInto(
+            secondDialog.getByTestId('hilos-contact-modal-label'),
+            updatedLabel,
+          )
+          await clickSubmit(
+            expect,
+            secondDialog.getByTestId('hilos-contact-modal-submit'),
+          )
+          await expect(secondDialog).toBeHidden()
+          await expect(
+            secondPage.getByTestId('hilos-toast-success'),
+          ).toContainText('Contact saved.')
+          await expect(firstLabel).toHaveValue(updatedLabel)
+          await expect(firstBlock).toHaveValue(String(destination.id))
+          await expect(guestSource.getByTestId('contacts-link')).toHaveText([
+            updatedLabel,
+          ])
+        })
+
+        await test.step('saving moves the same contact to the end of the destination', async () => {
+          await clickSubmit(
+            expect,
+            firstDialog.getByTestId('hilos-contact-modal-submit'),
+          )
+          await expect(firstDialog).toBeHidden()
+          await expect(page.getByTestId('hilos-toast-success')).toContainText(
+            'Contact saved.',
+          )
+
+          for (const adminPage of [page, secondPage]) {
+            const adminSource = adminPage.getByTestId(sourceId)
+            const adminDestination = adminPage.getByTestId(destinationId)
+            await expect(adminSource.getByRole('link')).toHaveCount(0)
+            await expect(adminDestination.getByRole('link')).toHaveText([
+              residentLabel,
+              updatedLabel,
+            ])
+            await expect(
+              adminDestination.getByTestId(rowId).getByRole('link'),
+            ).toHaveText(updatedLabel)
+          }
+          await expect(guestSource).toHaveCount(0)
+          const guestLinks = guestDestination.getByTestId('contacts-link')
+          await expect(guestLinks).toHaveText([residentLabel, updatedLabel])
+          await expect(guestLinks.last()).toHaveAttribute(
+            'href',
+            `mailto:${contactValue}`,
+          )
+          await Promise.all(documents.map((document) => document.unchanged()))
+        })
+      } finally {
+        await Promise.allSettled(
+          documents.map((document) => document.dispose()),
+        )
+      }
+    } finally {
+      await guestPage.close()
+    }
+  } finally {
+    await secondPage.close()
   }
 })
 

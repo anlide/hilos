@@ -1,13 +1,17 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import {
   createHilosContactAdd,
+  createHilosContactEdit,
   HILOS_CONTACT_ADD_ACTION,
+  HILOS_CONTACTS_CONTACT_UPDATE_ACTION,
   type HilosAdminContactBlock,
+  type HilosAdminContactItem,
   type HilosAdminContactsState,
   type HilosContactTypeOption,
 } from '@hilos/core/admin/contacts'
 import {
   ActionLifecycle,
+  bindAdminAccess,
   createSignal,
   DEFAULT_SPINNER_DELAY_MS,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
@@ -16,6 +20,7 @@ import {
   HilosPages,
   hilosToasts,
   ScopeManager,
+  USER_ENTITY_TYPE,
   type WebSocketLike,
 } from '@hilos/core/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -119,11 +124,19 @@ function harness(
   const actions = new ActionLifecycle(connection)
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.CONTACTS)
+  const user = { type: USER_ENTITY_TYPE, id: 1 }
+  scopes.session.entities.upsert(user, { admin: mode !== 'viewer' })
+  scopes.session.data.set('currentUser', user)
+  scopes.session.data.set('adminViewMode', mode === 'viewer')
+  const unbindAccess = bindAdminAccess(scopes)
   const state = createSignal<HilosAdminContactsState>(initialState)
-  const add = createHilosContactAdd({ scopes, actions }, state)
+  const context = { scopes, actions }
+  const add = createHilosContactAdd(context, state)
+  const edit = createHilosContactEdit(context, state)
   connection.connect()
   listeners.get('open')?.({})
   add.start()
+  edit.start()
 
   const opener = document.createElement('button')
   opener.type = 'button'
@@ -136,6 +149,7 @@ function harness(
       return () =>
         h(HilosContactModal, {
           add,
+          edit,
           blocks: current.value.blocks,
           contactTypes: current.value.contactTypes,
         })
@@ -155,12 +169,15 @@ function harness(
   cleanups.push(() => {
     view.unmount()
     add.dispose()
+    edit.dispose()
+    unbindAccess()
     connection.close()
     opener.remove()
   })
 
   return {
     add,
+    edit,
     state,
     scopes,
     sent,
@@ -172,19 +189,26 @@ function harness(
       opener.click()
       await settled()
     },
+    async openEdit() {
+      opener.onclick = () => edit.open(10)
+      opener.focus()
+      opener.click()
+      await settled()
+    },
     reply(
       requestId = String(sent.at(-1)?.requestId),
       success = true,
       message: string | null = 'Contact added.',
       reason = 'Enter a valid email address.',
     ) {
+      const request = sent.find((frame) => frame.requestId === requestId)
       listeners.get('message')?.({
         data: JSON.stringify({
           type: success ? 'action_success' : 'action_error',
           requestId,
           outcome: success ? 'success' : 'fail',
           data: {
-            action: HILOS_CONTACT_ADD_ACTION,
+            action: request?.action ?? HILOS_CONTACT_ADD_ACTION,
             ...(success
               ? message === null
                 ? {}
@@ -786,4 +810,274 @@ describe('HilosContactModal', () => {
       expect(h.add.openState.get()).toBe(false)
     },
   )
+})
+
+function stateWithContact(
+  overrides: Partial<HilosAdminContactItem> = {},
+): HilosAdminContactsState {
+  const block = makeBlock(1, 'General')
+  return makeState({
+    blocks: [
+      {
+        ...block,
+        contacts: [
+          {
+            id: 10,
+            blockId: 1,
+            type: 'linkedin',
+            typeLabel: 'LinkedIn',
+            value: 'in/alice',
+            label: 'Alice',
+            displayText: 'Alice',
+            icon: 'bi-linkedin',
+            href: 'https://linkedin.com/in/alice',
+            position: 1,
+            visible: true,
+            ...overrides,
+          },
+        ],
+      },
+      makeBlock(2, 'Project'),
+    ],
+  })
+}
+
+describe('HilosContactModal editing', () => {
+  it('prefills the live contact, focuses Type and updates the hint without changing Value', async () => {
+    const h = harness('admin', stateWithContact())
+    await h.openEdit()
+
+    expect(element('modal').getAttribute('aria-label')).toBe('Edit contact')
+    expect(document.activeElement).toBe(typeSelect())
+    expect(typeSelect().value).toBe('linkedin')
+    expect(valueInput().value).toBe('in/alice')
+    expect(labelInput().value).toBe('Alice')
+    expect(blockSelect().value).toBe('1')
+    expect(valueIcon().classList.contains('bi-linkedin')).toBe(true)
+    expect(valueInput().getAttribute('aria-describedby')).toBe(valueHint().id)
+    const notice = element('hilos-contact-modal-block-notice-slot')
+
+    await selectType('github')
+    expect(valueInput().value).toBe('in/alice')
+    expect(valueHint().textContent).toContain('Owner, owner/repo')
+    expect(valueIcon().classList.contains('bi-github')).toBe(true)
+    expect(element('hilos-contact-modal-block-notice-slot')).toBe(notice)
+  })
+
+  it.each(['admin', 'viewer', 'takeover'] as const)(
+    'uses the same verdict for Save and form submit in %s mode',
+    async (mode) => {
+      const h = harness(mode, stateWithContact())
+      await h.openEdit()
+      expect(submitButton().textContent?.trim()).toBe('Save')
+      expect(submitButton().form).toBe(valueInput().form)
+      expect(submitButton().disabled).toBe(true)
+      submitForm()
+      expect(h.sent).toEqual([])
+
+      await setValue(' ')
+      expect(submitButton().disabled).toBe(true)
+      submitForm()
+      expect(h.sent).toEqual([])
+      await setValue('in/bob')
+
+      if (mode !== 'admin') {
+        expect(valueInput().disabled).toBe(false)
+        expect(valueInput().value).toBe('in/bob')
+        expect(cancelButton().disabled).toBe(false)
+        expect(submitButton().disabled).toBe(true)
+        expect(submitButton().getAttribute('aria-describedby')).toContain(
+          mode === 'viewer'
+            ? HILOS_VIEW_MODE_STRIP_TEXT_ID
+            : HILOS_IMPERSONATION_STRIP_TEXT_ID,
+        )
+        submitButton().click()
+        submitForm()
+        expect(h.sent).toEqual([])
+        return
+      }
+
+      expect(submitButton().disabled).toBe(false)
+      submitButton().click()
+      submitForm()
+      await settled()
+      expect(h.sent).toEqual([
+        {
+          type: 'action',
+          action: HILOS_CONTACTS_CONTACT_UPDATE_ACTION,
+          requestId: expect.any(String),
+          data: {
+            id: 10,
+            blockId: 1,
+            type: 'linkedin',
+            value: 'in/bob',
+            label: 'Alice',
+            expectedBlockId: 1,
+            expectedType: 'linkedin',
+            expectedValue: 'in/alice',
+            expectedLabel: 'Alice',
+          },
+        },
+      ])
+      expect(cancelButton().disabled).toBe(true)
+      expect(h.edit.opened.get()).toBe(true)
+      h.reply(undefined, true, 'Contact saved.')
+      await settled()
+      expect(h.edit.opened.get()).toBe(false)
+      expect(hilosToasts.toasts.get().map(({ message }) => message)).toEqual([
+        'Contact saved.',
+      ])
+    },
+  )
+
+  it('waits for the Save reply without showing a conflict for its normalized label', async () => {
+    const h = harness('admin', stateWithContact({ label: 'Support' }))
+    await h.openEdit()
+    const noticeSlot = element('hilos-contact-modal-block-notice-slot')
+    await setLabel('  Help desk  ')
+    submitButton().click()
+    expect(h.sent).toHaveLength(1)
+    expect(h.sent[0]).toMatchObject({
+      action: HILOS_CONTACTS_CONTACT_UPDATE_ACTION,
+      data: { label: '  Help desk  ', expectedLabel: 'Support' },
+    })
+
+    h.state.set(stateWithContact({ label: 'Help desk' }))
+    await settled()
+    expect(h.edit.saving.get()).toBe(true)
+    expect(element('hilos-contact-modal-block-notice-slot')).toBe(noticeSlot)
+    expect(noticeSlot.textContent).not.toContain('Label changed elsewhere')
+    expect(labelInput().value).toBe('  Help desk  ')
+
+    h.reply(undefined, true, 'Contact saved.')
+    await settled()
+    expect(document.querySelector('[data-id="hilos-contact-modal"]')).toBeNull()
+  })
+
+  it('shows the live conflict and restores the choices after the Save is refused', async () => {
+    const h = harness('admin', stateWithContact({ label: 'Support' }))
+    await h.openEdit()
+    await setLabel('Help desk')
+    submitButton().click()
+
+    h.state.set(stateWithContact({ label: 'Customer service' }))
+    await settled()
+    expect(document.querySelector('[data-id="conflict-choices"]')).toBeNull()
+
+    const reason =
+      'The contact changed elsewhere. Review the current values and save again.'
+    h.reply(undefined, false, null, reason)
+    await settled()
+
+    expect(element('hilos-contact-modal-error').textContent).toContain(reason)
+    expect(element('hilos-contact-modal-block-notice').textContent).toContain(
+      'Label changed elsewhere to "Customer service". Your draft: "Help desk".',
+    )
+    expect(labelInput().value).toBe('Help desk')
+    expect(element<HTMLButtonElement>('conflict-accept-mine').disabled).toBe(
+      false,
+    )
+    expect(element<HTMLButtonElement>('conflict-accept-theirs').disabled).toBe(
+      false,
+    )
+  })
+
+  it('shows both addresses and takes the incoming pair without losing an edited label', async () => {
+    const h = harness('admin', stateWithContact())
+    await h.openEdit()
+    await selectType('github')
+    await setLabel('Contact owner')
+    h.state.set(stateWithContact({ value: 'in/bob' }))
+    await settled()
+
+    const notice = element('hilos-contact-modal-block-notice')
+    expect(notice.textContent).toContain('LinkedIn: in/bob')
+    expect(notice.textContent).toContain('GitHub: in/alice')
+    expect(typeSelect().value).toBe('github')
+    expect(valueInput().value).toBe('in/alice')
+    expect(submitButton().disabled).toBe(true)
+    submitForm()
+    expect(h.sent).toEqual([])
+
+    element('conflict-accept-theirs').click()
+    await settled()
+    expect(typeSelect().value).toBe('linkedin')
+    expect(valueInput().value).toBe('in/bob')
+    expect(labelInput().value).toBe('Contact owner')
+    expect(submitButton().disabled).toBe(false)
+  })
+
+  it('keeps the draft on refusal, allows correction, and isolates the next opening', async () => {
+    const h = harness('admin', stateWithContact())
+    await h.openEdit()
+    await setValue('Bob')
+    submitForm()
+    h.reply(undefined, false, null, 'Enter a valid LinkedIn address.')
+    await settled()
+    expect(element('hilos-contact-modal-error').textContent).toContain(
+      'Enter a valid LinkedIn address.',
+    )
+    expect(valueInput().value).toBe('Bob')
+    expect(hilosToasts.toasts.get()).toEqual([])
+
+    await setValue('in/bob')
+    submitForm()
+    expect(h.sent.at(-1)?.data).toMatchObject({
+      value: 'in/bob',
+      expectedValue: 'in/alice',
+    })
+    h.reply(undefined, true, 'Contact saved.')
+    await settled()
+    expect(h.edit.opened.get()).toBe(false)
+
+    await h.openEdit()
+    await setValue('in/carol')
+    submitForm()
+    const oldRequest = String(h.sent.at(-1)?.requestId)
+    h.scopes.openPage(HilosPages.CONTACTS)
+    await settled()
+    await h.openEdit()
+    await setLabel('New draft')
+    valueInput().focus()
+    h.reply(oldRequest, false, null, 'This contact no longer exists.')
+    await settled()
+    expect(labelInput().value).toBe('New draft')
+    expect(element('hilos-contact-modal-error').textContent).not.toContain(
+      'This contact no longer exists.',
+    )
+    expect(document.activeElement).toBe(valueInput())
+  })
+
+  it('keeps a deleted block selection, then leaves a deleted contact draft available to copy', async () => {
+    const initial = stateWithContact()
+    const h = harness('admin', initial)
+    await h.openEdit()
+    await setLabel('My draft')
+    await selectBlock(2)
+    h.state.set(makeState({ blocks: initial.blocks.slice(0, 1) }))
+    await settled()
+    expect(blockSelect().selectedOptions[0]?.textContent?.trim()).toBe(
+      'Deleted block',
+    )
+    expect(submitButton().disabled).toBe(true)
+    await selectBlock(1)
+    expect(submitButton().disabled).toBe(false)
+
+    h.state.set(makeState())
+    await settled()
+    expect(labelInput().value).toBe('My draft')
+    expect(labelInput().disabled).toBe(false)
+    expect(valueInput().value).toBe('in/alice')
+    expect(submitButton().textContent?.trim()).toBe('Deleted')
+    expect(submitButton().disabled).toBe(true)
+    expect(document.querySelector('[data-id="conflict-choices"]')).toBeNull()
+    submitForm()
+    expect(h.sent).toEqual([])
+
+    cancelButton().click()
+    await settled()
+    expect(element('modal-confirm').getAttribute('aria-label')).toBe(
+      'Discard changes?',
+    )
+  })
 })

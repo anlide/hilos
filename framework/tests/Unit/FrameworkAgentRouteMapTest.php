@@ -164,6 +164,7 @@ use Hilos\Contacts\DTO\ContactsBlockDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
+use Hilos\Contacts\DTO\ContactsContactUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
@@ -688,6 +689,7 @@ final class FrameworkAgentRouteMapTest extends TestCase
                 HilosSignalConstants::CONTACTS_BLOCK_UPDATE => [ContactsBlockUpdateSignalData::class],
                 HilosSignalConstants::CONTACTS_CONTACT_ADD => [ContactsContactAddSignalData::class],
                 HilosSignalConstants::CONTACTS_CONTACT_DELETE => [ContactsContactDeleteSignalData::class],
+                HilosSignalConstants::CONTACTS_CONTACT_UPDATE => [ContactsContactUpdateSignalData::class],
             ],
             'actions' => [],
             'commands' => [

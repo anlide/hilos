@@ -1,12 +1,13 @@
 <!-- Admin /hilos/contacts page: section view rendering the intro line, every
 contact block and contact (including empty blocks and hidden contacts) in
 `(position, id)` order under the shared section head, modal block and contact
-creation, block edit, and block and contact deletion confirmation. Styling is
+creation and editing, and block and contact deletion confirmation. Styling is
 Bootstrap classes only, no CSS of its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
   createHilosContactAdd,
   createHilosContactDelete,
+  createHilosContactEdit,
   createHilosContactsAdmin,
   createHilosContactsBlockAdd,
   createHilosContactsBlockDelete,
@@ -49,6 +50,7 @@ const addContact = createHilosContactAdd(props.context, stateSignal)
 const blockDelete = createHilosContactsBlockDelete(props.context, stateSignal)
 const blockEdit = createHilosContactsBlockEdit(props.context, stateSignal)
 const contactDelete = createHilosContactDelete(props.context, stateSignal)
+const contactEdit = createHilosContactEdit(props.context, stateSignal)
 const contentRoot = ref<HTMLElement | null>(null)
 
 watch(
@@ -61,9 +63,8 @@ watch(
   { flush: 'post' },
 )
 
-// A deleted block's list delta and action_success can arrive in either order:
-// when action_success closes the modal first, focus returns to the block's
-// delete button, which disappears on the delta redraw; keep focus in the root.
+// When action_success arrives before a list delta, the closing modal can return
+// focus to an opener that the redraw then removes. Keep focus in the root.
 watch(
   () => state.value.blocks,
   () => {
@@ -99,6 +100,7 @@ onMounted(() => {
   blockDelete.start()
   blockEdit.start()
   contactDelete.start()
+  contactEdit.start()
 })
 onUnmounted(() => {
   blockAdd.dispose()
@@ -106,6 +108,7 @@ onUnmounted(() => {
   blockDelete.dispose()
   blockEdit.dispose()
   contactDelete.dispose()
+  contactEdit.dispose()
 })
 </script>
 
@@ -253,7 +256,7 @@ onUnmounted(() => {
                   contact.typeLabel
                 }}</span>
               </div>
-              <div class="d-flex align-items-center gap-2 flex-shrink-0">
+              <div class="d-flex flex-wrap align-items-center gap-2">
                 <span
                   v-if="!contact.visible"
                   class="badge rounded-pill text-bg-secondary"
@@ -261,6 +264,15 @@ onUnmounted(() => {
                   ><i class="bi bi-eye-slash me-1" aria-hidden="true"></i
                   >Hidden</span
                 >
+                <button
+                  type="button"
+                  class="btn btn-sm btn-outline-secondary"
+                  :aria-label="`Edit contact ${contact.displayText}`"
+                  :data-id="`contacts-admin-contact-edit-${contact.id}`"
+                  @click="contactEdit.open(contact.id)"
+                >
+                  Edit
+                </button>
                 <button
                   type="button"
                   class="btn btn-sm btn-outline-danger"
@@ -287,6 +299,7 @@ onUnmounted(() => {
     <HilosContactsBlockDelete :remove="blockDelete" />
     <HilosContactModal
       :add="addContact"
+      :edit="contactEdit"
       :blocks="state.blocks"
       :contact-types="state.contactTypes"
     />

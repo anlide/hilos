@@ -3752,6 +3752,12 @@ final class HilosSignalConstants
     /** Contacts gatekeeper → contacts library: create a contact and report its outcome. */
     public const string CONTACTS_CONTACT_ADD = 'contacts_contact_add';
 
+    /** Browser → Contacts admin page: edit one contact. */
+    public const string HILOS_CONTACTS_CONTACT_UPDATE = 'hilos_contacts_contact_update';
+
+    /** Contacts gatekeeper → Contacts library: update a contact against its expected snapshot. */
+    public const string CONTACTS_CONTACT_UPDATE = 'contacts_contact_update';
+
     /** Contacts library → Contacts admin page: outcome of a handed-over write. */
     public const string HILOS_CONTACTS_WRITE_DONE = 'hilos_contacts_write_done';
 

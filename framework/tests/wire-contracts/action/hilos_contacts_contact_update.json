@@ -1,0 +1,96 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_contacts_contact_update",
+        "data": {
+          "id": 1,
+          "blockId": 2,
+          "type": "email",
+          "value": "help@example.com",
+          "label": "Help desk",
+          "expectedBlockId": 1,
+          "expectedType": "email",
+          "expectedValue": "support@example.com",
+          "expectedLabel": "Support"
+        },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "request-clear-label": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_contacts_contact_update",
+        "data": {
+          "id": 1,
+          "blockId": 2,
+          "type": "email",
+          "value": "help@example.com",
+          "label": null,
+          "expectedBlockId": 1,
+          "expectedType": "email",
+          "expectedValue": "support@example.com",
+          "expectedLabel": "Support"
+        },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_contacts_contact_update",
+          "requestId": "1",
+          "message": "Contact saved."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused-invalid-value": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_contact_update",
+          "requestId": "1",
+          "reason": "Enter a valid email address."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "refused-stale": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_contact_update",
+          "requestId": "1",
+          "reason": "The contact changed elsewhere. Review the current values and save again."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "refused-missing": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_contacts_contact_update",
+          "requestId": "1",
+          "reason": "This contact no longer exists."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

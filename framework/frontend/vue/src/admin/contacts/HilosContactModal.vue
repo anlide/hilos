@@ -1,17 +1,16 @@
-<!-- Add-contact modal owned by HilosContactsPage: creates a new contact inside
-an existing block without row-edit merging (new contacts get a server-assigned
-id and all format validation stays on the server). Styling is Bootstrap classes
-only, no CSS of its own (styling-rules.md). -->
+<!-- The Contacts page uses this form to add a contact or to edit a live one. -->
 <script setup lang="ts">
 import {
   HILOS_CONTACT_ADD_COPY,
   type HilosAdminContactBlock,
   type HilosContactAdd,
+  type HilosContactEdit,
   type HilosContactTypeOption,
 } from '@hilos/core/admin/contacts'
 import { hilosToasts, type ActionHandle } from '@hilos/core/base'
-import { computed, ref, shallowRef, useId, watch } from 'vue'
+import { computed, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
 
+import ConflictActions from '../../ConflictActions.vue'
 import HilosActionError from '../../HilosActionError.vue'
 import HilosEditNotice from '../../HilosEditNotice.vue'
 import HilosModal from '../../HilosModal.vue'
@@ -23,6 +22,8 @@ import { useTrackedAction } from '../../useTrackedAction.js'
 const props = defineProps<{
   /** Add-contact modal controller owned by the Contacts admin page. */
   add: HilosContactAdd
+  /** Session editing one live contact. */
+  edit: HilosContactEdit
   /** Live contact blocks ordered by `(position, id)`. */
   blocks: readonly HilosAdminContactBlock[]
   /** Closed contact-type catalog delivered by the server. */
@@ -30,14 +31,35 @@ const props = defineProps<{
 }>()
 
 const copy = HILOS_CONTACT_ADD_COPY
-const openState = useSignal(props.add.openState)
-const draft = useSignal(props.add.draft)
-const selectedType = useSignal(props.add.selectedType)
-const selectedBlockExists = useSignal(props.add.selectedBlockExists)
-const dirty = useSignal(props.add.dirty)
-const saving = useSignal(props.add.saving)
-const submitAvailable = useSignal(props.add.submitAvailable)
-const canSubmit = useSignal(props.add.canSubmit)
+const editRefusalTitle = "Couldn't save the contact"
+const addOpened = useSignal(props.add.openState)
+const addDraft = useSignal(props.add.draft)
+const addType = useSignal(props.add.selectedType)
+const addDirty = useSignal(props.add.dirty)
+const addSaving = useSignal(props.add.saving)
+const addAvailable = useSignal(props.add.submitAvailable)
+const addCanSubmit = useSignal(props.add.canSubmit)
+const editOpened = useSignal(props.edit.opened)
+const editDraft = useSignal(props.edit.form)
+const editState = useSignal(props.edit.state)
+const editSaving = useSignal(props.edit.saving)
+const editAvailable = useSignal(props.edit.saveAvailable)
+const editCanSave = useSignal(props.edit.canSave)
+const editSaveLabel = useSignal(props.edit.saveLabel)
+const editNotice = useSignal(props.edit.noticeText)
+const editing = ref(false)
+const draft = computed(() => (editing.value ? editDraft.value : addDraft.value))
+const selectedType = computed(() =>
+  editing.value
+    ? props.contactTypes.find((option) => option.key === draft.value.type)
+    : addType.value,
+)
+const dirty = computed(() =>
+  editing.value ? editState.value.dirty : addDirty.value,
+)
+const saving = computed(() =>
+  editing.value ? editSaving.value : addSaving.value,
+)
 const { locked } = useLookOnly()
 
 const baseId = useId()
@@ -52,9 +74,11 @@ const blockId = `${baseId}-block`
 const blockSelect = ref<HTMLSelectElement | null>(null)
 
 const open = computed({
-  get: () => openState.value,
+  get: () => (editing.value ? editOpened.value : addOpened.value),
   set: (next: boolean) => {
-    if (!next) props.add.close()
+    if (next) return
+    if (editing.value) props.edit.close()
+    else props.add.close()
   },
 })
 
@@ -63,8 +87,29 @@ const selectedBlockValue = computed(() =>
 )
 
 const blockDeleted = computed(
-  () => draft.value.blockId !== null && !selectedBlockExists.value,
+  () =>
+    draft.value.blockId !== null &&
+    !props.blocks.some((block) => block.id === draft.value.blockId),
 )
+
+const noticeKind = computed(() => {
+  const kind = editing.value ? (editState.value.notice?.kind ?? null) : null
+  // The normalized label can arrive in the live row before the Save reply.
+  const visibleKind = kind === 'conflict' && editSaving.value ? null : kind
+  return blockDeleted.value && visibleKind !== 'conflict'
+    ? 'deleted'
+    : visibleKind
+})
+const noticeText = computed(() => {
+  if (!editing.value) return copy.deletedBlockNotice
+  const kind = noticeKind.value
+  if (kind === null) return ''
+  const text = editNotice.value
+  if (!blockDeleted.value || editState.value.gone) return text
+  const deletedBlock =
+    'The selected block was deleted. Choose another block to save this contact.'
+  return kind === 'conflict' ? `${deletedBlock} ${text}` : deletedBlock
+})
 
 function createAction() {
   // Server validation refusals belong beside the draft, without a duplicate toast.
@@ -72,16 +117,24 @@ function createAction() {
 }
 
 const action = shallowRef(createAction())
-// A replacement window must not inherit a pending runner or its late refusal.
-watch(openState, () => (action.value = createAction()), { flush: 'sync' })
+// Keep the last mode through dismissal. Each opening owns its action runner.
+watch(
+  [addOpened, editOpened],
+  ([adding, editIsOpen]) => {
+    if (adding || editIsOpen) editing.value = editIsOpen
+    action.value = createAction()
+  },
+  { flush: 'sync' },
+)
+onUnmounted(() => (action.value = createAction()))
 
 // Keep the native <select> pinned to the draft block when live blocks change
 // (for example when the selected block disappears and the disabled placeholder
 // option replaces it without changing the value string).
 watch(
-  [openState, selectedBlockValue, blockDeleted, () => props.blocks],
+  [open, selectedBlockValue, blockDeleted, () => props.blocks],
   () => {
-    if (openState.value && blockSelect.value !== null) {
+    if (open.value && blockSelect.value !== null) {
       blockSelect.value.value = selectedBlockValue.value
     }
   },
@@ -90,19 +143,22 @@ watch(
 
 function changeType(event: Event): void {
   if (event.target instanceof HTMLSelectElement) {
-    props.add.setType(event.target.value)
+    if (editing.value) props.edit.patchForm({ type: event.target.value })
+    else props.add.setType(event.target.value)
   }
 }
 
 function changeValue(event: Event): void {
   if (event.target instanceof HTMLInputElement) {
-    props.add.setValue(event.target.value)
+    if (editing.value) props.edit.patchForm({ value: event.target.value })
+    else props.add.setValue(event.target.value)
   }
 }
 
 function changeLabel(event: Event): void {
   if (event.target instanceof HTMLInputElement) {
-    props.add.setLabel(event.target.value)
+    if (editing.value) props.edit.patchForm({ label: event.target.value })
+    else props.add.setLabel(event.target.value)
   }
 }
 
@@ -111,37 +167,44 @@ function changeBlock(event: Event): void {
     if (event.target.value === '') return
     const next = Number(event.target.value)
     if (Number.isInteger(next)) {
-      props.add.setBlockId(next)
+      if (editing.value) props.edit.patchForm({ blockId: next })
+      else props.add.setBlockId(next)
     }
   }
 }
 
 async function submit(): Promise<void> {
-  if (locked.value || !canSubmit.value) return
+  if (locked.value || !(editing.value ? editCanSave.value : addCanSubmit.value))
+    return
   const attempt = action.value
-  await props.add.submit(async (handle: ActionHandle) => {
+  const run = async (handle: ActionHandle) => {
     const success = await attempt.run(handle)
     if (success) {
       const { message } = await handle.done
-      if (message !== undefined) {
+      if (action.value === attempt && message !== undefined) {
         hilosToasts.push(message, { severity: 'success' })
       }
     }
     return success
-  })
+  }
+  if (editing.value) await props.edit.save(run)
+  else await props.add.submit(run)
 }
 </script>
 
 <template>
   <HilosModal
     v-model="open"
-    :title="copy.title"
+    :title="editing ? 'Edit contact' : copy.title"
     :confirm-on-close="dirty"
     :busy="saving"
   >
     <div data-id="hilos-contact-modal">
       <div data-id="hilos-contact-modal-error">
-        <HilosActionError :action="action" :details-title="copy.detailsTitle" />
+        <HilosActionError
+          :action="action"
+          :details-title="editing ? editRefusalTitle : copy.detailsTitle"
+        />
       </div>
       <form :id="formId" @submit.prevent="submit">
         <div class="mb-3">
@@ -154,6 +217,14 @@ async function submit(): Promise<void> {
             data-autofocus
             @change="changeType"
           >
+            <option
+              v-if="editing && !selectedType"
+              :value="draft.type"
+              disabled
+              selected
+            >
+              {{ draft.type }}
+            </option>
             <option
               v-for="option in contactTypes"
               :key="option.key"
@@ -246,31 +317,65 @@ async function submit(): Promise<void> {
         </div>
       </form>
       <HilosEditNotice
-        :kind="blockDeleted ? 'deleted' : null"
-        :text="copy.deletedBlockNotice"
+        :kind="noticeKind"
+        :text="noticeText"
         data-id="hilos-contact-modal-block-notice"
       />
     </div>
     <template #actions="{ requestClose }">
-      <button
-        type="button"
-        class="btn btn-secondary"
-        :disabled="saving"
-        data-id="hilos-contact-modal-cancel"
-        @click="requestClose"
+      <ConflictActions
+        v-if="editing"
+        :conflict="editState.conflict && !saving"
+        :disable-save="!editAvailable"
+        :save-label="editSaveLabel"
+        @accept-mine="edit.keepMine"
+        @accept-theirs="edit.takeTheirs"
       >
-        {{ copy.cancelLabel }}
-      </button>
-      <LoadingButton
-        class="btn-primary"
-        type="submit"
-        :form="formId"
-        :loading="action.busy.value"
-        :disabled="!submitAvailable"
-        data-id="hilos-contact-modal-submit"
-      >
-        {{ copy.submitLabel }}
-      </LoadingButton>
+        <template #cancel-button>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="saving"
+            data-id="hilos-contact-modal-cancel"
+            @click="requestClose"
+          >
+            {{ copy.cancelLabel }}
+          </button>
+        </template>
+        <template #save-button="{ disabled }">
+          <LoadingButton
+            class="btn-primary"
+            type="submit"
+            :form="formId"
+            :loading="action.busy.value"
+            :disabled="disabled"
+            data-id="hilos-contact-modal-submit"
+          >
+            {{ editSaveLabel }}
+          </LoadingButton>
+        </template>
+      </ConflictActions>
+      <template v-else>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          :disabled="saving"
+          data-id="hilos-contact-modal-cancel"
+          @click="requestClose"
+        >
+          {{ copy.cancelLabel }}
+        </button>
+        <LoadingButton
+          class="btn-primary"
+          type="submit"
+          :form="formId"
+          :loading="action.busy.value"
+          :disabled="!addAvailable"
+          data-id="hilos-contact-modal-submit"
+        >
+          {{ copy.submitLabel }}
+        </LoadingButton>
+      </template>
     </template>
   </HilosModal>
 </template>
