@@ -13,8 +13,8 @@ import {
   createHilosContactsBlockDelete,
   createHilosContactsBlockEdit,
   createHilosContactsIntroLineEdit,
+  dispatchHilosContactVisibility,
   HILOS_CONTACT_ADD_COPY,
-  HILOS_CONTACT_DELETE_COPY,
   HILOS_CONTACTS_BLOCK_ADD_COPY,
   HILOS_CONTACTS_BLOCK_DELETE_COPY,
   HILOS_CONTACTS_BLOCK_EDIT_COPY,
@@ -26,13 +26,22 @@ import {
   HilosPages,
   registerFocusReturnFallback,
 } from '@hilos/core/base'
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowReactive,
+  watch,
+} from 'vue'
 
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosSkeleton from '../../HilosSkeleton.vue'
 import { useSignal } from '../../useSignal.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 import HilosContactDelete from './HilosContactDelete.vue'
 import HilosContactModal from './HilosContactModal.vue'
+import HilosContactRow from './HilosContactRow.vue'
 import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
 import HilosContactsBlockDelete from './HilosContactsBlockDelete.vue'
 import HilosContactsBlockEdit from './HilosContactsBlockEdit.vue'
@@ -60,6 +69,39 @@ const blockEdit = createHilosContactsBlockEdit(props.context, stateSignal)
 const contactDelete = createHilosContactDelete(props.context, stateSignal)
 const contactEdit = createHilosContactEdit(props.context, stateSignal)
 const contentRoot = ref<HTMLElement | null>(null)
+
+// A contact can move between block lists while its visibility request runs.
+const visibilityByContact = shallowReactive(new Map<number, TrackedAction>())
+const idleVisibility = useTrackedAction({ toast: false })
+
+function setContactVisibility(id: number, visible: boolean): void {
+  let action = visibilityByContact.get(id)
+  if (action?.busy.value) {
+    return
+  }
+  if (action === undefined) {
+    action = useTrackedAction({ toast: false })
+    visibilityByContact.set(id, action)
+  }
+  void action.run(
+    dispatchHilosContactVisibility(props.context.actions, id, visible),
+  )
+}
+
+// Reconcile before rendering, after a snapshot has cleared and refilled its lists.
+watch(state, ({ loading, blocks }) => {
+  if (loading || visibilityByContact.size === 0) {
+    return
+  }
+  const contactIds = new Set(
+    blocks.flatMap((block) => block.contacts.map((contact) => contact.id)),
+  )
+  for (const id of visibilityByContact.keys()) {
+    if (!contactIds.has(id)) {
+      visibilityByContact.delete(id)
+    }
+  }
+})
 
 watch(
   contentRoot,
@@ -119,6 +161,7 @@ onUnmounted(() => {
   blockEdit.dispose()
   contactDelete.dispose()
   contactEdit.dispose()
+  visibilityByContact.clear()
 })
 </script>
 
@@ -254,67 +297,17 @@ onUnmounted(() => {
             </p>
           </div>
           <ul v-else class="list-group list-group-flush">
-            <li
+            <HilosContactRow
               v-for="contact in block.contacts"
               :key="contact.id"
-              class="list-group-item d-flex flex-wrap align-items-center justify-content-between gap-2"
-              :data-id="`contacts-admin-contact-${contact.id}`"
-            >
-              <div class="d-flex flex-wrap align-items-center gap-2 min-w-0">
-                <i
-                  :class="[
-                    'bi',
-                    contact.icon,
-                    'flex-shrink-0 text-body-secondary',
-                  ]"
-                  aria-hidden="true"
-                ></i>
-                <a :href="contact.href" class="fw-medium text-break">{{
-                  contact.displayText
-                }}</a>
-                <span
-                  v-if="contact.label !== null && contact.label !== ''"
-                  class="small text-body-secondary text-break"
-                  >{{ contact.value }}</span
-                >
-                <span class="small text-body-secondary">{{
-                  contact.typeLabel
-                }}</span>
-              </div>
-              <div class="d-flex flex-wrap align-items-center gap-2">
-                <span
-                  v-if="!contact.visible"
-                  class="badge rounded-pill text-bg-secondary"
-                  data-id="contacts-admin-contact-hidden"
-                  ><i class="bi bi-eye-slash me-1" aria-hidden="true"></i
-                  >Hidden</span
-                >
-                <button
-                  type="button"
-                  class="btn btn-sm btn-outline-secondary"
-                  :aria-label="`Edit contact ${contact.displayText}`"
-                  :data-id="`contacts-admin-contact-edit-${contact.id}`"
-                  @click="contactEdit.open(contact.id)"
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-outline-danger"
-                  :title="HILOS_CONTACT_DELETE_COPY.open"
-                  :aria-label="
-                    HILOS_CONTACT_DELETE_COPY.openFor(contact.displayText)
-                  "
-                  :data-id="`contacts-admin-contact-delete-${contact.id}`"
-                  @click="contactDelete.open(contact.id)"
-                >
-                  <i class="bi bi-trash" aria-hidden="true"></i>
-                  <span class="d-md-none ms-1">{{
-                    HILOS_CONTACT_DELETE_COPY.confirm
-                  }}</span>
-                </button>
-              </div>
-            </li>
+              :contact="contact"
+              :visibility="
+                visibilityByContact.get(contact.id) ?? idleVisibility
+              "
+              @set-visibility="setContactVisibility"
+              @edit="contactEdit.open"
+              @remove="contactDelete.open"
+            />
           </ul>
         </section>
       </template>

@@ -123,6 +123,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_contacts_block_update',
         'hilos_contacts_contact_delete',
         'hilos_contacts_contact_update',
+        'hilos_contacts_contact_visibility_set',
         'hilos_contacts_intro_line_update',
         'hilos_daemon_agent_restart',
         'hilos_i18n_country_add',
@@ -388,6 +389,33 @@ final class AdminViewModeGateTest extends IntegrationTestCase
                 }
             }
         }
+    }
+
+    public function testContactVisibilitySetFromAViewerIsRefusedBeforeTheLibraryWriter(): void
+    {
+        $this->switchMode(true);
+        $this->drainSignals();
+        $action = HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET;
+        $requestId = 'contact-hide';
+
+        $this->dispatch(
+            HilosPageConstants::HILOS_CONTACTS,
+            self::VISITOR_KEY,
+            $action,
+            ['id' => 1, 'visible' => false],
+            $requestId,
+        );
+
+        $refusal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($refusal);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'A viewer receives only a refusal');
+        self::assertSame(SignalConstants::ACTION_ERROR, $refusal->signalName->getName());
+        self::assertSame(self::VISITOR_KEY, $refusal->data->targetAcceptKey);
+        self::assertSame($action, $refusal->data->data->action);
+        self::assertSame($requestId, $refusal->data->data->requestId);
+        self::assertSame('view_mode', $refusal->data->data->errorCode);
+        self::assertNull($refusal->data->data->errorType);
+        self::assertNull($refusal->data->data->errorDetail);
     }
 
     public function testForgedWorkWritesNeverReachTheOwnerFromAViewerOrVisitor(): void

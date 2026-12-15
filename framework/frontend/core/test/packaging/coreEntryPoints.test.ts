@@ -33,6 +33,7 @@ import * as letterFrameEdit from '../../src/admin/communications/hilosCommunicat
 import * as contacts from '../../src/admin/contacts/index.js'
 import * as contactAdd from '../../src/admin/contacts/hilosContactAdd.js'
 import * as contactEdit from '../../src/admin/contacts/hilosContactEdit.js'
+import * as contactVisibility from '../../src/admin/contacts/hilosContactVisibility.js'
 import * as contactsAdmin from '../../src/admin/contacts/hilosContactsAdmin.js'
 import * as contactsBlockAdd from '../../src/admin/contacts/hilosContactsBlockAdd.js'
 import * as contactsBlockDelete from '../../src/admin/contacts/hilosContactsBlockDelete.js'
@@ -617,6 +618,10 @@ const contactsDeleteValues = [
   'createHilosContactDelete',
 ]
 const contactsDeleteTypes = ['HilosContactDeleteTarget', 'HilosContactDelete']
+const contactVisibilityValues = [
+  'HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION',
+  'dispatchHilosContactVisibility',
+]
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
   'HILOS_STATUS_ACTION_COPY',
@@ -1143,6 +1148,7 @@ describe('core public entries', () => {
         ...contactsBlockEditValues,
         ...contactsIntroLineEditValues,
         ...contactsDeleteValues,
+        ...contactVisibilityValues,
       ].sort(),
     )
     for (const [names, owner] of [
@@ -1154,6 +1160,7 @@ describe('core public entries', () => {
       [contactsBlockEditValues, contactsBlockEdit],
       [contactsIntroLineEditValues, contactsIntroLineEdit],
       [contactsDeleteValues, contactsDelete],
+      [contactVisibilityValues, contactVisibility],
     ] as const) {
       for (const name of names) {
         expect(base, name).not.toHaveProperty(name)

@@ -3761,6 +3761,12 @@ final class HilosSignalConstants
     /** Contacts gatekeeper → Contacts library: update a contact against its expected snapshot. */
     public const string CONTACTS_CONTACT_UPDATE = 'contacts_contact_update';
 
+    /** Browser → Contacts admin page: set one contact's public visibility. */
+    public const string HILOS_CONTACTS_CONTACT_VISIBILITY_SET = 'hilos_contacts_contact_visibility_set';
+
+    /** Contacts gatekeeper → Contacts library: set a contact's visibility and report the outcome. */
+    public const string CONTACTS_CONTACT_VISIBILITY_SET = 'contacts_contact_visibility_set';
+
     /** Contacts library → Contacts admin page: outcome of a handed-over write. */
     public const string HILOS_CONTACTS_WRITE_DONE = 'hilos_contacts_write_done';
 

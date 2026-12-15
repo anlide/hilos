@@ -60,3 +60,7 @@ export {
   createHilosContactEdit,
   type HilosContactEdit,
 } from './hilosContactEdit.js'
+export {
+  HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
+  dispatchHilosContactVisibility,
+} from './hilosContactVisibility.js'

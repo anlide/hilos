@@ -13,8 +13,13 @@ import {
   watchClientDocument,
   watchDeliveryFrames,
 } from '../../../../../framework/frontend/e2e/index.js'
+import {
+  CONTACT_BLOCKS_SLOT,
+  CONTACTS_SLOT,
+} from '../../../../../framework/frontend/core/src/admin/contacts/hilosContactsAdmin.js'
 import { HILOS_CONTACTS_BLOCK_ADD_ACTION } from '../../../../../framework/frontend/core/src/admin/contacts/hilosContactsBlockAdd.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../../../../framework/frontend/core/src/protocol/constants.js'
+import { HILOS_PUBLIC_CONTACTS_LIST } from '../../../../../framework/frontend/core/src/public/publicContacts.js'
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
 import { HILOS_VIEW_MODE_STRIP_TEXT_ID } from '../../../../../framework/frontend/core/src/state/viewMode.js'
@@ -40,6 +45,8 @@ import {
 //   contact deletion with confirmation modal and live guest fan-out.
 // - Admin intro-line edit: saving and clearing the text reaches an open guest
 //   /contacts page without reloading either document.
+// - Admin visibility switch: an open guest page loses and regains a contact and
+//   its block through list deltas, with the hidden fields kept off the wire.
 // - Admin block creation: adding blocks with and without a description in a
 //   modal without reload, server validation refusal inside the open dialog,
 //   persistence in display order across reload, and view-mode submission block.
@@ -769,6 +776,214 @@ test('admin intro-line changes reach an open guest contacts page without reload'
       })
     } finally {
       await adminDocument.dispose()
+    }
+  } finally {
+    await guestContext.close()
+  }
+})
+
+test('admin toggles public contact visibility in an open guest page without reload', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  const controlLabel = 'General inquiries website'
+  const targetLabel = 'Visibility desk email 2499'
+  const targetDescription = 'Visibility desk description 2499'
+  // Create the second block first so restoring the first tests position order.
+  const controlBlock = await contacts.block({
+    title: 'General inquiries',
+    description: null,
+    position: 2,
+  })
+  const targetBlock = await contacts.block({
+    title: 'Visibility Desk 2499',
+    description: targetDescription,
+    position: 1,
+  })
+  await contacts.contact({
+    blockId: controlBlock.id,
+    type: 'website',
+    value: 'https://example.com/inquiries',
+    label: controlLabel,
+    visible: true,
+    position: 1,
+  })
+  const target = await contacts.contact({
+    blockId: targetBlock.id,
+    type: 'email',
+    value: 'visibility-desk-2499@example.com',
+    label: targetLabel,
+    visible: true,
+    position: 1,
+  })
+  const targetHref = `mailto:${target.value}`
+  const blockOrder = [targetBlock.title, controlBlock.title]
+  const linkOrder = [targetLabel, controlLabel]
+  const publicItem = expect.objectContaining({
+    itemKey: target.id,
+    slots: expect.objectContaining({
+      [CONTACTS_SLOT]: expect.objectContaining({
+        id: target.id,
+        blockId: targetBlock.id,
+        label: targetLabel,
+        value: target.value,
+        href: targetHref,
+      }),
+      [CONTACT_BLOCKS_SLOT]: expect.objectContaining({
+        id: targetBlock.id,
+        title: targetBlock.title,
+        description: targetDescription,
+      }),
+    }),
+  })
+
+  await createTestAdmin(expect, page)
+  await gotoPage(
+    expect,
+    page,
+    resolveHilosPath(HilosPages.CONTACTS),
+    PAGE_READY,
+  )
+  const guestContext = await browser.newContext()
+  try {
+    const guestPage = await guestContext.newPage()
+    const delivery = watchDeliveryFrames(guestPage)
+    try {
+      await gotoPage(
+        expect,
+        guestPage,
+        resolveHilosPath(HilosPages.PUBLIC_CONTACTS),
+        PAGE_READY,
+      )
+
+      const publicListsSince = (start: number) =>
+        delivery.packets.slice(start).flatMap(({ frames }) =>
+          frames.flatMap(({ wire, failure }) => {
+            const envelope = deliveryObject(wire)
+            const data = deliveryObject(envelope.data)
+            if (
+              failure !== undefined ||
+              envelope.type !== SIGNAL_TYPE_PAGE_RESPONSE ||
+              data.page !== HilosPages.PUBLIC_CONTACTS
+            ) {
+              return []
+            }
+            const payload = deliveryObject(data.payload)
+            const list = deliveryObject(payload.lists)[
+              HILOS_PUBLIC_CONTACTS_LIST
+            ]
+            return list === undefined ? [] : [list]
+          }),
+        )
+      const adminBlockTitles = page
+        .getByTestId('contacts-admin-content')
+        .getByRole('heading', { level: 3 })
+      const adminRow = page
+        .getByTestId(`contacts-admin-block-${targetBlock.id}`)
+        .getByTestId(`contacts-admin-contact-${target.id}`)
+      const visibility = adminRow.getByTestId(
+        `contacts-admin-contact-visibility-${target.id}`,
+      )
+      const hidden = adminRow.getByTestId('contacts-admin-contact-hidden')
+      const guestBlocks = guestPage.getByTestId('contacts-block')
+      const guestBlockTitles = guestBlocks.getByRole('heading', { level: 2 })
+      const guestLinks = guestBlocks.getByTestId('contacts-link')
+      const guestTargetBlock = guestBlocks.filter({
+        has: guestPage.getByRole('heading', {
+          level: 2,
+          name: targetBlock.title,
+          exact: true,
+        }),
+      })
+      const guestTargetLink = guestTargetBlock.getByTestId('contacts-link')
+
+      await expect(adminBlockTitles).toHaveText(blockOrder)
+      await expect(adminRow.getByRole('link')).toHaveText(targetLabel)
+      await expect(visibility).toBeEnabled()
+      await expect(visibility).toBeChecked()
+      await expect(hidden).toHaveCount(0)
+      await expect(guestBlockTitles).toHaveText(blockOrder)
+      await expect(guestLinks).toHaveText(linkOrder)
+      await expect(guestTargetLink).toHaveAttribute('href', targetHref)
+      await expect(guestTargetBlock).toContainText(targetDescription)
+      await expect
+        .poll(() => publicListsSince(0))
+        .toContainEqual(
+          expect.objectContaining({
+            items: expect.arrayContaining([publicItem]),
+          }),
+        )
+
+      const adminDocument = await watchClientDocument(page)
+      try {
+        const guestDocument = await watchClientDocument(guestPage)
+        try {
+          await test.step('hide the contact and remove its block from the guest', async () => {
+            const beforeHide = delivery.packets.length
+            await visibility.click()
+            await expect(visibility).toBeEnabled()
+            await expect(visibility).not.toBeChecked()
+            await expect(hidden).toHaveText('Hidden')
+            await expect(adminRow.getByRole('link')).toHaveAttribute(
+              'href',
+              targetHref,
+            )
+            await expect(adminBlockTitles).toHaveText(blockOrder)
+            await expect(guestBlockTitles).toHaveText([controlBlock.title])
+            await expect(guestLinks).toHaveText([controlLabel])
+            await expect(guestTargetBlock).toHaveCount(0)
+
+            await expect
+              .poll(() => publicListsSince(beforeHide))
+              .toContainEqual({ deleted: [target.id] })
+            await adminDocument.unchanged()
+            await guestDocument.unchanged()
+            const hiddenMarkers = [
+              targetHref,
+              target.value,
+              targetLabel,
+              targetBlock.title,
+              targetDescription,
+            ]
+            for (const packet of delivery.packets.slice(beforeHide)) {
+              const decoded = JSON.stringify(
+                packet.frames.map(({ wire }) => wire),
+              )
+              for (const marker of hiddenMarkers) {
+                expect(packet.raw ?? '').not.toContain(marker)
+                expect(decoded).not.toContain(marker)
+              }
+            }
+          })
+
+          await test.step('restore the same contact and its block in order', async () => {
+            const beforeShow = delivery.packets.length
+            await visibility.click()
+            await expect(visibility).toBeEnabled()
+            await expect(visibility).toBeChecked()
+            await expect(hidden).toHaveCount(0)
+            await expect(adminRow.getByRole('link')).toHaveText(targetLabel)
+            await expect(adminBlockTitles).toHaveText(blockOrder)
+            await expect(guestBlockTitles).toHaveText(blockOrder)
+            await expect(guestLinks).toHaveText(linkOrder)
+            await expect(guestTargetLink).toHaveAttribute('href', targetHref)
+            await expect(guestTargetBlock).toContainText(targetDescription)
+
+            await expect
+              .poll(() => publicListsSince(beforeShow))
+              .toContainEqual({ items: [publicItem] })
+            await adminDocument.unchanged()
+            await guestDocument.unchanged()
+          })
+        } finally {
+          await guestDocument.dispose()
+        }
+      } finally {
+        await adminDocument.dispose()
+      }
+    } finally {
+      delivery.stop()
     }
   } finally {
     await guestContext.close()

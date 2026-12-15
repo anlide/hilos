@@ -76,6 +76,7 @@ final class ContactsLibraryAgentTest extends TestCase
             HilosSignalConstants::CONTACTS_CONTACT_ADD,
             HilosSignalConstants::CONTACTS_CONTACT_DELETE,
             HilosSignalConstants::CONTACTS_CONTACT_UPDATE,
+            HilosSignalConstants::CONTACTS_CONTACT_VISIBILITY_SET,
         ] as $signal) {
             try {
                 $agent->onSignalAgent(new AgentSignalData(new SignalData([])), 'sender', $signal);

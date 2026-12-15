@@ -1,4 +1,9 @@
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import {
+  enableAutoUnmount,
+  flushPromises,
+  mount,
+  type DOMWrapper,
+} from '@vue/test-utils'
 import {
   CONTACT_BLOCKS_SLOT,
   CONTACTS_SLOT,
@@ -11,6 +16,7 @@ import {
   HILOS_CONTACTS_BLOCK_DELETE_ACTION,
   HILOS_CONTACTS_CONTACT_DELETE_ACTION,
   HILOS_CONTACTS_CONTACT_UPDATE_ACTION,
+  HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
   type HilosContactTypeOption,
 } from '@hilos/core/admin/contacts'
 import {
@@ -326,6 +332,21 @@ function harness(options: { viewer?: boolean; withLayout?: boolean } = {}) {
   const replyContactUpdate = () =>
     replyContact(HILOS_CONTACTS_CONTACT_UPDATE_ACTION, 'Contact saved.')
 
+  const replyContactVisibility = (requestId: string, reason?: string): void => {
+    listeners.get('message')?.({
+      data: JSON.stringify({
+        type: reason === undefined ? 'action_success' : 'action_error',
+        outcome: reason === undefined ? 'success' : 'fail',
+        requestId,
+        data: {
+          action: HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
+          requestId,
+          ...(reason === undefined ? {} : { reason }),
+        },
+      }),
+    })
+  }
+
   return {
     scopes,
     scope,
@@ -338,6 +359,7 @@ function harness(options: { viewer?: boolean; withLayout?: boolean } = {}) {
     replyBlockDelete,
     replyContactDelete,
     replyContactUpdate,
+    replyContactVisibility,
   }
 }
 
@@ -607,6 +629,16 @@ describe('HilosContactsPage (admin)', () => {
       'contacts-admin-contact-11',
     ])
 
+    const readableSpanTexts = (row: Pick<DOMWrapper<Element>, 'findAll'>) =>
+      row
+        .findAll('span')
+        .filter(
+          (span) =>
+            span.element.closest('[data-id="hilos-action-error-idle"]') ===
+            null,
+        )
+        .map((span) => span.text())
+
     // Visible contact with custom label shows link as label, secondary value, typeLabel, and no Hidden badge.
     const supportRow = generalItems[0]!
     const supportLink = supportRow.get('a')
@@ -614,7 +646,7 @@ describe('HilosContactsPage (admin)', () => {
     expect(supportLink.attributes('href')).toBe('mailto:support@example.com')
     expect(supportLink.attributes('target')).toBeUndefined()
     expect(supportRow.get('i').attributes('aria-hidden')).toBe('true')
-    expect(supportRow.findAll('span').map((span) => span.text())).toEqual([
+    expect(readableSpanTexts(supportRow)).toEqual([
       'support@example.com',
       'Email',
       'Delete',
@@ -642,10 +674,7 @@ describe('HilosContactsPage (admin)', () => {
     expect(websiteLink.text()).toBe('https://example.com')
     expect(websiteLink.attributes('href')).toBe('https://example.com')
     expect(websiteLink.attributes('target')).toBeUndefined()
-    expect(websiteRow.findAll('span').map((span) => span.text())).toEqual([
-      'Website',
-      'Delete',
-    ])
+    expect(readableSpanTexts(websiteRow)).toEqual(['Website', 'Delete'])
 
     // Contact with null label shows value as link text and does not repeat value as secondary text.
     const githubRow = blocks[1]!.get('[data-id="contacts-admin-contact-20"]')
@@ -655,10 +684,7 @@ describe('HilosContactsPage (admin)', () => {
       'https://github.com/hilos-dev/hilos',
     )
     expect(githubLink.attributes('target')).toBeUndefined()
-    expect(githubRow.findAll('span').map((span) => span.text())).toEqual([
-      'GitHub',
-      'Delete',
-    ])
+    expect(readableSpanTexts(githubRow)).toEqual(['GitHub', 'Delete'])
 
     // Block with only hidden contacts remains visible.
     const hiddenOnlyContact = blocks[2]!.get(
@@ -697,7 +723,22 @@ describe('HilosContactsPage (admin)', () => {
       )
       expect(deleteButton.text().trim()).toBe('Delete')
     }
-    expect(view.findAll('form, input, select, textarea')).toHaveLength(0)
+    expect(
+      view.findAll(
+        'form, input:not([type="checkbox"][role="switch"]), select, textarea',
+      ),
+    ).toHaveLength(0)
+    expect(
+      view
+        .findAll('input[type="checkbox"][role="switch"]')
+        .map((input) => input.attributes('data-id')),
+    ).toEqual([
+      'contacts-admin-contact-visibility-10',
+      'contacts-admin-contact-visibility-12',
+      'contacts-admin-contact-visibility-11',
+      'contacts-admin-contact-visibility-20',
+      'contacts-admin-contact-visibility-40',
+    ])
     const expectedBlockButtons = [
       { id: 1, title: 'General' },
       { id: 2, title: 'Project' },
@@ -1536,6 +1577,226 @@ describe('HilosContactsPage (admin)', () => {
 
     expect(view.find('[data-id="contacts-admin-block-1"]').exists()).toBe(false)
     expect(document.activeElement).toBe(content)
+  })
+})
+
+describe('HilosContactsPage contact visibility', () => {
+  const support = contactRow({ id: 1, blockId: 1, label: 'Support' })
+  const privateLine = contactRow({
+    id: 2,
+    blockId: 1,
+    label: 'Private line',
+    visible: false,
+  })
+  const blocks = [blockRow({ id: 1 })]
+  const contacts = [support, privateLine]
+  const hiddenBadge = '[data-id="contacts-admin-contact-hidden"]'
+  const actionError = '[data-id="hilos-action-error"]'
+
+  it('reflects server visibility in the named switch and Hidden badge', async () => {
+    const { view, answer, scope } = harness()
+    answer({ blocks, contacts })
+    await nextTick()
+
+    const row = view.get('[data-id="contacts-admin-contact-1"]')
+    const toggle = row.get<HTMLInputElement>(
+      '[data-id="contacts-admin-contact-visibility-1"]',
+    )
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.attributes('aria-label')).toBe(
+      'Show on public page for Support',
+    )
+    expect(toggle.element.labels?.item(0)?.textContent?.trim()).toBe(
+      'Show on public page',
+    )
+    expect(toggle.element.checked).toBe(true)
+    expect(row.find(hiddenBadge).exists()).toBe(false)
+
+    ingest(scope, { entities: { [CONTACTS_SLOT]: { id: 1, visible: false } } })
+    await nextTick()
+
+    expect(toggle.element.checked).toBe(false)
+    expect(row.get(hiddenBadge).text()).toBe('Hidden')
+  })
+
+  it('tracks each switch independently and clears its refusal on retry', async () => {
+    const { view, answer, requests, replyContactVisibility } = harness()
+    answer({ blocks, contacts })
+    await nextTick()
+
+    const first = view.get('[data-id="contacts-admin-contact-1"]')
+    const second = view.get('[data-id="contacts-admin-contact-2"]')
+    const firstSwitch = first.get<HTMLInputElement>(
+      '[data-id="contacts-admin-contact-visibility-1"]',
+    )
+    const secondSwitch = second.get<HTMLInputElement>(
+      '[data-id="contacts-admin-contact-visibility-2"]',
+    )
+    await Promise.all([
+      firstSwitch.trigger('click'),
+      firstSwitch.trigger('click'),
+    ])
+
+    expect(requests()).toHaveLength(1)
+    expect(requests()[0]).toMatchObject({
+      action: HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
+      data: { id: 1, visible: false },
+    })
+    expect(firstSwitch.element.disabled).toBe(true)
+    expect(firstSwitch.attributes('aria-busy')).toBe('true')
+    expect(firstSwitch.element.checked).toBe(true)
+    expect(secondSwitch.element.disabled).toBe(false)
+    expect(secondSwitch.attributes('aria-busy')).toBeUndefined()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+    await secondSwitch.trigger('click')
+    expect(requests()[1]).toMatchObject({
+      action: HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
+      data: { id: 2, visible: true },
+    })
+    replyContactVisibility(String(requests()[0]?.requestId))
+    await flushPromises()
+
+    expect(firstSwitch.element.disabled).toBe(false)
+    expect(firstSwitch.attributes('aria-busy')).toBeUndefined()
+    expect(firstSwitch.element.checked).toBe(true)
+    expect(first.find(hiddenBadge).exists()).toBe(false)
+    expect(secondSwitch.attributes('aria-busy')).toBe('true')
+
+    const reason = 'This contact no longer exists.'
+    replyContactVisibility(String(requests()[1]?.requestId), reason)
+    await flushPromises()
+
+    expect(secondSwitch.element.disabled).toBe(false)
+    expect(secondSwitch.element.checked).toBe(false)
+    expect(second.get(hiddenBadge).text()).toBe('Hidden')
+    expect(second.get(actionError).text()).toContain(reason)
+    expect(first.find(actionError).exists()).toBe(false)
+    expect(hilosToasts.toasts.get()).toEqual([])
+
+    await secondSwitch.trigger('click')
+    expect(requests()).toHaveLength(3)
+    expect(second.find(actionError).exists()).toBe(false)
+    replyContactVisibility(String(requests()[2]?.requestId))
+    await flushPromises()
+  })
+
+  it('keeps the visibility request and its refusal with a contact moved to another block', async () => {
+    const { view, answer, scope, requests, replyContactVisibility } = harness()
+    answer({ blocks: [...blocks, blockRow({ id: 2 })], contacts })
+    await nextTick()
+
+    const source = view.get('[data-id="contacts-admin-block-1"]')
+    const rowSelector = '[data-id="contacts-admin-contact-1"]'
+    const switchSelector = '[data-id="contacts-admin-contact-visibility-1"]'
+    await source.get<HTMLInputElement>(switchSelector).trigger('click')
+    expect(requests()).toHaveLength(1)
+    const requestId = String(requests()[0]?.requestId)
+
+    ingest(scope, { entities: { [CONTACTS_SLOT]: { id: 1, blockId: 2 } } })
+    await nextTick()
+
+    expect(source.find(rowSelector).exists()).toBe(false)
+    const moved = view
+      .get('[data-id="contacts-admin-block-2"]')
+      .get(rowSelector)
+    const toggle = moved.get<HTMLInputElement>(switchSelector)
+    expect(toggle.attributes('aria-busy')).toBe('true')
+    expect(toggle.element.disabled).toBe(true)
+    await toggle.trigger('click')
+    expect(requests()).toHaveLength(1)
+
+    const other = source.get<HTMLInputElement>(
+      '[data-id="contacts-admin-contact-visibility-2"]',
+    )
+    expect(other.element.disabled).toBe(false)
+    await other.trigger('click')
+    expect(requests()).toHaveLength(2)
+    expect(requests()[1]).toMatchObject({
+      action: HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
+      data: { id: 2, visible: true },
+    })
+
+    const reason = 'This contact no longer exists.'
+    replyContactVisibility(requestId, reason)
+    await flushPromises()
+
+    expect(toggle.element.disabled).toBe(false)
+    expect(moved.get(actionError).text()).toContain(reason)
+    expect(view.findAll(actionError)).toHaveLength(1)
+    expect(other.attributes('aria-busy')).toBe('true')
+    expect(hilosToasts.toasts.get()).toEqual([])
+
+    await toggle.trigger('click')
+    expect(requests()).toHaveLength(3)
+    expect(requests()[2]).toMatchObject({
+      action: HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
+      data: { id: 1, visible: false },
+    })
+    expect(moved.find(actionError).exists()).toBe(false)
+    replyContactVisibility(String(requests()[1]?.requestId))
+    replyContactVisibility(String(requests()[2]?.requestId))
+    await flushPromises()
+  })
+
+  it('keeps a refusal across a replacement snapshot only while its contact remains listed', async () => {
+    const { view, answer, scope, requests, replyContactVisibility } = harness()
+    answer({ blocks, contacts })
+    await nextTick()
+
+    const rowSelector = '[data-id="contacts-admin-contact-1"]'
+    await view.get(rowSelector).get('input[role="switch"]').trigger('click')
+    const reason = 'This contact no longer exists.'
+    replyContactVisibility(String(requests()[0]?.requestId), reason)
+    await flushPromises()
+
+    ingest(scope, {
+      lists: {
+        [HILOS_ADMIN_CONTACTS_LIST]: {
+          cleared: true,
+          items: contacts.map((contact) => ({
+            itemKey: contact.id,
+            slots: { [CONTACTS_SLOT]: { ...contact } },
+          })),
+        },
+      },
+    })
+    await nextTick()
+    expect(view.get(rowSelector).get(actionError).text()).toContain(reason)
+
+    ingest(scope, { lists: { [HILOS_ADMIN_CONTACTS_LIST]: { cleared: true } } })
+    await nextTick()
+    expect(view.find(rowSelector).exists()).toBe(false)
+
+    answer({ blocks, contacts })
+    await nextTick()
+    expect(view.get(rowSelector).find(actionError).exists()).toBe(false)
+  })
+
+  it('shows the server positions and disables both switches in view mode', async () => {
+    const { view, answer, requests } = harness({
+      viewer: true,
+      withLayout: true,
+    })
+    answer({ blocks, contacts })
+    await nextTick()
+
+    const first = view.get<HTMLInputElement>(
+      '[data-id="contacts-admin-contact-visibility-1"]',
+    )
+    const second = view.get<HTMLInputElement>(
+      '[data-id="contacts-admin-contact-visibility-2"]',
+    )
+    expect(first.element.checked).toBe(true)
+    expect(second.element.checked).toBe(false)
+    for (const toggle of [first, second]) {
+      expect(toggle.element.disabled).toBe(true)
+      expect(toggle.attributes('aria-describedby')).toBe(
+        HILOS_VIEW_MODE_STRIP_TEXT_ID,
+      )
+      await toggle.trigger('click')
+    }
+    expect(requests()).toEqual([])
   })
 })
 

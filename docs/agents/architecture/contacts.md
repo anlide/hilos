@@ -50,7 +50,7 @@ section opens `HilosContactsIntroLineEdit.vue` over
 `createHilosContactsIntroLineEdit`. Reorder blocks and contacts with
 inline `↑` and `↓` row buttons without a modal and without drag-and-drop
 (not in the code yet — HIL-2498). Hide or show a contact with an inline row
-toggle without a modal (not in the code yet — HIL-2499). Contacts carries
+switch without a modal. Contacts carries
 neither a feedback form nor multilingual labels.
 
 ## Blocks, Contacts And The Intro Line
@@ -181,9 +181,17 @@ the catalog default when there is no override. A mismatch refuses the write.
 The page returns the owner's success or refusal to the originating action
 request through `HILOS_CONTACTS_WRITE_DONE`.
 
-Inline ordering (not in the code yet — HIL-2498) and visibility toggles
-(not in the code yet — HIL-2499) stay marked. Neither the page nor ordinary demo
-migration seeds write either table directly.
+The visibility action `hilos_contacts_contact_visibility_set`
+(`HilosContactsContactVisibilitySetActionDTO`) hands the contact ID and
+desired `visible` value to `ContactsLibraryAgent` as
+`contacts_contact_visibility_set` (`ContactsContactVisibilitySetSignalData`).
+The library changes only `visible`. It succeeds without a write when the
+contact already has the requested value and refuses with
+`This contact no longer exists.` when the contact is gone. The page returns
+the outcome to the originating action through `HILOS_CONTACTS_WRITE_DONE`.
+
+Inline ordering (not in the code yet — HIL-2498) stays marked. Neither the
+page nor ordinary demo migration seeds write either table directly.
 
 Both entities (`ContactBlock` and `Contact`) are journaled from birth
 (`_journaled = true`, `_journalSecrets = []`, `_journalNoise = []`,
@@ -214,10 +222,13 @@ static file like `/status`: every edit in `/hilos/contacts` updates an open
 standard DB sync.
 
 Filter guest payloads on the server: send only shown contacts and only blocks
-that contain at least one shown contact. Strip
-hidden contacts and blocks with zero shown contacts (even when a block carries
-a text line) on the server so they never reach a guest socket
-(not in the code yet — HIL-2499).
+that contain at least one shown contact. When a contact is hidden, the
+ordinary `hilosPublicContacts` list delta carries its ID in `deleted` and
+omits the contact's fields. Each list item includes its block through a
+visible contact. When the last visible contact is hidden, the delta carries
+no fields from that block and the open guest page removes the block. Showing
+the contact again returns it with its block in `items` of the same list. The
+page restores both to their `(position, id)` order without a reload.
 
 When nothing is shown, render the page heading, the intro line (if non-empty),
 and the explicit empty-state line `No contacts yet.`.
@@ -246,8 +257,7 @@ top to bottom (including empty blocks), and inside each block all of its
 contacts in display order with hidden contacts visible and marked; when no
 blocks exist, render an explicit empty-section state saying there are no blocks.
 
-The section provides six actions in Vue. The list also records the three
-planned actions.
+The section provides eight actions in Vue. Inline ordering is planned.
 
 1. **Add block:** Modal (`HilosContactsBlockAdd.vue` over
    `createHilosContactsBlockAdd` and `HILOS_CONTACTS_BLOCK_ADD_ACTION` /
@@ -330,8 +340,12 @@ planned actions.
    and keyboard focus after a move stays on the pressed button unless that row
    became first or last and disabled it, in which case focus moves to the
    adjacent arrow button on the same row (not in the code yet — HIL-2498).
-8. **Hide / show:** Inline row toggle on a contact with no modal
-   (not in the code yet — HIL-2499).
+8. **Hide / show:** The contact row's `HilosSwitch` sends the desired visibility
+   on click or keyboard activation. The switch disables while that row's
+   request is in flight. Its checked state and the `Hidden` badge follow the
+   latest admin list update, even when the action reply arrives first. The
+   updated row shows success. A refusal appears in the row's
+   `HilosActionError`, which clears on retry or on leaving the page.
 9. **Edit intro line:** The single-line modal opens on the saved value. An
    untouched draft follows live changes. A change that conflicts with the
    draft shows the incoming value in a notice.
@@ -355,12 +369,14 @@ forwarding it to the owner: block creation
 (`HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE` /
 `hilos_contacts_contact_update`), contact
 deletion (`HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE` /
-`hilos_contacts_contact_delete`), and intro-line editing
+`hilos_contacts_contact_delete`), contact visibility
+(`HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET` /
+`hilos_contacts_contact_visibility_set`), and intro-line editing
 (`HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE` /
 `hilos_contacts_intro_line_update`) are gated in the code. Viewers can open
 the intro-line modal and copy its read-only field, with `Save` disabled.
-Inline ordering (not in the code yet — HIL-2498) and visibility toggles
-(not in the code yet — HIL-2499) stay marked.
+The visibility switch is disabled in view mode. Inline ordering
+(not in the code yet — HIL-2498) stays marked.
 
 ## Switching It On, Front Rollout And Carriers
 
@@ -393,11 +409,11 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   `createHilosContactsBlockDelete`), `Add contact` (`HilosContactModal.vue`
   over `createHilosContactAdd`), `Edit contact` (the same internal modal over
   `createHilosContactEdit`), contact deletion (`HilosContactDelete` over
-  `createHilosContactDelete`), and `Edit intro line`
+  `createHilosContactDelete`), the inline visibility switch (`HilosContactRow.vue`
+  over `dispatchHilosContactVisibility`), and `Edit intro line`
   (`HilosContactsIntroLineEdit.vue` over `createHilosContactsIntroLineEdit`)
   are live. The contact modal belongs to the page under `HILOS_UNBUILT_PAGES`.
-  Inline ordering (not in the code yet — HIL-2498) and visibility toggles
-  (not in the code yet — HIL-2499) stay marked.
+  Inline ordering (not in the code yet — HIL-2498) stays marked.
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,
   `ecommerce-shop`, `file-gallery-manager`), removing React from
   `HILOS_UNBUILT_PAGES` (not in the code yet — HIL-2501)

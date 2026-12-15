@@ -18,6 +18,7 @@ use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsContactUpdateSignalData;
+use Hilos\Contacts\DTO\ContactsContactVisibilitySetSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Action\ActionRefusal;
@@ -93,6 +94,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactVisibilitySetActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
@@ -166,6 +168,7 @@ final class AbstractHilosContactsPageTest extends TestCase
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET => HilosContactsContactVisibilitySetActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
         ], AbstractHilosContactsPage::ACTIONS);
         self::assertSame([], AbstractHilosContactsPage::READING_ACTIONS);
@@ -534,6 +537,49 @@ final class AbstractHilosContactsPageTest extends TestCase
                 MaintenanceActionWireProof::answer($case, 'ak-contacts-wire');
             },
         ]);
+    }
+
+    public function testContactVisibilitySetOnlyForwardsFromAnAdmin(): void
+    {
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, AdminContactsUnitTestHilos::class);
+        Hilos::$sr = new AdminContactsUnitTestRouter();
+        Hilos::$db = null;
+        AdminContactsUnitTestHilos::initBrowser(new AdminContactsUnitTestBrowser(viewer: false));
+
+        $router = new PageSignalRouter(
+            new HilosPageFactory(new AdminContactsUnitTestAgent(), AdminContactsUnitTestHilos::class),
+            new ActionRouteConfig(AdminContactsUnitTestHilos::getPageActionRoutes()),
+            new SignalRouteConfig(AdminContactsUnitTestHilos::getPageSignalRoutes()),
+        );
+        $action = HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET;
+        $request = ['id' => 12, 'visible' => false];
+
+        $router->dispatchAction(new WebSocketActionSignalDTO('ak-admin', $action, $request, 'hide'), SignalSource::WEBSOCKET);
+        $forwarded = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($forwarded);
+        self::assertSame(HilosSignalConstants::CONTACTS_CONTACT_VISIBILITY_SET, $forwarded->signalName->getName());
+        self::assertInstanceOf(AgentSignalData::class, $forwarded->data);
+        self::assertInstanceOf(ContactsContactVisibilitySetSignalData::class, $forwarded->data->data);
+        self::assertSame($request + [
+            'replySignal' => HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            'acceptKey' => 'ak-admin',
+            'requestId' => 'hide',
+            'action' => $action,
+            'successMessage' => null,
+        ], $forwarded->data->data->toArray());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        AdminContactsUnitTestHilos::initBrowser(new AdminContactsUnitTestBrowser(viewer: true));
+        $router->dispatchAction(new WebSocketActionSignalDTO('ak-viewer', $action, $request, 'view-hide'), SignalSource::WEBSOCKET);
+        $refusal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($refusal);
+        self::assertSame(SignalConstants::ACTION_ERROR, $refusal->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $refusal->data);
+        self::assertSame('ak-viewer', $refusal->data->targetAcceptKey);
+        self::assertInstanceOf(PageActionErrorSignalData::class, $refusal->data->data);
+        self::assertSame($action, $refusal->data->data->action);
+        self::assertSame('view-hide', $refusal->data->data->requestId);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     public function testProvesBlockAddActionWireContractSample(): void

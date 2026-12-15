@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
+import { ActionLifecycle } from '../../src/connection/actionLifecycle.js'
 import {
   HilosConnection,
   type ConnectionState,
@@ -699,6 +700,56 @@ describe('action send', () => {
       untracked: (contractCase) => send(contractCase, { label: 'Preview' }),
       'page-proof': (contractCase) =>
         send(contractCase, { label: 'Review' }, 'req-2', 'a'.repeat(64)),
+    })
+  })
+
+  it('sends and settles the tracked contact visibility wire contract', async () => {
+    const action = 'hilos_contacts_contact_visibility_set'
+    const data = { id: 1, visible: false }
+
+    function connect() {
+      const { connection } = createConnection()
+      connection.connect()
+      const socket = MockWebSocket.last
+      socket.readyState = WebSocket.OPEN
+      socket.open()
+
+      return { connection, socket }
+    }
+
+    function receive(contractCase: WireContractCase) {
+      const { connection, socket } = connect()
+      const handle = new ActionLifecycle(connection).dispatch(action, data)
+      socket.message(contractCase.text)
+      return handle.done
+    }
+
+    await readWireContract(
+      'action/hilos_contacts_contact_visibility_set.json',
+    ).prove({
+      request: (contractCase) => {
+        const { connection, socket } = connect()
+        expect(connection.sendAction(action, data, '1')).toBe(true)
+        expect(socket.sent).toHaveLength(1)
+        const [frame] = socket.sent
+        if (typeof frame !== 'string') {
+          throw new Error('The visibility action did not send a text frame')
+        }
+        contractCase.expectSent(frame)
+      },
+      reply: async (contractCase) => {
+        await expect(receive(contractCase)).resolves.toEqual({
+          message: undefined,
+          reply: undefined,
+        })
+      },
+      refused: async (contractCase) => {
+        await expect(receive(contractCase)).rejects.toMatchObject({
+          action,
+          outcome: 'fail',
+          message: 'This contact no longer exists.',
+        })
+      },
     })
   })
 

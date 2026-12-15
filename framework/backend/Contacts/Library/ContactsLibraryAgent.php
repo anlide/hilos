@@ -14,6 +14,7 @@ use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsContactUpdateSignalData;
+use Hilos\Contacts\DTO\ContactsContactVisibilitySetSignalData;
 use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
 use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
 use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
@@ -72,6 +73,7 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
         HilosSignalConstants::CONTACTS_CONTACT_ADD => ContactsContactAddSignalData::class,
         HilosSignalConstants::CONTACTS_CONTACT_DELETE => ContactsContactDeleteSignalData::class,
         HilosSignalConstants::CONTACTS_CONTACT_UPDATE => ContactsContactUpdateSignalData::class,
+        HilosSignalConstants::CONTACTS_CONTACT_VISIBILITY_SET => ContactsContactVisibilitySetSignalData::class,
     ];
 
     public const array AGENT_ACTIONS = [];
@@ -168,6 +170,15 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
                     throw new InvalidAgentSignalPayloadException($name, ContactsContactUpdateSignalData::class, $update);
                 }
                 $this->handleContactUpdate($update);
+
+                break;
+
+            case HilosSignalConstants::CONTACTS_CONTACT_VISIBILITY_SET:
+                $ask = $data->data;
+                if (!$ask instanceof ContactsContactVisibilitySetSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ContactsContactVisibilitySetSignalData::class, $ask);
+                }
+                $this->handleContactVisibilitySet($ask);
 
                 break;
 
@@ -472,6 +483,32 @@ final class ContactsLibraryAgent extends AbstractHilosAgent
         }
         if ($refusal?->isInternal()) {
             $this->logAgentError('Updating a contact failed: ' . $refusal->errorDetail);
+        }
+
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+    }
+
+    /**
+     * @param ContactsContactVisibilitySetSignalData $ask Requested visibility and gatekeeper correlation
+     * @throws InvalidArgumentException When the handover answer cannot be queued
+     */
+    private function handleContactVisibilitySet(ContactsContactVisibilitySetSignalData $ask): void
+    {
+        $refusal = null;
+        try {
+            if (!isset(Hilos::$db->contacts[$ask->id])) {
+                throw new ValidationException('This contact no longer exists.');
+            }
+            if (Hilos::$db->contacts[$ask->id]->visible !== $ask->visible) {
+                Hilos::$db->contacts[$ask->id]->actions->setVisible($ask->visible);
+            }
+        } catch (WiringRefusal $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        } catch (Throwable $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        }
+        if ($refusal?->isInternal()) {
+            $this->logAgentError('Changing contact visibility failed: ' . $refusal->errorDetail);
         }
 
         $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));

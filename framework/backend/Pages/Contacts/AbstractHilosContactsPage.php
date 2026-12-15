@@ -16,6 +16,7 @@ use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
 use Hilos\Contacts\DTO\ContactsContactUpdateSignalData;
+use Hilos\Contacts\DTO\ContactsContactVisibilitySetSignalData;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
@@ -42,6 +43,7 @@ use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactVisibilitySetActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
 
 /**
@@ -75,6 +77,7 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
         HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
         HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
         HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
+        HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET => HilosContactsContactVisibilitySetActionDTO::class,
         HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
     ];
 
@@ -171,6 +174,14 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
                     throw new InvalidActionPayloadException($action, HilosContactsContactUpdateActionDTO::class, $dto);
                 }
                 $this->handleContactUpdate($acceptKey, $dto);
+
+                break;
+
+            case HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET:
+                if (!$dto instanceof HilosContactsContactVisibilitySetActionDTO) {
+                    throw new InvalidActionPayloadException($action, HilosContactsContactVisibilitySetActionDTO::class, $dto);
+                }
+                $this->handleContactVisibilitySet($acceptKey, $dto);
 
                 break;
 
@@ -348,6 +359,25 @@ abstract class AbstractHilosContactsPage extends AbstractHilosPage
             requestId: $this->currentActionRequestId(),
             action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE,
             successMessage: 'Contact saved.',
+        ));
+    }
+
+    /**
+     * @param string $acceptKey Initiating connection
+     * @param HilosContactsContactVisibilitySetActionDTO $dto Target contact and requested visibility
+     * @throws InvalidArgumentException When forwarding to the contacts library fails
+     * @throws InvalidFormatException When handover metadata is invalid
+     */
+    private function handleContactVisibilitySet(string $acceptKey, HilosContactsContactVisibilitySetActionDTO $dto): void
+    {
+        $this->forward(HilosSignalConstants::CONTACTS_CONTACT_VISIBILITY_SET, new ContactsContactVisibilitySetSignalData(
+            id: $dto->id,
+            visible: $dto->visible,
+            replySignal: HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            acceptKey: $acceptKey,
+            requestId: $this->currentActionRequestId(),
+            action: HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET,
+            successMessage: null,
         ));
     }
 
