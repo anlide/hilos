@@ -341,9 +341,15 @@ A page that needs route-param validation, domain checks, or specialized
 subscribe behavior (for example a custom snapshot that is not browser-table
 shaped) puts that work in `onSubscribeBeforeResponse()`, which runs ahead of the
 answer; work that may only run once the subscription is answered goes in
-`onSubscribeAfterResponse()`. The access checks ride on neither:
-`PageSignalRouter` reaches the whole verdict — level, freeze, declared params,
-declared guards — before `onSubscribe()` runs at all.
+`onSubscribeAfterResponse()`. An audience the page keeps in step — the
+connection on a live push list, the viewers of a section — is not written by
+that hook itself: the hook hands the record to `AbstractPage::recordAudience()`,
+and the record lands only as the answer leaves the worker (see
+[What A Debt Is Paid With](#what-a-debt-is-paid-with)). A group join stays
+as it is: it runs at once, and its `group_join` word to the master is no frame
+of the answer, so it leaves even when the answer is canceled. The access checks
+ride on neither hook: `PageSignalRouter` reaches the whole verdict — level,
+freeze, declared params, declared guards — before `onSubscribe()` runs at all.
 
 The Security overview is another page-owned projection. `AbstractHilosSecurityPage::buildPagePayload()` reads `settings` and `oauthProviders` through `HilosSecurityOverviewData::fromSources()` into `data.securityOverview` in its first answer; it opens no table windows. `AbstractHilosSecurityPage::observesOverviewChange()` recognizes committed changes to either source. `BrowserContext::addBrowserChange()` checks the current `acceptKey` still names the Security subscription after the normal page guard, then uses the existing `PageResender` path. The existing `publishedWholeThisFlush` ledger deduplicates whole answers by accept key within the flush. Its `dataFields()` and the viewer bridge continue to shape the page data.
 
@@ -512,8 +518,9 @@ that unsuccessful probe.
 A page debt has three states on its connection: none, standing, and being paid
 (HIL-2525). A whole `page_response` or a `page_moved` the answer queues starts
 paying a standing debt. The answer keeps what it changes — the windows and
-counts it drew, the page's resource, the debt, its own bookkeeping and the
-project's `onQueued` — until its frame leaves the worker: the drain of the
+counts it drew, the page's resource, the debt, its own bookkeeping, the
+project's `onQueued` and the audience its after-hook records — until its frame
+leaves the worker: the drain of the
 router's queue reaches the frame and admits it with the check every frame of
 the answer passes, its guard and the currency of its address. The consequences
 then run once, in the order they were staged, each as the code that staged it —
@@ -537,6 +544,31 @@ exit, while the debt stands after the exit. If the paying answer leaves, the
 error frame follows the `page_response` (whose arrival cleared the earlier
 error on the tab); if the paying answer is canceled and does not leave, both
 the staged release and the error frame are dropped with it.
+
+The audience is recorded the same way (HIL-2527). Everything the record
+compares or keeps — what a person's card showed, the fingerprint of what a
+section showed, the count of what a section's tick sent — is read in the
+after-hook, at once and with its own exceptions; `recordAudience()` stages only
+the assignment of the values already read, which never throws. A canceled
+answer, or a tab that left the page or closed before the frame went, is never
+held as a viewer. Outside an attempt answering that connection — no router, an
+answer to another connection, a hook a test calls directly — the record runs at
+once. A section that keeps one "sent" mark for all its viewers compares, as it
+records a newcomer, what it showed the newcomer with that mark; when they
+differ, it forgets the mark, and its next tick sends the current state to every
+viewer of the section, the others getting the same state again. A section
+whose tick is gated by a stale flag (Maintenance, setting presets) raises the
+flag on every such exit; Legal, which counts its tick's sends instead of
+keeping a fingerprint, compares that count and marks itself stale when it
+moved. The export state on Legal's acceptances page goes out past the tick, so
+its sends are checked by a count of their own, kept whether anybody is
+subscribed or not: when one went out in between, the nearest tick of the
+exports sends the newcomer its administrator's current state once. The Logs
+overview marks its first viewer before the answer, so a lone newcomer there is
+not sent its state twice; the other Logs pages leave their marks to the tick,
+and a lone newcomer there may be sent its state once more, as before. A lone
+newcomer of Maintenance or setting presets finds no mark, and the next tick
+sends it the current state once.
 
 A full `page_response` that cannot be JSON-encoded is decided at the worker's
 IPC exit against the source registration that produced it, including when a

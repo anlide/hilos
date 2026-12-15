@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Pages\Users;
 
+use Closure;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -112,16 +113,42 @@ final class AccountStandingAudience
      */
     public static function addSubscriber(string $acceptKey, int $userId): void
     {
-        self::$cards[$acceptKey] = $userId;
-        self::$shown[$acceptKey] = AccountStandingResolver::of($userId);
-        self::$shownErasure[$acceptKey] = AccountErasureProgressResolver::of($userId)?->toArray();
+        self::cardSubscriber($acceptKey, $userId)();
+    }
+
+    /**
+     * Reads now what a card subscriber is shown, and returns the record that holds it.
+     *
+     * The standing, erasure and merge progress, and merge availability are read at once, with their
+     * exceptions, as the card's answer is built; the record only assigns those values, and ends any
+     * failure episode of the card's merge blocks, when it is called - once that answer leaves the
+     * worker ({@see AbstractHilosUserPage}).
+     *
+     * @param string $acceptKey Subscribing connection
+     * @param int $userId Person the card shows
+     * @return Closure(): void Record of the card subscriber and what it was shown
+     * @throws HilosException When the person's standing or erasure progress cannot be read
+     * @throws PageInternalErrorException When merge progress or availability cannot be read
+     */
+    public static function cardSubscriber(string $acceptKey, int $userId): Closure
+    {
+        $standing = AccountStandingResolver::of($userId);
+        $erasure = AccountErasureProgressResolver::of($userId)?->toArray();
         try {
-            self::$shownMerge[$acceptKey] = AccountMergeProgressResolver::of($userId)?->toArray();
-            self::$shownAvailability[$acceptKey] = AccountMergeAvailabilityResolver::of($userId)->toArray();
+            $merge = AccountMergeProgressResolver::of($userId)?->toArray();
+            $availability = AccountMergeAvailabilityResolver::of($userId)->toArray();
         } catch (Throwable $failure) {
             throw new PageInternalErrorException('Account merge progress is unavailable.', previous: $failure);
         }
-        unset(self::$mergeFailures[$acceptKey], self::$availabilityFailures[$acceptKey]);
+
+        return static function () use ($acceptKey, $userId, $standing, $erasure, $merge, $availability): void {
+            self::$cards[$acceptKey] = $userId;
+            self::$shown[$acceptKey] = $standing;
+            self::$shownErasure[$acceptKey] = $erasure;
+            self::$shownMerge[$acceptKey] = $merge;
+            self::$shownAvailability[$acceptKey] = $availability;
+            unset(self::$mergeFailures[$acceptKey], self::$availabilityFailures[$acceptKey]);
+        };
     }
 
     /**

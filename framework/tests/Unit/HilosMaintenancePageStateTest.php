@@ -276,6 +276,82 @@ final class HilosMaintenancePageStateTest extends TestCase
         $this->assertSame(2, $this->payload(Hilos::$sr?->getNextQueuedSignal())[HilosMaintenanceStateSignalData::passCount]);
     }
 
+    /**
+     * A tick between building a newcomer's answer and its exit broadcasts a change to everybody but
+     * the newcomer, who is not a subscriber yet. The record sees the newcomer was shown an older state
+     * than the one last broadcast and forgets the mark, so the nearest tick sends the current state
+     * again - to the newcomer too.
+     */
+    public function testAChangeBroadcastInTheGapReachesTheNewcomerOnTheNextTick(): void
+    {
+        $row = $this->mount(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $page = $this->page();
+        $page->onSubscribe(self::OTHER_KEY, new PageRouteParams([]));
+        $this->drain();
+        AbstractHilosMaintenancePage::onAgentTick(new MaintenanceStateTestAgent());
+        $this->assertSame([self::OTHER_KEY], $this->queuedRecipients());
+
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $row->watchdogVerdict = 'silent';
+        AbstractHilosMaintenancePage::markStale();
+        AbstractHilosMaintenancePage::onAgentTick(new MaintenanceStateTestAgent());
+        // The newcomer's answer leaves only now, behind the push the tick made to the one viewer
+        // already on the list.
+        $this->assertSame(
+            [
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_MAINTENANCE,
+                SignalTypeConstants::PAGE_RESPONSE,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_MAINTENANCE,
+            ],
+            $this->queuedSignalNames(),
+        );
+
+        AbstractHilosMaintenancePage::onAgentTick(new MaintenanceStateTestAgent());
+
+        $this->assertSame([self::OTHER_KEY, self::ACCEPT_KEY], $this->queuedRecipients());
+    }
+
+    /**
+     * A newcomer shown the state that was last broadcast leaves the mark alone: the nearest tick
+     * finds nothing new and sends nothing to anybody.
+     */
+    public function testANewcomerShownTheLastBroadcastCostsNoExtraFrame(): void
+    {
+        $this->mount(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $page = $this->page();
+        $page->onSubscribe(self::OTHER_KEY, new PageRouteParams([]));
+        $this->drain();
+        AbstractHilosMaintenancePage::onAgentTick(new MaintenanceStateTestAgent());
+        $this->assertSame([self::OTHER_KEY], $this->queuedRecipients());
+
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->drain();
+        AbstractHilosMaintenancePage::onAgentTick(new MaintenanceStateTestAgent());
+
+        $this->assertSame([], $this->queuedRecipients());
+    }
+
+    /**
+     * A sync while the newcomer is the section's only viewer, and not yet a recorded one, marks
+     * nothing: a section nobody watches is never marked. The record marks the section itself, so
+     * the nearest tick after the exit sends what the sync changed.
+     */
+    public function testAChangeBeforeTheOnlyNewcomerLeavesReachesItOnTheNextTick(): void
+    {
+        $row = $this->mount(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $this->page()->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $row->watchdogVerdict = 'silent';
+        AbstractHilosMaintenancePage::markStale();
+        $this->drain();
+
+        AbstractHilosMaintenancePage::onAgentTick(new MaintenanceStateTestAgent());
+        $signal = Hilos::$sr?->getNextQueuedSignal();
+
+        $this->assertSame(self::ACCEPT_KEY, $signal?->data->targetAcceptKey);
+        $this->assertSame('silent', $this->payload($signal)[HilosMaintenanceStateSignalData::watchdogVerdict]);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
     public function testViewModeViewerReceivesEveryNonPersonalField(): void
     {
         Hilos::$browser = new MaintenanceStateViewerBrowser();
@@ -919,6 +995,38 @@ final class HilosMaintenancePageStateTest extends TestCase
         while (Hilos::$sr?->getNextQueuedSignal() !== null) {
             continue;
         }
+    }
+
+    /**
+     * Drains the queue into the connections the state was pushed to; it holds nothing else.
+     *
+     * @return list<string> Accept keys the state was pushed to, oldest first
+     */
+    private function queuedRecipients(): array
+    {
+        $keys = [];
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            $this->assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_MAINTENANCE, $signal->signalName->getName());
+            $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
+            $keys[] = (string)$signal->data->targetAcceptKey;
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Drains the queue into the signal names it holds.
+     *
+     * @return list<string> Queued signal names, oldest first
+     */
+    private function queuedSignalNames(): array
+    {
+        $names = [];
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            $names[] = $signal->signalName->getName();
+        }
+
+        return $names;
     }
 
     private function countStateSignals(): int

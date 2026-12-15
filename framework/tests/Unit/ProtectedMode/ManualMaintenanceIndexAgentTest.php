@@ -198,6 +198,13 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
         while (Hilos::$sr?->getNextQueuedSignal() !== null) {
             continue;
         }
+        // The answer that left marked the section for its nearest tick, which sends the viewer the
+        // state once, since nothing was broadcast to match it; the row then moves, so a tick of a
+        // marked section has something to send.
+        AbstractHilosMaintenancePage::onAgentTick($agent);
+        $this->assertNotNull(Hilos::$sr?->getNextQueuedSignal());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+        $this->row(StateProtectedModeRuntime::PHASE_INACTIVE, passHashes: ['moved']);
 
         $agent->onSignalRtSyncUpdated(new RtSyncUpdatedSignalData('other', 'runtime', []), '', '');
         AbstractHilosMaintenancePage::onAgentTick($agent);

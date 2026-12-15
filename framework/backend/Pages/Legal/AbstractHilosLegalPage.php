@@ -73,12 +73,18 @@ abstract class AbstractHilosLegalPage extends AbstractHilosPage
     }
 
     /**
+     * Records the connection once its answer leaves the worker, checked against the deliveries a tick made in between.
+     *
      * @param string $acceptKey Subscribing connection
      * @param PageRouteParams $params Route parameters, unused
      */
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
-        LegalAdminAudience::addSubscriber($acceptKey, static::PAGE);
+        $page = static::PAGE;
+        $seen = LegalAdminAudience::deliveries();
+        $this->recordAudience($acceptKey, static function () use ($acceptKey, $page, $seen): void {
+            LegalAdminAudience::addSubscriber($acceptKey, $page, $seen);
+        });
     }
 
     /** @param string $acceptKey Connection leaving this page */

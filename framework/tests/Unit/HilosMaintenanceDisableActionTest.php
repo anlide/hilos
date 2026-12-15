@@ -177,6 +177,11 @@ final class HilosMaintenanceDisableActionTest extends TestCase
 
         $this->row->phase = StateProtectedModeRuntime::PHASE_INACTIVE;
         $this->agent->onTick();
+        // The answer that left marked the section for its nearest tick, which sends the changed state.
+        $this->assertSame(
+            StateProtectedModeRuntime::PHASE_INACTIVE,
+            $this->nextSignal(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_MAINTENANCE)->data->data->toArray()['phase'],
+        );
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'Local inactive still needs confirmation of this disable');
         $this->confirmProtectedModeDisable($exit);
         $this->agent->onTick();

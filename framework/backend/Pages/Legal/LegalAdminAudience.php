@@ -43,6 +43,9 @@ final class LegalAdminAudience
     private static ?string $deliveredDate = null;
     private static bool $stale = false;
 
+    /** Rounds a tick sent the audience in this process: whole pages and table windows, or filters. */
+    private static int $deliveries = 0;
+
     /**
      * @return array<string, LegalTally> Shared projection map on the server's calendar date
      * @throws LegalException When the catalog is invalid
@@ -123,12 +126,36 @@ final class LegalAdminAudience
     }
 
     /**
+     * Counts the rounds the ticks sent the audience, so an answer can tell, as it leaves, whether a
+     * tick delivered anything after it was built.
+     *
+     * @return int Rounds delivered since the serving agent started
+     */
+    public static function deliveries(): int
+    {
+        return self::$deliveries;
+    }
+
+    /**
+     * Records a connection whose answer has left the worker.
+     *
+     * The answer was built before, and a tick in between sent the other subscribers something the
+     * newcomer, not yet one of them, did not get. Nothing fingerprints a sent tally, so the count of
+     * deliveries is compared instead: when it moved since the answer was built, the filters mark is
+     * forgotten and the section marked stale, and the nearest tick sends the current state to every
+     * subscriber, the newcomer included.
+     *
      * @param string $acceptKey Subscribing connection
      * @param string $page Served legal page
+     * @param int $seenDeliveries {@see self::deliveries()} as the connection's answer was built
      */
-    public static function addSubscriber(string $acceptKey, string $page): void
+    public static function addSubscriber(string $acceptKey, string $page, int $seenDeliveries): void
     {
         self::$subscribers[$acceptKey] = $page;
+        if ($seenDeliveries !== self::$deliveries) {
+            self::$filtersFingerprint = null;
+            self::markStale();
+        }
     }
 
     /**
@@ -155,6 +182,7 @@ final class LegalAdminAudience
         self::$cacheDate = null;
         self::$deliveredDate = null;
         self::$stale = false;
+        self::$deliveries = 0;
     }
 
     /**
@@ -180,6 +208,7 @@ final class LegalAdminAudience
             HilosPageConstants::HILOS_LEGAL_REVISION,
         ]) !== [];
         if ($refreshTallies && $hasTallies) {
+            self::$deliveries++;
             foreach (self::$subscribers as $acceptKey => $page) {
                 if ($page === HilosPageConstants::HILOS_LEGAL || $page === HilosPageConstants::HILOS_LEGAL_DOCUMENT) {
                     Hilos::$browser?->resendPageWhole($page, $acceptKey);
@@ -228,6 +257,7 @@ final class LegalAdminAudience
             $data = self::filters();
             $fingerprint = serialize($data->toArray());
             if ($fingerprint !== self::$filtersFingerprint) {
+                self::$deliveries++;
                 foreach (self::$subscribers as $acceptKey => $page) {
                     if ($page !== HilosPageConstants::HILOS_LEGAL_ACCEPTANCES) {
                         continue;

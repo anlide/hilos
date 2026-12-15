@@ -50,6 +50,9 @@ final class HilosLogsViewPageCatalogTest extends TestCase
 
     private const string ACCEPT_KEY = 'ak-logs-view-1';
 
+    /** A viewer already on the page when the first one arrives. */
+    private const string SECOND_ACCEPT_KEY = 'ak-logs-view-2';
+
     /** Comfortably past the ~100ms throttle {@see AbstractHilosLogsViewPage::onAgentTick()} keeps. */
     private const int PAST_THE_TICK_THROTTLE_MICROSECONDS = 150_000;
 
@@ -107,6 +110,7 @@ final class HilosLogsViewPageCatalogTest extends TestCase
         // The subscriber set is static and outlives the test; a key left in it would push at
         // nobody for the rest of the suite. The mirror is static for the same reason.
         AbstractHilosLogsViewPage::removeSubscriber(self::ACCEPT_KEY);
+        AbstractHilosLogsViewPage::removeSubscriber(self::SECOND_ACCEPT_KEY);
         $this->emptyTheMirror();
 
         Hilos::$sr = null;
@@ -313,6 +317,60 @@ final class HilosLogsViewPageCatalogTest extends TestCase
     }
 
     /**
+     * A tick between building a newcomer's answer and its exit sends the changed catalog to
+     * everybody but the newcomer, who is not a subscriber yet. The record sees the newcomer was shown
+     * an older catalog than the one last sent and forgets the mark, so the nearest tick sends the
+     * current catalog again - to the newcomer too.
+     */
+    public function testAChangeSentInTheGapReachesTheNewcomerOnTheNextTick(): void
+    {
+        $page = new LogsViewPageCatalogTestPage(new LogsViewPageCatalogTestAgent());
+        $page->onSubscribe(self::SECOND_ACCEPT_KEY, new PageRouteParams([]));
+        $this->queuedSignalNames();
+        // One tick to settle the fingerprint on the current catalog, whatever an earlier case in
+        // this process left it holding: it is static, and the point is what the NEXT one does.
+        $this->tickPastTheThrottle();
+        $this->queuedSignalNames();
+
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->growTheClusterPicture();
+        $this->tickPastTheThrottle();
+        // The newcomer's answer leaves only now, behind the push the tick made to the one viewer
+        // already on the list.
+        $this->assertSame(
+            [
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS_VIEW,
+                SignalTypeConstants::PAGE_RESPONSE,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS_VIEW,
+            ],
+            $this->queuedSignalNames(),
+        );
+
+        $this->tickPastTheThrottle();
+
+        $this->assertSame([self::SECOND_ACCEPT_KEY, self::ACCEPT_KEY], $this->queuedRecipients());
+    }
+
+    /**
+     * A newcomer shown the catalog that was last sent leaves the mark alone: the nearest tick finds
+     * nothing new and sends nothing to anybody.
+     */
+    public function testANewcomerShownTheLastSentCatalogCostsNoExtraFrame(): void
+    {
+        $page = new LogsViewPageCatalogTestPage(new LogsViewPageCatalogTestAgent());
+        $page->onSubscribe(self::SECOND_ACCEPT_KEY, new PageRouteParams([]));
+        $this->queuedSignalNames();
+        $this->tickPastTheThrottle();
+        $this->queuedSignalNames();
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->queuedSignalNames();
+
+        $this->tickPastTheThrottle();
+
+        $this->assertSame([], $this->queuedRecipients());
+    }
+
+    /**
      * Runs one tick past its throttle, with the picture changed underneath so the catalog really
      * differs and a push has a reason to go out. An empty result therefore means "nobody is
      * registered" rather than "nothing happened".
@@ -324,6 +382,16 @@ final class HilosLogsViewPageCatalogTest extends TestCase
         $this->growTheClusterPicture();
         $this->tickPastTheThrottle();
 
+        return $this->queuedRecipients();
+    }
+
+    /**
+     * Drains the queue into the connections the catalog was pushed to; it holds nothing else.
+     *
+     * @return list<string> Accept keys the catalog was pushed to, oldest first
+     */
+    private function queuedRecipients(): array
+    {
         $keys = [];
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
             $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);

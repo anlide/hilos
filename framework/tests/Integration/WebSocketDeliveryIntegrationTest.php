@@ -107,6 +107,8 @@ use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\AbstractPageFactory;
@@ -227,6 +229,7 @@ use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbInterestReadyMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
@@ -448,7 +451,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $signals = $this->takeSignals();
         // The window's counts are committed as the answer leaves the worker.
         self::assertSame($descriptor['facets'], Hilos::$sr->getTableFacets($client->acceptKey, 'hilosLogKeys'));
-        self::assertSame(['own_state', 'page_response', 'table_facet_counts', 'after_response', 'hilos_delivery_complete'],
+        self::assertSame(['own_state', 'page_response', 'table_facet_counts', 'group_join', 'after_response', 'hilos_delivery_complete'],
             array_map(static fn (SignalDTO $signal): string => $signal->signalName->getName(), $signals));
         foreach (array_slice($signals, 0, -1) as $signal) {
             $this->deliver($signal, $client, $peer);
@@ -459,7 +462,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $client->write();
         self::assertSame([], $this->read($socket));
         self::assertTrue($client->isDeliveryPending('identity', $request->data->deliveryId));
-        $this->deliver($signals[4], $client, $peer);
+        $this->deliver($signals[5], $client, $peer);
         $client->write();
         $frames = $this->read($socket);
         self::assertCount(1, $frames);
@@ -5972,6 +5975,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $windowed = $canceled || $nested || $pageWindow || $failureInFlight || in_array($change, ['rendered in flight', 'viewport in flight'], true);
         $continued = $windowed || $change === 'move stays' || $change === 'debt in flight';
         $owedAfter = $refusal || !$delivered || $change === 'debt in flight' || $change === 'failure in flight';
+        // The rows whose after-hook does not run, or whose queue no longer drains, send no group join.
+        $joined = !in_array($change, ['raw', 'owed refusal', 'router', 'guard', 'assembly', 'facets cancel', 'move stays'], true);
         $events = [];
         $tableKey = 'hilosLogKeys';
         $browser = $windowed ? new DeliveryRestoredWindowBrowser() : $this->browser;
@@ -5986,9 +5991,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         };
 
         try {
-            if ($change === 'session' || $change === 'opt-in') {
-                Hilos::$rt = $this->sessionHandoffRuntime($key, 101);
-            }
+            // The connection stands in the registry, so the group join of the fixture's after-hook is admitted.
+            Hilos::$rt = $this->sessionHandoffRuntime($key, 101);
             $subscribe = static function (SignalRouter $router) use ($key, $page, $params, $change): void {
                 $deliveryId = $change === 'opt-in' ? $key . ':1' : null;
                 $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($key, $page, $params, deliveryId: $deliveryId));
@@ -6022,6 +6026,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                     }
                 }
                 $router->answers = 0;
+                // That answer recorded its viewer as it left; the one under test records its own.
+                $this->factory->page()->audience = [];
                 $router->oweTableWindow($key, $tableKey);
                 $table->duringQuery = static fn (): array => $changedRows;
             }
@@ -6092,6 +6098,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             }
 
             $resender = $this->createMock(PageResender::class);
+            $viewerBeforeExit = null;
             if ($raw) {
                 $resender->expects(self::once())->method('refuseDeletedResource')->willReturnCallback(
                     static function (string $page, string $key) use ($worker, $router): PageResendOutcome {
@@ -6105,7 +6112,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             } else {
                 $resends = 0;
                 $resendCallback = function (string $page, string $key, array $params, bool $reportRefusal) use (
-                    $worker, $router, $browser, $change, $refusal, $subscribe, $canceled, $tableKey, $tabWindow, &$resends,
+                    $worker, $router, $browser, $change, $refusal, $subscribe, $canceled, $tableKey, $tabWindow, &$resends, &$viewerBeforeExit,
                 ): PageResendOutcome {
                     $outcome = $worker->resendPage($page, $key, $params, $reportRefusal);
                     if (++$resends === 2) {
@@ -6113,6 +6120,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
 
                         return $outcome;
                     }
+                    // What the after-hook recorded between staging its viewer and the exit of the answer.
+                    $viewerBeforeExit = isset($this->factory->page()->audience[$key]);
                     if ($change === 'guard' || $change === 'assembly' || $canceled) {
                         self::assertSame(PageResendOutcome::Unserved, $outcome);
 
@@ -6253,9 +6262,19 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $names = [];
             $frames = [];
             $answerRows = [];
-            foreach ($this->drainWorkerSignals($worker, $daemon, $reader) as $signal) {
-                $frames[] = [$signal->signalName->getName(), $signal->data->targetAcceptKey];
-                if (!$signal->data instanceof WebSocketSignalData || $signal->data->targetAcceptKey !== $key) {
+            $ipc = [];
+            foreach ($this->drainWorkerFrames($worker, $daemon, $reader) as $frame) {
+                if ($frame instanceof WorkerGroupJoinDTO) {
+                    self::assertSame(DeliveryFlowPage::GROUP, $frame->data->group);
+                    $ipc[] = [SignalTypeConstants::GROUP_JOIN, $frame->data->acceptKey];
+                    continue;
+                }
+                if (!$frame instanceof WorkerAgentMessageDTO || !$frame->signal->data instanceof WebSocketSignalData) {
+                    continue;
+                }
+                $signal = $frame->signal;
+                $frames[] = $ipc[] = [$signal->signalName->getName(), $signal->data->targetAcceptKey];
+                if ($signal->data->targetAcceptKey !== $key) {
                     continue;
                 }
                 $reply = $signal->data->data;
@@ -6312,6 +6331,21 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertSame($expected, $frames);
             } elseif (!$delivered) {
                 self::assertSame([], $names);
+            }
+            // The viewer the after-hook records lands as the answer's main frame leaves, never behind one that does not.
+            if (!$raw) {
+                self::assertFalse($viewerBeforeExit, 'The viewer waits for the answer to leave.');
+            }
+            self::assertSame($delivered && !$refusal, isset($this->factory->page()->audience[$key]));
+            // The group join is no frame of the answer: it leaves in its place in the queue whether the answer leaves or not.
+            $joins = array_keys($ipc, [SignalTypeConstants::GROUP_JOIN, $key], true);
+            self::assertCount($joined ? 1 : 0, $joins);
+            if (in_array('after_response', $names, true)) {
+                self::assertSame(['after_response', $key], $ipc[$joins[0] + 1]);
+            }
+            if ($change === 'after cancel') {
+                self::assertSame([['independent_before', $key], [SignalTypeConstants::PAGE_RESPONSE, $neighbor],
+                    [SignalTypeConstants::GROUP_JOIN, $key], ['independent_after', $key]], $ipc);
             }
             if ($change === 'failure in flight') {
                 self::assertSame(['on_queued', 'release'], $events);
@@ -7121,6 +7155,19 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     /** @return list<SignalDTO> Addressed browser frames read back from the worker's actual IPC */
     private function drainWorkerSignals(DeliveryFlowWorker $worker, WorkerDaemonClient $daemon, Socket $reader, ?int $expectedLines = null): array
     {
+        $signals = [];
+        foreach ($this->drainWorkerFrames($worker, $daemon, $reader, $expectedLines) as $frame) {
+            if ($frame instanceof WorkerAgentMessageDTO && $frame->signal->data instanceof WebSocketSignalData) {
+                $signals[] = $frame->signal;
+            }
+        }
+
+        return $signals;
+    }
+
+    /** @return list<WorkerDTO> Every frame read back from the worker's actual IPC, in the order it left */
+    private function drainWorkerFrames(DeliveryFlowWorker $worker, WorkerDaemonClient $daemon, Socket $reader, ?int $expectedLines = null): array
+    {
         new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($worker);
         $daemon->write();
         self::assertFalse($daemon->hasPendingWrite());
@@ -7132,16 +7179,13 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         if ($expectedLines !== null) {
             self::assertCount($expectedLines, $lines);
         }
-        $signals = [];
+        $frames = [];
         foreach ($lines as $line) {
             self::assertNotSame(WorkerAgentMessageDTO::JSON_ENCODING_FAILURE, $line);
-            $frame = WorkerDTO::factoryWorkerDTO($line);
-            if ($frame instanceof WorkerAgentMessageDTO && $frame->signal->data instanceof WebSocketSignalData) {
-                $signals[] = $frame->signal;
-            }
+            $frames[] = WorkerDTO::factoryWorkerDTO($line);
         }
 
-        return $signals;
+        return $frames;
     }
 
     /**
@@ -13537,7 +13581,11 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     private function assertUpdateAnswer(DeliveryFlowClient $client, Socket $socket, SignalDTO $request): void
     {
         $this->handle($request);
-        $signals = $this->takeSignals();
+        // A group join the after-hook makes for a connection in the registry goes to the master, outside the answer.
+        $signals = array_values(array_filter(
+            $this->takeSignals(),
+            static fn (SignalDTO $signal): bool => !$signal->data instanceof GroupJoinSignalData,
+        ));
         self::assertCount(5, $signals);
         self::assertSame(SignalConstants::DELIVERY_COMPLETE, $signals[4]->signalName->getName());
         self::assertSame($request->data->deliveryId, $signals[4]->data->data->deliveryId);
@@ -13589,6 +13637,10 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
 
     private function deliver(SignalDTO $signal, DeliveryFlowClient $client, bool $peer = false): void
     {
+        if ($signal->data instanceof GroupJoinSignalData) {
+            // A group join is the worker's word to the master; it never reaches the browser.
+            return;
+        }
         $message = WorkerDTO::factoryWorkerDTO(new WorkerAgentMessageDTO('owner', $signal)->toJson());
         self::assertInstanceOf(WorkerAgentMessageDTO::class, $message);
         $signal = $message->signal;
@@ -14253,6 +14305,7 @@ class DeliveryFlowPage extends AbstractPage
     public const string SUBSCRIPTION_AGENT_TYPE = 'owner';
     public const string CHANGE = 'change_delivery';
     public const array ACTIONS = [self::CHANGE => DeliveryFlowActionPayload::class];
+    public const string GROUP = 'delivery-group';
     /** @var list<string> Tabs whose page action reached its handler */
     public array $actionCalls = [];
     public ?Throwable $failure = null;
@@ -14264,6 +14317,8 @@ class DeliveryFlowPage extends AbstractPage
     public ?PagePayload $payload = null;
     /** @var ?Closure(): void Bookkeeping staged onto the exiting page_response */
     public ?Closure $onQueued = null;
+    /** @var array<string, true> Connections the after-hook recorded as viewers, by accept key */
+    public array $audience = [];
 
     /**
      * @param string $acceptKey Browser attached to the page
@@ -14322,6 +14377,8 @@ class DeliveryFlowPage extends AbstractPage
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
         $this->afterResponse?->__invoke($acceptKey);
+        GroupMembership::join($acceptKey, self::GROUP, $this->getAgentSignalSource());
+        $this->recordAudience($acceptKey, fn () => $this->audience[$acceptKey] = true);
         $this->sendToUser('after_response', $acceptKey, new SignalData());
     }
 }

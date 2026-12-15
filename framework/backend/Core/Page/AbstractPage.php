@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Page;
 
+use Closure;
 use Hilos\AdminViewMode\WireField;
 use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
 use Hilos\Constants\SignalTypeConstants;
@@ -666,9 +667,11 @@ abstract class AbstractPage implements ActionHostInterface
      * Runs page-specific work after the page_response frame has gone out.
      *
      * Default intentionally does nothing. Override for a side effect a refused
-     * subscription must not leave behind - putting the connection on a live push
-     * list, for one. An exception raised here travels up as it is, even though
-     * the client has already been answered.
+     * subscription must not leave behind. An audience the page keeps in step - the
+     * connection on a live push list, for one - is recorded through
+     * {@see self::recordAudience()}, so it lands only once the answer leaves the
+     * worker. An exception raised here travels up as it is, even though the client
+     * has already been answered.
      *
      * @param string $acceptKey WebSocket accept key
      * @param PageRouteParams $params Route params from page subscription
@@ -676,6 +679,32 @@ abstract class AbstractPage implements ActionHostInterface
      */
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
+    }
+
+    /**
+     * Records the connection in an audience this page keeps in step, once its answer leaves the worker.
+     *
+     * Inside the attempt answering this connection the record waits for the answer's main frame
+     * to leave the worker and runs behind the page's own consequences; a frame that does not leave -
+     * a canceled answer, a connection that left the page or closed in between - throws the record
+     * away, so a tab that never got the page is never held as its viewer. Outside such an attempt -
+     * no router, an answer to another connection, a hook called directly - it runs at once.
+     *
+     * Whatever the record compares or keeps is read in the hook, with its own exceptions; the record
+     * only assigns the values already read to this worker's memory and never throws: on the frame's
+     * exit a failing consequence stops the ones staged after it.
+     *
+     * @param string $acceptKey Connection the answer is addressed to
+     * @param Closure(): void $record Assignment to the audience held in this worker's memory
+     */
+    final protected function recordAudience(string $acceptKey, Closure $record): void
+    {
+        $router = Hilos::$sr;
+        if ($router === null) {
+            $record();
+        } else {
+            $router->stagePageAnswerEffect($acceptKey, $record);
+        }
     }
 
     /**

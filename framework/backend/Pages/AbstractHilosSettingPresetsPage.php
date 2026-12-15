@@ -235,16 +235,36 @@ abstract class AbstractHilosSettingPresetsPage extends AbstractHilosPage
     }
 
     /**
-     * Registers the connection for the pushes of {@see self::onAgentTick()}.
+     * Registers the connection for the pushes of {@see self::onAgentTick()}, once the answer leaves
+     * the worker.
      *
-     * After the answer, so a subscription that was refused leaves no subscriber behind.
+     * It lands only with the answer's frame, so a subscription that was refused, or a tab that left
+     * before its frame went out, leaves no subscriber behind.
+     *
+     * Waiting for the exit opens a gap: a tick between building this answer and its exit pushes a
+     * newer state to everybody but the newcomer, who is not a subscriber yet. So the record compares
+     * the state this answer showed - rebuilt here from the same settings the before-hook read - with
+     * the one last broadcast, and forgets the fingerprint when they differ. It marks the page stale
+     * every time: a write that came while the newcomer was the page's only, still unrecorded, viewer
+     * marked nothing, since {@see self::markStale()} skips a page nobody watches. The nearest tick
+     * then rebuilds, stops at the fingerprint when nothing moved, and otherwise sends the current
+     * state to every subscriber, the newcomer included.
      *
      * @param string $acceptKey Target connection accept key
      * @param PageRouteParams $params Route parameters (unused by a preset page)
+     * @throws HilosException When the group declaration is unusable or the settings cannot be read
      */
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
-        self::$subscribers[static::PAGE][$acceptKey] = true;
+        $page = static::PAGE;
+        $shown = self::fingerprintOf(static::buildPresetsSignalData());
+        $this->recordAudience($acceptKey, static function () use ($acceptKey, $page, $shown): void {
+            self::$subscribers[$page][$acceptKey] = true;
+            if ($shown !== (self::$fingerprints[$page] ?? null)) {
+                unset(self::$fingerprints[$page]);
+            }
+            self::$stale[$page] = true;
+        });
     }
 
     /**

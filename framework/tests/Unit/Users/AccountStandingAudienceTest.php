@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Users;
 use Generator;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Auth\AccountOperation\AccountOperationKind;
+use Hilos\Core\Page\Exception\PageInternalErrorException;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Collection\AccountOperations as ObjectAccountOperations;
@@ -21,10 +22,13 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\View\Collection\Users;
 use Hilos\Database\Entity\Item\User as EntityUser;
 use Hilos\Hilos;
+use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Pages\Users\AccountStandingAudience;
+use Hilos\Tests\Unit\Pages\Users\HilosUserPageTestDb;
 use Hilos\Users\AccountErasureProgress;
 use Hilos\Users\AccountErasureProgressChangeSubscriber;
 use Hilos\Users\AccountErasureProgressResolver;
+use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -33,12 +37,17 @@ final class AccountStandingAudienceTest extends TestCase
 {
     private ?HilosDbContext $previousDb;
 
+    private ?SettingsAccessor $previousSetting;
+
     protected function setUp(): void
     {
         $this->previousDb = Hilos::$db;
+        $this->previousSetting = Hilos::$setting;
         Hilos::$db = new StandingAudienceContext();
         Hilos::$db->configure();
+        Hilos::$setting = null;
         AccountStandingAudience::reset();
+        AccountStandingResolver::forgetAll();
         AccountErasureProgressResolver::forgetAll();
         AccountMergeProgressResolver::forgetAll();
         AccountStandingAudience::addListSubscriber('list');
@@ -48,9 +57,11 @@ final class AccountStandingAudienceTest extends TestCase
     protected function tearDown(): void
     {
         AccountStandingAudience::reset();
+        AccountStandingResolver::forgetAll();
         AccountErasureProgressResolver::forgetAll();
         AccountMergeProgressResolver::forgetAll();
         Hilos::$db = $this->previousDb;
+        Hilos::$setting = $this->previousSetting;
     }
 
     public function testStableSourceAndUserUpdatesDoNotRepeatEvenAMissingAccountRead(): void
@@ -204,6 +215,42 @@ final class AccountStandingAudienceTest extends TestCase
         Hilos::$db->accountOperations->fail = false;
         $this->tick();
         self::assertSame($progress->toArray(), AccountStandingAudience::mergeBars()[0]->detail);
+    }
+
+    /**
+     * A card subscriber is read when it is asked for and held only once its record runs: until then the
+     * tick reads nothing for the card, after it the tick reads the card's person.
+     */
+    public function testACardSubscriberIsReadAtOnceAndHeldOnlyWhenItsRecordRuns(): void
+    {
+        AccountStandingAudience::removeSubscriber('list');
+        $db = new HilosUserPageTestDb([12]);
+        Hilos::$db = $db;
+
+        $record = AccountStandingAudience::cardSubscriber('card', 12);
+
+        $read = $db->users->lookups;
+        self::assertContains(12, $read);
+        $this->tick();
+        self::assertSame($read, $db->users->lookups);
+
+        $record();
+        $this->tick();
+
+        self::assertContains(12, array_slice($db->users->lookups, count($read)));
+    }
+
+    /** A card whose merge progress cannot be read refuses when it is asked for, before any record exists. */
+    public function testACardWhoseMergeProgressCannotBeReadRefusesAtOnce(): void
+    {
+        Hilos::$db = null;
+
+        try {
+            AccountStandingAudience::cardSubscriber('card', 12);
+            self::fail('A card without its merge progress must not be answered.');
+        } catch (PageInternalErrorException $failure) {
+            self::assertSame('Account merge progress is unavailable.', $failure->getMessage());
+        }
     }
 
     /**

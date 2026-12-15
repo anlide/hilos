@@ -177,9 +177,16 @@ final class HilosSettingPresetsPageSubscribeTest extends TestCase
         $this->assertSame('INFO', $state->presets[1]->values[LogSettingsCatalog::WRITE_LEVEL]);
     }
 
-    public function testATickPushesNothingWhileNoSettingsWriteHasBeenAnnounced(): void
+    public function testSettingsThatMoveWithoutAnAnnouncedWritePushNothing(): void
     {
         $this->subscribeAndDrain(self::ACCEPT_KEY);
+        // Nothing was broadcast on a page nobody watched, so no mark matches what the newcomer was
+        // shown: the nearest tick sends it the current state once.
+        $this->assertSame([self::ACCEPT_KEY], $this->tickTargets());
+
+        // The values move under the mark that first tick left, and no write says so: a tick that
+        // rebuilt anyway would find a new state and push it.
+        $this->applyNormalWithOneDrift();
 
         $this->assertSame([], $this->tickTargets());
     }
@@ -231,6 +238,75 @@ final class HilosSettingPresetsPageSubscribeTest extends TestCase
         $this->assertSame([self::ACCEPT_KEY], $this->tickTargets());
     }
 
+    /**
+     * A tick between building a newcomer's answer and its exit pushes a write to everybody but the
+     * newcomer, who is not on the push list yet. The record sees the newcomer was shown an older state
+     * than the one last broadcast and forgets the fingerprint, so the nearest tick sends the current
+     * state again - to the newcomer too.
+     */
+    public function testAWriteBroadcastInTheGapReachesTheNewcomerOnTheNextTick(): void
+    {
+        $this->subscribeAndDrain(self::SECOND_ACCEPT_KEY);
+        $this->assertSame([self::SECOND_ACCEPT_KEY], $this->tickTargets());
+
+        $this->page()->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->applyNormalWithOneDrift();
+        $this->announceASettingsWrite();
+        SettingPresetsPageTestPage::onAgentTick(new SettingPresetsPageTestAgent());
+        // The newcomer's answer leaves only now, behind the push the tick made to the admin already
+        // on the page.
+        $this->assertSame(
+            [
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS_SETTINGS,
+                SignalTypeConstants::PAGE_RESPONSE,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS_SETTINGS,
+            ],
+            $this->queuedSignalNames(),
+        );
+
+        $this->assertSame([self::SECOND_ACCEPT_KEY, self::ACCEPT_KEY], $this->tickTargets());
+    }
+
+    /**
+     * A newcomer shown the state that was last broadcast leaves the fingerprint alone: the nearest
+     * tick rebuilds, finds nothing new and sends nothing to anybody.
+     */
+    public function testANewcomerShownTheLastBroadcastCostsNoExtraFrame(): void
+    {
+        $this->subscribeAndDrain(self::SECOND_ACCEPT_KEY);
+        $this->assertSame([self::SECOND_ACCEPT_KEY], $this->tickTargets());
+
+        $this->subscribeAndDrain(self::ACCEPT_KEY);
+
+        $this->assertSame([], $this->tickTargets());
+    }
+
+    /**
+     * A write while the newcomer is the page's only viewer, and not yet a recorded one, marks
+     * nothing: a page nobody watches is never marked. The record marks the page itself, so the
+     * nearest tick after the exit sends what the write changed.
+     */
+    public function testAWriteBeforeTheOnlyNewcomerLeavesReachesItOnTheNextTick(): void
+    {
+        $this->page()->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->applyNormalWithOneDrift();
+        $this->announceASettingsWrite();
+        $this->queuedSignalNames();
+
+        SettingPresetsPageTestPage::onAgentTick(new SettingPresetsPageTestAgent());
+        $signal = Hilos::$sr?->getNextQueuedSignal();
+
+        $this->assertNotNull($signal);
+        $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        $this->assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
+        $state = $signal->data->data;
+        $this->assertInstanceOf(HilosSettingPresetsSignalData::class, $state);
+        $this->assertSame(LogSettingsPresets::NORMAL, $state->selected);
+        $this->assertCount(1, $state->differences);
+        $this->assertSame(LogSettingsCatalog::WRITE_LEVEL, $state->differences[0]->key);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
     public function testAViewerWhoLeftIsNotPushedAt(): void
     {
         $this->subscribeAndDrain(self::ACCEPT_KEY);
@@ -244,6 +320,10 @@ final class HilosSettingPresetsPageSubscribeTest extends TestCase
     public function testAWriteToAnotherCollectionOwesNothing(): void
     {
         $this->subscribeAndDrain(self::ACCEPT_KEY);
+        // The newcomer's first tick, as in the case above, so the one after it is the write's own.
+        $this->assertSame([self::ACCEPT_KEY], $this->tickTargets());
+        // The values move unannounced, so a rebuild the foreign write owed by mistake would push.
+        $this->applyNormalWithOneDrift();
 
         new SettingPresetChangeSubscriber()->onSourceChange(
             SourceChange::dbUpdated('users', '1', []),

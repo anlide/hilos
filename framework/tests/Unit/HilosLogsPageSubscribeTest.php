@@ -838,6 +838,7 @@ final class HilosLogsPageSubscribeTest extends TestCase
         $page = new LogsPageSubscribeTestPage(new LogsPageSubscribeTestAgent());
 
         $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->drainTheQueue();
 
         $this->assertSame([self::ACCEPT_KEY], ClusterLogIndexMirror::viewerKeys());
 
@@ -952,6 +953,54 @@ final class HilosLogsPageSubscribeTest extends TestCase
         $page->onUnsubscribe(self::ACCEPT_KEY);
 
         $this->assertSame([], $this->tickRecipients());
+    }
+
+    /**
+     * A tick between building a newcomer's answer and its exit pushes the change to everybody but
+     * the newcomer, who is not on the push list yet. The record sees the newcomer was shown an older
+     * picture than the one last broadcast and forgets the mark, so the nearest tick sends the current
+     * picture again - to the newcomer too.
+     */
+    public function testAChangeBroadcastInTheGapReachesTheNewcomerOnTheNextTick(): void
+    {
+        $page = new LogsPageSubscribeTestPage(new LogsPageSubscribeTestAgent());
+        $page->onSubscribe(self::SECOND_ACCEPT_KEY, new PageRouteParams([]));
+        $this->drainTheQueue();
+
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->growTheClusterPicture();
+        $this->tickPastTheThrottle();
+        // The newcomer's answer leaves only now, behind the push the tick made to the one viewer
+        // already on the list.
+        $this->assertSame(
+            [
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS,
+                SignalTypeConstants::PAGE_RESPONSE,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS,
+            ],
+            $this->queuedSignalNames(),
+        );
+
+        $this->tickPastTheThrottle();
+
+        $this->assertSame([self::SECOND_ACCEPT_KEY, self::ACCEPT_KEY], $this->queuedRecipients());
+    }
+
+    /**
+     * A newcomer shown the picture that was last broadcast leaves the mark alone: the nearest tick
+     * finds nothing new and sends nothing to anybody.
+     */
+    public function testANewcomerShownTheLastBroadcastCostsNoExtraFrame(): void
+    {
+        $page = new LogsPageSubscribeTestPage(new LogsPageSubscribeTestAgent());
+        $page->onSubscribe(self::SECOND_ACCEPT_KEY, new PageRouteParams([]));
+        $this->drainTheQueue();
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->drainTheQueue();
+
+        $this->tickPastTheThrottle();
+
+        $this->assertSame([], $this->queuedRecipients());
     }
 
     public function testTheStandardSubscribeIncludesABoundedWindowAndTheFullCompatibilityHeader(): void
@@ -1190,9 +1239,27 @@ final class HilosLogsPageSubscribeTest extends TestCase
     private function tickRecipients(): array
     {
         $this->growTheClusterPicture();
+        $this->tickPastTheThrottle();
+
+        return $this->queuedRecipients();
+    }
+
+    /**
+     * Waits out the tick's throttle and runs one tick.
+     */
+    private function tickPastTheThrottle(): void
+    {
         usleep(self::PAST_THE_TICK_THROTTLE_MICROSECONDS);
         AbstractHilosLogsPage::onAgentTick(new LogsPageSubscribeTestAgent());
+    }
 
+    /**
+     * Drains the queue into the connections the overview was pushed to; it holds nothing else.
+     *
+     * @return list<string> Accept keys the overview was pushed to, oldest first
+     */
+    private function queuedRecipients(): array
+    {
         $keys = [];
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
             $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);

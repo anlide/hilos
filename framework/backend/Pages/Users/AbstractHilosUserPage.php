@@ -439,6 +439,9 @@ abstract class AbstractHilosUserPage extends AbstractHilosPage
      * Parses route params, keeps the card in step with its person's standing, and runs the typed
      * hook, once the client has been answered.
      *
+     * What the card was shown is read here; the card is held among those kept in step once the
+     * answer leaves the worker ({@see AccountStandingAudience::cardSubscriber()}).
+     *
      * Final: subclasses customize subscribe behavior through
      * {@see self::onHilosUserSubscribe()}, not this method.
      *
@@ -452,7 +455,7 @@ abstract class AbstractHilosUserPage extends AbstractHilosPage
     final protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
         $parsed = HilosUserPageSubscribeParams::fromPageRouteParams($params);
-        AccountStandingAudience::addSubscriber($acceptKey, $parsed->userId);
+        $this->recordAudience($acceptKey, AccountStandingAudience::cardSubscriber($acceptKey, $parsed->userId));
         $this->onHilosUserSubscribe($acceptKey, $parsed);
     }
 

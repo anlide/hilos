@@ -36,6 +36,7 @@ use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
@@ -73,9 +74,11 @@ use Hilos\Fs\Exception\FileDeleteException;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Legal\Export\DTO\LegalAcceptancesExportStateSignalData;
 use Hilos\Legal\Export\LegalAcceptancesCsv;
 use Hilos\Legal\Export\LegalAcceptancesExportErasureResult;
 use Hilos\Legal\Export\LegalAcceptancesExportHttp;
+use Hilos\Legal\Export\LegalAcceptancesExportProjector;
 use Hilos\Legal\Export\LegalAcceptancesExportState;
 use Hilos\Legal\Export\LegalAcceptancesExports;
 use Hilos\Legal\LegalCatalogProviderInterface;
@@ -398,6 +401,80 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
                 self::assertNull(Hilos::$sr->getNextQueuedSignal());
             },
         ]);
+    }
+
+    /** @return iterable<string, array{bool}> Whether another administrator watches the page as the newcomer comes in */
+    public static function gapAudiences(): iterable
+    {
+        yield 'beside another administrator' => [true];
+        yield 'alone on the page' => [false];
+    }
+
+    /**
+     * The build finishes between a newcomer's answer and its exit: the ready state goes to the page's subscribers,
+     * and the newcomer, whose answer shows the order preparing, is not one of them yet. As the answer leaves, the
+     * record sees a state sent after the answer was built, and the nearest tick sends the newcomer the ready state,
+     * once. With nobody else on the page the send is counted all the same.
+     *
+     * @param bool $anotherWatches Whether another administrator is subscribed before the newcomer
+     * @throws HilosException When a fixture, a subscription or a tick fails
+     */
+    #[DataProvider('gapAudiences')]
+    public function testAStateSentInTheGapReachesTheNewcomerOnTheNextTick(bool $anotherWatches): void
+    {
+        $agent = self::startedAgent();
+        Hilos::$db->legalAcceptanceExports->actions->order(self::ADMIN_ID, 'terms', 'old', 'alice', self::PAST);
+        $page = $this->acceptancesFactory($agent)->getPage(HilosPageConstants::HILOS_LEGAL_ACCEPTANCES);
+        if ($anotherWatches) {
+            $page->onSubscribe(self::OTHER_ADMIN_KEY, new PageRouteParams([]));
+            self::assertSame([[SignalTypeConstants::PAGE_RESPONSE, self::OTHER_ADMIN_KEY, null]], $this->exportFrames());
+        }
+
+        $page->onSubscribe(self::ADMIN_KEY, new PageRouteParams([]));
+        $this->finish($agent, self::ADMIN_ID);
+        // The newcomer's answer leaves only now, behind the ready state the build sent while it waited.
+        self::assertSame(
+            [[SignalTypeConstants::PAGE_RESPONSE, self::ADMIN_KEY, LegalAcceptancesExportState::PREPARING]],
+            $this->exportFrames(),
+        );
+
+        $agent->onTick();
+        self::assertSame(
+            [[HilosSignalConstants::HILOS_LEGAL_ACCEPTANCES_EXPORT_STATE, self::ADMIN_KEY, LegalAcceptancesExportState::READY]],
+            $this->exportFrames(),
+        );
+        $agent->onTick();
+        self::assertSame([], $this->exportFrames());
+    }
+
+    /**
+     * A tick between a newcomer's answer and its exit that sends no state costs no extra frame: the newcomer,
+     * shown the order preparing, hears of it again only when the build finishes, once.
+     *
+     * @throws HilosException When a fixture, a subscription or a tick fails
+     */
+    public function testANewcomerShownTheCurrentStateCostsNoExtraFrame(): void
+    {
+        $agent = self::startedAgent();
+        Hilos::$db->legalAcceptanceExports->actions->order(self::ADMIN_ID, 'terms', 'old', 'alice', self::PAST);
+        $page = $this->acceptancesFactory($agent)->getPage(HilosPageConstants::HILOS_LEGAL_ACCEPTANCES);
+        $page->onSubscribe(self::OTHER_ADMIN_KEY, new PageRouteParams([]));
+        $this->exportFrames();
+
+        $page->onSubscribe(self::ADMIN_KEY, new PageRouteParams([]));
+        $agent->onTick();
+        self::assertSame(LegalAcceptancesExportState::PREPARING, self::exportOf(self::ADMIN_ID)?->state);
+        self::assertSame(
+            [[SignalTypeConstants::PAGE_RESPONSE, self::ADMIN_KEY, LegalAcceptancesExportState::PREPARING]],
+            $this->exportFrames(),
+        );
+
+        $agent->onTick();
+        self::assertSame(LegalAcceptancesExportState::READY, self::exportOf(self::ADMIN_ID)?->state);
+        self::assertSame(
+            [[HilosSignalConstants::HILOS_LEGAL_ACCEPTANCES_EXPORT_STATE, self::ADMIN_KEY, LegalAcceptancesExportState::READY]],
+            $this->exportFrames(),
+        );
     }
 
     /**
@@ -1633,6 +1710,36 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
             ),
             'websocket',
         );
+    }
+
+    /**
+     * Lets the queued frames leave the worker, in order, and keeps those that carry an export.
+     *
+     * @return list<array{string, ?string, ?string}> Name, addressee and export state of each page answer and state frame
+     */
+    private function exportFrames(): array
+    {
+        $frames = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if (!$signal->data instanceof WebSocketSignalData) {
+                continue;
+            }
+            $data = $signal->data->data;
+            if ($data instanceof PageResponseSignalData) {
+                $export = $data->payload->data[LegalAcceptancesExportProjector::SECTION];
+            } elseif ($data instanceof LegalAcceptancesExportStateSignalData) {
+                $export = $data->legalAcceptancesExport;
+            } else {
+                continue;
+            }
+            $frames[] = [
+                $signal->signalName->getName(),
+                $signal->data->targetAcceptKey,
+                $export === null ? null : $export[LegalAcceptancesExportStateSignalData::state],
+            ];
+        }
+
+        return $frames;
     }
 
     /**

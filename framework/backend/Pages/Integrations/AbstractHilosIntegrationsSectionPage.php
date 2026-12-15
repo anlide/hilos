@@ -14,6 +14,8 @@ use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
 abstract class AbstractHilosIntegrationsSectionPage extends AbstractHilosPage
 {
     /**
+     * Takes the environment lease in a cluster once the page response leaves the worker.
+     *
      * @param string $acceptKey Connection that received the page
      * @param PageRouteParams $params Route params of the answered subscription
      * @throws EnvException When the cluster mode flag is invalid
@@ -21,7 +23,7 @@ abstract class AbstractHilosIntegrationsSectionPage extends AbstractHilosPage
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
         if (Hilos::$cluster?->isEnabled() === true) {
-            ClusterServiceKeyPresence::addViewer($acceptKey);
+            $this->recordAudience($acceptKey, static fn () => ClusterServiceKeyPresence::addViewer($acceptKey));
         }
     }
 

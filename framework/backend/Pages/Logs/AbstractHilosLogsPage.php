@@ -297,20 +297,35 @@ abstract class AbstractHilosLogsPage extends AbstractHilosPage
 
     /**
      * Register the connection for the live pushes of {@see self::onAgentTick()}, and count it as a
-     * viewer of the section.
+     * viewer of the section, once the answer leaves the worker.
      *
-     * Both run after the answer so a subscription that was refused leaves neither a subscriber nor
-     * a viewer behind: {@see self::removeSubscriber()} only ever hears about a connection that
-     * closed, and a viewer counted for a page nobody was given would keep the aggregator sending
-     * frames for as long as that socket lived.
+     * Both land only with the answer's frame, so a subscription that was refused, or a tab that left
+     * before its frame went out, leaves neither a subscriber nor a viewer behind:
+     * {@see self::removeSubscriber()} only ever hears about a connection that closed, and a viewer
+     * counted for a page nobody was given would keep the aggregator sending frames for as long as
+     * that socket lived.
+     *
+     * Waiting for the exit opens a gap: a tick between building this answer and its exit broadcasts
+     * a newer picture to everybody but the newcomer, who is not a subscriber yet. So the record
+     * compares the picture this answer showed - read here, from the same state the overview frame
+     * was built from - with the one last broadcast, and forgets the mark when they differ: the
+     * nearest tick then sends the current picture to every subscriber, the newcomer included.
      *
      * @param string $acceptKey Target connection accept key
      * @param PageRouteParams $params Route parameters (unused for this page)
+     * @throws EnvException When the cluster mode flag cannot be read
+     * @throws LogicException When the overview cannot be fingerprinted
      */
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
-        self::$logsOverviewSubscribers[$acceptKey] = true;
-        ClusterLogIndexMirror::addViewer($acceptKey);
+        $shown = self::overviewFingerprint();
+        $this->recordAudience($acceptKey, static function () use ($acceptKey, $shown): void {
+            self::$logsOverviewSubscribers[$acceptKey] = true;
+            ClusterLogIndexMirror::addViewer($acceptKey);
+            if ($shown !== self::$lastOverviewFingerprint) {
+                self::$lastOverviewFingerprint = '';
+            }
+        });
     }
 
     /**

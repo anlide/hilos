@@ -59,6 +59,8 @@ use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RtItem;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -574,6 +576,60 @@ final class AbstractPagePageResponseEmitTest extends TestCase
     }
 
     /**
+     * An audience the after-response hook records lands as the answer's frame leaves the worker,
+     * not when the hook runs: until then the tab has not got the page it would be kept in step with.
+     */
+    public function testAnAudienceIsRecordedAsTheFrameLeavesTheWorker(): void
+    {
+        $page = new AbstractPagePageResponseEmitTestAudiencePage(new AbstractPagePageResponseEmitTestAgent());
+
+        $page->onSubscribe('ak-1', new PageRouteParams([]));
+
+        $this->assertSame([], $page->audience);
+
+        $signal = Hilos::$sr?->getNextQueuedSignal();
+
+        $this->assertSame(SignalTypeConstants::PAGE_RESPONSE, $signal?->signalName->getName());
+        $this->assertSame(['ak-1'], $page->audience);
+    }
+
+    /**
+     * A tab that leaves the page between the answer and its exit never gets the frame, so the
+     * audience the answer recorded is thrown away with it.
+     */
+    public function testAnAnswerWhoseFrameDoesNotLeaveRecordsNoAudience(): void
+    {
+        $page = new AbstractPagePageResponseEmitTestAudiencePage(new AbstractPagePageResponseEmitTestAgent());
+        Hilos::$sr?->subscribeToPage(
+            AbstractPagePageResponseEmitTestAudiencePage::PAGE,
+            new WebSocketPageSubscribeSignalDTO('ak-1', AbstractPagePageResponseEmitTestAudiencePage::PAGE),
+        );
+
+        $page->onSubscribe('ak-1', new PageRouteParams([]));
+        Hilos::$sr?->unsubscribeFromPage(
+            AbstractPagePageResponseEmitTestAudiencePage::PAGE,
+            new WebSocketPageUnsubscribeSignalDTO('ak-1'),
+        );
+
+        $this->assertSame([SignalTypeConstants::PAGE_RESPONSE], $this->queuedSignalNames());
+        $this->assertSame([], $page->audience);
+    }
+
+    /**
+     * Without a router there is no answer to wait for, so the audience lands at once - as it does for
+     * a hook called outside an answer.
+     */
+    public function testAnAudienceRecordedWithoutARouterLandsAtOnce(): void
+    {
+        Hilos::$sr = null;
+        $page = new AbstractPagePageResponseEmitTestAudiencePage(new AbstractPagePageResponseEmitTestAgent());
+
+        $page->answeredOutsideAnAttempt('ak-1');
+
+        $this->assertSame(['ak-1'], $page->audience);
+    }
+
+    /**
      * A refusal in the before-response hook sends no answer at all: the client waits on the
      * subscription_page_error the router makes of it, not on a frame that says the page is ready.
      */
@@ -943,6 +999,31 @@ final class AbstractPagePageResponseEmitTestHookPage extends AbstractPage
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
         $this->sendToUser(self::SIGNAL_AFTER, $acceptKey, new SignalData());
+    }
+}
+
+/**
+ * Test page that keeps the connections it answered in an audience of its own, the way a live push
+ * list does, so a case reads when each one landed.
+ */
+final class AbstractPagePageResponseEmitTestAudiencePage extends AbstractPage
+{
+    public const string PAGE = 'probe_audience';
+
+    /** @var list<string> Connections recorded, oldest first */
+    public array $audience = [];
+
+    /** @param string $acceptKey Connection the hook runs for, with no answer being assembled */
+    public function answeredOutsideAnAttempt(string $acceptKey): void
+    {
+        $this->onSubscribeAfterResponse($acceptKey, new PageRouteParams([]));
+    }
+
+    protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
+    {
+        $this->recordAudience($acceptKey, function () use ($acceptKey): void {
+            $this->audience[] = $acceptKey;
+        });
     }
 }
 

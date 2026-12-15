@@ -157,8 +157,8 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
                 $build(new HilosLegalDocumentsTable(), new TableQueryDTO());
             });
         Hilos::$sr->setTableViewport('second-viewer', new TableViewportSubscription(HilosLegalDocumentsTable::TABLE));
-        LegalAdminAudience::addSubscriber('first-viewer', HilosPageConstants::HILOS_LEGAL);
-        LegalAdminAudience::addSubscriber('second-viewer', HilosPageConstants::HILOS_LEGAL_DOCUMENTS);
+        LegalAdminAudience::addSubscriber('first-viewer', HilosPageConstants::HILOS_LEGAL, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('second-viewer', HilosPageConstants::HILOS_LEGAL_DOCUMENTS, LegalAdminAudience::deliveries());
         LegalAdminAudience::onAgentTick($agent);
         LegalAdminAudience::onAgentTick($agent);
         self::assertSame(3, $this->reads->reads);
@@ -191,7 +191,7 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
             ->with(HilosPageConstants::HILOS_LEGAL, 'viewer')
             ->willReturnCallback(static function (): void { LegalAdminAudience::tallies(); });
         Hilos::$sr->setTableViewport('viewer', new TableViewportSubscription(HilosLegalDocumentsTable::TABLE));
-        LegalAdminAudience::addSubscriber('viewer', HilosPageConstants::HILOS_LEGAL);
+        LegalAdminAudience::addSubscriber('viewer', HilosPageConstants::HILOS_LEGAL, LegalAdminAudience::deliveries());
         LegalAdminAudience::onAgentTick($agent);
         $yesterday = new DateTimeImmutable(LegalStandingResolver::today())->modify('-1 day')->format('Y-m-d');
         new ReflectionProperty(LegalAdminAudience::class, 'cacheDate')->setValue(null, $yesterday);
@@ -347,9 +347,9 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         Hilos::$browser->expects(self::exactly(2))->method('resendPageWhole')
             ->with(HilosPageConstants::HILOS_LEGAL_DOCUMENT, 'overview')
             ->willReturnCallback(static function (): void { LegalAdminAudience::tallies(); });
-        LegalAdminAudience::addSubscriber('overview', HilosPageConstants::HILOS_LEGAL_DOCUMENT);
-        LegalAdminAudience::addSubscriber('set', HilosPageConstants::HILOS_LEGAL_DOCUMENT_SET);
-        LegalAdminAudience::addSubscriber('deviations', HilosPageConstants::HILOS_LEGAL_DOCUMENT_DEVIATIONS);
+        LegalAdminAudience::addSubscriber('overview', HilosPageConstants::HILOS_LEGAL_DOCUMENT, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('set', HilosPageConstants::HILOS_LEGAL_DOCUMENT_SET, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('deviations', HilosPageConstants::HILOS_LEGAL_DOCUMENT_DEVIATIONS, LegalAdminAudience::deliveries());
         $agent = $this->createMock(PageAgentInterface::class);
         LegalAdminAudience::onAgentTick($agent);
         $this->acceptanceChanges();
@@ -368,9 +368,9 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         $agent = $this->delivery();
         $page = HilosPageConstants::HILOS_LEGAL_DOCUMENT;
         Hilos::$sr->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO('document', $page, ['documentKey' => 'terms']));
-        LegalAdminAudience::addSubscriber('document', $page);
-        LegalAdminAudience::addSubscriber('set', HilosPageConstants::HILOS_LEGAL_DOCUMENT_SET);
-        LegalAdminAudience::addSubscriber('deviations', HilosPageConstants::HILOS_LEGAL_DOCUMENT_DEVIATIONS);
+        LegalAdminAudience::addSubscriber('document', $page, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('set', HilosPageConstants::HILOS_LEGAL_DOCUMENT_SET, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('deviations', HilosPageConstants::HILOS_LEGAL_DOCUMENT_DEVIATIONS, LegalAdminAudience::deliveries());
         LegalAdminAudience::onAgentTick($agent);
         Hilos::$browser->flushToSignalRouter();
         $frames = $this->frames();
@@ -420,7 +420,7 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         $agent = $this->delivery();
         Hilos::$sr->subscribeToPage(HilosPageConstants::HILOS_LEGAL,
             new WebSocketPageSubscribeSignalDTO('root', HilosPageConstants::HILOS_LEGAL));
-        LegalAdminAudience::addSubscriber('root', HilosPageConstants::HILOS_LEGAL);
+        LegalAdminAudience::addSubscriber('root', HilosPageConstants::HILOS_LEGAL, LegalAdminAudience::deliveries());
         $this->documentsWindow('documents', new TableViewportSubscription(HilosLegalDocumentsTable::TABLE));
         LegalAdminAudience::onAgentTick($agent);
         Hilos::$browser->flushToSignalRouter();
@@ -447,7 +447,7 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         $agent = $this->delivery();
         Hilos::$sr->subscribeToPage(HilosPageConstants::HILOS_LEGAL,
             new WebSocketPageSubscribeSignalDTO('root', HilosPageConstants::HILOS_LEGAL));
-        LegalAdminAudience::addSubscriber('root', HilosPageConstants::HILOS_LEGAL);
+        LegalAdminAudience::addSubscriber('root', HilosPageConstants::HILOS_LEGAL, LegalAdminAudience::deliveries());
         LegalAdminAudience::onAgentTick($agent);
         $frames = $this->frames();
         self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($frames, 0));
@@ -527,7 +527,7 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         $agent = $this->delivery();
         Hilos::$sr->subscribeToPage(HilosPageConstants::HILOS_LEGAL,
             new WebSocketPageSubscribeSignalDTO('root', HilosPageConstants::HILOS_LEGAL));
-        LegalAdminAudience::addSubscriber('root', HilosPageConstants::HILOS_LEGAL);
+        LegalAdminAudience::addSubscriber('root', HilosPageConstants::HILOS_LEGAL, LegalAdminAudience::deliveries());
         $collection = Hilos::$db->legalAcceptances;
         $broken = $this->createStub(LegalAcceptances::class);
         $broken->method('documentsOnRecord')->willThrowException(new DatabaseException('histograms unavailable'));
@@ -607,9 +607,9 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
     public function testFiltersGoOnlyToAcceptanceViewersAndOnlyWhenTheVocabularyChanges(): void
     {
         $agent = $this->createMock(PageAgentInterface::class);
-        LegalAdminAudience::addSubscriber('first', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES);
-        LegalAdminAudience::addSubscriber('second', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES);
-        LegalAdminAudience::addSubscriber('settings', HilosPageConstants::HILOS_LEGAL_SETTINGS);
+        LegalAdminAudience::addSubscriber('first', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('second', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('settings', HilosPageConstants::HILOS_LEGAL_SETTINGS, LegalAdminAudience::deliveries());
         LegalAdminAudience::markStale();
         LegalAdminAudience::onAgentTick($agent);
         self::assertSame(['first', 'second'], $this->filterTargets());
@@ -656,7 +656,7 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
     public function testDateChangeDoesNotReadOrSendFilters(): void
     {
         $agent = $this->createMock(PageAgentInterface::class);
-        LegalAdminAudience::addSubscriber('viewer', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES);
+        LegalAdminAudience::addSubscriber('viewer', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES, LegalAdminAudience::deliveries());
         LegalAdminAudience::markStale();
         LegalAdminAudience::onAgentTick($agent);
         $this->filterTargets();
@@ -701,6 +701,118 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         self::assertSame(3, $this->reads->revisionReads);
     }
 
+    /**
+     * A tick between building a newcomer's answer and its exit resends the counters to everybody but
+     * the newcomer, who is not a subscriber yet. The record sees a delivery its answer was built before
+     * and marks the section stale, so the nearest tick resends the page whole to every subscriber, the
+     * newcomer included.
+     */
+    public function testATallyChangeSentInTheGapReachesTheNewcomerOnTheNextTick(): void
+    {
+        $resent = [];
+        Hilos::$browser->method('buildSubscribeSnapshot')->willReturn(new PagePayload());
+        Hilos::$browser->method('resendPageWhole')->willReturnCallback(
+            static function (string $page, string $acceptKey) use (&$resent): void {
+                $resent[] = $acceptKey;
+            },
+        );
+        $agent = $this->createStub(PageAgentInterface::class);
+        $page = new LegalAudienceRootPage($agent);
+        $page->onSubscribe('first', new PageRouteParams([]));
+        $this->frames();
+        LegalAdminAudience::onAgentTick($agent);
+        self::assertSame(['first'], $resent);
+
+        $page->onSubscribe('second', new PageRouteParams([]));
+        $this->acceptanceChanges();
+        LegalAdminAudience::onAgentTick($agent);
+        self::assertSame(['first', 'first'], $resent);
+        // The newcomer's answer leaves only now, after the resend the tick made to the viewer already on the list.
+        self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($this->frames(), 0));
+
+        LegalAdminAudience::onAgentTick($agent);
+
+        self::assertSame(['first', 'first', 'first', 'second'], $resent);
+    }
+
+    /** A newcomer whose answer no delivery overtook leaves the section alone: the nearest tick resends nothing. */
+    public function testANewcomerShownTheLastTalliesCostsNoExtraResend(): void
+    {
+        $resent = [];
+        Hilos::$browser->method('buildSubscribeSnapshot')->willReturn(new PagePayload());
+        Hilos::$browser->method('resendPageWhole')->willReturnCallback(
+            static function (string $page, string $acceptKey) use (&$resent): void {
+                $resent[] = $acceptKey;
+            },
+        );
+        $agent = $this->createStub(PageAgentInterface::class);
+        $page = new LegalAudienceRootPage($agent);
+        $page->onSubscribe('first', new PageRouteParams([]));
+        $this->frames();
+        LegalAdminAudience::onAgentTick($agent);
+        self::assertSame(['first'], $resent);
+
+        $page->onSubscribe('second', new PageRouteParams([]));
+        $this->frames();
+        LegalAdminAudience::onAgentTick($agent);
+
+        self::assertSame(['first'], $resent);
+    }
+
+    /**
+     * The same gap on the acceptances page: the tick sends a changed vocabulary to everybody but the
+     * newcomer. The record forgets the vocabulary's mark as well, or the rebuild would find what it
+     * sent last and keep the newcomer on the vocabulary its answer carried.
+     */
+    public function testAFilterChangeSentInTheGapReachesTheNewcomerOnTheNextTick(): void
+    {
+        Hilos::$browser->method('buildSubscribeSnapshot')->willReturn(new PagePayload());
+        $agent = $this->createStub(PageAgentInterface::class);
+        $page = new LegalAudienceAcceptancesPage($agent);
+        $page->onSubscribe('first', new PageRouteParams([]));
+        $this->frames();
+        LegalAdminAudience::markStale();
+        LegalAdminAudience::onAgentTick($agent);
+        self::assertSame(['first'], $this->filterTargets());
+
+        $page->onSubscribe('second', new PageRouteParams([]));
+        $this->reads->recorded['terms'][] = 'new-unknown';
+        $this->acceptanceChanges();
+        LegalAdminAudience::onAgentTick($agent);
+        // The newcomer's answer leaves only now, behind the vocabulary the tick sent to the viewer already on the list.
+        self::assertSame(
+            [
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LEGAL_ACCEPTANCES,
+                SignalTypeConstants::PAGE_RESPONSE,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LEGAL_ACCEPTANCES,
+            ],
+            array_column($this->frames(), 0),
+        );
+
+        LegalAdminAudience::onAgentTick($agent);
+
+        self::assertSame(['first', 'second'], $this->filterTargets());
+    }
+
+    /** A newcomer shown the vocabulary that was sent last costs no extra frame on the nearest tick. */
+    public function testANewcomerShownTheLastFiltersCostsNoExtraFrame(): void
+    {
+        Hilos::$browser->method('buildSubscribeSnapshot')->willReturn(new PagePayload());
+        $agent = $this->createStub(PageAgentInterface::class);
+        $page = new LegalAudienceAcceptancesPage($agent);
+        $page->onSubscribe('first', new PageRouteParams([]));
+        $this->frames();
+        LegalAdminAudience::markStale();
+        LegalAdminAudience::onAgentTick($agent);
+        self::assertSame(['first'], $this->filterTargets());
+
+        $page->onSubscribe('second', new PageRouteParams([]));
+        $this->frames();
+        LegalAdminAudience::onAgentTick($agent);
+
+        self::assertSame([], $this->filterTargets());
+    }
+
     public function testNumericHistoricalDocumentKeysRemainStringsOnTheWire(): void
     {
         $this->reads->recorded = ['123' => ['old']];
@@ -722,8 +834,8 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
                 }
             },
         );
-        LegalAdminAudience::addSubscriber('viewer', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES);
-        LegalAdminAudience::addSubscriber('guard-refused', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES);
+        LegalAdminAudience::addSubscriber('viewer', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES, LegalAdminAudience::deliveries());
+        LegalAdminAudience::addSubscriber('guard-refused', HilosPageConstants::HILOS_LEGAL_ACCEPTANCES, LegalAdminAudience::deliveries());
         $agent = $this->createMock(PageAgentInterface::class);
         LegalAdminAudience::markStale();
         LegalAdminAudience::onAgentTick($agent);
@@ -781,7 +893,7 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         Hilos::$sr->setTableViewport($acceptKey, $viewport);
         self::assertTrue(Hilos::$browser->sendTableWindow(HilosPageConstants::HILOS_LEGAL_DOCUMENTS, $acceptKey, $viewport));
         $this->frames();
-        LegalAdminAudience::addSubscriber($acceptKey, HilosPageConstants::HILOS_LEGAL_DOCUMENTS);
+        LegalAdminAudience::addSubscriber($acceptKey, HilosPageConstants::HILOS_LEGAL_DOCUMENTS, LegalAdminAudience::deliveries());
 
         return Hilos::$sr->getTableViewport($acceptKey, HilosLegalDocumentsTable::TABLE);
     }

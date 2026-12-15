@@ -177,6 +177,8 @@ final class HilosMaintenancePassActionTest extends TestCase
         $this->row->passHashes = [$mint->passHash];
         $this->agent->onTick();
         $this->deliverDone();
+        // The answer that left marked the section for its nearest tick, which sends the issued code's count.
+        $this->assertSame(1, $this->nextSignal(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_MAINTENANCE)->data->data->toArray()['passCount']);
         $ack = $this->nextBrowserAnswer(SignalConstants::ACTION_SUCCESS);
         $this->assertInstanceOf(PageActionSuccessSignalData::class, $ack);
         $this->assertSame('Code issued', $ack->message);

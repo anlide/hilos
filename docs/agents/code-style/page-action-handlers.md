@@ -102,8 +102,10 @@ instead, and picks between them by the frame:
   own that has to be on the wire ahead of the frame.
 - `onSubscribeAfterResponse()` — everything that may only run once the
   subscription is answered, such as putting the connection on a live push list.
-  An exception raised here still travels up, but the client has already been
-  answered.
+  That record goes through `recordAudience()`, never straight into the list: it
+  lands as the answer's frame leaves the worker, and a canceled answer leaves
+  none. An exception raised here still travels up, but the client has already
+  been answered.
 
 `AbstractPage::onSubscribe()` and `AbstractPage::onUpdateSubscription()` receive
 a typed `PageRouteParams` value object, not a raw `array<string, string>`. All

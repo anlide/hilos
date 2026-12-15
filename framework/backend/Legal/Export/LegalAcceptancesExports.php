@@ -70,8 +70,9 @@ use Throwable;
  * built a part per tick so the pages of the section never wait, it is kept a day after it is ready and
  * handed only to the administrator who ordered it, over the session and never over a key in the address.
  * The state lives in the process the way {@see LegalAdminAudience} does: the build in progress, the
- * browser each order is to be told in, and the expiry schedule; a restarted agent builds an unfinished
- * order again from its first line and says nothing about it but its state on the page.
+ * browser each order is to be told in, the expiry schedule, and the count of state frames sent with the
+ * connections a frame overtook on their way in; a restarted agent builds an unfinished order again from
+ * its first line and says nothing about it but its state on the page.
  */
 final class LegalAcceptancesExports
 {
@@ -107,6 +108,12 @@ final class LegalAcceptancesExports
     /** @var array<int, string> Hash of the session token of the browser that placed each order, keyed by order id */
     private static array $toastSessions = [];
 
+    /** State frames sent to the acceptances page, so an answer can tell, as it leaves, whether one went out after it was built. */
+    private static int $stateSends = 0;
+
+    /** @var array<string, true> Connections a state frame overtook on their way in, owed their administrator's state */
+    private static array $owedStates = [];
+
     /**
      * Reconciles the orders with the directory: a ready order without its file is removed, then the sweep runs.
      *
@@ -130,7 +137,8 @@ final class LegalAcceptancesExports
     }
 
     /**
-     * Lets a new order's reply leave first, then either sweeps on schedule or writes one part of a file.
+     * Sends the states owed to newcomers, lets a new order's reply leave first, then either sweeps on schedule
+     * or writes one part of a file.
      *
      * @param PageAgentInterface $agent The legal agent ticking
      * @throws HilosException When the orders, the sweep or a state frame fail outside a build
@@ -140,6 +148,7 @@ final class LegalAcceptancesExports
         if (self::$expireRule === null) {
             return;
         }
+        self::sendOwedStates($agent);
         if (self::$orderReplyPending) {
             self::$orderReplyPending = false;
 
@@ -357,7 +366,38 @@ final class LegalAcceptancesExports
         return $response->reply;
     }
 
-    /** Forgets the build in progress, the browsers to tell and the schedule before another agent uses this worker. */
+    /**
+     * Counts the state frames sent to the acceptances page, so an answer can tell, as it leaves, whether one
+     * went out after it was built.
+     *
+     * @return int State frames sent since the serving agent started, whether anybody was subscribed or not
+     */
+    public static function stateSends(): int
+    {
+        return self::$stateSends;
+    }
+
+    /**
+     * Owes a connection whose answer has left the worker its administrator's state when a state frame went
+     * out after that answer was built.
+     *
+     * The answer carries the state of its build, and a frame sent in between went to the subscribers the
+     * connection was not one of yet. Only assigns: the nearest tick sends the current state, once.
+     *
+     * @param string $acceptKey Connection on the acceptances page
+     * @param int $seenStateSends {@see self::stateSends()} as the connection's answer was built
+     */
+    public static function oweState(string $acceptKey, int $seenStateSends): void
+    {
+        if ($seenStateSends !== self::$stateSends) {
+            self::$owedStates[$acceptKey] = true;
+        }
+    }
+
+    /**
+     * Forgets the build in progress, the browsers to tell, the state frames counted and owed, and the schedule
+     * before another agent uses this worker.
+     */
     public static function reset(): void
     {
         self::$directory = null;
@@ -366,6 +406,8 @@ final class LegalAcceptancesExports
         self::$build = null;
         self::$preparingMayWait = false;
         self::$toastSessions = [];
+        self::$stateSends = 0;
+        self::$owedStates = [];
     }
 
     /**
@@ -600,8 +642,8 @@ final class LegalAcceptancesExports
     /**
      * Sends an administrator's export state to each of their connections on the acceptances page.
      *
-     * A connection the page's verdict refuses today is skipped, as the vocabulary frame skips it; a viewer
-     * of the admin view mode has no export of their own to see.
+     * Every send is counted, subscribed connections or not: a connection whose answer has not left the
+     * worker yet is not one of them, and {@see self::oweState()} compares the count to tell it missed one.
      *
      * @param PageAgentInterface $agent The legal agent
      * @param int $userId Administrator whose state changed
@@ -611,8 +653,12 @@ final class LegalAcceptancesExports
     private static function sendState(PageAgentInterface $agent, int $userId): void
     {
         $pageClass = Hilos::appClass()::PAGES[HilosPageConstants::HILOS_LEGAL_ACCEPTANCES] ?? null;
+        if ($pageClass === null) {
+            return;
+        }
+        self::$stateSends++;
         $subscribers = LegalAdminAudience::acceptancesSubscribers();
-        if ($pageClass === null || $subscribers === []) {
+        if ($subscribers === []) {
             return;
         }
         $data = new LegalAcceptancesExportStateSignalData(
@@ -622,23 +668,73 @@ final class LegalAcceptancesExports
             if (Hilos::$rt?->sessionConnectionsSource()?->get($acceptKey)?->userId !== $userId) {
                 continue;
             }
-            try {
-                PageAccessGate::assert($pageClass, $acceptKey);
-                Hilos::$browser?->assertSubscriptionAccess(HilosPageConstants::HILOS_LEGAL_ACCEPTANCES, $acceptKey, new PageRouteParams([]));
-            } catch (PageSubscriptionException) {
-                // A reassessment keeps the subscription alive while its current verdict denies delivery.
-                continue;
-            }
-            if (Hilos::$browser?->isAdminViewModeViewer($pageClass::ACCESS_LEVEL, $acceptKey) === true) {
-                continue;
-            }
-            Hilos::$sr->queueSignal(
-                signalSource: $agent->getAgentSignalSource(),
-                signalType: new SignalType(SignalTypeConstants::WS_USER),
-                signalName: new SignalName(HilosSignalConstants::HILOS_LEGAL_ACCEPTANCES_EXPORT_STATE),
-                signalData: new WebSocketSignalData(data: $data, targetAcceptKey: $acceptKey),
-            );
+            self::sendStateTo($agent, $pageClass, $acceptKey, $data);
         }
+    }
+
+    /**
+     * Sends each connection a state frame overtook on its way in its administrator's current state, once.
+     *
+     * A connection that has left the acceptances page since, or has no person behind it, is let go without a
+     * frame.
+     *
+     * @param PageAgentInterface $agent The legal agent ticking
+     * @throws HilosException When an order or the administrator access cannot be read
+     * @throws InvalidArgumentException When the state signal cannot be named
+     */
+    private static function sendOwedStates(PageAgentInterface $agent): void
+    {
+        if (self::$owedStates === []) {
+            return;
+        }
+        $pageClass = Hilos::appClass()::PAGES[HilosPageConstants::HILOS_LEGAL_ACCEPTANCES] ?? null;
+        $subscribers = LegalAdminAudience::acceptancesSubscribers();
+        foreach (array_keys(self::$owedStates) as $acceptKey) {
+            $userId = Hilos::$rt?->sessionConnectionsSource()?->get($acceptKey)?->userId;
+            if ($pageClass !== null && $userId !== null && in_array($acceptKey, $subscribers, true)) {
+                self::sendStateTo($agent, $pageClass, $acceptKey, new LegalAcceptancesExportStateSignalData(
+                    LegalAcceptancesExportProjector::nodeFor(Hilos::$db->legalAcceptanceExports->ofUser($userId)),
+                ));
+            }
+            unset(self::$owedStates[$acceptKey]);
+        }
+    }
+
+    /**
+     * Sends an administrator's export state to one of their connections on the acceptances page.
+     *
+     * A connection the page's verdict refuses today is skipped, as the vocabulary frame skips it; a viewer
+     * of the admin view mode has no export of their own to see.
+     *
+     * @param PageAgentInterface $agent The legal agent
+     * @param string $pageClass The project's acceptances page
+     * @param string $acceptKey The administrator's connection on that page
+     * @param LegalAcceptancesExportStateSignalData $data The administrator's export state
+     * @throws HilosException When the administrator access cannot be read
+     * @throws InvalidArgumentException When the state signal cannot be named
+     */
+    private static function sendStateTo(
+        PageAgentInterface $agent,
+        string $pageClass,
+        string $acceptKey,
+        LegalAcceptancesExportStateSignalData $data,
+    ): void {
+        try {
+            PageAccessGate::assert($pageClass, $acceptKey);
+            Hilos::$browser?->assertSubscriptionAccess(HilosPageConstants::HILOS_LEGAL_ACCEPTANCES, $acceptKey, new PageRouteParams([]));
+        } catch (PageSubscriptionException) {
+            // A reassessment keeps the subscription alive while its current verdict denies delivery.
+            return;
+        }
+        if (Hilos::$browser?->isAdminViewModeViewer($pageClass::ACCESS_LEVEL, $acceptKey) === true) {
+            return;
+        }
+        Hilos::$sr->queueSignal(
+            signalSource: $agent->getAgentSignalSource(),
+            signalType: new SignalType(SignalTypeConstants::WS_USER),
+            signalName: new SignalName(HilosSignalConstants::HILOS_LEGAL_ACCEPTANCES_EXPORT_STATE),
+            signalData: new WebSocketSignalData(data: $data, targetAcceptKey: $acceptKey),
+        );
     }
 
     /**

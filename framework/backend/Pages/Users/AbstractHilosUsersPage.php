@@ -40,13 +40,14 @@ abstract class AbstractHilosUsersPage extends AbstractHilosPage
      * Holds the connection among the lists kept in step with who is past a deadline (HIL-945).
      *
      * A window narrowed to the people past one document's deadline is sent again when they change
-     * ({@see AccountStandingAudience}); an unnarrowed one follows the person table as it did.
+     * ({@see AccountStandingAudience}); an unnarrowed one follows the person table as it did. The
+     * connection is held once the page response leaves the worker.
      *
      * @param string $acceptKey WebSocket accept key
      * @param PageRouteParams $params Route params (unused)
      */
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
-        AccountStandingAudience::addListSubscriber($acceptKey);
+        $this->recordAudience($acceptKey, static fn () => AccountStandingAudience::addListSubscriber($acceptKey));
     }
 }

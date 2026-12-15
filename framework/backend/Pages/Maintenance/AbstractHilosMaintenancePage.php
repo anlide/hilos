@@ -232,14 +232,34 @@ abstract class AbstractHilosMaintenancePage extends AbstractHilosPage
     }
 
     /**
-     * Registers a connection only after its page response succeeds.
+     * Registers a connection only once its page response leaves the worker.
+     *
+     * A refused subscription, or a tab that left before its frame went out, leaves no subscriber.
+     * Waiting for the exit opens a gap: a tick between building this answer and its exit broadcasts
+     * a newer state to everybody but the newcomer, who is not a subscriber yet. So the record compares
+     * what this answer showed - read here from the runtime row the before-hook read - with the last
+     * broadcast, and forgets the mark when they differ. It marks the section stale every time: a sync
+     * that came while the newcomer was its only, still unrecorded, viewer marked nothing, since
+     * {@see self::markStale()} skips a section nobody watches. The nearest tick then stops at the mark
+     * when nothing moved, and otherwise sends the current state to every subscriber, the newcomer
+     * included.
      *
      * @param string $acceptKey Connection accept key
      * @param PageRouteParams $params Route parameters (unused)
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
      */
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
-        self::$subscribers[$acceptKey] = true;
+        $row = Hilos::$rt?->hilosProtectedModeRuntime;
+        $shown = $row === null ? null : self::broadcastFingerprint($row, self::stateFromRow($row));
+        $this->recordAudience($acceptKey, static function () use ($acceptKey, $shown): void {
+            self::$subscribers[$acceptKey] = true;
+            if ($shown !== self::$lastBroadcastFingerprint) {
+                self::$lastBroadcastFingerprint = null;
+            }
+            self::$stale = true;
+        });
     }
 
     /**

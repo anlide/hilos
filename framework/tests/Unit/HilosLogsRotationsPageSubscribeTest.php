@@ -684,6 +684,75 @@ final class HilosLogsRotationsPageSubscribeTest extends TestCase
     }
 
     /**
+     * A tick between building a newcomer's answer and its exit sends the changed header, and
+     * re-serves the windows, to everybody but the newcomer, who is not a subscriber yet. The record
+     * sees the newcomer was shown an older picture than the one last sent and forgets both marks,
+     * so the nearest tick sends the current header and window again - to the newcomer too.
+     */
+    public function testAChangeSentInTheGapReachesTheNewcomerOnTheNextTick(): void
+    {
+        $browser = new LogsRotationsPageSubscribeTestBrowser(userId: 1, admin: true);
+        Hilos::$browser = $browser;
+        $page = new LogsRotationsPageSubscribeTestPage(new LogsRotationsPageSubscribeTestAgent());
+        $page->onSubscribe(self::SECOND_ACCEPT_KEY, new PageRouteParams([]));
+        $this->queuedSignalNames();
+        // One tick to settle the fingerprints on the current picture, whatever an earlier case in
+        // this process left them holding: they are static, and the point is what the NEXT one does.
+        $this->tickPastTheThrottle();
+        $this->queuedSignalNames();
+
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        Hilos::$sr?->setTableViewport(
+            self::ACCEPT_KEY,
+            new TableViewportSubscription(tableKey: HilosLogRotationsTable::TABLE),
+        );
+        $this->growTheClusterPicture();
+        $this->tickPastTheThrottle();
+        // The newcomer's answer leaves only now, behind the push the tick made to the one viewer
+        // already on the list, and its window was not served: it was not a subscriber yet.
+        $this->assertSame(
+            [
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS_ROTATIONS,
+                SignalTypeConstants::PAGE_RESPONSE,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS_ROTATIONS,
+            ],
+            $this->queuedSignalNames(),
+        );
+        $this->assertSame([], $browser->windows);
+
+        $this->tickPastTheThrottle();
+
+        $this->assertSame([self::SECOND_ACCEPT_KEY, self::ACCEPT_KEY], $this->queuedRecipients());
+        $this->assertSame([HilosLogRotationsTable::TABLE], $browser->windows);
+    }
+
+    /**
+     * A newcomer shown what was last sent leaves both marks alone: the nearest tick finds nothing
+     * new, sends no header and re-serves no window.
+     */
+    public function testANewcomerShownTheLastSentPictureCostsNoExtraFrame(): void
+    {
+        $browser = new LogsRotationsPageSubscribeTestBrowser(userId: 1, admin: true);
+        Hilos::$browser = $browser;
+        $page = new LogsRotationsPageSubscribeTestPage(new LogsRotationsPageSubscribeTestAgent());
+        $page->onSubscribe(self::SECOND_ACCEPT_KEY, new PageRouteParams([]));
+        $this->queuedSignalNames();
+        $this->tickPastTheThrottle();
+        $this->queuedSignalNames();
+        $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $this->queuedSignalNames();
+        Hilos::$sr?->setTableViewport(
+            self::ACCEPT_KEY,
+            new TableViewportSubscription(tableKey: HilosLogRotationsTable::TABLE),
+        );
+
+        $this->tickPastTheThrottle();
+
+        $this->assertSame([], $this->queuedRecipients());
+        $this->assertSame([], $browser->windows);
+    }
+
+    /**
      * Runs one tick past its throttle, with the picture changed underneath so the header really
      * differs and a push has a reason to go out. An empty result therefore means "nobody is
      * registered" rather than "nothing happened".
@@ -695,6 +764,16 @@ final class HilosLogsRotationsPageSubscribeTest extends TestCase
         $this->growTheClusterPicture();
         $this->tickPastTheThrottle();
 
+        return $this->queuedRecipients();
+    }
+
+    /**
+     * Drains the queue into the connections the header was pushed to; it holds nothing else.
+     *
+     * @return list<string> Accept keys the header was pushed to, oldest first
+     */
+    private function queuedRecipients(): array
+    {
         $keys = [];
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
             $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
