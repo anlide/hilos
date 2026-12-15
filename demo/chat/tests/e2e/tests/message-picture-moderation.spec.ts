@@ -411,7 +411,6 @@ externalModerationTest(
     const localTextRequest = { imageHashes: [] }
     const externalImageRequest = {
       destination: 'compatible',
-      protocol: 'chat-completions',
       model,
       credential,
       imageHashes: [expect.any(String)],

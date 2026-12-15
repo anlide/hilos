@@ -151,7 +151,6 @@ externalModerationTest(
       const text = `a message nobody moderates ${key}`
       const externalRequest = {
         destination: 'compatible',
-        protocol: 'chat-completions',
         model,
         credential,
         imageHashes: [],
