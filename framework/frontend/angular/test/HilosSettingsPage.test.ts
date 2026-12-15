@@ -85,6 +85,7 @@ interface SettingSlot {
   defaultReferenceKey: Hideable<string | null>
   valueSource: string
   resetDisabledReason: Hideable<string | null>
+  valueOptions?: readonly { value: string; label: string }[]
 }
 
 function slot(
@@ -777,6 +778,16 @@ describe('HilosSettingsPage typed editor', () => {
       field().dispatchEvent(new Event('input', { bubbles: true }))
       fixture.detectChanges()
     }
+    const pressEnter = () => {
+      field().dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+      fixture.detectChanges()
+    }
     const submit = () => {
       root
         .querySelector('form')!
@@ -789,10 +800,23 @@ describe('HilosSettingsPage typed editor', () => {
       fixture.detectChanges()
     }
 
-    return { ...source, fixture, root, field, click, type, submit, reply }
+    return {
+      ...source,
+      fixture,
+      root,
+      field,
+      click,
+      type,
+      pressEnter,
+      submit,
+      reply,
+    }
   }
 
-  function expectInvalid(field: HTMLInputElement, invalid: boolean): void {
+  function expectInvalid(
+    field: HTMLInputElement | HTMLSelectElement,
+    invalid: boolean,
+  ): void {
     expect(field.classList.contains('is-invalid')).toBe(invalid)
     expect(field.getAttribute('aria-invalid')).toBe(invalid ? 'true' : null)
     expect(field.getAttribute('aria-describedby')).toBe(
@@ -832,6 +856,164 @@ describe('HilosSettingsPage typed editor', () => {
     const { root, field } = open([{ ...CUSTOM, type: '' }])
     expect(el(root, 'hilos-settings-edit-type')).toBeNull()
     expect(field().type).toBe('text')
+  })
+
+  it.each([
+    ['moderation.text.provider', 'text-engine'],
+    ['moderation.image.provider', 'image-engine'],
+  ] as const)(
+    'selects and sends the catalog value for %s',
+    async (key, selectedValue) => {
+      vi.useFakeTimers()
+      const valueOptions = [
+        { value: 'local-engine', label: 'Local engine' },
+        { value: selectedValue, label: 'Hosted engine' },
+      ]
+      const view = open(
+        [
+          slot({
+            key,
+            type: 'string',
+            valueSource: 'default',
+            value: 'local-engine',
+            overrideValue: null,
+            defaultValue: 'local-engine',
+            valueOptions,
+          }),
+        ],
+        key,
+      )
+      const select = el(
+        view.root,
+        'hilos-settings-edit-value',
+      ) as HTMLSelectElement
+
+      expect(select).toBeInstanceOf(HTMLSelectElement)
+      expect(select.labels?.[0]?.textContent?.trim()).toBe(key)
+      expect(select.value).toBe('local-engine')
+      expect(select.selectedOptions[0]?.value).toBe('local-engine')
+      expect(select.disabled).toBe(true)
+      expect(
+        Array.from(select.options).map(({ value, text }) => ({
+          value,
+          label: text,
+        })),
+      ).toEqual(valueOptions)
+
+      view.click('hilos-settings-edit-custom')
+      select.value = selectedValue
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      view.fixture.detectChanges()
+      expect(select.selectedOptions[0]?.text).toBe('Hosted engine')
+
+      view.pressEnter()
+      expect(view.sent[0]).toMatchObject({
+        action: 'setting_add',
+        payload: { key, value: selectedValue },
+      })
+      view.pressEnter()
+      expect(view.sent).toHaveLength(1)
+      await view.reply('success')
+      expect(el(view.root, 'modal')).toBeNull()
+    },
+  )
+
+  it('keeps an unlisted provider until a choice is made and retains a refused draft for retry', async () => {
+    vi.useFakeTimers()
+    const key = 'moderation.text.provider'
+    const valueOptions = [
+      { value: 'local', label: 'Local (Ollama)' },
+      { value: 'external', label: 'OpenAI-compatible service' },
+      { value: 'openai', label: 'OpenAI' },
+      { value: 'claude', label: 'Claude' },
+    ]
+    const view = open(
+      [
+        slot({
+          key,
+          valueSource: 'override',
+          value: 'retired-provider',
+          overrideValue: 'retired-provider',
+          defaultValue: 'local',
+          valueOptions,
+        }),
+      ],
+      key,
+    )
+    const select = el(
+      view.root,
+      'hilos-settings-edit-value',
+    ) as HTMLSelectElement
+
+    expect(select).toBeInstanceOf(HTMLSelectElement)
+    expect(select.labels?.[0]?.textContent?.trim()).toBe(key)
+    expect(select.value).toBe('retired-provider')
+    expect(select.selectedOptions[0]?.text).toBe('retired-provider')
+    expect(select.selectedOptions[0]?.disabled).toBe(true)
+    expect(select.disabled).toBe(false)
+    expect(view.sent).toHaveLength(0)
+    expect(
+      Array.from(select.options)
+        .filter((option) => !option.disabled)
+        .map(({ value, text }) => ({ value, label: text })),
+    ).toEqual(valueOptions)
+
+    select.value = 'claude'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    view.fixture.detectChanges()
+    view.click('hilos-settings-edit-custom')
+    expect(select.disabled).toBe(true)
+    view.click('hilos-settings-edit-custom')
+    expect(select.disabled).toBe(false)
+    expect(select.value).toBe('claude')
+
+    view.pressEnter()
+    expect(view.sent[0]).toMatchObject({
+      action: 'setting_add',
+      payload: { key, value: 'claude' },
+    })
+    await view.reply('fail')
+    expect(select.value).toBe('claude')
+    expectInvalid(select, true)
+    expect(el(view.root, 'hilos-action-error')).not.toBeNull()
+
+    view.click('hilos-settings-edit-save')
+    expect(view.sent[1]).toMatchObject({
+      action: 'setting_add',
+      payload: { key, value: 'claude' },
+    })
+    await view.reply('success')
+    expect(el(view.root, 'modal')).toBeNull()
+  })
+
+  it('edits a moderation model as free text without catalog options', async () => {
+    vi.useFakeTimers()
+    const key = 'moderation.image.model'
+    const view = open(
+      [
+        slot({
+          key,
+          valueSource: 'default',
+          value: 'vision-default',
+          overrideValue: null,
+          defaultValue: 'vision-default',
+        }),
+      ],
+      key,
+    )
+    expect(view.field()).toBeInstanceOf(HTMLInputElement)
+    expect(view.field().type).toBe('text')
+    expect(view.field().value).toBe('vision-default')
+
+    view.click('hilos-settings-edit-custom')
+    view.type('my-team/vision-v2')
+    view.submit()
+    expect(view.sent[0]).toMatchObject({
+      action: 'setting_add',
+      payload: { key, value: 'my-team/vision-v2' },
+    })
+    await view.reply('success')
+    expect(el(view.root, 'modal')).toBeNull()
   })
 
   it('holds the modal on session saving after its tracked action settles', async () => {

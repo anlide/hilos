@@ -327,3 +327,73 @@ test('warns before resetting a key and withdraws its sign-in method from an open
     await guestContext.close()
   }
 })
+
+test('sets, replaces and resets the OpenAI-compatible key on the live row', async ({
+  page,
+  cleanup,
+}) => {
+  const code = 'LLM_EXTERNAL_API_KEY'
+  // The HTML report also includes source snippets for the steps below.
+  const keyPrefix = 'polls-compatible-key'
+  await grantAdminToSelf(expect, page)
+  await gotoPage(expect, page, SERVICE_KEYS_PATH)
+  await expectServiceKeySource(expect, page, code, 'Not set')
+
+  const row = serviceKeyRow(page, code)
+  const modal = page.getByTestId('modal')
+  const input = modal.getByTestId('integrations-service-key-input')
+  const keyboard = await page.context().newCDPSession(page)
+  cleanup.defer(() => keyboard.detach())
+  const reset = async () => {
+    await dismissToasts(page)
+    await row.getByTestId('integrations-service-key-reset').click()
+    await clickSubmit(
+      expect,
+      modal.getByTestId('integrations-service-key-reset-confirm'),
+    )
+    await expect(modal).toHaveCount(0)
+    await expectServiceKeySource(expect, page, code, 'Not set')
+  }
+
+  let overridePending = false
+  cleanup.defer(async () => {
+    if (!overridePending) return
+    await gotoPage(expect, page, SERVICE_KEYS_PATH)
+    const source = row.getByTestId('integrations-service-key-source')
+    await expect(source).toHaveText(/^(Not set|Set here)$/)
+    if ((await source.textContent())?.trim() === 'Set here') {
+      await reset()
+    }
+  })
+
+  const edit = async (value: string) => {
+    await dismissToasts(page)
+    await row.getByTestId('integrations-service-key-set').click()
+    await expect
+      .poll(async () => (await input.inputValue()) === '', {
+        message: 'the OpenAI-compatible key editor opens with an empty draft',
+      })
+      .toBe(true)
+    await input.focus()
+    // Chromium delivers the input event without putting the text in the report's step title.
+    await keyboard.send('Input.insertText', { text: value })
+    overridePending = true
+    await clickSubmit(
+      expect,
+      modal.getByTestId('integrations-service-key-submit'),
+    )
+    await expect(modal).toHaveCount(0)
+    await expectServiceKeySource(expect, page, code, 'Set here')
+  }
+
+  await test.step('set the key', async () => {
+    await edit(`${keyPrefix}-first`)
+  })
+  await test.step('replace the key through an empty editor', async () => {
+    await edit(`${keyPrefix}-next`)
+  })
+  await test.step('confirm reset and see the original source', async () => {
+    await reset()
+    overridePending = false
+  })
+})

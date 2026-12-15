@@ -2018,9 +2018,11 @@ secret, then verifies the reset to From env and the disabled reset explanation.
 The test-only provider has no environment fallback. Setting its key adds the
 sign-in method to an open guest page. Reset warns that the method will disappear,
 returns the key to Not set and removes the method without a reload. The spec
-checks the reason beside the disabled reset control on that row too. Angular's
-Security and Communications links to Service keys have component coverage and
-separate manual acceptance.
+checks the reason beside the disabled reset control on that row too. For the
+OpenAI-compatible provider, it sets and replaces the key through an empty
+editor, observes Set here on the live row and confirms reset back to Not set.
+Angular's Security and Communications links to Service keys have component
+coverage and separate manual acceptance.
 
 The provider state is restored after each borrowed fixture, with cleanup
 registered before mutation. Scenarios that enter a secret disable tracing, and

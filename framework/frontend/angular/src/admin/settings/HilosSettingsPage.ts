@@ -24,6 +24,7 @@ import {
   input,
   signal,
   untracked,
+  type Signal,
 } from '@angular/core'
 import { HilosPages, hilosRowEditIdle } from '@hilos/core/base'
 import type { Hideable } from '@hilos/core/base'
@@ -235,7 +236,43 @@ function inputStep(type: string | undefined): 'any' | undefined {
                 </div>
               }
               <div class="mb-0" [class.opacity-50]="!editUseCustom()">
-                @if (editInputType() === 'checkbox') {
+                @if (editValueOptions().length > 0) {
+                  <label class="form-label" for="hilos-settings-edit-value">{{
+                    row.key
+                  }}</label>
+                  <select
+                    id="hilos-settings-edit-value"
+                    class="form-select"
+                    data-id="hilos-settings-edit-value"
+                    data-autofocus
+                    [disabled]="!editUseCustom()"
+                    [class.is-invalid]="editValueInvalid()"
+                    [attr.aria-invalid]="editValueInvalid() ? 'true' : null"
+                    [attr.aria-describedby]="
+                      editValueInvalid() ? 'hilos-settings-edit-error' : null
+                    "
+                    (change)="onValueSelect($event)"
+                    (keydown.enter)="onValueSelectEnter($event)"
+                  >
+                    @if (editValueOutsideOptions()) {
+                      <option
+                        [value]="editValue()"
+                        [selected]="editValueOutsideOptions()"
+                        disabled
+                      >
+                        {{ editValue() }}
+                      </option>
+                    }
+                    @for (option of editValueOptions(); track option.value) {
+                      <option
+                        [value]="option.value"
+                        [selected]="option.value === editValue()"
+                      >
+                        {{ option.label }}
+                      </option>
+                    }
+                  </select>
+                } @else if (editInputType() === 'checkbox') {
                   <div class="form-check">
                     <input
                       id="hilos-settings-edit-value"
@@ -507,6 +544,15 @@ export class HilosSettingsPage {
     inputType(this.editRow()?.type),
   )
   protected readonly editStep = computed(() => inputStep(this.editRow()?.type))
+  protected readonly editValueOptions: Signal<
+    NonNullable<HilosSettingRow['valueOptions']>
+  > = computed(() => this.editRow()?.valueOptions ?? [])
+  protected readonly editValueOutsideOptions = computed(
+    () =>
+      !this.editValueOptions().some(
+        (option) => option.value === this.editValue(),
+      ),
+  )
   protected readonly editHidden = computed(() => this.editForm().hidden)
   protected readonly editUseCustom = computed(() => this.editForm().useCustom)
   protected readonly editValue = computed(() => this.editForm().text)
@@ -676,5 +722,25 @@ export class HilosSettingsPage {
 
   protected onValueInput(event: Event): void {
     this.editor().patchForm({ text: (event.target as HTMLInputElement).value })
+  }
+
+  protected onValueSelect(event: Event): void {
+    this.editor().patchForm({ text: (event.target as HTMLSelectElement).value })
+  }
+
+  protected onValueSelectEnter(event: Event): void {
+    if (
+      !(event instanceof KeyboardEvent) ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      (event.currentTarget as HTMLSelectElement).matches(':open')
+    ) {
+      return
+    }
+
+    event.preventDefault()
+    if (!event.repeat && this.saveAvailable() && !this.editSaving()) {
+      this.submitEdit()
+    }
   }
 }
