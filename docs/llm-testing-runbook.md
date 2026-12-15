@@ -185,6 +185,201 @@ state, remove any temporary daemon environment overrides, and call
 `POST /external-model/test/forget` or `POST /model/test/forget` with `{key}` for
 each owned fixture.
 
+### Verify an installed Chat upgrade from 185 to 186
+
+Run the upgrade on two ordinary Chat test stands, one with `external`
+moderation and one with default `local` moderation. Each run keeps its own
+main and change-log databases through the old start, rollout and restart.
+
+#### Prepare the snapshots and stand
+
+1. In a private temporary directory, use `git archive` to extract `framework`,
+   `demo/chat`, `scripts`, `composer.json`, `composer.lock` and
+   `framework-projects.json` from each revision. Use
+   `07468dc28a298be5cf9fb5a1c27e2de79e645c6e` for migration 185 and
+   `cf19b56de601ff1ee5724119319b6ef7ace0634e` for migration 186. Prepare
+   `demo/chat/vendor` and the Chat frontend, Chat e2e and framework frontend
+   `node_modules` (including workspaces). The recorded run copied installed
+   dependencies into the snapshots. In `chat-frontend-cli-test` with each
+   snapshot mounted at `/hilos`, run `npm run build:vue` from
+   `/hilos/framework/frontend` and `npm run build` from `/hilos/demo/chat/frontend`.
+2. Use the target snapshot's [test Compose file](../demo/chat/docker/docker-compose.test.yml)
+   and a temporary overlay. Choose a unique Compose project and export a
+   unique `HILOS_STAND_SUFFIX`, `MYSQL_TEST_DATABASE` and unused
+   `HILOS_STAND_NET_CHAT` subnet selector for each run. Keep the standard
+   network aliases, nginx address and matching trusted proxy, Mailpit, and
+   the MariaDB tmpfs and change-log provisioning. Clear `ports` with
+   `!reset []` on `mysql-test`, `chat-test` and `chat-nginx-test` to run entirely
+   inside the stand network.
+3. In the overlay, pin `stand-gateway-test` to the target gateway image and
+   the target framework mount at `/hilos/framework`. Build the image with
+   the gateway and `hilos-event` additional build contexts from the target
+   snapshot and use it in both phases. Mount that snapshot at `/hilos` for
+   `chat-e2e-runner` too. Bind per-project data and log directories to
+   `/app/data` and `/var/log/hilos` in `chat-test` and point nginx's data mounts
+   at the matching subdirectories. Keep those directories across phases.
+   The remaining relative paths, including the daemon source and nginx's
+   frontend bundle, follow the application snapshot.
+
+   Use this Bash helper with absolute paths for `$target`, `$overlay` and
+   `$snapshot`. During the rollout only `$snapshot` changes, from the old
+   revision to the target revision.
+
+   ```bash
+   chat_compose() {
+     docker compose -p "$project" --project-directory "$snapshot/demo/chat/docker" \
+       -f "$target/demo/chat/docker/docker-compose.test.yml" -f "$overlay" \
+       --profile e2e --profile cli "$@"
+   }
+   ```
+
+4. For the external run, generate the synthetic key once in the Bash shell
+   that runs Compose. Keep that shell for the rollout and restart. The only
+   value printed for the record is the eight-character SHA-256 prefix.
+
+   ```bash
+   set +x
+   LLM_EXTERNAL_API_KEY=$(openssl rand -hex 32) || exit 1
+   export LLM_EXTERNAL_API_KEY
+   printf '%s' "$LLM_EXTERNAL_API_KEY" | sha256sum | cut -c1-8
+   ```
+
+   Add these entries under `services.chat-test.environment` in the temporary
+   external overlay. Keep the variable reference literal when writing the
+   YAML. Compose passes the generated value only to the daemon.
+
+   ```yaml
+   LLM_EXTERNAL_API_KEY: ${LLM_EXTERNAL_API_KEY:?}
+   HILOS_MODERATION_IMAGE_PROVIDER: external
+   HILOS_MODERATION_IMAGE_MODEL: hil2545-image
+   LLM_EXTERNAL_CHAT_MODEL: hil2545-fallback
+   ```
+
+   Keep the stand's `LLM_EXTERNAL_URL`. After the external cycle, run
+   `unset LLM_EXTERNAL_API_KEY`. For the local cycle, use the local model
+   address with both roles' provider and model overrides unset.
+
+#### Start, send, upgrade and restart
+
+Run the browser steps from a temporary Playwright spec in the target
+snapshot's `demo/chat/tests/e2e/tests` directory. For example, run a spec named
+`upgrade-acceptance.spec.ts` with
+`chat_compose run --rm --no-deps -T chat-e2e-runner npx playwright test tests/upgrade-acceptance.spec.ts`.
+
+1. On the old snapshot, run `chat_compose up -d --wait mysql-test stand-gateway-test`
+   and `chat_compose up -d --no-deps chat-test chat-nginx-test`. In
+   `chat-e2e-runner`, use the [Playwright global setup](../demo/chat/tests/e2e/global-setup.ts)
+   to wait for static assets and WebSocket readiness. Create a test user with
+   `createTestUserJoined` and keep its ID and name. Grant admin access with
+   `admin:grant <userId>`. On the external install, use `/hilos/settings` to
+   save only `moderation.text.provider=external` and
+   `moderation.text.model=hil2545-text`. Leave the image role inherited.
+2. Generate a fresh `modelKey()` marker for each send. On the external install,
+   queue the verdicts at `POST /external-model/test/answer`. On the local
+   install, queue them at `POST /model/test/answer`, then register the same
+   marker with one fixture answer at `POST /external-model/test/answer`.
+   The [external resident](agents/stand-services.md#the-external-model-resident)
+   records only markers announced to it. Require HTTP
+   200 and `{"ok":true}` from each registration before sending.
+
+   - For text, queue an allow, send the marker in Chat and wait for publication.
+   - For a picture, queue a caption allow followed by a `nudity` refusal on
+     the selected resident. Put the marker in both the caption and PNG filename,
+     wait for the upload chip, send, and wait for the refusal naming the attachment.
+
+   See the [text](../demo/chat/tests/e2e/tests/message-moderation.spec.ts) and
+   [picture](../demo/chat/tests/e2e/tests/message-picture-moderation.spec.ts)
+   specs for browser actions and verdict payloads.
+3. Read both histories for each marker with
+   `GET /external-model/test/requests?key=<marker>` and
+   `GET /model/test/requests?key=<marker>`. Check **Checked by** at
+   `/hilos/moderation/kind/chat_message` and
+   `/hilos/moderation/kind/chat_message_picture`. In the daemon, print the
+   effective profiles without a probe and record the migration status.
+
+   ```bash
+   chat_compose exec -T chat-test php backend/Bootstrap/cli.php llm:ping hilos.moderation.text
+   chat_compose exec -T chat-test php backend/Bootstrap/cli.php llm:ping hilos.moderation.image
+   chat_compose exec -T chat-test php backend/Bootstrap/cli.php db:migration:status
+   ```
+
+   Use `docker inspect` on the ID from `chat_compose ps -q mysql-test` to
+   record the container ID and `StartedAt`. Record both schema names, the
+   row and failure counts in `migration`, the entries for 185 and 186, and the
+   existence and row count of `hilos_llm_provider_key`. Read `hilos_setting`
+   for each role's `provider`, `model` and `external_url` under `moderation.text`
+   and `moderation.image` to distinguish saved settings from inherited values.
+4. Stop only the app and nginx with `chat_compose stop chat-nginx-test chat-test`
+   and switch `$snapshot` to the target revision. Keep MariaDB running and use
+   the target CLI to check the pending migration before the new daemon starts.
+
+   ```bash
+   chat_compose build chat-test chat-nginx-test
+   chat_compose run --rm --no-deps -T chat-test php backend/Bootstrap/cli.php db:migration:status
+   chat_compose up -d --no-deps --force-recreate chat-test chat-nginx-test
+   ```
+
+   Normal startup applies migration 186. Wait for readiness and repeat the
+   sends, **Checked by**, profiles and database checks with fresh markers.
+   Use [`bindTestUser`](../framework/frontend/e2e/testUser.ts) to bind the new
+   browser session to the saved user ID and check the same name before sending.
+5. Run `chat_compose restart chat-test`, wait for readiness and repeat the
+   text send, both profile prints and the database checks. Reserve reset,
+   seed and the full Composer e2e entrypoint for separate runs. After checking
+   the restart, tear down this isolated project with
+   `chat_compose down -v --remove-orphans`.
+
+#### Recorded result
+
+The external rows come from the original upgrade run. The local rows come from
+a separate 185 → 186 upgrade and restart with both residents observing every
+marker. Across its five sends, all registrations returned HTTP 200 and
+`{"ok":true}`. The local history contained seven arrivals (three text messages
+and two caption/image pairs). The external history was empty for all five
+markers. On 185 and 186, **Checked by** on each Moderation card showed the
+corresponding profile and model.
+
+| Install and source | Effective profile and model | Observed route | Chat verdict |
+|---|---|---|---|
+| External, saved Settings | `hilos.moderation.text` · `external` · `hil2545-text` | Compatible, ENV key | Text published |
+| External, inherited env | `hilos.moderation.image` · `external` · `hil2545-image` | Compatible, same ENV key | Named PNG refused after caption approval |
+| Local, catalog default | `hilos.moderation.text` · `local` · `qwen2.5:0.5b` | Local, zero matching external arrivals | Text published |
+| Local, catalog default | `hilos.moderation.image` · `local` · `qwen2.5vl:3b` | Local, zero matching external arrivals | Named PNG refused after caption approval |
+
+Both external profiles resolved to
+`https://stand-gateway:18000/external-model/compatible/v1`. The resident saw
+`POST /external-model/compatible/v1/chat/completions` with
+`destination=compatible`, `protocol=chat-completions`, the role's model and
+the matching credential fingerprint (`f887f213` in the recorded run).
+`llm:ping` identified `env LLM_EXTERNAL_API_KEY`. The fallback chat model
+never appeared. Both local profiles resolved to `https://stand-gateway:18000/model`
+with `api key: absent` and reached `POST /model/api/generate`. The local model
+names came from the effective profiles and Moderation cards. For both
+installs, `imageHashes` was empty on the caption request and held one SHA-256
+on the image request.
+
+| Phase | Current / available / pending | History and key table on each database pair |
+|---|---|---|
+| Old start | 185 / 185 / 0 | 184 `migration` rows, zero failures, key table absent |
+| Target CLI before rollout | 185 / 186 / 1 | Migration 186 pending |
+| First target start | 186 / 186 / 0 | 185 rows, one entry for 186 with `failed=0`, newly created key table empty |
+| Target restart | 186 / 186 / 0 | Same 185 rows and successful entry for 186, key table still empty |
+
+Each pair kept its schema names, MariaDB container ID and `StartedAt`. The
+Settings query returned exactly the two saved text rows on the external
+install and zero rows on the local install at all three starts. After the
+restart, both installs resolved the same profiles and published a new text
+message from the saved account via the same route. The rollout exposed no
+transition defect.
+
+The [Chat integration class](../demo/chat/tests/Integration/LlmModerationUpgradeIntegrationTest.php)
+covers migration with preserved text settings, inherited image settings and
+ENV key resolution, plus anonymization clearing a stored provider key on
+the upgraded database. The class passed on its own and in the full Chat
+integration suite. The full run used `composer run test:integration -- -d memory_limit=192M`
+from `demo/chat` after recreating the test MariaDB, using the existing
+`test:phpunit` memory limit.
+
 ### Become an admin
 
 The settings and bots pages are behind an `ACCESS` guard on `User::admin`. Join

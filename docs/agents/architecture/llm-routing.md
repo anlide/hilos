@@ -194,10 +194,10 @@ its configured model and uses the existing `LLM_EXTERNAL_API_KEY` when no
 stored key overrides it. Resetting the role's `external_url` restores this
 address.
 
-To verify the upgrade end to end, compare the effective address, model and
-key source and confirm that a moderation check reaches the same destination
-through the [stand emulator](../stand-services.md#the-external-model-resident)
-(not in the code yet — HIL-2545).
+The [Chat upgrade check](../../llm-testing-runbook.md#verify-an-installed-chat-upgrade-from-185-to-186)
+compares the effective address, model and key source, then confirms the
+moderation destination through the stand emulator before and after the
+upgrade.
 
 ### 3. The router API — one seam above `ClientFactory`
 
