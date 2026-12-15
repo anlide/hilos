@@ -43,6 +43,7 @@ import { HilosActionError } from '../../HilosActionError.js'
 import { HilosActionReason } from '../../HilosActionReason.js'
 import { HilosAdminPage } from '../../HilosAdminPage.js'
 import { HilosEditNotice } from '../../HilosEditNotice.js'
+import { useLookOnly } from '../../hilosLookOnly.js'
 import { HilosModal } from '../../HilosModal.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { LoadingButton } from '../../LoadingButton.js'
@@ -83,6 +84,15 @@ function resetReason(row: HilosSettingRow): Hideable<string | null> {
  * @param props The project context (scope stores + action lifecycle).
  */
 export function HilosSettingsPage({ context }: HilosSettingsPageProps) {
+  return (
+    <HilosAdminPage page={HilosPages.SETTINGS} headKind="section">
+      <HilosSettingsContent context={context} />
+    </HilosAdminPage>
+  )
+}
+
+function HilosSettingsContent({ context }: HilosSettingsPageProps) {
+  const lookOnly = useLookOnly()
   const settings = useMemo(() => createHilosSettingsTable(context), [context])
   const actions = useMemo(() => createHilosSettingsActions(context), [context])
 
@@ -128,6 +138,7 @@ export function HilosSettingsPage({ context }: HilosSettingsPageProps) {
   const editSaving = useSignal(editor.saving)
   const editInputType = inputType(editRow?.type)
   const editStep = inputStep(editRow?.type)
+  const editValueOptions = editRow?.valueOptions ?? []
   const editHidden = editForm.hidden
   const editUseCustom = editForm.useCustom
   const editValue = editForm.text
@@ -170,10 +181,12 @@ export function HilosSettingsPage({ context }: HilosSettingsPageProps) {
     editor.takeTheirs()
   }
 
-  // Save and Enter go through the window's one door: it refuses, closes an
-  // unchanged draft, or dispatches the tracked action and closes on its
-  // `::success` reply; a failure stays open with the entered value.
+  // Save and Enter respect the same look-only lock. The editor settles an
+  // allowed submit and keeps the draft open on refusal.
   function submitEdit(): void {
+    if (lookOnly.locked) {
+      return
+    }
     void editor.save(edit.run)
   }
 
@@ -230,7 +243,7 @@ export function HilosSettingsPage({ context }: HilosSettingsPageProps) {
   }
 
   return (
-    <HilosAdminPage page={HilosPages.SETTINGS} headKind="section">
+    <>
       <HilosViewportTable
         controller={settings.controller}
         cells={{
@@ -460,23 +473,67 @@ export function HilosSettingsPage({ context }: HilosSettingsPageProps) {
                       >
                         {editRow.key}
                       </label>
-                      <input
-                        id="hilos-settings-edit-value"
-                        type={editInputType}
-                        step={editStep}
-                        className={`form-control${editValueInvalid ? ' is-invalid' : ''}`}
-                        disabled={!editUseCustom}
-                        aria-invalid={editValueInvalid || undefined}
-                        aria-describedby={
-                          editValueInvalid
-                            ? 'hilos-settings-edit-error'
-                            : undefined
-                        }
-                        data-id="hilos-settings-edit-value"
-                        data-autofocus
-                        value={editValue}
-                        onChange={(event) => setEditValue(event.target.value)}
-                      />
+                      {editValueOptions.length > 0 ? (
+                        <select
+                          id="hilos-settings-edit-value"
+                          className={`form-select${editValueInvalid ? ' is-invalid' : ''}`}
+                          disabled={!editUseCustom}
+                          aria-invalid={editValueInvalid || undefined}
+                          aria-describedby={
+                            editValueInvalid
+                              ? 'hilos-settings-edit-error'
+                              : undefined
+                          }
+                          data-id="hilos-settings-edit-value"
+                          data-autofocus
+                          value={editValue}
+                          onChange={(event) => setEditValue(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key !== 'Enter' ||
+                              event.defaultPrevented ||
+                              event.nativeEvent.isComposing
+                            ) {
+                              return
+                            }
+                            event.preventDefault()
+                            if (!event.repeat) {
+                              submitEdit()
+                            }
+                          }}
+                        >
+                          {!editValueOptions.some(
+                            (option) => option.value === editValue,
+                          ) ? (
+                            <option value={editValue} disabled>
+                              {editValue}
+                            </option>
+                          ) : null}
+                          {editValueOptions.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="hilos-settings-edit-value"
+                          type={editInputType}
+                          step={editStep}
+                          className={`form-control${editValueInvalid ? ' is-invalid' : ''}`}
+                          disabled={!editUseCustom}
+                          aria-invalid={editValueInvalid || undefined}
+                          aria-describedby={
+                            editValueInvalid
+                              ? 'hilos-settings-edit-error'
+                              : undefined
+                          }
+                          data-id="hilos-settings-edit-value"
+                          data-autofocus
+                          value={editValue}
+                          onChange={(event) => setEditValue(event.target.value)}
+                        />
+                      )}
                     </>
                   )}
                 </div>
@@ -609,6 +666,6 @@ export function HilosSettingsPage({ context }: HilosSettingsPageProps) {
           </p>
         ) : null}
       </HilosModal>
-    </HilosAdminPage>
+    </>
   )
 }

@@ -2004,6 +2004,12 @@ the sign-in method disappears without navigation. This checks button
 availability through the live page update. The external OAuth journey remains
 in `oauth.spec.ts`.
 
+In the same spec, one React tab sets and replaces `LLM_EXTERNAL_API_KEY` with
+synthetic values, checks that the password field opens empty, and waits for
+each save to close the editor and show `Set here`. The reset dialog previews
+`Not set`, and confirming it returns the live row to that source. Cleanup
+removes the test's override if the scenario stops after a save.
+
 Tasks' `admin-reset-default.spec.ts` moves its GitHub reset-to-env proof from
 Security to Service keys. It previews the source, confirms the reset, and checks
 the updated row and the reason beside the disabled reset control. The Client ID,

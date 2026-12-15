@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { z } from 'zod'
 import { type TableViewportController, HIDDEN_VALUE } from '@hilos/core/base'
 import {
@@ -76,6 +76,7 @@ interface SettingSlot {
   defaultValue: unknown
   defaultReferenceKey: string | null
   valueSource: string
+  valueOptions?: readonly { value: string; label: string }[]
   resetDisabledReason?: unknown
 }
 
@@ -1308,6 +1309,138 @@ describe('HilosSettingsPage typed editor and refusals', () => {
     expect(input().type).toBe('text')
   })
 
+  it.each([
+    {
+      key: 'moderation.text.provider',
+      defaultValue: 'retired-provider',
+      overrideValue: null,
+      valueSource: 'default',
+    },
+    {
+      key: 'moderation.image.provider',
+      defaultValue: 'local',
+      overrideValue: 'retired-provider',
+      valueSource: 'override',
+    },
+  ])(
+    'edits $key from its server options and keeps the draft after refusal',
+    async ({ key, defaultValue, overrideValue, valueSource }) => {
+      const valueOptions = [
+        { value: 'local', label: 'Local (Ollama)' },
+        { value: 'external', label: 'OpenAI-compatible service' },
+        { value: 'openai', label: 'OpenAI' },
+        { value: 'claude', label: 'Claude' },
+      ]
+      const provider = slot({
+        key,
+        valueSource,
+        value: 'retired-provider',
+        defaultValue,
+        overrideValue,
+        valueOptions,
+      })
+      const { context, sent, answer, pushUpdate } = seededContext([provider])
+      open(context, key)
+
+      const select = screen.getByRole('combobox', {
+        name: key,
+      }) as HTMLSelectElement
+      expect(select).toBeInstanceOf(HTMLSelectElement)
+      expect(select.disabled).toBe(valueSource === 'default')
+      expect(select.value).toBe('retired-provider')
+      expect(select.selectedOptions[0]?.disabled).toBe(true)
+      expect(sent).toHaveLength(0)
+      expect(
+        Array.from(select.options)
+          .filter((option) => !option.disabled)
+          .map(({ value, textContent }) => ({
+            value,
+            label: textContent,
+          })),
+      ).toEqual(valueOptions)
+
+      if (valueSource === 'default') {
+        toggle()
+      }
+      expect(select.disabled).toBe(false)
+      fireEvent.change(select, { target: { value: 'claude' } })
+      const enter = { key: 'Enter' }
+      select.addEventListener('keydown', (event) => event.preventDefault(), {
+        once: true,
+      })
+      fireEvent.keyDown(select, enter)
+      expect(sent).toHaveLength(0)
+      fireEvent.keyDown(select, enter)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toMatchObject({
+        action: 'setting_add',
+        payload: { key, value: 'claude' },
+      })
+      expect(editSave().getAttribute('aria-disabled')).toBe('true')
+      fireEvent.keyDown(select, enter)
+      expect(sent).toHaveLength(1)
+      await reply(answer)
+      expect(select.value).toBe('claude')
+      expect(select.getAttribute('aria-invalid')).toBe('true')
+      expect(select.getAttribute('aria-describedby')).toBe(
+        'hilos-settings-edit-error',
+      )
+      expect(byId('hilos-action-error')).not.toBeNull()
+
+      fireEvent.change(select, { target: { value: 'openai' } })
+      expect(select.hasAttribute('aria-invalid')).toBe(false)
+      expect(byId('hilos-action-error')).toBeNull()
+      act(() =>
+        pushUpdate({
+          ...provider,
+          value: 'external',
+          overrideValue: 'external',
+          valueSource: 'override',
+        }),
+      )
+      expect(editSave().disabled).toBe(true)
+      fireEvent.keyDown(select, enter)
+      expect(sent).toHaveLength(1)
+      fireEvent.click(byId('conflict-accept-mine')!)
+      expect(editSave().disabled).toBe(false)
+      fireEvent.keyDown(select, { ...enter, repeat: true })
+      expect(sent).toHaveLength(1)
+      fireEvent.keyDown(select, enter)
+      expect(sent).toHaveLength(2)
+      expect(sent[1]).toMatchObject({
+        action: 'setting_add',
+        payload: { key, value: 'openai' },
+      })
+      await reply(answer, 'success')
+      expect(byId('modal')).toBeNull()
+    },
+  )
+
+  it('edits a moderation model as free text', async () => {
+    const key = 'moderation.image.model'
+    const { context, sent, answer } = seededContext([
+      slot({
+        key,
+        valueSource: 'default',
+        value: 'vision-default',
+        defaultValue: 'vision-default',
+      }),
+    ])
+    open(context, key)
+    expect(input()).toBeInstanceOf(HTMLInputElement)
+    expect(input().type).toBe('text')
+    expect(input().value).toBe('vision-default')
+    toggle()
+    type('my-team/vision-v2')
+    enterInEdit()
+    expect(sent[0]).toMatchObject({
+      action: 'setting_add',
+      payload: { key, value: 'my-team/vision-v2' },
+    })
+    await reply(answer, 'success')
+    expect(byId('modal')).toBeNull()
+  })
+
   it.each(['string', 'integer', 'float'])(
     'keeps the same %s input and zero draft through custom off and on',
     async (type) => {
@@ -2166,6 +2299,49 @@ describe('HilosSettingsPage in the admin view mode', () => {
     expect(saveState()).toEqual(SAVE_OFF)
     enterInEdit()
     expect(sent).toEqual([])
+  })
+
+  it('keeps the open editor usable for inspection and Cancel after switching to view mode', () => {
+    const session = bindSession()
+    session.handshake({ id: 1, admin: true }, true)
+    const key = 'moderation.image.provider'
+    const { context, sent } = seededContext([
+      slot({
+        key,
+        valueSource: 'override',
+        value: 'local',
+        overrideValue: 'local',
+        valueOptions: [
+          { value: 'local', label: 'Local (Ollama)' },
+          { value: 'openai', label: 'OpenAI' },
+        ],
+      }),
+    ])
+    renderPage(context)
+    fireEvent.click(byId(`hilos-settings-edit-${key}`)!)
+
+    const select = screen.getByRole('combobox', {
+      name: key,
+    }) as HTMLSelectElement
+    expect(select.value).toBe('local')
+    fireEvent.change(select, { target: { value: 'openai' } })
+    expect(editSave().disabled).toBe(false)
+
+    act(() => session.handshake({ id: 1, admin: false }, true))
+    expect(select.disabled).toBe(false)
+    expect(editSave().disabled).toBe(true)
+    expect(editSave().getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+
+    fireEvent.click(editSave())
+    fireEvent.keyDown(select, { key: 'Enter' })
+    expect(sent).toEqual([])
+    expect(select.value).toBe('openai')
+    expect(editCancel().disabled).toBe(false)
+    fireEvent.click(editCancel())
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
+    expect(byId('modal')).toBeNull()
   })
 
   it('a viewer opens the reset of a setting and has nothing to reset it with', () => {

@@ -198,6 +198,63 @@ test('reads and filters service keys, then sees a GitHub override from another t
   }
 })
 
+test('sets, replaces and resets the external model provider key', async ({
+  page,
+  cleanup,
+}) => {
+  const code = 'LLM_EXTERNAL_API_KEY'
+  await grantAdminToSelf(expect, page)
+  await gotoPage(expect, page, SERVICE_KEYS_PATH)
+  await expectServiceKeySource(expect, page, code, 'Not set')
+
+  const row = serviceKeyRow(page, code)
+  const edit = row.getByTestId('integrations-service-key-set')
+  const reset = row.getByTestId('integrations-service-key-reset')
+  const modal = page.getByTestId('modal')
+  const input = modal.getByTestId('integrations-service-key-input')
+  const submit = modal.getByTestId('integrations-service-key-submit')
+  const confirm = modal.getByTestId('integrations-service-key-reset-confirm')
+
+  let overrideMayExist = false
+  cleanup.defer(async () => {
+    if (!overrideMayExist) return
+    await gotoPage(expect, page, SERVICE_KEYS_PATH)
+    const source = row.getByTestId('integrations-service-key-source')
+    await expect(source).toHaveText(/^(Not set|Set here)$/)
+    if ((await source.textContent())?.trim() === 'Set here') {
+      await reset.click()
+      await clickSubmit(expect, confirm)
+      await expect(modal).toHaveCount(0)
+    }
+    await expectServiceKeySource(expect, page, code, 'Not set')
+  })
+
+  for (const secret of [
+    'tasks-external-key-first',
+    'tasks-external-key-next',
+  ]) {
+    await dismissToasts(page)
+    await edit.click()
+    await expect(input).toHaveAttribute('type', 'password')
+    await expect(input).toHaveValue('')
+    await typeInto(input, secret)
+    overrideMayExist = true
+    await clickSubmit(expect, submit)
+    await expect(modal).toHaveCount(0)
+    await expectServiceKeySource(expect, page, code, 'Set here')
+  }
+
+  await dismissToasts(page)
+  await reset.click()
+  const dialog = modal.getByTestId('integrations-service-key-reset-dialog')
+  await expect(dialog.getByText('Set here', { exact: true })).toBeVisible()
+  await expect(dialog).toContainText('Not set')
+  await clickSubmit(expect, confirm)
+  await expect(modal).toHaveCount(0)
+  await expectServiceKeySource(expect, page, code, 'Not set')
+  overrideMayExist = false
+})
+
 test('warns before reset and withdraws a sign-in method from an open guest page', async ({
   page,
   browser,
