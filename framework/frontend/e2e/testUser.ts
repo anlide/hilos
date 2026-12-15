@@ -61,7 +61,8 @@ export async function createTestUser(
  * same fixture path as `createTestUser`. A second browser of one person is
  * signed in this way: the person is seeded once, and every browser binds to it.
  * Every host keeps a session of its own, so one person on several hosts of one
- * browser is bound once per host, each with its `origin`.
+ * browser is bound once per host, each with its `origin`, until a shared
+ * session cookie domain is named: under it one binding covers every address.
  *
  * @param expect The calling spec's Playwright expect.
  * @param page Browser page to open on the main page; its session is the one bound.

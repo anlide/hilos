@@ -861,9 +861,14 @@ identically named `i18n-language-menu.spec.ts` files. Server-side proof of
 language choice stays in one copy,
 `demo/binance-btc-tracker/tests/e2e/tests/i18n-language-choice.spec.ts`, because
 only that kit has the public Status page and language-address hosts
-(`HILOS_LANGUAGE_HOSTS`) in its test Compose setup. The refusal to delete the
-selected language remains a step in Vue's `language.life` scenario;
-connection-country coverage remains in online-testing.
+(`HILOS_LANGUAGE_HOSTS`) in its test Compose setup. That stand serves the
+language addresses under `btc.test` with `HILOS_SESSION_COOKIE_DOMAIN=btc.test`.
+A sign-in, a sign-out and a guest's language choice on one language address
+reach the session's other addresses without a reload. The kit's other specs
+stay on the service name, outside that domain, and the session cookie there
+carries no `Domain`. The refusal to delete the selected language remains a
+step in Vue's `language.life` scenario; connection-country coverage remains
+in online-testing.
 
 **What stays in chat after this phase:** its product (the specs marked `demo`),
 the stand's own specs (marked `stand`), the shell (`a11y`, `about`, `navigation`,

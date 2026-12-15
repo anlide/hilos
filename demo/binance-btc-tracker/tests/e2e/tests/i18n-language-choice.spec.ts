@@ -1,4 +1,4 @@
-import type { BrowserContext } from '@playwright/test'
+import type { BrowserContext, Page } from '@playwright/test'
 import { expect, test as base } from '../test.js'
 import {
   bindTestUser,
@@ -38,11 +38,14 @@ const test = base.extend<{ i18n: I18nFixtureScope }>({ i18n: i18nFixtures })
 // country on, before anybody chose it.
 test.use({ timezoneId: 'America/North_Dakota/Beulah', locale: 'en' })
 
+const LANGUAGE_MAIN_HOST = 'btc.test'
+
 /**
- * One of the stand's hosts: its compose names a language's host by putting the
- * language's code before the main host, with the scheme and port kept.
+ * One of the stand's language addresses: the main host is the stand's session
+ * domain, a language's host puts its code before that name, and the scheme
+ * and port stay those of the runner's base address.
  *
- * @param baseURL The stand's main address.
+ * @param baseURL The runner's base address, read for its scheme and port.
  * @param code The language whose host to name, null for the main one.
  * @returns The host's origin, without a trailing slash.
  */
@@ -51,9 +54,8 @@ function standOrigin(baseURL: string | undefined, code: string | null): string {
     throw new Error('the stand names no base address')
   }
   const url = new URL(baseURL)
-  if (code !== null) {
-    url.hostname = `${code}.${url.hostname}`
-  }
+  url.hostname =
+    code === null ? LANGUAGE_MAIN_HOST : `${code}.${LANGUAGE_MAIN_HOST}`
 
   return url.origin
 }
@@ -279,9 +281,8 @@ test('on a language address another language is a move: with its own address not
   const main = standOrigin(baseURL, null)
   const german = standOrigin(baseURL, 'de')
   const russian = standOrigin(baseURL, 'ru')
-  // Every host keeps a session of its own: the person signs in on both.
-  const person = await createTestUser(expect, page)
-  await bindTestUser(expect, page, person, { origin: german })
+  const person = await seedTestUser({ email: uniqueEmail() })
+  await bindTestUser(expect, page, person, { origin: main })
   const html = page.locator('html')
   const navLanguage = page.getByTestId('nav-language')
 
@@ -368,6 +369,70 @@ test("sign-in brings the account's language over the guest's choice, and sign-ou
       page.getByTestId('language-window-language-de'),
     ).toHaveAttribute('aria-current', 'true')
   })
+})
+
+test("a sign-in, a sign-out and a guest's language choice on one language address reach the session's other addresses without a reload", async ({
+  baseURL,
+  context,
+  page,
+  i18n,
+}) => {
+  await i18n.exampleInstallation()
+  const person = await seedTestUser({ email: uniqueEmail() })
+  const main = standOrigin(baseURL, null)
+  const german = standOrigin(baseURL, 'de')
+  const russian = standOrigin(baseURL, 'ru')
+  const opened: Page[] = []
+  try {
+    const russianPage = await context.newPage()
+    opened.push(russianPage)
+    const mainPage = await context.newPage()
+    opened.push(mainPage)
+
+    await gotoPage(expect, page, `${german}/`)
+    await expect(page.getByTestId('conn-state')).toHaveText('connected')
+    await gotoPage(expect, russianPage, `${russian}/`)
+    await expect(russianPage.getByTestId('conn-state')).toHaveText('connected')
+    await gotoPage(expect, mainPage, `${main}/`)
+    await expect(mainPage.getByTestId('conn-state')).toHaveText('connected')
+    await markDocument(russianPage)
+    await markDocument(mainPage)
+
+    await test.step('signing in on a language address signs the other addresses in without a reload', async () => {
+      await openSignIn(expect, page)
+      await login(expect, page, person.email, PASSWORD)
+      await expect(russianPage.getByTestId('self-user')).toHaveText(person.name)
+      await expect(mainPage.getByTestId('self-user')).toHaveText(person.name)
+      await expectDocumentUnchanged(expect, russianPage)
+      await expectDocumentUnchanged(expect, mainPage)
+    })
+
+    await test.step('signing out on a language address returns another address to a guest without a reload', async () => {
+      await markDocument(page)
+      await expectSessionRotation(expect, russianPage, () =>
+        logout(expect, russianPage),
+      )
+      await expect(page.getByTestId('nav-profile-name')).toHaveCount(0)
+      await expect(page.getByTestId('nav-signin')).toBeVisible()
+      await expectDocumentUnchanged(expect, page)
+    })
+
+    await test.step("a guest's choice of a language without its own address moves that tab to the main address and the open main tab onto it without a reload", async () => {
+      await page.getByTestId('nav-language').click()
+      await page.getByTestId('nav-language-all').click()
+      await expectLanguageWindowReady(expect, page)
+      await page.getByTestId('language-window-language-pt').click()
+      await page.waitForURL(`${main}/`)
+      await expect(page.locator('html')).toHaveAttribute('lang', 'pt')
+      await expect(mainPage.locator('html')).toHaveAttribute('lang', 'pt')
+      await expect(mainPage.getByTestId('nav-language')).toHaveAccessibleName(
+        'Language: Português',
+      )
+      await expectDocumentUnchanged(expect, mainPage)
+    })
+  } finally {
+    await Promise.all(opened.map((tab) => tab.close()))
+  }
 })
 
 test('registration records the language on screen with the region the guest chose', async ({
