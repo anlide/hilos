@@ -13,7 +13,6 @@ use SensitiveParameter;
 final class ChatCallLog
 {
     private const int MAX_LABEL_BYTES = 256;
-    private const string REDACTED = '[redacted]';
 
     private ?string $model = null;
     private ?ChatCallContext $context = null;
@@ -76,10 +75,6 @@ final class ChatCallLog
 
     private function safeLabel(string $value): string
     {
-        if ($this->apiKey !== null && $this->apiKey !== '') {
-            $value = str_replace($this->apiKey, self::REDACTED, $value);
-        }
-
-        return mb_strcut($value, 0, self::MAX_LABEL_BYTES, 'UTF-8');
+        return mb_strcut(LlmDiagnosticText::redactApiKey($value, $this->apiKey), 0, self::MAX_LABEL_BYTES, 'UTF-8');
     }
 }

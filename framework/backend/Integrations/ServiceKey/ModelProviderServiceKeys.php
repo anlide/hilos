@@ -63,13 +63,7 @@ final class ModelProviderServiceKeys implements ServiceKeyWritableOwnerInterface
      */
     public function rows(?string $code = null): array
     {
-        $providers = [];
-        foreach (LlmProvider::cases() as $provider) {
-            $env = $provider->apiKeyEnv();
-            if ($env !== null && ($code === null || $env->name === $code)) {
-                $providers[$env->name] = $provider;
-            }
-        }
+        $providers = $this->providersByKeyCode($code);
         if ($providers === []) {
             return [];
         }
@@ -179,13 +173,7 @@ final class ModelProviderServiceKeys implements ServiceKeyWritableOwnerInterface
             throw new TableActionException('This service key cannot be reset here.');
         }
 
-        foreach (LlmProvider::cases() as $provider) {
-            if ($provider->apiKeyEnv()?->name === $code) {
-                return $provider;
-            }
-        }
-
-        throw new TableActionException('This service key is unknown.');
+        return $this->providersByKeyCode()[$code] ?? throw new TableActionException('This service key is unknown.');
     }
 
     /**
@@ -237,27 +225,35 @@ final class ModelProviderServiceKeys implements ServiceKeyWritableOwnerInterface
             throw new TableActionException('This service key cannot be set here.');
         }
 
+        $provider = $this->providersByKeyCode()[$code] ?? throw new TableActionException('This service key is unknown.');
+        try {
+            $keys = Hilos::$db->llmProviderKeys;
+            $item = $keys[$provider->value] ?? null;
+            if ($item !== null) {
+                Database::transaction(LlmProviderKey::getDatabaseName(), static fn () => $item->actions->writeApiKey($value));
+            } elseif ($value !== null) {
+                $keys->actions->createApiKey($provider, $value);
+            }
+        } catch (Throwable $failure) {
+            Logger::error('Model provider API key write failed.', ['exception' => $failure::class]);
+            throw new TableActionException('The model provider API key could not be saved.');
+        }
+    }
+
+    /**
+     * @param ?string $code Filter by exact catalog code, or null for all providers with API keys
+     * @return array<string, LlmProvider> Remote providers by catalog code, in enum order
+     */
+    private function providersByKeyCode(?string $code = null): array
+    {
+        $providers = [];
         foreach (LlmProvider::cases() as $provider) {
-            if ($provider->apiKeyEnv()?->name !== $code) {
-                continue;
+            $env = $provider->apiKeyEnv();
+            if ($env !== null && ($code === null || $env->name === $code)) {
+                $providers[$env->name] = $provider;
             }
-
-            try {
-                $keys = Hilos::$db->llmProviderKeys;
-                $item = $keys[$provider->value] ?? null;
-                if ($item !== null) {
-                    Database::transaction(LlmProviderKey::getDatabaseName(), static fn () => $item->actions->writeApiKey($value));
-                } elseif ($value !== null) {
-                    $keys->actions->createApiKey($provider, $value);
-                }
-            } catch (Throwable $failure) {
-                Logger::error('Model provider API key write failed.', ['exception' => $failure::class]);
-                throw new TableActionException('The model provider API key could not be saved.');
-            }
-
-            return;
         }
 
-        throw new TableActionException('This service key is unknown.');
+        return $providers;
     }
 }

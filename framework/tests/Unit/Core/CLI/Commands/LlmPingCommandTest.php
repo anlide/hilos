@@ -116,7 +116,7 @@ final class LlmPingCommandTest extends TestCase
         $output = $this->invoke([], ['default']);
 
         self::assertSame(ExitCode::CONFIG_ERROR, $output['exit']);
-        self::assertMatchesRegularExpression('/^Responsible env vars: .*LLM_OPENAI_API_KEY/m', $output['text']);
+        self::assertMatchesRegularExpression('/^Responsible env vars: .*, LLM_PROVIDER_ENDPOINT_URL, LLM_OPENAI_API_KEY$/m', $output['text']);
     }
 
     public function testExternalWithoutKeyIsConfigError(): void
@@ -128,6 +128,7 @@ final class LlmPingCommandTest extends TestCase
 
         self::assertSame(ExitCode::CONFIG_ERROR, $output['exit']);
         self::assertStringContainsString('Configuration error', $output['text']);
+        self::assertMatchesRegularExpression('/^Responsible env vars: .*, LLM_EXTERNAL_URL, LLM_EXTERNAL_API_KEY$/m', $output['text']);
     }
 
     public function testProbeUsesTheDbOnlyEffectiveKeyWhenTheBaseKeyIsEmpty(): void
@@ -141,7 +142,7 @@ final class LlmPingCommandTest extends TestCase
         $client = $this->createMock(AsyncChatLLMInterface::class);
         $client->expects(self::once())->method('startGenerate');
         $client->method('hasResult')->willReturn(true);
-        $client->method('consumeResult')->willReturn('pong');
+        $client->method('consumeResult')->willReturn("pong\n{$storedKey}");
         $command = $this->getMockBuilder(LlmPingCommand::class)->onlyMethods(['createProbeClient'])->getMock();
         $command->expects(self::once())->method('createProbeClient')->with(self::callback(
             static fn (LlmProfile $profile): bool => $profile->provider === LlmProvider::OPENAI
@@ -155,7 +156,7 @@ final class LlmPingCommandTest extends TestCase
         self::assertStringContainsString('Effective profile:', $output['text']);
         self::assertStringContainsString('fp ' . substr(hash('sha256', $storedKey), 0, 8) . ', database override', $output['text']);
         self::assertStringContainsString('probe: ok', $output['text']);
-        self::assertStringContainsString("reply: pong\n", $output['text']);
+        self::assertStringContainsString("reply: pong [redacted]\n", $output['text']);
         self::assertStringNotContainsString($storedKey, $output['text']);
     }
 

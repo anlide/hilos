@@ -6,6 +6,7 @@ namespace Hilos\Moderation\DTO;
 
 use Hilos\API\Exception\AsyncHttpStatusException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\LLM\Chat\LlmDiagnosticText;
 use Hilos\LLM\Constants\LLMApiConstants;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\Routing\LlmProfile;
@@ -52,7 +53,6 @@ final readonly class ModerationFailure
     private const string EVENT_NAME = 'moderation_check_failure';
     private const string DEADLINE_REASON = 'deadline_exceeded';
     private const string CLAUDE_MALFORMED_ANSWER_REASON = 'Claude Messages returned an invalid moderation verdict';
-    private const string REDACTED = '[redacted]';
     private const string HASH_ALGORITHM = 'sha256';
     private const string UTF8_ENCODING = 'UTF-8';
 
@@ -146,10 +146,12 @@ final readonly class ModerationFailure
         $profileKey = $profile?->key ?? $requestedProfile;
         $provider = $profile?->provider->value;
         $model = $profile?->model;
-        $secret = $profile?->apiKey;
+        $apiKey = $profile?->apiKey;
         $isMalformedClaudeAnswer = $outcome === self::MALFORMED_ANSWER && $profile?->provider === LlmProvider::CLAUDE;
         $reason = $isMalformedClaudeAnswer ? self::CLAUDE_MALFORMED_ANSWER_REASON : self::safeReason($failure);
-        $redactedRaw = $outcome === self::MALFORMED_ANSWER && !$isMalformedClaudeAnswer ? self::redact($raw, $secret) : null;
+        $redactedRaw = $outcome === self::MALFORMED_ANSWER && !$isMalformedClaudeAnswer
+            ? LlmDiagnosticText::redactApiKey($raw, $apiKey)
+            : null;
         $rawPrefix = $redactedRaw === null
             ? null
             : self::substituteInvalidUtf8(substr($redactedRaw, 0, ModerationFailureLog::RAW_MAX_BYTES));
@@ -162,7 +164,7 @@ final readonly class ModerationFailure
             $profileKey === null ? null : self::clip($profileKey, self::IDENTIFIER_MAX_BYTES),
             $provider,
             $model === null ? null : self::clip($model, self::IDENTIFIER_MAX_BYTES),
-            self::clip(self::redact($reason, $secret), ModerationFailureLog::REASON_MAX_BYTES),
+            self::clip(LlmDiagnosticText::redactApiKey($reason, $apiKey), ModerationFailureLog::REASON_MAX_BYTES),
             $errorClass,
             $causeClass,
             $httpStatus,
@@ -234,16 +236,6 @@ final readonly class ModerationFailure
         }
 
         return $reason;
-    }
-
-    /**
-     * @param string $text Diagnostic text
-     * @param ?string $secret Already-known credential, never looked up for logging
-     * @return string Redacted text before truncation
-     */
-    private static function redact(string $text, ?string $secret): string
-    {
-        return $secret === null || $secret === '' ? $text : str_replace($secret, self::REDACTED, $text);
     }
 
     /**

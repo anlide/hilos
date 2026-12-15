@@ -103,6 +103,16 @@ enum LlmProvider: string
         };
     }
 
+    /** @return ?EnvConstants Address variable of a remote provider, or null when the role supplies the address */
+    public function remoteUrlEnv(): ?EnvConstants
+    {
+        return match ($this) {
+            self::LOCAL => null,
+            self::EXTERNAL => EnvConstants::LLM_EXTERNAL_URL,
+            self::OPENAI, self::CLAUDE => EnvConstants::LLM_PROVIDER_ENDPOINT_URL,
+        };
+    }
+
     /**
      * The base URL a remote provider is reached at.
      *
@@ -117,11 +127,13 @@ enum LlmProvider: string
      */
     public function remoteUrl(): string
     {
+        $urlEnv = $this->remoteUrlEnv() ?? throw new LogicException('The local LLM provider has no remote address; its role names it');
+        $url = Hilos::$env[$urlEnv]->string();
+
         return match ($this) {
-            self::LOCAL => throw new LogicException('The local LLM provider has no remote address; its role names it'),
-            self::EXTERNAL => Hilos::$env[EnvConstants::LLM_EXTERNAL_URL]->string(),
-            self::OPENAI => $this->ownOrEndpointUrl(self::OPENAI_URL, self::OPENAI->value . '/v1'),
-            self::CLAUDE => $this->ownOrEndpointUrl(self::CLAUDE_URL, self::CLAUDE->value),
+            self::OPENAI => $this->ownOrEndpointUrl($url, self::OPENAI_URL, self::OPENAI->value . '/v1'),
+            self::CLAUDE => $this->ownOrEndpointUrl($url, self::CLAUDE_URL, self::CLAUDE->value),
+            default => $url,
         };
     }
 
@@ -179,14 +191,13 @@ enum LlmProvider: string
     /**
      * A provider's own address, or its path under LLM_PROVIDER_ENDPOINT_URL when that is set.
      *
+     * @param string $endpointUrl Configured shared endpoint base, possibly empty
      * @param string $ownUrl The provider's own base URL
      * @param string $endpointPath The provider path under the configured endpoint base
      * @return string Base URL the client calls
-     * @throws EnvException When LLM_PROVIDER_ENDPOINT_URL is missing from the catalog or of the wrong type
      */
-    private function ownOrEndpointUrl(string $ownUrl, string $endpointPath): string
+    private function ownOrEndpointUrl(string $endpointUrl, string $ownUrl, string $endpointPath): string
     {
-        $endpointUrl = Hilos::$env[EnvConstants::LLM_PROVIDER_ENDPOINT_URL]->string();
         if ($endpointUrl === '') {
             return $ownUrl;
         }

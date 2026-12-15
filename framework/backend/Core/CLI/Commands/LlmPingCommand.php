@@ -14,6 +14,7 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\LLM\Chat\LlmDiagnosticText;
 use Hilos\LLM\ClientFactory;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\LLM\Contract\AsyncChatLLMWithCallContextInterface;
@@ -326,14 +327,8 @@ HELP;
      */
     private function providerEnvNames(LlmProvider $provider): array
     {
-        $urlEnv = match ($provider) {
-            LlmProvider::LOCAL => null,
-            LlmProvider::EXTERNAL => EnvConstants::LLM_EXTERNAL_URL,
-            LlmProvider::OPENAI, LlmProvider::CLAUDE => EnvConstants::LLM_PROVIDER_ENDPOINT_URL,
-        };
-
         $names = [];
-        foreach ([$urlEnv, $provider->apiKeyEnv()] as $env) {
+        foreach ([$provider->remoteUrlEnv(), $provider->apiKeyEnv()] as $env) {
             if ($env !== null) {
                 $names[] = $env->name;
             }
@@ -448,9 +443,7 @@ HELP;
      */
     private function snippet(#[SensitiveParameter] string $reply, #[SensitiveParameter] ?string $apiKey): string
     {
-        if ($apiKey !== null && $apiKey !== '') {
-            $reply = str_replace($apiKey, '[redacted]', $reply);
-        }
+        $reply = LlmDiagnosticText::redactApiKey($reply, $apiKey);
         $oneLine = trim((string) preg_replace('/\s+/', ' ', $reply));
 
         return mb_substr($oneLine, 0, self::REPLY_SNIPPET_LEN);
