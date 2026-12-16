@@ -42,6 +42,10 @@ Use this skill whenever validation or CLI commands are needed. Start with `agent
 
 - Framework backend unit loop: `composer run test:framework:unit`
 - Framework frontend loop: `composer run test:framework:frontend`
+- Format check before committing frontend or e2e TypeScript:
+  `composer run test:framework:frontend:format-check`; for a demo's frontend and
+  e2e packages, `composer run test:check` from `demo/<demo>`. Named vitest files:
+  `docs/agents/testing/selective.md`, "A narrow frontend run still owes the format check"
 - Demo backend unit loop from `demo/chat`: `composer run test:unit`
 - Demo frontend loop from `demo/chat`: `composer run test:frontend`
 - Full framework pass: `composer run test:framework:all`

@@ -208,7 +208,7 @@ Minimum ORM rules before editing:
 | [testing/cluster-stands.md](docs/agents/testing/cluster-stands.md) | which demo's cluster stand carries a scenario, on what shape, and what each stand already proves |
 | [testing/cluster-harness.md](docs/agents/testing/cluster-harness.md) | a cluster stand's compose model and the harness runner — its commands, scenario and browser steps, phases and artifacts |
 | [testing/orm-forgetting.md](docs/agents/testing/orm-forgetting.md) | before using or proposing ORM forget in a test — by CLI, direct API or helper; never outside tests unless the owner explicitly asks |
-| [testing/writing-tests.md](docs/agents/testing/writing-tests.md) | writing a new test — its kind and place, the reference to copy, a reproduction before its fix, testing a protection without an attack on it (an honest mistake instead of a hostile input; access checks kept as feature tests), a second process in a unit test, time-based waits |
+| [testing/writing-tests.md](docs/agents/testing/writing-tests.md) | writing or changing a test — its kind and place, the reference to copy, a reproduction before its fix, why a green test may prove nothing, testing a protection without an attack on it (an honest mistake instead of a hostile input; access checks kept as feature tests), a second process in a unit test, time-based waits |
 | [testing/integration-tests.md](docs/agents/testing/integration-tests.md) | writing or changing a rollback-scoped PHP integration test: its explicit marker, lifecycle, SQL boundary, rollback scope, and ORM reset |
 | [stand-services.md](docs/agents/stand-services.md) | a spec needs an external service on the stand: adding a channel or an emulator, choosing between a stub and an emulator, or reading where a caught message lands |
 | [manual-checks.md](docs/agents/manual-checks.md) | a change touches something only a person on a real device or a real provider sees — the passkey ceremony, a letter in a real mail client, a provider's consent screen: which items your hand-over names, and which platforms we promise |
@@ -248,6 +248,9 @@ the rule away.
 
 See [ai-tools.md](docs/agents/ai-tools.md) for Codex, Claude, Cursor, skill
 wrappers, and rule-authoring integration.
+
+Read [rule-authoring.md](docs/agents/rule-authoring.md) before adding or editing
+any sentence under `docs/agents/`, in a code change as much as in a docs change.
 
 ---
 
@@ -302,7 +305,7 @@ rule — still goes back to the interview.
 8. DB/RT `actions` are write APIs; put read-only helpers on collections, items, objects, or typed read APIs
 9. If a DB/RT item key is known, update/delete that one item through `Hilos::$db/$rt->collection[$key]->actions`, not through collection actions that accept the key
 10. A page subscription answers in **one** `page_response` with everything that page needs for its first render — no second action, companion signal, or standalone catalog request to draw it; assemble it in that page's `buildPagePayload()` / `onSubscribe()` (see [signals/subscriptions.md](docs/agents/signals/subscriptions.md))
-11. When you land behavior a doc marks as not written yet, clear its markers in the same commit — grep `docs/` for your `HIL-<n>` key (see [rule-authoring.md](docs/agents/rule-authoring.md))
+11. A sentence under `docs/agents/` says what the code does today; behavior another leaf will land ends with `(not in the code yet — HIL-<n>)`. When you land behavior a doc marks this way, correct the sentence against your code and clear its marker in the same commit — grep `docs/` for your `HIL-<n>` key (see [rule-authoring.md](docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code))
 12. Outside tests, do not use or propose ORM forget for approval; use it only when the owner explicitly asks. This covers CLI, direct API, and indirect use; see [Forgetting loaded ORM state](docs/agents/testing/orm-forgetting.md#forgetting-loaded-orm-state).
 13. The tree and its history are public. A machine name, a host's directory, a private pipeline or a link into a private note that came with the task never enters a tracked file or a commit message; keep the meaning in a public shape (see [public-repository-hygiene.md](docs/agents/public-repository-hygiene.md))
 14. Until the owner declares a production installation, no data an earlier version of the code wrote is owed compatibility: write no reader, conversion or bridge for an old format, and do not stop to ask. What every change still owes, and where production is declared: [orm/migrations.md](docs/agents/orm/migrations.md#whose-data-is-owed-compatibility)

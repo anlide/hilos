@@ -146,6 +146,32 @@ last line of defence. See
 [code-style/automated-checks.md](code-style/automated-checks.md) for what is
 checked today and how to add a rule to the guard.
 
+## A Sentence Is Checked Against Its Code
+
+This holds for every sentence a change adds or edits under `docs/agents/`, and
+equally for a PHPDoc summary, a TSDoc block and the text of a refusal. It holds
+for a sentence a task or a plan handed over word for word: a plan is written
+before the code and proves nothing about it.
+
+Before the commit, open the code that decides each sentence and compare:
+
+1. **A word that covers everything** — *every*, *only*, *the one*, *never*, a
+   number, a list of callers, fields or cases. Search the tree for what it
+   covers. When something is missing, or another file can extend the list, write
+   the criterion instead of the list.
+2. **A condition** — *when the variant is available*, *for both ladders*. Read
+   the branch and write its condition, not a wider one. Check a sentence carried
+   over from a neighboring module, or restating another document, as if it were
+   new: there it was true of something else.
+3. **The present tense.** It says the code does this today. Behavior another
+   leaf will land carries the marker of the next section — in an anti-pattern,
+   an example and a table row too. A plan that named no leaf for it left a gap:
+   name the gap in the hand-over instead of dropping the marker.
+
+The change that makes an old sentence false corrects it in the same commit.
+After removing a test, renaming a symbol or changing a count, search `docs/` and
+the comments for the old name or the old number.
+
 ## A Rule Written Ahead Of Its Code
 
 A rule may be written before the code that implements it — the specification
@@ -178,10 +204,13 @@ the earlier wording named no owner, and the marker in
    are full of history ("The Lock Does Not Travel With The Name (HIL-771)"),
    and a delegating reference without the marker form ("its shape and
    mechanics are HIL-736's") is a pointer, not a promise.
-4. **Landed all of what the sentence describes — drop the marker, keep the
-   text. Landed part of it — re-aim the marker, do not drop it:** split the
-   sentence so that the landed part reads as fact and the remainder keeps a
-   marker naming the leaf that will close it. Commit `95f39556` is the shape:
+4. **Correct the sentence first, then decide about its marker.** The sentence
+   was written before the code: compare it, and the sentences around it that
+   lean on it, with what landed, and rewrite what differs. Landed all of what it
+   describes — drop the marker. **Landed part of it — re-aim the marker, do not
+   drop it:** split the sentence so that the landed part reads as fact and the
+   remainder keeps a marker naming the leaf that will close it.
+   Commit `95f39556` is the shape:
    five markers cleared, two re-aimed at HIL-766 / HIL-767.
 5. **A leaf that absorbed another leaf greps for the absorbed keys too.**
    Otherwise the marker outlives the key it names and points at a leaf that

@@ -16,11 +16,11 @@ wall-clock, so they are a **deliberate, infrequent** run — never an inner loop
 | PHP backend logic (framework or a demo) | the affected side's PHPUnit — `test:framework:all` for the framework (the gate's own command: the unit suite beside the four integration pieces), or a demo's `test:phpunit` | every change |
 | Project topology, including agent registration, page routes, and routes declared by project agents (including their `AGENT_SIGNALS`) | update the project's `*TopologyRegistryTest` and run its `test:unit` | every registry change |
 | A route declared by a framework agent, including one inherited by a project worker | update `FrameworkAgentRouteMapTest` and run `test:framework:unit` | every route change |
-| FE core / SDK or a view (`@hilos/*`, TS) | `test:framework:frontend` (check + vitest + lint + format) | every change |
+| FE core / SDK or a view (`@hilos/*`, TS), the shared e2e toolbox and test support under `framework/frontend/` | `test:framework:frontend` (check + vitest + lint + format); run only a part of it while editing and the format check is still owed before the commit — see [A narrow frontend run still owes the format check](#a-narrow-frontend-run-still-owes-the-format-check) | every change |
 | An Angular view's template | `test:framework:frontend` — plain `tsc` does not read templates, so the `@hilos/angular` check runs a second pass, `ngc --noEmit` over the `tsconfig.build.json` the ng-packagr build uses; a template error — and an Angular extended template diagnostic (`NG8xxx`), which `tsconfig.build.json` raises to an error — is red here, not only in `test:framework:frontend:build` | every Angular template change |
 | Wire / signal / subscription **contract** (backend + FE together) | the above **plus** one affected demo's `test:e2e-full` — the cross-boundary path only e2e exercises | when the contract moves |
 | Cluster behavior — consensus, membership, placement, the peer link and its TLS, what a write on one node does on another (`framework/backend/Cluster/`, the cluster seams of `DaemonManager` and `WorkerServer`, the harness in `framework/docker/cluster/`) | the scenarios that cover it, on the stand that carries them, pointed: `composer -d demo/<demo> run test:cluster:scenarios -- <numbers>` — a fresh stand every time; that stand's whole matrix before the merge. Which stand carries which scenario: section [The cluster stands — six demos, six shapes](cluster-stands.md#the-cluster-stands--six-demos-six-shapes) | when cluster code moves |
-| An e2e spec or a selector | that demo's full cycle, pointed: `composer run test:e2e-full -- <spec file>` or `-- --grep "<title>"` — the same clean stand as the full run, so a repeat is a fresh verdict | while editing the spec |
+| An e2e spec or a selector | that demo's full cycle, pointed: `composer run test:e2e-full -- <spec file>` or `-- --grep "<title>"` — the same clean stand as the full run, so a repeat is a fresh verdict; the cycle neither lints the e2e package nor checks its format, so `composer run test:check` from `demo/<demo>` is owed before the commit | while editing the spec |
 | Cross-connection behavior — subscription, viewport, pending/Apply, presence | the **two-window** e2e across the affected demos (and a full pass) | rarely — see below |
 | Accessibility — ARIA roles/names, keyboard, focus, screen-reader semantics | the **a11y** e2e (`a11y.spec.ts`) across the affected demos (and a full pass) | rarely — see below |
 
@@ -68,6 +68,35 @@ require re-running them. The normative AA requirements those specs guard are in
 
 A data-mutating e2e is **re-run through the full cycle, pointed or not** — the cycle
 resets for you; see [Re-running tests and state between runs](#re-running-tests-and-state-between-runs).
+
+### A narrow frontend run still owes the format check
+
+Named vitest files, `tsc` and ESLint are green on a file Prettier refuses, and that
+refusal alone turns the `fe-checks` or the `<demo>-check` step of the full run red.
+Prettier judges one package at a time: run it in **every package you touched**, after
+the last edit and before the commit.
+
+| Touched | Run |
+|---|---|
+| anything under `framework/frontend/`, its `e2e`, `scripts` and `test-support` included | `composer run test:framework:frontend:format-check` from the repository root |
+| `demo/<demo>/frontend` or `demo/<demo>/tests/e2e` — two packages, one command | `composer run test:check` from `demo/<demo>` |
+
+A file it names is rewritten by that package's `npm run format` in the same container,
+never by hand. A `[warn]` line is a red check, not a remark about indentation, and a
+review reports it as one.
+
+Named vitest files run in the frontend container, whose working directory is
+`framework/frontend`. Count the paths from there: a path from the repository root
+matches no test.
+
+```bash
+docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli \
+  npx vitest run vue/src/HilosLanguageWindow.test.ts core/test/language
+```
+
+The style guards are a vitest project of their own — `npx vitest run --project codestyle`
+in the same container. They judge what Prettier does not read, the language of a comment
+among them, so run them too after adding a file or a comment.
 
 ### What no run proves
 

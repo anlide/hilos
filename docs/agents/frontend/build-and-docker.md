@@ -292,10 +292,19 @@ is never proof of its contents.
 
 Core's generated compiler receipts and source maps, including their source and
 output hashes, prove compiler provenance. The checked-in
-`core/bin/core-initial-sources.json` is a separate manual path-approval inventory.
-Review each new eager core source path and add it to the inventory manually; a
-build never expands that list. Editing an already approved file needs no inventory
-update: review catches code added within that file, while compiler evidence is
+`core/bin/core-initial-sources.json` is a separate manual path-approval inventory,
+and a build never expands that list.
+
+**A new file under `core/src` that `core/src/base/index.ts` reaches through static
+imports goes into that inventory in the same commit**, after a review of whether it
+belongs in the first load at all. Nothing in the quick loop reminds you: the type
+check, vitest, ESLint and the format check stay green without the entry, and only
+the packaging checks refuse it, with `unapproved core source path`. So after adding
+such a file run `composer run test:framework:frontend:build` and then
+`composer run test:framework:frontend:dist` (step `fe-dist` of the full run).
+
+Editing an already approved file needs no inventory update:
+review catches code added within that file, while compiler evidence is
 refreshed for rebuilt output. This accepts that in-file additions rely on review,
 and static imports from `admin/**` remain refused. Keep both records: compiler
 hashes prove provenance and freshness, not permission for a new path.

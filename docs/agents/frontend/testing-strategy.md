@@ -276,6 +276,11 @@ below when reviewing existing coverage too.
 
 ### What assertions prove — seven rules
 
+Before the seven rules, ask of every assertion whether it would fail if the
+behavior were missing: the four shapes that stay green are in
+[A green test is not yet a proof](../testing/writing-tests.md#a-green-test-is-not-yet-a-proof).
+The rules below say what to assert.
+
 1. **Function, not decoration.** Do not assert styling classes (`h4`, `bg-*`,
    `text-*`, `bi-*`, `.card`), computed colors or styling properties through
    `toHaveCSS`. Browser geometry that proves an element fits or does not

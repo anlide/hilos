@@ -1,6 +1,6 @@
 ---
 name: hilos-frontend-editing
-description: Implement or change a frontend edit form, a modal for a mutation with a parameter, or a delete button and its confirmation modal. Use when adding, porting, or reviewing edit/rename/update forms, known-place creation observed through a live carrier row, new-entity creation, or run-with-an-option dialogs in Vue/React/Angular, deciding inline vs modal, or wiring the draft, merge, and save lifecycle. Use it too when adding or reviewing a delete or remove button — where it stands and the confirmation modal it opens.
+description: Implement or change a frontend edit form, a modal for a mutation with a parameter, or a delete button and its confirmation modal. Use when adding, porting, or reviewing edit/rename/update forms, known-place creation observed through a live carrier row, new-entity creation, or run-with-an-option dialogs in Vue/React/Angular, deciding inline vs modal, or wiring the draft, merge, and save lifecycle. Use it too when a window, dialog or menu sends an action and may be closed or reopened before the reply, or when adding or reviewing a delete or remove button — where it stands and the confirmation modal it opens.
 ---
 
 # Hilos Frontend Data Editing
@@ -19,9 +19,9 @@ its own (section E).
 - What an edit does to a live table — a value applies at once, only a move or a
   removal waits behind Apply, plus own-change correlation:
   `docs/agents/frontend/table-subscription.md`
-- Mutations and modals, deletion included — where the delete button stands and
-  the confirmation modal it opens (rule catalog, section E):
-  `docs/agents/frontend/rules-and-violations.md`
+- Mutations and modals — which opening a late reply belongs to, and deletion:
+  where the delete button stands and the confirmation modal it opens (rule
+  catalog, section E): `docs/agents/frontend/rules-and-violations.md`
 - The modal edit session and three-way merge (canonical), starting with
   "Creation in a known place": `docs/agents/frontend/conflict-resolution.md`
 - The row-edit session for edits and creation in a known place, and the window
@@ -110,6 +110,10 @@ its own (section E).
   empty values, prefills and concurrent creation.
 - Save commits only on the backend echo — never optimistic, never the tables'
   Apply path.
+- A reply belongs to the opening that sent it: a late success or refusal of an
+  earlier opening closes nothing, navigates nowhere and leaves no plate or busy
+  mark in the current one, while the refusal still reaches the person as a toast
+  (`docs/agents/frontend/rules-and-violations.md`, section E).
 - Save and Enter share the verdict. An unchanged valid creation in an empty
   known place may save; an equal already saved value may not. Conflicts, required
   inputs, permissions, domain restrictions and a save in flight still gate it

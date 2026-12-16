@@ -259,6 +259,22 @@ Topic documents are referenced by filename; several are still being authored.
   blocks saving, Enter sends nothing either: an untouched edit closes without
   a round trip to the backend, and a write with nothing to save is never the
   way a dialog gets closed.
+- **A reply belongs to the opening that sent it.** The modal's lock does not keep
+  a window open until its reply: a sign-in, another tab, maintenance or an
+  unmounted component closes it while the action is still in flight, and the
+  person may open it again before the answer. So a window or a menu that sends an
+  action remembers which opening sent it, and a reply of an earlier opening —
+  success and refusal alike — does not close the current one, does not navigate,
+  and leaves no error plate and no busy mark in it. Ask whether the opening is
+  still current when the reply is **shown**, not only when it arrives. The refusal
+  itself is not swallowed: it still reaches the person who acted as a toast
+  ([toasts.md](toasts.md)), and turning it into an empty success is a
+  **violation**. The row-edit session already holds this for an edit
+  ([conflict-resolution.md](conflict-resolution.md)); for any other window the
+  worked example is `chooseInLanguageWindow()` in
+  `framework/frontend/core/src/language/languageWindow.ts`. Prove it with two
+  late replies, a success and a refusal, each delivered after the window was
+  closed and opened again.
 - **A modal that edits nothing closes with one Close button.** A legend, a
   refusal reason, the output of a command — a surface that only shows something
   carries a single secondary `Close` in the footer, going through

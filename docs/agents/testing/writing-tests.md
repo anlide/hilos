@@ -30,10 +30,8 @@ a time-based test may wait on.
   text can stay untouched:** the test exists for the code, not the other way round.
   A closed vulnerability is the one defect that gets no reproducing test — see
   [A protection is tested without attacking it](#a-protection-is-tested-without-attacking-it).
-- A green new test is not yet a useful one. Ask whether its assertion could still hold
-  with the fix removed; if it could, it pins nothing. While developing, the cheapest way
-  to find out is to break one line of the fix and watch the test go red. That is a
-  debugging trick, not a gate — the verdict on a change still comes from one full run.
+- A green new test is not yet a useful one: name the line whose removal turns it red —
+  see [A green test is not yet a proof](#a-green-test-is-not-yet-a-proof).
 - **A second process inside a unit test is the last step of that ladder.** The
   ladder is [A cross-process defect is an e2e defect first](selective.md#a-cross-process-defect-is-an-e2e-defect-first): e2e first, the
   stand gateway when the missing participant is an external service, a second
@@ -112,6 +110,42 @@ a time-based test may wait on.
   of duration, and shortening a stand's production timer through env or a
   compose overlay require the owner's approval in the leaf's contract
   ([approval gate](../../../agents.md#contract-approval-gate-hard-stop)).
+
+## A green test is not yet a proof
+
+This section holds for every new or changed test — PHP unit and integration,
+TypeScript unit and component, e2e.
+
+**For every branch, guard and fallback the change adds, name the test that turns
+red when that line is removed.** If there is none, the branch is not covered,
+whatever the color of the suite. The cheapest way to find out is to break the
+line while developing, watch the test go red and put the line back. Breaking it
+is a working step, not a gate — the verdict on a change still comes from one full
+run; answering the question is not optional.
+
+A test that stays green on a broken line usually has one of four shapes:
+
+1. **The input gives the same answer without the branch.** "The country goes only
+   to the tab that connected" proves nothing when the other tab has no country:
+   the answer is null with the guard and without it. Choose an input on which the
+   broken code answers differently — two tabs with two countries, a list whose
+   first entry is unavailable and second is not, repeated values for the code
+   that removes repeats, an expected value that is not also the default.
+2. **An absence with no proof that the place was looked at.** "Nothing was sent"
+   is green when the pass never ran; "the row is gone" is green on a table page
+   that never held it. Assert the presence first in the same place — the same
+   search, page or queue — or assert that the pass ran.
+3. **A comparison looser than the claim.** A substring accepts `today, 11:30:05`
+   for `today, 11:30`; a partial match accepts a message delivered twice. Compare
+   the whole value, and the count where a repeat is a defect.
+4. **A result another cause also produces.** A choice kept "without a reload" is
+   there after a reload too. Assert the cause beside the result: `markDocument`
+   and `expectDocumentUnchanged` in `framework/frontend/e2e/page.ts`.
+
+A test's name and docblock promise no more than its assertions prove: a test
+named "without creating it" asserts that the directory is absent.
+
+When the line is a protection, its input follows the next section.
 
 ## A protection is tested without attacking it
 

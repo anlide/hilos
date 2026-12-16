@@ -27,6 +27,7 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 | `docs/agents/code-style/static-factories.md` | adding or changing `fromArray`, `fromRow`, `create`, or another named constructor |
 | `docs/agents/code-style/internal-backend-api.md` | changing backend contracts, DB actions, table actions, DTO/value-object boundaries, or typed collections |
 | `docs/agents/code-style/magic-values.md` | writing or reviewing a bare number or string in production PHP or PHP tests — tests follow only the Tests section |
+| `docs/agents/testing/writing-tests.md#a-green-test-is-not-yet-a-proof` | writing, changing or reviewing any PHP test — what makes a green test prove nothing |
 | `docs/agents/testing/writing-tests.md#a-protection-is-tested-without-attacking-it` | writing or reviewing a PHP test whose subject is a protection — a refusal, a validation, an escaping, a limit — or a test for a change that closes a vulnerability |
 | `docs/agents/code-style/page-action-handlers.md` | editing `Page::onAction()`, action DTO routing, or action acks/errors |
 | `docs/agents/code-style/signal-handlers.md` | editing a named signal handler such as `onSignalAgent()` or `onSignalCron()` |
@@ -59,9 +60,17 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
   on the call forms it resolves in production and script roots, and the audit
   answers for the rest. A suite root (`framework/tests`, `demo/*/tests`) owes no
   `@throws` by decision (`phpdoc.md`).
+- A docblock says what the code does today, whoever worded it: search the tree
+  before writing *every*, *only*, a count or a list of callers, and read the
+  branch before writing its condition (`docs/agents/rule-authoring.md`, "A
+  Sentence Is Checked Against Its Code").
 - In production PHP, two quantities that merely happen to be equal get two
   constants, and a repeated number is cured by a name carrying the unit, never
   the digits (`magic-values.md`).
+- For every branch, guard and fallback the change adds, name the test that turns
+  red when that line is removed, and give it an input on which the broken code
+  answers differently (`docs/agents/testing/writing-tests.md`, "A green test is
+  not yet a proof").
 - PHP tests follow only FOREIGN VOCABULARY: use the existing owner for supporting
   values and keep the subject literal; see `magic-values.md`, "Tests".
 - Never write a test whose input is composed to get past a protection, not
