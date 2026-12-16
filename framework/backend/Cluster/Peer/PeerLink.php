@@ -38,6 +38,8 @@ use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
@@ -95,6 +97,7 @@ use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\Transport\SocketWriteRetention;
+use Hilos\Socket\Transport\TlsSocketTransport;
 use Hilos\Utils\Logger;
 use Random\RandomException;
 use SplMinHeap;
@@ -106,8 +109,8 @@ use WeakReference;
  * One framed connection to a remote cluster node, either dialed or accepted.
  *
  * The dialing side opens the connection and sends {@see PeerHelloDTO} first; the
- * accepting side answers with {@see PeerWelcomeDTO}, which carries its verdict, decided on the hello, on
- * whether the link becomes the working one; the dialing side checks it against its own state
+ * accepting side answers with {@see PeerWelcomeDTO}. A kept resume still needs a confirmation and
+ * decision on this link. The dialing side checks the offer against its own state
  * ({@see PeerServer::candidateGivesWay()}). Only a working link may exchange membership frames
  * ({@see PeerTopicSnapshotDTO}, {@see PeerTopicChangeDTO}). This link only parses and
  * frames; the registry updates and the fan-out to other peers are owned by the
@@ -154,10 +157,20 @@ final class PeerLink extends AbstractClient
     /** @var int Highest term the remote node named in this link's handshake */
     private int $remoteKnownTerm = 0;
 
+    private bool $helloPending = false;
+    private bool $helloStarted = false;
+
+    /** First incoming hello awaiting the transport read's terminal check. */
+    private ?PeerHelloDTO $helloToAccept = null;
+    /** Exact generation for which the resume hello supplied an input observation. */
+    private ?PeerNodeSession $heardHelloFor = null;
+
     /** The claim actually sent in hello, including on a previously unknown seed dial. */
     private ?PeerHandshakeSession $claimedSession = null;
     /** Handshake agreement awaiting activation. */
     private ?PeerSessionPlan $sessionPlan = null;
+    /** Acceptor's old writer while the positive resume decision is in flight. */
+    private ?self $resumeFallback = null;
     /** Session for this reader, including while a newer link owns the writer. */
     private ?PeerNodeSession $nodeSession = null;
     private ?PeerSessionBinding $sessionBinding = null;
@@ -276,7 +289,8 @@ final class PeerLink extends AbstractClient
     /** @var SplQueue<string> Read portions parked behind a reader or parser budget */
     private SplQueue $inputChunks;
     private int $queuedInputBytes = 0;
-    private ?string $deferredHostedSnapshot = null;
+    /** Complete line parked at the session's read gate. */
+    private ?string $deferredInputLine = null;
 
     /** Shared by eager handoffs, staged lines and skips until the next writer portion. */
     private int $writeSteps = self::SESSION_FRAMES_PER_WRITE;
@@ -434,33 +448,19 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Queues the opening hello frame; called by the server after a dial connects.
+     * Requests the opening hello after the dialed link is registered.
+     * Queues it immediately when TLS is ready and the session claim can proceed.
      *
      * @throws RandomException When sending the opening frame encounters an entropy refusal
      */
     public function startHandshake(): void
     {
-        try {
-            $this->claimedSession = $this->server->sessionClaimFor($this->server->dialedNodeId($this));
-        } catch (PeerTransportException $failure) {
-            Logger::warning("Peer hello refused: {$failure->getMessage()}");
-            $this->dropForEndedSession();
+        if (!$this->dialer || $this->helloStarted || $this->shouldClose) {
             return;
         }
-        $entry = $this->server->localHandshakeEntry();
-        $this->sendFrame(new PeerHelloDTO(
-            protocolVersion: PeerProtocol::VERSION,
-            nodeId: $entry->nodeId,
-            name: $entry->name,
-            role: $entry->role,
-            capabilities: $entry->capabilities,
-            markers: $this->server->localMarkers()->values,
-            start: $this->server->localStart(),
-            limits: $this->handshakeLimits,
-            address: $entry->address,
-            knownTerm: $this->server->localKnownTerm(),
-            session: $this->claimedSession,
-        ));
+
+        $this->helloPending = true;
+        $this->queueHelloWhenReady();
     }
 
     /** @return ?PeerSessionPlan Session agreement held by this candidate */
@@ -925,10 +925,13 @@ final class PeerLink extends AbstractClient
 
     /**
      * Move staged bytes only as transport room opens; count only actual native removal.
+     * A pending hello can advance TLS even when there are no staged bytes.
      *
      * @throws InvalidArgumentException Never: freeze byte counts are nonnegative
      * @throws SocketException When transport writing fails
+     * @throws SocketTlsHandshakeException When TLS refuses the handshake
      * @throws HilosException When a transport callback cannot complete
+     * @throws ClusterException With the original RandomException when peer writing cannot obtain entropy
      */
     public function write(): void
     {
@@ -937,7 +940,14 @@ final class PeerLink extends AbstractClient
         }
         $this->writing = true;
         try {
+            if ($this->helloPending && $this->transport->needsHandshake()) {
+                // While TLS is pending, the base read only advances the handshake.
+                parent::read();
+            }
+            $this->queueHelloWhenReady();
             $this->writePortion();
+        } catch (RandomException $failure) {
+            throw new ClusterException('Could not obtain entropy while writing to the peer link', previous: $failure);
         } finally {
             $this->writing = false;
             $this->writeSteps = self::SESSION_FRAMES_PER_WRITE;
@@ -949,6 +959,7 @@ final class PeerLink extends AbstractClient
      * @throws InvalidArgumentException Never: freeze byte counts are nonnegative
      * @throws SocketException When transport writing fails
      * @throws HilosException When a transport callback cannot complete
+     * @throws RandomException When resuming an outbound publication cannot obtain entropy
      */
     private function writePortion(): void
     {
@@ -1086,6 +1097,8 @@ final class PeerLink extends AbstractClient
     {
         if (!$this->shouldClose) {
             parent::markShouldClose();
+            $this->resumeFallback = null;
+            $this->releaseHelloObservation();
             $this->retireNodeReportRead();
             $this->server->onLinkMarkedClosing($this);
         }
@@ -1162,6 +1175,7 @@ final class PeerLink extends AbstractClient
         $this->armLiveness(activating: true);
         $this->remoteIdentity = $remote;
         $this->candidateIdentity = null;
+        $this->releaseHelloObservation();
     }
 
     /**
@@ -1181,8 +1195,9 @@ final class PeerLink extends AbstractClient
             return;
         }
         $this->replaced = true;
+        $this->releaseHelloObservation();
         $this->retireNodeReportRead();
-        $this->discardHostedSnapshot();
+        $this->discardDeferredInput();
         $this->stopReading();
         $this->discardOutbound();
         if ($close) {
@@ -1245,6 +1260,21 @@ final class PeerLink extends AbstractClient
         return $this->dialer && !$this->welcomed && !$this->shouldClose;
     }
 
+    /** @return bool Whether a queued hello still awaits its welcome */
+    public function hasHelloInFlight(): bool
+    {
+        return $this->helloStarted && $this->awaitsWelcome();
+    }
+
+    /** @param string $nodeId Peer whose dial outcome may release this link's pending hello */
+    public function wakePendingHelloTo(string $nodeId): void
+    {
+        if ($this->helloPending && !$this->shouldClose && !$this->transport->needsHandshake()
+            && $this->server->dialedNodeId($this) === $nodeId) {
+            $this->markReady();
+        }
+    }
+
     /**
      * Reports whether the peer closed this dialed link after TLS came up but before it welcomed us.
      *
@@ -1272,10 +1302,13 @@ final class PeerLink extends AbstractClient
         return $this->lastHeardAt;
     }
 
-    /** @return float Monotonic seconds this transport falls silent at unless its peer is heard before then */
-    public function silenceDeadline(): float
+    /**
+     * @param ?float $heardAt Original input time for a deferred hello, or null to use the latest input
+     * @return float Monotonic seconds this transport falls silent at for that input
+     */
+    public function silenceDeadline(?float $heardAt = null): float
     {
-        return $this->lastHeardAt + $this->linkTimeoutSec;
+        return ($heardAt ?? $this->lastHeardAt) + $this->linkTimeoutSec;
     }
 
     /**
@@ -1293,6 +1326,8 @@ final class PeerLink extends AbstractClient
         $this->candidateIdentity = null;
         $this->remoteIdentity = null;
         $this->droppedHere = true;
+        $this->resumeFallback = null;
+        $this->releaseHelloObservation();
         $this->retireNodeReportRead();
         $this->stopReading();
         $this->closeOnceWritten();
@@ -1300,11 +1335,24 @@ final class PeerLink extends AbstractClient
     }
 
     /**
+     * @internal Continue this candidate on its normal read ticket after the exact fallback becomes unusable.
+     * @param self $closed Former writer marked for closing
+     */
+    public function wakeResumeAfter(self $closed): void
+    {
+        if ($this->resumeFallback === $closed) {
+            $this->markReady();
+        }
+    }
+
+    /**
      * A retired generation cannot accept more input while its sockets await their close portion.
+     * A completed TLS read can queue the opening hello.
      *
      * @throws SocketException When the transport refuses input
+     * @throws SocketTlsHandshakeException When TLS refuses the handshake
      * @throws HilosException When a protocol handler refuses a frame
-     * @throws RandomException When activation cannot obtain entropy
+     * @throws RandomException When activation or hello admission cannot obtain entropy
      */
     public function read(): void
     {
@@ -1315,7 +1363,17 @@ final class PeerLink extends AbstractClient
             $this->completeWaitingActivation();
         }
         if (!$this->isFreezeReadHeld() && !$this->isHostedSnapshotReadHeld()) {
+            $helloWasPending = $this->helloToAccept !== null;
             parent::read();
+            $this->acceptReadHello($helloWasPending);
+            if ($this->resumeFallback?->shouldClose() && !$this->shouldClose && !$this->transport->isEndOfStream()) {
+                try {
+                    $this->completeOfferedResume();
+                } catch (PeerTransportException $failure) {
+                    $this->dropBadPeerFrame($failure);
+                }
+            }
+            $this->queueHelloWhenReady();
         }
     }
 
@@ -1346,9 +1404,9 @@ final class PeerLink extends AbstractClient
     }
 
     /** Drops input belonging to a reader that will no longer take positions on this session. */
-    private function discardHostedSnapshot(): void
+    private function discardDeferredInput(): void
     {
-        $this->deferredHostedSnapshot = null;
+        $this->deferredInputLine = null;
         $this->nodeSession?->placementTopic(PeerTopicName::HostedAgents)?->forgetSnapshotReader($this);
     }
 
@@ -1368,7 +1426,7 @@ final class PeerLink extends AbstractClient
     /** @return bool Whether the cursor or a later parked portion still holds input */
     protected function hasBufferedInput(): bool
     {
-        return $this->deferredHostedSnapshot !== null || $this->freezeLine !== null
+        return $this->deferredInputLine !== null || $this->freezeLine !== null
             || $this->queuedInputBytes !== 0 || $this->inputCursor->consumed < strlen($this->readBuffer);
     }
 
@@ -1387,6 +1445,10 @@ final class PeerLink extends AbstractClient
      */
     protected function processReadBuffer(): void
     {
+        if ($this->helloToAccept !== null) {
+            return;
+        }
+
         $bytesLeft = $this->readBufferSize;
         $chunksLeft = self::MAX_MESSAGES_PER_READ;
         $processed = 0;
@@ -1401,11 +1463,11 @@ final class PeerLink extends AbstractClient
                 break;
             }
 
-            $complete = $this->deferredHostedSnapshot !== null || $this->freezeLine !== null
+            $complete = $this->deferredInputLine !== null || $this->freezeLine !== null
                 || $this->hasCompleteJsonMessage(
                     $this->readBuffer, $this->inputCursor, $this->queuedInputBytes + $this->inputPrefixBytes,
                 );
-            if ($this->deferredHostedSnapshot === null && $this->nodeReportReadEpoch === null
+            if ($this->deferredInputLine === null && $this->nodeReportReadEpoch === null
                 && $this->inputCursor->markedType() === PeerProtectedModeNodeReportDTO::MESSAGE_TYPE
                 && $this->server->freezeTransportBudget() !== null) {
                 $this->nodeReportReadEpoch = $this->server->protectedModeReportEpoch();
@@ -1434,12 +1496,23 @@ final class PeerLink extends AbstractClient
                 $this->continueReadBuffer();
                 break;
             }
-            if ($this->deferredHostedSnapshot !== null) {
-                $message = $this->deferredHostedSnapshot;
-                $this->deferredHostedSnapshot = null;
+            if ($this->deferredInputLine !== null) {
+                $message = $this->deferredInputLine;
+                $this->deferredInputLine = null;
             } else {
                 if ($this->inputCursor->markedType() === PeerProtectedModeNodeReportDTO::MESSAGE_TYPE
                     && (($budget = $this->server->freezeTransportBudget()) !== null || $this->nodeReportReadEpoch !== null)) {
+                    if ($this->resumeFallback !== null) {
+                        try {
+                            $this->completeOfferedResume();
+                        } catch (PeerTransportException $failure) {
+                            $this->dropBadPeerFrame($failure);
+                            return;
+                        }
+                        if ($this->shouldClose || $this->isFreezeReadHeld()) {
+                            break;
+                        }
+                    }
                     if (!$this->advanceNodeReportRead($budget ?? new RtWorkBudget())) {
                         $this->continueReadBuffer();
                         break;
@@ -1480,6 +1553,18 @@ final class PeerLink extends AbstractClient
                 }
                 $frame = PeerDTO::fromWireData($data, $message, deferConnectionsIndex: true);
                 $after = PeerSessionWire::afterOf($frame, $data);
+                if ($this->resumeFallback !== null && !$frame instanceof PeerHandshakeDTO
+                    && !$frame instanceof PeerResumeConfirmDTO && !$frame instanceof PeerResumeDecisionDTO) {
+                    // This peer can only send session traffic here after taking the positive decision.
+                    $this->completeOfferedResume();
+                    if ($this->shouldClose) {
+                        break;
+                    }
+                    if ($this->isFreezeReadHeld()) {
+                        $this->deferredInputLine = $message;
+                        break;
+                    }
+                }
                 $bytes = strlen($message);
                 if ($freezePart && $this->nodeSession?->writer() !== $this) {
                     throw new PeerTransportException('Freeze frame arrived outside its active node session');
@@ -1493,7 +1578,7 @@ final class PeerLink extends AbstractClient
                 }
                 $hosted = $this->hostedCoverReader($frame, $envelope, $after);
                 if ($hosted !== null && !$hosted->hasStopCoverCapacity($bytes)) {
-                    $this->deferredHostedSnapshot = $message;
+                    $this->deferredInputLine = $message;
                     $hosted->holdSnapshotReader($this, $bytes);
                     break;
                 }
@@ -1510,6 +1595,10 @@ final class PeerLink extends AbstractClient
                 } elseif ($envelope !== null || $after !== null || $frame->frameDelivery()->orderGroups !== [] || self::topicOf($frame) !== null) {
                     $positions = $envelope === null ? null : [$envelope->sequence, $envelope->acknowledged];
                     $this->receiveControl($frame, $positions, $request, $after, $bytes);
+                } elseif (($frame instanceof PeerHelloDTO) && !$this->dialer
+                    && $this->candidateIdentity === null && $this->remoteIdentity === null) {
+                    $this->helloToAccept = $frame;
+                    break;
                 } else {
                     $this->handleFrame($frame);
                 }
@@ -1517,16 +1606,88 @@ final class PeerLink extends AbstractClient
                 if ($freezePart && $this->nodeSession?->writer() === $this) {
                     $this->server->rejectFreezeInput($this->nodeSession, $e);
                 }
-                Logger::warning("Peer link dropped: {$e->getMessage()}");
-                $this->droppedHere = true;
-                $this->markShouldClose();
+                $this->dropBadPeerFrame($e);
                 return;
             }
         }
-        if ($this->deferredHostedSnapshot !== null || $this->inputCursor->consumed === strlen($this->readBuffer)) {
+        if ($this->deferredInputLine !== null || $this->inputCursor->consumed === strlen($this->readBuffer)) {
             $this->inputCursor->compact($this->readBuffer);
         }
         $this->nodeSession?->session->flushAcknowledgement();
+    }
+
+    /**
+     * A peer may time out its dial while its hello is already readable here. Let the bounded
+     * transport read finish before that hello can replace the session's writer.
+     *
+     * @param bool $helloWasPending Whether this portion began with a parsed hello waiting for a transport probe
+     * @throws InvalidArgumentException If the received position cannot form an acknowledgment
+     * @throws RandomException When peer activation cannot obtain entropy
+     * @throws HilosException When activation or liveness scheduling fails
+     */
+    private function acceptReadHello(bool $helloWasPending): void
+    {
+        if ($this->helloToAccept === null || $this->shouldClose) {
+            return;
+        }
+        if ($this->readEnded || $this->transport->isEndOfStream()) {
+            $this->markShouldClose();
+            return;
+        }
+        if (!$helloWasPending && $this->helloToAccept->session !== null) {
+            $this->observeReadHello($this->helloToAccept);
+            if ($this->transport instanceof TlsSocketTransport) {
+                // Draining decrypted bytes reenables native READ. Give the loop a poll to see a close behind them.
+                $this->markReady();
+                return;
+            }
+        }
+
+        $hello = $this->helloToAccept;
+        $this->helloToAccept = null;
+        $awaitingResume = false;
+        try {
+            $this->onHello($hello);
+            $awaitingResume = $this->candidateIdentity !== null && $this->sessionPlan?->resume === true;
+        } catch (PeerTransportException $failure) {
+            $this->dropBadPeerFrame($failure);
+            return;
+        } finally {
+            if (!$awaitingResume) {
+                $this->releaseHelloObservation();
+            }
+        }
+        $this->nodeSession?->session->flushAcknowledgement();
+        $this->continueReadBuffer();
+    }
+
+    /** @param PeerHelloDTO $hello First hello collected in the completed read portion */
+    private function observeReadHello(PeerHelloDTO $hello): void
+    {
+        try {
+            if ($this->helloLimitsRefusal($hello) === null) {
+                $this->heardHelloFor = $this->server->observeResumeHello($this, $hello);
+            }
+        } catch (PeerTransportException) {
+            // The hello handler reports the refusal after the transport's terminal check.
+        }
+    }
+
+    /** Withdraws the exact attempt when it finishes or loses eligibility. */
+    private function releaseHelloObservation(): void
+    {
+        if ($this->heardHelloFor?->pendingHelloReadTimes !== null) {
+            unset($this->heardHelloFor->pendingHelloReadTimes[$this]);
+        }
+        $this->heardHelloFor = null;
+    }
+
+    /** @param PeerTransportException $failure Protocol failure on this link */
+    private function dropBadPeerFrame(PeerTransportException $failure): void
+    {
+        Logger::warning("Peer link dropped: {$failure->getMessage()}");
+        $this->droppedHere = true;
+        $this->markShouldClose();
     }
 
     /**
@@ -2103,6 +2264,9 @@ final class PeerLink extends AbstractClient
             $this->shouldClose = true;
             $this->server->onLinkMarkedClosing($this);
         }
+        $this->helloToAccept = null;
+        $this->resumeFallback = null;
+        $this->releaseHelloObservation();
         $this->waitingActivation = null;
         $this->nodeReportRead = null;
         $this->lineExtraction = null;
@@ -2116,7 +2280,7 @@ final class PeerLink extends AbstractClient
         if ($parked !== null) {
             $this->server->retireFreezeTransportBytes($this->readBuffer, $parked);
         }
-        $this->discardHostedSnapshot();
+        $this->discardDeferredInput();
         $this->readBuffer = '';
         if (!$this->inputChunks->isEmpty()) {
             $chunks = $this->inputChunks;
@@ -2626,6 +2790,8 @@ final class PeerLink extends AbstractClient
         match (true) {
             $frame instanceof PeerHelloDTO => $this->onHello($frame),
             $frame instanceof PeerWelcomeDTO => $this->onWelcome($frame),
+            $frame instanceof PeerResumeConfirmDTO => $this->onResumeConfirm($frame),
+            $frame instanceof PeerResumeDecisionDTO => $this->onResumeDecision($frame),
             $frame instanceof PeerFreezePartDTO => $this->onFreezePart($frame),
             $frame instanceof PeerRequestVoteDTO => $this->onRequestVote($frame),
             $frame instanceof PeerVoteReplyDTO => $this->onVoteReply($frame),
@@ -2651,9 +2817,51 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Accepting side: checks the certificate, markers and byte limits before registering a candidate and deciding whether it becomes the working link
-     * ({@see PeerServer::shouldKeepCandidate()}), and answers with a welcome carrying that verdict. A kept
-     * candidate is activated behind its welcome; a refused one is closed once the welcome is written.
+     * Captures the live session claim when a TLS-ready dial can send hello.
+     *
+     * @throws RandomException When hello admission cannot obtain entropy
+     */
+    private function queueHelloWhenReady(): void
+    {
+        if (!$this->helloPending || $this->shouldClose || $this->socket === null || $this->sessionEnded()
+            || $this->transport->needsHandshake() || $this->transport->isEndOfStream()) {
+            return;
+        }
+
+        $nodeId = $this->server->dialedNodeId($this);
+        if ($nodeId !== null && $this->server->shouldWaitToClaimSession($this, $nodeId)) {
+            return;
+        }
+
+        $this->helloPending = false;
+        $this->helloStarted = true;
+        try {
+            $this->claimedSession = $this->server->sessionClaimFor($nodeId);
+        } catch (PeerTransportException $failure) {
+            Logger::warning("Peer hello refused: {$failure->getMessage()}");
+            $this->dropForEndedSession();
+            return;
+        }
+        $entry = $this->server->localHandshakeEntry();
+        $this->sendFrame(new PeerHelloDTO(
+            protocolVersion: PeerProtocol::VERSION,
+            nodeId: $entry->nodeId,
+            name: $entry->name,
+            role: $entry->role,
+            capabilities: $entry->capabilities,
+            markers: $this->server->localMarkers()->values,
+            start: $this->server->localStart(),
+            limits: $this->handshakeLimits,
+            address: $entry->address,
+            knownTerm: $this->server->localKnownTerm(),
+            session: $this->claimedSession,
+        ));
+    }
+
+    /**
+     * Accepting side: checks the certificate, markers and byte limits before registering a candidate.
+     * A kept fresh candidate activates behind its welcome. A kept resume waits for the dialer's confirmation.
+     * A refused candidate closes once the welcome is written.
      *
      * @param PeerHelloDTO $hello Incoming hello frame
      * @throws PeerTransportException When a hello is unexpected, the certificate names a different node,
@@ -2663,13 +2871,7 @@ final class PeerLink extends AbstractClient
      */
     private function onHello(PeerHelloDTO $hello): void
     {
-        if ($this->dialer || $this->candidateIdentity !== null || $this->remoteIdentity !== null) {
-            throw new PeerTransportException('Unexpected peer hello');
-        }
-
-        $this->requireCertifiedAs($hello->nodeId);
-        $this->requireSameMarkers($hello);
-        $refusal = $this->limitsRefusal($hello);
+        $refusal = $this->helloLimitsRefusal($hello);
         if ($refusal !== null) {
             Logger::warning("Peer link refused: {$refusal}");
             $this->sendRejectedWelcome($hello);
@@ -2677,6 +2879,7 @@ final class PeerLink extends AbstractClient
         }
 
         $remote = NodeIdentity::of($hello->nodeId, $hello->name, $hello->role, $hello->capabilities, $hello->address);
+        $this->remoteStart = $hello->start;
         try {
             $this->server->registerCandidate($this, $remote);
         } catch (PeerTransportException) {
@@ -2685,20 +2888,34 @@ final class PeerLink extends AbstractClient
             return;
         }
         $this->candidateIdentity = $remote;
-        $this->remoteStart = $hello->start;
         $this->remoteKnownTerm = $hello->knownTerm;
         $this->sessionPlan = $this->server->planAcceptedSession($hello->nodeId, $hello->start, $hello->session);
         $offer = $this->sessionPlan->resume
             ? $this->server->sessionClaimFor($hello->nodeId)
             : new PeerHandshakeSession($this->sessionPlan->id, 0);
         $keepNew = $this->server->shouldKeepCandidate($this, $remote->nodeId);
-        // The welcome must precede application frames queued by activation on this socket.
         $this->sendWelcome($offer, $keepNew);
-        if ($keepNew) {
-            $this->server->activateCandidate($this, $remote);
-        } else {
+        if (!$keepNew) {
             $this->discardAsDuplicate();
+        } elseif (!$this->sessionPlan->resume) {
+            $this->server->activateCandidate($this, $remote);
         }
+    }
+
+    /**
+     * @param PeerHelloDTO $hello Incoming hello frame
+     * @return ?string Directional limits refusal, or null when the hello passes the link checks
+     * @throws PeerTransportException When the hello is unexpected or its certificate or markers differ
+     */
+    private function helloLimitsRefusal(PeerHelloDTO $hello): ?string
+    {
+        if ($this->dialer || $this->candidateIdentity !== null || $this->remoteIdentity !== null) {
+            throw new PeerTransportException('Unexpected peer hello');
+        }
+
+        $this->requireCertifiedAs($hello->nodeId);
+        $this->requireSameMarkers($hello);
+        return $this->limitsRefusal($hello);
     }
 
     /**
@@ -2739,9 +2956,8 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Dialing side: certifies the welcome and checks the byte limits before naming the seed and following the acceptor's verdict. A
-     * refusal closes the link. A kept link is activated unless the rule does not hold on this node's own state
-     * ({@see PeerServer::candidateGivesWay()}): it then gives way ({@see self::giveWay()}).
+     * Dialing side: certifies the welcome and checks the byte limits before naming the seed.
+     * A kept candidate that passes the local tie-break activates on a fresh offer or confirms a resume offer.
      *
      * @param PeerWelcomeDTO $welcome Incoming welcome frame
      * @throws PeerTransportException When a welcome is unexpected, the certificate names a different node,
@@ -2778,7 +2994,83 @@ final class PeerLink extends AbstractClient
         }
         $this->server->registerCandidate($this, $remote);
         $this->candidateIdentity = $remote;
+        if ($this->sessionPlan->resume) {
+            if ($this->server->shouldKeepCandidate($this, $remote->nodeId)) {
+                $this->sendFrame(new PeerResumeConfirmDTO($this->sessionPlan->id));
+            } else {
+                $this->discardAsDuplicate();
+            }
+            return;
+        }
         $this->server->activateCandidate($this, $remote);
+    }
+
+    /**
+     * @param PeerResumeConfirmDTO $confirm Dialer's acceptance of this link's offer
+     * @throws PeerTransportException When the confirmation does not belong to the awaited resume
+     * @throws HilosException When activation or liveness scheduling fails
+     * @throws RandomException When decision admission or activation cannot obtain entropy
+     */
+    private function onResumeConfirm(PeerResumeConfirmDTO $confirm): void
+    {
+        if ($this->remoteIdentity !== null || ($this->resumeFallback !== null && $this->sessionPlan?->id === $confirm->sessionId)) {
+            return;
+        }
+        $remote = $this->candidateIdentity;
+        if ($this->dialer || $remote === null || $this->resumeFallback !== null
+            || !$this->sessionPlan?->resume || $this->sessionPlan->id !== $confirm->sessionId) {
+            throw new PeerTransportException('Unexpected peer resume confirmation');
+        }
+
+        $accepted = $this->server->shouldKeepCandidate($this, $remote->nodeId);
+        if ($accepted) {
+            $this->armLiveness(activating: true);
+        }
+        $this->sendFrame(new PeerResumeDecisionDTO($confirm->sessionId, $accepted));
+        if (!$accepted) {
+            $this->discardAsDuplicate();
+            return;
+        }
+        // The decision is ahead of replay and all output admitted by activation. Keep the existing
+        // writer until its close or traffic on this link establishes that it is safe to switch.
+        $this->resumeFallback = $this->server->resumeFallbackFor($remote->nodeId);
+        if ($this->resumeFallback === null) {
+            $this->server->activateCandidate($this, $remote);
+        }
+    }
+
+    /**
+     * @param PeerResumeDecisionDTO $decision Acceptor's answer to this link's confirmation
+     * @throws PeerTransportException When the decision does not belong to the awaited resume
+     * @throws HilosException When activation or liveness scheduling fails
+     * @throws RandomException When activation cannot obtain entropy
+     */
+    private function onResumeDecision(PeerResumeDecisionDTO $decision): void
+    {
+        if ($this->remoteIdentity !== null) {
+            return;
+        }
+        $remote = $this->candidateIdentity;
+        if (!$this->dialer || $remote === null || !$this->sessionPlan?->resume || $this->sessionPlan->id !== $decision->sessionId) {
+            throw new PeerTransportException('Unexpected peer resume decision');
+        }
+
+        if ($decision->accepted) {
+            $this->server->activateCandidate($this, $remote);
+        } else {
+            $this->discardAsDuplicate();
+        }
+    }
+
+    /**
+     * @throws PeerTransportException When the link lost the candidate slot before the hand-over
+     * @throws HilosException When activation or liveness scheduling fails
+     * @throws RandomException When activation cannot obtain entropy
+     */
+    private function completeOfferedResume(): void
+    {
+        $this->resumeFallback = null;
+        $this->server->activateCandidate($this, $this->candidateIdentity);
     }
 
     /**

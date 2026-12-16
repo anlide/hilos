@@ -22,11 +22,20 @@ final readonly class PeerHandshakeSession
      */
     public function __construct(public string $id, public int $receivedThrough)
     {
-        if (preg_match('/\A[0-9a-fA-F]{16}\z/', $id) !== 1) {
-            throw new PeerTransportException('Peer handshake session id must contain exactly 16 hexadecimal digits');
-        }
+        self::validateId($id);
         if ($receivedThrough < 0) {
             throw new PeerTransportException('Peer handshake session receivedThrough must be nonnegative');
+        }
+    }
+
+    /**
+     * @param string $id Wire session identifier
+     * @throws PeerTransportException When the identifier is not sixteen hexadecimal digits
+     */
+    public static function validateId(string $id): void
+    {
+        if (preg_match('/\A[0-9a-fA-F]{16}\z/', $id) !== 1) {
+            throw new PeerTransportException('Peer handshake session id must contain exactly 16 hexadecimal digits');
         }
     }
 

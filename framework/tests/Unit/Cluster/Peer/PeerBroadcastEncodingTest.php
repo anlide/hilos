@@ -1014,6 +1014,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             session: $this->peerSession->claimFor($server, $nodeId),
         ))->toJson() . "\n");
         $link->read();
+        PeerTestSession::confirmResume($link, $far);
 
         return [$link, $far];
     }

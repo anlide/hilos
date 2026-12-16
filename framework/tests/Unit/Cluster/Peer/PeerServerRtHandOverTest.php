@@ -416,16 +416,20 @@ final class PeerServerRtHandOverTest extends TestCase
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->handshake($link, $far);
+        $previousSession = $link->nodeSession();
+        $this->assertNotNull($previousSession);
         $earlier = $this->streamOfNodeB($link, $far);
         $earlier->sendSnapshot('unitRows', RtSnapshotScope::rows(['7']), 'node-b', true);
         $this->assertCount(1, $sink->doors, 'The first session read a snapshot of the collection');
         [$recover, $askAgain] = $sink->doors[0];
 
-        $link->nodeSession()->session->end(PeerSessionEndReason::NewStart);
         [$next, $farNext] = $this->makeLinkedPair($server, $local);
-        $this->handshake($next, $farNext);
+        $this->handshake($next, $farNext, PeerTestStart::RESTARTED);
+        $this->assertSame(PeerSessionEndReason::NewStart, $previousSession->session->endReason());
+        $this->assertNull($previousSession->boundLink());
         $session = $next->nodeSession();
-        $this->assertNotSame($link->nodeSession(), $session, 'The node is back in another session');
+        $this->assertNotNull($session);
+        $this->assertNotSame($previousSession, $session, 'The node is back in another session');
         $later = $this->streamOfNodeB($next, $farNext);
         // A write naming a third node is refused in this session, and its row is held.
         $later->send(new RtSyncUpdatedSignalData('unitRows', '7', ['name' => 'x']), 'node-x');
@@ -942,10 +946,11 @@ final class PeerServerRtHandOverTest extends TestCase
      *
      * @param PeerLink $link Accepting side of the pair
      * @param Socket $far Far end, standing in for the dialing node
+     * @param string $remoteStart Start token announced by the dialing node
      * @throws SocketException When the pair refuses the hello
      * @throws HilosException When the hello refuses to become a frame
      */
-    private function handshake(PeerLink $link, Socket $far): void
+    private function handshake(PeerLink $link, Socket $far, string $remoteStart = PeerTestStart::SAME): void
     {
         $hello = new PeerHelloDTO(
             PeerProtocol::VERSION,
@@ -954,7 +959,7 @@ final class PeerServerRtHandOverTest extends TestCase
             NodeRole::Master,
             [],
             PeerTestMarkers::onWire(),
-            PeerTestStart::SAME,
+            $remoteStart,
             PeerTestLimits::onWire(),
             null,
         );

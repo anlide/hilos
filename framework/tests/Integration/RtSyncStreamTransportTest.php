@@ -40,6 +40,8 @@ use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
@@ -3044,8 +3046,8 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
-     * The actual switch on hello and welcome goes on with a queued or partially emitted write on the new socket, in
-     * the same stream: the part the old socket already carried is written again as it was cut, behind the welcome,
+     * The confirmed resume goes on with a queued or partially emitted write on the new socket, in
+     * the same stream: the part the old socket already carried is written again as it was cut, behind the decision,
      * and the write continues behind it without beginning again. The receiving master and reading worker apply
      * its original data once, before the next write.
      *
@@ -3072,7 +3074,7 @@ final class RtSyncStreamTransportTest extends TestCase
         }
         $new = $this->replacementPair($a, $b, true, $oldParts, $partial
             ? [$this->answerOf($stream, 1, 0, RtSyncStreamStatus::Next)]
-            : null);
+            : []);
         $this->assertSame($stream, $new[1][0]->rtSyncStream(), 'The stream is the session\'s: the replacement opened no other');
         $old[1][0]->close();
         $old[0][0]->close();
@@ -3091,7 +3093,7 @@ final class RtSyncStreamTransportTest extends TestCase
         $this->assertSame(
             $partial ? [[1, 1, true], [2, 0, true]] : [[1, 0, false], [1, 1, true], [2, 0, true]],
             $this->rtPartsAndReceipts($history, $stream),
-            'The write goes on behind the part written again on the handshake: it does not begin again',
+            'The write goes on behind the part replayed after resume: it does not begin again',
         );
     }
 
@@ -3387,7 +3389,7 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
-     * Two replacements on hello and welcome carry a partial write on in one stream: each new link is handed the part not
+     * Two confirmed replacements carry a partial write on in one stream: each new link is handed the part not
      * answered yet again, as it was cut, and the write never begins again. Neither replacement ends its waits: the
      * answer the third link brings ends them, once, and the replaced links are collected.
      */
@@ -3993,14 +3995,13 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertSame($earlier + 1, $leaderSession->counters()->sent);
             $this->assertFalse($placement->acceptsLeaderCommand('node-a', 8));
             $position = $leaderSession->counters()->sent;
-            $new = $this->replacementPair($leader, $follower, true, [], [
+            $new = $this->replacementPair($leader, $follower, true, dialerReplay: [
                 PeerSessionEnvelope::numbered($position, $leaderSession->receivedThrough(), $claim->toJson()),
             ]);
             $this->assertTrue($old[0][0]->isReplaced());
             $this->assertSame([], $this->writtenBy($old[0][0], $old[0][1]), 'The replaced link closes with the claim unsent');
             $old[0][0]->close();
             $old[1][0]->close();
-            $this->relayReplacement($new[1], $new[0]);
             $this->assertTrue($placement->acceptsLeaderCommand('node-a', 8));
             $this->assertSame($position, $new[0][0]->nodeSession()->session->counters()->acknowledged);
 
@@ -4119,54 +4120,112 @@ final class RtSyncStreamTransportTest extends TestCase
      * @param PeerServer $a First owner
      * @param PeerServer $b Second owner
      * @param bool $replacement Whether A dials the preferred replacement
-     * @param ?list<PeerDTO|PeerSessionEnvelope> $acceptorFrames Replay in its original order, including unanswered RT parts
-     * @param ?list<PeerDTO|PeerSessionEnvelope> $dialerFrames The dialer's replay and its replies to the frames after the welcome
+     * @param list<PeerDTO|PeerSessionEnvelope> $acceptorReplay Replay in its original order, including unanswered RT parts
+     * @param list<PeerRtSyncStreamDTO> $dialerAnswers Answers to the acceptor's replay
+     * @param list<PeerSessionEnvelope> $dialerReplay Numbered frames that can switch the acceptor before its replay
      * @return array{array{PeerLink, Socket}, array{PeerLink, Socket}} Endpoints with relay sockets
      */
     private function replacementPair(
         PeerServer $a,
         PeerServer $b,
         bool $replacement,
-        ?array $acceptorFrames = null,
-        ?array $dialerFrames = null,
+        array $acceptorReplay = [],
+        array $dialerAnswers = [],
+        array $dialerReplay = [],
     ): array {
         $first = $this->replacementEndpoint($a, 'node-a', 'node-b', $replacement);
         $second = $this->replacementEndpoint($b, 'node-b', 'node-a', !$replacement);
+        $oldDialer = $replacement ? ($a->activeLinkSnapshot()['node-b'] ?? null) : null;
+        $oldAcceptor = $replacement ? ($b->activeLinkSnapshot()['node-a'] ?? null) : null;
         [$dialer, $acceptor] = $replacement ? [$first, $second] : [$second, $first];
         $dialer[0]->startHandshake();
         $hello = $this->relayReplacement($dialer, $acceptor);
         $this->assertCount(1, $hello);
         $this->assertInstanceOf(PeerHelloDTO::class, $hello[0]);
         if ($replacement) {
-            $acceptorFrames ??= [];
-            $received = $acceptor[0]->nodeSession()->session->receivedThrough();
-            if (!array_any($acceptorFrames, static fn (PeerDTO|PeerSessionEnvelope $frame): bool =>
-                $frame instanceof PeerSessionEnvelope && $frame->acknowledged === $received)) {
-                array_unshift($acceptorFrames, new PeerSessionAckDTO($received));
-            }
-            $dialerFrames ??= [];
+            $this->assertNotNull($oldDialer);
+            $this->assertNotNull($oldAcceptor);
+            $this->resumeReplacement($dialer, $acceptor, $hello[0], $oldDialer, $oldAcceptor, $acceptorReplay, $dialerAnswers, $dialerReplay);
         } else {
-            $acceptorFrames ??= $this->freshTopicFrames('node-a', $a->localStart(), 'node-b', $b->localStart());
-            $dialerFrames ??= [new PeerSessionAckDTO(4), ...$this->freshTopicFrames('node-b', $b->localStart(), 'node-a', $a->localStart())];
-        }
-        $welcome = $this->relayReplacement($acceptor, $dialer, $acceptorFrames, behindWelcome: true)[0];
-        $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
-        $this->assertTrue($welcome->keepNew);
-        if ($replacement) {
-            $received = $dialer[0]->nodeSession()->session->receivedThrough();
-            if (!array_any($dialerFrames, static fn (PeerDTO|PeerSessionEnvelope $frame): bool =>
-                $frame instanceof PeerSessionEnvelope && $frame->acknowledged === $received)) {
-                // Reading the frames after welcome can already put one RT answer in the physical buffer.
-                $ackIndex = ($dialerFrames[0] ?? null) instanceof PeerRtSyncStreamDTO ? 1 : 0;
-                array_splice($dialerFrames, $ackIndex, 0, [new PeerSessionAckDTO($received)]);
-            }
-        }
-        $this->relayReplacement($dialer, $acceptor, $dialerFrames);
-        if (!$replacement) {
+            $this->assertNull($hello[0]->session);
+            $welcome = $this->relayReplacement($acceptor, $dialer,
+                $this->freshTopicFrames('node-a', $a->localStart(), 'node-b', $b->localStart()), behindWelcome: true)[0];
+            $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
+            $this->assertTrue($welcome->keepNew);
+            $this->relayReplacement($dialer, $acceptor, [
+                new PeerSessionAckDTO(4),
+                ...$this->freshTopicFrames('node-b', $b->localStart(), 'node-a', $a->localStart()),
+            ]);
             $this->relayReplacement($acceptor, $dialer, [new PeerSessionAckDTO(4)]);
         }
 
         return [$first, $second];
+    }
+
+    /**
+     * @param array{PeerLink, Socket} $dialer Replacement dialer
+     * @param array{PeerLink, Socket} $acceptor Replacement acceptor
+     * @param PeerHelloDTO $hello Claim sent by the dialer on the new link
+     * @param PeerLink $oldDialer Previous writer on the dialing node
+     * @param PeerLink $oldAcceptor Previous writer on the accepting node
+     * @param list<PeerDTO|PeerSessionEnvelope> $acceptorReplay Ordered replay from the acceptor
+     * @param list<PeerRtSyncStreamDTO> $dialerAnswers Answers to the acceptor's replay
+     * @param list<PeerSessionEnvelope> $dialerReplay Numbered replay from the dialer
+     */
+    private function resumeReplacement(
+        array $dialer,
+        array $acceptor,
+        PeerHelloDTO $hello,
+        PeerLink $oldDialer,
+        PeerLink $oldAcceptor,
+        array $acceptorReplay,
+        array $dialerAnswers,
+        array $dialerReplay,
+    ): void {
+        $dialedSession = $oldDialer->nodeSession();
+        $acceptedSession = $oldAcceptor->nodeSession();
+        $this->assertNotNull($dialedSession);
+        $this->assertNotNull($acceptedSession);
+        $sessionId = $dialedSession->id;
+        $this->assertNotNull($hello->session);
+        $this->assertSame($sessionId, $hello->session->id);
+        $this->assertSame($dialedSession->session->receivedThrough(), $hello->session->receivedThrough);
+        $this->assertSame($oldAcceptor, $acceptedSession->writer());
+
+        [$welcome] = $this->relayReplacement($acceptor, $dialer, [], behindWelcome: true);
+        $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
+        $this->assertTrue($welcome->keepNew);
+        $this->assertSame($sessionId, $welcome->session->id);
+        $this->assertSame($acceptedSession->session->receivedThrough(), $welcome->session->receivedThrough);
+        $this->relayReplacement($dialer, $acceptor, [new PeerResumeConfirmDTO($sessionId)]);
+        $this->assertSame($oldDialer, $dialedSession->writer());
+        $this->assertSame($oldAcceptor, $acceptedSession->writer());
+
+        $this->relayReplacement($acceptor, $dialer, [new PeerResumeDecisionDTO($sessionId, true)]);
+        $this->assertSame($dialedSession, $dialer[0]->nodeSession());
+        $this->assertSame($dialer[0], $dialedSession->writer());
+        $this->assertNull($acceptor[0]->nodeSession());
+        $this->assertSame($oldAcceptor, $acceptedSession->writer(), 'The acceptor keeps its writer until traffic follows the decision');
+
+        // The first normal frame proves resume to the acceptor while its old socket is still open.
+        $dialerReceived = $dialedSession->session->receivedThrough();
+        $this->relayReplacement($dialer, $acceptor, $dialerReplay === [] ? [new PeerSessionAckDTO($dialerReceived)] : $dialerReplay);
+        $this->assertSame($acceptedSession, $acceptor[0]->nodeSession());
+        $this->assertSame($acceptor[0], $acceptedSession->writer());
+
+        $received = $acceptedSession->session->receivedThrough();
+        if (!array_any($acceptorReplay, static fn (PeerDTO|PeerSessionEnvelope $frame): bool =>
+            $frame instanceof PeerSessionEnvelope && $frame->acknowledged === $received)) {
+            array_unshift($acceptorReplay, new PeerSessionAckDTO($received));
+        }
+        $this->relayReplacement($acceptor, $dialer, $acceptorReplay);
+
+        $receivedAfterReplay = $dialedSession->session->receivedThrough();
+        if ($receivedAfterReplay > $dialerReceived) {
+            // An immediate RT answer can already occupy the write buffer when the receipt is queued.
+            array_splice($dialerAnswers, $dialerAnswers === [] ? 0 : 1, 0, [new PeerSessionAckDTO($receivedAfterReplay)]);
+        }
+        $this->relayReplacement($dialer, $acceptor, $dialerAnswers);
     }
 
     /**

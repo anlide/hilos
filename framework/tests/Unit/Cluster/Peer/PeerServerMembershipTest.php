@@ -32,6 +32,8 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
@@ -244,12 +246,10 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame([], $oldFrames, 'The replaced route writes nothing more');
         $this->assertTrue($old->isReplaced());
         $this->assertFalse($old->shouldClose(), 'The acceptor waits for the dialer to close the old route');
-        $this->assertInstanceOf(PeerWelcomeDTO::class, $newFrames[0]);
-        $this->assertTrue($newFrames[0]->keepNew);
-        $this->assertEquals(PeerSourceInterestFrames::snapshot([], []), $newFrames[1],
+        $this->assertEquals(PeerSourceInterestFrames::snapshot([], []), $newFrames[0],
             'The old route\'s frame was queued after the candidate claimed its prefix, and the session sends it again');
-        $this->assertEquals(PeerSourceInterestFrames::snapshot([], []), $newFrames[2]);
-        $this->assertCount(3, $newFrames, 'An online duplicate replays the original frames and sends the later one');
+        $this->assertEquals(PeerSourceInterestFrames::snapshot([], []), $newFrames[1]);
+        $this->assertCount(2, $newFrames, 'An online duplicate replays the original frames and sends the later one');
         $this->assertSame([], array_filter($newFrames, static fn(PeerDTO $frame): bool =>
             $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::Membership));
 
@@ -338,7 +338,7 @@ final class PeerServerMembershipTest extends TestCase
     }
 
     /**
-     * The dialer switches on the welcome, last of the two sides, and closes the old route at once: what it still
+     * The dialer switches on the decision and closes the old route at once: what it still
      * held for the peer is dropped, and its close is no departure.
      *
      * @throws EnvException When a link cannot read its settings
@@ -346,7 +346,7 @@ final class PeerServerMembershipTest extends TestCase
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When a pair refuses a frame
      */
-    public function testADialedDuplicateThatWinsClosesTheOldRouteOnItsWelcome(): void
+    public function testADialedDuplicateThatWinsClosesTheOldRouteOnItsDecision(): void
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
@@ -368,8 +368,8 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame(['node-b'], $observer->left);
     }
 
-    /** A winning duplicate holds nothing back: what follows its hello is parsed at once, behind no other route. */
-    public function testAWinningDuplicateParsesWhatFollowsItsHelloAtOnce(): void
+    /** A winning duplicate parses the first session traffic promptly after the resume decision. */
+    public function testAWinningDuplicateParsesWhatFollowsItsDecisionAtOnce(): void
     {
         $server = $this->makeServer();
         [$old, $oldFar] = $this->linkTo($server, 'node-0');
@@ -985,11 +985,6 @@ final class PeerServerMembershipTest extends TestCase
             [$candidate, $candidateFar] = $dialer ? $this->welcomedTo($server, 'node-0') : $this->acceptedFrom($server, 'node-0');
 
             $newFrames = $this->framesOf($this->drain($candidate, $candidateFar));
-            if (!$dialer) {
-                $this->assertInstanceOf(PeerWelcomeDTO::class, $newFrames[0]);
-                $this->assertTrue($newFrames[0]->keepNew);
-                array_shift($newFrames);
-            }
             $this->assertEquals([new PeerSessionAckDTO(4)], $newFrames, 'A resumed generation keeps its existing subscriptions');
             $this->assertSame('node-0', $candidate->remoteIdentity()?->nodeId);
             $this->assertTrue($readers->holds('node-0', SourceChange::KIND_RT, 'readRt'));
@@ -1077,18 +1072,18 @@ final class PeerServerMembershipTest extends TestCase
     private function linkTo(PeerServer $server, string $nodeId): array
     {
         [$link, $far] = $this->acceptedFrom($server, $nodeId);
-        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId, 'The hello must complete the handshake');
+        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId, 'The handshake must activate the link');
 
         return [$link, $far];
     }
 
     /**
-     * Opens an accepted link through its hello, which decides it: kept and active, or refused and closing.
+     * Opens an accepted link and completes any kept resume.
      *
      * @param PeerServer $server Server the link belongs to
      * @param string $nodeId Certified remote node id
      * @param ?PeerHandshakeSession $claim Explicit claim for cursor validation cases
-     * @param PeerDTO ...$following Frames the peer sends behind its hello, in the same read
+     * @param PeerDTO ...$following Frames the peer sends after the handshake
      * @return array{PeerLink, Socket} Link and far socket
      * @throws EnvException When the link cannot read its settings
      * @throws HilosException When the hello refuses to become a frame
@@ -1124,7 +1119,11 @@ final class PeerServerMembershipTest extends TestCase
             PeerTestLimits::onWire(),
             null,
             session: $claim ?? $this->peerSession->claimFor($server, $nodeId),
-        ), ...$following);
+        ));
+        PeerTestSession::confirmResume($link, $far);
+        if ($following !== []) {
+            $this->feed($link, $far, ...$following);
+        }
 
         return [$link, $far];
     }
@@ -1162,6 +1161,10 @@ final class PeerServerMembershipTest extends TestCase
         if ($dial !== null) {
             $dial->link = $link;
         }
+        $link->startHandshake();
+        $link->write();
+        $hello = PeerDTO::fromWire(socket_read($far, 65536, PHP_NORMAL_READ));
+        self::assertInstanceOf(PeerHelloDTO::class, $hello);
         $this->feed($link, $far, new PeerWelcomeDTO(
             PeerProtocol::VERSION,
             $nodeId,
@@ -1175,6 +1178,13 @@ final class PeerServerMembershipTest extends TestCase
             PeerAddress::fromString('10.0.0.2:8095'),
             session: $this->peerSession->claimFor($server, $nodeId) ?? PeerTestSession::fresh(),
         ));
+        if ($link->candidateIdentity() !== null && $link->sessionPlan()?->resume) {
+            $link->write();
+            $confirm = PeerDTO::fromWire(socket_read($far, 65536, PHP_NORMAL_READ));
+            self::assertInstanceOf(PeerResumeConfirmDTO::class, $confirm);
+            self::assertSame($hello->session?->id, $confirm->sessionId);
+            $this->feed($link, $far, new PeerResumeDecisionDTO($confirm->sessionId, true));
+        }
 
         return [$link, $far];
     }

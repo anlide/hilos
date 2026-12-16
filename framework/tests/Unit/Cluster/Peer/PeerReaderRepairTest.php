@@ -19,6 +19,9 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
+use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
@@ -2945,7 +2948,20 @@ final class PeerReaderRepairTest extends TestCase
         self::assertInstanceOf(PeerWelcomeDTO::class, $welcome[0], 'No repair frame may precede the welcome');
         self::assertTrue($welcome[0]->keepNew);
         if ($replacement) {
-            $this->assertReplay($beforeRepairB, array_slice($welcome, 1), $acceptor[0]->nodeSession()->session->receivedThrough());
+            self::assertCount(1, $welcome);
+            self::assertEquals([new PeerResumeConfirmDTO($welcome[0]->session->id)], $this->relay($dialer, $acceptor, $readAtB));
+            $decision = $this->relay($acceptor, $dialer);
+            self::assertEquals(new PeerResumeDecisionDTO($welcome[0]->session->id, true), $decision[0]);
+            if ($acceptor[0]->candidateIdentity() !== null) {
+                self::assertCount(1, $decision);
+                // The relay leaves the old socket physically open. A regular post-decision frame
+                // establishes the new reader before relaying either side's retained application work.
+                $this->readLines($acceptor, [new PeerPongDTO()->toJson()], $readAtB);
+                $replayedByAcceptor = $this->relay($acceptor, $dialer);
+            } else {
+                $replayedByAcceptor = array_slice($decision, 1);
+            }
+            $this->assertReplay($beforeRepairB, $replayedByAcceptor, $acceptor[0]->nodeSession()->session->receivedThrough());
             $replayed = $this->relay($dialer, $acceptor, $readAtB);
             $this->assertReplay($beforeRepairA, $replayed, $dialer[0]->nodeSession()->session->receivedThrough());
         } else {

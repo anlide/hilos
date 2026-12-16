@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Constants\EnvConstants;
@@ -130,20 +131,25 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      * @param ScriptedPeerPipe $pipe Connection to register as accepted or promoted from a dial
      * @param bool $dialer Whether to send the opening hello
      * @param Closure(): void $onDrop Records this end leaving the server
+     * @param ?PeerDial $dial Optional owner of this outgoing link
      */
-    public function attach(ScriptedPeerPipe $pipe, bool $dialer, Closure $onDrop): void
+    public function attach(ScriptedPeerPipe $pipe, bool $dialer, Closure $onDrop, ?PeerDial $dial = null): void
     {
         $end = $pipe->endFor($this->id);
         $link = $this->withSettings($this->startupSettings, fn () => new PeerLink($end, $this->server, $this->identity, $dialer, $end));
         $attach = Closure::bind(
-            static function (PeerServer $server, PeerLink $link): void {
+            static function (PeerServer $server, PeerLink $link, ?PeerDial $dial): void {
+                if ($dial !== null) {
+                    $dial->link = $link;
+                    $server->seedDials[] = $dial;
+                }
                 $server->addClient($link);
                 $server->attachClient($link);
             },
             null,
             PeerServer::class,
         );
-        $attach($this->server, $link);
+        $attach($this->server, $link, $dial);
         $this->connections[spl_object_id($link)] = [$pipe, $onDrop];
         if ($dialer) {
             $link->startHandshake();

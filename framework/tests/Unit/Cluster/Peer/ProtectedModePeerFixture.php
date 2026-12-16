@@ -114,6 +114,7 @@ trait ProtectedModePeerFixture
         }
         socket_write($far, $this->protectedModePeerHello($nodeId, $role, PeerTestStart::SAME, $this->peerSession->claimFor($server, $nodeId)));
         $link->read();
+        PeerTestSession::confirmResume($link, $far);
         $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId);
         $this->assertSame($role, $link->remoteIdentity()?->role);
 

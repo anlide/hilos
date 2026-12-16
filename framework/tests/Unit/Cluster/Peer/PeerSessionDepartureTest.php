@@ -213,10 +213,8 @@ final class PeerSessionDepartureTest extends TestCase
         $this->network->run();
         $held = $this->session('a', 'b');
         $replaced = $held->link();
-        // The welcome stays in flight: 'a' took the second connection as the session's writer on its hello, and 'b'
-        // still writes over the first one, which 'a' reads no more.
-        $this->network->link('b', 'a')->hold('a');
-        $this->network->run();
+        $second = $this->network->link('b', 'a');
+        $this->network->settleResumeBeforeOldClose($second, 'b', 'a');
         $writer = $held->link();
         self::assertTrue($replaced->isReplaced());
         self::assertSame($held->remoteStart, $replaced->remoteStart());
@@ -242,9 +240,8 @@ final class PeerSessionDepartureTest extends TestCase
         $held = $this->session('a', 'b');
         $this->watchDeparture();
         $replaced = $held->link();
-        // The welcome stays in flight: 'a' took the second connection as the session's writer on its hello.
-        $this->network->link('b', 'a')->hold('a');
-        $this->network->run();
+        $second = $this->network->link('b', 'a');
+        $this->network->settleResumeBeforeOldClose($second, 'b', 'a');
         $writer = $held->link();
         self::assertTrue($replaced->isReplaced());
         self::assertSame($held->remoteStart, $replaced->remoteStart());

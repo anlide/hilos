@@ -25,6 +25,7 @@ use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
@@ -586,7 +587,7 @@ final class PeerSessionDbReReadTest extends TestCase
         }
         self::assertEquals([], $transfers);
         self::assertSame([
-            PeerWelcomeDTO::class, PeerProtectedModeNodeReportDTO::class,
+            PeerWelcomeDTO::class, PeerResumeDecisionDTO::class, PeerProtectedModeNodeReportDTO::class,
         ], array_values(array_filter(
             array_map(static fn (string $wire): string => PeerDTO::fromWire($wire)::class, $replacement->deliveredFrames('a')),
             static fn (string $type): bool => !in_array($type, [PeerSessionAckDTO::class, PeerPingDTO::class, PeerPongDTO::class], true),

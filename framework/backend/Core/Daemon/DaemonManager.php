@@ -6632,11 +6632,15 @@ abstract class DaemonManager extends BaseManager implements
             if ($client->shouldClose()) {
                 AbstractServer::dropClientAfterIo($server, $client);
             }
-        } catch (RandomException $exception) {
-            // Record the first refusal before cleanup, which can run another peer callback.
-            $this->requestEntropyStop($exception);
-            $this->discardClient($server, $client);
         } catch (Throwable $e) {
+            $refusal = AbstractServer::clientIoEntropyCause($e);
+            if ($refusal !== null) {
+                // Record the first refusal before cleanup, which can run another peer callback.
+                $this->requestEntropyStop($refusal);
+                $this->discardClient($server, $client);
+                return;
+            }
+
             // Log exception and close client connection on error. The line goes through
             // the shared writer rather than logException(), which would make an error of
             // every failure: the same refusal reaching the other reader of this client

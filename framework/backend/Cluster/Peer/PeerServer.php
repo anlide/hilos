@@ -64,6 +64,7 @@ use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
+use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerPreparedPayload;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
@@ -263,8 +264,8 @@ use WeakMap;
  * existing cluster, and — driven by a {@see ConnectionPolicy}, full mesh by
  * default — every peer learned through gossip, so two nodes that only know each
  * other transitively still raise a direct link. Both directions become framed
- * {@see PeerLink} connections that exchange hello/welcome before gossip membership; the
- * accepting node decides on the hello which of two links to a peer is kept, and the welcome carries it.
+ * {@see PeerLink} connections that handshake before gossip membership. The welcome carries the
+ * accepting node's initial choice, and a kept resume requires the dialer's confirmation.
  * A replacement moves no RT stream: the stream and the frames waiting behind its writes are the node
  * session's ({@see PeerNodeSession}), and its new writer carries them on from the same place; bytes still
  * queued on the old socket are dropped, and the session sends its numbered frames again on the new one
@@ -456,6 +457,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var array<string, PeerNodeSession> Sessions held by this master, indexed by certified node id */
     private array $sessions = [];
+
+    /** @var array<string, array<string, true>> Starts retired by NewStart, retained until this peer server stops */
+    private array $retiredPeerStarts = [];
 
     /** @var array<string, array<string, scalar|null>> Last ended session's inspection row per peer */
     private array $endedPeerSessions = [];
@@ -1026,6 +1030,9 @@ final class PeerServer extends AbstractTlsServer implements
             ++$this->protectedModeRouteRevision;
             $this->nodeReportWake?->markReady();
         }
+        if ($nodeId !== null) {
+            ($this->candidateLinks[$nodeId] ?? null)?->wakeResumeAfter($link);
+        }
     }
 
     /**
@@ -1428,6 +1435,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->rtClaimRefusalsTopics = [];
         $this->appliedRtClaimRefusals = null;
         $this->localRtClaimRefusalVersion = null;
+        $this->retiredPeerStarts = [];
         $this->sessionIndex = null;
         $this->sessionSlots = null;
         $this->freezeRouteCohort = null;
@@ -2302,8 +2310,8 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Records the peer's node id on the seed dial that owns this link, if any.
      *
-     * Inbound links have no dial; for a dialed link this lets the seed recognise
-     * the peer later and stop re-dialing it once it is reachable another way.
+     * The certified result also gives other TLS-ready dials a chance to offer their hello.
+     * A kept candidate can still hold them until it finishes activation.
      *
      * @param PeerLink $link Link that just handshaked
      * @param string $nodeId Remote node id learned from the handshake
@@ -2311,11 +2319,16 @@ final class PeerServer extends AbstractTlsServer implements
     public function stampDialRemote(PeerLink $link, string $nodeId): void
     {
         $dial = $this->dialForLink($link);
+        $previousNodeId = $dial?->remoteNodeId;
         if ($dial !== null) {
             $dial->remoteNodeId = $nodeId;
             // The target took this node's handshake to the end: a series of closes before
             // welcome, if one was running, is over.
             $dial->unwelcomedReported = false;
+        }
+        $this->wakeNodeDials($nodeId);
+        if ($previousNodeId !== null && $previousNodeId !== $nodeId) {
+            $this->wakeNodeDials($previousNodeId);
         }
     }
 
@@ -2329,6 +2342,32 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * Serializes claims to a held session after TLS identifies late seed dials.
+     *
+     * @param PeerLink $link TLS-ready dial about to build hello
+     * @param string $nodeId Known or certified target of the dial
+     * @return bool Whether another outgoing handshake must settle before this one advertises the session
+     */
+    public function shouldWaitToClaimSession(PeerLink $link, string $nodeId): bool
+    {
+        if (!isset($this->sessions[$nodeId])) {
+            return false;
+        }
+
+        $candidate = $this->candidateLinks[$nodeId] ?? null;
+        if ($candidate !== null && $candidate !== $link && $candidate->isDialer() && !$candidate->shouldClose()) {
+            return true;
+        }
+        foreach ($this->getClients() as $client) {
+            if ($client instanceof PeerLink && $client !== $link && $client->hasHelloInFlight() && $this->dialedNodeId($client) === $nodeId) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @param ?string $nodeId Certified or previously discovered dial target
      * @return ?PeerHandshakeSession Current receive position to advertise to the peer
      * @throws PeerTransportException If the stored identity or position is malformed
@@ -2337,6 +2376,25 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $held = $nodeId === null ? null : ($this->sessions[$nodeId] ?? null);
         return $held === null ? null : new PeerHandshakeSession($held->id, $held->session->receivedThrough());
+    }
+
+    /**
+     * @internal Called after a bounded read and the accepting link's certificate, marker and limit checks.
+     * @param PeerLink $link Acceptor retaining the hello's read time through the resume exchange
+     * @param PeerHelloDTO $hello Hello whose claim supplies an input observation
+     * @return ?PeerNodeSession Exact generation the hello can resume, if any
+     */
+    public function observeResumeHello(PeerLink $link, PeerHelloDTO $hello): ?PeerNodeSession
+    {
+        $held = $this->sessions[$hello->nodeId] ?? null;
+        $claim = $hello->session;
+        if ($this->peerOwnersRetired || $claim === null || !self::canResumeSession($held, $hello->start, $claim->id, $claim->receivedThrough)) {
+            return null;
+        }
+
+        $held->pendingHelloReadTimes ??= new WeakMap();
+        $held->pendingHelloReadTimes[$link] = $link->lastHeardAt();
+        return $held;
     }
 
     /**
@@ -2369,8 +2427,8 @@ final class PeerServer extends AbstractTlsServer implements
         ?PeerHandshakeSession $claimed,
     ): PeerSessionPlan {
         $held = $this->sessions[$nodeId] ?? null;
-        if ($held?->id === $offer->id && $held->remoteStart === $remoteStart && $offer->receivedThrough <= $held->session->writtenThrough()) {
-            return PeerSessionPlan::resume($held->id, $offer->receivedThrough);
+        if ($claimed?->id === $offer->id && self::canResumeSession($held, $remoteStart, $offer->id, $offer->receivedThrough)) {
+            return PeerSessionPlan::resume($offer->id, $offer->receivedThrough);
         }
         if ($offer->receivedThrough === 0 && $offer->id !== $claimed?->id && $offer->id !== $held?->id) {
             return PeerSessionPlan::fresh($offer->id);
@@ -2379,11 +2437,12 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Reserves the certified candidate slot before any application frame can be sent on it.
+     * Reserves the certified candidate slot before application traffic. A different start can take the slot
+     * from a candidate of the held session before the direction tie-break.
      *
      * @param PeerLink $link Candidate connection
      * @param NodeIdentity $remote Identity certified by the peer transport
-     * @throws PeerTransportException When a preferred candidate is already in progress
+     * @throws PeerTransportException When the start was retired, the slot is held by a preferred candidate or admission has stopped
      * @throws EventLoopException When the superseded candidate's silence deadline cannot be armed
      */
     public function registerCandidate(PeerLink $link, NodeIdentity $remote): void
@@ -2391,10 +2450,18 @@ final class PeerServer extends AbstractTlsServer implements
         if ($this->peerOwnersRetired) {
             throw new PeerTransportException('Cannot register a candidate after peer shutdown');
         }
+        $candidateStart = $link->remoteStart();
+        if ($candidateStart !== null && isset($this->retiredPeerStarts[$remote->nodeId][$candidateStart])) {
+            throw new PeerTransportException("Peer start already retired for {$remote->nodeId}");
+        }
         $existing = $this->candidateLinks[$remote->nodeId] ?? null;
         if ($existing !== null && $existing !== $link) {
+            $held = $this->sessions[$remote->nodeId] ?? null;
+            $existingStart = $existing->remoteStart();
+            $replacesHeldStart = $held !== null && $existingStart === $held->remoteStart
+                && $candidateStart !== null && $candidateStart !== $existingStart;
             $dialedWins = PeerProtocol::dialedLinkWinsTieBreak($this->localIdentity->nodeId, $remote->nodeId);
-            if ($existing->isDialer() === $dialedWins || $link->isDialer() !== $dialedWins) {
+            if (!$replacesHeldStart && ($existing->isDialer() === $dialedWins || $link->isDialer() !== $dialedWins)) {
                 throw new PeerTransportException("Peer candidate already in progress for {$remote->nodeId}");
             }
             if ($existing->isDialer() && $existing->certifiedPeerName() === $remote->nodeId) {
@@ -2413,9 +2480,8 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * The accepting node's verdict on the hello: whether a candidate becomes the working link. The session plan
-     * must still apply, and the candidate must not give way to the link that stands ({@see self::candidateGivesWay()}).
-     * The dialing node applies the same rule to its own state on the welcome.
+     * The candidate can continue when its session plan still applies and it wins the local tie-break
+     * ({@see self::candidateGivesWay()}). Check this again before accepting a resume confirmation.
      *
      * @param PeerLink $link Candidate link
      * @param string $nodeId Remote node id
@@ -2427,18 +2493,26 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @internal Called only after revalidating the confirming candidate's session plan.
+     * @param string $nodeId Certified peer
+     * @return ?PeerLink Writer the peer can still be using while the decision is in flight
+     */
+    public function resumeFallbackFor(string $nodeId): ?PeerLink
+    {
+        return ($this->sessions[$nodeId] ?? null)?->writer();
+    }
+
+    /**
      * Judges the candidate against the links that stand to the same start of the peer - the working link and another
      * live candidate - and against this node's own dial. Against a link of the other dialer, the one dialed by the
      * smaller node id wins ({@see PeerProtocol::dialedLinkWinsTieBreak()}); a candidate dialed by the larger id also
      * gives way to a dial of this node's own to the peer in progress, dialed by the smaller id. Against a link of the
-     * same dialer, the candidate wins only by resuming their session. A node keeps one handshake of its own to a peer
-     * at a time ({@see self::driveDial()}), yet a seed whose peer is not known yet still dials beside it, and a dial
-     * may start while the previous link's activation waits; such a second hello offers a fresh session in place of
-     * the one the first link works for, and it is refused. A kept welcome on such a link, against the dialing node's
-     * own working link, is taken: the accepting node would have refused it had it still held that link, so the link
-     * is lost and the new session ends the old one. A link to an earlier start of the peer counts for nothing: that
-     * process is gone, and the new start ends its session. The dialing node applies the accepting node's rule to its
-     * own state, so the pair keeps the same link without a third round of frames.
+     * same dialer, the candidate wins only by resuming their session. A late seed with a live session claim waits
+     * for the preceding outgoing handshake after TLS identifies the peer. Two first-contact hellos can still meet;
+     * the one that offers a fresh session against a standing link gives way. A kept welcome with a fresh session
+     * against the dialing node's own working link is taken: the accepting node would have refused it had it still
+     * held that link, so the link is lost and the new session ends the old one. A new peer start ends the previous
+     * start's session. The dialing node applies the accepting node's rule to its own state.
      *
      * @param PeerLink $link Candidate link with its session plan
      * @param string $nodeId Remote node id
@@ -2614,8 +2688,8 @@ final class PeerServer extends AbstractTlsServer implements
             if ($dial !== null) {
                 $dial->linkActivated = true;
             }
-            // The side that dialed the winner switches last and closes the old link; the other side switched
-            // first and waits for that close or its own silence deadline. Neither close is a departure.
+            // The dialer switches on the decision and closes the old link. The acceptor keeps its old writer
+            // until it closes or the candidate delivers ordinary input. Neither close is a departure.
             try {
                 $old?->markReplaced(close: $link->isDialer());
             } catch (Throwable $raised) {
@@ -2728,22 +2802,36 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @param PeerLink $link Candidate awaiting the decision on the hello
+     * @param PeerLink $link Candidate awaiting the handshake decision or activation
      * @param string $nodeId Certified peer on the candidate
      * @return bool Whether the plan still names a live session and a possible receive position
      */
     private function canApplySession(PeerLink $link, string $nodeId): bool
     {
         $plan = $link->sessionPlan();
-        if ($this->peerOwnersRetired || $plan === null || $link->remoteStart() === null || ($this->candidateLinks[$nodeId] ?? null) !== $link) {
+        $start = $link->remoteStart();
+        if ($this->peerOwnersRetired || $plan === null || $start === null || $link->shouldClose()
+            || ($this->candidateLinks[$nodeId] ?? null) !== $link) {
             return false;
         }
         $held = $this->sessionForAdmission($nodeId);
         if (!$plan->resume) {
             return $held?->id !== $plan->id;
         }
-        return $held !== null && $held->id === $plan->id && $held->remoteStart === $link->remoteStart()
-            && $plan->peerReceivedThrough <= $held->session->writtenThrough();
+        return self::canResumeSession($held, $start, $plan->id, $plan->peerReceivedThrough);
+    }
+
+    /**
+     * @param ?PeerNodeSession $held Current generation for the certified peer
+     * @param string $remoteStart Peer master start
+     * @param string $id Claimed session id
+     * @param int $receivedThrough Claimed receive prefix
+     * @return bool Whether the claim matches the generation and its handed prefix
+     */
+    private static function canResumeSession(?PeerNodeSession $held, string $remoteStart, string $id, int $receivedThrough): bool
+    {
+        return $held !== null && $held->id === $id && $held->remoteStart === $remoteStart
+            && $receivedThrough <= $held->session->writtenThrough();
     }
 
     /**
@@ -2827,7 +2915,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * A candidate decided on its hello, or a sender, can run ahead of the disconnect timer in the master's FIFO.
+     * A handshake read or a sender can run ahead of the disconnect timer in the master's FIFO.
      * Whoever finds the window run out first - one of them, or the timer - ends the session here, and none of them ended it by
      * intent. The deadline is taken again first: a link of the node's start number whose last input came no later
      * than the deadline armed moves it further, and the window stays open; a link heard after that deadline keeps
@@ -2956,6 +3044,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function onSessionEnded(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
     {
+        if ($reason === PeerSessionEndReason::NewStart) {
+            $this->retiredPeerStarts[$ended->nodeId][$ended->remoteStart] = true;
+        }
+        $ended->pendingHelloReadTimes = null;
         $this->onWorkingFreezeWriterLost($ended);
         $ended->closeUploadStream();
         $failure = null;
@@ -3049,6 +3141,8 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sessionIndex?->remove($slot);
         if (($this->sessions[$ended->nodeId] ?? null) === $ended) {
             unset($this->sessions[$ended->nodeId]);
+            // A detached session has no writer close to wake its pending hellos.
+            $this->wakeNodeDials($ended->nodeId);
         }
         $this->reHydrateBarrier?->endReHydratePeerSession($ended, $reason);
         if ($this->peerCleanup->terminal) {
@@ -4945,7 +5039,8 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * The moment a session left without its writer runs out: the latest input from its node on any link of the session's
-     * start number - the writer that closed, the links still bound to the session, the candidate - plus the link timeout,
+     * start number - the writer that closed, the links still bound to the session, the candidate, or an eligible
+     * resume hello through its TLS continuation and confirmation - plus the link timeout,
      * which is the latest moment one of them falls silent ({@see PeerLink::silenceDeadline()}). A link of another start
      * number is another run of the node and keeps nothing of this session alive. The closing writer counts too, as the
      * floor: one that closed on its own silence has its own deadline behind it, so the moment is still ahead only while
@@ -4964,9 +5059,19 @@ final class PeerServer extends AbstractTlsServer implements
     public function sessionSilenceDeadline(PeerNodeSession $held, float $floor, ?float $heardBy = null): float
     {
         $deadline = $floor;
-        foreach ([$this->candidateLinks[$held->nodeId] ?? null, ...$held->boundLinks()] as $link) {
+        $candidate = $this->candidateLinks[$held->nodeId] ?? null;
+        // An observed resume hello contributes its original time below, even after more bytes arrived.
+        $liveCandidate = $candidate?->candidateIdentity() !== null && !$candidate->shouldClose()
+            && !isset($held->pendingHelloReadTimes[$candidate])
+            ? $candidate : null;
+        foreach ([$liveCandidate, ...$held->boundLinks()] as $link) {
             if ($link?->remoteStart() === $held->remoteStart && ($heardBy === null || $link->lastHeardAt() <= $heardBy)) {
                 $deadline = max($deadline, $link->silenceDeadline());
+            }
+        }
+        foreach ($held->pendingHelloReadTimes ?? [] as $link => $heardAt) {
+            if (!$link->shouldClose() && ($heardBy === null || $heardAt <= $heardBy)) {
+                $deadline = max($deadline, $link->silenceDeadline($heardAt));
             }
         }
 
@@ -10510,14 +10615,18 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * A dial is this node's own until it is welcomed: still connecting to a known target, or a dialed link whose
-     * target is known - a dial to a known node, or the name in the peer's certificate on a seed.
+     * A dial is in progress through its resume decision. Before a welcome, its target is known from
+     * the dial address or the peer's certificate on a seed.
      *
      * @param string $nodeId Remote node id
      * @return bool Whether this node is dialing the peer
      */
     private function hasDialInProgressTo(string $nodeId): bool
     {
+        $candidate = $this->candidateLinks[$nodeId] ?? null;
+        if ($candidate !== null && $candidate->isDialer() && !$candidate->shouldClose()) {
+            return true;
+        }
         foreach ($this->allDials() as $dial) {
             if ($dial->connecting && $dial->remoteNodeId === $nodeId) {
                 return true;
@@ -10539,6 +10648,11 @@ final class PeerServer extends AbstractTlsServer implements
         foreach ($this->seedDials as $dial) {
             if ($dial->remoteNodeId === $nodeId) {
                 $dial->ready?->markReady();
+            }
+        }
+        foreach ($this->getClients() as $client) {
+            if ($client instanceof PeerLink) {
+                $client->wakePendingHelloTo($nodeId);
             }
         }
     }

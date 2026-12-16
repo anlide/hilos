@@ -14,7 +14,7 @@ final class PeerProtocolTest extends TestCase
 {
     public function testCurrentVersionIsCompatible(): void
     {
-        $this->assertSame(53, PeerProtocol::VERSION);
+        $this->assertSame(54, PeerProtocol::VERSION);
         $this->assertTrue(PeerProtocol::isCompatible(PeerProtocol::VERSION));
     }
 
@@ -22,7 +22,7 @@ final class PeerProtocolTest extends TestCase
     {
         $this->assertFalse(PeerProtocol::isCompatible(PeerProtocol::VERSION + 1));
         $this->assertFalse(PeerProtocol::isCompatible(0));
-        $this->assertFalse(PeerProtocol::isCompatible(PeerProtocol::VERSION - 1));
+        $this->assertFalse(PeerProtocol::isCompatible(53));
     }
 
     public function testDialedLinkWinsTieBreakKeepsTheSmallerIdsDial(): void

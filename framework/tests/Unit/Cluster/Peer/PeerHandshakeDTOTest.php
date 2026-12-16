@@ -10,6 +10,8 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerAddress;
@@ -24,6 +26,46 @@ use PHPUnit\Framework\TestCase;
  */
 final class PeerHandshakeDTOTest extends TestCase
 {
+    public function testResumeConfirmCarriesOnlyTheSessionId(): void
+    {
+        $session = PeerTestSession::fresh();
+        $wire = ['type' => 'peer_resume_confirm', 'sessionId' => $session->id];
+        $this->assertSame($wire, new PeerResumeConfirmDTO($session->id)->toArray());
+        $this->assertEquals(new PeerResumeConfirmDTO($session->id), PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR)));
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testResumeDecisionCarriesTheSessionIdAndVerdict(bool $accepted): void
+    {
+        $session = PeerTestSession::fresh();
+        $wire = ['type' => 'peer_resume_decision', 'sessionId' => $session->id, 'accepted' => $accepted];
+        $this->assertSame($wire, new PeerResumeDecisionDTO($session->id, $accepted)->toArray());
+        $this->assertEquals(new PeerResumeDecisionDTO($session->id, $accepted), PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR)));
+    }
+
+    /** @param array<string, mixed> $verdict Absent or non-boolean accepted field */
+    #[DataProvider('invalidResumeVerdicts')]
+    public function testResumeDecisionRefusesAMissingOrNonBooleanVerdict(array $verdict): void
+    {
+        $payload = [
+            PeerDTO::TYPE => PeerResumeDecisionDTO::MESSAGE_TYPE,
+            PeerResumeConfirmDTO::FIELD_SESSION_ID => PeerTestSession::fresh()->id,
+            ...$verdict,
+        ];
+        $this->expectException(PeerTransportException::class);
+        PeerDTO::fromWire(json_encode($payload, JSON_THROW_ON_ERROR));
+    }
+
+    #[TestWith([PeerResumeConfirmDTO::MESSAGE_TYPE])]
+    #[TestWith([PeerResumeDecisionDTO::MESSAGE_TYPE])]
+    public function testResumeFrameRefusesAnInvalidSessionId(string $type): void
+    {
+        $payload = [PeerDTO::TYPE => $type, PeerResumeConfirmDTO::FIELD_SESSION_ID => 'abc', PeerResumeDecisionDTO::FIELD_ACCEPTED => true];
+        $this->expectException(PeerTransportException::class);
+        PeerDTO::fromWire(json_encode($payload, JSON_THROW_ON_ERROR));
+    }
+
     #[TestWith([true])]
     #[TestWith([false])]
     public function testWelcomeCarriesTheVerdictThroughTheWire(bool $keepNew): void
@@ -70,6 +112,17 @@ final class PeerHandshakeDTOTest extends TestCase
     public static function nonBooleanValues(): array
     {
         return ['missing' => [null], 'number' => [1], 'string' => ['true']];
+    }
+
+    /** @return array<string, array{array<string, mixed>}> Missing or non-boolean accepted fields */
+    public static function invalidResumeVerdicts(): array
+    {
+        return [
+            'missing' => [[]],
+            'null' => [[PeerResumeDecisionDTO::FIELD_ACCEPTED => null]],
+            'number' => [[PeerResumeDecisionDTO::FIELD_ACCEPTED => 1]],
+            'string' => [[PeerResumeDecisionDTO::FIELD_ACCEPTED => 'true']],
+        ];
     }
 
     /** The marker map carries the exact default language without a new DTO field. */

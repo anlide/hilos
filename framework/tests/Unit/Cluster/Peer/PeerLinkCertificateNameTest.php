@@ -11,6 +11,7 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerDial;
@@ -201,13 +202,15 @@ final class PeerLinkCertificateNameTest extends TestCase
     /**
      * @param bool $withSession Whether the previous release sends the node session
      * @param int $version Peer release announced in hello or welcome
+     * @param bool $withLimits Whether the previous release advertises transport limits
      */
     #[TestWith([false, 33], 'v33 wire')]
     #[TestWith([true, 37], 'v37 complete handshake')]
     #[TestWith([true, 42], 'release before agent command attempt echo')]
     #[TestWith([true, 49], 'v49 complete handshake')]
     #[TestWith([true, 50], 'v50 complete handshake')]
-    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version): void
+    #[TestWith([true, 53, true], 'v53 two-frame resume')]
+    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version, bool $withLimits = false): void
     {
         foreach ([false, true] as $dialer) {
             [$near, $far] = $this->makeSocketPair();
@@ -229,6 +232,9 @@ final class PeerLinkCertificateNameTest extends TestCase
                 if ($dialer) {
                     $wire[PeerWelcomeDTO::FIELD_KEEP_NEW] = true;
                 }
+            }
+            if ($withLimits) {
+                $wire[PeerHandshakeDTO::FIELD_LIMITS] = PeerTestLimits::onWire()->toArray();
             }
             $this->assertNotFalse(socket_write($far, json_encode($wire, JSON_THROW_ON_ERROR) . "\n"));
             $link->read();

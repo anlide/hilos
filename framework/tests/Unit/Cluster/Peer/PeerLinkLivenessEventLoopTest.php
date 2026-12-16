@@ -19,11 +19,13 @@ use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
@@ -1653,6 +1655,144 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertSame([], $this->exchange->failures);
     }
 
+    /** A prefetched resumption hello cannot take the writer before native READ observes the dialer's close. */
+    public function testPrefetchedTlsHelloFromAClosedDialKeepsTheWriter(): void
+    {
+        [$writer] = $this->plain();
+        $this->bind($writer);
+        $this->activateCandidate($writer);
+        $remote = $this->remote();
+        $session = $this->server->uploadSessionToNode($remote->nodeId);
+        self::assertSame($writer, $session?->writer());
+
+        $link = $this->tlsExchangeLink();
+        $exchange = $this->exchange;
+        $exchange->handshake();
+        new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($this->server, $link);
+        new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($this->server, $link);
+        $accepting = $exchange->transports['accepting'];
+        $dialing = $exchange->transports['dialing'];
+        $link->detachEventLoop();
+        $notify = $exchange->loop->createReadyWork(static function (): void {});
+        try {
+            $accepting->attachEventLoop($exchange->loop, $notify->markReady(...));
+            $hello = new PeerHelloDTO(
+                PeerProtocol::VERSION,
+                $remote->nodeId,
+                $remote->name,
+                $remote->role,
+                $remote->capabilities,
+                PeerTestMarkers::onWire(),
+                PeerTestStart::SAME,
+                PeerTestLimits::onWire(),
+                session: $this->server->sessionClaimFor($remote->nodeId),
+            );
+            $wire = $hello->toJson() . "\n";
+            $native = new ReflectionProperty(TlsSocketTransport::class, 'event')->getValue($accepting);
+            $dialing->write($wire);
+            $exchange->runUntil(fn (): bool => $native->input->length === strlen($wire));
+            $dialing->close();
+
+            $exchange->bindClient('accepting', $link);
+            // The input is already decrypted. READ has yet to poll the close behind it.
+            $link->read();
+            self::assertSame(0, $native->input->length);
+            self::assertFalse($link->shouldClose());
+            self::assertSame($writer, $session->writer());
+            $exchange->runUntil(fn (): bool => $link->shouldClose() || $exchange->failures !== []);
+            self::assertSame([], $exchange->failures);
+            self::assertTrue($link->shouldClose());
+            $this->server->dropClient($link);
+            self::assertSame($writer, $session->writer());
+            self::assertSame($session->id, $this->server->sessionClaimFor($remote->nodeId)?->id);
+        } finally {
+            $notify->close();
+        }
+    }
+
+    /** The addressed admission can run after the old deadline while a native hello still waits for the next poll. */
+    #[TestWith([-1])]
+    #[TestWith([0])]
+    #[TestWith([1])]
+    #[TestWith([-1, true])]
+    public function testSessionAdmissionUsesTheOriginalReadTimeOfADeferredTlsHello(int $readOrder, bool $close = false): void
+    {
+        $canResume = $readOrder <= 0 && !$close;
+        $observer = $this->createMock(MembershipObserver::class);
+        $observer->expects($this->once())->method('onNodeJoined');
+        $observer->expects($canResume ? $this->never() : $this->once())->method('onNodeLeft');
+        Hilos::$cluster->registerMembershipObserver($observer);
+        [$writer] = $this->plain();
+        $this->bind($writer);
+        $this->activateCandidate($writer);
+        $remote = $this->remote();
+        $session = $this->server->uploadSessionToNode($remote->nodeId);
+        self::assertNotNull($session);
+        $this->server->dropClient($writer);
+        self::assertNull($session->writer());
+        self::assertTrue(Hilos::$cluster->registry()->isOnline($remote->nodeId));
+
+        $link = $this->readDeferredTlsResumeHello();
+        self::assertNull($session->writer(), 'The hello still awaits the next transport portion');
+
+        // Move the existing deadline around the actual read, keeping it due by the addressed admission.
+        $heardAt = $link->lastHeardAt();
+        $session->disconnectDeadline = $heardAt - $readOrder * (self::now() - $heardAt) / 2;
+        if ($close) {
+            $this->server->dropClient($link);
+        }
+        $admitted = $this->server->uploadSessionToNode($remote->nodeId);
+        if (!$canResume) {
+            self::assertNull($admitted);
+            self::assertSame(PeerSessionEndReason::Silence, $session->session->endReason());
+            self::assertFalse(Hilos::$cluster->registry()->isOnline($remote->nodeId));
+            return;
+        }
+
+        self::assertSame($session, $admitted);
+        self::assertSame($link->silenceDeadline(), $session->disconnectDeadline);
+        self::assertTrue(Hilos::$cluster->registry()->isOnline($remote->nodeId));
+        $exchange = $this->exchange;
+        $exchange->runUntil(fn (): bool => str_contains($exchange->received['dialing'], "\n") || $exchange->failures !== []);
+        $confirmation = $this->confirmWelcome($exchange->received['dialing'], $session->id);
+        $exchange->runUntil(fn (): bool => $exchange->transports['dialing']->write($confirmation) === strlen($confirmation));
+        $exchange->runUntil(fn (): bool => $session->writer() === $link || $exchange->failures !== [] || $link->shouldClose());
+        self::assertSame([], $exchange->failures);
+        self::assertSame($link, $session->writer());
+        self::assertSame($session->id, $this->server->sessionClaimFor($remote->nodeId)?->id);
+    }
+
+    /** A hello on another live link makes the silent writer's close a cut and supplies the disconnect check. */
+    public function testDeferredTlsHelloKeepsTheSessionOnWriterSilenceAndDisconnectTimer(): void
+    {
+        $observer = $this->createMock(MembershipObserver::class);
+        $observer->expects($this->once())->method('onNodeJoined');
+        $observer->expects($this->never())->method('onNodeLeft');
+        Hilos::$cluster->registerMembershipObserver($observer);
+        [$writer] = $this->plain();
+        $this->bind($writer);
+        $this->activateCandidate($writer);
+        $nodeId = $this->remote()->nodeId;
+        $session = $this->server->uploadSessionToNode($nodeId);
+        self::assertNotNull($session);
+        $link = $this->readDeferredTlsResumeHello();
+        self::assertSame($writer, $session->writer());
+
+        $this->expire($writer);
+        $this->loop->tick();
+        $this->loop->tick();
+        self::assertTrue($writer->closedBySilence());
+        self::assertNull($session->writer());
+        self::assertSame($link->silenceDeadline(), $session->disconnectDeadline);
+
+        $session->disconnectDeadline = $link->lastHeardAt();
+        PeerTestSession::outlast($this->server, $nodeId);
+        self::assertNull($session->session->endReason());
+        self::assertSame($link->silenceDeadline(), $session->disconnectDeadline);
+        self::assertSame($session->id, $this->server->sessionClaimFor($nodeId)?->id);
+        self::assertTrue(Hilos::$cluster->registry()->isOnline($nodeId));
+    }
+
     /** Preparing shutdown retires dial owners while the established link keeps its original silence bound. */
     public function testPreparingShutdownRetainsEstablishedTimeoutUntilTheExactDrop(): void
     {
@@ -1894,7 +2034,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
      * @param string $id Node authenticated by the named native test transport
      * @param ?PeerHandshakeSession $claim Previously established logical session
      * @param string $start Authenticated start of the caller
-     * @return array{PeerLink, Socket} New connection with a hello waiting on its native read watch
+     * @return array{PeerLink, Socket} Connection with its hello or resume confirmation ready for the native read watch
      */
     private function openFreezePeer(string $id, ?PeerHandshakeSession $claim, string $start = PeerTestStart::SAME): array
     {
@@ -1912,7 +2052,27 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
             session: $claim);
         $line = $hello->toJson() . "\n";
         self::assertSame(strlen($line), socket_write($pair[1], $line));
+        if ($claim !== null) {
+            $link->read();
+            $link->write();
+            $confirmation = $this->confirmWelcome($this->readAvailable($pair[1]), $claim->id);
+            self::assertSame(strlen($confirmation), socket_write($pair[1], $confirmation));
+        }
         return [$link, $pair[1]];
+    }
+
+    /**
+     * @param string $wire Native bytes starting with the acceptor's welcome
+     * @param string $sessionId Session the dialer offered to resume
+     * @return string The dialer's confirmation, ready to send
+     */
+    private function confirmWelcome(string $wire, string $sessionId): string
+    {
+        $frame = PeerDTO::fromWire(explode("\n", $wire, 2)[0]);
+        self::assertInstanceOf(PeerWelcomeDTO::class, $frame);
+        self::assertTrue($frame->keepNew);
+        self::assertSame($sessionId, $frame->session?->id);
+        return new PeerResumeConfirmDTO($sessionId)->toJson() . "\n";
     }
 
     /**
@@ -2069,6 +2229,45 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
             $this->exchange->transports['accepting']);
         $this->exchange->bindClient('accepting', $link);
         return $link;
+    }
+
+    /** @return PeerLink Native accepting link after the hello read and before the next TLS poll */
+    private function readDeferredTlsResumeHello(): PeerLink
+    {
+        $link = $this->tlsExchangeLink();
+        $exchange = $this->exchange;
+        $exchange->handshake();
+        new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($this->server, $link);
+        new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($this->server, $link);
+        $accepting = $exchange->transports['accepting'];
+        $link->detachEventLoop();
+        $notify = $exchange->loop->createReadyWork(static function (): void {});
+        try {
+            $accepting->attachEventLoop($exchange->loop, $notify->markReady(...));
+            $remote = $this->remote();
+            $wire = (new PeerHelloDTO(
+                PeerProtocol::VERSION,
+                $remote->nodeId,
+                $remote->name,
+                $remote->role,
+                $remote->capabilities,
+                PeerTestMarkers::onWire(),
+                PeerTestStart::SAME,
+                PeerTestLimits::onWire(),
+                session: $this->server->sessionClaimFor($remote->nodeId),
+            ))->toJson() . "\n";
+            $native = new ReflectionProperty(TlsSocketTransport::class, 'event')->getValue($accepting);
+            $exchange->transports['dialing']->write($wire);
+            $exchange->runUntil(fn (): bool => $native->input->length === strlen($wire));
+            $exchange->runUntil(fn (): bool => $exchange->transports['dialing']->write($wire) === strlen($wire));
+            $exchange->bindClient('accepting', $link);
+            $link->read();
+            self::assertSame(0, $native->input->length);
+            self::assertFalse($link->shouldClose());
+            return $link;
+        } finally {
+            $notify->close();
+        }
     }
 
     /**

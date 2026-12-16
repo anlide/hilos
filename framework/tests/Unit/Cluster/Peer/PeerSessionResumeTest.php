@@ -38,6 +38,8 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
@@ -144,8 +146,9 @@ final class PeerSessionResumeTest extends TestCase
         }
         self::assertSame(['1', '2', '3', '4', '5'], $this->delivered);
         $lines = $second->deliveredFrames('a');
-        self::assertSame(['peer_hello', 'peer_db_sync', 'peer_db_sync', 'peer_db_sync', 'peer_protected_mode_node_report'],
-            array_map(ScriptedPeerTransport::frameType(...), array_slice($lines, 0, 5)));
+        self::assertSame([
+            'peer_hello', PeerResumeConfirmDTO::MESSAGE_TYPE, 'peer_db_sync', 'peer_db_sync', 'peer_db_sync', 'peer_protected_mode_node_report',
+        ], array_map(ScriptedPeerTransport::frameType(...), array_slice($lines, 0, 6)));
         $replayed = [];
         foreach ($lines as $line) {
             $frame = PeerDTO::fromWire($line);
@@ -350,14 +353,16 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame($expected, $this->delivered);
         $types = array_map(ScriptedPeerTransport::frameType(...), $second->deliveredFrames('a'));
         self::assertSame('peer_welcome', $types[0]);
-        $firstPortion = $this->sessionFrameBudget() - 2; // Welcome and the standalone receipt take the other slots.
+        // The welcome was written before confirmation. The decision and standalone receipt occupy the other slots.
+        $firstPortion = $this->sessionFrameBudget() - 2;
         self::assertSame([
+            PeerResumeDecisionDTO::MESSAGE_TYPE,
             PeerSessionAckDTO::MESSAGE_TYPE,
             ...array_fill(0, $firstPortion, PeerDbSyncDTO::MESSAGE_TYPE),
             PeerProtectedModeNodeReportDTO::MESSAGE_TYPE,
             ...array_fill(0, $frames - $firstPortion, PeerDbSyncDTO::MESSAGE_TYPE),
-        ], array_slice($types, 1, $frames + 2));
-        foreach (array_slice($second->deliveredFrames('a'), 3 + $frames) as $wire) {
+        ], array_slice($types, 1, $frames + 3));
+        foreach (array_slice($second->deliveredFrames('a'), 4 + $frames) as $wire) {
             $frame = PeerDTO::fromWire($wire);
             if ($frame instanceof PeerTopicChangeDTO) {
                 self::assertNotSame(PeerTopicName::SourceInterest, $frame->topic);
@@ -454,8 +459,14 @@ final class PeerSessionResumeTest extends TestCase
         $this->network->within('a', fn () => $this->network->server('a')->request('b',
             new PeerAgentRestartDTO('after-rt', 'a', 'reader', '1', null, false), static function (): void {}));
         self::assertSame($sent + 2, $a->session->counters()->sent);
-        [$new, $dialer] = $this->replaceWithWelcomeHeld();
+        [$new, $dialer, $acceptor] = $this->resumeWithDecisionReady();
         self::assertSame($oldA, $a->link());
+        self::assertSame($oldB, $b->link());
+        $this->readPrefix('a', $oldA);
+        self::assertSame([], $seen, 'Only the prefix of the cut line reached its original reader');
+        self::assertSame([], $this->delivered);
+        $this->acceptDecisionBeforeOldClose($dialer, $acceptor);
+        self::assertSame($dialer, $a->link());
         self::assertNotSame($oldB, $b->link());
 
         $loop = new EventLoop();
@@ -470,12 +481,7 @@ final class PeerSessionResumeTest extends TestCase
             $oldB->detachEventLoop();
             $loop->close();
         }
-        $this->readPrefix('a', $oldA);
-        self::assertSame([], $seen, 'The rest of the cut line never left the replaced link');
-        self::assertSame([], $this->delivered);
-        $new->release('b');
-        $this->network->within('a', $dialer->read(...));
-        self::assertSame($dialer, $a->link());
+        self::assertSame([], $seen, 'The rest of the cut line still waits on the replacement');
         $this->network->run(); // Replay drains before the manual RT pass can take its slot.
         $this->network->within('a', fn () => $dialer->rtSyncStream()->pump(new RtWorkBudget()));
         $this->network->run();
@@ -549,10 +555,11 @@ final class PeerSessionResumeTest extends TestCase
         $first = $session->writtenThrough() + 1;
         $ack = $session->receivedThrough();
         $prefix = $this->queuePartialPrefix('b', 'a');
-        [$new, $dialer] = $this->replaceWithWelcomeHeld();
+        [$new, $dialer, $acceptor] = $this->resumeWithDecisionReady();
+        $this->readPrefix('a', $oldA);
+        $this->acceptDecisionBeforeOldClose($dialer, $acceptor);
         self::assertTrue($oldB->isReplaced());
         self::assertFalse($oldB->hasPendingWrite(), 'The replaced link drops the rest of its cut line');
-        $this->readPrefix('a', $oldA);
         self::assertSame([], array_slice($old->deliveredFrames('b'), $before));
 
         $end = $oldB->uploadOutboundPosition();
@@ -563,8 +570,6 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame(8, $receiver->inspect()['usedBytes']);
         self::assertFalse($oldB->shouldClose());
 
-        $new->release('b');
-        $this->network->within('a', $dialer->read(...));
         $this->network->run();
         self::assertTrue($old->isCut());
         self::assertSame([], array_slice($old->deliveredFrames('b'), $before));
@@ -574,9 +579,9 @@ final class PeerSessionResumeTest extends TestCase
             PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $this->packForSession($prefix, $heldB))),
             (new PeerProtectedModeNodeReportDTO(null, null, null, null, null))->toJson(),
             PeerSessionWire::line(PeerSessionEnvelope::numbered($first + 1, $ack, $missingPayload)),
-        ], array_slice($new->deliveredFrames('b'), 1, 4));
+        ], array_slice($new->deliveredFrames('b'), 2, 4));
         $uploads = array_map(static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
-            array_slice($new->deliveredFrames('b'), 5));
+            array_slice($new->deliveredFrames('b'), 6));
         self::assertSame(['peer_signal', 'peer_upload_release'], array_column($uploads, 'type'));
         self::assertSame([5, 6], array_column($uploads, 'uploadSeq'));
         self::assertSame([3, 4], array_column($uploads, 'uploadAck'));
@@ -764,8 +769,7 @@ final class PeerSessionResumeTest extends TestCase
         if ($replace && (!$nested || !$silence)) {
             $first->hold('a');
             $first->hold('b');
-            [$replacement, $dialer] = $this->replaceWithWelcomeHeld();
-            $replacement->release('b');
+            [, $dialer] = $this->resumeWithDecisionReady();
             $this->network->within('a', $dialer->read(...));
             self::assertNotSame($closing, $held->link());
             self::assertTrue($closing->isReplaced());
@@ -1011,13 +1015,12 @@ final class PeerSessionResumeTest extends TestCase
     }
 
     /**
-     * The accepting node switches on the hello and stops reading the old link there, so the receive position its
-     * welcome offers is final: a frame written on the old link before the welcome reaches the dialer is not taken
-     * from it, and comes once, in order, on the new link.
+     * The old pipe still serves the session before the welcome reaches the dialer. A frame whose receipt
+     * stays in flight reaches the application once when replay repeats it after the switch.
      */
-    public function testAFrameWrittenOnTheOldLinkBeforeTheWelcomeArrivesOnceOnTheNewOne(): void
+    public function testAFrameDeliveredOnTheOldLinkBeforeTheWelcomeIsDeduplicatedOnReplay(): void
     {
-        $this->network->link('a', 'b');
+        $previous = $this->network->link('a', 'b');
         $this->network->run();
         $this->send($this->fact('1'));
         $this->network->run();
@@ -1028,10 +1031,11 @@ final class PeerSessionResumeTest extends TestCase
         $second = $this->network->link('a', 'b');
         $second->hold('b');
         $this->network->run();
-        self::assertSame($second->acceptorEnd(), $receiver->link()?->getSocket());
+        self::assertSame($previous->acceptorEnd(), $receiver->link()?->getSocket());
+        $previous->hold('b');
         $this->send($this->fact('2'));
         $this->network->run();
-        self::assertSame(['1'], $this->delivered);
+        self::assertSame(['1', '2'], $this->delivered);
 
         $second->release('b');
         $this->network->run();
@@ -1040,7 +1044,7 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame($receiver->id, $welcome->session->id);
         self::assertSame($prefix, $welcome->session->receivedThrough);
         self::assertSame([['2', $prefix + 1]], $this->dbSyncPositions($second));
-        self::assertSame($duplicates, $receiver->session->counters()->duplicatesDropped);
+        self::assertSame($duplicates + 1, $receiver->session->counters()->duplicatesDropped);
         self::assertSame(['1', '2'], $this->delivered);
     }
 
@@ -1084,6 +1088,10 @@ final class PeerSessionResumeTest extends TestCase
             $this->network->within('b', $this->network->server('b')->onTick(...));
             self::assertNull($node->link());
             $candidate = array_values($server->getClients())[0];
+            $this->network->within('a', $candidate->read(...));
+            $this->network->within('a', $candidate->write(...));
+            $this->network->within('b', $this->network->server('b')->onTick(...));
+            self::assertNull($node->link(), 'The confirmation awaits the client ticket alongside cleanup');
             $steps = 0;
             $work = static function () use (&$steps): bool {
                 return ++$steps < PeerCleanup::STEPS_PER_TURN + 1;
@@ -1268,9 +1276,8 @@ final class PeerSessionResumeTest extends TestCase
             $held->link()->sendFrame($ping);
             self::assertSame($seq + ($partial ? 1 : 2), $held->session->writtenThrough());
         }
-        [$replacement, $dialer] = $this->replaceWithWelcomeHeld();
-        $replacement->release('b');
-        $this->network->within('a', $dialer->read(...));
+        [$replacement, $dialer, $acceptor] = $this->resumeWithDecisionReady();
+        $this->acceptDecisionBeforeOldClose($dialer, $acceptor);
         $this->network->run();
         foreach ($expected as $node => $lines) {
             $wire = $replacement->deliveredFrames($node);
@@ -1352,11 +1359,15 @@ final class PeerSessionResumeTest extends TestCase
         $second = $this->network->link('a', 'b');
         [, $dialer] = array_values($this->network->server('a')->getClients());
         [, $acceptor] = array_values($this->network->server('b')->getClients());
-        // The candidate activates on its next read: the acceptor reads the hello, the dialer the welcome.
-        $dialer->write();
+        $this->network->within('a', $dialer->write(...));
+        $this->network->within('b', $acceptor->read(...));
+        $this->network->within('b', $acceptor->write(...));
+        $this->network->within('a', $dialer->read(...));
+        $this->network->within('a', $dialer->write(...));
+        // The acceptor checks its activation timer before issuing the decision, the dialer on taking it.
         if ($node === 'a') {
             $this->network->within('b', $acceptor->read(...));
-            $acceptor->write();
+            $this->network->within('b', $acceptor->write(...));
         }
         $candidate = $node === 'a' ? $dialer : $acceptor;
         $reported = [];
@@ -2185,8 +2196,9 @@ final class PeerSessionResumeTest extends TestCase
         $server = $this->network->server('b');
         $node = $this->session('b', 'a');
         $old = $node->link();
-        // The accepting side keeps the replaced link bound until the dialer, still waiting for its ack, closes it.
-        $this->replaceWithWelcomeHeld();
+        // The accepting side has seen the dialer take the decision, but the retired pipe has not closed yet.
+        [, $dialer, $acceptor] = $this->resumeWithDecisionReady();
+        $this->acceptDecisionBeforeOldClose($dialer, $acceptor);
         $new = $node->link();
         self::assertNotSame($old, $new);
         self::assertTrue($old->isReplaced());
@@ -2288,17 +2300,35 @@ final class PeerSessionResumeTest extends TestCase
         return $prefix;
     }
 
-    /** @return array{ScriptedPeerPipe, PeerLink} Winning connection with its welcome still in flight to the dialer */
-    private function replaceWithWelcomeHeld(): array
+    /** @return array{ScriptedPeerPipe, PeerLink, PeerLink} Resume whose decision is readable at the dialer */
+    private function resumeWithDecisionReady(): array
     {
         $pipe = $this->network->link('a', 'b', self::WINDOW_PART_BYTES);
         [, $dialer] = array_values($this->network->server('a')->getClients());
         [, $acceptor] = array_values($this->network->server('b')->getClients());
-        $dialer->write();
-        $pipe->hold('b');
+        $this->network->within('a', $dialer->write(...));
         $this->network->within('b', $acceptor->read(...));
-        $acceptor->write();
-        return [$pipe, $dialer];
+        $this->network->within('b', $acceptor->write(...));
+        $this->network->within('a', $dialer->read(...));
+        $this->network->within('a', $dialer->write(...));
+        $this->network->within('b', $acceptor->read(...));
+        $this->network->within('b', $acceptor->write(...));
+        return [$pipe, $dialer, $acceptor];
+    }
+
+    /**
+     * @param PeerLink $dialer Resume requester with an unread positive decision
+     * @param PeerLink $acceptor Peer that waits for the dialer to switch
+     */
+    private function acceptDecisionBeforeOldClose(PeerLink $dialer, PeerLink $acceptor): void
+    {
+        $this->network->within('a', $dialer->read(...));
+        $this->network->within('a', fn () => $dialer->sendFrame(new PeerSessionAckDTO($dialer->nodeSession()->session->receivedThrough())));
+        for ($turn = 0; $turn < ScriptedPeerNetwork::MAX_ROUNDS && $acceptor->remoteIdentity() === null; ++$turn) {
+            $this->network->within('a', $dialer->write(...));
+            $this->network->within('b', $acceptor->read(...));
+        }
+        self::assertNotNull($acceptor->remoteIdentity());
     }
 
     /** Read a whole oversized donor frame, including its final delimiter, without advancing the other writer. */

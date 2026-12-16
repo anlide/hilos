@@ -26,11 +26,15 @@ final class ScriptedPeerPipe
      * @param string $dialerNodeId Node opening the connection
      * @param string $acceptorNodeId Node accepting the connection
      * @param int $capacityBytes Unread byte allowance per direction
+     * @param bool $delayDialerTls Whether the dialer waits for manual TLS completion
+     * @param bool $delayAcceptorTls Whether the acceptor waits for manual TLS completion
      */
     public function __construct(
         private readonly string $dialerNodeId,
         private readonly string $acceptorNodeId,
         int $capacityBytes = self::DEFAULT_CAPACITY_BYTES,
+        bool $delayDialerTls = false,
+        bool $delayAcceptorTls = false,
     ) {
         if ($dialerNodeId === $acceptorNodeId) {
             throw new InvalidArgumentException('The two pipe ends need distinct node IDs');
@@ -38,8 +42,8 @@ final class ScriptedPeerPipe
         if ($capacityBytes < 0) {
             throw new InvalidArgumentException('Pipe capacity cannot be negative');
         }
-        $this->dialer = new ScriptedPeerTransport($this, $dialerNodeId, $acceptorNodeId, $capacityBytes);
-        $this->acceptor = new ScriptedPeerTransport($this, $acceptorNodeId, $dialerNodeId, $capacityBytes);
+        $this->dialer = new ScriptedPeerTransport($this, $dialerNodeId, $acceptorNodeId, $capacityBytes, $delayDialerTls);
+        $this->acceptor = new ScriptedPeerTransport($this, $acceptorNodeId, $dialerNodeId, $capacityBytes, $delayAcceptorTls);
     }
 
     /** @return ScriptedPeerTransport Dialer's handle for both socket and transport */

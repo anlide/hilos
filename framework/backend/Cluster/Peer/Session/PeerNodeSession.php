@@ -87,6 +87,8 @@ final class PeerNodeSession
     /** Monotonic expiry after a writer cut, retained while the master changes event loops. */
     public ?float $disconnectDeadline = null;
     public ?EventLoopTimer $disconnectTimer = null;
+    /** @var ?WeakMap<PeerLink, float> Original read times of eligible hellos through resume activation */
+    public ?WeakMap $pendingHelloReadTimes = null;
     /** Invalidates callbacks from both a previous cut and a previous loop binding. */
     public private(set) int $disconnectGeneration = 0;
     /**

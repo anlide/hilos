@@ -12,6 +12,7 @@ use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
@@ -189,6 +190,10 @@ final class PeerLinkLaneTest extends TestCase
         $dialer->write();
         $this->network->within('a', $acceptor->read(...));
         $acceptor->write();
+        $this->network->within('b', $dialer->read(...));
+        $this->network->within('b', $dialer->write(...));
+        $this->network->within('a', $acceptor->read(...));
+        $this->network->within('a', $acceptor->write(...));
         $pulse = new PeerPingDTO('during replay');
         $acceptor->sendFrame($pulse);
         $replacement->hold('b');
@@ -197,10 +202,11 @@ final class PeerLinkLaneTest extends TestCase
         $this->network->run();
         $replay = $replacement->deliveredFrames('a');
         self::assertSame(PeerWelcomeDTO::MESSAGE_TYPE, ScriptedPeerTransport::frameType($replay[0]));
+        self::assertSame(PeerResumeDecisionDTO::MESSAGE_TYPE, ScriptedPeerTransport::frameType($replay[1]));
         $report = (new PeerProtectedModeNodeReportDTO(null, null, null, null, null))->toJson();
-        self::assertSame([$old[0], $pulse->toJson(), $report, $old[1], $old[2]], array_slice($replay, 1, count($old) + 2));
+        self::assertSame([$old[0], $pulse->toJson(), $report, $old[1], $old[2]], array_slice($replay, 2, count($old) + 2));
         $answer = RtSyncStreamFrame::ack($incoming->streamId, 1, 0, RtSyncStreamStatus::Skipped);
-        self::assertContains((new PeerRtSyncStreamDTO($answer))->toJson(), array_slice($replay, 3 + count($old)));
+        self::assertContains((new PeerRtSyncStreamDTO($answer))->toJson(), array_slice($replay, 4 + count($old)));
     }
 
     public function testOrdinaryControlBacklogStillClosesTheWriterAtItsByteLimit(): void

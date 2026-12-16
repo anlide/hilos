@@ -521,9 +521,7 @@ final class PeerServerRestartTest extends TestCase
             $sender->write();
         });
         $second = $this->network->link('a', 'b');
-        $this->relay($second, 'a', 'b');
-        $this->relay($second, 'b', 'a');
-        $this->relay($second, 'a', 'b');
+        $this->network->settleResumeBeforeOldClose($second, 'a', 'b');
         $this->relay($second, 'b', 'a');
         self::assertTrue($this->endpoint($first, 'a')->isReplaced());
         self::assertFalse($first->isCut());
@@ -611,9 +609,8 @@ final class PeerServerRestartTest extends TestCase
         for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
             $pipe = $this->network->link('a', 'b');
             $pipes[] = $pipe;
-            foreach ([['a', 'b'], ['b', 'a'], ['a', 'b'], ['b', 'a']] as [$sender, $receiver]) {
-                $this->relay($pipe, $sender, $receiver);
-            }
+            $this->network->settleResumeBeforeOldClose($pipe, 'a', 'b');
+            $this->relay($pipe, 'b', 'a');
         }
         $server = $this->network->server('a');
         $this->network->restart('b', silently: true);
@@ -658,9 +655,8 @@ final class PeerServerRestartTest extends TestCase
         for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
             $pipe = $this->network->link('a', 'b');
             $pipes[] = $pipe;
-            foreach ([['a', 'b'], ['b', 'a'], ['a', 'b'], ['b', 'a']] as [$sender, $receiver]) {
-                $this->relay($pipe, $sender, $receiver);
-            }
+            $this->network->settleResumeBeforeOldClose($pipe, 'a', 'b');
+            $this->relay($pipe, 'b', 'a');
         }
         $server = $this->network->server('a');
         $workingPipe = $pipes[array_key_last($pipes)];

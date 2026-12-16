@@ -8,6 +8,9 @@ use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\PeerAddress;
+use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Constants\EnvConstants;
@@ -113,17 +116,25 @@ final class ScriptedPeerNetwork
      * @param string $dialerNodeId Node opening the link
      * @param string $acceptorNodeId Node answering the hello
      * @param int $capacityBytes Maximum unread bytes per direction
+     * @param bool $delayDialerTls Whether the dialer waits for manual TLS completion
+     * @param bool $delayAcceptorTls Whether the acceptor waits for manual TLS completion
+     * @param ?PeerAddress $knownDialAddress Target address for a dial that already knows the acceptor's id
+     * @param ?PeerAddress $seedAddress Target address for a seed that learns the acceptor's id from TLS
      * @return ScriptedPeerPipe Connection the scenario can hold or cut
      */
     public function link(
         string $dialerNodeId,
         string $acceptorNodeId,
         int $capacityBytes = ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES,
+        bool $delayDialerTls = false,
+        bool $delayAcceptorTls = false,
+        ?PeerAddress $knownDialAddress = null,
+        ?PeerAddress $seedAddress = null,
     ): ScriptedPeerPipe {
         $dialer = $this->node($dialerNodeId);
         $acceptor = $this->node($acceptorNodeId);
         $number = count($this->pipes) + 1;
-        $pipe = new ScriptedPeerPipe($dialerNodeId, $acceptorNodeId, $capacityBytes);
+        $pipe = new ScriptedPeerPipe($dialerNodeId, $acceptorNodeId, $capacityBytes, $delayDialerTls, $delayAcceptorTls);
         $this->pipes[$number] = $pipe;
         $this->events[] = "p{$number} open {$dialerNodeId}>{$acceptorNodeId}";
         $pipe->afterCut(function () use ($number): void {
@@ -132,10 +143,17 @@ final class ScriptedPeerNetwork
         $pipe->onVanish = function (string $nodeId) use ($number): void {
             $this->events[] = "p{$number} vanished {$nodeId}";
         };
+        $dial = null;
+        if ($knownDialAddress !== null) {
+            $dial = new PeerDial($knownDialAddress);
+            $dial->remoteNodeId = $acceptorNodeId;
+        } elseif ($seedAddress !== null) {
+            $dial = new PeerDial($seedAddress);
+        }
         foreach ([$dialer, $acceptor] as $node) {
             $isDialer = $node === $dialer;
             $end = $pipe->endFor($node->id);
-            $from = $end->verifiedPeerName();
+            $from = $isDialer ? $acceptorNodeId : $dialerNodeId;
             $end->onFrameRead = function (string $line) use ($number, $from, $node): void {
                 $frameType = ScriptedPeerTransport::frameType($line);
                 if ($frameType !== null) {
@@ -146,7 +164,7 @@ final class ScriptedPeerNetwork
                 $end->onFrameRead = null;
                 $this->events[] = "{$node->id} closed p{$number}";
             };
-            $node->within(fn () => $node->attach($pipe, $isDialer, $onDrop));
+            $node->within(fn () => $node->attach($pipe, $isDialer, $onDrop, $isDialer ? $dial : null));
         }
 
         return $pipe;
@@ -206,6 +224,36 @@ final class ScriptedPeerNetwork
             }
         }
         Assert::fail("Peer network did not settle after " . self::MAX_ROUNDS . " rounds.\n" . implode("\n", array_slice($this->events, -20)));
+    }
+
+    /**
+     * Drives a live resume without running the old sockets' pending close portions.
+     *
+     * @param ScriptedPeerPipe $pipe Replacement connection
+     * @param string $dialerId Node dialing the replacement
+     * @param string $acceptorId Node accepting the replacement
+     */
+    public function settleResumeBeforeOldClose(ScriptedPeerPipe $pipe, string $dialerId, string $acceptorId): void
+    {
+        $dialer = array_find($this->server($dialerId)->getClients(), static fn ($link): bool => $link->getSocket() === $pipe->dialerEnd());
+        $acceptor = array_find($this->server($acceptorId)->getClients(), static fn ($link): bool => $link->getSocket() === $pipe->acceptorEnd());
+        Assert::assertInstanceOf(PeerLink::class, $dialer);
+        Assert::assertInstanceOf(PeerLink::class, $acceptor);
+        for ($round = 0; $round < 2; ++$round) {
+            $this->within($dialerId, $dialer->write(...));
+            $this->within($acceptorId, $acceptor->read(...));
+            $this->within($acceptorId, $acceptor->write(...));
+            $this->within($dialerId, $dialer->read(...));
+        }
+        Assert::assertNotNull($dialer->remoteIdentity());
+        if ($acceptor->candidateIdentity() !== null) {
+            $this->within($dialerId, static fn () => $dialer->sendFrame(new PeerPongDTO()));
+            for ($turn = 0; $turn < self::MAX_ROUNDS && $acceptor->candidateIdentity() !== null; ++$turn) {
+                $this->within($dialerId, $dialer->write(...));
+                $this->within($acceptorId, $acceptor->read(...));
+            }
+        }
+        Assert::assertNotNull($acceptor->remoteIdentity());
     }
 
     /**

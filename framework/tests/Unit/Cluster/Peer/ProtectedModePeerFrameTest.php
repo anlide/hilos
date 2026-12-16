@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
-use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\PeerLink;
@@ -192,7 +191,6 @@ final class ProtectedModePeerFrameTest extends TestCase
             $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
             self::assertSame($session, $server->freezeSession('follower'));
             $replay = $this->protectedModePeerFrames($peer);
-            self::assertInstanceOf(PeerWelcomeDTO::class, array_shift($replay));
             self::assertEquals([$frames[0]], $replay);
         }
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));

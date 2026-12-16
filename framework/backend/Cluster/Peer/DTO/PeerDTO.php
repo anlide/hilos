@@ -119,6 +119,8 @@ abstract class PeerDTO extends BaseDTO
         return match ($type) {
             PeerHelloDTO::MESSAGE_TYPE => PeerHelloDTO::fromArray($data),
             PeerWelcomeDTO::MESSAGE_TYPE => PeerWelcomeDTO::fromArray($data),
+            PeerResumeConfirmDTO::MESSAGE_TYPE => PeerResumeConfirmDTO::fromArray($data),
+            PeerResumeDecisionDTO::MESSAGE_TYPE => PeerResumeDecisionDTO::fromArray($data),
             PeerSessionAckDTO::MESSAGE_TYPE => PeerSessionAckDTO::fromArray($data),
             PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data, $json, deferConnectionsIndex: $deferConnectionsIndex),
             PeerTopicChangeDTO::MESSAGE_TYPE => PeerTopicChangeDTO::fromArray($data, $json),

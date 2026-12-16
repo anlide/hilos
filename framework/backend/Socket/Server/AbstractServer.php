@@ -316,12 +316,19 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
         try {
             $server->dropClient($client);
         } catch (ClusterException $failure) {
-            $cause = $failure->getPrevious();
-            if ($cause instanceof RandomException) {
-                throw $cause;
-            }
-            throw $failure;
+            throw self::clientIoEntropyCause($failure) ?? $failure;
         }
+    }
+
+    /**
+     * @internal Used by the client I/O guards before reporting a connection failure.
+     * @param Throwable $failure Client I/O or cleanup failure
+     * @return ?RandomException Original entropy refusal, including one carried by the peer write or close contract
+     */
+    public static function clientIoEntropyCause(Throwable $failure): ?RandomException
+    {
+        $cause = $failure instanceof ClusterException ? $failure->getPrevious() : $failure;
+        return $cause instanceof RandomException ? $cause : null;
     }
 
     /**
@@ -472,10 +479,12 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
                 if ($client->shouldClose()) {
                     self::dropClientAfterIo($this, $client);
                 }
-            } catch (RandomException $refusal) {
-                // The manager stops the node when client I/O or close cannot obtain entropy.
-                throw $refusal;
             } catch (Throwable $exception) {
+                $refusal = self::clientIoEntropyCause($exception);
+                if ($refusal !== null) {
+                    // The manager stops the node when client I/O or close cannot obtain entropy.
+                    throw $refusal;
+                }
                 // Everything else belongs to one client and ends here - logged, closed
                 // and dropped - so the remaining connections keep ticking and a line
                 // that does not parse cannot take the master process with it.

@@ -7,6 +7,10 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Closure;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
+use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
+use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
@@ -121,6 +125,39 @@ final class PeerTestSession
     {
         $session = $server->sessionClaimFor($nodeId);
         return $session === null ? null : new PeerHandshakeSession($session->id, $this->receivedThrough[$session->id] ?? 0);
+    }
+
+    /**
+     * Completes a kept resume with a simulated dialer, leaving any replay on the wire for the caller.
+     *
+     * @param PeerLink $link Acceptor that has read the hello
+     * @param Socket $far Simulated dialer's nonblocking socket
+     */
+    public static function confirmResume(PeerLink $link, Socket $far): void
+    {
+        $plan = $link->sessionPlan();
+        if (!$plan?->resume || $link->candidateIdentity() === null) {
+            return;
+        }
+        $link->write();
+        $welcome = PeerDTO::fromWire(socket_read($far, 65536, PHP_NORMAL_READ));
+        Assert::assertInstanceOf(PeerWelcomeDTO::class, $welcome);
+        Assert::assertTrue($welcome->keepNew);
+        Assert::assertSame($plan->id, $welcome->session->id);
+        $confirm = new PeerResumeConfirmDTO($plan->id)->toJson() . "\n";
+        Assert::assertSame(strlen($confirm), socket_write($far, $confirm));
+        self::readAvailable($link);
+
+        $link->write();
+        $decision = PeerDTO::fromWire(socket_read($far, 65536, PHP_NORMAL_READ));
+        Assert::assertInstanceOf(PeerResumeDecisionDTO::class, $decision);
+        Assert::assertTrue($decision->accepted);
+        Assert::assertSame($plan->id, $decision->sessionId);
+        if ($link->candidateIdentity() !== null) {
+            $pong = new PeerPongDTO()->toJson() . "\n";
+            Assert::assertSame(strlen($pong), socket_write($far, $pong));
+            self::readAvailable($link);
+        }
     }
 
     /**

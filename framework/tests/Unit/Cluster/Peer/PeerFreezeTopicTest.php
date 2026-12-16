@@ -1676,7 +1676,8 @@ final class PeerFreezeTopicTest extends TestCase
             $this->network->run();
             $resumed = $this->connect(self::WITNESS);
             self::assertSame($held, $this->session(self::LEADER, self::WITNESS));
-            self::assertSame([], $this->readyOutcomes($resumed->deliveredFrames(self::LEADER)));
+            self::assertSame([], $this->readyOutcomes($resumed->deliveredFrames(self::LEADER)),
+                json_encode(array_map(ScriptedPeerTransport::frameType(...), $resumed->deliveredFrames(self::LEADER))));
 
             for ($turn = 0; $turn < 4; ++$turn) {
                 $this->drainFreezeBudget(self::LEADER, $topic, $loop);

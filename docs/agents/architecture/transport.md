@@ -483,22 +483,31 @@ Version 50 added multipart freeze publications carrying window facts. Version 51
 carries typed orders and applied records in `browser_connections`. Version 52
 adds the numbered `peer_request_working` notification for confirmed agent
 signals. Version 53 adds transport byte limits to both handshake frames and
-checks admission in both directions.
+checks admission in both directions. Version 54 adds the link-local confirmation
+and decision frames for resuming a live session without changing either
+handshake frame's fields.
 
 **The start number.**
 
 - Both `peer_hello` and `peer_welcome` carry the required `start` field. The
   master generates one value per process start and sends the same value on
   all its links. Peers compare these values for equality.
-- When a candidate becomes active with a different start from the node's
-  session, that session ends with `NewStart` and the node departs with the end,
-  whether or not its working link had already closed. The peer closes every
+- When a fresh handshake recognizes a different start from the node's session,
+  that session ends with `NewStart` and the node departs with the end, even
+  if its working link had already closed. The peer closes every
   authenticated link of that node and start. A link replaced earlier closes as
   every replaced link does: on the peer's close or on its own silence deadline.
   The old session's pending frames and answer waits end there. The project
   receives the first contained cleanup failure on the peer server's connection
-  card even if scheduling the log summary fails. The new process joins through
-  a full handshake and can send and receive immediately.
+  card even if scheduling the log summary fails. The new candidate waits for
+  the old bindings to close before activating and publishing its join.
+- On `NewStart` the peer server remembers the ended session's certified node id
+  and start until the local peer server stops. Candidate admission uses that
+  pair to refuse a delayed hello or kept welcome from the retired process
+  before it can take the slot, during cleanup and after the new writer starts.
+  The refusal also holds if the recognized candidate closes. Ordinary session
+  ends such as `PeerEnded` and `Silence` leave that process eligible to dial
+  again with the same start.
 
 A restart takes the departure path of every other end of a session: the journal
 reads `Peer restarted`, `Peer left: <node> (new_start)`, then `Peer joined`.
@@ -519,11 +528,30 @@ A second link continuing the same session follows the rule for a duplicate link 
   `ack` ≥ 0, followed by the original frame fields. A reply can carry the
   receipt. At the end of the read pass, any receipt still due goes alone as
   `{"type":"peer_session_ack","ack":M}`, with integer `M` ≥ 1.
-- Both handshake frames carry `session`. A dialer sends its claim or null.
-  The acceptor's welcome always names a session. Both use the same object,
-  `{"id":"<16 hex>","receivedThrough":N}`, with integer `N` ≥ 0. The acceptor
-  mints the id for a fresh session. Matching id and remote start continue
-  a live session, and each peer replays only the outstanding suffix.
+- Both handshake frames carry `session`. After transport readiness, the dialer
+  sends its claim for the identified peer's live session, including its current
+  `receivedThrough`, or null when no live session is available. A seed dial
+  learns the peer's identity from its certificate after TLS; its address alone
+  does not determine the claim. The acceptor's welcome always names a session.
+  Both use the same object, `{"id":"<16 hex>","receivedThrough":N}`, with
+  integer `N` ≥ 0. The acceptor mints the id for a fresh session. A fresh
+  session uses the two-frame hello/welcome handshake. A refusal with
+  `keepNew: false` also ends after those two frames.
+- When `keepNew` is true and the welcome offers the dialer's still-live
+  session, the dialer checks the exact attempt and sends one
+  `peer_resume_confirm` on the same link with that id in `sessionId`. The
+  acceptor checks that exact candidate and current session generation
+  again, then sends one `peer_resume_decision` echoing `sessionId`; its
+  `accepted` field must be a boolean. The decision is queued before replay and
+  application output.
+  The dialer changes its writer only after a positive decision for the
+  expected attempt. Refusal, a stop before confirmation, or a stale or
+  repeated frame from a displaced attempt does not transfer the writer. A
+  displaced link stops reading before a late confirmation can reach the
+  dispatcher.
+- A matching session id and remote start continue a live session. Each peer
+  replays only the outstanding suffix after the receive cursor carried by the
+  other peer's handshake.
 
 **Resend capacity and waiting control frames.** Size the resend buffer for the
 control payload a node can send during the silence interval before its session
@@ -588,24 +616,26 @@ control position after the one the peer's handshake says it received. The
 upload stream separately replays its unacknowledged frames, including a
 release, in upload order.
 
-The side that dialed the replacing link closes the replaced one as soon as it
-activates the replacement; the other side switched first, stops reading the
-replaced link and waits for that close or for its own silence deadline. Neither
-close is the node's departure. The close drops the replaced link's remaining
-output and unread input. A link change alone does not settle the session's
-upload capacity; a delivered release returns its unused capacity, and the
-session end settles what remains. At master exit, the peer server finishes
-pending releases after the clients close and before the event loop is retired,
-including at the drain ceiling. Received worker debt stays charged until
-settlement.
+The dialer closes the old link after it activates the replacement on a
+positive decision. The acceptor keeps using the exact old writer until that
+pipe closes or the candidate supplies its first ordinary frame after the
+decision; it switches before applying that frame. Neither close is the node's
+departure. The close drops the replaced link's remaining output and unread
+input. A link change alone does not settle the session's upload capacity; a
+delivered release returns its unused capacity, and the session end settles
+what remains. At master exit, the peer server finishes pending releases after
+the clients close and before the event loop is retired, including at the drain
+ceiling. Received worker debt stays charged until settlement.
 
 **A cut link.**
 
 - When both peers agree to resume, the new link carries the unacknowledged
   suffix. The receiver accepts new numbered positions in sequence and drops
   duplicates. Accepted holds survive the link change and still dispatch by RT
-  readiness and shared keys. An unknown seed dial with a null claim starts a
-  fresh session.
+  readiness and shared keys. A seed dial with a null claim offers a fresh
+  session; the acceptor keeps it only when the duplicate-link rule below allows
+  the candidate. A seed that authenticates a peer with a live session claims
+  that session instead.
 - A cut takes the link off the node's route, and the side that dialed it dials
   again at once. The node is judged by its session, below: it stays online, and
   its RT copies and collection interest stay as they were.
@@ -762,19 +792,23 @@ end of the node's session.
 
 **A duplicate link.** Two nodes that dial each other at once, or a node that
 dials again while its old link still stands, end up with two links of one
-session. No exchange of its own settles which one works: the accepting node
-decides on the hello, and its `peer_welcome` carries the verdict in the
-required boolean `keepNew` (`PeerServer::shouldKeepCandidate()`).
+session. The accepting node judges the hello and sends its offer or refusal
+in the required boolean `keepNew` on `peer_welcome`
+(`PeerServer::shouldKeepCandidate()`). A kept resume offer then requires a
+confirmation and a decision on that link before the writers can switch.
 
 - The session must still apply. Then the link dialed by the smaller node id
   wins. A link dialed by the larger id is kept only while the node has no
   working link, no candidate and no dial of its own to the peer dialed by the
   smaller id (`PeerServer::candidateGivesWay()`). A dial of its own is a
-  dial in progress whose node id is known, or a dialed link still waiting for
-  its welcome; its target is named by the node id or by the name its
-  certificate carries (`PeerServer::hasDialInProgressTo()`).
-- A working link or a candidate to an earlier start of the peer counts for
-  nothing: that process is gone, and the new start ends its session.
+  dial in progress whose node id is known, a dialed link waiting for its
+  welcome, or a registered outgoing candidate waiting for activation. Its
+  target is named by the node id or by the name its certificate carries
+  (`PeerServer::hasDialInProgressTo()`).
+- The link comparison measures direction against links of the same start. A
+  candidate from a different start can take the slot from a candidate of the
+  held session before the old candidate's EOF. Other slot contests follow the
+  direction rule after the check for a retired start.
 - A new link of the same dialer replaces the working link or the candidate
   only when it resumes their session.
 - A node holds one handshake of its own to a peer at a time. It dials the same
@@ -783,50 +817,77 @@ required boolean `keepNew` (`PeerServer::shouldKeepCandidate()`).
   last. So a dial whose peer is known waits while another dial of the node to
   that peer connects or its link waits for the welcome, and that dial's
   outcome — a failed connect, a close, a welcome taken — wakes it
-  (`PeerServer::driveDial()`). Two links of the same dialer still meet when a
-  seed does not know its peer yet, or when a dial starts while the previous
-  link's activation waits: the second link then offers a fresh session; it is
-  refused, and the session the first link works for goes on. The refusal
-  lasts only while that link stands: once it closes, or its silence deadline
-  closes it, the next dial is judged afresh.
-- The dialing node always takes a refusal. With `keepNew` false the accepting
-  node writes the welcome and closes the link once it is written, and the
-  dialer still learns which seed it reached. With `keepNew` true the accepting
-  node activates the link at once, the welcome ahead of every frame the
-  activation queues; the dialing node checks the same rule against its own
-  state and activates the link, or gives way when the rule does not hold there
-  (`PeerLink::giveWay()`): it activates nothing, reads nothing more and leaves
-  the close to the other side or to its own silence deadline. A kept welcome
-  that offers a fresh session against the dialing node's own working link is
-  taken: the accepting node would have refused the link had it still held
-  that one, so that link is lost there, and the new session ends the old one —
-  one departure on each side, for the session that ended.
+  (`PeerServer::driveDial()`). Seeds whose targets are unknown at TCP time can
+  reach TLS together. Once TLS identifies a seed's peer, its hello waits to
+  claim a held session while another outgoing link to that peer awaits its
+  welcome or finishes activation (`PeerServer::shouldWaitToClaimSession()`).
+  The welcome, activation or close wakes the waiting link. A certified
+  welcome that changes the dial's stored target also wakes the former
+  target's dials. When the held session ends, its waiting links wake even if
+  it already had no writer. A waiting link keeps its own silence deadline and
+  takes the live session id and receive position when it can queue hello, or
+  sends a null claim if the session has ended. Two first-contact hellos can
+  still carry null claims. The acceptor refuses a fresh candidate when the
+  current link holds, and the current session continues. The refusal lasts
+  while that link stands. Once it closes, including on its silence deadline,
+  the next dial is judged afresh.
+- `keepNew: false` remains a refusal: the acceptor writes the welcome and
+  closes the link once it is written, and the dialer still learns which seed
+  it reached. No resume confirmation follows. With `keepNew: true`, the dialer
+  applies the same duplicate-link rule to its own state. If it gives way
+  (`PeerLink::giveWay()`), it activates nothing, reads nothing more and leaves
+  the close to the other side or to its own silence deadline. A welcome for a
+  fresh session activates through the original two-frame handshake. If the
+  welcome offers the held live session, the dialer confirms that session on
+  this link and waits for its one decision before switching writers.
+- A kept welcome that offers a fresh session against the dialing node's own
+  working link is taken: the accepting node would have refused the link had it
+  still held that one, so that link is lost there, and the new session ends
+  the old one — one departure on each side, for the session that ended.
 - A `peer_welcome` without `keepNew`, or with a value that is not a boolean, is
   refused with `PeerTransportException`. `peer_ready`, `peer_ready_ack` and
   `peer_drain` are gone from the protocol: a frame of one of those types is an
   unknown type, and the link is dropped.
 
-The dialing node applies the accepting node's rule to its own state, and two
-links of the same dialer that both resume one session never meet, so one
-session keeps one working link and both ends pick the same one without a third
-round of frames.
+The dialing node applies the accepting node's rule to its own state and
+serializes its claims to a held session. A seed claim starts only after TLS has
+identified the peer. The hello of a dial that timed out can still be readable
+after a successor takes over, so the acceptor finishes the bounded transport
+read before admitting it. Native TLS gets a readiness turn to observe a close
+behind decrypted bytes on a hello that carries a session claim. EOF or a read
+failure observed there leaves the current writer in place. The original
+monotonic read time of a timely, eligible hello anchors the deadline through
+the entire confirmation exchange; later frames do not restart it.
 
-**What becomes of the old link.** It is marked replaced
-(`PeerLink::markReplaced()`): it parses and writes nothing more, and no ping
-goes on it. The side that switched last — the one that dialed the winner —
-closes it at once; the other side stops reading it and waits for that close or
-for its own silence deadline. Neither close is read as the node leaving, on
-either side, and neither ends the node's session: that link is no longer its
-writer, and its silence counts for nothing past what it heard before it was
-replaced. A given-way or refused link never joined the session and counts for
-nothing at all.
+**What becomes of the old link.** The dialer installs the new writer only
+when it reads a positive decision for its expected resume attempt. It installs
+that writer before processing later frames in the same read, marks the old
+writer replaced, and closes that old link. On the acceptor, the decision is
+queued before replay and application output. While the exact old writer is
+still usable, it remains active until that pipe closes or the candidate carries
+its first ordinary frame after the decision. The acceptor switches before
+applying that frame, under the new writer. If no old writer remains, the
+acceptor may activate the candidate as soon as the decision is in its FIFO. A
+replaced link parses and writes nothing more, and no ping goes on it.
 
-- What the old link was to carry is sent again by the session: the numbered
-  frames from the `receivedThrough` of the handshake (HIL-2354, HIL-2355), and
-  the RT stream by sending again its parts not answered yet (HIL-2356). A frame
-  addressed through the replaced link goes to the session's writer, or waits in
-  the session's queue while it has none, when it is numbered, and is refused
-  when it is not.
+If the candidate closes before the dialer reads the decision, the old common
+pipe remains the writer while it is still usable. A refusal, stop before
+confirmation, or late frame from a displaced attempt leaves that writer in
+place. Losing the common pipe after the handover is an ordinary link cut and
+opens the normal resume window. Closing or replacing a link is not a node
+departure: neither close ends the live session, and the old link's silence
+counts for nothing past what it heard before replacement. A given-way or
+refused link never joined the session and counts for nothing at all.
+
+- What the old link was to carry is sent again by the session. At attach, each
+  peer uses the other peer's handshake cursor as the confirmed prefix and
+  replays numbered positions after it. Positions not read from the old pipe
+  keep their sequence; positions queued between links follow the saved suffix.
+  The acceptor's decision precedes this replay in its FIFO. RT parts retain
+  their marks among the replayed control positions, and the upload stream
+  replays its own unacknowledged positions. A frame addressed through the
+  replaced link goes to the session's writer, or waits in the session's queue
+  while it has none, when it is numbered, and is refused when it is not.
 - Unnumbered frames of the old link — votes, the leader's heartbeat, the clock,
   a frozen node's report — are lost: they are `unguaranteed`, and the next one
   replaces the lost one.
@@ -2029,8 +2090,9 @@ How a row is read:
   even when it carries no mark of its own.
 - `peer_signal`, `peer_client_signal` and `peer_client_fanout` select their
   class from the signal they carry through `frameDelivery()`.
-- The handshake and the keepalive of a link stay below the session, which
-  numbers none of their frames and carries none of them over to another link.
+- The handshake, the link-local resume confirmation and decision, and the
+  keepalive stay below the session. The session numbers none of these frames
+  and carries none of them over to another link.
 
 The receiving session holds marked control until its terminal RT prefix
 and all of the frame's shared keys are ready. `agentIdsOf()` derives the keys
@@ -2060,6 +2122,8 @@ The ordinary session ACK covers the numbered position.
 | **Link** | | | | | | |
 | `peer_hello` | the handshake stalls, 5 s of silence closes the link, and it is dialed again | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_welcome` | as `peer_hello`. It carries the accepting node's verdict on the link in `keepNew` | `unguaranteed`, below the session | `control` | no | — | today |
+| `peer_resume_confirm` | one confirmation for the offered live session on this link; a new attempt starts with a new hello | `unguaranteed`, below the session | `control` | no | — | today |
+| `peer_resume_decision` | one acceptor decision for that confirmation; it is not replayed on another link | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_session_ack` | the next acknowledgment covers it | `unguaranteed`, standalone session receipt | `control` | no | — | today |
 | `peer_ping` | another ping follows a second later; 5 s of silence closes the link | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_pong` | as `peer_ping`: any byte from the peer counts as heard | `unguaranteed`, below the session | `control` | no | — | today |

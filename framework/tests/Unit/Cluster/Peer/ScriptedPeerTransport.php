@@ -17,11 +17,14 @@ final class ScriptedPeerTransport implements SocketTransportInterface
     public private(set) array $deliveredFrames = [];
     public private(set) int $movedBytes = 0;
     public private(set) bool $vanished = false;
+    /** @var ?Closure(string): void Observer of one nonempty transport read */
+    public ?Closure $onReadBatch = null;
     /** @var ?Closure(string): void Network journal observing complete lines while this end has a peer link */
     public ?Closure $onFrameRead = null;
 
     /** @var ?Closure(): void Bound link's readiness notification */
     private ?Closure $wake = null;
+    private bool $handshakePending;
     private bool $waitingForWrite = false;
     private string $readable = '';
     private ?string $held = null;
@@ -36,13 +39,16 @@ final class ScriptedPeerTransport implements SocketTransportInterface
      * @param string $nodeId Node that owns this handle
      * @param string $peerNodeId Node identified by the peer certificate
      * @param int $capacityBytes Maximum unread bytes at this end
+     * @param bool $delayTls Whether this end waits for manual TLS completion
      */
     public function __construct(
         private readonly ScriptedPeerPipe $pipe,
         private readonly string $nodeId,
         private readonly string $peerNodeId,
         private readonly int $capacityBytes,
+        bool $delayTls = false,
     ) {
+        $this->handshakePending = $delayTls;
     }
 
     /**
@@ -78,10 +84,14 @@ final class ScriptedPeerTransport implements SocketTransportInterface
      */
     public function read(int $length): string
     {
+        if ($this->handshakePending) {
+            return '';
+        }
         $bytes = substr($this->readable, 0, $length);
         $this->readable = substr($this->readable, strlen($bytes));
         $this->movedBytes += strlen($bytes);
         if ($bytes !== '') {
+            $this->onReadBatch?->__invoke($bytes);
             $sender = $this->pipe->receiverFor($this->nodeId);
             if ($sender->waitingForWrite) {
                 $sender->waitingForWrite = false;
@@ -103,10 +113,13 @@ final class ScriptedPeerTransport implements SocketTransportInterface
 
     /**
      * @param string $data Bytes offered to the far end
-     * @return int Bytes accepted, including bytes lost to a connection fault
+     * @return int Bytes accepted, zero while TLS is pending or the pipe is full
      */
     public function write(string $data): int
     {
+        if ($this->handshakePending) {
+            return 0;
+        }
         if ($this->vanished) {
             return strlen($data);
         }
@@ -137,28 +150,47 @@ final class ScriptedPeerTransport implements SocketTransportInterface
         return $this->pipe->isCut() && $this->readable === '';
     }
 
-    /** @return bool Always false for an already authenticated test connection */
+    /** @return bool Whether local TLS completion is still pending */
     public function needsHandshake(): bool
     {
-        return false;
+        return $this->handshakePending;
     }
 
-    /** @return bool Always true because the peer identity is already available */
-    public function advanceHandshake(): bool
+    /** @return int|bool True when ready, zero while pending, false if cut with nothing left to read */
+    public function advanceHandshake(): int|bool
     {
-        return true;
+        if (!$this->handshakePending) {
+            return true;
+        }
+        return $this->isEndOfStream() ? false : 0;
     }
 
-    /** @return string Node ID vouched for by this end */
-    public function verifiedPeerName(): string
+    /** Publishes local TLS readiness and wakes the bound link even with an empty input buffer. */
+    public function completeHandshake(): void
     {
-        return $this->peerNodeId;
+        if (!$this->handshakePending || $this->vanished || $this->isEndOfStream()) {
+            return;
+        }
+        $this->handshakePending = false;
+        $this->wake?->__invoke();
+    }
+
+    /** @return ?string Node ID vouched for by this end after TLS completion */
+    public function verifiedPeerName(): ?string
+    {
+        return $this->handshakePending ? null : $this->peerNodeId;
     }
 
     /** @internal Keep subsequent writes in flight until release or cut. */
     public function holdIncoming(): void
     {
         $this->held ??= '';
+    }
+
+    /** @return ?string Bytes still held back from the local reader */
+    public function heldInput(): ?string
+    {
+        return $this->held;
     }
 
     /** @internal Append held bytes behind any older readable bytes. */
@@ -246,7 +278,7 @@ final class ScriptedPeerTransport implements SocketTransportInterface
     {
         if ($this->held === null) {
             $this->readable .= $bytes;
-            if ($bytes !== '') {
+            if ($bytes !== '' && !$this->handshakePending) {
                 $this->wake?->__invoke();
             }
         } else {

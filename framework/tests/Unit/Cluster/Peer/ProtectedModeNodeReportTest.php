@@ -1088,6 +1088,7 @@ final class ProtectedModeNodeReportTest extends TestCase
             return [$link, $far];
         }
         $this->feed($link, $far, $this->hello($nodeId, $role, PeerTestStart::SAME, $this->peerSession->claimFor($server, $nodeId)));
+        PeerTestSession::confirmResume($link, $far);
         if ($certifiedName === null) {
             $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId);
         }
