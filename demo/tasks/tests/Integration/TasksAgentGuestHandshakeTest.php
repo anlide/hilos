@@ -5,15 +5,20 @@ declare(strict_types=1);
 namespace Demo\Tasks\Tests\Integration;
 
 use Demo\Tasks\Agents\TasksAgent;
+use Demo\Tasks\Constants\TasksSignalConstants;
 use Demo\Tasks\Database\Object\Collection\Guests as ObjectGuests;
 use Demo\Tasks\Database\TasksDbContext;
 use Demo\Tasks\Hilos;
 use Demo\Tasks\Runtime\View\Context\TasksRtContext;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\HilosException;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
 
@@ -49,27 +54,44 @@ final class TasksAgentGuestHandshakeTest extends IntegrationTestCase
     }
 
     /**
-     * A new cookie gets a guest row, an anonymous connection, and no account.
+     * An anonymous handshake sends the guest's name and mints no account.
      *
      * @throws HilosException On database or runtime failure
      */
     public function testAnonymousHandshakeNamesAGuestAndMintsNoUser(): void
     {
         $token = RandomHelper::hex(16);
+        $acceptKey = 'tasks-guest-ak';
+        $name = 'Guest1357';
+        $this->guests()->ensureForSession($token, $name);
         $usersBefore = count(Hilos::$db->users->listAll());
 
-        $this->handshake($token, 'tasks-guest-ak');
+        $this->handshake($token, $acceptKey);
 
         self::assertCount($usersBefore, Hilos::$db->users->listAll(), 'A visitor mints no user');
 
         $guest = $this->guests()->findBySessionToken($token);
         self::assertNotNull($guest);
-        self::assertMatchesRegularExpression('/^Guest\d{4}$/', $guest->name);
+        self::assertSame($name, $guest->name);
 
-        $connection = Hilos::$rt->connections['tasks-guest-ak'];
+        $connection = Hilos::$rt->connections[$acceptKey];
         self::assertNotNull($connection);
         self::assertNull($connection->userId);
         self::assertSame($token, $connection->sessionToken);
+
+        do {
+            $signal = Hilos::$sr->getNextQueuedSignal();
+        } while ($signal !== null && $signal->signalName->getName() !== TasksSignalConstants::GUEST_IDENTITY);
+
+        self::assertNotNull($signal, 'The anonymous handshake sends a guest identity');
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
+
+        WireContract::read('frame/guest_identity.json', dirname(__DIR__) . '/wire-contracts')->prove([
+            'anonymous' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     /**
@@ -80,10 +102,20 @@ final class TasksAgentGuestHandshakeTest extends IntegrationTestCase
     public function testReturningVisitorKeepsTheSameGuestName(): void
     {
         $token = RandomHelper::hex(16);
+        $acceptKey = 'tasks-guest-ak-1';
+        $usersBefore = count(Hilos::$db->users->listAll());
 
-        $this->handshake($token, 'tasks-guest-ak-1');
+        $this->handshake($token, $acceptKey);
+
+        $connection = Hilos::$rt->connections[$acceptKey];
+        self::assertNotNull($connection);
+        self::assertNull($connection->userId);
+        self::assertSame($token, $connection->sessionToken);
+        self::assertCount($usersBefore, Hilos::$db->users->listAll(), 'A new visitor mints no user');
+
         $first = $this->guests()->findBySessionToken($token);
         self::assertNotNull($first);
+        self::assertMatchesRegularExpression('/^Guest\d{4}$/', $first->name);
 
         $this->handshake($token, 'tasks-guest-ak-2');
         $second = $this->guests()->findBySessionToken($token);
@@ -141,7 +173,7 @@ final class TasksAgentGuestHandshakeTest extends IntegrationTestCase
     }
 
     /**
-     * Reads the guest rows straight off the object collection.
+     * Accesses the guest rows for fixture setup and assertions.
      *
      * The lookup by token is the persistence layer's, not the demo API's: nothing
      * in the product asks "who is this token's guest" outside the handshake, so

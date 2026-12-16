@@ -1,0 +1,5 @@
+{
+  "cases": {
+    "request": { "from": "browser", "frame": { "type": "covered" } }
+  }
+}

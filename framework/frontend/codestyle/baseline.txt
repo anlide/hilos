@@ -29,25 +29,3 @@ STYLE-INLINE framework/frontend/vue/src/admin/logs/HilosLogsViewPage.vue 1 # HIL
 STYLE-INLINE framework/frontend/vue/src/auth/HilosAuthSurface.vue 1 # HIL-449
 STYLE-INLINE framework/frontend/vue/src/auth/HilosMagicLinkPage.vue 1 # HIL-449
 STYLE-INLINE framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue 1 # HIL-449
-
-# WIRE-CONTRACT — one record per contract, grouped by the leaf that covers it; keep the group headers (docs/agents/testing/wire-contracts.md)
-# HIL-2571 connection frames
-# HIL-2572 page and group subscription
-# HIL-2575 table frames the server sends
-# HIL-2576 file upload
-# HIL-2577 sign-in and registration
-# HIL-2578 OAuth and passkey
-# HIL-2579 second factor and step-up
-# HIL-2580 profile editing
-# HIL-2581 session
-# HIL-2582 account deletion, data export, agreements
-# HIL-2583 Users and Security
-# HIL-2586 Legal administration
-# HIL-2587 Maintenance and Backup
-# HIL-2588 Logs and Daemon
-# HIL-2590 Status
-# HIL-2591 Communications, notification center, push
-# HIL-2595 ecommerce-shop
-# HIL-2596 strict guard
-WIRE-CONTRACT demo/polls/tests/wire-contracts/frame/guest_identity.json 1 # HIL-2596
-WIRE-CONTRACT demo/tasks/tests/wire-contracts/frame/guest_identity.json 1 # HIL-2596

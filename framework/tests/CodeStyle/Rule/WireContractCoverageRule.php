@@ -7,16 +7,38 @@ namespace Hilos\Tests\CodeStyle\Rule;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Hilos;
+use Hilos\Socket\WebSocket\WebSocketFrameDTO;
 use Hilos\Tests\CodeStyle\SourceScanner;
 use Hilos\Tests\CodeStyle\Throws\ClassRecord;
 use Hilos\Tests\CodeStyle\Throws\CrossFileRule;
 use Hilos\Tests\CodeStyle\Throws\MethodRecord;
 use Hilos\Tests\CodeStyle\Throws\SourceIndex;
 use Hilos\Tests\CodeStyle\Violation;
+use PhpParser\Error;
+use PhpParser\Node;
+use PhpParser\Node\Arg;
+use PhpParser\Node\Expr;
+use PhpParser\Node\Expr\ArrowFunction;
+use PhpParser\Node\Expr\Assign;
+use PhpParser\Node\Expr\AssignOp\Concat;
+use PhpParser\Node\Expr\BinaryOp\Equal;
+use PhpParser\Node\Expr\BinaryOp\Identical;
+use PhpParser\Node\Expr\BinaryOp\NotEqual;
+use PhpParser\Node\Expr\BinaryOp\NotIdentical;
+use PhpParser\Node\Expr\Closure;
+use PhpParser\Node\Expr\MethodCall;
+use PhpParser\Node\Expr\PropertyFetch;
+use PhpParser\Node\Expr\Variable;
+use PhpParser\Node\FunctionLike;
+use PhpParser\Node\Identifier;
+use PhpParser\Node\Stmt\Expression;
+use PhpParser\NodeFinder;
+use PhpParser\NodeTraverser;
+use PhpParser\NodeVisitor\ParentConnectingVisitor;
+use PhpParser\ParserFactory;
 
 /**
- * Enforces wire-contracts.md: every contract the server declares is proven on both sides
- * of the wire, or is recorded as owed in the baseline.
+ * Enforces the sample and test requirements of wire-contracts.md for server declarations.
  *
  * Three kinds of contract are declared on the server, and each is read off the
  * index alone: an action — a key of a page's own ACTIONS or an agent's own AGENT_ACTIONS; the
@@ -27,22 +49,22 @@ use Hilos\Tests\CodeStyle\Violation;
  * handleFrame, in either order of the operands. A binary frame follows the OPCODE_BINARY case of
  * handleFrame to onFrameBinary, which names it by the queued signal type. Every name is read the way it stands
  * in the source: a class constant whose value, followed through constants, is a string literal.
- * Anything else is a line of its own, at its place: an unreadable declaration is a contract the
- * guard cannot see, so it is never passed in silence and never recorded as debt — it is fixed. The
- * same holds for the anchors the rule reads by — the page base, the agent base, the frame reader
- * with its handleFrame, and the signal key: one that is gone would silence a whole kind, and the
- * silence would read as every contract of that kind paid off. A handleFrame that compares no
- * payload declares no text frame; that is an empty list, not a line.
+ * The guard reports unreadable declarations at their source and missing anchors on the rule
+ * file. Its anchors are the page base, the agent base, the frame reader with its handleFrame,
+ * and the signal key. A handleFrame with no payload discriminator declares no text frame.
  *
  * A contract belongs to the owner whose source root holds the declaration that names it — the
  * framework or one demo — and is proven when three things hold at once: its sample
  * `<home>/<kind>/<name>.json` exists, and the literal `'<kind>/<name>.json'` stands in at least
  * one PHP test and one browser test of that same owner. A missing piece is one line per
- * contract, addressed to the sample from the repository root, so the baseline record names the
- * contract itself and survives the declaration moving to another file.
+ * contract, addressed to the sample from the repository root. Both baseline parsers reject
+ * WIRE-CONTRACT records.
  *
- * The rule only asks whether the sample of a declared contract is there; it never reads a home
- * wide, so a sample with no declaration behind it is left alone here.
+ * The two subscription updates owe browser proof when a production sender appears. The two
+ * Superfan actions also owe it as soon as an SDK or project implements either Superfan page.
+ * The sample and PHP proof are required throughout.
+ *
+ * The full run checks existing samples against the addresses read here and on the browser side.
  */
 final class WireContractCoverageRule implements CrossFileRule
 {
@@ -91,29 +113,11 @@ final class WireContractCoverageRule implements CrossFileRule
 
     private const string ON_FRAME_BINARY = 'onFrameBinary';
 
-    /** The property holding a frame's whole payload, read on whichever variable handleFrame names it by. */
     private const string PAYLOAD = 'payload';
 
-    /**
-     * Operators that compare a payload with a name on the wire.
-     *
-     * @var list<int>
-     */
-    private const array EQUALITY = [T_IS_IDENTICAL, T_IS_NOT_IDENTICAL, T_IS_EQUAL, T_IS_NOT_EQUAL];
+    private const string FRAGMENTED_PAYLOAD = 'fragmentedPayload';
 
-    /**
-     * Tokens that end an operand of an equality: everything binding looser than it, and what stands
-     * between statements and arguments. What binds tighter stays inside the operand and is judged with it.
-     *
-     * @var list<int|string>
-     */
-    private const array OPERAND_END = [
-        ';', ',', '?', ':', '=', '{', '}', '|', '^', T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG, T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG,
-        T_IS_IDENTICAL, T_IS_NOT_IDENTICAL, T_IS_EQUAL, T_IS_NOT_EQUAL, T_BOOLEAN_AND, T_BOOLEAN_OR, T_LOGICAL_AND, T_LOGICAL_OR,
-        T_LOGICAL_XOR, T_COALESCE, T_DOUBLE_ARROW, T_PLUS_EQUAL, T_MINUS_EQUAL, T_MUL_EQUAL, T_DIV_EQUAL, T_CONCAT_EQUAL, T_MOD_EQUAL,
-        T_POW_EQUAL, T_AND_EQUAL, T_OR_EQUAL, T_XOR_EQUAL, T_SL_EQUAL, T_SR_EQUAL, T_COALESCE_EQUAL, T_RETURN, T_ECHO, T_PRINT,
-        T_THROW, T_YIELD, T_YIELD_FROM, T_CASE, T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE,
-    ];
+    private const string SEND_PONG = 'sendPong';
 
     private const string KIND_ACTION = 'action';
 
@@ -149,6 +153,13 @@ final class WireContractCoverageRule implements CrossFileRule
     private const string SIDE_PHP = 'PHP';
 
     private const string SIDE_BROWSER = 'browser';
+
+    private const array BROWSER_CONDITIONS = [
+        'demo/chat/tests/wire-contracts/action/superfan_agent_run_start.json' => true,
+        'demo/chat/tests/wire-contracts/action/superfan_agent_run_stop.json' => true,
+        'framework/tests/wire-contracts/frame/group_update_subscription.json' => true,
+        'framework/tests/wire-contracts/frame/page_update_subscription.json' => true,
+    ];
 
     /**
      * File name endings that make a file a test, by extension, for each side of the wire.
@@ -268,13 +279,48 @@ final class WireContractCoverageRule implements CrossFileRule
      */
     public function check(SourceIndex $index): iterable
     {
+        ['contracts' => $contracts, 'violations' => $violations] = $this->readDeclarations($index);
+        $named = $this->namedAddresses(array_values(array_unique(array_column($contracts, 'owner'))));
+        foreach ($contracts as $samplePath => $contract) {
+            $violations = [...$violations, ...$this->judge($samplePath, $contract, $named[$contract['owner']])];
+        }
+
+        usort($violations, static fn(Violation $left, Violation $right): int
+            => [$left->relativePath, $left->line, $left->message] <=> [$right->relativePath, $right->line, $right->message]);
+
+        yield from $violations;
+    }
+
+    /**
+     * Page names with no own browser signal can keep an existing reply sample live. Only page
+     * replies declared through BROWSER require new coverage from this rule.
+     *
+     * @param SourceIndex $index Indexed source tree of every production root
+     * @return array{
+     *   contracts: array<string, array{owner: string, kind: string, name: string, path: string, line: int, by: string}>,
+     *   addresses: list<string>,
+     *   violations: list<Violation>,
+     * } Contracts requiring proof, all declared sample paths, and declaration findings
+     */
+    public function readDeclarations(SourceIndex $index): array
+    {
         $read = [
             ...$this->readAnchors($index),
             ...$this->readFrames($index),
             ...$this->readTextFrames($index),
             ...$this->readBinaryFrames($index),
         ];
+        $pageAddresses = [];
         foreach ($index->classes() as $class) {
+            $owner = $this->ownerOf($class->path);
+            if ($owner !== null && isset($class->qualifiedConstants[self::PAGE]) && $this->reaches($index, $class, $this->pageBase)) {
+                $name = $this->literal($index, $class, $class->qualifiedConstants[self::PAGE], []);
+                if ($name !== null) {
+                    $pageAddresses[$this->samplePath(['owner' => $owner, 'kind' => self::KIND_PAGE, 'name' => $name])] = true;
+                } elseif (strcasecmp($class->name, $this->pageBase) !== 0) {
+                    $read[] = $this->unresolved($class->path, $class->line, $class->shortName() . '::' . self::PAGE);
+                }
+            }
             $read = [
                 ...$read,
                 ...$this->readActions($index, $class, self::ACTIONS, $this->pageBase),
@@ -294,15 +340,7 @@ final class WireContractCoverageRule implements CrossFileRule
         foreach ($contracts as $contract) {
             $first[$this->samplePath($contract)] ??= $contract;
         }
-        $named = $this->namedAddresses(array_values(array_unique(array_column($first, 'owner'))));
-        foreach ($first as $samplePath => $contract) {
-            $violations = [...$violations, ...$this->judge($samplePath, $contract, $named[$contract['owner']])];
-        }
-
-        usort($violations, static fn(Violation $left, Violation $right): int
-            => [$left->relativePath, $left->line, $left->message] <=> [$right->relativePath, $right->line, $right->message]);
-
-        yield from $violations;
+        return ['contracts' => $first, 'addresses' => array_keys($first + $pageAddresses), 'violations' => $violations];
     }
 
     /**
@@ -318,7 +356,8 @@ final class WireContractCoverageRule implements CrossFileRule
         if (!is_file($this->treeRoot . '/' . $samplePath)) {
             $missing[] = 'no sample file';
         }
-        foreach ([self::SIDE_PHP, self::SIDE_BROWSER] as $side) {
+        $required = isset(self::BROWSER_CONDITIONS[$samplePath]) ? [self::SIDE_PHP] : [self::SIDE_PHP, self::SIDE_BROWSER];
+        foreach ($required as $side) {
             if (!isset($named[$side][$address])) {
                 $missing[] = "no {$side} test names '{$address}'";
             }
@@ -484,6 +523,14 @@ final class WireContractCoverageRule implements CrossFileRule
         $declarer = $this->declaringClass($index, $class, self::PAGE);
         $name = $declarer === null ? null : $this->literal($index, $declarer, $declarer->qualifiedConstants[self::PAGE], []);
         if ($declarer === null || $name === null) {
+            if ($declarer !== null
+                && strcasecmp($declarer->name, $this->pageBase) !== 0
+                && $this->ownerOf($declarer->path) !== null
+                && $this->reaches($index, $declarer, $this->pageBase)
+            ) {
+                // The declaration itself is reported once, even when several pages use it.
+                return [];
+            }
             return [$this->unresolved($class->path, $class->line, $class->shortName()
                 . ' answers a page subscription through BROWSER, and its PAGE')];
         }
@@ -589,8 +636,19 @@ final class WireContractCoverageRule implements CrossFileRule
         }
 
         $by = $reader->shortName() . '::' . self::HANDLE_FRAME;
+        try {
+            $comparisons = $this->payloadComparisons($method);
+        } catch (Error $error) {
+            return [$this->refusal($reader->path, $method->bodyLine + $error->getStartLine() - 1, "{$by} cannot be read")];
+        }
+
         $read = [];
-        foreach ($this->payloadComparisons($method) as [$line, $operand]) {
+        foreach ($comparisons as [$line, $operand]) {
+            if ($operand === null) {
+                $read[] = $this->refusal($reader->path, $line, "{$by} uses the frame payload or DTO in an unsupported form:"
+                    . ' the guard reads a text frame only from $frame->payload === Class::CONSTANT');
+                continue;
+            }
             if (preg_match(self::CLASS_CONSTANT, $operand) !== 1) {
                 $read[] = $this->refusal($reader->path, $line, "{$by} compares the frame payload with something that is not a class"
                     . " constant ({$operand}): the guard reads a text frame only from \$frame->payload === Class::CONSTANT");
@@ -744,72 +802,118 @@ final class WireContractCoverageRule implements CrossFileRule
     }
 
     /**
-     * Reads the comparisons lexically off the compact body, the way caseLabels reads the labels:
-     * each equality operator whose one operand is exactly `$variable->payload` yields the other
-     * operand's text. An operand runs from the operator to the first token that binds looser, or
-     * to the bracket that encloses the comparison; brackets inside it travel with it. A payload
-     * handed to a call first is no comparison of the payload, and is not read.
-     *
      * @param MethodRecord $method The reader's handleFrame
-     * @return list<array{0: int, 1: string}> Source line of the operator and the other operand's text, whitespace dropped, in source order
+     * @return list<array{int, ?string}> Source line and comparison operand, or null for unsupported use
      */
     private function payloadComparisons(MethodRecord $method): array
     {
-        $tokens = $this->significantTokens($method->bodySource);
+        $frames = array_keys($method->variableTypes, WebSocketFrameDTO::class, true);
+        $source = self::OPEN_TAG . $method->bodySource;
+        $nodes = (new ParserFactory())->createForHostVersion()->parse($source);
+        $nodes = (new NodeTraverser(new ParentConnectingVisitor()))->traverse($nodes ?? []);
         $comparisons = [];
-        foreach ($tokens as $at => $token) {
-            if (!in_array($token[0], self::EQUALITY, true)) {
+        foreach ((new NodeFinder())->findInstanceOf($nodes, Variable::class) as $frame) {
+            if (!is_string($frame->name) || !in_array('$' . $frame->name, $frames, true) || !$this->usesFrameBinding($frame)) {
                 continue;
             }
-            $left = $this->operand($tokens, $at, -1);
-            $right = $this->operand($tokens, $at, 1);
-            $other = match (true) {
-                $this->isPayload($left) => $right,
-                $this->isPayload($right) => $left,
-                default => null,
-            };
-            if ($other !== null) {
-                $comparisons[] = [$method->bodyLine + $token[2] - 1, implode('', array_column($other, 1))];
+
+            $property = $frame->getAttribute('parent');
+            $member = $property instanceof PropertyFetch && $property->var === $frame && $property->name instanceof Identifier
+                ? $property->name->toString() : null;
+            if ($member === 'opcode' || $member === 'fin') {
+                continue;
             }
+
+            $line = $method->bodyLine + $frame->getStartLine() - 1;
+            $operand = null;
+            if ($member === self::PAYLOAD) {
+                $parent = $property->getAttribute('parent');
+                if ($this->passesPayload($property, $parent)) {
+                    continue;
+                }
+                $other = $this->comparisonOperand($property, $parent);
+                if ($other !== null) {
+                    $text = substr($source, $other->getStartFilePos(), $other->getEndFilePos() - $other->getStartFilePos() + 1);
+                    $operand = implode('', array_column($this->significantTokens($text), 1));
+                }
+            }
+
+            $comparisons["{$line}:{$operand}"] = [$line, $operand];
         }
 
-        return $comparisons;
+        return array_values($comparisons);
     }
 
     /**
-     * @param list<array{0: int|string, 1: string, 2: int}> $tokens Significant tokens of a body
-     * @param int $operator Index of the equality operator
-     * @param int $step -1 for the operand before it, 1 for the one after
-     * @return list<array{0: int|string, 1: string, 2: int}> The operand's tokens in source order
+     * @param Variable $frame Occurrence of a name from the frame reader's signature
+     * @return bool Whether that binding reaches the occurrence through each enclosing function
      */
-    private function operand(array $tokens, int $operator, int $step): array
+    private function usesFrameBinding(Variable $frame): bool
     {
-        [$opens, $closes] = $step === 1 ? [['(', '['], [')', ']']] : [[')', ']'], ['(', '[']];
-        $operand = [];
-        $depth = 0;
-        for ($at = $operator + $step; isset($tokens[$at]); $at += $step) {
-            $type = $tokens[$at][0];
-            if ($depth === 0 && (in_array($type, $closes, true) || in_array($type, self::OPERAND_END, true))) {
-                break;
+        for ($scope = $frame->getAttribute('parent'); $scope !== null; $scope = $scope->getAttribute('parent')) {
+            if (!$scope instanceof FunctionLike) {
+                continue;
             }
-            $depth += in_array($type, $opens, true) ? 1 : (in_array($type, $closes, true) ? -1 : 0);
-            $operand[] = $tokens[$at];
+            foreach ($scope->getParams() as $parameter) {
+                if ($parameter->var instanceof Variable && $parameter->var->name === $frame->name) {
+                    return false;
+                }
+            }
+            if ($scope instanceof ArrowFunction) {
+                continue;
+            }
+            if ($scope instanceof Closure) {
+                foreach ($scope->uses as $use) {
+                    if ($use->var->name === $frame->name) {
+                        continue 2;
+                    }
+                }
+            }
+            return false;
         }
-
-        return $step === 1 ? $operand : array_reverse($operand);
+        return true;
     }
 
     /**
-     * @param list<array{0: int|string, 1: string, 2: int}> $operand Tokens of one operand
-     * @return bool True when the operand is exactly a variable's payload property
+     * @param PropertyFetch $payload Direct read of the frame payload
+     * @param ?Node $parent Expression immediately using the payload
+     * @return ?Expr The opposite operand of an equality comparison
      */
-    private function isPayload(array $operand): bool
+    private function comparisonOperand(PropertyFetch $payload, ?Node $parent): ?Expr
     {
-        return count($operand) === 3
-            && $operand[0][0] === T_VARIABLE
-            && in_array($operand[1][0], [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR], true)
-            && $operand[2][0] === T_STRING
-            && $operand[2][1] === self::PAYLOAD;
+        if (!$parent instanceof Identical && !$parent instanceof NotIdentical && !$parent instanceof Equal && !$parent instanceof NotEqual) {
+            return null;
+        }
+        return $parent->left === $payload ? $parent->right : $parent->left;
+    }
+
+    /**
+     * @param PropertyFetch $payload Direct read of the frame payload
+     * @param ?Node $parent Expression immediately using the payload
+     * @return bool Whether the payload goes straight to the fragment buffer or a socket handler
+     */
+    private function passesPayload(PropertyFetch $payload, ?Node $parent): bool
+    {
+        if ($parent instanceof Assign || $parent instanceof Concat) {
+            return $parent->getAttribute('parent') instanceof Expression && $parent->expr === $payload && $parent->var instanceof PropertyFetch
+                && $this->isThis($parent->var->var) && $parent->var->name instanceof Identifier
+                && $parent->var->name->toString() === self::FRAGMENTED_PAYLOAD;
+        }
+        if (!$parent instanceof Arg || $parent->byRef || $parent->unpack || $parent->name !== null) {
+            return false;
+        }
+        $call = $parent->getAttribute('parent');
+        return $call instanceof MethodCall && $this->isThis($call->var) && $call->args === [$parent] && $call->name instanceof Identifier
+            && in_array($call->name->toString(), [self::ON_FRAME, self::ON_FRAME_BINARY, self::SEND_PONG], true);
+    }
+
+    /**
+     * @param Expr $receiver Object receiving a property access or a call
+     * @return bool Whether the receiver is the reader itself
+     */
+    private function isThis(Expr $receiver): bool
+    {
+        return $receiver instanceof Variable && $receiver->name === 'this';
     }
 
     /**

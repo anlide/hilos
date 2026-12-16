@@ -16,6 +16,7 @@ final class SettingsPageTest
     {
         return [
             'action/covered.json',
+            'action/orphan.json',
             'action/unsampled.json',
             'action/php_only.json',
             'frame/pong.json',

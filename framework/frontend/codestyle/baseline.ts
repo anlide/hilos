@@ -17,6 +17,8 @@
 // difference is the merge into one module, PHP's one-class-per-file rule having
 // no counterpart here.
 
+import { WIRE_CONTRACT_RULE_ID } from './wireContractCoverage.js'
+
 /** Where the debt is recorded, addressed from the repository root. */
 export const BASELINE_PATH = 'framework/frontend/codestyle/baseline.txt'
 
@@ -163,6 +165,12 @@ export class Baseline {
       }
 
       const fields = line.split(/\s+/)
+      if (fields[0] === WIRE_CONTRACT_RULE_ID) {
+        problems.push(
+          `baseline line ${index + 1} cannot record WIRE-CONTRACT — delete the line: ${line}`,
+        )
+        return
+      }
       if (
         fields.length !== RECORD_FIELDS ||
         fields[3] !== TICKET_SEPARATOR ||

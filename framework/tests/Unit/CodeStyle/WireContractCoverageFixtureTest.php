@@ -8,6 +8,7 @@ use Hilos\Fs\FsPath;
 use Hilos\Tests\CodeStyle\Baseline;
 use Hilos\Tests\CodeStyle\Rule\WireContractCoverageRule;
 use Hilos\Tests\CodeStyle\Throws\SourceIndex;
+use Hilos\Tests\CodeStyle\Violation;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -25,9 +26,9 @@ use PHPUnit\Framework\TestCase;
  *
  * Silent on purpose: an action proven on both sides, a demo's own action proven by the demo's
  * tests, a frame reached through a second constant, text and binary frames proven on both sides, a payload
- * handed to a call rather than compared, a table that looks like a page, a frame reader nobody
- * names, a demo with no declaration, and a sample with no declaration behind it. Two demos
- * subscribing to one page the framework names earn the framework one line between them.
+ * passed to a frame handler, a table that looks like a page, a frame reader nobody names, and a
+ * page reply without its own BROWSER configuration. Two demos subscribing to one page the
+ * framework names earn the framework one line between them.
  *
  * An anchor the tree does not hold cannot be seeded in the tree that holds them all, so the
  * rule is built a second time over the same tree with anchors it lacks.
@@ -54,10 +55,10 @@ final class WireContractCoverageFixtureTest extends TestCase
      */
     private const array ANCHORS = ['PageBase', 'AgentBase', 'FrameReader', 'BrowserKey::SIGNAL'];
 
-    /** The one uncovered contract the baseline case records. */
-    private const string RECORDED = 'WIRE-CONTRACT framework/tests/wire-contracts/action/php_only.json';
+    /** The uncovered contract named by the baseline case. */
+    private const string UNCOVERED = 'WIRE-CONTRACT framework/tests/wire-contracts/action/php_only.json';
 
-    /** A covered contract, whose record the baseline case finds paid off. */
+    /** The covered contract named by the baseline case. */
     private const string COVERED = 'WIRE-CONTRACT framework/tests/wire-contracts/action/covered.json';
 
     private const string BINARY_SAMPLE = 'framework/tests/wire-contracts/frame/frame_binary.json';
@@ -65,6 +66,15 @@ final class WireContractCoverageFixtureTest extends TestCase
     private const string BINARY_PHP_TEST = 'framework/tests/Unit/SettingsPageTest.php';
 
     private const string BINARY_BROWSER_TEST = 'framework/frontend/core/test/settings.test.ts';
+
+    private const array CONDITIONAL_SAMPLES = [
+        'demo/chat/tests/wire-contracts/action/superfan_agent_run_start.json',
+        'demo/chat/tests/wire-contracts/action/superfan_agent_run_stop.json',
+        'framework/tests/wire-contracts/frame/group_update_subscription.json',
+        'framework/tests/wire-contracts/frame/page_update_subscription.json',
+    ];
+
+    private const string NEIGHBOR_SAMPLE = 'demo/chat/tests/wire-contracts/action/superfan_agent_run_restart.json';
 
     /**
      * Every line the toy repository earns, in the order the rule yields them.
@@ -93,8 +103,8 @@ final class WireContractCoverageFixtureTest extends TestCase
             . '(see docs/agents/testing/wire-contracts.md)',
         'WIRE-CONTRACT demo/beta/backend/BetaBorrowedPage.php:14 — BetaBorrowedPage::BROWSER is not an array literal: '
             . 'the guard cannot tell whether the page answers a subscription (see docs/agents/testing/wire-contracts.md)',
-        'WIRE-CONTRACT demo/beta/backend/BetaJoinedPage.php:14 — BetaJoinedPage answers a page subscription through '
-            . 'BROWSER, and its PAGE does not resolve to a non-empty string literal: the name on the wire cannot be read '
+        'WIRE-CONTRACT demo/beta/backend/BetaJoinedPage.php:14 — BetaJoinedPage::PAGE does not resolve to a '
+            . 'non-empty string literal: the name on the wire cannot be read '
             . '(see docs/agents/testing/wire-contracts.md)',
         'WIRE-CONTRACT demo/beta/backend/BetaNamelessPage.php:13 — BetaNamelessPage answers a page subscription through '
             . 'BROWSER, and its PAGE does not resolve to a non-empty string literal: the name on the wire cannot be read '
@@ -102,20 +112,64 @@ final class WireContractCoverageFixtureTest extends TestCase
         "WIRE-CONTRACT demo/beta/backend/BetaRawKeyPage.php:12 — BetaRawKeyPage::BROWSER has an entry not keyed by a class "
             . "constant ('signal'): the guard cannot tell whether the page answers a subscription "
             . '(see docs/agents/testing/wire-contracts.md)',
-        "WIRE-CONTRACT framework/backend/FrameReader.php:33 — FrameReader::onFrame reads a frame under a label that is not "
+        "WIRE-CONTRACT framework/backend/FrameReader.php:36 — FrameReader::onFrame reads a frame under a label that is not "
             . "a class constant ('raw'): the guard reads a frame type only from case Class::CONSTANT "
             . '(see docs/agents/testing/wire-contracts.md)',
-        'WIRE-CONTRACT framework/backend/FrameReader.php:62 — FrameReader::handleFrame compares the frame payload with '
+        'WIRE-CONTRACT framework/backend/FrameReader.php:68 — FrameReader::handleFrame compares the frame payload with '
             . "something that is not a class constant ('hello'): the guard reads a text frame only from "
             . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
-        'WIRE-CONTRACT framework/backend/FrameReader.php:62 — FrameReader::handleFrame comparison with '
+        'WIRE-CONTRACT framework/backend/FrameReader.php:68 — FrameReader::handleFrame comparison with '
             . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\WireNames::BLANK does not resolve to a '
             . 'non-empty string literal: the name on the wire cannot be read (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:93 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:99 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:103 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:106 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:110 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:116 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:117 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:118 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:125 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:132 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:140 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:150 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:155 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/FrameReader.php:166 — FrameReader::handleFrame'
+            . ' uses the frame payload or DTO in an unsupported form: the guard reads a text frame only from '
+            . '$frame->payload === Class::CONSTANT (see docs/agents/testing/wire-contracts.md)',
         'WIRE-CONTRACT framework/backend/SettingsPage.php:11 — SettingsPage::ACTIONS key '
             . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\WireNames::BLANK does not resolve to a '
             . 'non-empty string literal: the name on the wire cannot be read (see docs/agents/testing/wire-contracts.md)',
         'WIRE-CONTRACT framework/backend/SettingsPage.php:11 — SettingsPage::ACTIONS key '
             . 'Hilos\Tests\CodeStyle\Fixtures\WireContractTree\framework\backend\WireNames::JOINED does not resolve to a '
+            . 'non-empty string literal: the name on the wire cannot be read (see docs/agents/testing/wire-contracts.md)',
+        'WIRE-CONTRACT framework/backend/UnreadablePage.php:8 — UnreadablePage::PAGE does not resolve to a '
             . 'non-empty string literal: the name on the wire cannot be read (see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/action/agent_run.json:1 — action 'agent_run' declared by "
             . 'SettingsAgent::AGENT_ACTIONS at framework/backend/SettingsAgent.php:10 is not covered: no sample file; '
@@ -132,19 +186,19 @@ final class WireContractCoverageFixtureTest extends TestCase
             . 'SettingsPage::ACTIONS at framework/backend/SettingsPage.php:11 is not covered: no sample file '
             . '(see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/frame/knock.json:1 — frame 'knock' declared by FrameReader::handleFrame "
-            . 'at framework/backend/FrameReader.php:60 is not covered: no sample file; '
+            . 'at framework/backend/FrameReader.php:66 is not covered: no sample file; '
             . "no PHP test names 'frame/knock.json'; no browser test names 'frame/knock.json' "
             . '(see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/frame/nudge.json:1 — frame 'nudge' declared by FrameReader::handleFrame "
-            . 'at framework/backend/FrameReader.php:66 is not covered: no sample file; '
+            . 'at framework/backend/FrameReader.php:72 is not covered: no sample file; '
             . "no PHP test names 'frame/nudge.json'; no browser test names 'frame/nudge.json' "
             . '(see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/frame/ping.json:1 — frame 'ping' declared by FrameReader::onFrame "
-            . 'at framework/backend/FrameReader.php:26 is not covered: no sample file; '
+            . 'at framework/backend/FrameReader.php:29 is not covered: no sample file; '
             . "no PHP test names 'frame/ping.json'; no browser test names 'frame/ping.json' "
             . '(see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/frame/tap.json:1 — frame 'tap' declared by FrameReader::handleFrame "
-            . 'at framework/backend/FrameReader.php:64 is not covered: no sample file; '
+            . 'at framework/backend/FrameReader.php:70 is not covered: no sample file; '
             . "no PHP test names 'frame/tap.json'; no browser test names 'frame/tap.json' "
             . '(see docs/agents/testing/wire-contracts.md)',
         "WIRE-CONTRACT framework/tests/wire-contracts/page/users.json:1 — page 'users' declared by UsersPage::PAGE "
@@ -162,6 +216,74 @@ final class WireContractCoverageFixtureTest extends TestCase
             'Fixture report drifted: WIRE-CONTRACT either stopped catching a seeded case or started reporting a '
                 . 'legitimate one.',
         );
+    }
+
+    public function testDeclarationAddressesIncludeBarePageNamesAndAllFrameReaders(): void
+    {
+        $rule = $this->rule(self::ANCHORS, self::FIXTURE_ROOT);
+        $read = $rule->readDeclarations(SourceIndex::forRoots(self::FIXTURE_ROOT, self::INDEXED_ROOTS));
+
+        self::assertContains('framework/tests/wire-contracts/page/plain.json', $read['addresses']);
+        self::assertContains('framework/tests/wire-contracts/frame/ping.json', $read['addresses']);
+        self::assertContains('framework/tests/wire-contracts/frame/knock.json', $read['addresses']);
+        self::assertContains(self::BINARY_SAMPLE, $read['addresses']);
+        self::assertNotContains('framework/tests/wire-contracts/action/orphan.json', $read['addresses']);
+        self::assertNotContains('framework/tests/wire-contracts/frame/covered.json', $read['addresses']);
+    }
+
+    public function testDeclarationReaderReportsTheSameUnsupportedFrameUsesAsTheGuard(): void
+    {
+        $rule = $this->rule(self::ANCHORS, self::FIXTURE_ROOT);
+        $read = $rule->readDeclarations(SourceIndex::forRoots(self::FIXTURE_ROOT, self::INDEXED_ROOTS));
+        $frameViolations = array_filter($read['violations'], static fn(Violation $violation): bool
+            => $violation->relativePath === 'framework/backend/FrameReader.php');
+        $actual = array_map(static fn(Violation $violation): string => $violation->describe($rule->doc()), $frameViolations);
+        $expected = array_filter(self::EXPECTED_REPORT, static fn(string $line): bool
+            => str_starts_with($line, 'WIRE-CONTRACT framework/backend/FrameReader.php:'));
+        sort($actual);
+        sort($expected);
+        self::assertSame($expected, $actual);
+    }
+
+    public function testDeclarationReaderReportsUnreadableBarePageAtItsSource(): void
+    {
+        $rule = $this->rule(self::ANCHORS, self::FIXTURE_ROOT);
+        $read = $rule->readDeclarations(SourceIndex::forRoots(self::FIXTURE_ROOT, self::INDEXED_ROOTS));
+        $findings = array_filter(
+            $read['violations'],
+            static fn(Violation $finding): bool => $finding->relativePath === 'framework/backend/UnreadablePage.php',
+        );
+
+        self::assertSame(
+            ['WIRE-CONTRACT framework/backend/UnreadablePage.php:8 — UnreadablePage::PAGE does not resolve to a '
+                . 'non-empty string literal: the name on the wire cannot be read (see docs/agents/testing/wire-contracts.md)'],
+            array_values(array_map(static fn(Violation $finding): string => $finding->describe($rule->doc()), $findings)),
+        );
+    }
+
+    public function testNewActionPassesOnceItHasItsSample(): void
+    {
+        $root = sys_get_temp_dir() . '/wire-action-coverage-' . bin2hex(random_bytes(8));
+        try {
+            $sample = 'framework/tests/wire-contracts/action/unsampled.json';
+            $key = 'WIRE-CONTRACT ' . $sample;
+            foreach ([self::BINARY_PHP_TEST, self::BINARY_BROWSER_TEST] as $file) {
+                FsPath::ensureDirectory(dirname($root . '/' . $file));
+                FsPath::copy(self::FIXTURE_ROOT . '/' . $file, $root . '/' . $file);
+            }
+            self::assertSame(
+                "{$key}:1 — action 'unsampled' declared by SettingsPage::ACTIONS at framework/backend/SettingsPage.php:11 "
+                    . 'is not covered: no sample file (see docs/agents/testing/wire-contracts.md)',
+                array_column($this->report(self::ANCHORS, $root), 1, 0)[$key] ?? null,
+            );
+            FsPath::ensureDirectory(dirname($root . '/' . $sample));
+            FsPath::write($root . '/' . $sample, <<<'JSON'
+                {"cases":{"request":{"from":"browser","frame":{"type":"action","action":"unsampled","data":{}}}}}
+                JSON);
+            self::assertArrayNotHasKey($key, array_column($this->report(self::ANCHORS, $root), 1, 0));
+        } finally {
+            FixtureCleanup::removeTree($root);
+        }
     }
 
     /** @return iterable<string, array{string, string}> File omitted from the fixture and the reason it is uncovered */
@@ -191,12 +313,83 @@ final class WireContractCoverageFixtureTest extends TestCase
             }
             $key = 'WIRE-CONTRACT ' . self::BINARY_SAMPLE;
             $this->assertSame(
-                "{$key}:1 — frame 'frame_binary' declared by FrameReader::onFrameBinary at framework/backend/FrameReader.php:78 "
+                "{$key}:1 — frame 'frame_binary' declared by FrameReader::onFrameBinary at framework/backend/FrameReader.php:187 "
                     . "is not covered: {$reason} (see docs/agents/testing/wire-contracts.md)",
                 array_column($this->report(self::ANCHORS, $coverageRoot), 1, 0)[$key] ?? null,
             );
         } finally {
             FixtureCleanup::removeTree($coverageRoot);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{?string}> The PHP-side coverage omitted for all four addresses
+     */
+    public static function conditionalBrowserCoverage(): iterable
+    {
+        yield 'sample required even without a sender or a screen' => ['sample'];
+        yield 'PHP proof required even without a sender or a screen' => ['PHP proof'];
+        yield 'sample and PHP proof satisfy the four addresses' => [null];
+    }
+
+    /**
+     * @param ?string $omitted Server coverage omitted for all four addresses
+     */
+    #[DataProvider('conditionalBrowserCoverage')]
+    public function testConditionalBrowserProofKeepsAllOtherRequirements(?string $omitted): void
+    {
+        $root = sys_get_temp_dir() . '/wire-browser-proof-' . bin2hex(random_bytes(8));
+        try {
+            $sources = [
+                'demo/chat/frontend/src/superfan.ts' => "preview.dispatch('superfan_agent_run_stop', {})",
+            ];
+            $expected = [];
+            $keys = [];
+            $samples = [...self::CONDITIONAL_SAMPLES, self::NEIGHBOR_SAMPLE];
+            foreach ($samples as $sample) {
+                [$owner, $address] = explode('/tests/wire-contracts/', $sample);
+                $key = 'WIRE-CONTRACT ' . $sample;
+                $keys[$key] = true;
+                $neighbor = $sample === self::NEIGHBOR_SAMPLE;
+                if ($neighbor || $omitted !== 'sample') {
+                    $sources[$sample] = '{}';
+                } else {
+                    $expected[$key] = 'no sample file';
+                }
+                if ($neighbor || $omitted !== 'PHP proof') {
+                    $proof = "{$owner}/tests/ContractProofTest.php";
+                    $sources[$proof] = ($sources[$proof] ?? '<?php ') . "read('{$address}');\n";
+                } else {
+                    $expected[$key] = "no PHP test names '{$address}'";
+                }
+                if ($neighbor) {
+                    $expected[$key] = "no browser test names '{$address}'";
+                }
+            }
+            foreach ($sources as $path => $source) {
+                FsPath::ensureDirectory(dirname($root . '/' . $path));
+                FsPath::write($root . '/' . $path, $source);
+            }
+            $anchors = self::ANCHORS;
+            $anchors[2] = 'SubscriptionUpdateFrameReader';
+            $indexedRoots = [...self::INDEXED_ROOTS, 'demo/chat/backend'];
+            $report = $this->report($anchors, $root, $indexedRoots);
+            self::assertSame([], array_values(array_filter(array_column($report, 1), static fn(string $line): bool
+                => preg_match('~^WIRE-CONTRACT .*?/frontend/.*?:\d+ — ~', $line) === 1)));
+
+            $read = $this->rule($anchors, $root)->readDeclarations(SourceIndex::forRoots(self::FIXTURE_ROOT, $indexedRoots));
+            self::assertSame($samples, array_values(array_intersect($samples, $read['addresses'])));
+            self::assertSame([], array_values(array_filter($read['violations'], static fn(Violation $violation): bool
+                => str_contains($violation->relativePath, '/frontend/') || in_array($violation->relativePath, $samples, true))));
+            $report = array_column($report, 1, 0);
+            $reasons = array_map(static function (string $line): string {
+                self::assertSame(1, preg_match('~ is not covered: (.+) \(see docs/agents/testing/wire-contracts\.md\)$~', $line, $match));
+                return $match[1];
+            }, array_intersect_key($report, $keys));
+            ksort($expected);
+            self::assertSame($expected, $reasons);
+        } finally {
+            FixtureCleanup::removeTree($root);
         }
     }
 
@@ -268,7 +461,7 @@ final class WireContractCoverageFixtureTest extends TestCase
                     . 'index: no BROWSER key equals it, so no page declares a reply — follow it to its new name, or restore it '
                     . '(see docs/agents/testing/wire-contracts.md)',
                 "WIRE-CONTRACT framework/tests/wire-contracts/frame/ping.json:1 — frame 'ping' declared by QuietFrameReader::onFrame "
-                    . 'at framework/backend/QuietFrameReader.php:18 is not covered: no sample file; '
+                    . 'at framework/backend/QuietFrameReader.php:20 is not covered: no sample file; '
                     . "no PHP test names 'frame/ping.json'; no browser test names 'frame/ping.json' "
                     . '(see docs/agents/testing/wire-contracts.md)',
             ],
@@ -288,27 +481,27 @@ final class WireContractCoverageFixtureTest extends TestCase
     #[DataProvider('anchorsThatReadNothing')]
     public function testRuleReportsAnAnchorThatReadsNothing(array $anchors, array $expected): void
     {
-        $this->assertSame($expected, array_column($this->report($anchors), 1));
+        $root = sys_get_temp_dir() . '/wire-anchor-coverage-' . bin2hex(random_bytes(8));
+        FsPath::ensureDirectory($root);
+        try {
+            $this->assertSame($expected, array_column($this->report($anchors, $root), 1));
+        } finally {
+            FixtureCleanup::removeTree($root);
+        }
     }
 
-    /**
-     * The three outcomes of the card: a covered contract passes on its own, an uncovered one
-     * passes only once recorded, and an uncovered one nobody recorded is refused. A record on a
-     * covered contract is owed bookkeeping of its own.
-     */
-    public function testBaselinePassesARecordedContractAndRefusesTheRest(): void
+    /** A record is itself a problem whether or not its contract has a live finding. */
+    public function testBaselineRejectsRecordsAndReportsEveryContractFinding(): void
     {
-        $refused = array_values(array_filter(
-            self::EXPECTED_REPORT,
-            static fn(string $line): bool => !str_starts_with($line, self::RECORDED . ':'),
-        ));
-
-        $this->assertCount(count(self::EXPECTED_REPORT) - 1, $refused);
-        $this->assertSame($refused, Baseline::fromText(self::RECORDED . " 1 # HIL-2569\n")->reconcile($this->keyedReport()));
-        $this->assertSame(
-            [...self::EXPECTED_REPORT, 'baseline record "' . self::COVERED . '" is paid off — delete the line'],
-            Baseline::fromText(self::COVERED . " 1 # HIL-2569\n")->reconcile($this->keyedReport()),
-        );
+        $reported = $this->keyedReport();
+        $this->assertSame(self::EXPECTED_REPORT, Baseline::fromText('')->reconcile($reported));
+        foreach ([self::UNCOVERED, self::COVERED] as $key) {
+            $record = $key . ' 1 # HIL-2569';
+            $this->assertSame(
+                ['baseline line 1 cannot record WIRE-CONTRACT — delete the line: ' . $record, ...self::EXPECTED_REPORT],
+                Baseline::fromText($record . "\n")->reconcile($reported),
+            );
+        }
     }
 
     /**
@@ -327,20 +520,30 @@ final class WireContractCoverageFixtureTest extends TestCase
     /**
      * @param list<string> $anchors Page base, agent base, frame reader and signal key, short under the toy framework
      * @param string $coverageRoot Tree holding the sample files and tests read by the guard
+     * @param list<string> $indexedRoots Source roots holding the declarations for this case
      * @return list<array{0: string, 1: string}> Baseline key and failure line of every hit, in the order the rule yields them
      */
-    private function report(array $anchors, string $coverageRoot = self::FIXTURE_ROOT): array
+    private function report(array $anchors, string $coverageRoot = self::FIXTURE_ROOT, array $indexedRoots = self::INDEXED_ROOTS): array
     {
-        $rule = WireContractCoverageRule::forTree(
-            $coverageRoot,
-            ...array_map(static fn(string $anchor): string => self::FIXTURE_FRAMEWORK . $anchor, $anchors),
-        );
-
+        $rule = $this->rule($anchors, $coverageRoot);
         $reported = [];
-        foreach ($rule->check(SourceIndex::forRoots(self::FIXTURE_ROOT, self::INDEXED_ROOTS)) as $violation) {
+        foreach ($rule->check(SourceIndex::forRoots(self::FIXTURE_ROOT, $indexedRoots)) as $violation) {
             $reported[] = [$rule->id() . ' ' . $violation->relativePath, $violation->describe($rule->doc())];
         }
 
         return $reported;
+    }
+
+    /**
+     * @param list<string> $anchors Short names of the fixture anchors
+     * @param string $coverageRoot Root for sample and test reads
+     * @return WireContractCoverageRule Rule for the fixture tree
+     */
+    private function rule(array $anchors, string $coverageRoot): WireContractCoverageRule
+    {
+        return WireContractCoverageRule::forTree(
+            $coverageRoot,
+            ...array_map(static fn(string $anchor): string => self::FIXTURE_FRAMEWORK . $anchor, $anchors),
+        );
     }
 }

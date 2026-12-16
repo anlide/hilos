@@ -23,6 +23,31 @@ final class BaselineContractTest extends TestCase
         $this->assertSame([], $baseline->reconcile($this->reported('PHPDOC-FQN framework/backend/Mail/EmailContent.php', 2)));
     }
 
+    /** A well-formed record on a declaration is refused even outside the sample home. */
+    public function testWireContractRecordIsAParseProblem(): void
+    {
+        $key = 'WIRE-CONTRACT framework/backend/FrameReader.php';
+        $record = $key . ' 1 # HIL-521';
+        $baseline = Baseline::fromText("# Known debt\n" . $record);
+        $problem = 'baseline line 2 cannot record WIRE-CONTRACT — delete the line: ' . $record;
+        $reported = $this->reported($key, 1);
+        $wireScope = BaselineScope::forRules(['WIRE-CONTRACT']);
+        $otherScope = BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN']);
+
+        $this->assertSame([$problem], $baseline->reconcileUnowned([$wireScope, $otherScope]));
+        $this->assertSame([$problem], $baseline->reconcile([]));
+        $this->assertSame([$problem, 'line 1'], $baseline->reconcile($reported, $wireScope));
+        $this->assertSame(['line 1'], $baseline->reconcile($reported, $wireScope, reportParseProblems: false));
+
+        $update = $baseline->update($reported, $wireScope);
+        $this->assertNull($update->text());
+        $this->assertStringContainsString($problem, $update->message());
+
+        $unrelatedUpdate = $baseline->update([], $otherScope, reportParseProblems: false);
+        $this->assertNull($unrelatedUpdate->text());
+        $this->assertStringNotContainsString($problem, $unrelatedUpdate->message());
+    }
+
     public function testRecordWithoutTicketIsRejected(): void
     {
         $baseline = Baseline::fromText('PHPDOC-FQN framework/backend/Mail/EmailContent.php 2 # later');

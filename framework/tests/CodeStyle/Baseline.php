@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\CodeStyle;
 
+use Hilos\Tests\CodeStyle\Rule\WireContractCoverageRule;
+
 /**
  * Known code-style debt, anchored to a file and a count rather than to line
  * numbers: any edit above a violation shifts its line, while the count survives.
@@ -59,6 +61,10 @@ final class Baseline
             }
 
             $fields = preg_split('/\s+/', $line) ?: [];
+            if (($fields[0] ?? null) === WireContractCoverageRule::ID) {
+                $problems[] = sprintf('baseline line %d cannot record WIRE-CONTRACT — delete the line: %s', $index + 1, $line);
+                continue;
+            }
             if (count($fields) !== 5 || $fields[3] !== '#' || !ctype_digit($fields[2])) {
                 $problems[] = sprintf('baseline line %d is malformed: %s', $index + 1, $line);
                 continue;

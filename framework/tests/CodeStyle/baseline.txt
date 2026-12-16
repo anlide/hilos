@@ -48,34 +48,3 @@ COLLECTION-SQL-READ framework/backend/Database/Object/Collection/Sessions.php 11
 COLLECTION-SQL-READ framework/backend/Database/Object/Collection/StepUps.php 4 # HIL-1533
 COLLECTION-SQL-READ framework/backend/Database/Object/Collection/UserVerifications.php 7 # HIL-1533
 COLLECTION-SQL-READ framework/backend/Database/Object/Collection/VerifierCircleMembers.php 2 # HIL-1533
-
-# WIRE-CONTRACT — one record per contract, grouped by the leaf that covers it; keep the group headers (docs/agents/testing/wire-contracts.md)
-# HIL-2572 page and group subscription
-# HIL-2573 action frame
-# HIL-2574 table requests
-# HIL-2576 file upload
-# HIL-2577 sign-in and registration
-# HIL-2578 OAuth and passkey
-# HIL-2579 second factor and step-up
-# HIL-2580 profile editing
-# HIL-2581 session
-# HIL-2582 account deletion, data export, agreements
-# HIL-2583 Users and Security
-# HIL-2584 I18n languages and locales
-# HIL-2585 I18n countries and translations
-# HIL-2586 Legal administration
-# HIL-2587 Maintenance and Backup
-# HIL-2588 Logs and Daemon
-# HIL-2589 Change Log and Analytics
-# HIL-2590 Status
-# HIL-2591 Communications, notification center, push
-# HIL-2592 Settings, Appearance, presets, Integrations, Moderation
-# HIL-2593 placeholder sections
-# HIL-2594 chat
-# HIL-2595 ecommerce-shop
-# HIL-2596 strict guard
-# superfan run actions: no browser speaks them yet — the superfans screen is not built (HIL-345); server halves are proven (HIL-2594)
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_start.json 1 # HIL-2596
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_stop.json 1 # HIL-2596
-WIRE-CONTRACT framework/tests/wire-contracts/frame/group_update_subscription.json 1 # HIL-2596
-WIRE-CONTRACT framework/tests/wire-contracts/frame/page_update_subscription.json 1 # HIL-2596

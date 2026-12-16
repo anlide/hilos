@@ -85,6 +85,6 @@ final class FrameworkPiecesTest extends TestCase
         $this->assertSame(['framework-deps'], $steps['framework-up']['deps']);
         $this->assertSame(['framework-deps'], $steps['framework-unit']['deps']);
         $this->assertNull($steps['framework-unit']['group']);
-        $this->assertSame(['framework-unit', ...$pieceIds], $steps['framework-down']['deps']);
+        $this->assertSame(['framework-unit', 'wire-contract-samples', ...$pieceIds], $steps['framework-down']['deps']);
     }
 }

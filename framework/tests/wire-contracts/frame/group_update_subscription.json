@@ -1,0 +1,12 @@
+{
+  "cases": {
+    "change-group-params": {
+      "from": "browser",
+      "frame": {
+        "type": "group_update_subscription",
+        "group": "hilos_languages",
+        "params": { "language": "de", "includeDisabled": false }
+      }
+    }
+  }
+}

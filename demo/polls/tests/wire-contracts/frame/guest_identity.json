@@ -1,0 +1,13 @@
+{
+  "cases": {
+    "anonymous": {
+      "from": "server",
+      "frame": {
+        "type": "guest_identity",
+        "data": {
+          "name": "Guest2468"
+        }
+      }
+    }
+  }
+}

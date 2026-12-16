@@ -789,7 +789,7 @@ final class SourceIndex
      * promoted one, recording it as a property of the class as well.
      *
      * @param ?string $doc Docblock of the method, read for `@param` types the signature cannot carry
-     * @return array<string, string> Declared type by variable name, an `[]` suffix marking an array of it
+     * @return array<string, string> Declared types by variable name
      */
     private function readParameters(?string $doc): array
     {

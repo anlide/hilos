@@ -180,8 +180,8 @@ $steps = [
     // Install dependencies before raising the stand: both composer commands use the
     // same Compose project, whose network the first command creates. Unit failures
     // must not hide integration verdicts, so both branches depend on deps instead
-    // of making unit a gate. Down waits for unit too, because it removes the network
-    // the unit container uses. A red piece skips down and leaves the stand for triage.
+    // of making unit a gate. Down also waits for unit and sample checks, because it
+    // removes the network their PHP CLI uses. A red step leaves the stand for triage.
     [
         'id' => 'framework-deps',
         'command' => 'composer run test:framework:install-deps',
@@ -191,6 +191,16 @@ $steps = [
         'group' => null,
         'tags' => ['framework', 'backend', 'framework-php'],
         'seconds' => 7,
+    ],
+    [
+        'id' => 'wire-contract-samples',
+        'command' => 'sh scripts/check-wire-contract-samples.sh',
+        'cwd' => '.',
+        'stand' => 'framework',
+        'deps' => ['framework-deps', 'fe-install'],
+        'group' => null,
+        'tags' => ['framework'],
+        'seconds' => 20,
     ],
     [
         'id' => 'framework-unit',
@@ -236,7 +246,7 @@ $steps[] = [
     'command' => 'composer run test:framework:down',
     'cwd' => '.',
     'stand' => 'framework',
-    'deps' => ['framework-unit', ...$frameworkPieceIds],
+    'deps' => ['framework-unit', 'wire-contract-samples', ...$frameworkPieceIds],
     'group' => null,
     'tags' => ['framework', 'backend', 'framework-php'],
     'seconds' => 5,

@@ -1,6 +1,5 @@
 // WIRE-CONTRACT, its browser half (docs/agents/testing/wire-contracts.md): every
-// frame type the browser accepts is proven on both sides of the wire, or is
-// recorded as owed in the baseline. The PHP half,
+// frame type the browser accepts needs proof on both sides of the wire. The PHP half,
 // framework/tests/CodeStyle/Rule/WireContractCoverageRule.php, reads what the
 // server declares; what the server sends the browser is declared whole only on
 // this side, so this half reads every type the browser accepts and asks of it
@@ -14,14 +13,11 @@
 // const holding a non-empty string literal, followed through the file's own
 // declarations and its relative imports. Sources are read as syntax; no module
 // is executed and no type is inferred. Anything else is a line of its own, at
-// its place, and so is an anchor the rule reads by that is gone — on this
-// file, line 1: either would silence a whole set of contracts, and the silence
-// would read as every one of them paid off.
+// its place, and a missing anchor is reported on this file, line 1.
 //
-// The rule only asks whether the sample of a declared contract is there; it
-// never reads a home wide, so a sample with no declaration behind it is left
-// alone here.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+// The direct guard also checks the conditional browser proof of four outbound
+// contracts. The full run checks samples against the declaration readers alone.
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import ts from 'typescript'
 import {
@@ -31,6 +27,7 @@ import {
 } from './adminModules.js'
 import { LAYERS, unwrap, type Layer } from './adminPages.js'
 import { SKIPPED_DIRECTORIES } from './textRoots.js'
+import { checkBrowserSurface } from './wireContractBrowserSurface.js'
 
 /** Rule id, shared with the PHP half and listed once in automated-checks.md. */
 export const WIRE_CONTRACT_RULE_ID = 'WIRE-CONTRACT'
@@ -78,10 +75,8 @@ const TYPE = 'type'
 const KIND = 'frame'
 
 /**
- * Types the browser accepts that are no frames of this rule: the replies to an
- * action and to a page subscription are contracts of the action and page kinds,
- * whose list the PHP half reads off the server. Written as literals, because
- * the rule imports no SDK module.
+ * Shared envelopes skipped by the direct frame coverage check. The PHP half
+ * checks the named actions and page replies. The rule imports no SDK module.
  */
 const OTHER_KINDS = ['action_success', 'action_error', 'page_response']
 
@@ -190,6 +185,50 @@ interface ConstDeclaration {
  * @returns Finished report lines in path, line and message order.
  */
 export function checkTree(root: string): string[] {
+  const { reading, contracts } = readDeclarations(root)
+  const requiringProof = contracts.filter(
+    ({ first }) => !OTHER_KINDS.includes(first.type),
+  )
+  const named = new Map<string, NamedAddresses>()
+  const proofsFor = (owner: string): NamedAddresses => {
+    let proofs = named.get(owner)
+    if (!proofs) {
+      proofs = namedAddresses(root, owner)
+      named.set(owner, proofs)
+    }
+    return proofs
+  }
+  for (const contract of requiringProof) {
+    judge(reading, contract, proofsFor(contract.owner))
+  }
+  reading.findings.push(
+    ...checkBrowserSurface(root, (owner) =>
+      proofsFor(owner).browser.get(ANY_BROWSER)!,
+    ),
+  )
+  return describeFindings(reading.findings)
+}
+
+/**
+ * @param root Absolute root of a repository or fixture tree.
+ * @returns Declared sample paths, including shared envelopes, and declaration findings.
+ */
+export function readDeclaredSamples(root: string): {
+  addresses: string[]
+  findings: string[]
+} {
+  const { reading, contracts } = readDeclarations(root)
+  return {
+    addresses: contracts.map(({ sample }) => sample),
+    findings: describeFindings(reading.findings),
+  }
+}
+
+/** Read the same declarations for evidence coverage and for sample existence. */
+function readDeclarations(root: string): {
+  reading: Reading
+  contracts: Contract[]
+} {
   const reading: Reading = {
     root,
     declarations: [],
@@ -210,19 +249,11 @@ export function checkTree(root: string): string[] {
   for (const path of sources) {
     if (texts.get(path)?.includes(UNKNOWN_SIGNAL)) readListeners(reading, path)
   }
+  return { reading, contracts: readContracts(reading) }
+}
 
-  const contracts = readContracts(reading)
-  const named = new Map(
-    [...new Set(contracts.map((contract) => contract.owner))].map((owner) => [
-      owner,
-      namedAddresses(root, owner),
-    ]),
-  )
-  for (const contract of contracts) {
-    judge(reading, contract, named.get(contract.owner)!)
-  }
-
-  return reading.findings
+function describeFindings(findings: Finding[]): string[] {
+  return findings
     .sort(
       (a, b) =>
         compareText(a.path, b.path) ||
@@ -583,7 +614,6 @@ function readName(
 function readContracts(reading: Reading): Contract[] {
   const contracts = new Map<string, Contract>()
   for (const declaration of reading.declarations) {
-    if (OTHER_KINDS.includes(declaration.type)) continue
     const owner = ownerOf(declaration.path)
     if (owner === undefined) {
       reading.findings.push({
@@ -702,16 +732,20 @@ function addressesNamedUnder(
   return named
 }
 
-/** Every non-test source of the SDK packages and the demo frontends, sorted. */
-function declaringSources(root: string): string[] {
-  const demos = isDirectory(join(root, DEMOS))
+/** All demo owners, including those without a frontend or any declarations. */
+function demoOwners(root: string): string[] {
+  return isDirectory(join(root, DEMOS))
     ? readdirSync(join(root, DEMOS), { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
-        .map((entry) => `${DEMOS}/${entry.name}/${DEMO_SOURCES}`)
+        .map((entry) => `${DEMOS}/${entry.name}`)
     : []
+}
+
+/** Every non-test source of the SDK packages and the demo frontends, sorted. */
+function declaringSources(root: string): string[] {
   return [
     ...PACKAGES.map((name) => `${FRAMEWORK}/frontend/${name}/src`),
-    ...demos,
+    ...demoOwners(root).map((owner) => `${owner}/${DEMO_SOURCES}`),
   ]
     .flatMap((directory) =>
       filesUnder(
@@ -906,11 +940,11 @@ function missingAnchor(reading: Reading, gone: string, silence: string): void {
 }
 
 function isFile(path: string): boolean {
-  return existsSync(path) && statSync(path).isFile()
+  return statSync(path, { throwIfNoEntry: false })?.isFile() === true
 }
 
 function isDirectory(path: string): boolean {
-  return existsSync(path) && statSync(path).isDirectory()
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
 }
 
 /** Order by UTF-16 code units, the way the PHP half compares its lines. */

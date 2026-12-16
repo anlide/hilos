@@ -12,12 +12,13 @@ written in two halves under one id:
 cross-file piece of `CodeStyleGuardTest`, reads what the server declares, and
 `framework/frontend/codestyle/wireContractCoverage.ts`, run in
 `framework/frontend/codestyle/guard.test.ts`, reads what the browser accepts
-([automated-checks.md](../code-style/automated-checks.md)).
+([automated-checks.md](../code-style/automated-checks.md)). The full suite's
+`wire-contract-samples` step uses both readers to check existing sample addresses.
 
 Checked automatically: `WIRE-CONTRACT`, see
 [automated-checks.md](../code-style/automated-checks.md).
 
-## Baseline while the epic is in progress
+## Coverage checks
 
 ### What the guard knows
 
@@ -38,8 +39,8 @@ index in three kinds:
   never reaches `onFrame`: a comparison of the frame's whole payload with a class
   constant in `WebSocketClient::handleFrame`, either operand first —
   `$frame->payload === WebSocketConstants::KEEPALIVE_TEXT_PING` declares
-  `frame/ping.json`. The line it is reported at is the comparison's. A
-  `handleFrame` that compares no payload declares no text frame;
+  `frame/ping.json`. The line it is reported at is the comparison's. Other
+  payload discriminators are checked as described below;
 - **binary frame** — the `case self::OPCODE_BINARY` in
   `WebSocketClient::handleFrame` calls `onFrameBinary`. The constant in the
   `SignalType` it queues gives the address, `frame/frame_binary.json`.
@@ -62,7 +63,8 @@ binary reader and checks what it receives against independently chosen values.
 
 A page whose own `BROWSER` carries no signal key answers its subscription with
 `page_response` all the same — every accepted subscription is answered — but the
-guard does not read those replies yet: they are neither reported nor recorded.
+coverage guard requires proof only when the page declares a `BROWSER` signal.
+The page's declared `PAGE` keeps an existing reply sample live.
 
 A contract's address is its sample, `<home>/<kind>/<name>.json`, where the home
 is `framework/tests/wire-contracts` or `demo/<name>/tests/wire-contracts`. The
@@ -82,8 +84,8 @@ A contract is covered when three things hold at once:
    `framework/frontend/core`, `vue`, `react` or `angular`, or under
    `demo/<name>/frontend` — names the same literal.
 
-The guard does not parse the tests; it only looks for the quoted literal in
-their text. Some files name addresses and still cover nothing: the sample
+The guard looks for the quoted literal in the test source. Some files name
+addresses and still cover nothing: the sample
 readers' own tests read a sample out of a temporary home under made-up
 addresses (`framework/tests/Unit/WireContractSampleTest.php`,
 `framework/frontend/core/test/wireContract/wireContract.test.ts`), and the
@@ -92,54 +94,74 @@ pins this guard's report over them
 (`framework/tests/Unit/CodeStyle/WireContractCoverageFixtureTest.php`), name
 whatever their case needs.
 
-An uncovered contract is one report line at its address, line 1; the
-declaration is named in the message — the class line for an action or a page,
-since the index carries no line of a constant. For a frame the declaration is
-at the `case` label, the text comparison or the queued binary `SignalType`:
+Missing evidence fails the guard. An uncovered contract is one report line at
+its address, line 1. The message names the class for an action or page, or the
+`case` label, text comparison or queued binary `SignalType` for a frame.
 
 ```text
 WIRE-CONTRACT framework/tests/wire-contracts/action/backup_create.json:1 — action 'backup_create' declared by AbstractHilosBackupPage::ACTIONS at framework/backend/Pages/Backup/AbstractHilosBackupPage.php:78 is not covered: no sample file; no PHP test names 'action/backup_create.json'; no browser test names 'action/backup_create.json' (see docs/agents/testing/wire-contracts.md)
 ```
 
-### The record
+### Conditional browser proof for four server declarations
 
-One record per contract, the count always 1, the ticket the leaf that covers
-it:
+The PHP guard always requires the sample and PHP proof. For these four sample
+paths, the frontend guard checks the owner's browser proof. The proof may be
+absent under the conditions below.
 
-```text
-WIRE-CONTRACT framework/tests/wire-contracts/action/backup_create.json 1 # HIL-2587
-```
+| Sample | Condition |
+|---|---|
+| `framework/tests/wire-contracts/frame/group_update_subscription.json` | Production frontend source has no recognized sender for `group_update_subscription`. |
+| `framework/tests/wire-contracts/frame/page_update_subscription.json` | Production frontend source has no recognized sender for `page_update_subscription`. |
+| `demo/chat/tests/wire-contracts/action/superfan_agent_run_start.json` | Production frontend source has no recognized sender for this action, both Superfan pages remain marked unbuilt for Vue, React and Angular, and Chat registers neither page as a project view. |
+| `demo/chat/tests/wire-contracts/action/superfan_agent_run_stop.json` | Production frontend source has no recognized sender for this action, both Superfan pages remain marked unbuilt for Vue, React and Angular, and Chat registers neither page as a project view. |
 
-The records stand in their own section at the end of
-`framework/tests/CodeStyle/baseline.txt`, under its explanation line. The file
-format is the one every rule shares
-([The baseline](../code-style/automated-checks.md#the-baseline)).
+The two updates enter the shared framework reader, so a sender in any demo or
+SDK package makes browser proof mandatory. Use a confirmed SDK connection's
+`.send(JSON.stringify({ type, page, params }))` or the corresponding group
+form. For a Superfan action, use the SDK connection's `.sendAction(name, ...)`
+or Chat's SDK `actions.dispatch(name, ...)`. Write the whole name as a string
+literal in the argument or in a string constant in the same module. A function
+can contain the send, including a named function expression.
 
-### Groups, and why a header stays
+The frontend code-style guard reports a production use of any of these names
+that it cannot tie to a confirmed send. The finding points to the use and names the
+sample. Move the static name to the send or its local string constant. This
+includes a name handed to a generic wrapper, a Superfan name imported from the
+SDK and used in Chat, and a send to a preview receiver whose type parameter
+shadows the SDK import. An object key or method name leaves a same-named constant unread. A shorthand
+property reads its value. The guard binds names through current TypeScript and
+JavaScript sources, including imports and re-exports, and reads Vue scripts and
+live event handlers. A missing browser proof is reported at line 1 of the
+sample. Runtime names, test sources, comments, styles and Superfan sends under
+other owners are outside this check.
 
-The records of one covering leaf stand together under a header line
-`# HIL-nnn <section>`, the groups in the order of their keys, the records of a
-group by address. A covering leaf deletes its own records and leaves its header
-in place, empty group or not. Git merges the deletion of adjacent lines from
-two branches with a conflict; one unchanged line between two groups lets two
-leaves pay off in parallel and merge clean. The strict guard of HIL-2596 removes
-the empty headers (not in the code yet — HIL-2596).
+### Samples with no live declaration
 
-### Paying off
+The `wire-contract-samples` step walks `framework/tests/wire-contracts` and
+`demo/<name>/tests/wire-contracts`, including homes without any current
+declarations. It reports a sample at line 1 if neither reader declares its
+full address. The owner, kind and name must all match. Each reader reads the
+current tree, and a read failure or an unreadable declaration fails the step.
+The suite step and the direct guards share their respective declaration readers.
+The direct frontend guard separately checks browser sends and Superfan view
+registrations for the four conditional proofs. The `from` field still identifies
+the sender in sample cases and in the tests that execute them.
 
-A covered contract turns its record into
-`baseline record "WIRE-CONTRACT <address>" is paid off — delete the line`.
-Delete the line by hand, or run the guard with `CODESTYLE_BASELINE_UPDATE=1`
-(the command is under [The baseline](../code-style/automated-checks.md#the-baseline)):
-the cross-file piece rewrites its records in place and leaves every other line —
-the explanation, the headers, the order — as it was.
+Run the check and its dependency setup with
+`composer run test:suite -- wire-contract-samples`. With dependencies already
+installed, `sh scripts/check-wire-contract-samples.sh` runs just the check in
+the PHP and Node test CLI containers. The Node reader runs as the checkout
+owner without preparing SDK build outputs. It can run before or alongside
+`fe-build`. The `framework-down` step waits for the check, so
+`test:framework:all` also includes it.
 
-### A new contract
+### Baseline records
 
-While the epic is in progress, a new contract without its sample is recorded by
-hand, under the header of the leaf of its section, as long as that group still
-has records. When the group is empty, or no leaf's section takes the contract,
-record it under `# HIL-2596 strict guard`. The update mode never adds a record.
+Both parsers reject a record whose rule ID is `WIRE-CONTRACT` at any path,
+including a well-formed record and one matching an actual finding. Remove the
+record by hand. `CODESTYLE_BASELINE_UPDATE=1` refuses to rewrite a file that has
+such a record. Supply the missing evidence, fix the unreadable declaration or
+remove the sample if its contract has been retired.
 
 ### A declaration the guard cannot read
 
@@ -156,17 +178,30 @@ key — or an `onFrame` without a `case` label; an anchor that is gone has no
 place, so its line stands on the rule file, line 1. It is never passed in silence
 and never recorded in the baseline: fix the declaration.
 
+An unreadable `PAGE` declared in a product page is reported on that PHP class,
+even when the page has no `BROWSER` configuration and no sample.
+
 A missing binary dispatch or handler, or a queued signal whose type cannot be
 read as a class constant resolving to a non-empty string, earns a line at the
 unreadable declaration.
 
-A text frame is read only where the whole payload — `$<variable>->payload` or
-`$<variable>?->payload`, as in `$frame->payload` — stands as one operand of
-`===`, `!==`, `==` or `!=`. A
-payload read any other way — a `switch` or a `match` on it, `in_array`, a call
-that wraps it first — is no comparison: it declares no text frame and is no line,
-so this guard passes it in silence. Catching those forms is the strict guard's
-work, HIL-2596.
+A text frame is declared by comparing the whole `$frame->payload` directly
+with a class constant using `===`, `!==`, `==` or `!=`. Either operand order
+and parentheses around either operand are allowed. The constant must resolve
+to a non-empty string.
+
+`handleFrame` can read the DTO's `opcode` and `fin`, assign or append the
+payload to `$this->fragmentedPayload` in a standalone statement, and pass it
+straight to `onFrame`, `onFrameBinary` or `sendPong`. It can read the fragment
+buffer for the completed message passed to `onFrame` or `onFrameBinary`.
+These transport operations require no text-frame sample. Other uses of the raw
+payload or the whole DTO earn a finding at the use. This includes comparing
+the result of a buffer assignment, storing the raw payload in a local variable
+or reference, passing the DTO to another method, using the payload in
+`switch`, `match` or `in_array`, and computing another value from it. The
+reader points to the raw use, before any subsequent condition involving a
+temporary variable. A nested function's own parameter is independent of the
+input DTO even when it shares the DTO's name.
 
 ### The browser half
 
@@ -192,9 +227,10 @@ re-exports, and a `const` set to another; a name imported from `@hilos/core` is
 not followed. Sources are read as syntax: no module is executed and no type is
 inferred.
 
-`action_success`, `action_error` and `page_response` are skipped: they reply to
-an action and to a page subscription, so they are contracts of the action and
-page kinds, which the server half holds.
+The browser coverage check skips `action_success`, `action_error` and
+`page_response` as individual contracts. The server half requires proofs for
+the named actions and page replies. The shared sample check still reads these
+envelope names from the browser parser wherever it declares them.
 
 #### Owner and cover
 
@@ -204,22 +240,12 @@ The owner is where the type is declared: the framework for a source under
 view package — `vue`, `react` or `angular` — declares is proven in the browser
 only by a test of that package.
 
-An uncovered contract is one report line at its address, line 1, naming the
-first declaration that accepts it:
+Missing evidence fails the guard. An uncovered contract is one report line at
+its address, line 1, naming the first declaration that accepts it.
 
 ```text
 WIRE-CONTRACT framework/tests/wire-contracts/frame/protected_mode.json:1 — frame 'protected_mode' accepted by parseSignalValue at framework/frontend/core/src/protocol/parseSignal.ts:417 is not covered: no sample file; no PHP test names 'frame/protected_mode.json'; no browser test names 'frame/protected_mode.json' (see docs/agents/testing/wire-contracts.md)
 ```
-
-#### The record in the frontend baseline
-
-The records stand in their own section at the end of
-`framework/frontend/codestyle/baseline.txt`, under the same explanation line, in
-the same form and the same groups, and a new contract is recorded by the same
-rule ([A new contract](#a-new-contract)). A covered contract turns its record
-into the same `is paid off` line; the frontend run with
-`CODESTYLE_BASELINE_UPDATE=1` rewrites the records in place and adds none
-([The frontend has a baseline of its own](../code-style/automated-checks.md#the-frontend-has-a-baseline-of-its-own)).
 
 #### A declaration the browser half cannot read
 

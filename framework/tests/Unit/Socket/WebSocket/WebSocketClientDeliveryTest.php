@@ -33,6 +33,7 @@ use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
@@ -388,6 +389,25 @@ final class WebSocketClientDeliveryTest extends TestCase
         ]);
     }
 
+    /** The queued update carries the group's name and new parameters. */
+    public function testAcceptsTheGroupUpdateSubscriptionFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/group_update_subscription.json')->prove([
+            'change-group-params' => function (WireContractCase $case): void {
+                [$client] = $this->connection();
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION, $signal?->signalType->getType());
+                self::assertSame('hilos_languages', $signal->signalName->getName());
+                self::assertInstanceOf(WebSocketGroupUpdateSubscriptionSignalDTO::class, $signal->data);
+                self::assertSame('hilos_languages', $signal->data->group);
+                self::assertSame(['language' => 'de', 'includeDisabled' => false], $signal->data->params);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
+    }
+
     /** The queued leave carries the group in both its routing name and payload. */
     public function testAcceptsTheGroupUnsubscribeFrameOfItsWireContractSample(): void
     {
@@ -502,6 +522,25 @@ final class WebSocketClientDeliveryTest extends TestCase
         self::assertInstanceOf(WebSocketPageUpdateSubscriptionSignalDTO::class, $signal->data);
         self::assertArrayNotHasKey('tableWindows', $signal->data->toArray());
         self::assertSame($client->acceptKey . ':1', $signal->data->deliveryId);
+    }
+
+    /** The queued update carries the page's name and new parameters. */
+    public function testAcceptsThePageUpdateSubscriptionFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/page_update_subscription.json')->prove([
+            'change-page-params' => function (WireContractCase $case): void {
+                [$client] = $this->connection();
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION, $signal?->signalType->getType());
+                self::assertSame('hilos_user', $signal->signalName->getName());
+                self::assertInstanceOf(WebSocketPageUpdateSubscriptionSignalDTO::class, $signal->data);
+                self::assertSame('hilos_user', $signal->data->page);
+                self::assertSame(['id' => '42', 'tab' => 'sessions'], $signal->data->params);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
     }
 
     /** @return iterable<string, array{mixed}> Existing descriptor validation failures */

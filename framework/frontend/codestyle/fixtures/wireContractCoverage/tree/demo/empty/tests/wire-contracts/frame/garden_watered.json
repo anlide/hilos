@@ -1,0 +1,8 @@
+{
+  "cases": {
+    "notice": {
+      "from": "server",
+      "frame": { "type": "garden_watered", "data": {} }
+    }
+  }
+}

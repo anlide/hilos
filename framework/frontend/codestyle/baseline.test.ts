@@ -5,7 +5,7 @@
 // PHP half is tested the same way by framework/tests/Unit/CodeStyle.
 import { expect, it } from 'vitest'
 
-import { Baseline } from './baseline.js'
+import { Baseline, type ReportedViolations } from './baseline.js'
 
 /** A rule and file the records below owe against. */
 const KEY = 'STYLE-INLINE framework/frontend/vue/src/HilosActionError.vue'
@@ -32,6 +32,27 @@ it('says nothing about a file whose count matches its record', () => {
   const baseline = Baseline.fromText(`${KEY} 2 # HIL-449\n`)
 
   expect(baseline.reconcile({ [KEY]: found(KEY, 2) })).toEqual([])
+})
+
+it('rejects a well-formed WIRE-CONTRACT record on a declaration outside the sample home', () => {
+  const key = 'WIRE-CONTRACT framework/frontend/core/src/parseSignal.ts'
+  const record = `${key} 1 # HIL-449`
+  const baseline = Baseline.fromText(`# Known debt\n${record}\n`)
+  const problem = `baseline line 2 cannot record WIRE-CONTRACT — delete the line: ${record}`
+  const violations = found(key, 1)
+
+  expect(baseline.reconcile({})).toEqual([problem])
+  expect(baseline.reconcile({ [key]: violations })).toEqual([
+    problem,
+    ...violations,
+  ])
+  const reports: ReportedViolations[] = [{}, { [key]: violations }]
+  for (const reported of reports) {
+    const update = baseline.update(reported)
+
+    expect(update.text()).toBeNull()
+    expect(update.message()).toContain(problem)
+  }
 })
 
 it('hands back only the sites above the count', () => {

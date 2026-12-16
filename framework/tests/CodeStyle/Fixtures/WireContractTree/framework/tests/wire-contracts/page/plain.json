@@ -1,0 +1,5 @@
+{
+  "cases": {
+    "reply": { "from": "server", "frame": { "type": "page_response", "data": { "page": "plain" } } }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "cases": {
+    "change-page-params": {
+      "from": "browser",
+      "frame": {
+        "type": "page_update_subscription",
+        "page": "hilos_user",
+        "params": { "id": "42", "tab": "sessions" }
+      }
+    }
+  }
+}
