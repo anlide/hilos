@@ -1,0 +1,55 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_logs_keys",
+          "payload": {
+            "data": {
+              "pageLabel": "By key",
+              "pageLead": "Log volume grouped by log key.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_logs", "label": "Logs" },
+                { "page": "hilos_logs_keys", "label": "By key" }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosLogKeys": {
+                "rows": [{
+                  "rowKey": "node-1:worker-0.log",
+                  "slots": {
+                    "stream": {
+                      "rowKey": "node-1:worker-0.log",
+                      "key": "worker-0.log",
+                      "node": "node-1",
+                      "nodeName": "Archive",
+                      "class": "worker",
+                      "live": true,
+                      "batchCount": 1,
+                      "lastBatchAt": 1700000000000,
+                      "bytes": 512,
+                      "growthPerDay": 64,
+                      "growthSort": 64
+                    }
+                  }
+                }],
+                "sort": [{ "field": "bytes", "direction": "desc" }],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "bytes": 512, "rowKey": "node-1:worker-0.log" },
+                "lastAnchor": { "bytes": 512, "rowKey": "node-1:worker-0.log" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

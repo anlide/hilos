@@ -33,6 +33,10 @@ use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Fixtures\WireContractSide;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\WithoutErrorHandler;
 use PHPUnit\Framework\TestCase;
@@ -128,6 +132,32 @@ final class LogStoreAgentFollowTest extends TestCase
         $this->removeTree($this->dir);
 
         parent::tearDown();
+    }
+
+    public function testAppendedLinesWireContract(): void
+    {
+        WireContract::read('frame/logs_lines_appended.json')->prove([
+            'append' => fn (WireContractCase $case) => $this->assertFollowFrame($case, function (LogStoreAgent $agent): void {
+                $this->append("[2026-08-01T00:00:01.000Z] next entry\n");
+                $agent->pushAppendedLines();
+            }),
+            'rotate' => fn (WireContractCase $case) => $this->assertFollowFrame($case, function (LogStoreAgent $agent): void {
+                rename($this->path(), $this->path() . '.rotated');
+                $this->write("[2026-08-01T00:00:02.000Z] new file\n");
+                $agent->pushAppendedLines();
+            }),
+            'skip' => fn (WireContractCase $case) => $this->assertFollowFrame($case, function (LogStoreAgent $agent): void {
+                $this->append(str_repeat("x\n", 550000));
+                $agent->pushAppendedLines();
+            }),
+            'stop' => fn (WireContractCase $case) => $this->assertFollowFrame($case, function (LogStoreAgent $agent): void {
+                $agent->onSignalAgent(
+                    new AgentSignalData(new LogsFollowStopSignalData('', self::ACCEPT_KEY)),
+                    'agent',
+                    HilosSignalConstants::LOGS_AGENT_FOLLOW_STOP,
+                );
+            }),
+        ]);
     }
 
     public function testTheStartAnswersWithTheEndOfTheFileAndFollowsOnFromExactlyThere(): void
@@ -831,6 +861,26 @@ final class LogStoreAgentFollowTest extends TestCase
             }
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
         }
+    }
+
+    /**
+     * @param WireContractCase $case Expected frame for the viewer
+     * @param callable(LogStoreAgent): void $change One event in the life of a followed file
+     */
+    private function assertFollowFrame(WireContractCase $case, callable $change): void
+    {
+        self::assertSame(WireContractSide::Server, $case->from);
+        $this->write("[2026-08-01T00:00:00.000Z] first entry\n");
+        $agent = new LogStoreAgent();
+        $this->startFollow($agent, self::ACCEPT_KEY, '1', null);
+        $this->acked('1');
+        $change($agent);
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($signal));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     /**

@@ -1,0 +1,37 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon",
+          "payload": {
+            "data": {
+              "daemon": {
+                "clustered": true,
+                "nodes": [{
+                  "nodeId": "node-a", "nodeName": "Atlas", "online": true, "role": "master",
+                  "state": null, "silentSince": null,
+                  "clock": { "reference": false, "offsetMs": null, "measuredAt": null, "thresholdMs": null, "beyond": false },
+                  "workers": [{ "index": 2, "kind": "regular", "agentCount": 1 }],
+                  "measurements": null, "standing": null
+                }],
+                "consensus": null,
+                "placement": { "instances": 1, "types": 0, "clusterTypes": 0, "unplacedTypes": null },
+                "entryPoints": null
+              },
+              "database": null,
+              "pageLabel": "Daemon",
+              "pageLead": "Nodes and their processes, with agent placement across them.",
+              "pageBreadcrumb": [{ "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" }],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon", "label": "Daemon", "lead": "Nodes and their processes, with agent placement across them." },
+              "pageTabs": [{ "page": "hilos_daemon", "label": "Overview" }]
+            }
+          }
+        }
+      }
+    }
+  }
+}

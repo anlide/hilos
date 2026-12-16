@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "append": {
+      "from": "server",
+      "frame": {
+        "type": "logs_lines_appended",
+        "data": {
+          "followId": "1",
+          "lines": [{ "time": "2026-08-01T00:00:01.000Z", "text": "next entry", "level": "INFO", "isContinuation": false }],
+          "rotated": false, "skippedBytes": null, "stopped": false
+        }
+      }
+    },
+    "rotate": {
+      "from": "server",
+      "frame": {
+        "type": "logs_lines_appended",
+        "data": { "followId": "1", "lines": [], "rotated": true, "skippedBytes": null, "stopped": false }
+      }
+    },
+    "skip": {
+      "from": "server",
+      "frame": {
+        "type": "logs_lines_appended",
+        "data": { "followId": "1", "lines": [], "rotated": false, "skippedBytes": 1100000, "stopped": false }
+      }
+    },
+    "stop": {
+      "from": "server",
+      "frame": {
+        "type": "logs_lines_appended",
+        "data": { "followId": "1", "lines": [], "rotated": false, "skippedBytes": null, "stopped": true }
+      }
+    }
+  }
+}

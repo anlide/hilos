@@ -1,0 +1,26 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_logs_view",
+        "data": {
+          "available": true,
+          "clusterEnabled": true,
+          "nodes": [{
+            "nodeId": "node-1",
+            "nodeName": "Archive",
+            "available": true,
+            "batches": [1700000000000],
+            "streams": [{
+              "key": "worker-0.log",
+              "class": "worker",
+              "live": true,
+              "batchTimestamps": [1700000000000]
+            }]
+          }]
+        }
+      }
+    }
+  }
+}

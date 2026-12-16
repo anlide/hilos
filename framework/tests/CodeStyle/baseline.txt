@@ -66,29 +66,6 @@ COLLECTION-SQL-READ framework/backend/Database/Object/Collection/VerifierCircleM
 # HIL-2586 Legal administration
 # HIL-2587 Maintenance and Backup
 # HIL-2588 Logs and Daemon
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_daemon_agent_restart.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/action/logs_follow_start.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/action/logs_follow_stop.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/action/logs_read_lines.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/action/logs_takeout_confirm.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/action/logs_takeout_undo.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_agents.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_cron.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_env.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_env_mismatch.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_env_orphans.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_http_server.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_node.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_placement.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_websockets.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_daemon_workers.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_keys.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_rotations.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_settings.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_view.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_logs_workers.json 1 # HIL-2588
 # HIL-2589 Change Log and Analytics
 # HIL-2590 Status
 # HIL-2591 Communications, notification center, push

@@ -1,0 +1,34 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_websockets",
+          "payload": {
+            "data": {
+              "node": {
+                "clustered": true, "name": "Atlas", "role": "master", "state": "standby", "silentSince": null,
+                "clock": { "reference": false, "offsetMs": null, "measuredAt": null, "thresholdMs": null, "beyond": false }
+              },
+              "websockets": { "connections": 5, "dataNode": false },
+              "pageLabel": "WebSockets", "pageLead": "WebSocket connections on this node.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_websockets", "label": "WebSockets" },
+                { "page": "hilos_daemon_http_server", "label": "HTTP" }, { "page": "hilos_daemon_env", "label": "Environment" },
+                { "page": "hilos_daemon_env_orphans", "label": "Env orphans" }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

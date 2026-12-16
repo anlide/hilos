@@ -1,0 +1,49 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_workers",
+          "payload": {
+            "data": {
+              "node": {
+                "clustered": true, "name": "Atlas", "role": "master", "state": null, "silentSince": null,
+                "clock": { "reference": false, "offsetMs": null, "measuredAt": null, "thresholdMs": null, "beyond": false }
+              },
+              "processesReported": true,
+              "pageLabel": "Workers", "pageLead": "Workers of one node and the agents running on them.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_workers", "label": "Workers" },
+                { "page": "hilos_daemon_agents", "label": "Agents" }, { "page": "hilos_daemon_cron", "label": "Cron" }
+              ]
+            },
+            "windows": {
+              "hilosDaemonWorkers": {
+                "rows": [{
+                  "rowKey": "regular:2",
+                  "slots": {
+                    "worker": {
+                      "rowKey": "regular:2", "index": 2, "kind": "regular", "pid": 4321, "memoryBytes": 8192,
+                      "busyAgentId": null, "busyWhat": null, "busyUntilMs": null,
+                      "agentCount": 1, "agentIds": ["room:12"], "logStream": "worker-regular-2.log"
+                    }
+                  }
+                }],
+                "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "firstAnchor": { "rowKey": "regular:2" }, "lastAnchor": { "rowKey": "regular:2" }, "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

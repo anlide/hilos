@@ -1,0 +1,28 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action", "action": "logs_takeout_undo", "requestId": "1",
+        "data": { "nodeId": "node-1", "batchTimestamp": 1800000000000 }
+      }
+    },
+    "withdrawn": {
+      "from": "server",
+      "frame": {
+        "type": "action_success", "outcome": "success", "requestId": "1",
+        "data": {
+          "action": "logs_takeout_undo", "requestId": "1",
+          "message": "Acknowledgement withdrawn — the batch is waiting to be carried off again."
+        }
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error", "outcome": "fail", "requestId": "1",
+        "data": { "action": "logs_takeout_undo", "requestId": "1", "reason": "The batch is no longer on this node." }
+      }
+    }
+  }
+}

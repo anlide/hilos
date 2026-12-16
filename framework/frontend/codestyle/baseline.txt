@@ -46,13 +46,6 @@ STYLE-INLINE framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue 1 # HIL-
 # HIL-2586 Legal administration
 # HIL-2587 Maintenance and Backup
 # HIL-2588 Logs and Daemon
-WIRE-CONTRACT framework/tests/wire-contracts/frame/logs_lines_appended.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_keys.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_rotations.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_settings.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_view.json 1 # HIL-2588
-WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_workers.json 1 # HIL-2588
 # HIL-2590 Status
 # HIL-2591 Communications, notification center, push
 # HIL-2595 ecommerce-shop

@@ -1,0 +1,38 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_node",
+          "payload": {
+            "data": {
+              "node": {
+                "clustered": true, "name": "Atlas", "role": "master", "state": null, "silentSince": null,
+                "clock": { "reference": false, "offsetMs": null, "measuredAt": null, "thresholdMs": null, "beyond": false }
+              },
+              "overview": {
+                "nodeId": "node-a", "online": true, "workers": [{ "index": 2, "kind": "regular", "agentCount": 1 }],
+                "workerRestarts24h": 0, "uptimeMinutes": null, "measurements": null, "standing": null, "environment": null,
+                "environmentComparison": { "answeringNodes": 0, "divergedKeys": null, "sourcesDifferKeys": null }
+              },
+              "pageLabel": "Node",
+              "pageLead": "One node: processor, memory, environment summary, and maintenance.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_workers", "label": "Workers" },
+                { "page": "hilos_daemon_agents", "label": "Agents" }, { "page": "hilos_daemon_cron", "label": "Cron" }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

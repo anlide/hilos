@@ -1,0 +1,46 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_cron",
+          "payload": {
+            "data": {
+              "node": {
+                "clustered": true, "name": "Atlas", "role": "master", "state": null, "silentSince": null,
+                "clock": { "reference": false, "offsetMs": null, "measuredAt": null, "thresholdMs": null, "beyond": false }
+              },
+              "cronReported": true,
+              "pageLabel": "Cron", "pageLead": "The node's schedule: daemon and agent rules, and their runs.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_workers", "label": "Workers" },
+                { "page": "hilos_daemon_agents", "label": "Agents" }, { "page": "hilos_daemon_cron", "label": "Cron" }
+              ]
+            },
+            "windows": {
+              "hilosDaemonCron": {
+                "rows": [{
+                  "rowKey": "/cleanup",
+                  "slots": {
+                    "rule": { "rowKey": "/cleanup", "agentId": null, "name": "cleanup", "expression": "*/5 * * * *",
+                      "lastRunAt": null, "nextRunAt": 300000, "idleReason": null }
+                  }
+                }],
+                "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "firstAnchor": { "rowKey": "/cleanup" }, "lastAnchor": { "rowKey": "/cleanup" }, "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

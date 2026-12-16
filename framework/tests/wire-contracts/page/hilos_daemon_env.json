@@ -1,0 +1,53 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_env",
+          "payload": {
+            "data": {
+              "node": { "clustered": true, "name": "Atlas", "role": "master", "state": null, "silentSince": null, "clock": null },
+              "environment": {
+                "nodeId": "node-a", "cluster": true, "readAt": 100,
+                "keys": [{
+                  "key": "REGION", "type": "string", "required": true, "declaredBy": "project",
+                  "sensitive": false, "perNode": false, "source": "env", "value": { "kind": "text", "text": "west" }, "disk": null
+                }],
+                "orphans": [{ "key": "REGIN", "value": { "kind": "secret", "length": 4 } }]
+              },
+              "nodeSilent": false,
+              "pageLabel": "Environment", "pageLead": "Environment values of one node and where they came from.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_websockets", "label": "WebSockets" },
+                { "page": "hilos_daemon_http_server", "label": "HTTP" }, { "page": "hilos_daemon_env", "label": "Environment" },
+                { "page": "hilos_daemon_env_orphans", "label": "Env orphans" }
+              ]
+            },
+            "windows": {
+              "hilosDaemonEnvKeys": {
+                "rows": [{
+                  "rowKey": "REGION",
+                  "slots": { "key": {
+                    "rowKey": "REGION", "key": "REGION", "type": "string", "required": true, "declaredBy": "project",
+                    "sensitive": false, "perNode": false, "source": "env", "value": { "kind": "text", "text": "west" },
+                    "disk": null, "valueText": "west"
+                  } }
+                }],
+                "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "firstAnchor": { "rowKey": "REGION" }, "lastAnchor": { "rowKey": "REGION" }, "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

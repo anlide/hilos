@@ -1,0 +1,8 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "logs_follow_stop", "data": { "nodeId": "node-1" } }
+    }
+  }
+}

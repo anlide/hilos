@@ -1,0 +1,57 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_logs_rotations",
+          "payload": {
+            "data": {
+              "pageLabel": "Rotations",
+              "pageLead": "Log rotation history and retention.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_logs", "label": "Logs" },
+                { "page": "hilos_logs_rotations", "label": "Rotations" }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosLogRotations": {
+                "rows": [{
+                  "rowKey": "node-1:1700000000",
+                  "slots": {
+                    "batch": {
+                      "rowKey": "node-1:1700000000",
+                      "batchAt": 1700000000000,
+                      "node": "node-1",
+                      "nodeName": "Archive",
+                      "path": "archive/2023-11-14-22-13-20Z/",
+                      "absolutePath": null,
+                      "daemonFileCount": 0,
+                      "agentFileCount": 0,
+                      "workerFileCount": 1,
+                      "workerMonopolisticFileCount": 0,
+                      "bytes": 128,
+                      "retentionState": "kept",
+                      "pruneNotBefore": null
+                    }
+                  }
+                }],
+                "sort": [{ "field": "batchAt", "direction": "desc" }],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "batchAt": 1700000000000, "rowKey": "node-1:1700000000" },
+                "lastAnchor": { "batchAt": 1700000000000, "rowKey": "node-1:1700000000" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

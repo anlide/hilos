@@ -1,0 +1,29 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action", "action": "logs_takeout_confirm", "requestId": "1",
+        "data": { "nodeId": "node-1", "batchTimestamp": 1800000000000 }
+      }
+    },
+    "confirmed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success", "outcome": "success", "requestId": "1",
+        "data": {
+          "action": "logs_takeout_confirm", "requestId": "1",
+          "message": "The batch is recorded as carried off.",
+          "reply": { "takenAt": 1800000060000 }
+        }
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error", "outcome": "fail", "requestId": "1",
+        "data": { "action": "logs_takeout_confirm", "requestId": "1", "reason": "This batch is no longer on the node" }
+      }
+    }
+  }
+}

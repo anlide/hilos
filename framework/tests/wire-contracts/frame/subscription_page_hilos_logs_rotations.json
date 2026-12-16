@@ -1,0 +1,21 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_logs_rotations",
+        "data": {
+          "available": true,
+          "nodes": [{ "nodeId": "node-1", "nodeName": "Archive" }],
+          "rotationCron": "0 3 * * *",
+          "rotationMaxAgeSeconds": 0,
+          "rotationMaxLiveSizeBytes": 536870912,
+          "retentionKeepBatches": 3,
+          "retentionMaxAgeSeconds": 2592000,
+          "preset": "normal",
+          "presetEdited": false
+        }
+      }
+    }
+  }
+}

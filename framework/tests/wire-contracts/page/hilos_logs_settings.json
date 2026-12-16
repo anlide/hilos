@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_logs_settings",
+          "payload": {
+            "data": {
+              "pageLabel": "Settings",
+              "pageLead": "Logging modes and what differs from the chosen one.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_logs", "label": "Logs" },
+                { "page": "hilos_logs_settings", "label": "Settings" }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

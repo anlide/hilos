@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_env_orphans",
+          "payload": {
+            "data": {
+              "node": { "clustered": true, "name": "Atlas", "role": "master", "state": null, "silentSince": null, "clock": null },
+              "nodeSilent": false,
+              "pageLabel": "Env orphans", "pageLead": "Lines in .env that are not declared in the catalog.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_websockets", "label": "WebSockets" },
+                { "page": "hilos_daemon_http_server", "label": "HTTP" }, { "page": "hilos_daemon_env", "label": "Environment" },
+                { "page": "hilos_daemon_env_orphans", "label": "Env orphans" }
+              ]
+            },
+            "windows": {
+              "hilosDaemonEnvOrphans": {
+                "rows": [{
+                  "rowKey": "REGIN",
+                  "slots": { "orphan": { "rowKey": "REGIN", "key": "REGIN", "value": { "kind": "secret", "length": 4 }, "similarTo": "REGION" } }
+                }],
+                "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "firstAnchor": { "rowKey": "REGIN" }, "lastAnchor": { "rowKey": "REGIN" }, "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

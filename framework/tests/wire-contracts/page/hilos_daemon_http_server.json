@@ -1,0 +1,50 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_http_server",
+          "payload": {
+            "data": {
+              "node": {
+                "clustered": true, "name": "Atlas", "role": "master", "state": null, "silentSince": null,
+                "clock": { "reference": false, "offsetMs": null, "measuredAt": null, "thresholdMs": null, "beyond": false }
+              },
+              "http": { "host": "localhost", "port": 8080, "countingHours": 2, "requests": 11, "serverErrors": 1, "slow": 2 },
+              "pageLabel": "HTTP server", "pageLead": "Metrics of this node's HTTP server.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_websockets", "label": "WebSockets" },
+                { "page": "hilos_daemon_http_server", "label": "HTTP" }, { "page": "hilos_daemon_env", "label": "Environment" },
+                { "page": "hilos_daemon_env_orphans", "label": "Env orphans" }
+              ]
+            },
+            "windows": {
+              "hilosDaemonHttpRoutes": {
+                "rows": [
+                  { "rowKey": "GET/%2Fstatus", "slots": { "route": {
+                    "rowKey": "GET/%2Fstatus", "method": "GET", "path": "/status", "agentType": null,
+                    "requests": 8, "serverErrors": 1, "slowestMs": 1200
+                  } } },
+                  { "rowKey": "unrouted", "slots": { "route": {
+                    "rowKey": "unrouted", "method": null, "path": null, "agentType": null,
+                    "requests": 3, "serverErrors": 0, "slowestMs": 15
+                  } } }
+                ],
+                "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 2, "totalExact": true,
+                "firstAnchor": { "rowKey": "GET/%2Fstatus" }, "lastAnchor": { "rowKey": "unrouted" }, "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

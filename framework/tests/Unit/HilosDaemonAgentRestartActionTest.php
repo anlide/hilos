@@ -12,6 +12,10 @@ use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Daemon\AgentRestartDoor;
+use Hilos\Core\Daemon\AgentRestarts;
+use Hilos\Core\Daemon\MasterSignalSender;
+use Hilos\Core\Daemon\PageAgentRestarts;
 use Hilos\Core\Exception\EmptyValueException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
@@ -24,13 +28,23 @@ use Hilos\DaemonSection\DTO\DaemonAgentRestartRequestSignalData;
 use Hilos\Hilos;
 use Hilos\Pages\Daemon\DTO\HilosDaemonAgentRestartActionDTO;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Command\CommandReplyOrigins;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Fixtures\WireContractSide;
 use Hilos\Tests\Unit\Fixtures\AdminViewModeTestNode;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestPages;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+
+require_once __DIR__ . '/AgentRestartsTest.php';
 
 /** Exercises the actual page topology, action dispatcher, admin gate and deferred outcome. */
 final class HilosDaemonAgentRestartActionTest extends TestCase
@@ -90,6 +104,26 @@ final class HilosDaemonAgentRestartActionTest extends TestCase
             [['agentId' => '', 'nodeId' => 'node-a'], EmptyValueException::class],
             [['agentId' => 'room', 'nodeId' => ' '], EmptyValueException::class],
         ];
+    }
+
+    public function testRestartWireContract(): void
+    {
+        $this->subscribe(HilosPageConstants::HILOS_DAEMON_AGENTS, 'standalone');
+        WireContract::read('action/hilos_daemon_agent_restart.json')->prove([
+            'request' => function (WireContractCase $case): void {
+                self::assertSame(WireContractSide::Browser, $case->from);
+                $client = WebSocketClientTestProbe::createSocketless();
+                $client->acceptKey = 'accept-1';
+                $client->acceptedActions = array_keys($this->pages->factory->getPage(HilosPageConstants::HILOS_DAEMON_AGENTS)::ACTIONS);
+                $client->acceptJson($case->json());
+                $action = Hilos::$sr->getNextQueuedSignal()?->data;
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $action);
+                $this->pages->router->dispatchAction($action, 'websocket');
+                $this->takeRestart();
+            },
+            'restarted' => fn (WireContractCase $case) => $this->proveRestartReply($case, true),
+            'refused' => fn (WireContractCase $case) => $this->proveRestartReply($case, false),
+        ]);
     }
 
     public function testTrackedActionQueuesOneWorkerControlRequestWithNoPrematureAck(): void
@@ -174,6 +208,66 @@ final class HilosDaemonAgentRestartActionTest extends TestCase
         $this->assertSame('submit-1', $error->requestId);
         $this->assertNull($error->errorType);
         $this->assertNull($error->errorDetail);
+    }
+
+    /** @return DaemonAgentRestartRequestSignalData Request admitted by the subscribed page */
+    private function takeRestart(): DaemonAgentRestartRequestSignalData
+    {
+        $request = Hilos::$sr->getNextQueuedSignal()?->data;
+        self::assertEquals(new DaemonAgentRestartRequestSignalData('replica', 'standalone', 'accept-1', '1', 'daemon_pages', '2'), $request);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        return $request;
+    }
+
+    /**
+     * @param WireContractCase $case Expected deferred browser frame
+     * @param bool $running Whether the worker still hosts the agent when the request arrives
+     */
+    private function proveRestartReply(WireContractCase $case, bool $running): void
+    {
+        self::assertSame(WireContractSide::Server, $case->from);
+        $this->pages->router->dispatchAction(new WebSocketActionSignalDTO('accept-1', HilosSignalConstants::HILOS_DAEMON_AGENT_RESTART,
+            ['agentId' => 'replica', 'nodeId' => 'standalone'], '1'), 'websocket');
+        $request = $this->takeRestart();
+        $app = Hilos::appClass();
+        $cluster = Hilos::$cluster;
+        try {
+            Hilos::$cluster = null;
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, AgentRestartsTestHilos::class);
+            $agents = new AgentRestartsTestAgents();
+            $worker = new AgentRestartsTestWorker();
+            $restarts = new AgentRestarts($agents, static fn (): WorkerServer => $worker, new CommandReplyOrigins());
+            $agents->started['replica'] = $running;
+            $worker->linked['replica'] = $running;
+            $door = $this->createMock(AgentRestartDoor::class);
+            $door->expects(self::once())->method('requestAgentRestart')->willReturnCallback($restarts->request(...));
+            $sender = $this->createMock(MasterSignalSender::class);
+            $sender->expects(self::once())->method('sendToAgent')->willReturnCallback(
+                function (string $type, ?string $index, string $signal, HandoverAnswerSignalData $answer): void {
+                    self::assertSame('daemon_pages', $type);
+                    self::assertSame('2', $index);
+                    $this->pages->router->dispatchAgentSignal(new AgentSignalData($answer), 'daemon', $signal);
+                },
+            );
+            $bridge = new PageAgentRestarts($door, $sender, $restarts->onCommandAbandoned(...));
+            $bridge->request($request);
+            if ($running) {
+                self::assertSame([['replica', false]], $worker->restarted);
+                $restarts->onAgentStarted('replica');
+            }
+            $reply = Hilos::$sr->getNextQueuedSignal()?->data;
+            self::assertInstanceOf(CommandReplyDTO::class, $reply);
+            $bridge->acceptReply($reply);
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($signal);
+            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+            self::assertSame('accept-1', $signal->data->targetAcceptKey);
+            $case->assertSent(WireContractServer::frame($signal));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            Hilos::$cluster = $cluster;
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $app);
+        }
     }
 
     private function subscribe(string $page, string $node = 'node-a'): void

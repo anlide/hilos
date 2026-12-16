@@ -51,6 +51,11 @@ import { createSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { HILOS_TABLE_ACTIONS_KEY } from '../../../src/table/hilosTableColumn.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../../wireContract/wireContract.js'
+import { openLogsPage } from './openLogsPage.js'
 
 function row(
   overrides: Partial<HilosLogRotationRow> = {},
@@ -559,6 +564,83 @@ describe('rotationTakeoutCommand', () => {
 
   it('offers no command when there is no address to copy from', () => {
     expect(rotationTakeoutCommand(row({ absolutePath: null }), true)).toBeNull()
+  })
+})
+
+describe('rotation takeout wire contracts', () => {
+  it.each([
+    {
+      file: 'action/logs_takeout_confirm.json',
+      send: 'sendTakeoutConfirm',
+      action: LOGS_TAKEOUT_CONFIRM_ACTION,
+      success: 'confirmed',
+      result: {
+        message: 'The batch is recorded as carried off.',
+        reply: { takenAt: 1800000060000 },
+      },
+      refusal: 'This batch is no longer on the node',
+    },
+    {
+      file: 'action/logs_takeout_undo.json',
+      send: 'sendTakeoutUndo',
+      action: LOGS_TAKEOUT_UNDO_ACTION,
+      success: 'withdrawn',
+      result: {
+        message:
+          'Acknowledgement withdrawn — the batch is waiting to be carried off again.',
+        reply: undefined,
+      },
+      refusal: 'The batch is no longer on this node.',
+    },
+  ] as const)('settles $action from the batch owner', async (proof) => {
+    function dispatch() {
+      const page = openLogsPage(HilosPages.LOGS_ROTATIONS)
+      const actions = createHilosLogRotationsActions(page)
+      const handle = actions[proof.send](row())
+      return {
+        sent: () => String(page.socket.send.mock.lastCall?.[0]),
+        deliver(sample: WireContractCase) {
+          expect(sample.frame.requestId).toBe(handle.requestId)
+          expect(sample.frame.data).toHaveProperty(
+            'requestId',
+            handle.requestId,
+          )
+          page.deliver(sample.text)
+          return handle.done
+        },
+        close() {
+          // A failed wire assertion can leave this request pending at disconnect.
+          void handle.done.catch(() => {})
+          page.close()
+        },
+      }
+    }
+
+    const accepted = dispatch()
+    const refused = dispatch()
+    try {
+      await readWireContract(proof.file).prove({
+        request: (sample) => {
+          sample.expectSent(accepted.sent())
+          sample.expectSent(refused.sent())
+        },
+        [proof.success]: async (sample) => {
+          await expect(accepted.deliver(sample)).resolves.toStrictEqual(
+            proof.result,
+          )
+        },
+        refused: async (sample) => {
+          await expect(refused.deliver(sample)).rejects.toMatchObject({
+            action: proof.action,
+            outcome: 'fail',
+            message: proof.refusal,
+          })
+        },
+      })
+    } finally {
+      accepted.close()
+      refused.close()
+    }
   })
 })
 

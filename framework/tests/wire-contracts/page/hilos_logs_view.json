@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_logs_view",
+          "payload": {
+            "data": {
+              "pageLabel": "Viewer",
+              "pageLead": "Stream and filter log lines.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_logs", "label": "Logs" },
+                { "page": "hilos_logs_view", "label": "Viewer" }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

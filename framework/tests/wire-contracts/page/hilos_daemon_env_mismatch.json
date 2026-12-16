@@ -1,0 +1,47 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_env_mismatch",
+          "payload": {
+            "data": {
+              "envMismatch": {
+                "clustered": true, "servingNodeId": "node-a", "servingNodeName": "Atlas",
+                "comparison": {
+                  "nodes": [{ "nodeId": "node-a", "nodeName": "Atlas" }, { "nodeId": "node-b", "nodeName": "Boreal" }],
+                  "answering": ["node-a", "node-b"], "diverged": 1, "sourcesDiffer": 0, "perNode": []
+                }
+              },
+              "pageLabel": "Env mismatch", "pageLead": "Environment keys whose values differ across the cluster.",
+              "pageBreadcrumb": [{ "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" }],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon", "label": "Daemon", "lead": "Nodes and their processes, with agent placement across them." },
+              "pageTabs": [
+                { "page": "hilos_daemon", "label": "Overview" }, { "page": "hilos_daemon_placement", "label": "Agent placement" },
+                { "page": "hilos_daemon_env_mismatch", "label": "Env mismatch" }
+              ]
+            },
+            "windows": {
+              "hilosDaemonEnvMismatch": {
+                "rows": [{
+                  "rowKey": "REGION", "slots": { "key": {
+                    "rowKey": "REGION", "key": "REGION", "kind": "diverged", "position": 0, "sensitive": false, "value": null,
+                    "cells": [
+                      { "nodeId": "node-a", "state": "undeclared", "type": null, "source": null, "digest": null },
+                      { "nodeId": "node-b", "state": "known", "type": "string", "source": "env", "digest": "99ca6b3def1fe064" }
+                    ]
+                  } }
+                }],
+                "sort": [], "filter": {}, "limit": 7, "totalCount": 1, "totalExact": true,
+                "firstAnchor": { "rowKey": "REGION" }, "lastAnchor": { "rowKey": "REGION" }, "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

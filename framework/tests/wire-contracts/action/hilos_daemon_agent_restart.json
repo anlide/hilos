@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action", "action": "hilos_daemon_agent_restart", "requestId": "1",
+        "data": { "agentId": "replica", "nodeId": "standalone" }
+      }
+    },
+    "restarted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success", "outcome": "success", "requestId": "1",
+        "data": { "action": "hilos_daemon_agent_restart", "requestId": "1", "message": "Agent replica restarted on node standalone." }
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error", "outcome": "fail", "requestId": "1",
+        "data": { "action": "hilos_daemon_agent_restart", "requestId": "1", "reason": "Agent replica is not running on node standalone" }
+      }
+    }
+  }
+}

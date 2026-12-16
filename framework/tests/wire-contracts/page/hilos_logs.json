@@ -1,0 +1,57 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_logs",
+          "payload": {
+            "data": {
+              "pageLabel": "Logs",
+              "pageLead": "Rotation stats, log keys, workers, and the viewer.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_logs", "label": "Logs" }
+              ],
+              "pageChildren": [
+                { "page": "hilos_logs_keys", "label": "By key", "lead": "Log volume grouped by log key." },
+                { "page": "hilos_logs_workers", "label": "By worker", "lead": "Log volume grouped by worker." },
+                { "page": "hilos_logs_rotations", "label": "Rotations", "lead": "Log rotation history and retention." },
+                { "page": "hilos_logs_settings", "label": "Settings", "lead": "Logging modes and what differs from the chosen one." },
+                { "page": "hilos_logs_view", "label": "Viewer", "lead": "Stream and filter log lines." }
+              ]
+            },
+            "windows": {
+              "hilosLogNodes": {
+                "rows": [{
+                  "rowKey": "node-1",
+                  "slots": {
+                    "node": {
+                      "nodeId": "node-1",
+                      "nodeName": "Archive",
+                      "available": true,
+                      "lastRotationAt": 1700000000000,
+                      "liveBytes": 384,
+                      "archiveBytes": 128,
+                      "growthBytesPerDay": 64,
+                      "batchesDueForTakeout": 0
+                    }
+                  }
+                }],
+                "sort": [{ "field": "nodeName", "direction": "asc" }],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "nodeId": "node-1" },
+                "lastAnchor": { "nodeId": "node-1" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

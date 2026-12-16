@@ -1,0 +1,33 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action", "action": "logs_follow_start", "requestId": "1",
+        "data": { "nodeId": "node-1", "stream": "worker-0.log", "level": null, "substring": null }
+      }
+    },
+    "started": {
+      "from": "server",
+      "frame": {
+        "type": "action_success", "outcome": "success", "requestId": "1",
+        "data": {
+          "action": "logs_follow_start", "requestId": "1",
+          "reply": {
+            "readable": true,
+            "lines": [{ "time": "2026-08-01T00:00:00.000Z", "text": "first entry", "level": "INFO", "isContinuation": false }],
+            "nextCursor": null, "hasMore": false, "anchorFound": null, "fileId": "12:345", "rotated": false
+          }
+        }
+      },
+      "any": { "/data/reply/fileId": "id" }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error", "outcome": "fail", "requestId": "1",
+        "data": { "action": "logs_follow_start", "requestId": "1", "reason": "Cluster node Archive (node-1) is offline" }
+      }
+    }
+  }
+}

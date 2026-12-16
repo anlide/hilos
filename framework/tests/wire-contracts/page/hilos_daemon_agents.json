@@ -1,0 +1,50 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_daemon_agents",
+          "payload": {
+            "data": {
+              "node": {
+                "clustered": true, "name": "Atlas", "role": "master", "state": null, "silentSince": null,
+                "clock": { "reference": false, "offsetMs": null, "measuredAt": null, "thresholdMs": null, "beyond": false }
+              },
+              "processesReported": true,
+              "pageLabel": "Agents", "pageLead": "Agent instances on this node, their workers and sources.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" }, { "page": "hilos_daemon", "label": "Daemon" },
+                { "page": "hilos_daemon_node", "label": "Node" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": { "page": "hilos_daemon_node", "label": "Node", "lead": "One node: processor, memory, environment summary, and maintenance." },
+              "pageTabs": [
+                { "page": "hilos_daemon_node", "label": "Overview" }, { "page": "hilos_daemon_workers", "label": "Workers" },
+                { "page": "hilos_daemon_agents", "label": "Agents" }, { "page": "hilos_daemon_cron", "label": "Cron" }
+              ]
+            },
+            "windows": {
+              "hilosDaemonAgents": {
+                "rows": [{
+                  "rowKey": "room:12",
+                  "slots": {
+                    "agent": {
+                      "rowKey": "room:12", "agentId": "room:12", "restarting": false,
+                      "workerIndex": 2, "workerKind": "regular", "placement": "policy", "idle": false,
+                      "ownsRt": [], "ownsDb": [], "logStream": "agent-room_12.log",
+                      "restartDisabledReason": null, "restartUnavailableReason": "Node data is unavailable; wait for it to refresh."
+                    }
+                  }
+                }],
+                "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "firstAnchor": { "rowKey": "room:12" }, "lastAnchor": { "rowKey": "room:12" }, "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

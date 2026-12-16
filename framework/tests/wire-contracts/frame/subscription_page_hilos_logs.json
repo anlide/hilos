@@ -1,0 +1,44 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_logs",
+        "data": {
+          "available": true,
+          "totalRotationsAllTime": 1,
+          "lastRotationAt": "2023-11-14T22:13:20.000Z",
+          "logKeysPerDaemon": 0,
+          "totalWeightDaemonKeysBytes": 0,
+          "logKeysPerAgent": 0,
+          "totalWeightAgentKeysBytes": 0,
+          "logKeysPerWorker": 1,
+          "totalWeightWorkerKeysBytes": 512,
+          "growthBytesPerDay": 64,
+          "keysWithoutGrowthWindow": 0,
+          "batchesDueForTakeout": 0,
+          "nodes": [{
+            "nodeId": "node-1",
+            "nodeName": "Archive",
+            "available": true,
+            "lastRotationAt": "2023-11-14T22:13:20.000Z",
+            "liveBytes": 384,
+            "archiveBytes": 128,
+            "growthBytesPerDay": 64,
+            "batchesDueForTakeout": 0,
+            "filesystemFreeBytes": null,
+            "filesystemTotalBytes": null,
+            "freeSpaceThresholdPercent": 20
+          }],
+          "recentErrors": [],
+          "recentErrorsCapped": false,
+          "recentWarnings": [],
+          "recentWarningsCapped": false,
+          "filesystemFreeBytes": null,
+          "filesystemTotalBytes": null,
+          "freeSpaceThresholdPercent": null
+        }
+      }
+    }
+  }
+}

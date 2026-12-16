@@ -1,0 +1,51 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_logs_settings",
+        "data": {
+          "group": "logs",
+          "selected": "normal",
+          "presets": [
+            {
+              "name": "frugal",
+              "values": {
+                "logs.write_level": "WARNING",
+                "logs.rotation.cron": "0 3 * * *",
+                "logs.rotation.max_live_size_bytes": 268435456,
+                "logs.rotation.max_age_seconds": 0,
+                "logs.archive_retention.max_age_seconds": 604800
+              }
+            },
+            {
+              "name": "normal",
+              "values": {
+                "logs.write_level": "INFO",
+                "logs.rotation.cron": "0 3 * * *",
+                "logs.rotation.max_live_size_bytes": 536870912,
+                "logs.rotation.max_age_seconds": 0,
+                "logs.archive_retention.max_age_seconds": 2592000
+              }
+            },
+            {
+              "name": "investigation",
+              "values": {
+                "logs.write_level": "DEBUG",
+                "logs.rotation.cron": "0 */6 * * *",
+                "logs.rotation.max_live_size_bytes": 1073741824,
+                "logs.rotation.max_age_seconds": 0,
+                "logs.archive_retention.max_age_seconds": 7776000
+              }
+            }
+          ],
+          "differences": [{
+            "key": "logs.write_level",
+            "presetValue": "INFO",
+            "currentValue": "DEBUG"
+          }]
+        }
+      }
+    }
+  }
+}

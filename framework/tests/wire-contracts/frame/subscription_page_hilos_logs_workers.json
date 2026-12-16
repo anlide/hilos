@@ -1,0 +1,14 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_logs_workers",
+        "data": {
+          "available": true,
+          "nodes": [{ "nodeId": "node-1", "nodeName": "Archive" }]
+        }
+      }
+    }
+  }
+}
