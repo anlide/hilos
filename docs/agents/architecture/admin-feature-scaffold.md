@@ -994,9 +994,11 @@ admin actions stay with their marked leaves. Activate it in five steps:
    admin view is read-only; its buttons and windows are planned
    (not in the code yet — HIL-2502). The Angular views — `HilosContactsPage`
    from `@hilos/angular/base` and from `@hilos/angular/admin/contacts` — are
-   mounted in `polls`, `online-testing`, `concert-tickets` and `preferans`. The
-   Angular admin view is read-only too; its buttons and windows are planned
-   (not in the code yet — HIL-2504).
+   mounted in `polls`, `online-testing`, `concert-tickets` and `preferans`.
+   The Angular admin view binds the same shared Contacts controllers for
+   adding, editing and deleting blocks and contacts and editing the intro
+   line. Its block and contact arrows and contact visibility switch use the
+   live lists and the page's actions.
 
 Do not generate against unbuilt class names for the unbuilt parts of step 5:
 each marked leaf supplies its concrete contract, and the detailed behavior

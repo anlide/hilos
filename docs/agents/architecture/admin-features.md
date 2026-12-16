@@ -152,14 +152,12 @@ Contacts is a Mode-1 feature under `HilosFeature::CONTACTS` that the project
 activates. The framework owns two journaled tables behind one Contacts library
 agent, the closed contact-type list and the intro-line settings catalog
 fragment. It also owns the public `/contacts` page backed by live guest lists,
-and the single `/hilos/contacts` admin section page. Vue supports adding,
-editing, deleting and ordering blocks and contacts, changing contact visibility
-inline, and editing the intro line. The intro-line modal saves through
-`SettingsLibraryAgent`, and the saved value reaches open public Contacts pages
-through live page data. React and Angular ship the public page and a read-only
-section; their buttons and windows are planned
-(not in the code yet — HIL-2502)
-(not in the code yet — HIL-2504).
+and the single `/hilos/contacts` admin section page. Vue and Angular support
+adding, editing, deleting and ordering blocks and contacts, changing contact
+visibility inline, and editing the intro line. The intro-line modal saves
+through `SettingsLibraryAgent`, and the saved value reaches open public Contacts
+pages through live page data. React ships the public page and a read-only
+section. Its buttons and windows are planned (not in the code yet — HIL-2502).
 See [contacts.md](contacts.md).
 
 The project must NOT copy the table query, the catalog-merge, the value-source

@@ -310,9 +310,8 @@ The section provides nine actions in Vue.
    block; places the contact last in that block in the shown state. Driven by
    `createHilosContactAdd` from `@hilos/core/admin/contacts` and the internal
    `HilosContactModal` component under `@hilos/vue/admin/contacts` (not
-   exported from `admin/contacts/index.ts`, exempt from `SHELL-PARITY` via
-   `HILOS_UNBUILT_PAGES`), opened from each block's header button and sending
-   `HilosSignalConstants::HILOS_CONTACT_ADD`.
+   exported from `admin/contacts/index.ts`), opened from each block's header
+   button and sending `HilosSignalConstants::HILOS_CONTACT_ADD`.
 5. **Edit contact:** The row's Edit button opens the internal
    `HilosContactModal` with `createHilosContactEdit` from
    `@hilos/core/admin/contacts`. It follows the contact by id across all blocks
@@ -435,9 +434,9 @@ in `Hilos::PAGES`, bind their live lists in `Hilos::BROWSER_LISTS` and
 via `HilosContactsPage` from `@hilos/react/admin/contacts` over
 `@hilos/core/admin/contacts` are live; the React admin actions are planned
 (not in the code yet — HIL-2502)), and Angular (`/contacts` via
-`HilosContactsPage` from `@hilos/angular/base` and a read-only `/hilos/contacts`
-via `HilosContactsPage` from `@hilos/angular/admin/contacts` are live; the
-Angular admin actions are planned (not in the code yet — HIL-2504)).
+`HilosContactsPage` from `@hilos/angular/base` and `/hilos/contacts` with its
+actions via `HilosContactsPage` from `@hilos/angular/admin/contacts` over
+`@hilos/core/admin/contacts`).
 
 Roll the frontend out layer by layer under `SHELL-PARITY`:
 
@@ -458,16 +457,19 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   (`HilosContactsOrderButtons.vue` over `dispatchHilosContactsMove`), and
   `Edit intro line` (`HilosContactsIntroLineEdit.vue` over
   `createHilosContactsIntroLineEdit`) are live. The contact modal and the order
-  arrows belong to the page under `HILOS_UNBUILT_PAGES`.
+  arrows are internal to the admin page.
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,
   `ecommerce-shop`, `file-gallery-manager`), removing React from
   `HILOS_UNBUILT_PAGES`: the public `/contacts` and the read-only
   `/hilos/contacts` are live; the section's buttons and windows are planned
   (not in the code yet — HIL-2502).
 - **Angular parity** across the four Angular demos (`polls`, `online-testing`,
-  `concert-tickets`, `preferans`): both pages are mounted and Angular is out of
-  `HILOS_UNBUILT_PAGES`; the section's actions
-  (not in the code yet — HIL-2504).
+  `concert-tickets`, `preferans`): both pages are mounted. The admin view uses
+  the shared Contacts action controllers for block and contact add, edit and
+  delete and for editing the intro line. `HilosContactRow` hosts the inline
+  visibility switch and the internal `HilosContactsOrderButtons` view. The
+  same view draws the block arrows. The page restores keyboard focus to an
+  available arrow of the moved row after the live list changes.
 
 Prepare end-to-end test preconditions through the four test-only CLI commands
 (`test:contacts:block:create`, `test:contacts:block:clear`,

@@ -1,200 +1,39 @@
-import { TestBed } from '@angular/core/testing'
-import { HilosContactsPage } from '@hilos/angular/admin/contacts'
-import { HILOS_ROUTER } from '@hilos/angular/base'
 import {
   CONTACT_BLOCKS_SLOT,
   CONTACTS_SLOT,
   HILOS_ADMIN_CONTACT_BLOCKS_LIST,
-  HILOS_ADMIN_CONTACT_TYPES_KEY,
   HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY,
   HILOS_ADMIN_CONTACTS_LIST,
+  HILOS_CONTACT_ADD_ACTION,
+  HILOS_CONTACTS_BLOCK_ADD_ACTION,
+  HILOS_CONTACTS_BLOCK_DELETE_ACTION,
+  HILOS_CONTACTS_BLOCK_MOVE_ACTION,
+  HILOS_CONTACTS_CONTACT_DELETE_ACTION,
+  HILOS_CONTACTS_CONTACT_MOVE_ACTION,
+  HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
 } from '@hilos/core/admin/contacts'
 import {
-  ActionLifecycle,
-  bindAdminAccess,
-  createAppPageRouter,
-  createSignal,
-  HilosConnection,
+  HILOS_VIEW_MODE_STRIP_TEXT_ID,
   hilosAdminAccess,
-  HilosPages,
+  hilosToasts,
   ingest,
-  pageIdentity,
-  ScopeManager,
-  type Scope,
 } from '@hilos/core/base'
-import { afterEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { readTextWithoutAriaHidden } from '../../test/breadcrumb.js'
-
-const page = HilosPages.CONTACTS
-const routes = createAppPageRouter({})
-const SECTION_LEAD =
-  'The public contacts page: blocks, contacts and their order.'
-
-const releases: Array<() => void> = []
-afterEach(() => {
-  for (const release of releases.splice(0)) release()
-})
-
-interface BlockRow {
-  id: number
-  title: string
-  description: string | null
-  position: number
-}
-
-interface ContactRow {
-  id: number
-  blockId: number
-  type: string
-  typeLabel: string
-  label: string | null
-  value: string
-  icon: string
-  href: string
-  position: number
-  visible: boolean
-}
-
-/**
- * A block row with the fields a test does not care about filled in.
- *
- * @param overrides The fields the test sets, the id among them.
- */
-function blockRow(overrides: Partial<BlockRow> & { id: number }): BlockRow {
-  return {
-    title: `Block ${overrides.id}`,
-    description: null,
-    position: overrides.id,
-    ...overrides,
-  }
-}
-
-/**
- * A contact row with the fields a test does not care about filled in.
- *
- * @param overrides The fields the test sets, the id and block among them.
- */
-function contactRow(
-  overrides: Partial<ContactRow> & { id: number; blockId: number },
-): ContactRow {
-  return {
-    type: 'email',
-    typeLabel: 'Email',
-    label: null,
-    value: `contact-${overrides.id}@example.com`,
-    icon: 'bi-envelope',
-    href: `mailto:contact-${overrides.id}@example.com`,
-    position: overrides.id,
-    visible: true,
-    ...overrides,
-  }
-}
-
-/** What one page answer carries. */
-interface Answer {
-  introLine?: string
-  blocks?: readonly BlockRow[]
-  contacts?: readonly ContactRow[]
-}
-
-/**
- * Answer the section subscription with its head, intro line and both lists.
- *
- * @param scope The section's page scope.
- * @param answer The intro line and rows the server sends.
- */
-function answerSection(
-  scope: Scope,
-  { introLine = '', blocks = [], contacts = [] }: Answer = {},
-): void {
-  ingest(scope, {
-    data: {
-      pageLabel: 'Contacts',
-      pageLead: SECTION_LEAD,
-      pageHeadOwner: { page, label: 'Contacts', lead: SECTION_LEAD },
-      pageBreadcrumb: [
-        { page: HilosPages.DASHBOARD, label: 'Hilos' },
-        { page, label: 'Contacts' },
-      ],
-      pageTabs: [{ page, label: 'Overview' }],
-      pageChildren: [],
-      [HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY]: introLine,
-      [HILOS_ADMIN_CONTACT_TYPES_KEY]: [],
-    },
-    lists: {
-      [HILOS_ADMIN_CONTACT_BLOCKS_LIST]: {
-        items: blocks.map((row) => ({
-          itemKey: row.id,
-          slots: { [CONTACT_BLOCKS_SLOT]: { ...row } },
-        })),
-      },
-      [HILOS_ADMIN_CONTACTS_LIST]: {
-        items: contacts.map((row) => ({
-          itemKey: row.id,
-          slots: { [CONTACTS_SLOT]: { ...row } },
-        })),
-      },
-    },
-  })
-}
-
-/**
- * Mount the section over a fresh page scope, as an admin or a view-mode viewer.
- *
- * @param viewer Whether the session is in admin view mode.
- */
-function harness(viewer = false) {
-  const scopes = new ScopeManager()
-  const scope = scopes.openPage(page)
-  scopes.session.data.set('adminViewMode', viewer)
-  if (!viewer) {
-    const user = { type: 'users', id: '1' }
-    scopes.session.entities.upsert(user, { admin: true })
-    scopes.session.data.set('currentUser', user)
-  }
-  releases.push(bindAdminAccess(scopes))
-  TestBed.configureTestingModule({
-    providers: [
-      {
-        provide: HILOS_ROUTER,
-        useValue: {
-          currentRoute: createSignal({ page, params: {}, admin: true }),
-          currentPath: createSignal(routes.path(page, {})),
-          pageIdentity: pageIdentity(scopes),
-          resolvePath: routes.path,
-        },
-      },
-    ],
-  })
-  const fixture = TestBed.createComponent(HilosContactsPage)
-  fixture.componentRef.setInput('context', {
-    scopes,
-    actions: new ActionLifecycle(new HilosConnection({ url: 'ws://test/ws' })),
-  })
-  fixture.detectChanges()
-  const root = fixture.nativeElement as HTMLElement
-
-  return {
-    fixture,
-    scope,
-    root,
-    answer(answer?: Answer): void {
-      answerSection(scope, answer)
-      fixture.detectChanges()
-    },
-  }
-}
-
-/**
- * Find one node of the mounted section by its stable test id.
- *
- * @param root The section's root element.
- * @param id The `data-id` the section renders on the node.
- */
-function byId(root: ParentNode, id: string): HTMLElement | null {
-  return root.querySelector<HTMLElement>(`[data-id="${id}"]`)
-}
+import {
+  answerSection,
+  blockRow,
+  byId,
+  contactRow,
+  contactsContext,
+  element,
+  harness,
+  SECTION_LEAD,
+  typeInto,
+  updateContact,
+  type Answer,
+} from './hilosContactsHarness.js'
 
 /**
  * The block cards in document order.
@@ -210,17 +49,15 @@ function blockCards(root: HTMLElement): HTMLElement[] {
 }
 
 /**
- * The texts a reader hears from a contact row's spans, the badge excluded.
+ * The descriptive text shown alongside the contact link.
  *
  * @param row The contact row.
  */
 function secondaryTexts(row: HTMLElement): string[] {
-  return [...row.querySelectorAll('span')]
-    .filter(
-      (span) =>
-        span.closest('[data-id="contacts-admin-contact-hidden"]') === null,
-    )
-    .map((span) => span.textContent?.trim() ?? '')
+  const link = row.querySelector('a')
+  return [...(link?.parentElement?.querySelectorAll('span') ?? [])].map(
+    (span) => span.textContent?.trim() ?? '',
+  )
 }
 
 const GENERAL = blockRow({
@@ -365,6 +202,20 @@ const SAMPLE: Answer = {
   introLine: 'Questions or ideas — reach out directly.',
   blocks: [EMPTY, PROJECT, GENERAL],
   contacts: [PRIVATE_LINE, SUPPORT, WEBSITE, REPOSITORY],
+  contactTypes: [
+    {
+      key: 'email',
+      label: 'Email',
+      icon: 'bi-envelope',
+      hint: 'Enter an email address.',
+    },
+    {
+      key: 'phone',
+      label: 'Phone',
+      icon: 'bi-telephone',
+      hint: 'Include the country calling code.',
+    },
+  ],
 }
 
 describe('HilosContactsPage (admin)', () => {
@@ -494,18 +345,12 @@ describe('HilosContactsPage (admin)', () => {
     answerSection(scope, { introLine: 'First project.' })
     fixture.detectChanges()
 
-    const replacement = new ScopeManager()
-    const replacementScope = replacement.openPage(page)
-    fixture.componentRef.setInput('context', {
-      scopes: replacement,
-      actions: new ActionLifecycle(
-        new HilosConnection({ url: 'ws://test/ws' }),
-      ),
-    })
+    const replacement = contactsContext()
+    fixture.componentRef.setInput('context', replacement.context)
     fixture.detectChanges()
     expect(byId(root, 'hilos-skeleton')).not.toBeNull()
 
-    answerSection(replacementScope, { introLine: 'Second project.' })
+    answerSection(replacement.scope, { introLine: 'Second project.' })
     answerSection(scope, { introLine: 'Stale project.' })
     fixture.detectChanges()
     expect(byId(root, 'contacts-admin-intro-line')?.textContent?.trim()).toBe(
@@ -520,4 +365,721 @@ describe('HilosContactsPage (admin)', () => {
 
     expectSampleSection(root)
   })
+
+  it('names the contact controls and lets viewers read the contact without writing', async () => {
+    const h = harness(true)
+    h.answer(SAMPLE)
+    const add = element(h.root, 'contacts-admin-add-contact-1')
+    const edit = element(h.root, 'contacts-admin-contact-edit-12')
+    const remove = element(h.root, 'contacts-admin-contact-delete-12')
+    const toggle = element<HTMLInputElement>(
+      h.root,
+      'contacts-admin-contact-visibility-12',
+    )
+    expect(add.getAttribute('aria-label')).toBe('Add contact to General')
+    expect(edit.getAttribute('aria-label')).toBe('Edit contact Private line')
+    expect(remove.getAttribute('aria-label')).toBe(
+      'Delete contact Private line',
+    )
+    expect(remove.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+    expect(toggle.getAttribute('role')).toBe('switch')
+    expect(toggle.getAttribute('aria-label')).toBe(
+      'Show on public page for Private line',
+    )
+    expect(toggle.disabled).toBe(true)
+    expect(toggle.checked).toBe(false)
+    expect(toggle.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    toggle.click()
+    edit.click()
+    await h.settle()
+
+    const field = element<HTMLInputElement>(h.root, 'hilos-contact-modal-value')
+    const save = element<HTMLButtonElement>(
+      h.root,
+      'hilos-contact-modal-submit',
+    )
+    expect(field.value).toBe(PRIVATE_LINE.value)
+    expect(field.matches(':disabled')).toBe(false)
+    expect(save.disabled).toBe(true)
+    expect(save.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    typeInto(field, '+1 555 123 0000')
+    field.form!.requestSubmit()
+    expect(h.writes).toEqual([])
+    expect(
+      element(h.root, 'hilos-contact-modal-cancel').matches(':disabled'),
+    ).toBe(false)
+  })
+
+  it('lets viewers open Add and Delete while both mutations stay disabled', async () => {
+    const h = harness(true)
+    h.answer(SAMPLE)
+    element(h.root, 'contacts-admin-add-contact-1').click()
+    await h.settle()
+    const field = element<HTMLInputElement>(h.root, 'hilos-contact-modal-value')
+    const save = element<HTMLButtonElement>(
+      h.root,
+      'hilos-contact-modal-submit',
+    )
+    typeInto(field, 'draft@example.com')
+    h.fixture.detectChanges()
+    expect(save.disabled).toBe(true)
+    expect(save.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    field.form!.requestSubmit()
+    element(h.root, 'hilos-contact-modal-cancel').click()
+    await h.settle()
+    element(h.root, 'modal-confirm-discard').click()
+    await h.settle()
+
+    element(h.root, 'contacts-admin-contact-delete-10').click()
+    await h.settle()
+    const confirm = element<HTMLButtonElement>(
+      h.root,
+      'hilos-contacts-contact-delete-confirm',
+    )
+    expect(
+      element(
+        h.root,
+        'hilos-contacts-contact-delete-label',
+      ).textContent?.trim(),
+    ).toBe('Support')
+    expect(confirm.disabled).toBe(true)
+    expect(confirm.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    confirm.click()
+    expect(h.writes).toEqual([])
+  })
+
+  it('keeps the contact form and its opener mounted through a reload', async () => {
+    const h = harness()
+    h.answer(SAMPLE)
+    const opener = element(h.root, 'contacts-admin-add-contact-2')
+    opener.focus()
+    opener.click()
+    await h.settle()
+    const modal = element(h.root, 'modal')
+    const field = element<HTMLInputElement>(modal, 'hilos-contact-modal-value')
+    const select = element<HTMLSelectElement>(
+      modal,
+      'hilos-contact-modal-block',
+    )
+    typeInto(field, 'A draft')
+
+    h.scope.data.set(HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY, undefined)
+    h.fixture.detectChanges()
+    expect(element(h.root, 'modal')).toBe(modal)
+    expect(field.value).toBe('A draft')
+    expect(select.value).toBe(String(PROJECT.id))
+    expect(
+      element(modal, 'hilos-contact-modal-submit').matches(':disabled'),
+    ).toBe(true)
+
+    h.answer(SAMPLE)
+    expect(element(h.root, 'modal')).toBe(modal)
+    expect(element(h.root, 'contacts-admin-add-contact-2')).toBe(opener)
+    expect(field.value).toBe('A draft')
+    element(modal, 'hilos-contact-modal-cancel').click()
+    await h.settle()
+    element(h.root, 'modal-confirm-discard').click()
+    await h.settle()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it.each([undefined, 'The first project refused the contact.'])(
+    'keeps the replacement contact form when the old action settles with %s',
+    async (reason) => {
+      const h = harness()
+      h.answer(SAMPLE)
+      element(h.root, 'contacts-admin-add-contact-1').click()
+      await h.settle()
+      const first = element<HTMLInputElement>(
+        h.root,
+        'hilos-contact-modal-value',
+      )
+      typeInto(first, 'first@example.com')
+      first.form!.requestSubmit()
+      expect(h.writes.map(({ action }) => action)).toEqual([
+        HILOS_CONTACT_ADD_ACTION,
+      ])
+
+      const replacement = contactsContext()
+      answerSection(replacement.scope, SAMPLE)
+      h.fixture.componentRef.setInput('context', replacement.context)
+      h.fixture.detectChanges()
+      expect(byId(h.root, 'modal')).toBeNull()
+      element(h.root, 'contacts-admin-add-contact-2').click()
+      await h.settle()
+      const modal = element(h.root, 'modal')
+      const second = element<HTMLInputElement>(
+        modal,
+        'hilos-contact-modal-value',
+      )
+      expect(second.value).toBe('')
+      typeInto(second, 'second@example.com')
+
+      h.reply(reason)
+      await h.settle()
+      expect(element(h.root, 'modal')).toBe(modal)
+      expect(second.value).toBe('second@example.com')
+      expect(byId(modal, 'hilos-action-error')).toBeNull()
+      expect(hilosToasts.toasts.get()).toEqual([])
+      second.form!.requestSubmit()
+      expect(replacement.writes).toHaveLength(1)
+      replacement.reply()
+      await h.settle()
+      expect(byId(h.root, 'modal')).toBeNull()
+    },
+  )
+
+  it('keeps pending visibility and its refusal with the same contact after a move', async () => {
+    const h = harness()
+    h.answer(SAMPLE)
+    const switchId = 'contacts-admin-contact-visibility-10'
+    const toggle = element<HTMLInputElement>(h.root, switchId)
+    toggle.click()
+    toggle.click()
+    h.fixture.detectChanges()
+    const hide = {
+      action: HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION,
+      data: { id: SUPPORT.id, visible: false },
+    }
+    expect(h.writes).toEqual([expect.objectContaining(hide)])
+    expect(toggle.checked).toBe(true)
+    expect(toggle.getAttribute('aria-busy')).toBe('true')
+
+    const moved = { ...SUPPORT, blockId: PROJECT.id }
+    ingest(h.scope, {
+      lists: {
+        [HILOS_ADMIN_CONTACTS_LIST]: {
+          cleared: true,
+          items: [PRIVATE_LINE, WEBSITE, REPOSITORY, moved].map((row) => ({
+            itemKey: row.id,
+            slots: { [CONTACTS_SLOT]: { ...row } },
+          })),
+        },
+      },
+    })
+    h.fixture.detectChanges()
+    const block = element(h.root, 'contacts-admin-block-2')
+    const row = element(block, 'contacts-admin-contact-10')
+    const movedToggle = element<HTMLInputElement>(row, switchId)
+    expect(toggle.isConnected).toBe(false)
+    expect(movedToggle.disabled).toBe(true)
+    expect(movedToggle.checked).toBe(true)
+
+    h.reply('Public visibility could not be changed.')
+    await h.settle()
+    expect(movedToggle.disabled).toBe(false)
+    expect(element(row, 'hilos-action-error').textContent).toContain(
+      'Public visibility could not be changed.',
+    )
+    expect(
+      byId(element(h.root, 'contacts-admin-block-1'), 'hilos-action-error'),
+    ).toBeNull()
+    movedToggle.click()
+    expect(h.writes).toEqual([
+      expect.objectContaining(hide),
+      expect.objectContaining(hide),
+    ])
+    h.reply()
+    await h.settle()
+    expect(byId(row, 'hilos-action-error')).toBeNull()
+    expect(movedToggle.checked).toBe(true)
+    expect(hilosToasts.toasts.get()).toEqual([])
+    updateContact(h.scope, { ...moved, visible: false })
+    h.fixture.detectChanges()
+    expect(movedToggle.checked).toBe(false)
+    expect(byId(row, 'contacts-admin-contact-hidden')).not.toBeNull()
+  })
+
+  it('names the openers and lets a viewer read a block without saving', async () => {
+    const h = harness(true)
+    h.answer(SAMPLE)
+
+    const edit = element<HTMLButtonElement>(
+      h.root,
+      'contacts-block-edit-open-1',
+    )
+    const remove = element(h.root, 'contacts-block-delete-open-1')
+    expect(edit.getAttribute('aria-label')).toBe('Edit block General')
+    expect(remove.getAttribute('aria-label')).toBe('Delete block General')
+    expect(remove.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+
+    edit.focus()
+    edit.click()
+    await h.settle()
+    const title = element<HTMLInputElement>(h.root, 'contacts-block-edit-title')
+    const save = element<HTMLButtonElement>(
+      h.root,
+      'contacts-block-edit-submit',
+    )
+    expect(document.activeElement).toBe(title)
+    expect(title.value).toBe('General')
+    expect(save.disabled).toBe(true)
+    expect(save.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    typeInto(title, 'Changed by viewer')
+    title.form!.requestSubmit()
+    expect(h.writes).toEqual([])
+    expect(
+      element(h.root, 'contacts-block-edit-cancel').matches(':disabled'),
+    ).toBe(false)
+  })
+
+  it('names the arrows and disables only the edges of each live sibling list', () => {
+    const h = harness()
+    h.answer(SAMPLE)
+
+    const first = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-block-move-up-1',
+    )
+    const last = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-block-move-down-3',
+    )
+    const middle = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-contact-move-up-11',
+    )
+    const alone = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-contact-move-up-20',
+    )
+    expect(first.getAttribute('aria-label')).toBe('Move block General up')
+    expect(first.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+    expect(middle.getAttribute('aria-label')).toBe(
+      'Move contact https://example.com up',
+    )
+    expect(first.disabled).toBe(true)
+    expect(last.disabled).toBe(true)
+    expect(middle.disabled).toBe(false)
+    expect(alone.disabled).toBe(true)
+    first.click()
+    last.click()
+    alone.click()
+    expect(h.writes).toEqual([])
+  })
+
+  it('describes the ordering lock in view mode', () => {
+    const h = harness(true)
+    h.answer(SAMPLE)
+    const down = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-block-move-down-1',
+    )
+    const up = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-contact-move-up-11',
+    )
+    for (const arrow of [down, up]) {
+      expect(arrow.disabled).toBe(true)
+      expect(arrow.getAttribute('aria-describedby')).toBe(
+        HILOS_VIEW_MODE_STRIP_TEXT_ID,
+      )
+      arrow.click()
+    }
+    expect(h.writes).toEqual([])
+  })
+
+  it.each(['reply', 'delta'])(
+    'moves focus to the opposite block arrow with %s first',
+    async (first) => {
+      const h = harness()
+      h.answer(SAMPLE)
+      const up = element<HTMLButtonElement>(
+        h.root,
+        'contacts-admin-block-move-up-2',
+      )
+      const down = element<HTMLButtonElement>(
+        h.root,
+        'contacts-admin-block-move-down-2',
+      )
+      up.focus()
+      up.click()
+      down.click()
+      h.fixture.detectChanges()
+      expect(up.getAttribute('aria-busy')).toBe('true')
+      expect(down.getAttribute('aria-disabled')).toBe('true')
+      expect(h.writes).toEqual([
+        expect.objectContaining({
+          action: HILOS_CONTACTS_BLOCK_MOVE_ACTION,
+          data: { id: PROJECT.id, direction: 'up' },
+        }),
+      ])
+
+      if (first === 'reply') {
+        h.reply(undefined, null)
+        await h.settle()
+        expect(document.activeElement).toBe(up)
+      }
+      h.answer({
+        ...SAMPLE,
+        blocks: [
+          { ...GENERAL, position: 2 },
+          PROJECT,
+          { ...EMPTY, position: 3 },
+        ],
+      })
+      expect(
+        blockCards(h.root).map(
+          (block) => block.querySelector('h3')?.textContent,
+        ),
+      ).toEqual(['Project', 'General', 'Empty block'])
+      expect(up.disabled).toBe(true)
+      expect(document.activeElement).toBe(down)
+      if (first === 'delta') {
+        h.reply(undefined, null)
+        await h.settle()
+      }
+      expect(down.getAttribute('aria-busy')).toBeNull()
+      expect(document.activeElement).toBe(down)
+      expect(hilosToasts.toasts.get()).toEqual([])
+    },
+  )
+
+  it('keeps focus on the pressed contact arrow while it is still available', async () => {
+    const h = harness()
+    h.answer(SAMPLE)
+    const down = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-contact-move-down-10',
+    )
+    down.focus()
+    down.click()
+    h.reply(undefined, null)
+    await h.settle()
+    updateContact(h.scope, { ...PRIVATE_LINE, position: 0 })
+    h.fixture.detectChanges()
+
+    expect(h.writes[0]).toMatchObject({
+      action: HILOS_CONTACTS_CONTACT_MOVE_ACTION,
+      data: { id: SUPPORT.id, direction: 'down' },
+    })
+    expect(down.disabled).toBe(false)
+    expect(document.activeElement).toBe(down)
+  })
+
+  it('tracks a pending contact step by id when a live delta moves it to another block', async () => {
+    const h = harness()
+    h.answer(SAMPLE)
+    const down = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-contact-move-down-10',
+    )
+    down.focus()
+    down.click()
+
+    updateContact(h.scope, { ...SUPPORT, blockId: PROJECT.id, position: 2 })
+    h.fixture.detectChanges()
+    const movedUp = element<HTMLButtonElement>(
+      element(h.root, 'contacts-admin-block-2'),
+      'contacts-admin-contact-move-up-10',
+    )
+    expect(document.activeElement).toBe(movedUp)
+    expect(movedUp.getAttribute('aria-busy')).toBe('true')
+    movedUp.click()
+    expect(h.writes).toHaveLength(1)
+    h.reply(undefined, null)
+    await h.settle()
+    expect(movedUp.getAttribute('aria-busy')).toBeNull()
+    expect(document.activeElement).toBe(movedUp)
+  })
+
+  it('reports a refused move and allows retry without stealing focus after the delta', async () => {
+    const h = harness()
+    h.answer(SAMPLE)
+    const up = element<HTMLButtonElement>(
+      h.root,
+      'contacts-admin-block-move-up-2',
+    )
+    up.focus()
+    up.click()
+    h.reply('This block could not be moved.')
+    await h.settle()
+    expect(hilosToasts.toasts.get()).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: 'This block could not be moved.',
+      }),
+    ])
+    expect(document.activeElement).toBe(up)
+
+    up.click()
+    expect(h.writes).toHaveLength(2)
+    const intro = element(h.root, 'contacts-intro-line-edit-open')
+    intro.focus()
+    h.answer({
+      ...SAMPLE,
+      blocks: [{ ...GENERAL, position: 2 }, PROJECT, { ...EMPTY, position: 3 }],
+    })
+    h.reply(undefined, null)
+    await h.settle()
+    expect(up.disabled).toBe(true)
+    expect(document.activeElement).toBe(intro)
+  })
+
+  it('keeps a late move refusal in the context that sent it', async () => {
+    const h = harness()
+    h.answer(SAMPLE)
+    const moveId = 'contacts-admin-block-move-up-2'
+    element(h.root, moveId).click()
+    expect(h.writes[0]).toMatchObject({
+      action: HILOS_CONTACTS_BLOCK_MOVE_ACTION,
+      data: { id: PROJECT.id, direction: 'up' },
+    })
+
+    const replacement = contactsContext()
+    answerSection(replacement.scope, SAMPLE)
+    h.fixture.componentRef.setInput('context', replacement.context)
+    h.fixture.detectChanges()
+    const up = element<HTMLButtonElement>(h.root, moveId)
+    up.focus()
+    up.click()
+    h.fixture.detectChanges()
+    expect(replacement.writes).toHaveLength(1)
+
+    h.reply('This block could not be moved.')
+    await h.settle()
+    expect(hilosToasts.toasts.get()).toEqual([])
+    expect(up.getAttribute('aria-busy')).toBe('true')
+    expect(document.activeElement).toBe(up)
+
+    replacement.reply(undefined, null)
+    await h.settle()
+    expect(up.getAttribute('aria-busy')).toBeNull()
+    expect(hilosToasts.toasts.get()).toEqual([])
+  })
+
+  it('keeps the intro dialog and its opener through temporary loading', async () => {
+    const h = harness()
+    h.answer(SAMPLE)
+    const opener = element(h.root, 'contacts-intro-line-edit-open')
+    opener.focus()
+    opener.click()
+    await h.settle()
+    const modal = element(h.root, 'modal')
+    const input = element<HTMLInputElement>(
+      modal,
+      'contacts-intro-line-edit-input',
+    )
+    typeInto(input, 'A draft')
+
+    h.scope.data.set(HILOS_ADMIN_CONTACTS_INTRO_LINE_KEY, undefined)
+    h.fixture.detectChanges()
+    expect(byId(h.root, 'hilos-skeleton')).not.toBeNull()
+    expect(element(h.root, 'modal')).toBe(modal)
+    expect(input.value).toBe('A draft')
+    expect(
+      element(modal, 'contacts-intro-line-edit-submit').matches(':disabled'),
+    ).toBe(true)
+
+    h.answer(SAMPLE)
+    expect(element(h.root, 'modal')).toBe(modal)
+    expect(element(h.root, 'contacts-intro-line-edit-open')).toBe(opener)
+    expect(input.value).toBe('A draft')
+    element(modal, 'contacts-intro-line-edit-cancel').click()
+    await h.settle()
+    element(h.root, 'modal-confirm-discard').click()
+    await h.settle()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it('holds a pending form through repeat submit and close attempts, then allows a retry', async () => {
+    const h = harness()
+    h.answer()
+    element(h.root, 'contacts-admin-block-add-open').click()
+    await h.settle()
+    const dialog = element(h.root, 'modal')
+    const title = element<HTMLInputElement>(
+      dialog,
+      'contacts-admin-block-add-title',
+    )
+    const save = element<HTMLButtonElement>(
+      dialog,
+      'contacts-admin-block-add-submit',
+    )
+    const cancel = element<HTMLButtonElement>(
+      dialog,
+      'contacts-admin-block-add-cancel',
+    )
+    const close = element<HTMLButtonElement>(dialog, 'modal-close')
+    typeInto(title, 'New block')
+    h.fixture.detectChanges()
+    save.click()
+    title.form!.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    )
+    h.fixture.detectChanges()
+
+    expect(h.writes.map(({ action }) => action)).toEqual([
+      HILOS_CONTACTS_BLOCK_ADD_ACTION,
+    ])
+    expect(save.getAttribute('aria-busy')).toBe('true')
+    expect(cancel.disabled).toBe(true)
+    expect(close.disabled).toBe(true)
+    expect(title.matches(':disabled')).toBe(true)
+    dialog.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    )
+    dialog.click()
+    save.click()
+    h.fixture.detectChanges()
+    expect(byId(h.root, 'modal')).toBe(dialog)
+    expect(h.root.querySelector('[role="alertdialog"]')).toBeNull()
+    expect(h.writes).toHaveLength(1)
+
+    h.reply('This block title is already in use.')
+    await h.settle()
+    expect(element(dialog, 'hilos-action-error').textContent).toContain(
+      'This block title is already in use.',
+    )
+    expect(title.value).toBe('New block')
+    expect(cancel.disabled).toBe(false)
+    save.click()
+    expect(h.writes).toHaveLength(2)
+    h.reply()
+    await h.settle()
+    expect(byId(h.root, 'modal')).toBeNull()
+    expect(blockCards(h.root)).toHaveLength(0)
+    h.answer({ blocks: [blockRow({ id: 5, title: 'New block' })] })
+    expect(blockCards(h.root)[0]?.textContent).toContain('New block')
+  })
+
+  it.each([undefined, 'The first project refused the write.'])(
+    'keeps the new context isolated when the old request settles with %s',
+    async (reason) => {
+      const h = harness()
+      h.answer()
+      element(h.root, 'contacts-admin-block-add-open').click()
+      await h.settle()
+      const first = element<HTMLInputElement>(
+        h.root,
+        'contacts-admin-block-add-title',
+      )
+      typeInto(first, 'First draft')
+      first.form!.requestSubmit()
+      expect(h.writes).toHaveLength(1)
+
+      const replacement = contactsContext()
+      answerSection(replacement.scope)
+      h.fixture.componentRef.setInput('context', replacement.context)
+      h.fixture.detectChanges()
+      expect(byId(h.root, 'modal')).toBeNull()
+      element(h.root, 'contacts-admin-block-add-open').click()
+      await h.settle()
+      const second = element<HTMLInputElement>(
+        h.root,
+        'contacts-admin-block-add-title',
+      )
+      expect(second.value).toBe('')
+      typeInto(second, 'Second draft')
+
+      h.reply(reason)
+      await h.settle()
+      expect(byId(h.root, 'modal')).not.toBeNull()
+      expect(second.value).toBe('Second draft')
+      expect(byId(h.root, 'hilos-action-error')).toBeNull()
+      expect(hilosToasts.toasts.get()).toEqual([])
+      second.form!.requestSubmit()
+      expect(replacement.writes).toHaveLength(1)
+      replacement.reply()
+      await h.settle()
+      expect(byId(h.root, 'modal')).toBeNull()
+    },
+  )
+
+  it.each(['delta first', 'acknowledgment first'])(
+    'returns focus to the section after deletion with %s',
+    async (order) => {
+      const h = harness()
+      h.answer(SAMPLE)
+      const opener = element(h.root, 'contacts-block-delete-open-1')
+      opener.focus()
+      opener.click()
+      await h.settle()
+      element(h.root, 'contacts-block-delete-confirm').click()
+      expect(h.writes.map(({ action }) => action)).toEqual([
+        HILOS_CONTACTS_BLOCK_DELETE_ACTION,
+      ])
+
+      const deleteDelta = () => {
+        ingest(h.scope, {
+          lists: {
+            [HILOS_ADMIN_CONTACT_BLOCKS_LIST]: { deleted: [GENERAL.id] },
+          },
+        })
+        h.fixture.detectChanges()
+        expect(opener.isConnected).toBe(false)
+      }
+
+      if (order === 'delta first') {
+        deleteDelta()
+        expect(element(h.root, 'modal').contains(document.activeElement)).toBe(
+          true,
+        )
+      }
+      h.reply()
+      await h.settle()
+      expect(byId(h.root, 'modal')).toBeNull()
+      if (order === 'acknowledgment first') {
+        expect(document.activeElement).toBe(opener)
+        deleteDelta()
+      }
+      expect(document.activeElement).toBe(
+        byId(h.root, 'contacts-admin-content'),
+      )
+    },
+  )
+
+  it.each(['delta first', 'acknowledgment first'])(
+    'returns focus to the section after deleting a contact with %s',
+    async (order) => {
+      const h = harness()
+      h.answer(SAMPLE)
+      const opener = element(h.root, 'contacts-admin-contact-delete-10')
+      opener.focus()
+      opener.click()
+      await h.settle()
+      element(h.root, 'hilos-contacts-contact-delete-confirm').click()
+      expect(h.writes).toEqual([
+        expect.objectContaining({
+          action: HILOS_CONTACTS_CONTACT_DELETE_ACTION,
+          data: { id: SUPPORT.id },
+        }),
+      ])
+
+      const deleteDelta = () => {
+        ingest(h.scope, {
+          lists: { [HILOS_ADMIN_CONTACTS_LIST]: { deleted: [SUPPORT.id] } },
+        })
+        h.fixture.detectChanges()
+        expect(opener.isConnected).toBe(false)
+      }
+
+      if (order === 'delta first') {
+        deleteDelta()
+        expect(element(h.root, 'modal').contains(document.activeElement)).toBe(
+          true,
+        )
+      }
+      h.reply()
+      await h.settle()
+      expect(byId(h.root, 'modal')).toBeNull()
+      if (order === 'acknowledgment first') {
+        expect(document.activeElement).toBe(opener)
+        deleteDelta()
+      }
+      expect(document.activeElement).toBe(
+        element(h.root, 'contacts-admin-content'),
+      )
+    },
+  )
 })
