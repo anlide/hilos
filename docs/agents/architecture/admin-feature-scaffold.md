@@ -991,8 +991,8 @@ admin actions stay with their marked leaves. Activate it in five steps:
    `hilosAdminViews()` via a lazy project wrapper `Contacts.tsx` passing
    `context={{ scopes, actions }}`). The React views are mounted in `tasks`,
    `ecommerce-shop`, `file-gallery-manager` and `solar-system-model`. The React
-   admin view is read-only; its buttons and windows are planned
-   (not in the code yet — HIL-2502). The Angular views — `HilosContactsPage`
+   admin view supports the same block, contact, visibility, ordering and
+   intro-line actions as Vue. The Angular views — `HilosContactsPage`
    from `@hilos/angular/base` and from `@hilos/angular/admin/contacts` — are
    mounted in `polls`, `online-testing`, `concert-tickets` and `preferans`.
    The Angular admin view binds the same shared Contacts controllers for

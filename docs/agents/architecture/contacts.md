@@ -354,10 +354,10 @@ The section provides nine actions in Vue.
    on `hilos_contacts_write_done` (`HandoverAnswerSignalData`) with
    `'Contact deleted.'` or refuses with `'This contact no longer exists.'` if
    the contact is already gone.
-7. **Order `↑` / `↓`:** Inline row buttons on blocks and contacts with no modal
-   and no drag-and-drop: the internal `HilosContactsOrderButtons.vue` puts two
-   `LoadingButton`s right before Edit on the block head and on the contact
-   row, over `dispatchHilosContactsMove`, `HILOS_CONTACTS_MOVE_COPY` and
+7. **Reorder blocks and contacts** with the internal `HilosContactsOrderButtons`
+   in Vue and React. It puts two inline `LoadingButton`s between Add contact
+   and Edit in the block head and between the visibility switch and Edit in
+   the contact row, over `dispatchHilosContactsMove`, `HILOS_CONTACTS_MOVE_COPY` and
    `hilosContactsMoveFocusTarget` in `@hilos/core/admin/contacts`. A press
    sends `hilos_contacts_block_move` (`HilosContactsBlockMoveActionDTO`) or
    `hilos_contacts_contact_move` (`HilosContactsContactMoveActionDTO`) with
@@ -366,13 +366,14 @@ The section provides nine actions in Vue.
    `contacts_contact_move` (`ContactsContactMoveSignalData`) to
    `ContactsLibraryAgent` and answers on `hilos_contacts_write_done`. Each
    press is one step from the order the server holds now, and a press at the
-   edge is a success with nothing written. A success says nothing — the row
-   moves live for every reader — and a gone row is refused with the action's
-   error toast. A press while the row's step is in flight is swallowed. `↑` is
-   disabled on the first row and `↓` on the last, and keyboard focus after a
-   move stays on the pressed button unless that row became first or last and
-   disabled it, in which case focus moves to the adjacent arrow button on the
-   same row; focus the reader has taken elsewhere meanwhile stays there.
+   edge is a success with nothing written. The row moves live for every
+   reader and a successful step is silent. Vue shows a refusal in the
+   action's error toast. React shows it beside the affected row with
+   `HilosActionError`. A press while the row's step is in flight is swallowed.
+   The first row disables `↑` and the last row disables `↓`. After a move,
+   keyboard focus stays on the pressed button or moves to the other arrow on
+   that row if it reached an edge and disabled the pressed button. If the
+   reader has already taken focus elsewhere, it stays there.
 8. **Hide / show:** The contact row's `HilosSwitch` sends the desired visibility
    on click or keyboard activation. The switch disables while that row's
    request is in flight. Its checked state and the `Hidden` badge follow the
@@ -430,13 +431,12 @@ in `Hilos::PAGES`, bind their live lists in `Hilos::BROWSER_LISTS` and
 `Hilos::PAGE_LISTS`, and mount the SDK views for Vue (both `/contacts` and
 `/hilos/contacts` via `@hilos/vue/admin/contacts` / `HilosContactsPage` over
 `@hilos/core/admin/contacts` are live), React (`/contacts` via
-`HilosContactsPage` from `@hilos/react/base` and a read-only `/hilos/contacts`
+`HilosContactsPage` from `@hilos/react/base` and `/hilos/contacts`
 via `HilosContactsPage` from `@hilos/react/admin/contacts` over
-`@hilos/core/admin/contacts` are live; the React admin actions are planned
-(not in the code yet — HIL-2502)), and Angular (`/contacts` via
-`HilosContactsPage` from `@hilos/angular/base` and `/hilos/contacts` with its
-actions via `HilosContactsPage` from `@hilos/angular/admin/contacts` over
-`@hilos/core/admin/contacts`).
+`@hilos/core/admin/contacts`, including the admin actions), and Angular
+(`/contacts` via `HilosContactsPage` from `@hilos/angular/base` and
+`/hilos/contacts` with its actions via `HilosContactsPage` from
+`@hilos/angular/admin/contacts` over `@hilos/core/admin/contacts`).
 
 Roll the frontend out layer by layer under `SHELL-PARITY`:
 
@@ -460,9 +460,10 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   arrows are internal to the admin page.
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,
   `ecommerce-shop`, `file-gallery-manager`), removing React from
-  `HILOS_UNBUILT_PAGES`: the public `/contacts` and the read-only
-  `/hilos/contacts` are live; the section's buttons and windows are planned
-  (not in the code yet — HIL-2502).
+  `HILOS_UNBUILT_PAGES`: the public `/contacts` and the admin
+  `/hilos/contacts` are live. The admin section supports adding, editing,
+  deleting and ordering blocks and contacts, changing contact visibility
+  inline, and editing the intro line.
 - **Angular parity** across the four Angular demos (`polls`, `online-testing`,
   `concert-tickets`, `preferans`): both pages are mounted. The admin view uses
   the shared Contacts action controllers for block and contact add, edit and
