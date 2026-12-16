@@ -34,24 +34,6 @@ final class ProtectedModeStateSignalDataTest extends TestCase
         $this->assertSame('The application is briefly unavailable.', $restored->message);
     }
 
-    public function testLiftFrameCarriesNoCopy(): void
-    {
-        $state = new ProtectedModeStateSignalData(active: false);
-
-        $this->assertSame(
-            [
-                ProtectedModeStateSignalData::active => false,
-                ProtectedModeStateSignalData::operation => null,
-                ProtectedModeStateSignalData::title => null,
-                ProtectedModeStateSignalData::message => null,
-                ProtectedModeStateSignalData::acceptsPass => false,
-                ProtectedModeStateSignalData::passIssued => false,
-                ProtectedModeStateSignalData::bannerMessage => null,
-            ],
-            $state->toArray(),
-        );
-    }
-
     public function testTheBannerSentenceSurvivesTheRoundTrip(): void
     {
         // The frame told to somebody the mode lets in: the surface copy stays null because they

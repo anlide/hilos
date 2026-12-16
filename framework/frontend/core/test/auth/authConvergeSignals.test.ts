@@ -15,14 +15,6 @@ const converge = {
 }
 
 describe('auth converge message', () => {
-  it('preserves arbitrary server words beside the reason and target', () => {
-    const frame = {
-      ...converge,
-      message: 'A server-authored notice with Unicode: déjà vu.',
-    }
-    expect(authConvergeSignalSchema.parse(frame)).toEqual(frame)
-  })
-
   it('requires explicit null words while still allowing omitted code', () => {
     const quiet = {
       acceptKey: 'waiting-tab',

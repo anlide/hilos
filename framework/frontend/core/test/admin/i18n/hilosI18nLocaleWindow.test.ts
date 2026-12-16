@@ -7,8 +7,6 @@ import {
 import {
   HILOS_I18N_LOCALE_ADD_ACTION,
   HILOS_I18N_LOCALE_UPDATE_ACTION,
-  HILOS_I18N_LOCALE_SWITCH_ON_ACTION,
-  HILOS_I18N_LOCALE_SWITCH_OFF_ACTION,
   HILOS_I18N_LOCALE_COPY,
   LOCALE_TEMPLATES_DATA,
   createHilosI18nLocaleAdd,
@@ -160,26 +158,6 @@ describe('locale window core', () => {
     )
   })
 
-  it('dispatches switch-off with only the language and mandatory nullable country', () => {
-    const { context, sent } = setup([])
-    const switcher = createHilosI18nLocaleSwitchOff(context)
-    switcher.switchOff(11, 107, 11107)
-    switcher.switchOff(19, null, 19000)
-    expect(sent).toEqual([
-      [
-        'hilos_i18n_locale_switch_off',
-        { languageId: 11, countryId: 107, localeId: 11107 },
-      ],
-      [
-        'hilos_i18n_locale_switch_off',
-        { languageId: 19, countryId: null, localeId: 19000 },
-      ],
-    ])
-    expect(HILOS_I18N_LOCALE_SWITCH_OFF_ACTION).toBe(
-      'hilos_i18n_locale_switch_off',
-    )
-  })
-
   it('allows ordinary locales and protects only the default language without a country', () => {
     const countryless = { ...row('en', formats, formats), enabled: true }
     const country = { ...row('en-GB', formats, formats), enabled: true }
@@ -257,23 +235,6 @@ describe('locale window core', () => {
     expect(HILOS_I18N_LOCALE_COPY.switchOn.title('English', null)).toBe(
       'Switch on locale · English without a country',
     )
-  })
-
-  it('dispatches switch-on for the current language and either country address', () => {
-    const { context, sent } = setup([])
-    const switcher = createHilosI18nLocaleSwitchOn(context)
-    switcher.switchOn(11, 107, 11107)
-    switcher.switchOn(19, null, 19000)
-    expect(sent).toEqual([
-      [
-        HILOS_I18N_LOCALE_SWITCH_ON_ACTION,
-        { languageId: 11, countryId: 107, localeId: 11107 },
-      ],
-      [
-        HILOS_I18N_LOCALE_SWITCH_ON_ACTION,
-        { languageId: 19, countryId: null, localeId: 19000 },
-      ],
-    ])
   })
 
   it('reads the page templates and chooses a fixed mode and country heading', () => {

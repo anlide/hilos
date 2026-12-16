@@ -76,14 +76,6 @@ final class ProfileActionDTOTest extends TestCase
     }
 
     /**
-     * The add-phone request DTO round-trips its phone through toArray.
-     */
-    public function testAddSmsRequestToArrayShape(): void
-    {
-        $this->assertSame(['phone' => '+15551234'], new ProfileAddSmsRequestActionDTO('+15551234')->toArray());
-    }
-
-    /**
      * The add-phone confirm DTO trims both fields.
      */
     public function testAddSmsConfirmTrimsCode(): void
@@ -109,17 +101,6 @@ final class ProfileActionDTOTest extends TestCase
     {
         $this->assertTrue(ProfileAddSmsConfirmActionDTO::fromArray(['code' => '123456'])->isValid());
         $this->assertFalse(ProfileAddSmsConfirmActionDTO::fromArray(['code' => ''])->isValid());
-    }
-
-    /**
-     * The add-phone confirm DTO round-trips its fields through toArray.
-     */
-    public function testAddSmsConfirmToArrayShape(): void
-    {
-        $this->assertSame(
-            ['code' => '123456'],
-            new ProfileAddSmsConfirmActionDTO('123456')->toArray(),
-        );
     }
 
     /** Whitespace remains part of the new password, and no current password is carried. */

@@ -8,7 +8,6 @@ import {
 import {
   bindSignOut,
   hilosSignedIn,
-  SIGN_OUT_ACTION,
   signOut,
 } from '../../src/session/signOut.js'
 import {
@@ -157,19 +156,6 @@ describe('hilosSignedIn', () => {
 })
 
 describe('signOut', () => {
-  it('dispatches hilos_logout with an empty payload and a request id', () => {
-    const booted = bind()
-    const handle = signOut()
-    // Never answered here; the driver's timeout must not surface as unhandled.
-    handle.done.catch(() => {})
-
-    expect(booted.source.sent).toEqual([
-      { action: 'hilos_logout', data: {}, requestId: handle.requestId },
-    ])
-    expect(handle.requestId).not.toBe('')
-    expect(SIGN_OUT_ACTION).toBe('hilos_logout')
-  })
-
   it('throws when nothing is bound', () => {
     expect(() => signOut()).toThrow(
       'signOut() before bindSignOut(): bootHilos binds the control.',

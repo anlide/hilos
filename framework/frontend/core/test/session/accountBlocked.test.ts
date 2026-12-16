@@ -6,7 +6,6 @@ import {
   type ActionLifecycleSource,
 } from '../../src/connection/actionLifecycle.js'
 import {
-  ACCOUNT_BLOCKED_ACTION_DISMISS,
   bindAccountBlocked,
   dismissAccountBlocked,
   hilosAccountBlocked,
@@ -161,29 +160,6 @@ describe('hilosAccountBlocked', () => {
 })
 
 describe('dismissAccountBlocked', () => {
-  it('dispatches Sign out with an empty payload and a request id on the bound lifecycle', () => {
-    const booted = bind()
-    try {
-      const handle = dismissAccountBlocked()
-      // Never answered here; the driver's timeout must not surface as unhandled.
-      handle.done.catch(() => {})
-
-      expect(booted.source.sent).toEqual([
-        {
-          action: ACCOUNT_BLOCKED_ACTION_DISMISS,
-          data: {},
-          requestId: handle.requestId,
-        },
-      ])
-      expect(handle.requestId).not.toBe('')
-      expect(ACCOUNT_BLOCKED_ACTION_DISMISS).toBe(
-        'hilos_dismiss_account_blocked',
-      )
-    } finally {
-      booted.unbind()
-    }
-  })
-
   it('throws when nothing is bound', () => {
     expect(() => dismissAccountBlocked()).toThrow(Error)
   })

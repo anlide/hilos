@@ -1579,36 +1579,6 @@ describe('table viewport send', () => {
     })
   })
 
-  it('names the row a tab holds in focus in a frame of its own, and lets it go with an empty key', () => {
-    const { connection } = createConnection()
-    connection.connect()
-    const socket = MockWebSocket.last
-    socket.open()
-
-    const sent = connection.sendTableRowFocus(
-      'hilos_settings',
-      'settings',
-      'site.title',
-    )
-
-    expect(sent).toBe(true)
-    expect(JSON.parse(socket.sent.at(-1) as string)).toEqual({
-      type: 'table_row_focus',
-      page: 'hilos_settings',
-      tableKey: 'settings',
-      rowKey: 'site.title',
-    })
-
-    connection.sendTableRowFocus('hilos_settings', 'settings', '')
-
-    expect(JSON.parse(socket.sent.at(-1) as string)).toEqual({
-      type: 'table_row_focus',
-      page: 'hilos_settings',
-      tableKey: 'settings',
-      rowKey: '',
-    })
-  })
-
   it('sends the row focus frames of its wire contract sample', async () => {
     const { connection } = createConnection()
     connection.connect()
@@ -1633,66 +1603,6 @@ describe('table viewport send', () => {
         contractCase.expectSent(socket.sent.at(-1) as string)
       },
     })
-  })
-
-  it('an order of more than one column rides as the list of its components', () => {
-    const { connection } = createConnection()
-    connection.connect()
-    const socket = MockWebSocket.last
-    socket.open()
-
-    connection.sendTableViewport('p', 't', {
-      filter: {},
-      sort: [
-        { field: 'channel', direction: 'desc' },
-        { field: 'createdAt', direction: 'desc' },
-      ],
-      limit: 10,
-      anchor: null,
-      anchorDirection: 'after',
-      pageIndex: null,
-    })
-
-    expect(JSON.parse(socket.sent.at(-1) as string).sort).toEqual([
-      { field: 'channel', direction: 'desc' },
-      { field: 'createdAt', direction: 'desc' },
-    ])
-  })
-
-  it('carries the drawn fields when the table declares them, and omits an empty list', () => {
-    const { connection } = createConnection()
-    connection.connect()
-    const socket = MockWebSocket.last
-    socket.open()
-
-    connection.sendTableViewport('p', 't', {
-      filter: {},
-      sort: null,
-      limit: 10,
-      anchor: null,
-      anchorDirection: 'after',
-      pageIndex: null,
-      rendered: ['name', 'presence'],
-    })
-    expect(JSON.parse(socket.sent.at(-1) as string).rendered).toEqual([
-      'name',
-      'presence',
-    ])
-
-    connection.sendTableViewport('p', 't', {
-      filter: {},
-      sort: null,
-      limit: 10,
-      anchor: null,
-      anchorDirection: 'after',
-      pageIndex: null,
-      rendered: [],
-    })
-    // No list and an empty one mean the same to the server — compare the whole row — and
-    // the frame says it by leaving the key out, as it does for the filter and the order.
-    expect(JSON.parse(socket.sent.at(-1) as string)).not.toHaveProperty(
-      'rendered',
-    )
   })
 
   it('sends nothing unless connected', () => {

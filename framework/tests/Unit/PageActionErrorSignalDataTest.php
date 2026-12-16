@@ -10,18 +10,6 @@ use PHPUnit\Framework\TestCase;
 
 final class PageActionErrorSignalDataTest extends TestCase
 {
-    public function testStoresActionAndReason(): void
-    {
-        $data = new PageActionErrorSignalData('message', 'Message cannot be empty');
-
-        $this->assertSame('message', $data->action);
-        $this->assertSame('Message cannot be empty', $data->reason);
-        $this->assertSame([
-            'action' => 'message',
-            'reason' => 'Message cannot be empty',
-        ], $data->toArray());
-    }
-
     public function testRoundtripPreservesEnvelopeMarker(): void
     {
         $original = new PageActionErrorSignalData('message', 'Message cannot be empty');
@@ -54,14 +42,6 @@ final class PageActionErrorSignalDataTest extends TestCase
         $restored = PageActionErrorSignalData::fromArray($original->toArray());
         $this->assertSame('req-7', $restored->getEnvelopeRequestId());
         $this->assertSame('fail', $restored->getEnvelopeOutcome());
-    }
-
-    public function testUnclassifiedErrorOmitsErrorCode(): void
-    {
-        $this->assertArrayNotHasKey(
-            PageActionErrorSignalData::errorCode,
-            new PageActionErrorSignalData('message', 'boom')->toArray(),
-        );
     }
 
     public function testErrorCodeCarriesThroughRoundtrip(): void

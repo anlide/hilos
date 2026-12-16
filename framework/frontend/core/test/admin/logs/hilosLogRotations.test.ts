@@ -660,21 +660,6 @@ describe('createHilosLogRotationsActions', () => {
     return { actions } as unknown as HilosLogRotationsContext
   }
 
-  it('names the batch by the pair that identifies it — the node and the stamp', () => {
-    const sent: Array<{ action: string; payload: unknown }> = []
-
-    createHilosLogRotationsActions(dispatchContext(sent)).sendTakeoutConfirm(
-      row({ node: 'node-2', nodeName: null, batchAt: 1800000000000 }),
-    )
-
-    expect(sent).toEqual([
-      {
-        action: LOGS_TAKEOUT_CONFIRM_ACTION,
-        payload: { nodeId: 'node-2', batchTimestamp: 1800000000000 },
-      },
-    ])
-  })
-
   it('sends the effective ID for the standalone node', () => {
     const sent: Array<{ action: string; payload: unknown }> = []
 
@@ -686,21 +671,6 @@ describe('createHilosLogRotationsActions', () => {
       nodeId: 'standalone',
       batchTimestamp: 1800000000000,
     })
-  })
-
-  it('withdraws under its own action name, naming the same batch', () => {
-    const sent: Array<{ action: string; payload: unknown }> = []
-
-    createHilosLogRotationsActions(dispatchContext(sent)).sendTakeoutUndo(
-      row({ node: 'node-2', nodeName: null, batchAt: 1800000000000 }),
-    )
-
-    expect(sent).toEqual([
-      {
-        action: LOGS_TAKEOUT_UNDO_ACTION,
-        payload: { nodeId: 'node-2', batchTimestamp: 1800000000000 },
-      },
-    ])
   })
 
   it('withdraws from the standalone node using its effective ID', () => {

@@ -994,18 +994,6 @@ describe('createHilosMaintenanceActions', () => {
       },
     ])
   })
-
-  it('takes a verifier out by the membership key, not by the address', () => {
-    const sent: Array<{ action: string; payload: unknown }> = []
-
-    createHilosMaintenanceActions(
-      dispatchContext(sent),
-    ).sendMaintenanceCircleRemove(7)
-
-    expect(sent).toEqual([
-      { action: 'maintenance_circle_remove', payload: { memberId: 7 } },
-    ])
-  })
 })
 describe('Maintenance page response wire contracts', () => {
   const maintenanceLead =

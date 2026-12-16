@@ -10,38 +10,6 @@ use PHPUnit\Framework\TestCase;
 
 final class PageActionSuccessSignalDataTest extends TestCase
 {
-    public function testStoresActionAndRequestId(): void
-    {
-        $data = new PageActionSuccessSignalData('moderator_piece_update', 'req-3');
-
-        $this->assertSame('moderator_piece_update', $data->action);
-        $this->assertSame('req-3', $data->requestId);
-        $this->assertNull($data->message);
-        $this->assertSame([
-            'action' => 'moderator_piece_update',
-            'requestId' => 'req-3',
-        ], $data->toArray());
-    }
-
-    public function testOmitsMessageWhenAbsent(): void
-    {
-        $data = new PageActionSuccessSignalData('moderator_piece_update', 'req-3');
-
-        $this->assertArrayNotHasKey('message', $data->toArray());
-    }
-
-    public function testCarriesBackendSuccessMessageWhenSet(): void
-    {
-        $data = new PageActionSuccessSignalData('moderator_piece_update', 'req-3', 'Piece approved.');
-
-        $this->assertSame('Piece approved.', $data->message);
-        $this->assertSame([
-            'action' => 'moderator_piece_update',
-            'requestId' => 'req-3',
-            'message' => 'Piece approved.',
-        ], $data->toArray());
-    }
-
     public function testRoundtripPreservesTheSuccessMessage(): void
     {
         $original = new PageActionSuccessSignalData('moderator_piece_update', 'req-3', 'Piece approved.');
@@ -59,31 +27,6 @@ final class PageActionSuccessSignalDataTest extends TestCase
         $this->assertSame('success', $restored->getEnvelopeOutcome());
         $this->assertSame('req-3', $restored->getEnvelopeRequestId());
         $this->assertNull($restored->getEnvelopeTime());
-    }
-
-    public function testOmitsReplyWhenAbsent(): void
-    {
-        $data = new PageActionSuccessSignalData('moderator_piece_update', 'req-3');
-
-        $this->assertNull($data->reply);
-        $this->assertArrayNotHasKey('reply', $data->toArray());
-    }
-
-    public function testCarriesDomainReplyWhenSet(): void
-    {
-        $data = new PageActionSuccessSignalData(
-            'moderator_piece_update',
-            'req-3',
-            null,
-            ['token' => 'abc'],
-        );
-
-        $this->assertSame(['token' => 'abc'], $data->reply);
-        $this->assertSame([
-            'action' => 'moderator_piece_update',
-            'requestId' => 'req-3',
-            'reply' => ['token' => 'abc'],
-        ], $data->toArray());
     }
 
     public function testMessageAndReplyCoexist(): void

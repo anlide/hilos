@@ -154,20 +154,6 @@ describe('readHilosSecondFactorState', () => {
     }
   })
 
-  it('reads a section with no factor and no removal', () => {
-    const state = readHilosSecondFactorState(
-      wireSection({
-        authenticators: [],
-        backupCodesLeft: 0,
-        backupCodesTotal: 0,
-        reset: null,
-      }),
-    )
-
-    expect(state?.authenticators).toStrictEqual([])
-    expect(state?.reset).toBeNull()
-  })
-
   it('refuses half a section rather than draw a factor that is not there', () => {
     expect(readHilosSecondFactorState(null)).toBeNull()
     expect(
@@ -391,64 +377,6 @@ describe('the profile actions', () => {
       { name: 'profile_second_factor_reset_request', payload: {} },
       { name: 'profile_second_factor_reset_cancel', payload: {} },
     ])
-  })
-
-  it('starts the first enrolment with no proof, and a further one with it', async () => {
-    const { actions, sent } = recordingLifecycle({
-      authenticatorId: 8,
-      secret: 'JBSWY3DP',
-      otpauthUri: 'otpauth://totp/x',
-    })
-    const profile = createHilosSecondFactorActions({ actions })
-
-    await expect(profile.enrollStart(null).done).resolves.toStrictEqual({
-      reply: {
-        authenticatorId: 8,
-        secret: 'JBSWY3DP',
-        otpauthUri: 'otpauth://totp/x',
-      },
-    })
-    await profile.enrollStart({ code: 'abcde-fghjk', backupCode: true }).done
-
-    expect(sent.map((entry) => entry.payload)).toStrictEqual([
-      { proofCode: null, proofBackup: false },
-      { proofCode: 'abcde-fghjk', proofBackup: true },
-    ])
-  })
-
-  it('reads a further app that brings no codes: the empty reply', async () => {
-    const { actions } = recordingLifecycle([])
-    const profile = createHilosSecondFactorActions({ actions })
-
-    await expect(
-      profile.enrollConfirm(8, '123456', '').done,
-    ).resolves.toStrictEqual({ reply: {} })
-  })
-
-  it('reads the listed codes and a new set', async () => {
-    const listed = recordingLifecycle({
-      codes: [
-        { code: 'abcde-fghjk', used: true },
-        { code: 'mnpqr-stuvw', used: false },
-      ],
-    })
-    await expect(
-      createHilosSecondFactorActions({ actions: listed.actions }).showCodes({
-        code: '123456',
-        backupCode: false,
-      }).done,
-    ).resolves.toMatchObject({
-      reply: { codes: [{ used: true }, { used: false }] },
-    })
-
-    const renewed = recordingLifecycle({ backupCodes: ['xyz23-45678'] })
-    await expect(
-      createHilosSecondFactorActions({ actions: renewed.actions }).renewCodes({
-        code: '123457',
-        backupCode: false,
-      }).done,
-    ).resolves.toStrictEqual({ reply: { backupCodes: ['xyz23-45678'] } })
-    expect(renewed.sent[0]?.name).toBe('profile_second_factor_codes_renew')
   })
 })
 

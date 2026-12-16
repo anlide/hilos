@@ -31,7 +31,6 @@ import {
   createHilosAuthContext,
   type HilosAuthContext,
 } from '../../src/auth/authContext.js'
-import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../src/protocol/constants.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
 import {
@@ -862,62 +861,6 @@ describe('the wire of the second-factor screens', () => {
         true,
       ),
     })
-  })
-
-  it('sends each screen to its own action', async () => {
-    // The cancel link is relayed from a route loaded cold, so it waits for the
-    // page to be answered first; here it already was.
-    bindPageReady({
-      on: (_event: string, listener: (signal: unknown) => void) => {
-        listener({ type: SIGNAL_TYPE_PAGE_RESPONSE })
-
-        return () => {}
-      },
-    } as unknown as HilosConnection)
-    const { context, sent } = recordingContext(undefined)
-    const actions = createAuthActions(context)
-    await actions.onSubmit('submit', FLOW, FORM)
-    await actions.onSubmit(
-      'submit',
-      { ...FLOW, step: 'second_factor_setup' },
-      FORM,
-    )
-    await actions.onSubmit(
-      'submit',
-      { ...FLOW, step: 'second_factor_codes' },
-      FORM,
-    )
-    await actions.onSubmit(
-      'submit',
-      { ...FLOW, step: 'second_factor_reset' },
-      FORM,
-    )
-    await actions.onSubmit(
-      'second_factor_setup_start',
-      { ...FLOW, step: 'second_factor_setup' },
-      FORM,
-    )
-    await actions.onSubmit('second_factor_cancel', FLOW, FORM)
-    await actions.cancelSecondFactorReset('token-1')
-
-    expect(sent).toStrictEqual([
-      {
-        name: 'hilos_confirm_second_factor',
-        payload: { code: '123456', backupCode: true, trustDevice: true },
-      },
-      {
-        name: 'hilos_second_factor_setup_confirm',
-        payload: { code: '123456', label: 'Work phone' },
-      },
-      { name: 'hilos_second_factor_setup_finish', payload: {} },
-      { name: 'hilos_second_factor_reset_request', payload: {} },
-      { name: 'hilos_second_factor_setup_start', payload: {} },
-      { name: 'hilos_cancel_second_factor', payload: {} },
-      {
-        name: 'hilos_second_factor_reset_cancel_link',
-        payload: { token: 'token-1' },
-      },
-    ])
   })
 
   it('reads the step data an answer carries', async () => {

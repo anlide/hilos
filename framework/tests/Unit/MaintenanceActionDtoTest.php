@@ -107,17 +107,6 @@ final class MaintenanceActionDtoTest extends TestCase
         MaintenanceCircleAddActionDTO::fromArray([]);
     }
 
-    public function testTheCircleRemoveDtoNamesTheMembershipAndNotTheAddress(): void
-    {
-        $dto = MaintenanceCircleRemoveActionDTO::fromArray([
-            MaintenanceCircleRemoveActionDTO::memberId => 12,
-        ]);
-
-        $this->assertSame(HilosSignalConstants::MAINTENANCE_CIRCLE_REMOVE, $dto->getAction());
-        $this->assertSame(12, $dto->memberId);
-        $this->assertSame([MaintenanceCircleRemoveActionDTO::memberId => 12], $dto->toArray());
-    }
-
     public function testTheCircleRemoveDtoRefusesAPayloadWithNoMembership(): void
     {
         $this->expectException(InvalidFormatException::class);

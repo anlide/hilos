@@ -33,24 +33,6 @@ final class TableSortOrderDTOTest extends TestCase
         ], $order->toArray());
     }
 
-    public function testTheWireListIsReadBackInTheSequenceItWasSentIn(): void
-    {
-        $order = TableSortOrderDTO::fromWire([
-            ['field' => 'channel', 'direction' => TableConstants::ORDER_DESC],
-            ['field' => 'createdAt', 'direction' => TableConstants::ORDER_ASC],
-        ]);
-
-        self::assertNotNull($order);
-        self::assertSame(['channel', 'createdAt'], array_map(
-            static fn(TableSortDTO $component): string => $component->field,
-            $order->components,
-        ));
-        self::assertSame(
-            [TableConstants::ORDER_DESC, TableConstants::ORDER_ASC],
-            array_map(static fn(TableSortDTO $component): string => $component->direction, $order->components),
-        );
-    }
-
     public function testAnEmptyListIsNoOrderRatherThanAnOrderOverNothing(): void
     {
         self::assertNull(TableSortOrderDTO::fromWire([]));

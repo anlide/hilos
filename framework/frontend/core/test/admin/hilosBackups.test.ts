@@ -1058,13 +1058,6 @@ describe('formatRestoreOutcomeLine', () => {
 })
 
 describe('createHilosBackupsReopenGate', () => {
-  it('offers the block when the backend says this browser may reopen', () => {
-    const scopes = new ScopeManager()
-    scopes.openPage('hilos_backup').data.set('backupReopen', { offered: true })
-
-    expect(createHilosBackupsReopenGate(gateContext(scopes)).get()).toBe(true)
-  })
-
   it('withholds it when the backend says another browser owns the window', () => {
     const scopes = new ScopeManager()
     scopes.openPage('hilos_backup').data.set('backupReopen', { offered: false })

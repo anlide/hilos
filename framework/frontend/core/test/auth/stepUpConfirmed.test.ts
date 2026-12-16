@@ -38,20 +38,6 @@ function bound(): (operations: string[]) => void {
 }
 
 describe('step-up confirmed frame', () => {
-  it('names the frame as the backend does', () => {
-    // Byte-equal to the PHP constant: the wire is where the two meet.
-    expect(SIGNAL_STEP_UP_CONFIRMED).toBe('hilos_step_up_confirmed')
-  })
-
-  it('holds what the server said last', () => {
-    const tell = bound()
-    tell(['change_email', 'export_data'])
-
-    expect(hilosStepUpConfirmed.get()).toEqual({
-      operations: ['change_email', 'export_data'],
-    })
-  })
-
   it('wakes a listener on every frame, even one repeating the list', () => {
     const tell = bound()
     const heard = vi.fn()

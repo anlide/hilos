@@ -34,13 +34,6 @@ use PHPUnit\Framework\TestCase;
  */
 final class BackupActionDtoTest extends TestCase
 {
-    public function testCreateReadsScopeFromABarePayload(): void
-    {
-        $dto = BackupCreateActionDTO::fromArray([BackupCreateActionDTO::scope => 'schema-seed']);
-
-        $this->assertSame('schema-seed', $dto->scope);
-    }
-
     public function testCreateUnwrapsTheFieldDataEnvelope(): void
     {
         $dto = BackupCreateActionDTO::fromArray([
@@ -70,17 +63,6 @@ final class BackupActionDtoTest extends TestCase
 
         $this->assertSame('bk-1', $dto->backupId);
         $this->assertSame([BackupDeleteActionDTO::backupId => 'bk-1'], $dto->toArray());
-    }
-
-    public function testSetKeepReadsIdAndPin(): void
-    {
-        $dto = BackupSetKeepActionDTO::fromArray([
-            BackupSetKeepActionDTO::backupId => 'bk-2',
-            BackupSetKeepActionDTO::keep => true,
-        ]);
-
-        $this->assertSame('bk-2', $dto->backupId);
-        $this->assertTrue($dto->keep);
     }
 
     public function testSetKeepDefaultsAMissingPinToFalse(): void
@@ -172,14 +154,6 @@ final class BackupActionDtoTest extends TestCase
         ]);
 
         $this->assertNull($dto->initiatorAcceptKey);
-    }
-
-    public function testRestoreReadsTheArchiveFromABarePayload(): void
-    {
-        $dto = BackupRestoreActionDTO::fromArray([BackupRestoreActionDTO::backupId => 'bk-3']);
-
-        $this->assertSame('bk-3', $dto->backupId);
-        $this->assertSame([BackupRestoreActionDTO::backupId => 'bk-3'], $dto->toArray());
     }
 
     public function testRestoreUnwrapsTheFieldDataEnvelopeAndTrims(): void

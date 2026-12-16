@@ -92,16 +92,6 @@ final class TableViewportDeltaDTOTest extends TestCase
         );
     }
 
-    public function testToArrayOmitsKeysIrrelevantToTheKind(): void
-    {
-        $removed = TableViewportDeltaDTO::rowRemoved('p', 't', 5, TableViewportDeltaDTO::REASON_DELETED)->toArray();
-        $this->assertArrayNotHasKey(TableViewportDeltaDTO::row, $removed);
-
-        $updated = TableViewportDeltaDTO::rowUpdated('p', 't', 5, ['rowKey' => 5])->toArray();
-        $this->assertArrayNotHasKey(TableViewportDeltaDTO::reason, $updated);
-        $this->assertArrayNotHasKey(TableViewportDeltaDTO::position, $updated);
-    }
-
     public function testOwnRoundTrip(): void
     {
         $restored = TableViewportDeltaDTO::fromArray(

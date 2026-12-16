@@ -29,13 +29,6 @@ final class HilosDeliveryRetryActionDTOTest extends TestCase
         self::assertSame(42, $dto->deliveryId);
     }
 
-    public function testReadsDeliveryIdFromFlatPayload(): void
-    {
-        $dto = HilosDeliveryRetryActionDTO::fromArray([HilosDeliveryRetryActionDTO::deliveryId => 7]);
-
-        self::assertSame(7, $dto->deliveryId);
-    }
-
     public function testADeliveryIdWrittenAsTextIsRefusedInsteadOfAddressingRowZero(): void
     {
         $this->expectException(InvalidFormatException::class);

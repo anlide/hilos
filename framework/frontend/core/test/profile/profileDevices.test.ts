@@ -8,8 +8,6 @@ import {
   profilePushChannel,
   PROFILE_DEVICE_REMOVE_ACTION,
   resolveHilosProfileDevices,
-  type ActionHandle,
-  type ActionLifecycle,
   type HilosProfileDevice,
   type HilosProfileDeviceKind,
 } from '../../src/base/index.js'
@@ -91,24 +89,6 @@ describe('profile devices', () => {
       label: 'Push',
       vapidPublicKey: 'public-key',
     })
-  })
-
-  it('dispatches remove with the subscription id', () => {
-    const sent: Array<{ action: string; payload: unknown }> = []
-    const handle = {} as ActionHandle
-    const actions = {
-      dispatch(action: string, payload: unknown): ActionHandle {
-        sent.push({ action, payload })
-
-        return handle
-      },
-    } as unknown as ActionLifecycle
-    const profileActions = createHilosProfileDeviceActions({ actions })
-
-    expect(profileActions.removeDevice(9)).toBe(handle)
-    expect(sent).toEqual([
-      { action: 'push_remove', payload: { subscriptionId: 9 } },
-    ])
   })
 
   it('uses the wire contract for the tracked device removal', async () => {

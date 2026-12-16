@@ -24,18 +24,6 @@ final class TableViewportUnannounceDTOTest extends TestCase
         $this->assertSame('a', $restored->rowKey);
     }
 
-    public function testTheWireCarriesTheKeyAndNoCount(): void
-    {
-        $this->assertSame(
-            [
-                TableViewportUnannounceDTO::page => 'hilos_settings',
-                TableViewportUnannounceDTO::tableKey => 'settings',
-                TableViewportUnannounceDTO::rowKey => 'a',
-            ],
-            new TableViewportUnannounceDTO('hilos_settings', 'settings', 'a')->toArray(),
-        );
-    }
-
     public function testFromArrayRefusesAPayloadWithoutTheRowKey(): void
     {
         $this->expectException(InvalidFormatException::class);

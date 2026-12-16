@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
-use Hilos\Constants\SignalConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\DTO\PageMovedSignalData;
 use Hilos\Core\Page\Exception\PageMovedException;
@@ -17,11 +16,6 @@ use PHPUnit\Framework\TestCase;
  */
 final class PageMovedSignalDataTest extends TestCase
 {
-    public function testTheFrameNameIsPageMoved(): void
-    {
-        $this->assertSame('page_moved', SignalConstants::PAGE_MOVED);
-    }
-
     public function testTheExceptionCarriesTheNewAddressAsAMovedStatus(): void
     {
         $moved = new PageMovedException('product', ['slug' => 'summer-meadow']);

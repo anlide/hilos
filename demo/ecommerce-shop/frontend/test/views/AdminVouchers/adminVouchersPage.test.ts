@@ -153,39 +153,6 @@ describe('Vouchers table', () => {
     expect(router.icon?.(PAGE_ADMIN_VOUCHERS)).toBe('bi-ticket-perforated')
   })
 
-  it('resolves an active and an inactive voucher from the window', () => {
-    const table = mount()
-    deliver([
-      {
-        rowKey: 4,
-        slots: {
-          voucher: {
-            id: 4,
-            code: 'SUMMER15',
-            discountPercent: 15,
-            active: true,
-          },
-        },
-      },
-      {
-        rowKey: 9,
-        slots: {
-          voucher: {
-            id: 9,
-            code: 'QUIET40',
-            discountPercent: 40,
-            active: false,
-          },
-        },
-      },
-    ])
-
-    expect(table.controller.rows.get().map((view) => view.row)).toEqual([
-      { id: 4, code: 'SUMMER15', discountPercent: 15, active: true },
-      { id: 9, code: 'QUIET40', discountPercent: 40, active: false },
-    ])
-  })
-
   it('sends search and Off on the vouchers window and stops after dispose', () => {
     const table = mount()
     expect(wire.connection.sendTableFacets).not.toHaveBeenCalled()

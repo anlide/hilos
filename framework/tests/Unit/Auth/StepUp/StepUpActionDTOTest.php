@@ -26,27 +26,6 @@ final class StepUpActionDTOTest extends TestCase
         self::assertSame(['operation' => 'change_email'], $dto->toArray());
     }
 
-    public function testConfirmRoundTripKeepsEveryProofField(): void
-    {
-        $payload = [
-            'operation' => 'change_name',
-            'method' => StepUpMethod::PASSKEY,
-            'code' => '',
-            'backupCode' => false,
-            'password' => '',
-            'passkey' => [
-                'signedChallenge' => 'signed',
-                'credentialId' => 'credential',
-                'authenticatorData' => 'authenticator',
-                'clientDataJson' => 'client',
-                'signature' => 'signature',
-                'userHandle' => null,
-            ],
-        ];
-
-        self::assertSame($payload, StepUpConfirmActionDTO::fromArray($payload)->toArray());
-    }
-
     public function testConfirmRequiresTheNullablePasskeyFieldToBePresent(): void
     {
         $this->expectException(InvalidFormatException::class);

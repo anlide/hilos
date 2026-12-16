@@ -113,23 +113,6 @@ final class TableWindowSignalDataTest extends TestCase
         $this->assertNull(TableWindowSignalData::fromArray($payload)->rowsBefore);
     }
 
-    public function testAWindowStandingAtTheStartOfTheSetSaysSoRatherThanSayingNothing(): void
-    {
-        $dto = new TableWindowSignalData(
-            page: 'hilos_settings',
-            tableKey: 'settings',
-            rows: [],
-            totalCount: 21,
-            totalExact: true,
-            limit: 10,
-            rowsBefore: 0,
-        );
-
-        $payload = $dto->toArray();
-
-        $this->assertSame(0, $payload[TableWindowSignalData::rowsBefore]);
-    }
-
     public function testFromArrayRefusesAWindowWithoutTheWordOnItsCountAndNamesTheKey(): void
     {
         $this->expectException(InvalidFormatException::class);

@@ -371,28 +371,6 @@ describe('the state store', () => {
   })
 })
 
-describe('the four actions', () => {
-  it('sends each under the name and keys the server reads', async () => {
-    const { actions, sent } = scriptedLifecycle({
-      hilos_account_deletion_open: OPENING,
-    })
-    const deletion = createHilosAccountDeletionActions({ actions })
-
-    const opened = await deletion.open().done
-    await deletion.sendCode().done
-    await deletion.start('302302').done
-    await deletion.cancel().done
-
-    expect(opened.reply).toStrictEqual(OPENING)
-    expect(sent).toStrictEqual([
-      { name: 'hilos_account_deletion_open', payload: {} },
-      { name: 'hilos_account_deletion_code', payload: {} },
-      { name: 'hilos_account_deletion_start', payload: { code: '302302' } },
-      { name: 'hilos_account_deletion_cancel', payload: {} },
-    ])
-  })
-})
-
 describe('account deletion wire contracts', () => {
   it('sends the open request and reads the opening reply and refusal', () =>
     proveDeletionAction(

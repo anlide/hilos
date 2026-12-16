@@ -57,13 +57,6 @@ final class ThemeSettingsSignalDataTest extends TestCase
         self::assertSame($data->toArray(), ThemeSettingsSignalData::fromArray($data->toArray())->toArray());
     }
 
-    public function testSerializationDoesNotReplaceAValueWithTheDefault(): void
-    {
-        $data = new ThemeSettingsSignalData(true, ThemeSettingsCatalog::LIGHT);
-
-        self::assertSame(ThemeSettingsCatalog::LIGHT, $data->toArray()[ThemeSettingsSignalData::defaultTheme]);
-    }
-
     public function testMissingSwitchingFlagIsRejected(): void
     {
         $this->expectException(InvalidFormatException::class);

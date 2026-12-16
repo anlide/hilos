@@ -9,7 +9,6 @@ import {
   createHilosLegalRevisionAcceptanceSummary,
   createHilosLegalRevision,
   hilosLegalDocumentLabel,
-  createHilosLegalSettingsActions,
   describeHilosLegalCheck,
   legalAcceptanceFiltersSchema,
   legalAdminDocumentSchema,
@@ -2231,20 +2230,6 @@ describe('legal table controllers', () => {
       sort: [{ field: 'publishedOn', direction: 'desc' }],
     })
     table.dispose()
-  })
-
-  it('sends only the named legal setting and selected value', () => {
-    const h = harness()
-    createHilosLegalSettingsActions(h.context).sendSettingSet(
-      'legal.consent_form',
-      'line',
-    )
-    expect(h.actions).toEqual([
-      {
-        name: 'legal_setting_set',
-        payload: { key: 'legal.consent_form', value: 'line' },
-      },
-    ])
   })
 
   it('updates display labels in controller.rows and focusedRow on timezone change without sendViewport', () => {

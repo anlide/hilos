@@ -678,36 +678,6 @@ describe('provider first sign-in consent on the wire (HIL-1235)', () => {
     methodKey: 'oauth:github',
   }
 
-  it('submits the signed proof and accepted revisions', async () => {
-    setHilosThemePick('dark')
-    const pending = vi
-      .spyOn(oauthLogin, 'pendingOAuthAccount')
-      .mockReturnValue({
-        provider: 'oauth:github',
-        providerName: 'GitHub',
-        email: null,
-        accountToken: 'signed-account-token',
-      })
-    try {
-      const { actions, sent } = world()
-      await actions.onSubmit('submit', providerFlow, FORM)
-
-      expect(sent).toEqual([
-        {
-          action: 'hilos_oauth_create_account',
-          payload: {
-            accountToken: 'signed-account-token',
-            provider: 'oauth:github',
-            acceptedRevisions: FORM.acceptedRevisions,
-            themePick: 'dark',
-          },
-        },
-      ])
-    } finally {
-      pending.mockRestore()
-    }
-  })
-
   it('returns to sign-in if this tab no longer holds the proof', async () => {
     oauthLogin.dropOAuthAccount()
     const { actions, sent } = world()

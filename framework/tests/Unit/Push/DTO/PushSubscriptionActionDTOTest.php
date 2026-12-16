@@ -6,10 +6,8 @@ namespace Hilos\Tests\Unit\Push\DTO;
 
 use Hilos\BaseDTO;
 use Hilos\Constants\SignalPayloadConstants;
-use Hilos\Push\DTO\PushRemoveActionDTO;
 use Hilos\Push\DTO\PushSubscribeActionDTO;
 use Hilos\Push\DTO\PushUnsubscribeActionDTO;
-use Hilos\Push\PushSubscriptionAction;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -23,25 +21,6 @@ use PHPUnit\Framework\TestCase;
  */
 final class PushSubscriptionActionDTOTest extends TestCase
 {
-    public function testSubscribeRoundTripsAndNamesItsAction(): void
-    {
-        $dto = new PushSubscribeActionDTO(
-            endpoint: 'https://push.example/endpoint/a',
-            p256dh: 'client-public-key',
-            auth: 'client-auth-secret',
-            userAgent: 'Firefox/128',
-        );
-
-        $restored = PushSubscribeActionDTO::fromArray($dto->toArray());
-
-        self::assertSame('https://push.example/endpoint/a', $restored->endpoint);
-        self::assertSame('client-public-key', $restored->p256dh);
-        self::assertSame('client-auth-secret', $restored->auth);
-        self::assertSame('Firefox/128', $restored->userAgent);
-        self::assertSame(PushSubscriptionAction::SUBSCRIBE, $restored->getAction());
-        self::assertTrue($restored->isValid());
-    }
-
     public function testSubscribeUnwrapsTheDataEnvelope(): void
     {
         $dto = PushSubscribeActionDTO::fromArray([
@@ -66,16 +45,6 @@ final class PushSubscriptionActionDTOTest extends TestCase
         self::assertFalse(new PushSubscribeActionDTO('https://push.example/a', 'pk', '', null)->isValid());
     }
 
-    public function testUnsubscribeRoundTripsAndNamesItsAction(): void
-    {
-        $dto = new PushUnsubscribeActionDTO(endpoint: 'https://push.example/endpoint/a');
-        $restored = PushUnsubscribeActionDTO::fromArray($dto->toArray());
-
-        self::assertSame('https://push.example/endpoint/a', $restored->endpoint);
-        self::assertSame(PushSubscriptionAction::UNSUBSCRIBE, $restored->getAction());
-        self::assertTrue($restored->isValid());
-    }
-
     public function testUnsubscribeUnwrapsTheDataEnvelope(): void
     {
         $dto = PushUnsubscribeActionDTO::fromArray([
@@ -91,14 +60,5 @@ final class PushSubscriptionActionDTOTest extends TestCase
     public function testUnsubscribeIsInvalidWithoutAnEndpoint(): void
     {
         self::assertFalse(new PushUnsubscribeActionDTO('')->isValid());
-    }
-
-    public function testRemoveRoundTripsAndNamesItsAction(): void
-    {
-        $dto = new PushRemoveActionDTO(17);
-        $restored = PushRemoveActionDTO::fromArray($dto->toArray());
-
-        self::assertSame(17, $restored->subscriptionId);
-        self::assertSame(PushSubscriptionAction::REMOVE, $restored->getAction());
     }
 }

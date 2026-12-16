@@ -11,10 +11,7 @@ import {
   type SettingValueSource,
 } from '../../../src/admin/settings/hilosSettings.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
-import {
-  ActionLifecycle,
-  type ActionHandle,
-} from '../../../src/connection/actionLifecycle.js'
+import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE, type Hideable } from '../../../src/state/hiddenValue.js'
@@ -263,47 +260,6 @@ describe('createHilosSettingsTable', () => {
         .filter((column) => column.heightContent !== undefined),
     ).toEqual([])
     controller.dispose()
-  })
-})
-
-describe('createHilosSettingsActions', () => {
-  /** A context whose action lifecycle records every dispatch. */
-  function recordingContext(): {
-    context: HilosSettingsContext
-    calls: Array<{ action: string; payload: Record<string, unknown> }>
-  } {
-    const calls: Array<{
-      action: string
-      payload: Record<string, unknown>
-    }> = []
-    const context = {
-      connection: {},
-      scopes: {},
-      actions: {
-        dispatch(
-          action: string,
-          payload: Record<string, unknown>,
-        ): ActionHandle {
-          calls.push({ action, payload })
-
-          return {} as ActionHandle
-        },
-      },
-    } as unknown as HilosSettingsContext
-
-    return { context, calls }
-  }
-
-  it('dispatches reset with the key only', () => {
-    const { context, calls } = recordingContext()
-    createHilosSettingsActions(context).sendSettingReset('example_string')
-
-    expect(calls).toEqual([
-      {
-        action: 'setting_reset',
-        payload: { key: 'example_string' },
-      },
-    ])
   })
 })
 

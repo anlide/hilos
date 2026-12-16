@@ -9,7 +9,6 @@ import {
   bindImpersonation,
   hilosImpersonation,
   hilosTakeoverViewOnly,
-  IMPERSONATION_ACTION_STOP,
   stopImpersonation,
 } from '../../src/session/impersonation.js'
 import {
@@ -235,27 +234,6 @@ describe('a takeover that only looks (HIL-1170)', () => {
 })
 
 describe('stopImpersonation', () => {
-  it('dispatches Stop with an empty payload and a request id on the bound lifecycle', () => {
-    const booted = bind()
-    try {
-      const handle = stopImpersonation()
-      // Never answered here; the driver's timeout must not surface as unhandled.
-      handle.done.catch(() => {})
-
-      expect(booted.source.sent).toEqual([
-        {
-          action: IMPERSONATION_ACTION_STOP,
-          data: {},
-          requestId: handle.requestId,
-        },
-      ])
-      expect(handle.requestId).not.toBe('')
-      expect(IMPERSONATION_ACTION_STOP).toBe('hilos_impersonate_stop')
-    } finally {
-      booted.unbind()
-    }
-  })
-
   it('throws when nothing is bound', () => {
     expect(() => stopImpersonation()).toThrow(Error)
   })

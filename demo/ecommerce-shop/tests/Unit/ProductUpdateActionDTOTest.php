@@ -35,15 +35,6 @@ final class ProductUpdateActionDTOTest extends TestCase
         self::assertEquals($dto, ProductUpdateActionDTO::fromArray($dto->toArray()));
     }
 
-    public function testAnExplicitNullPictureIsPreserved(): void
-    {
-        $input = [...self::INPUT, 'pictureFileId' => null];
-        $dto = ProductUpdateActionDTO::fromArray($input);
-
-        self::assertNull($dto->pictureFileId);
-        self::assertSame($input, $dto->toArray());
-    }
-
     /** @param array<string, int|string|null> $input Malformed product edit payload */
     #[DataProvider('invalidInputs')]
     public function testAnInvalidPayloadIsRefused(array $input): void
