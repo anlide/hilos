@@ -984,10 +984,9 @@ marked leaves. Activate it in five steps:
    `:context="{ scopes, actions }"`). The Vue views are mounted in `chat`,
    `binance-btc-tracker`, `pmd` and `roblox-game-server`. The admin view
    supports `Add block`, block edit, block deletion, `Add contact`,
-   `Edit contact`, contact deletion, inline contact visibility, and
-   `Edit intro line`. It saves the intro line through the page's actions and
-   `SettingsLibraryAgent`. Inline ordering (not in the code yet — HIL-2498)
-   remains planned. React
+   `Edit contact`, contact deletion, inline contact visibility, the block and
+   contact order arrows, and `Edit intro line`. It saves the intro line through
+   the page's actions and `SettingsLibraryAgent`. React
    (not in the code yet — HIL-2501) (not in the code yet — HIL-2502) and
    Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504)
    follow in their own rollout steps.

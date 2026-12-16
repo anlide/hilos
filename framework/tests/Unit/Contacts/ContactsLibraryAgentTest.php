@@ -72,9 +72,11 @@ final class ContactsLibraryAgentTest extends TestCase
 
         foreach ([
             HilosSignalConstants::CONTACTS_BLOCK_ADD,
+            HilosSignalConstants::CONTACTS_BLOCK_MOVE,
             HilosSignalConstants::CONTACTS_BLOCK_UPDATE,
             HilosSignalConstants::CONTACTS_CONTACT_ADD,
             HilosSignalConstants::CONTACTS_CONTACT_DELETE,
+            HilosSignalConstants::CONTACTS_CONTACT_MOVE,
             HilosSignalConstants::CONTACTS_CONTACT_UPDATE,
             HilosSignalConstants::CONTACTS_CONTACT_VISIBILITY_SET,
         ] as $signal) {

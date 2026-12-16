@@ -40,6 +40,7 @@ import * as contactsBlockDelete from '../../src/admin/contacts/hilosContactsBloc
 import * as contactsBlockEdit from '../../src/admin/contacts/hilosContactsBlockEdit.js'
 import * as contactsDelete from '../../src/admin/contacts/hilosContactDelete.js'
 import * as contactsIntroLineEdit from '../../src/admin/contacts/hilosContactsIntroLineEdit.js'
+import * as contactsMove from '../../src/admin/contacts/hilosContactsMove.js'
 import * as daemon from '../../src/admin/daemon/index.js'
 import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
@@ -622,6 +623,14 @@ const contactVisibilityValues = [
   'HILOS_CONTACTS_CONTACT_VISIBILITY_SET_ACTION',
   'dispatchHilosContactVisibility',
 ]
+const contactsMoveValues = [
+  'HILOS_CONTACTS_BLOCK_MOVE_ACTION',
+  'HILOS_CONTACTS_CONTACT_MOVE_ACTION',
+  'HILOS_CONTACTS_MOVE_COPY',
+  'dispatchHilosContactsMove',
+  'hilosContactsMoveFocusTarget',
+]
+const contactsMoveTypes = ['HilosContactsMoveDirection']
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
   'HILOS_STATUS_ACTION_COPY',
@@ -1149,6 +1158,7 @@ describe('core public entries', () => {
         ...contactsIntroLineEditValues,
         ...contactsDeleteValues,
         ...contactVisibilityValues,
+        ...contactsMoveValues,
       ].sort(),
     )
     for (const [names, owner] of [
@@ -1161,6 +1171,7 @@ describe('core public entries', () => {
       [contactsIntroLineEditValues, contactsIntroLineEdit],
       [contactsDeleteValues, contactsDelete],
       [contactVisibilityValues, contactVisibility],
+      [contactsMoveValues, contactsMove],
     ] as const) {
       for (const name of names) {
         expect(base, name).not.toHaveProperty(name)
@@ -1184,6 +1195,7 @@ describe('core public entries', () => {
     expectTypeOf<contacts.HilosContactsIntroLineEdit>().toEqualTypeOf<contactsIntroLineEdit.HilosContactsIntroLineEdit>()
     expectTypeOf<contacts.HilosContactDeleteTarget>().toEqualTypeOf<contactsDelete.HilosContactDeleteTarget>()
     expectTypeOf<contacts.HilosContactDelete>().toEqualTypeOf<contactsDelete.HilosContactDelete>()
+    expectTypeOf<contacts.HilosContactsMoveDirection>().toEqualTypeOf<contactsMove.HilosContactsMoveDirection>()
   })
 
   it('removes retired Analytics overview copy from base and section entries', () => {
@@ -2036,6 +2048,8 @@ describe('core public entries', () => {
       ...contactsDeleteValues,
       ...contactsDeleteTypes,
     ]
+    const contactsMoveExports = exportsOf('admin/contacts/hilosContactsMove.ts')
+    const contactsMoveNames = [...contactsMoveValues, ...contactsMoveTypes]
     const ruleEditExports = exportsOf(
       'admin/moderation/hilosModerationRuleEdit.ts',
     )
@@ -2369,6 +2383,12 @@ describe('core public entries', () => {
           expect(symbol, `${entry}:${name}`).toBe(
             contactsDeleteExports.get(name),
           )
+        } else if (
+          entry === 'admin/contacts/index.ts' &&
+          contactsMoveNames.includes(name)
+        ) {
+          expect(baseExports.has(name), name).toBe(false)
+          expect(symbol, `${entry}:${name}`).toBe(contactsMoveExports.get(name))
         }
       }
     }

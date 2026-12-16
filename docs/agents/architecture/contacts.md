@@ -49,9 +49,9 @@ over `createHilosContactAdd`), editing contacts (`HilosContactModal.vue` over
 section opens `HilosContactsIntroLineEdit.vue` over
 `createHilosContactsIntroLineEdit`. Reorder blocks and contacts with
 inline `↑` and `↓` row buttons without a modal and without drag-and-drop
-(not in the code yet — HIL-2498). Hide or show a contact with an inline row
-switch without a modal. Contacts carries
-neither a feedback form nor multilingual labels.
+(`HilosContactsOrderButtons.vue` over `dispatchHilosContactsMove`, live).
+Hide or show a contact with an inline row switch without a modal. Contacts
+carries neither a feedback form nor multilingual labels.
 
 ## Blocks, Contacts And The Intro Line
 
@@ -170,8 +170,20 @@ answering `'Contact saved.'` on success), and contact delete
 `HilosContactsContactDeleteActionDTO` → `contacts_contact_delete` /
 `HilosSignalConstants::CONTACTS_CONTACT_DELETE`,
 `ContactsContactDeleteSignalData`, answering `'Contact deleted.'` on success
-or refusing with `'This contact no longer exists.'` when the row is gone) are
-live. The intro-line action (`hilos_contacts_intro_line_update` /
+or refusing with `'This contact no longer exists.'` when the row is gone),
+block order step (`hilos_contacts_block_move` /
+`HilosSignalConstants::HILOS_CONTACTS_BLOCK_MOVE`,
+`HilosContactsBlockMoveActionDTO` → `contacts_block_move` /
+`HilosSignalConstants::CONTACTS_BLOCK_MOVE`, `ContactsBlockMoveSignalData`,
+refusing with `'The contact block no longer exists.'` when the block is gone),
+and contact order step (`hilos_contacts_contact_move` /
+`HilosSignalConstants::HILOS_CONTACTS_CONTACT_MOVE`,
+`HilosContactsContactMoveActionDTO` → `contacts_contact_move` /
+`HilosSignalConstants::CONTACTS_CONTACT_MOVE`, `ContactsContactMoveSignalData`,
+refusing with `'This contact no longer exists.'` when the contact is gone) —
+both carrying `{id, direction}` with `direction` `up` or `down` and answering
+a success without words — are live. The intro-line action
+(`hilos_contacts_intro_line_update` /
 `HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE`,
 `HilosContactsIntroLineUpdateActionDTO`) forwards `introLine` and
 `expectedIntroLine` as a `SettingWriteSignalData` request over
@@ -190,8 +202,7 @@ contact already has the requested value and refuses with
 `This contact no longer exists.` when the contact is gone. The page returns
 the outcome to the originating action through `HILOS_CONTACTS_WRITE_DONE`.
 
-Inline ordering (not in the code yet — HIL-2498) stays marked. Neither the
-page nor ordinary demo migration seeds write either table directly.
+Neither the page nor ordinary demo migration seeds write either table directly.
 
 Both entities (`ContactBlock` and `Contact`) are journaled from birth
 (`_journaled = true`, `_journalSecrets = []`, `_journalNoise = []`,
@@ -257,7 +268,7 @@ top to bottom (including empty blocks), and inside each block all of its
 contacts in display order with hidden contacts visible and marked; when no
 blocks exist, render an explicit empty-section state saying there are no blocks.
 
-The section provides eight actions in Vue. Inline ordering is planned.
+The section provides nine actions in Vue.
 
 1. **Add block:** Modal (`HilosContactsBlockAdd.vue` over
    `createHilosContactsBlockAdd` and `HILOS_CONTACTS_BLOCK_ADD_ACTION` /
@@ -336,10 +347,24 @@ The section provides eight actions in Vue. Inline ordering is planned.
    `'Contact deleted.'` or refuses with `'This contact no longer exists.'` if
    the contact is already gone.
 7. **Order `↑` / `↓`:** Inline row buttons on blocks and contacts with no modal
-   and no drag-and-drop; `↑` is disabled on the first row and `↓` on the last,
-   and keyboard focus after a move stays on the pressed button unless that row
-   became first or last and disabled it, in which case focus moves to the
-   adjacent arrow button on the same row (not in the code yet — HIL-2498).
+   and no drag-and-drop: the internal `HilosContactsOrderButtons.vue` puts two
+   `LoadingButton`s right before Edit on the block head and on the contact
+   row, over `dispatchHilosContactsMove`, `HILOS_CONTACTS_MOVE_COPY` and
+   `hilosContactsMoveFocusTarget` in `@hilos/core/admin/contacts`. A press
+   sends `hilos_contacts_block_move` (`HilosContactsBlockMoveActionDTO`) or
+   `hilos_contacts_contact_move` (`HilosContactsContactMoveActionDTO`) with
+   `{id, direction}` to `AbstractHilosContactsPage`, which forwards
+   `contacts_block_move` (`ContactsBlockMoveSignalData`) or
+   `contacts_contact_move` (`ContactsContactMoveSignalData`) to
+   `ContactsLibraryAgent` and answers on `hilos_contacts_write_done`. Each
+   press is one step from the order the server holds now, and a press at the
+   edge is a success with nothing written. A success says nothing — the row
+   moves live for every reader — and a gone row is refused with the action's
+   error toast. A press while the row's step is in flight is swallowed. `↑` is
+   disabled on the first row and `↓` on the last, and keyboard focus after a
+   move stays on the pressed button unless that row became first or last and
+   disabled it, in which case focus moves to the adjacent arrow button on the
+   same row; focus the reader has taken elsewhere meanwhile stays there.
 8. **Hide / show:** The contact row's `HilosSwitch` sends the desired visibility
    on click or keyboard activation. The switch disables while that row's
    request is in flight. Its checked state and the `Hidden` badge follow the
@@ -371,12 +396,16 @@ forwarding it to the owner: block creation
 deletion (`HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE` /
 `hilos_contacts_contact_delete`), contact visibility
 (`HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET` /
-`hilos_contacts_contact_visibility_set`), and intro-line editing
+`hilos_contacts_contact_visibility_set`), block ordering
+(`HilosSignalConstants::HILOS_CONTACTS_BLOCK_MOVE` /
+`hilos_contacts_block_move`), contact ordering
+(`HilosSignalConstants::HILOS_CONTACTS_CONTACT_MOVE` /
+`hilos_contacts_contact_move`), and intro-line editing
 (`HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE` /
-`hilos_contacts_intro_line_update`) are gated in the code. Viewers can open
-the intro-line modal and copy its read-only field, with `Save` disabled.
-The visibility switch is disabled in view mode. Inline ordering
-(not in the code yet — HIL-2498) stays marked.
+`hilos_contacts_intro_line_update`) are gated in the code; the order arrows are
+`LoadingButton`s, so the view mode turns them off in the browser as well.
+Viewers can open the intro-line modal and copy its read-only field, with `Save`
+disabled. The visibility switch is disabled in view mode.
 
 ## Switching It On, Front Rollout And Carriers
 
@@ -410,10 +439,11 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   over `createHilosContactAdd`), `Edit contact` (the same internal modal over
   `createHilosContactEdit`), contact deletion (`HilosContactDelete` over
   `createHilosContactDelete`), the inline visibility switch (`HilosContactRow.vue`
-  over `dispatchHilosContactVisibility`), and `Edit intro line`
-  (`HilosContactsIntroLineEdit.vue` over `createHilosContactsIntroLineEdit`)
-  are live. The contact modal belongs to the page under `HILOS_UNBUILT_PAGES`.
-  Inline ordering (not in the code yet — HIL-2498) stays marked.
+  over `dispatchHilosContactVisibility`), the order arrows
+  (`HilosContactsOrderButtons.vue` over `dispatchHilosContactsMove`), and
+  `Edit intro line` (`HilosContactsIntroLineEdit.vue` over
+  `createHilosContactsIntroLineEdit`) are live. The contact modal and the order
+  arrows belong to the page under `HILOS_UNBUILT_PAGES`.
 - **React parity** across the four React demos (`tasks`, `solar-system-model`,
   `ecommerce-shop`, `file-gallery-manager`), removing React from
   `HILOS_UNBUILT_PAGES` (not in the code yet — HIL-2501)

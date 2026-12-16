@@ -3746,6 +3746,12 @@ final class HilosSignalConstants
     /** Contacts gatekeeper → Contacts library: update a contact block and report its outcome. */
     public const string CONTACTS_BLOCK_UPDATE = 'contacts_block_update';
 
+    /** Browser → Contacts admin page: step a contact block one place up or down. */
+    public const string HILOS_CONTACTS_BLOCK_MOVE = 'hilos_contacts_block_move';
+
+    /** Contacts gatekeeper → Contacts library: step a contact block one place and report its outcome. */
+    public const string CONTACTS_BLOCK_MOVE = 'contacts_block_move';
+
     /** Browser → Contacts admin page: replace the section intro line. */
     public const string HILOS_CONTACTS_INTRO_LINE_UPDATE = 'hilos_contacts_intro_line_update';
 
@@ -3766,6 +3772,12 @@ final class HilosSignalConstants
 
     /** Contacts gatekeeper → Contacts library: set a contact's visibility and report the outcome. */
     public const string CONTACTS_CONTACT_VISIBILITY_SET = 'contacts_contact_visibility_set';
+
+    /** Browser → Contacts admin page: step a contact one place up or down within its block. */
+    public const string HILOS_CONTACTS_CONTACT_MOVE = 'hilos_contacts_contact_move';
+
+    /** Contacts gatekeeper → Contacts library: step a contact one place within its block and report its outcome. */
+    public const string CONTACTS_CONTACT_MOVE = 'contacts_contact_move';
 
     /** Contacts library → Contacts admin page: outcome of a handed-over write. */
     public const string HILOS_CONTACTS_WRITE_DONE = 'hilos_contacts_write_done';

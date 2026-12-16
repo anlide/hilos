@@ -120,8 +120,10 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_contact_add',
         'hilos_contacts_block_add',
         'hilos_contacts_block_delete',
+        'hilos_contacts_block_move',
         'hilos_contacts_block_update',
         'hilos_contacts_contact_delete',
+        'hilos_contacts_contact_move',
         'hilos_contacts_contact_update',
         'hilos_contacts_contact_visibility_set',
         'hilos_contacts_intro_line_update',
@@ -416,6 +418,45 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         self::assertSame('view_mode', $refusal->data->data->errorCode);
         self::assertNull($refusal->data->data->errorType);
         self::assertNull($refusal->data->data->errorDetail);
+    }
+
+    public function testContactsMovesAreKnownAndRefusedBeforeTheLibraryWriter(): void
+    {
+        $pageClass = Hilos::PAGES[HilosPageConstants::HILOS_CONTACTS];
+        $moves = [
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_MOVE => ['id' => 1, 'direction' => 'down'],
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_MOVE => ['id' => 1, 'direction' => 'up'],
+        ];
+
+        foreach ($moves as $action => $payload) {
+            self::assertArrayHasKey($action, $pageClass::ACTIONS);
+            foreach ([true, false] as $viewMode) {
+                $this->switchMode($viewMode);
+                foreach ([self::ANONYMOUS_KEY, self::VISITOR_KEY] as $acceptKey) {
+                    foreach ([null, 'contacts-move'] as $requestId) {
+                        $this->drainSignals();
+                        $this->dispatch($pageClass::PAGE, $acceptKey, $action, $payload, $requestId);
+                        $frames = [];
+                        while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                            $frames[] = $frame;
+                        }
+                        self::assertCount(1, $frames, "Only a refusal; no internal ask for {$action}");
+                        self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
+                        self::assertSame($action, $frames[0]->data->data->action);
+                        self::assertSame($requestId, $frames[0]->data->data->requestId);
+                        $expectedCode = $viewMode
+                            ? 'view_mode'
+                            : ($acceptKey === self::ANONYMOUS_KEY ? 'unauthorized' : 'forbidden');
+                        self::assertSame(
+                            $requestId === null && $expectedCode === 'forbidden' ? null : $expectedCode,
+                            $frames[0]->data->data->errorCode,
+                        );
+                        self::assertNull($frames[0]->data->data->errorType);
+                        self::assertNull($frames[0]->data->data->errorDetail);
+                    }
+                }
+            }
+        }
     }
 
     public function testForgedWorkWritesNeverReachTheOwnerFromAViewerOrVisitor(): void

@@ -11,12 +11,15 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Contacts\ContactsMoveDirection;
 use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\ContactType;
 use Hilos\Contacts\DTO\ContactsBlockAddSignalData;
+use Hilos\Contacts\DTO\ContactsBlockMoveSignalData;
 use Hilos\Contacts\DTO\ContactsBlockUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactAddSignalData;
 use Hilos\Contacts\DTO\ContactsContactDeleteSignalData;
+use Hilos\Contacts\DTO\ContactsContactMoveSignalData;
 use Hilos\Contacts\DTO\ContactsContactUpdateSignalData;
 use Hilos\Contacts\DTO\ContactsContactVisibilitySetSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
@@ -91,8 +94,10 @@ use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
 use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockMoveActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactMoveActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsContactVisibilitySetActionDTO;
 use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
@@ -164,9 +169,11 @@ final class AbstractHilosContactsPageTest extends TestCase
         self::assertSame([
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE => HilosContactsBlockDeleteActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_MOVE => HilosContactsBlockMoveActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_BLOCK_UPDATE => HilosContactsBlockUpdateActionDTO::class,
             HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_MOVE => HilosContactsContactMoveActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET => HilosContactsContactVisibilitySetActionDTO::class,
             HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
@@ -482,6 +489,94 @@ final class AbstractHilosContactsPageTest extends TestCase
             HilosAgentType::HILOS_CONTACTS_LIBRARY,
             HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
         );
+    }
+
+    public function testMoveActionsForwardEachStepAndAnswerWithoutSuccessWords(): void
+    {
+        $this->mountInMemoryEnvironment(blocks: [], contacts: [], introLine: null, viewer: false);
+        $page = $this->createPage();
+        $moves = [
+            [
+                HilosSignalConstants::HILOS_CONTACTS_BLOCK_MOVE,
+                new HilosContactsBlockMoveActionDTO(4, ContactsMoveDirection::Down),
+                HilosSignalConstants::CONTACTS_BLOCK_MOVE,
+                ContactsBlockMoveSignalData::class,
+                ContactsMoveDirection::Down,
+                'The contact block no longer exists.',
+            ],
+            [
+                HilosSignalConstants::HILOS_CONTACTS_CONTACT_MOVE,
+                new HilosContactsContactMoveActionDTO(4, ContactsMoveDirection::Up),
+                HilosSignalConstants::CONTACTS_CONTACT_MOVE,
+                ContactsContactMoveSignalData::class,
+                ContactsMoveDirection::Up,
+                'This contact no longer exists.',
+            ],
+        ];
+
+        foreach ($moves as [$action, $dto, $signal, $askClass, $direction, $reason]) {
+            self::assertSame([], $dto::SECRET_FIELDS);
+            self::assertSame($action, $dto->getAction());
+            self::assertNotContains($action, AbstractHilosContactsPage::READING_ACTIONS);
+
+            $page->beginActionDispatch('req-move');
+            try {
+                self::assertNull($page->onAction('ak-admin', $action, $dto));
+                self::assertTrue($page->actionReplyDeferred());
+            } finally {
+                $page->endActionDispatch();
+            }
+
+            $forwarded = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($forwarded);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'No browser ack before the contacts writer answers.');
+            self::assertSame($signal, $forwarded->signalName->getName());
+            self::assertInstanceOf(AgentSignalData::class, $forwarded->data);
+            $ask = $forwarded->data->data;
+            self::assertInstanceOf($askClass, $ask);
+            self::assertSame(4, $ask->id);
+            self::assertSame($direction, $ask->direction);
+            self::assertSame(HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE, $ask->replySignal);
+            self::assertSame('ak-admin', $ask->acceptKey);
+            self::assertSame('req-move', $ask->requestId);
+            self::assertSame($action, $ask->action);
+            self::assertNull($ask->successMessage);
+
+            $page->onSignalAgent(
+                new AgentSignalData(HandoverAnswerSignalData::to($ask, null)),
+                HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            );
+            $ack = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($ack);
+            self::assertSame(SignalConstants::ACTION_SUCCESS, $ack->signalName->getName());
+            self::assertInstanceOf(WebSocketSignalData::class, $ack->data);
+            self::assertInstanceOf(PageActionSuccessSignalData::class, $ack->data->data);
+            self::assertSame('req-move', $ack->data->data->requestId);
+            self::assertSame($action, $ack->data->data->action);
+            self::assertNull($ack->data->data->message);
+
+            $page->onSignalAgent(
+                new AgentSignalData(HandoverAnswerSignalData::to($ask, ActionRefusal::said($reason))),
+                HilosAgentType::HILOS_CONTACTS_LIBRARY,
+                HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE,
+            );
+            $error = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($error);
+            self::assertSame(SignalConstants::ACTION_ERROR, $error->signalName->getName());
+            self::assertInstanceOf(WebSocketSignalData::class, $error->data);
+            self::assertInstanceOf(PageActionErrorSignalData::class, $error->data->data);
+            self::assertSame('req-move', $error->data->data->requestId);
+            self::assertSame($reason, $error->data->data->reason);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            try {
+                $page->onAction('ak-admin', $action, new UnknownActionPayloadDTO($action, []));
+                self::fail("Wrong action DTO must be refused for {$action}.");
+            } catch (InvalidActionPayloadException) {
+                self::assertTrue(true);
+            }
+        }
     }
 
     public function testContactDeleteWireContractSample(): void

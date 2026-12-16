@@ -1,8 +1,9 @@
 <!-- Admin /hilos/contacts page: section view rendering the intro line, every
 contact block and contact (including empty blocks and hidden contacts) in
 `(position, id)` order under the shared section head, modal block and contact
-creation and editing, and block and contact deletion confirmation. Styling is
-Bootstrap classes only, no CSS of its own (styling-rules.md). -->
+creation and editing, up and down arrows ordering blocks and contacts, and block
+and contact deletion confirmation. Styling is Bootstrap classes only, no CSS of
+its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
   createHilosContactAdd,
@@ -46,6 +47,7 @@ import HilosContactsBlockAdd from './HilosContactsBlockAdd.vue'
 import HilosContactsBlockDelete from './HilosContactsBlockDelete.vue'
 import HilosContactsBlockEdit from './HilosContactsBlockEdit.vue'
 import HilosContactsIntroLineEdit from './HilosContactsIntroLineEdit.vue'
+import HilosContactsOrderButtons from './HilosContactsOrderButtons.vue'
 
 const props = defineProps<{
   /** The project's current page scopes and action lifecycle. */
@@ -231,7 +233,7 @@ onUnmounted(() => {
       </div>
       <template v-else>
         <section
-          v-for="block in state.blocks"
+          v-for="(block, blockIndex) in state.blocks"
           :key="block.id"
           class="card mb-3"
           :data-id="`contacts-admin-block-${block.id}`"
@@ -260,6 +262,15 @@ onUnmounted(() => {
                 <i class="bi bi-plus-lg me-1" aria-hidden="true"></i
                 >{{ HILOS_CONTACT_ADD_COPY.openLabel }}
               </button>
+              <HilosContactsOrderButtons
+                :id="block.id"
+                kind="block"
+                :name="block.title"
+                :index="blockIndex"
+                :is-first="blockIndex === 0"
+                :is-last="blockIndex === state.blocks.length - 1"
+                :context="context"
+              />
               <button
                 type="button"
                 class="btn btn-sm btn-outline-secondary"
@@ -298,12 +309,16 @@ onUnmounted(() => {
           </div>
           <ul v-else class="list-group list-group-flush">
             <HilosContactRow
-              v-for="contact in block.contacts"
+              v-for="(contact, contactIndex) in block.contacts"
               :key="contact.id"
               :contact="contact"
               :visibility="
                 visibilityByContact.get(contact.id) ?? idleVisibility
               "
+              :index="contactIndex"
+              :is-first="contactIndex === 0"
+              :is-last="contactIndex === block.contacts.length - 1"
+              :context="context"
               @set-visibility="setContactVisibility"
               @edit="contactEdit.open"
               @remove="contactDelete.open"

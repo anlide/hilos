@@ -62,6 +62,9 @@ import {
 //   then the same contact moves to the end of the destination block live.
 // - Admin block edit: two admins and an open guest page merge a title draft
 //   with a live description clear and show the saved block without reload.
+// - Admin ordering: the up and down arrows step a block and a contact, the
+//   keyboard focus stays on the row's arrows, and an open guest page follows
+//   the order without reload.
 
 const test = base.extend<{ contacts: ContactsFixtureScope }>({
   contacts: contactsFixtures,
@@ -634,10 +637,10 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
       emptySection.getByTestId('contacts-admin-block-empty'),
     ).toHaveText('No contacts in this block yet.')
 
-    await expect(content.getByRole('button')).toHaveCount(12)
+    await expect(content.getByRole('button')).toHaveCount(20)
     await expect(addBlockOpen).toBeVisible()
     await expect(addBlockOpen).toHaveText('Add block')
-    await expect(supportSection.getByRole('button')).toHaveCount(7)
+    await expect(supportSection.getByRole('button')).toHaveCount(13)
     const supportAddButton = supportSection.getByTestId(
       `contacts-admin-add-contact-${supportBlock.id}`,
     )
@@ -655,7 +658,7 @@ test('admin opens Contacts from the dashboard, sees empty state, and receives li
     await expect(supportDeleteButton).toHaveAccessibleName(
       'Delete block Support',
     )
-    await expect(emptySection.getByRole('button')).toHaveCount(3)
+    await expect(emptySection.getByRole('button')).toHaveCount(5)
     const emptyAddButton = emptySection.getByTestId(
       `contacts-admin-add-contact-${emptyBlock.id}`,
     )
@@ -1182,7 +1185,7 @@ test('admin deletes contacts through the confirmation modal and guest public pag
       await expect(
         adminBlock.getByTestId('contacts-admin-block-empty'),
       ).toHaveText('No contacts in this block yet.')
-      await expect(adminBlock.getByRole('button')).toHaveCount(3)
+      await expect(adminBlock.getByRole('button')).toHaveCount(5)
       await expect(
         adminBlock.getByTestId(`contacts-admin-add-contact-${block.id}`),
       ).toHaveText('Add contact')
@@ -2367,5 +2370,202 @@ test('two admins merge a live description clear into an open title draft and a g
     }
   } finally {
     await secondContext.close()
+  }
+})
+
+test('admin reorders blocks and contacts from the keyboard and the open guest page follows without reload', async ({
+  browser,
+  page,
+  contacts,
+}) => {
+  const alphaTitle = 'Reorder Alpha 2498'
+  const betaTitle = 'Reorder Beta 2498'
+  const firstLabel = 'Reorder first 2498'
+  const secondLabel = 'Reorder second 2498'
+  const thirdLabel = 'Reorder third 2498'
+  const betaLabel = 'Reorder beta desk 2498'
+
+  // Declare the blocks before their contacts so LIFO teardown clears contacts first.
+  const alpha = await contacts.block({
+    title: alphaTitle,
+    description: null,
+    position: 1,
+  })
+  const beta = await contacts.block({
+    title: betaTitle,
+    description: null,
+    position: 2,
+  })
+  const first = await contacts.contact({
+    blockId: alpha.id,
+    type: 'email',
+    value: 'reorder-first-2498@example.com',
+    label: firstLabel,
+    visible: true,
+    position: 1,
+  })
+  await contacts.contact({
+    blockId: alpha.id,
+    type: 'email',
+    value: 'reorder-second-2498@example.com',
+    label: secondLabel,
+    visible: true,
+    position: 2,
+  })
+  await contacts.contact({
+    blockId: alpha.id,
+    type: 'email',
+    value: 'reorder-third-2498@example.com',
+    label: thirdLabel,
+    visible: true,
+    position: 3,
+  })
+  await contacts.contact({
+    blockId: beta.id,
+    type: 'email',
+    value: 'reorder-beta-2498@example.com',
+    label: betaLabel,
+    visible: true,
+    position: 1,
+  })
+
+  let adminLoads = 0
+  page.on('load', () => {
+    adminLoads += 1
+  })
+  const guestContext = await browser.newContext()
+  let adminDocument: Awaited<ReturnType<typeof watchClientDocument>> | null =
+    null
+  let guestDocument: Awaited<ReturnType<typeof watchClientDocument>> | null =
+    null
+
+  try {
+    const guestPage = await guestContext.newPage()
+    let guestLoads = 0
+    guestPage.on('load', () => {
+      guestLoads += 1
+    })
+
+    await createTestAdmin(expect, page)
+    await gotoPage(
+      expect,
+      page,
+      resolveHilosPath(HilosPages.CONTACTS),
+      PAGE_READY,
+    )
+    await expectPageReady(expect, page)
+    await expect(page.getByTestId('conn-state')).toHaveText('connected')
+
+    await gotoPage(
+      expect,
+      guestPage,
+      resolveHilosPath(HilosPages.PUBLIC_CONTACTS),
+      PAGE_READY,
+    )
+    await expectPageReady(expect, guestPage)
+    await expect(guestPage.getByTestId('conn-state')).toHaveText('connected')
+
+    // The order is the data the admin sets: only this test's own rows are
+    // compared, in document order, whatever else the tables hold.
+    const ownTitle = /^Reorder (Alpha|Beta) 2498$/
+    const adminTitles = page.getByRole('heading', { level: 3, name: ownTitle })
+    const adminAlphaLinks = page
+      .getByTestId(`contacts-admin-block-${alpha.id}`)
+      .getByRole('link')
+    const guestTitles = guestPage.getByRole('heading', {
+      level: 2,
+      name: ownTitle,
+    })
+    const guestAlphaLinks = guestPage
+      .getByTestId('contacts-block')
+      .filter({
+        has: guestPage.getByRole('heading', { name: alphaTitle, exact: true }),
+      })
+      .getByTestId('contacts-link')
+    await expect(adminTitles).toHaveText([alphaTitle, betaTitle])
+    await expect(adminAlphaLinks).toHaveText([
+      firstLabel,
+      secondLabel,
+      thirdLabel,
+    ])
+    await expect(guestTitles).toHaveText([alphaTitle, betaTitle])
+    await expect(guestAlphaLinks).toHaveText([
+      firstLabel,
+      secondLabel,
+      thirdLabel,
+    ])
+
+    const adminLoadsAfterOpen = adminLoads
+    const guestLoadsAfterOpen = guestLoads
+    const watchedAdminDocument = await watchClientDocument(page)
+    adminDocument = watchedAdminDocument
+    const watchedGuestDocument = await watchClientDocument(guestPage)
+    guestDocument = watchedGuestDocument
+    const expectNoReloads = async (): Promise<void> => {
+      await watchedAdminDocument.unchanged()
+      await watchedGuestDocument.unchanged()
+      expect(adminLoads).toBe(adminLoadsAfterOpen)
+      expect(guestLoads).toBe(guestLoadsAfterOpen)
+    }
+
+    const betaUp = page.getByTestId(`contacts-admin-block-move-up-${beta.id}`)
+    const firstUp = page.getByTestId(
+      `contacts-admin-contact-move-up-${first.id}`,
+    )
+    const firstDown = page.getByTestId(
+      `contacts-admin-contact-move-down-${first.id}`,
+    )
+
+    await test.step('the admin steps Beta up and the guest sees it above Alpha', async () => {
+      await expect(betaUp).toHaveAccessibleName(`Move block ${betaTitle} up`)
+      await betaUp.click()
+      await expect(betaUp).toBeDisabled()
+      await expect(betaUp).not.toHaveAttribute('aria-busy', 'true')
+
+      await expect(adminTitles).toHaveText([betaTitle, alphaTitle])
+      await expect(guestTitles).toHaveText([betaTitle, alphaTitle])
+      await expectNoReloads()
+    })
+
+    await test.step('a keyboard step down keeps the focus on the arrow of the contact now in the middle', async () => {
+      await expect(firstDown).toHaveAccessibleName(
+        `Move contact ${firstLabel} down`,
+      )
+      await firstDown.focus()
+      await page.keyboard.press('Enter')
+      await expect(adminAlphaLinks).toHaveText([
+        secondLabel,
+        firstLabel,
+        thirdLabel,
+      ])
+      await expect(firstDown).not.toHaveAttribute('aria-busy', 'true')
+
+      await expect(firstDown).toBeEnabled()
+      await expect(firstDown).toBeFocused()
+    })
+
+    await test.step('a second step puts the contact last, its down arrow goes off and the focus moves to its up arrow', async () => {
+      await page.keyboard.press('Enter')
+      await expect(firstDown).toBeDisabled()
+      await expect(firstUp).not.toHaveAttribute('aria-busy', 'true')
+
+      await expect(firstUp).toBeFocused()
+      await expect(adminAlphaLinks).toHaveText([
+        secondLabel,
+        thirdLabel,
+        firstLabel,
+      ])
+      await expect(guestAlphaLinks).toHaveText([
+        secondLabel,
+        thirdLabel,
+        firstLabel,
+      ])
+      await expect(guestTitles).toHaveText([betaTitle, alphaTitle])
+      await expectNoReloads()
+    })
+  } finally {
+    await adminDocument?.dispose().catch(() => undefined)
+    await guestDocument?.dispose().catch(() => undefined)
+    await guestContext.close()
   }
 })

@@ -49,6 +49,14 @@ export {
   type HilosContactsIntroLineEdit,
 } from './hilosContactsIntroLineEdit.js'
 export {
+  HILOS_CONTACTS_BLOCK_MOVE_ACTION,
+  HILOS_CONTACTS_CONTACT_MOVE_ACTION,
+  HILOS_CONTACTS_MOVE_COPY,
+  dispatchHilosContactsMove,
+  hilosContactsMoveFocusTarget,
+  type HilosContactsMoveDirection,
+} from './hilosContactsMove.js'
+export {
   HILOS_CONTACTS_CONTACT_DELETE_ACTION,
   HILOS_CONTACT_DELETE_COPY,
   createHilosContactDelete,

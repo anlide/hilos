@@ -615,6 +615,8 @@ describe('HilosContactsPage (admin)', () => {
         .map((button) => button.attributes('data-id')),
     ).toEqual([
       'contacts-admin-add-contact-3',
+      'contacts-admin-block-move-up-3',
+      'contacts-admin-block-move-down-3',
       'contacts-block-edit-open-3',
       'contacts-block-delete-open-3',
     ])
@@ -649,6 +651,8 @@ describe('HilosContactsPage (admin)', () => {
     expect(readableSpanTexts(supportRow)).toEqual([
       'support@example.com',
       'Email',
+      '',
+      '',
       'Delete',
     ])
     expect(
@@ -674,7 +678,7 @@ describe('HilosContactsPage (admin)', () => {
     expect(websiteLink.text()).toBe('https://example.com')
     expect(websiteLink.attributes('href')).toBe('https://example.com')
     expect(websiteLink.attributes('target')).toBeUndefined()
-    expect(readableSpanTexts(websiteRow)).toEqual(['Website', 'Delete'])
+    expect(readableSpanTexts(websiteRow)).toEqual(['Website', '', '', 'Delete'])
 
     // Contact with null label shows value as link text and does not repeat value as secondary text.
     const githubRow = blocks[1]!.get('[data-id="contacts-admin-contact-20"]')
@@ -684,7 +688,7 @@ describe('HilosContactsPage (admin)', () => {
       'https://github.com/hilos-dev/hilos',
     )
     expect(githubLink.attributes('target')).toBeUndefined()
-    expect(readableSpanTexts(githubRow)).toEqual(['GitHub', 'Delete'])
+    expect(readableSpanTexts(githubRow)).toEqual(['GitHub', '', '', 'Delete'])
 
     // Block with only hidden contacts remains visible.
     const hiddenOnlyContact = blocks[2]!.get(
@@ -750,25 +754,43 @@ describe('HilosContactsPage (admin)', () => {
       'contacts-intro-line-edit-open',
       'contacts-admin-block-add-open',
       'contacts-admin-add-contact-1',
+      'contacts-admin-block-move-up-1',
+      'contacts-admin-block-move-down-1',
       'contacts-block-edit-open-1',
       'contacts-block-delete-open-1',
+      'contacts-admin-contact-move-up-10',
+      'contacts-admin-contact-move-down-10',
       'contacts-admin-contact-edit-10',
       'contacts-admin-contact-delete-10',
+      'contacts-admin-contact-move-up-12',
+      'contacts-admin-contact-move-down-12',
       'contacts-admin-contact-edit-12',
       'contacts-admin-contact-delete-12',
+      'contacts-admin-contact-move-up-11',
+      'contacts-admin-contact-move-down-11',
       'contacts-admin-contact-edit-11',
       'contacts-admin-contact-delete-11',
       'contacts-admin-add-contact-2',
+      'contacts-admin-block-move-up-2',
+      'contacts-admin-block-move-down-2',
       'contacts-block-edit-open-2',
       'contacts-block-delete-open-2',
+      'contacts-admin-contact-move-up-20',
+      'contacts-admin-contact-move-down-20',
       'contacts-admin-contact-edit-20',
       'contacts-admin-contact-delete-20',
       'contacts-admin-add-contact-4',
+      'contacts-admin-block-move-up-4',
+      'contacts-admin-block-move-down-4',
       'contacts-block-edit-open-4',
       'contacts-block-delete-open-4',
+      'contacts-admin-contact-move-up-40',
+      'contacts-admin-contact-move-down-40',
       'contacts-admin-contact-edit-40',
       'contacts-admin-contact-delete-40',
       'contacts-admin-add-contact-3',
+      'contacts-admin-block-move-up-3',
+      'contacts-admin-block-move-down-3',
       'contacts-block-edit-open-3',
       'contacts-block-delete-open-3',
     ])
@@ -1099,6 +1121,88 @@ describe('HilosContactsPage (admin)', () => {
     )
   })
 
+  it('puts order arrows on every block head and contact row, turns off the edges of the live order, and recounts them after a live swap', async () => {
+    const { view, scope, answer } = harness()
+    answer({
+      blocks: [
+        blockRow({ id: 1, title: 'General', position: 1 }),
+        blockRow({ id: 2, title: 'Press', position: 2 }),
+      ],
+      contacts: [
+        contactRow({ id: 10, blockId: 1, label: 'Support', position: 1 }),
+        contactRow({ id: 11, blockId: 1, label: 'Sales', position: 2 }),
+        contactRow({ id: 12, blockId: 1, label: 'Billing', position: 3 }),
+        contactRow({ id: 20, blockId: 2, label: 'Editor', position: 1 }),
+      ],
+    })
+    await nextTick()
+
+    const arrows = () =>
+      view
+        .findAll('section[data-id^="contacts-admin-block-"] button')
+        .filter((button) => button.attributes('aria-label')?.startsWith('Move'))
+        .map((button) => [
+          button.attributes('aria-label'),
+          (button.element as HTMLButtonElement).disabled,
+        ])
+    expect(arrows()).toEqual([
+      ['Move block General up', true],
+      ['Move block General down', false],
+      ['Move contact Support up', true],
+      ['Move contact Support down', false],
+      ['Move contact Sales up', false],
+      ['Move contact Sales down', false],
+      ['Move contact Billing up', false],
+      ['Move contact Billing down', true],
+      ['Move block Press up', false],
+      ['Move block Press down', true],
+      ['Move contact Editor up', true],
+      ['Move contact Editor down', true],
+    ])
+    // The arrows stand right before Edit on the block head and on the row.
+    expect(
+      view
+        .get('[data-id="contacts-admin-block-move-down-1"]')
+        .element.nextElementSibling?.getAttribute('data-id'),
+    ).toBe('contacts-block-edit-open-1')
+    expect(
+      view
+        .get('[data-id="contacts-admin-contact-move-down-10"]')
+        .element.nextElementSibling?.getAttribute('data-id'),
+    ).toBe('contacts-admin-contact-edit-10')
+
+    // Another administrator steps Press above General and Support to the end.
+    ingest(scope, {
+      entities: {
+        [CONTACT_BLOCKS_SLOT]: [
+          { id: 1, position: 2 },
+          { id: 2, position: 1 },
+        ],
+        [CONTACTS_SLOT]: [
+          { id: 10, position: 3 },
+          { id: 11, position: 1 },
+          { id: 12, position: 2 },
+        ],
+      },
+    })
+    await nextTick()
+
+    expect(arrows()).toEqual([
+      ['Move block Press up', true],
+      ['Move block Press down', false],
+      ['Move contact Editor up', true],
+      ['Move contact Editor down', true],
+      ['Move block General up', false],
+      ['Move block General down', true],
+      ['Move contact Sales up', true],
+      ['Move contact Sales down', false],
+      ['Move contact Billing up', false],
+      ['Move contact Billing down', false],
+      ['Move contact Support up', false],
+      ['Move contact Support down', true],
+    ])
+  })
+
   it('renders under admin view mode with the View mode banner, unhidden introLine, all blocks, hidden contacts, and look-only block delete confirmation', async () => {
     const { view, answer, requests } = harness({
       viewer: true,
@@ -1156,23 +1260,32 @@ describe('HilosContactsPage (admin)', () => {
         .text(),
     ).toBe('Hidden')
     expect(adminPage.find('[data-id="hilos-hidden"]').exists()).toBe(false)
-    // Viewers can open each modal and read it with submission disabled.
+    // Viewers can open each modal and read it with submission disabled; the
+    // order arrows send at once, so the mode turns them off.
     const openers = adminPage.findAll('button')
-    expect(openers.map((button) => button.attributes('data-id'))).toEqual([
-      'contacts-intro-line-edit-open',
-      'contacts-admin-block-add-open',
-      'contacts-admin-add-contact-1',
-      'contacts-block-edit-open-1',
-      'contacts-block-delete-open-1',
-      'contacts-admin-contact-edit-1',
-      'contacts-admin-contact-delete-1',
-      'contacts-admin-add-contact-2',
-      'contacts-block-edit-open-2',
-      'contacts-block-delete-open-2',
+    expect(
+      openers.map((button) => [
+        button.attributes('data-id'),
+        (button.element as HTMLButtonElement).disabled,
+      ]),
+    ).toEqual([
+      ['contacts-intro-line-edit-open', false],
+      ['contacts-admin-block-add-open', false],
+      ['contacts-admin-add-contact-1', false],
+      ['contacts-admin-block-move-up-1', true],
+      ['contacts-admin-block-move-down-1', true],
+      ['contacts-block-edit-open-1', false],
+      ['contacts-block-delete-open-1', false],
+      ['contacts-admin-contact-move-up-1', true],
+      ['contacts-admin-contact-move-down-1', true],
+      ['contacts-admin-contact-edit-1', false],
+      ['contacts-admin-contact-delete-1', false],
+      ['contacts-admin-add-contact-2', false],
+      ['contacts-admin-block-move-up-2', true],
+      ['contacts-admin-block-move-down-2', true],
+      ['contacts-block-edit-open-2', false],
+      ['contacts-block-delete-open-2', false],
     ])
-    for (const button of openers) {
-      expect((button.element as HTMLButtonElement).disabled).toBe(false)
-    }
 
     await adminPage
       .get('[data-id="contacts-block-delete-open-1"]')
@@ -1485,6 +1598,8 @@ describe('HilosContactsPage (admin)', () => {
     )
     expect(headerButtons).toEqual([
       'contacts-admin-add-contact-1',
+      'contacts-admin-block-move-up-1',
+      'contacts-admin-block-move-down-1',
       'contacts-block-edit-open-1',
       'contacts-block-delete-open-1',
     ])
@@ -1824,7 +1939,12 @@ describe('HilosContactsPage contact editing', () => {
       const row = view.get(`[data-id="contacts-admin-contact-${id}"]`)
       expect(
         row.findAll('button').map((button) => button.attributes('aria-label')),
-      ).toEqual([`Edit contact ${label}`, `Delete contact ${label}`])
+      ).toEqual([
+        `Move contact ${label} up`,
+        `Move contact ${label} down`,
+        `Edit contact ${label}`,
+        `Delete contact ${label}`,
+      ])
       const opener = row.get(`[data-id="contacts-admin-contact-edit-${id}"]`)
         .element as HTMLButtonElement
       expect(opener.textContent?.trim()).toBe('Edit')

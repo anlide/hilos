@@ -2,15 +2,25 @@
 import {
   HILOS_CONTACT_DELETE_COPY,
   type HilosAdminContactItem,
+  type HilosContactsAdminContext,
 } from '@hilos/core/admin/contacts'
 
 import HilosActionError from '../../HilosActionError.vue'
 import HilosSwitch from '../../HilosSwitch.vue'
 import type { TrackedAction } from '../../useTrackedAction.js'
+import HilosContactsOrderButtons from './HilosContactsOrderButtons.vue'
 
 defineProps<{
   contact: HilosAdminContactItem
   visibility: TrackedAction
+  /** The contact's place in its block; a change says the row has moved. */
+  index: number
+  /** Whether the contact is the first of its block: the up arrow is off. */
+  isFirst: boolean
+  /** Whether the contact is the last of its block: the down arrow is off. */
+  isLast: boolean
+  /** The project's current page scopes and action lifecycle. */
+  context: HilosContactsAdminContext
 }>()
 const emit = defineEmits<{
   setVisibility: [id: number, visible: boolean]
@@ -56,6 +66,15 @@ const visibilityLabel = 'Show on public page'
           :aria-label="`${visibilityLabel} for ${contact.displayText}`"
           :data-id="`contacts-admin-contact-visibility-${contact.id}`"
           @toggle="emit('setVisibility', contact.id, $event)"
+        />
+        <HilosContactsOrderButtons
+          :id="contact.id"
+          kind="contact"
+          :name="contact.displayText"
+          :index="index"
+          :is-first="isFirst"
+          :is-last="isLast"
+          :context="context"
         />
         <button
           type="button"

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Database\Actions\Item;
 
+use Hilos\Contacts\ContactsMoveDirection;
+use Hilos\Contacts\ContactsOrder;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\ItemNotFoundForDeleteException;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\ValidationException;
@@ -65,6 +68,48 @@ class ContactBlockActions extends DbActions
 
         $this->object->position = $position;
         $this->object->sync();
+    }
+
+    /**
+     * Steps the contact block by one place among all blocks in (position, id) order.
+     *
+     * Writes the places {@see ContactsOrder::step()} changes in one transaction: the two neighbors
+     * trade places, or the blocks are numbered afresh when a place they hold is shared.
+     *
+     * @param ContactsMoveDirection $direction Way of the step
+     * @return bool True when places were written, false when the block is already first or last
+     * @throws ItemNotFoundForUpdateException When the row has no persisted id
+     * @throws ValidationException When a computed position is less than 1
+     * @throws InvalidArgumentException When the block is missing from the ordered blocks
+     * @throws HilosException When ownership, the database, or the collection refuses the read or the write
+     * @throws Throwable When the transaction callback raises an unexpected failure
+     */
+    public function move(ContactsMoveDirection $direction): bool
+    {
+        $this->ensureCanWrite();
+        $id = $this->object->id;
+        if ($id === null) {
+            throw new ItemNotFoundForUpdateException('Contact block not found for update (id is null)');
+        }
+
+        $blocks = [];
+        $places = [];
+        foreach (Hilos::$db->contactBlocks->ordered() as $block) {
+            $blocks[$block->id] = $block;
+            $places[$block->id] = $block->position;
+        }
+        $changes = ContactsOrder::step($places, $id, $direction);
+        if ($changes === []) {
+            return false;
+        }
+
+        Database::transaction(DatabaseNames::PRIMARY, function () use ($blocks, $changes): void {
+            foreach ($changes as $blockId => $position) {
+                $blocks[$blockId]->actions->setPosition($position);
+            }
+        });
+
+        return true;
     }
 
     /**
