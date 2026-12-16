@@ -14,22 +14,18 @@ import {
   type TestCleanup,
 } from '../../../../../../framework/frontend/e2e/index.js'
 import {
+  deferStockFailoverRestore,
   expectWarehouseTotals,
   markCatalogWindow,
   openCatalogAdmin,
   productStockRow,
-  setStockUnits,
+  stockFailoverFixture,
 } from '../catalog.js'
 
 // spec-owner: demo — the shop's stock library and seeded warehouse totals.
 
 const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
 const stand = readClusterBrowserStand()
-const totalsAfterLive = {
-  1: { productCount: 19, unitCount: 546 },
-  2: { productCount: 16, unitCount: 361 },
-  3: { productCount: 12, unitCount: 181 },
-}
 
 test('stock survives the worker loss and a second edit reaches the other master', async ({
   browser,
@@ -48,13 +44,19 @@ test('stock survives the worker loss and a second edit reaches the other master'
       })
     })
   }
-  const { previousStockHost, productId, warehouseId, expectedWarehouseTotals } =
-    readClusterCarry()
+  const {
+    agentId,
+    productId,
+    warehouseId,
+    seededUnits,
+    unitsAfterLoss,
+    seededTotals,
+    totalsAfterLoss,
+    unchangedWarehouses,
+  } = stockFailoverFixture
+  const { previousStockHost } = readClusterCarry()
   expect(previousStockHost).toBe(process.env.CLUSTER_STOPPED)
   expect(['s1', 's2']).toContain(previousStockHost)
-  expect(productId).toBe(17)
-  expect(warehouseId).toBe(3)
-  expect(expectedWarehouseTotals).toEqual(totalsAfterLive)
   const survivor = previousStockHost === 's1' ? 's2' : 's1'
   const timeout = Number(process.env.CLUSTER_FAILOVER_TIMEOUT_MS)
   expect(timeout).toBeGreaterThan(0)
@@ -92,11 +94,9 @@ test('stock survives the worker loss and a second edit reaches the other master'
     await expectClusterSingleAgents(
       expect.configure({ timeout }),
       { ...stand, nodeLogs },
-      ['stock_library'],
+      [agentId],
     )
-    expect(await clusterPlacementNode(expect, stand, 'stock_library')).toBe(
-      survivor,
-    )
+    expect(await clusterPlacementNode(expect, stand, agentId)).toBe(survivor)
   })
 
   const observer = await openCatalogAdmin(
@@ -110,8 +110,9 @@ test('stock survives the worker loss and a second edit reaches the other master'
     },
   )
   await gotoPage(expect, observer.page, '/hilos/warehouses')
-  for (const [id, totals] of Object.entries(totalsAfterLive)) {
-    await expectWarehouseTotals(observer.page, Number(id), totals)
+  await expectWarehouseTotals(observer.page, warehouseId, seededTotals)
+  for (const { id, totals } of unchangedWarehouses) {
+    await expectWarehouseTotals(observer.page, id, totals)
   }
   const author = await openCatalogAdmin(browser, stand, stand.leader, cleanup, {
     info,
@@ -119,20 +120,25 @@ test('stock survives the worker loss and a second edit reaches the other master'
   })
   expect(author.userId).not.toBe(observer.userId)
   await gotoPage(expect, author.page, `/hilos/product/${productId}/stock`)
-  const row = productStockRow(author.page, Number(warehouseId))
-  await expect(row.getByRole('cell', { name: '7', exact: true })).toBeVisible()
+  const row = productStockRow(author.page, warehouseId)
+  await expect(
+    row.getByRole('cell', { name: String(seededUnits), exact: true }),
+  ).toBeVisible()
+  const stock = deferStockFailoverRestore(author, cleanup)
 
   await test.step('Set stock updates the original warehouse window on the follower', async () => {
     const unchanged = await markCatalogWindow(observer)
-    await setStockUnits(author, Number(warehouseId), 8)
-    await expectWarehouseTotals(observer.page, 3, {
-      productCount: 12,
-      unitCount: 182,
-    })
-    await expectWarehouseTotals(observer.page, 1, totalsAfterLive[1])
-    await expectWarehouseTotals(observer.page, 2, totalsAfterLive[2])
+    await stock.setUnits(unitsAfterLoss)
+    await expectWarehouseTotals(observer.page, warehouseId, totalsAfterLoss)
+    for (const { id, totals } of unchangedWarehouses) {
+      await expectWarehouseTotals(observer.page, id, totals)
+    }
     await unchanged()
     await expectClusterLeaderUnchanged(expect, stand, leader)
+  })
+  await test.step('restore the seeded stock and check the warehouse total', async () => {
+    await stock.restore()
+    await expectWarehouseTotals(observer.page, warehouseId, seededTotals)
   })
   const proof = process.env.CLUSTER_AFTER_LOSS_PROOF_FILE
   if (proof) writeFileSync(proof, JSON.stringify({ verified: true }), 'utf8')

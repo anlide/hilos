@@ -462,12 +462,24 @@ complete `HILOS_CLUSTER_WS_M1/M2/M3` and `HILOS_CLUSTER_HTTP_M1/M2/M3` host:port
 pairs, allowing different ports per master. The entrypoints preserve nginx's
 own variables during substitution.
 
-Provide built dependencies/frontend, matching mutual-TLS files, trusted proxy
-ranges and the same pre-provisioned export storage on every node and entry via
-`HILOS_CLUSTER_DATA_EXPORT_DIR`. The local aggregate uses its named volume;
-standalone binds an existing shared directory. This configuration provisions
-neither remote hosts nor shared storage. Config resolution has been checked;
-real multi-host deployment has not been tested, and the harness stays local.
+Provide built dependencies/frontend, matching mutual-TLS files and trusted
+proxy ranges.
+
+Before starting, set `HILOS_CLUSTER_DATA_DIR` to the local mount point of the
+shared filesystem for this cluster, for example `/srv/hilos/shared/data`. Nodes
+bind it read-write at `/app/data` and need permission to write there. The
+filesystem must support advisory `flock` across hosts for both the nodes and
+CLI processes that write to it. When the variable is unset or empty,
+`../../data` resolves to the corresponding checkout's `data/`. Every machine
+must still see the same physical filesystem.
+The entry reads `data_export` at `/data_export` and `status` at
+`/status` from that root, both read-only.
+If `HILOS_IP_COUNTRY_DIR` points outside the shared root, provide the same
+shared content at the configured path on every node.
+Use `HILOS_CLUSTER_LOG_DIR` for the node's own logs and
+`HILOS_CLUSTER_DB_DATA_DIR` for the database's own data. The local aggregate
+uses its named volumes.
+The harness remains a local single-host runner.
 
 ### Database
 

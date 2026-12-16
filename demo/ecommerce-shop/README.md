@@ -864,11 +864,22 @@ peer `18095`, WebSocket `18092` and HTTP `18090`; command and worker IPC ports
 stay private. Prepare reachable DB/advertise/seed endpoints, excluding the
 node itself from seeds, matching mutual-TLS files and built dependencies.
 Each slave needs its own runtime identity and capability values. Supply trusted
-proxy ranges and shared storage if the deployed application uses them; this
-headless stand supplies neither a proxy entry nor an export-storage mount.
-These files provision no remote hosts or storage. Standalone config resolution
-has been checked; real multi-host deployment has not been tested, and the
-harness remains a local single-host runner.
+proxy ranges if the deployment uses a proxy.
+
+Before starting, set `HILOS_CLUSTER_DATA_DIR` to the local mount point of the
+shared filesystem for this cluster, for example `/srv/hilos/shared/data`. Nodes
+bind it read-write at `/app/data` and need permission to write there. The
+filesystem must support advisory `flock` across hosts for both the nodes and
+CLI processes that write to it. When the variable is unset or empty,
+`../../data` resolves to the corresponding checkout's `data/`. Every machine
+must still see the same physical filesystem.
+If `HILOS_IP_COUNTRY_DIR` points outside the shared root, provide the same
+shared content at the configured path on every node.
+Use `HILOS_CLUSTER_LOG_DIR` for the node's own logs and
+`HILOS_CLUSTER_DB_DATA_DIR` for the database's own data. The local aggregate
+uses its named volumes.
+The default backup directory `/app/data/backup` also lives on the shared root.
+The harness remains a local single-host runner.
 
 ### Database
 

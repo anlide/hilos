@@ -252,9 +252,8 @@ triggers; without it, MariaDB returns error 1419.
 `docker/cluster/standalone.env.example` shows the Compose interpolation values
 for running the database, a node or the nginx entry as separate components.
 Copy it outside the checkout, set reachable database and peer addresses, choose
-the node identity file, and provide matching TLS files and shared export
-storage. From this demo directory, resolve the component configurations with
-Compose 2.40.3 or newer:
+the node identity file, and provide matching TLS files. From this demo directory,
+resolve the component configurations with Compose 2.40.3 or newer:
 
 ```bash
 docker compose --env-file /srv/hilos/file-gallery-manager.env -p gallery-db -f docker/cluster/database.yml config
@@ -263,9 +262,23 @@ docker compose --env-file /srv/hilos/file-gallery-manager.env -p gallery-entry -
 ```
 
 `--env-file` supplies Compose interpolation. `HILOS_CLUSTER_NODE_ENV` selects
-the separate runtime environment file loaded after `common.env`; paths resolve
-from `docker/cluster`. These files describe components but do not provision
-remote hosts or shared storage.
+the separate runtime environment file loaded after `common.env`. Paths resolve
+from `docker/cluster`.
+
+Before starting, set `HILOS_CLUSTER_DATA_DIR` to the local mount point of the
+shared filesystem for this cluster, for example `/srv/hilos/shared/data`. Nodes
+bind it read-write at `/app/data` and need permission to write there. The
+filesystem must support advisory `flock` across hosts for both the nodes and
+CLI processes that write to it. When the variable is unset or empty,
+`../../data` resolves to the corresponding checkout's `data/`. Every machine
+must still see the same physical filesystem.
+The entry reads `data_export` at `/data_export` and `status` at
+`/status` from that root, both read-only.
+If `HILOS_IP_COUNTRY_DIR` points outside the shared root, provide the same
+shared content at the configured path on every node.
+Use `HILOS_CLUSTER_LOG_DIR` for the node's own logs and
+`HILOS_CLUSTER_DB_DATA_DIR` for the database's own data. The local aggregate
+uses its named volumes.
 
 ### TLS fixtures
 

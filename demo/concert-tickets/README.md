@@ -214,10 +214,25 @@ deployment with one component on one server. The header of
 `docker/cluster/standalone.env.example` lists the `docker compose config`
 commands and every value the parts read: the data node's Galera name, address
 list and `HILOS_GALERA_DATA_PEERS`, the proxy's three backends, the node's
-runtime file, the ten entry endpoints and the shared export and published-files
-storage. It does not install remote servers. Start the data nodes one at a time;
-the replication ports 4567, 4568 and 4444 and the agent port 9200 must be
-reachable between the servers by your own means.
+runtime file, the ten entry endpoints and the shared data root. Start the data
+nodes one at a time. Make the replication ports 4567, 4568 and 4444 and the
+agent port 9200 reachable between the servers.
+
+Before starting, set `HILOS_CLUSTER_DATA_DIR` to the local mount point of the
+shared filesystem for this cluster, for example `/srv/hilos/shared/data`. Nodes
+bind it read-write at `/app/data` and need permission to write there. The
+filesystem must support advisory `flock` across hosts for both the nodes and
+CLI processes that write to it. When the variable is unset or empty,
+`../../data` resolves to the corresponding checkout's `data/`. Every machine
+must still see the same physical filesystem.
+The entry reads `data_export` at `/data_export` and `files/published` at
+`/published` from that root, both read-only.
+If `CONCERT_TICKETS_FILES_PUBLISHED_DIR` points outside the shared root, share
+that directory across the nodes and bind its matching host path read-only at
+`/published` on the entry.
+Use `HILOS_CLUSTER_LOG_DIR` for the node's own logs and
+`HILOS_CLUSTER_DB_DATA_DIR` for the database's own data. The local aggregate
+uses its named volumes.
 
 ### TLS fixtures
 

@@ -71,9 +71,27 @@ database/peer/WebSocket/HTTP ports and, where present, entry ports.
 `--env-file` supplies Compose interpolation; `HILOS_CLUSTER_NODE_ENV` selects
 the separate runtime file loaded after `common.env`. The operator supplies
 routable database, advertise and seed endpoints, matching mutual-TLS files,
-trusted proxy ranges, built dependencies/frontend and any shared export storage
-visible to every node and entry. Entry upstreams are complete `host:port` pairs
-in `HILOS_CLUSTER_WS_M1/M2/M3` and `HILOS_CLUSTER_HTTP_M1/M2/M3`.
+trusted proxy ranges and built dependencies/frontend. Before starting, the
+operator mounts one shared filesystem for the cluster on each host and sets
+`HILOS_CLUSTER_DATA_DIR` to its local mount point, for example
+`/srv/hilos/shared/data`. Nodes bind it read-write at `/app/data` and need write
+permission. Node and CLI writers must be able to take advisory `flock` across
+hosts on that filesystem. Unset or empty uses the checkout's `data/`, which
+must still be on the same physical filesystem across the deployment. Each
+standalone entry binds read-only subdirectories for exports and for its
+existing Status or published-files mount. An external `HILOS_IP_COUNTRY_DIR`
+or `CONCERT_TICKETS_FILES_PUBLISHED_DIR` needs shared content of its own.
+For an external published-files directory, bind its matching host path at
+`/published` on the entry as well. `HILOS_CLUSTER_LOG_DIR` and
+`HILOS_CLUSTER_DB_DATA_DIR` select separate node log and database directories.
+
+The local aggregate overlays its named volumes at the same targets. On
+standalone nodes, analytics journals under the data root are separated by
+`APP_ENV` and node ID. Binance and Roblox separate their backups by node ID
+under `data/backup-cluster/`. Ecommerce Shop's default `data/backup` is shared.
+
+Entry upstreams are complete `host:port` pairs in
+`HILOS_CLUSTER_WS_M1/M2/M3` and `HILOS_CLUSTER_HTTP_M1/M2/M3`.
 The nginx entrypoints substitute only those endpoints and
 `FRONTEND_HTML_UPSTREAM`, preserving nginx's own variables and noncluster
 templates. Standalone config has been checked; deployment across real hosts has
@@ -191,7 +209,8 @@ intact. When defined, the launcher passes the existing
 `HILOS_STAND_NET_ROBLOX_GAME_SERVER_CLUSTER`,
 `HILOS_STAND_NET_FILE_GALLERY_MANAGER_CLUSTER` and
 `HILOS_STAND_NET_CONCERT_TICKETS_CLUSTER` variables. Its explicit deployment
-allowlist also carries the `HILOS_CLUSTER_*` runtime-file/storage selections,
+allowlist also carries the runtime file, storage selections
+(`HILOS_CLUSTER_DATA_DIR`, `HILOS_CLUSTER_LOG_DIR`, `HILOS_CLUSTER_DB_DATA_DIR`),
 bind address, published ports, ten entry upstream endpoints and the three
 Galera backends of a proxy, defined in the standalone examples. It preserves
 absent versus empty values and does not forward arbitrary host environment

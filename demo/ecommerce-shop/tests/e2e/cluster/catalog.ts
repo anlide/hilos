@@ -3,7 +3,9 @@ import type { Browser, Locator, Page, TestInfo } from '@playwright/test'
 import { expect } from '../test.js'
 import {
   clickSubmit,
+  deliveryObject,
   expectDocumentUnchanged,
+  gotoPage,
   grantAdminToSelf,
   markDocument,
   newClusterMasterPage,
@@ -14,6 +16,23 @@ import {
   type ClusterBrowserStand,
   type TestCleanup,
 } from '../../../../../framework/frontend/e2e/index.js'
+
+// The failover phases use a seeded stock row separate from the catalog edit.
+export const stockFailoverFixture = {
+  agentId: 'stock_library',
+  productId: 18,
+  warehouseId: 1,
+  seededUnits: 24,
+  unitsBeforeLoss: 25,
+  unitsAfterLoss: 26,
+  seededTotals: { productCount: 19, unitCount: 546 },
+  totalsBeforeLoss: { productCount: 19, unitCount: 547 },
+  totalsAfterLoss: { productCount: 19, unitCount: 548 },
+  unchangedWarehouses: [
+    { id: 2, totals: { productCount: 16, unitCount: 361 } },
+    { id: 3, totals: { productCount: 11, unitCount: 174 } },
+  ],
+}
 
 /** Observe the selected master and physical sockets from before the first navigation. */
 export async function watchCatalogPage(
@@ -122,6 +141,7 @@ export async function setStockUnits(
   admin: CatalogPage,
   warehouseId: number,
   units: number,
+  save = saveCatalogEdit,
 ) {
   const row = productStockRow(admin.page, warehouseId)
   await row.getByTestId('admin-product-stock-edit-open').click()
@@ -133,7 +153,7 @@ export async function setStockUnits(
     dialog.getByTestId('admin-product-stock-edit-units'),
     String(units),
   )
-  await saveCatalogEdit(
+  await save(
     admin,
     dialog.getByTestId('admin-product-stock-edit-submit'),
     'product_stock_set_units',
@@ -142,4 +162,110 @@ export async function setStockUnits(
   await expect(
     row.getByRole('cell', { name: String(units), exact: true }),
   ).toBeVisible()
+}
+
+type StockSubmission = {
+  action: string
+  since: number
+  units: number
+}
+
+async function waitForStockOutcome(admin: CatalogPage, edit: StockSubmission) {
+  const { action, since, units } = edit
+  let outcome: unknown
+  const observe = () => {
+    const sent = admin.delivery.sent.slice(since).filter(({ wire }) => {
+      const request = deliveryObject(wire)
+      return request.type === 'action' && request.action === action
+    })
+    if (sent.length !== 1) return
+
+    const replies = trackedActionReplies(admin.delivery, action, since)
+    if (replies.length === 1) {
+      outcome = replies[0].frame.type
+      return true
+    }
+  }
+  await expect
+    .poll(observe, {
+      message: `Stock write to ${units} has an unknown outcome`,
+    })
+    .toBe(true)
+  return outcome
+}
+
+/** Own the phase's stock edits and restore the seeded row after they settle. */
+export function deferStockFailoverRestore(
+  admin: CatalogPage,
+  cleanup: TestCleanup,
+) {
+  const { productId, warehouseId, seededUnits } = stockFailoverFixture
+  let confirmedUnits = seededUnits
+  let pending: StockSubmission | undefined
+  let cleaningUp = false
+  let restored = false
+
+  const setUnits = async (units: number, duringCleanup = false) => {
+    const assertActive = () => {
+      if (cleaningUp && !duringCleanup)
+        throw new Error('Stock failover cleanup has started')
+    }
+    let cleanupClick: Promise<void> | undefined
+    assertActive()
+    await setStockUnits(
+      admin,
+      warehouseId,
+      units,
+      async (_, submit, action) => {
+        await admin.upgrades.assert()
+        assertActive()
+        const edit = {
+          action,
+          since: admin.delivery.sent.length,
+          units,
+        }
+        // A click can reject before the socket observer sees the action.
+        pending = edit
+        const click = clickSubmit(expect, submit)
+        if (duringCleanup) {
+          // Check the reply and restored row before reporting a click failure.
+          cleanupClick = click
+          void click.catch(() => {})
+        } else {
+          await click
+        }
+        const outcome = await waitForStockOutcome(admin, edit)
+        assertActive()
+        expect(outcome).toBe('action_success')
+        confirmedUnits = units
+        pending = undefined
+      },
+    )
+    await cleanupClick
+    assertActive()
+  }
+
+  const restore = async () => {
+    await setUnits(seededUnits)
+    restored = true
+  }
+  cleanup.defer(async () => {
+    cleaningUp = true
+    if (restored) return
+
+    // Keep the original socket until the writer has answered the pending edit.
+    const edit = pending
+    if (edit && (await waitForStockOutcome(admin, edit)) === 'action_success')
+      confirmedUnits = edit.units
+
+    // A new document clears any failed dialog. Require the confirmed units even
+    // if the replacement subscription still shows the old row.
+    await gotoPage(expect, admin.page, `/hilos/product/${productId}/stock`)
+    const row = productStockRow(admin.page, warehouseId)
+    await expect(
+      row.getByRole('cell', { name: String(confirmedUnits), exact: true }),
+    ).toBeVisible()
+    if (confirmedUnits !== seededUnits) await setUnits(seededUnits, true)
+  })
+  return { setUnits: (units: number) => setUnits(units), restore }
 }

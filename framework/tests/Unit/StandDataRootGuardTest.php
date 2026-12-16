@@ -46,22 +46,11 @@ final class StandDataRootGuardTest extends TestCase
     /** Where a registry row of a demo starts. */
     private const string DEMO_ROOT = 'demo/';
 
-    /** A short-syntax volume line; a colon inside `${...}`, nested or not, does not separate. */
-    private const string MOUNT = '~^\s*-\s+(?<q>["\']?)(?<source>(?:(?&var)|[^:$\s"\']|\$(?!\{))++)'
-        . ':(?<target>(?:(?&var)|[^:$\s"\']|\$(?!\{))++)(?::(?<mode>[A-Za-z,]+))?\k<q>\s*(?:#.*)?$'
-        . '(?(DEFINE)(?<var>\$\{(?:[^{}]|(?&var))*\}))~';
-
     /** A variable compose substitutes, `$NAME` or `${...}`: an odd run of `$`, since `$$` writes one `$` as it is. */
     private const string VARIABLE = '/(?<!\$)(?:\$\$)*\$(?!\$)/';
 
     /** The source of a mount that names a volume rather than a path. */
     private const string VOLUME_NAME = '/^[A-Za-z0-9][A-Za-z0-9_.-]*$/';
-
-    /** An empty list written after `volumes:`, which keeps the part's mounts. */
-    private const string VOLUMES_EMPTY = '[]';
-
-    /** The tags after `volumes:` that keep the part's mounts out. */
-    private const array VOLUMES_RESETS = ['!override', '!reset', '!reset []'];
 
     /** The shared test writer, reached through the framework's read-only mount too. */
     private const string WRITER = '/hilos/framework/docker/test-writer-entrypoint.sh';
@@ -722,80 +711,6 @@ final class StandDataRootGuardTest extends TestCase
         }
 
         return $wrong;
-    }
-
-    /**
-     * @param list<array{path: string, keys: array, inherited: bool}> $layers Ordered service declarations
-     * @return array<string, array>|string Mounts by target with their source files, or refusal
-     */
-    private function mountsOfService(array $layers): array|string
-    {
-        $mounts = [];
-        foreach ($layers as $layer) {
-            $keys = $layer['keys'];
-            $own = $this->mountsOf($layer['path'], $keys);
-            if (is_string($own)) {
-                return $own;
-            }
-            if (in_array($this->volumesValueOf($keys), self::VOLUMES_RESETS, true)) {
-                $mounts = [];
-            }
-            foreach ($own as $target => $mount) {
-                $mounts[$target] = $mount + ['path' => $layer['path']];
-                if ($layer['inherited']) {
-                    $mounts[$target]['part'] = $layer['path'];
-                }
-            }
-        }
-
-        return $mounts;
-    }
-
-    /**
-     * The mounts one service writes itself.
-     *
-     * @param string $path Repository-relative path of the file that declares the service
-     * @param array<string, array<int, string>> $keys The keys of the service, as {@see entriesOf()} gives them
-     * @return array<string, array{source: string, target: string, mode: string}>|string Target => mount, or why the guard cannot read them
-     */
-    private function mountsOf(string $path, array $keys): array|string
-    {
-        if (!isset($keys['volumes'])) {
-            return [];
-        }
-
-        $value = $this->volumesValueOf($keys);
-        if ($value !== null && $value !== self::VOLUMES_EMPTY && !in_array($value, self::VOLUMES_RESETS, true)) {
-            return "its `volumes: {$value}` is not a list of lines the guard reads";
-        }
-
-        $mounts = [];
-        foreach (array_slice($keys['volumes'], 1, null, true) as $number => $line) {
-            if (preg_match(self::MOUNT, $line, $matches) !== 1) {
-                return "the volume line {$path}:{$number} `" . trim($line) . '` is not `<source>:<target>`';
-            }
-
-            $mode = $matches['mode'] ?? 'rw';
-            if (array_diff(explode(',', $mode), ['ro', 'rw', 'z', 'Z', 'cached', 'delegated', 'consistent']) !== []
-                || (in_array('ro', explode(',', $mode), true) && in_array('rw', explode(',', $mode), true))) {
-                return "the volume line {$path}:{$number} has an unreadable mode `{$mode}`";
-            }
-            $target = rtrim($matches['target'], '/');
-            $mounts[$target] = ['source' => rtrim($matches['source'], '/'), 'target' => $target, 'mode' => $mode];
-        }
-
-        return $mounts;
-    }
-
-    /**
-     * What one service writes after its `volumes:` key, on the same line.
-     *
-     * @param array<string, array<int, string>> $keys The keys of the service, as {@see entriesOf()} gives them
-     * @return ?string The value, or null when the service has no `volumes:` or writes its list below it
-     */
-    private function volumesValueOf(array $keys): ?string
-    {
-        return isset($keys['volumes']) ? $this->valueOf($keys['volumes']) : null;
     }
 
     /**

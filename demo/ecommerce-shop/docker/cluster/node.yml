@@ -18,6 +18,7 @@ services:
       COMMAND_PORT: "8094"
     volumes:
       - ../..:/app
+      - ${HILOS_CLUSTER_DATA_DIR:-../../data}:/app/data
       - ../../../../composer.json:/hilos/composer.json:ro
       - ../../../../composer.lock:/hilos/composer.lock:ro
       - ../../../../framework:/hilos/framework:ro
