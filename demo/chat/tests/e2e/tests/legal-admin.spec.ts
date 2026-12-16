@@ -440,7 +440,7 @@ test('Legal opens complete replies and navigates through searched and sorted Doc
       ]) {
         const since = log.sent.length
         await typeInto(page.getByTestId('hilos-table-search'), search!)
-        const reply = await documentsWindow(log, since)
+        const reply = await documentsWindow(log, since, DOCUMENTS_TABLE, search)
         expect(object(reply.request.filter).search).toBe(search)
         expect(documentRows(reply.window).map(({ rowKey }) => rowKey)).toEqual([
           key,
