@@ -373,35 +373,29 @@ describe('hilosUnbuiltPages', () => {
     }
   })
 
-  it('serves the public Contacts page in Vue while React and Angular stay unbuilt', () => {
-    expect(HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS]).toEqual([
-      'react',
-      'angular',
-    ])
+  it('serves the public Contacts page in Vue and React while Angular stays unbuilt', () => {
+    expect(HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS]).toEqual(['angular'])
     expect(hilosUnbuiltPages('vue').has(HilosPages.PUBLIC_CONTACTS)).toBe(false)
     expect(hilosUnbuiltPages('react').has(HilosPages.PUBLIC_CONTACTS)).toBe(
-      true,
+      false,
     )
     expect(hilosUnbuiltPages('angular').has(HilosPages.PUBLIC_CONTACTS)).toBe(
       true,
     )
     expect(
-      hilosUnbuiltPages('react', [HilosPages.PUBLIC_CONTACTS]).has(
+      hilosUnbuiltPages('angular', [HilosPages.PUBLIC_CONTACTS]).has(
         HilosPages.PUBLIC_CONTACTS,
       ),
     ).toBe(false)
   })
 
-  it('serves the admin Contacts page in Vue while React and Angular stay unbuilt', () => {
-    expect(HILOS_UNBUILT_PAGES[HilosPages.CONTACTS]).toEqual([
-      'react',
-      'angular',
-    ])
+  it('serves the admin Contacts page in Vue and React while Angular stays unbuilt', () => {
+    expect(HILOS_UNBUILT_PAGES[HilosPages.CONTACTS]).toEqual(['angular'])
     expect(hilosUnbuiltPages('vue').has(HilosPages.CONTACTS)).toBe(false)
-    expect(hilosUnbuiltPages('react').has(HilosPages.CONTACTS)).toBe(true)
+    expect(hilosUnbuiltPages('react').has(HilosPages.CONTACTS)).toBe(false)
     expect(hilosUnbuiltPages('angular').has(HilosPages.CONTACTS)).toBe(true)
     expect(
-      hilosUnbuiltPages('react', [HilosPages.CONTACTS]).has(
+      hilosUnbuiltPages('angular', [HilosPages.CONTACTS]).has(
         HilosPages.CONTACTS,
       ),
     ).toBe(false)

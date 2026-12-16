@@ -119,10 +119,10 @@ composer run db:migration:status
 composer run db:schema:status
 ```
 
-The change log journals `hilos_identity`, `hilos_second_factor`, `hilos_setting`
-and `hilos_user`; their generated triggers are committed under
-`backend/Database/Migration/Triggers`. After a framework change to one of those
-tables, regenerate them on the test stand with
+The change log journals `hilos_identity`, `hilos_second_factor`, `hilos_setting`,
+`hilos_user`, `hilos_contact_block` and `hilos_contact`; their generated triggers
+are committed under `backend/Database/Migration/Triggers`. After a framework change
+to one of those tables, regenerate them on the test stand with
 `composer run test:change-log:generate` and commit the result. See the
 [migration guide](../../docs/agents/orm/migrations.md) and the
 [change log](../../docs/agents/architecture/change-log.md) for the rules.

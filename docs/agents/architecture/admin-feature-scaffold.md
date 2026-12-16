@@ -936,15 +936,13 @@ For the section's rules, read [service-keys.md](service-keys.md).
 ### contacts — the Contacts section
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
-full rules live in [contacts.md](contacts.md). Steps 1 to 4, both Vue mounts
-of step 5, and block creation (`Add block`), block edit (`Edit block`),
-block deletion (`Delete block`), contact creation (`Add contact`), and
-contact deletion (`Delete contact`) are in the code
+full rules live in [contacts.md](contacts.md). Steps 1 to 4, the Vue and React
+mounts of step 5 and the Vue admin actions are in the code
 (`ContactsFeature::requirements()->requiredPages` enforces
 `AbstractHilosPublicContactsPage::class` and
-`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the remaining four
-admin actions and the React and Angular mounts of step 5 stay with their
-marked leaves. Activate it in five steps:
+`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the React admin actions
+and the Angular mounts of step 5 stay with their marked leaves. Activate it in
+five steps:
 
 1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
    `ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, and run
@@ -982,14 +980,22 @@ marked leaves. Activate it in five steps:
    `@hilos/core/admin/contacts` under `HilosPages.CONTACTS`, mounted outside
    `hilosAdminViews()` via a lazy project wrapper `Contacts.vue` passing
    `:context="{ scopes, actions }"`). The Vue views are mounted in `chat`,
-   `binance-btc-tracker`, `pmd` and `roblox-game-server`. The admin view
+   `binance-btc-tracker`, `pmd` and `roblox-game-server`. The Vue admin view
    supports `Add block`, block edit, block deletion, `Add contact`,
    `Edit contact`, contact deletion, inline contact visibility, the block and
    contact order arrows, and `Edit intro line`. It saves the intro line through
-   the page's actions and `SettingsLibraryAgent`. React
-   (not in the code yet — HIL-2501) (not in the code yet — HIL-2502) and
-   Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504)
-   follow in their own rollout steps.
+   the page's actions and `SettingsLibraryAgent`. React uses `/contacts`
+   (`HilosContactsPage` from `@hilos/react/base` under
+   `HilosPages.PUBLIC_CONTACTS`, passing `scopes={scopes}`) and
+   `/hilos/contacts` (`HilosContactsPage` from `@hilos/react/admin/contacts` over
+   `@hilos/core/admin/contacts` under `HilosPages.CONTACTS`, mounted outside
+   `hilosAdminViews()` via a lazy project wrapper `Contacts.tsx` passing
+   `context={{ scopes, actions }}`). The React views are mounted in `tasks`,
+   `ecommerce-shop`, `file-gallery-manager` and `solar-system-model`. The React
+   admin view is read-only; its buttons and windows are planned
+   (not in the code yet — HIL-2502). Angular
+   (not in the code yet — HIL-2503) (not in the code yet — HIL-2504) follows in
+   its own rollout step.
 
 Do not generate against unbuilt class names for the unbuilt parts of step 5:
 each marked leaf supplies its concrete contract, and the detailed behavior

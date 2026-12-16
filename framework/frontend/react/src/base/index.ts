@@ -68,6 +68,10 @@ export {
   type HilosAboutPageProps,
 } from '../public/HilosAboutPage.js'
 export {
+  HilosContactsPage,
+  type HilosContactsPageProps,
+} from '../public/HilosContactsPage.js'
+export {
   HilosLicensePage,
   type HilosLicensePageProps,
 } from '../public/HilosLicensePage.js'

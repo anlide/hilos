@@ -41,6 +41,7 @@ use Demo\SolarSystemModel\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\SolarSystemModel\Pages\Hilos\Analytics\PeoplePage;
 use Demo\SolarSystemModel\Pages\Hilos\Analytics\PersonPage;
 use Demo\SolarSystemModel\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\SolarSystemModel\Pages\Hilos\Contacts\ContactsPage;
 use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\SolarSystemModel\Pages\Hilos\DashboardPage;
@@ -48,6 +49,7 @@ use Demo\SolarSystemModel\Pages\Hilos\LicenseDependenciesPage;
 use Demo\SolarSystemModel\Pages\Hilos\LicensePage;
 use Demo\SolarSystemModel\Pages\Hilos\PrivacyHistoryPage;
 use Demo\SolarSystemModel\Pages\Hilos\PrivacyPage;
+use Demo\SolarSystemModel\Pages\Hilos\PublicContactsPage;
 use Demo\SolarSystemModel\Pages\Hilos\ProfileDataPage;
 use Demo\SolarSystemModel\Pages\Hilos\ProfilePage;
 use Demo\SolarSystemModel\Pages\Hilos\ProfileSecurityPage;
@@ -63,6 +65,8 @@ use Demo\SolarSystemModel\Tables\HilosUser\HilosUsersTable;
 use Demo\SolarSystemModel\Tables\SolarSystemModelTableContext;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgent;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgentDaemon;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -99,6 +103,9 @@ use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgentDaemon;
 use Hilos\Moderation\ModerationAgent;
 use Hilos\Moderation\ModerationAgentDaemon;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
@@ -131,6 +138,7 @@ class Hilos extends HilosFacade
     public const array PAGES = [
         MainPage::PAGE => MainPage::class,
         AboutPage::PAGE => AboutPage::class,
+        PublicContactsPage::PAGE => PublicContactsPage::class,
         TermsPage::PAGE => TermsPage::class,
         PrivacyPage::PAGE => PrivacyPage::class,
         TermsHistoryPage::PAGE => TermsHistoryPage::class,
@@ -147,6 +155,7 @@ class Hilos extends HilosFacade
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
         UsersPage::PAGE => UsersPage::class,
         UserPage::PAGE => UserPage::class,
         ProfilePage::PAGE => ProfilePage::class,
@@ -195,6 +204,11 @@ class Hilos extends HilosFacade
         SettingsLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => SettingsLibraryAgent::class,
             AgentRegistryKey::DAEMON => SettingsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         NotificationsLibraryAgent::AGENT_TYPE => [
@@ -286,6 +300,9 @@ class Hilos extends HilosFacade
 
     public const array BROWSER_LISTS = [
         HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::class,
+        HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
     ];
 
     public const array PAGE_LISTS = [
@@ -300,6 +317,13 @@ class Hilos extends HilosFacade
         ],
         ProfileDataPage::PAGE => [
             HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::BINDING,
+        ],
+        PublicContactsPage::PAGE => [
+            HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 
@@ -367,6 +391,7 @@ class Hilos extends HilosFacade
         HilosFeature::PROFILE_PHOTO,
         HilosFeature::MODERATION,
         HilosFeature::ANALYTICS,
+        HilosFeature::CONTACTS,
     ];
 
     protected const array DATABASE_GUARANTEES = [

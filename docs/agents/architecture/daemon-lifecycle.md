@@ -1486,7 +1486,7 @@ node that does take it and has no slot free, or declares other capacities and no
   empty one prints as a list. A reader of this output takes an empty list there for the
   empty map it is. Nothing of it is written to RT or shown in the Daemon section. On the
   ecommerce-shop stand, scenario 18 reads this refusal of the ballast its full slaves cannot
-  take, and scenario 37 recreates the slaves with 16 slots and asks a slave for fleet
+  take, and scenario 37 recreates the slaves with 20 slots and asks a slave for fleet
   members until one is refused for want of a slot on each.
 
 ## Quorum-loss reaction and graceful-leave (HIL-341)

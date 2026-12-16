@@ -45,6 +45,8 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
 
     private const array JOURNALED_TABLES = [
         'category',
+        'hilos_contact',
+        'hilos_contact_block',
         'hilos_identity',
         'hilos_second_factor',
         'hilos_setting',

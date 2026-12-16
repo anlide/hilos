@@ -59,6 +59,12 @@
       "import": "./dist/admin/communications.js",
       "default": "./dist/admin/communications.js"
     },
+    "./admin/contacts": {
+      "development": "./src/admin/contacts/index.ts",
+      "types": "./dist/admin/contacts/index.d.ts",
+      "import": "./dist/admin/contacts.js",
+      "default": "./dist/admin/contacts.js"
+    },
     "./admin/daemon": {
       "development": "./src/admin/daemon/index.ts",
       "types": "./dist/admin/daemon/index.d.ts",

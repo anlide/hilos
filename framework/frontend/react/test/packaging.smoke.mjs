@@ -80,7 +80,7 @@ assert.ok(
   ),
 )
 
-assert.equal(Object.keys(manifest.exports).length, 24)
+assert.equal(Object.keys(manifest.exports).length, 25)
 for (const name of ['@hilos/react', '@hilos/core']) {
   assert.throws(
     () => import.meta.resolve(name),
@@ -115,6 +115,26 @@ const typeSource = `
   void serviceKeysContext
   void overviewProps
   void serviceKeysProps
+  import {
+    HilosContactsPage as PublicContactsPage,
+    type HilosContactsPageProps as PublicContactsProps,
+  } from '@hilos/react/base'
+  import {
+    HilosContactsPage as AdminContactsPage,
+    type HilosContactsPageProps as AdminContactsProps,
+  } from '@hilos/react/admin/contacts'
+  import type { HilosContactsAdminContext } from '@hilos/core/admin/contacts'
+  import type { HilosStaticPageNavigation, ScopeManager } from '@hilos/core/base'
+  const publicContactsScopes: Same<PublicContactsProps['scopes'], ScopeManager> = true
+  const publicContactsNavigation: Same<PublicContactsProps['navigation'], HilosStaticPageNavigation | undefined> = true
+  const publicContactsProps: Same<Parameters<typeof PublicContactsPage>[0], PublicContactsProps> = true
+  const adminContactsContext: Same<AdminContactsProps['context'], HilosContactsAdminContext> = true
+  const adminContactsProps: Same<Parameters<typeof AdminContactsPage>[0], AdminContactsProps> = true
+  void publicContactsScopes
+  void publicContactsNavigation
+  void publicContactsProps
+  void adminContactsContext
+  void adminContactsProps
   import {
     HilosModerationPage,
     HilosModerationKindPage,
@@ -340,6 +360,18 @@ for (const file of [
 ]) {
   assert.ok(integrations.includes(`src/admin/integrations/${file}`))
 }
+// Contacts needs project context, so the default map cannot load it.
+assert.ok(!graph['admin-views.js'].dynamicImports.includes('admin/contacts.js'))
+assert.deepEqual(manifest.exports['./admin/contacts'], {
+  development: './src/admin/contacts/index.ts',
+  types: './dist/admin/contacts/index.d.ts',
+  import: './dist/admin/contacts.js',
+  default: './dist/admin/contacts.js',
+})
+const contacts = modules(closure('admin/contacts.js'))
+for (const file of ['index.ts', 'HilosContactsPage.tsx']) {
+  assert.ok(contacts.includes(`src/admin/contacts/${file}`))
+}
 // The admin Status section is its own entry: the default map never loads it.
 assert.ok(!graph['admin-views.js'].dynamicImports.includes('admin/status.js'))
 assert.deepEqual(manifest.exports['./admin/status'], {
@@ -554,6 +586,14 @@ try {
                 && !(HilosPages.INTEGRATIONS in defaults)
                 && !(HilosPages.INTEGRATIONS_SECRETS in defaults)
             }
+            export async function loadContacts() {
+              const section = await import('@hilos/react/admin/contacts')
+              return Object.keys(section).join(',') === 'HilosContactsPage'
+                && typeof section.HilosContactsPage === 'function'
+                && typeof base.HilosContactsPage === 'function'
+                && section.HilosContactsPage !== base.HilosContactsPage
+                && !(HilosPages.CONTACTS in hilosAdminViews())
+            }
             export async function loadStatus() {
               const section = await import('@hilos/react/admin/status')
               return [
@@ -601,6 +641,7 @@ try {
   assert.equal(consumer.descriptors, true)
   assert.equal(await consumer.loadDashboard(), true)
   assert.equal(await consumer.loadIntegrations(), true)
+  assert.equal(await consumer.loadContacts(), true)
   assert.equal(await consumer.loadStatus(), true)
   assert.equal(await consumer.loadDefaults(), true)
   console.log(

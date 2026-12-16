@@ -14,6 +14,7 @@ use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Auth\Verification\VerificationSweepSettingsCatalog;
 use Hilos\Auth\Impersonation\ImpersonationSettingsCatalog;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -74,6 +75,7 @@ final class SolarSystemModelSettingsCatalog implements CatalogProviderInterface
             FilesSettingsCatalog::getCatalog(),
             UploadsSettingsCatalog::getCatalog(),
             ModerationSettingsCatalog::getCatalog(),
+            ContactsSettingsCatalog::getCatalog(),
             CopyrightSettingsCatalog::entriesFor('Hilos Solar System'),
         );
     }

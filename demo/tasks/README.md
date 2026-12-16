@@ -39,7 +39,8 @@ rewrite steps.
 ## Change Log
 
 The demo declares `CHANGE_LOG` and journals exactly `hilos_user`, `hilos_identity`,
-`hilos_second_factor`, `hilos_setting` and `hilos_moderation_rule`. The journal
+`hilos_second_factor`, `hilos_setting`, `hilos_moderation_rule`,
+`hilos_contact_block` and `hilos_contact`. The journal
 is the primary database name plus `-change-log`, on the same MariaDB server
 with the same host, port, user,
 password and charset. No additional environment keys are needed. The primary

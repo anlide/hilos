@@ -13,6 +13,7 @@ const entry = {
   'admin/billing': './src/admin/billing/index.ts',
   'admin/change-log': './src/admin/changeLog/index.ts',
   'admin/communications': './src/admin/communications/index.ts',
+  'admin/contacts': './src/admin/contacts/index.ts',
   'admin/daemon': './src/admin/daemon/index.ts',
   'admin/dashboard': './src/admin/dashboard/index.ts',
   'admin/i18n': './src/admin/i18n/index.ts',

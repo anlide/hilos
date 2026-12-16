@@ -772,7 +772,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
       [HilosPages.PUBLIC_STATUS, 'Status'],
     ])
     expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
-    expect(hilosUnbuiltPages('react').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('react').has(page)).toBe(false)
     expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
   })
 

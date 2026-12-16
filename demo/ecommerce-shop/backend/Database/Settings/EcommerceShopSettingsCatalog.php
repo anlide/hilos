@@ -9,6 +9,7 @@ use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Auth\AccountDeletion\AccountDeletionSettings;
 use Hilos\Auth\StepUp\StepUpSettings;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
@@ -78,6 +79,7 @@ final class EcommerceShopSettingsCatalog implements CatalogProviderInterface
             FilesSettingsCatalog::getCatalog(),
             UploadsSettingsCatalog::getCatalog(),
             ChangeLogSettingsCatalog::getCatalog(),
+            ContactsSettingsCatalog::getCatalog(),
             CopyrightSettingsCatalog::entriesFor('Hilos Flowers'),
         );
     }

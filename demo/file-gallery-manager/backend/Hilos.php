@@ -53,6 +53,7 @@ use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsChannelFram
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\FileGalleryManager\Pages\Hilos\Contacts\ContactsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\FileGalleryManager\Pages\Hilos\DashboardPage;
@@ -92,6 +93,7 @@ use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Demo\FileGalleryManager\Pages\Hilos\PrivacyPage;
 use Demo\FileGalleryManager\Pages\Hilos\PrivacyHistoryPage;
+use Demo\FileGalleryManager\Pages\Hilos\PublicContactsPage;
 use Demo\FileGalleryManager\Pages\Hilos\ProfileDataPage;
 use Demo\FileGalleryManager\Pages\Hilos\ProfileNotificationsPage;
 use Demo\FileGalleryManager\Pages\Hilos\ProfilePage;
@@ -108,6 +110,8 @@ use Hilos\Auth\Throttle\Agent\AuthThrottleAgent;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgentDaemon;
 use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -182,6 +186,9 @@ use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
 use Hilos\Tables\Logs\HilosLogWorkersTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 
 /**
@@ -189,8 +196,9 @@ use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
  *
  * An empty React carrier of the framework's admin sections: sign-in by password, an empty home,
  * the admin dashboard and the public footer pages, with Settings, Users, Analytics,
- * Communications, Languages and countries, Daemon, Logs and Change Log switched on. The demo has no product of its own;
- * a product's tables, agents and pages would arrive with their own leaves.
+ * Communications, Languages and countries, Daemon, Logs, Change Log and Contacts switched on.
+ * The demo has no product of its own; a product's tables, agents and pages would arrive with
+ * their own leaves.
  *
  * The profile root and its notification channels are a person's own pages, and notifications
  * are delivered by email.
@@ -269,10 +277,12 @@ class Hilos extends HilosFacade
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
         AboutPage::PAGE => AboutPage::class,
+        PublicContactsPage::PAGE => PublicContactsPage::class,
         TermsPage::PAGE => TermsPage::class,
         PrivacyPage::PAGE => PrivacyPage::class,
         TermsHistoryPage::PAGE => TermsHistoryPage::class,
@@ -362,6 +372,11 @@ class Hilos extends HilosFacade
             AgentRegistryKey::DAEMON => I18nLibraryAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
         MailDeliveryChannelAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => MailDeliveryChannelAgent::class,
             AgentRegistryKey::DAEMON => MailDeliveryChannelAgentDaemon::class,
@@ -446,6 +461,9 @@ class Hilos extends HilosFacade
 
     public const array BROWSER_LISTS = [
         HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::class,
+        HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
     ];
 
     public const array BROWSER_DATA = [
@@ -466,6 +484,13 @@ class Hilos extends HilosFacade
         ],
         ProfileDataPage::PAGE => [
             HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::BINDING,
+        ],
+        PublicContactsPage::PAGE => [
+            HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 
@@ -625,6 +650,7 @@ class Hilos extends HilosFacade
         HilosFeature::DAEMON,
         HilosFeature::LOGS,
         HilosFeature::CHANGE_LOG,
+        HilosFeature::CONTACTS,
     ];
 
     protected const array DATABASE_GUARANTEES = [

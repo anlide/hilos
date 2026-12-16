@@ -67,6 +67,11 @@ const pages: Record<string, PageView<ComponentType>> = {
       (m) => m.default,
     ),
   ),
+  // The framework Contacts section, mounted outside hilosAdminViews(): the SDK
+  // subpath loads only with this lazy module.
+  [HilosPages.CONTACTS]: lazyPage(() =>
+    import('./views/Hilos/Contacts/Contacts.js').then((m) => m.default),
+  ),
   // The framework Change Log section: the framework owns the feed, the tables
   // viewport, the history and the receipt reader; the project binds its
   // connection, page scope and action lifecycle (views/Hilos/ChangeLog).
@@ -253,6 +258,10 @@ const pages: Record<string, PageView<ComponentType>> = {
   // The public /status page reads the published files without a page answer.
   [HilosPages.PUBLIC_STATUS]: lazyPage(() =>
     import('./views/Status/Status.js').then((m) => m.default),
+  ),
+  // The public /contacts page with its live list of visible contacts.
+  [HilosPages.PUBLIC_CONTACTS]: lazyPage(() =>
+    import('./views/Contacts/Contacts.js').then((m) => m.default),
   ),
   // The framework Moderation section: its SDK pages own the tables and rule
   // flows; the project binds its connection, page scopes and action lifecycle.

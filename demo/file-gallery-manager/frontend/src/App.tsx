@@ -67,6 +67,11 @@ const pages: Record<string, PageView<ComponentType>> = {
       (m) => m.default,
     ),
   ),
+  // The framework Contacts section, mounted outside hilosAdminViews(): the SDK
+  // subpath loads only with this lazy module.
+  [HilosPages.CONTACTS]: lazyPage(() =>
+    import('./views/Hilos/Contacts/Contacts.js').then((m) => m.default),
+  ),
   // The framework settings admin page, activated configure-only: the framework
   // owns the table and the add/update/delete lifecycle; the project binds only its
   // scope stores + action lifecycle (views/Hilos/Settings) and its catalog on the backend.
@@ -265,6 +270,10 @@ const pages: Record<string, PageView<ComponentType>> = {
     import('./views/ProfileNotifications/ProfileNotifications.js').then(
       (m) => m.default,
     ),
+  ),
+  // The public /contacts page with its live list of visible contacts.
+  [HilosPages.PUBLIC_CONTACTS]: lazyPage(() =>
+    import('./views/Contacts/Contacts.js').then((m) => m.default),
   ),
   [HilosPages.ABOUT]: About,
   [HilosPages.TERMS]: Terms,

@@ -1054,7 +1054,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $base = $project->root . '/' . $indicesForPair[$index] . '_' . $pair;
                 $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
             }
-            $contactsPairs = [0 => [184, 185], 3 => [122, 123]];
+            $contactsPairs = [0 => [184, 185], 1 => [141, 142], 3 => [122, 123], 4 => [140, 141]];
             if (isset($contactsPairs[$index])) {
                 [$blockNumber, $contactNumber] = $contactsPairs[$index];
                 $origins[] = $this->contactsInstallPair($project->root, $blockNumber, 'contact_block', $catalog, $schema);
@@ -1122,7 +1122,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         }
     }
 
-    public function testVueDemosCarryTheContactsInstallPairsWithoutTouchingOtherDemos(): void
+    public function testDemosThatSwitchedContactsOnCarryTheInstallPairsAndTheOthersNone(): void
     {
         $schema = new FrameworkSchemaCatalog();
         $catalog = new FrameworkMigrationCatalog($schema);
@@ -1130,9 +1130,13 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
         $contactsPairs = [
             0 => [184, 185],
+            1 => [141, 142],
             3 => [122, 123],
+            4 => [140, 141],
             7 => [33, 34],
+            9 => [25, 26],
             10 => [25, 26],
+            11 => [24, 25],
             12 => [4, 5],
         ];
         foreach ($projects as $index => $project) {

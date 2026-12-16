@@ -74,6 +74,7 @@ use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelFramePage
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\EcommerceShop\Pages\Hilos\Contacts\ContactsPage;
 use Demo\EcommerceShop\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\EcommerceShop\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
@@ -121,6 +122,7 @@ use Hilos\Tables\Status\HilosStatusWorksTable;
 use Hilos\Tables\Status\HilosStatusHistoryTable;
 use Demo\EcommerceShop\Pages\Hilos\PrivacyPage;
 use Demo\EcommerceShop\Pages\Hilos\PrivacyHistoryPage;
+use Demo\EcommerceShop\Pages\Hilos\PublicContactsPage;
 use Demo\EcommerceShop\Pages\Hilos\ProfileDataPage;
 use Demo\EcommerceShop\Pages\Hilos\ProfileNotificationsPage;
 use Demo\EcommerceShop\Pages\Hilos\ProfilePage;
@@ -159,6 +161,8 @@ use Hilos\Cluster\Probe\ClaimerProbeAgent;
 use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Cluster\Probe\FleetProbeAgent;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -236,6 +240,9 @@ use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
 use Hilos\Status\StatusAgent;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 
 /**
@@ -299,6 +306,7 @@ final class Hilos extends HilosFacade
         HilosFeature::FILES,
         HilosFeature::UPLOADS,
         HilosFeature::IMAGES,
+        HilosFeature::CONTACTS,
     ];
 
     /** A picture of a category or a product - the shop's one kind of upload (HIL-2155). */
@@ -385,6 +393,7 @@ final class Hilos extends HilosFacade
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -405,6 +414,7 @@ final class Hilos extends HilosFacade
         AdminProductStockPage::PAGE => AdminProductStockPage::class,
         AdminVouchersPage::PAGE => AdminVouchersPage::class,
         AboutPage::PAGE => AboutPage::class,
+        PublicContactsPage::PAGE => PublicContactsPage::class,
         TermsPage::PAGE => TermsPage::class,
         PrivacyPage::PAGE => PrivacyPage::class,
         TermsHistoryPage::PAGE => TermsHistoryPage::class,
@@ -530,6 +540,11 @@ final class Hilos extends HilosFacade
         I18nLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => I18nLibraryAgent::class,
             AgentRegistryKey::DAEMON => I18nLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         FilesLibraryAgent::AGENT_TYPE => [
@@ -664,6 +679,9 @@ final class Hilos extends HilosFacade
         MainCategoriesBrowserList::LIST => MainCategoriesBrowserList::class,
         MainProductsBrowserList::LIST => MainProductsBrowserList::class,
         HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::class,
+        HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
         AdminProductCategoriesBrowserList::LIST => AdminProductCategoriesBrowserList::class,
         AdminProductWarehousesBrowserList::LIST => AdminProductWarehousesBrowserList::class,
     ];
@@ -692,6 +710,13 @@ final class Hilos extends HilosFacade
         ],
         ProfileDataPage::PAGE => [
             HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::BINDING,
+        ],
+        PublicContactsPage::PAGE => [
+            HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 

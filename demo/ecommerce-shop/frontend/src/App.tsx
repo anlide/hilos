@@ -85,6 +85,11 @@ const pages: Record<string, PageView<ComponentType>> = {
       (m) => m.default,
     ),
   ),
+  // The framework Contacts section, mounted outside hilosAdminViews(): the SDK
+  // subpath loads only with this lazy module.
+  [HilosPages.CONTACTS]: lazyPage(() =>
+    import('./views/Hilos/Contacts/Contacts.js').then((m) => m.default),
+  ),
   // The shop's own admin pages, in their own dashboard group (views/AdminWarehouses,
   // views/AdminCategories, views/AdminProducts, views/AdminProduct,
   // views/AdminVouchers).
@@ -294,6 +299,10 @@ const pages: Record<string, PageView<ComponentType>> = {
   // The public /status page reads the published files without a page answer.
   [HilosPages.PUBLIC_STATUS]: lazyPage(() =>
     import('./views/Status/Status.js').then((m) => m.default),
+  ),
+  // The public /contacts page with its live list of visible contacts.
+  [HilosPages.PUBLIC_CONTACTS]: lazyPage(() =>
+    import('./views/Contacts/Contacts.js').then((m) => m.default),
   ),
   [HilosPages.COMMUNICATIONS]: lazyPage(() =>
     import('./views/Hilos/Communications/Communications.js').then(

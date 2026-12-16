@@ -13,6 +13,7 @@ use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Auth\Verification\VerificationSweepSettingsCatalog;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Feature\Definition\AnalyticsFeature;
@@ -96,6 +97,7 @@ final class FileGalleryManagerSettingsCatalog implements CatalogProviderInterfac
             VerificationSweepSettingsCatalog::getCatalog(),
             AuthThrottleSettingsCatalog::getCatalog(),
             ChangeLogSettingsCatalog::getCatalog(),
+            ContactsSettingsCatalog::getCatalog(),
             CopyrightSettingsCatalog::entriesFor('File Gallery Manager'),
         );
     }

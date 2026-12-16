@@ -31,6 +31,8 @@ use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsDeliveriesP
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsSecretsPage;
+use Demo\FileGalleryManager\Pages\Hilos\Contacts\ContactsPage;
+use Demo\FileGalleryManager\Pages\Hilos\PublicContactsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Daemon\DaemonAgentsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Daemon\DaemonCronPage;
 use Demo\FileGalleryManager\Pages\Hilos\Daemon\DaemonEnvMismatchPage;
@@ -100,6 +102,46 @@ use Hilos\Users\DTO\UserPushReleaseDoneSignalData;
 use Hilos\Users\DTO\UserPushReleaseSignalData;
 use Hilos\Users\DTO\UserPushSubscribeSignalData;
 use Hilos\Users\DTO\UserSecondFactorTrustRestrictSignalData;
+use Hilos\Constants\CliCommands;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Contacts\ContactsSettingsCatalog;
+use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
+use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
+use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
+use Hilos\Contacts\DTO\ContactsTestContactCreateCommandData;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
+use Hilos\Core\Agent\Config\AgentPlacement;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Agent\TopologyAgentFactory;
+use Hilos\Core\Feature\Definition\ContactsFeature;
+use Hilos\Core\Feature\FeatureRegistry;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Page\PageReach;
+use Hilos\Database\Entity\Item\Contact;
+use Hilos\Database\Entity\Item\ContactBlock;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
+use Hilos\Database\Pages\HilosPageCatalog;
+use Hilos\Pages\Contacts\AbstractHilosContactsPage;
+use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockDeleteActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockMoveActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsBlockUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactDeleteActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactMoveActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactUpdateActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsContactVisibilitySetActionDTO;
+use Hilos\Pages\Contacts\DTO\HilosContactsIntroLineUpdateActionDTO;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
+use Demo\FileGalleryManager\Database\Settings\FileGalleryManagerSettingsCatalog;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 
@@ -140,6 +182,177 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
     {
         self::assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
+    }
+
+    /** Contacts activates its framework library pair, settings fragment, and schema units. */
+    public function testContactsFeatureUsesFrameworkLibraryPairAndSettingsCatalog(): void
+    {
+        self::assertContains(HilosFeature::CONTACTS, Hilos::featuresOf(Hilos::class));
+        self::assertTrue(Hilos::hasFeature(HilosFeature::CONTACTS));
+
+        $definition = (new FeatureRegistry())->definition(HilosFeature::CONTACTS);
+        self::assertInstanceOf(ContactsFeature::class, $definition);
+        self::assertFalse($definition->mountsRuntime());
+        $requirements = $definition->requirements();
+        self::assertSame(
+            [AbstractHilosPublicContactsPage::class, AbstractHilosContactsPage::class],
+            $requirements->requiredPages,
+        );
+        self::assertSame([HilosFeature::SETTINGS], $requirements->requires);
+        self::assertSame([HilosAgentType::HILOS_CONTACTS_LIBRARY], $requirements->requiredAgents);
+        self::assertSame([HilosAgentType::HILOS_SETTINGS_LIBRARY], $requirements->requiredSharedAgents);
+        self::assertSame([ContactsSettingsCatalog::class], $requirements->requiredCatalogFragments);
+        self::assertSame([ContactBlock::_table, Contact::_table], $requirements->requiredDbTables);
+
+        $entry = Hilos::AGENTS[HilosAgentType::HILOS_CONTACTS_LIBRARY];
+        self::assertSame([
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], $entry);
+        self::assertSame(ContactsLibraryAgent::class, AgentRegistry::workerClass($entry));
+        self::assertSame(ContactsLibraryAgentDaemon::class, AgentRegistry::daemonClass($entry));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($entry));
+        self::assertFalse(AgentRegistry::requiresIndex($entry));
+        self::assertNull(AgentRegistry::idleTimeout($entry));
+        self::assertSame(
+            ContactsLibraryAgent::class,
+            TopologyAgentFactory::createWorker(Hilos::class, HilosAgentType::HILOS_CONTACTS_LIBRARY, null)::class,
+        );
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, HilosAgentType::HILOS_CONTACTS_LIBRARY, null);
+        self::assertSame(ContactsLibraryAgentDaemon::class, $daemon::class);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+
+        $commandAgents = Hilos::getCommandAgentRoutes();
+        $commandDtos = Hilos::getCommandDtoRoutes();
+        foreach ([
+            CliCommands::CONTACTS_TEST_BLOCK_CREATE => ContactsTestBlockCreateCommandData::class,
+            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => ContactsTestBlockClearCommandData::class,
+            CliCommands::CONTACTS_TEST_CONTACT_CREATE => ContactsTestContactCreateCommandData::class,
+            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => ContactsTestContactClearCommandData::class,
+        ] as $command => $dto) {
+            self::assertSame(HilosAgentType::HILOS_CONTACTS_LIBRARY, $commandAgents[$command]);
+            self::assertSame($dto, $commandDtos[$command]);
+        }
+
+        $catalog = FileGalleryManagerSettingsCatalog::getCatalog();
+        foreach (ContactsSettingsCatalog::getCatalog() as $key => $settingEntry) {
+            self::assertSame($settingEntry, $catalog[$key]);
+        }
+
+        $contactsUnits = [];
+        foreach ((new FrameworkSchemaCatalog())->selectedUnits(Hilos::class) as $unit) {
+            if ($unit->key === 'contact_block' || $unit->key === 'contact') {
+                $contactsUnits[$unit->key] = [$unit->tables, $unit->dependencies, $unit->connection];
+            }
+        }
+        self::assertSame([
+            'contact_block' => [[ContactBlock::_table], [], 0],
+            'contact' => [[Contact::_table], ['contact_block'], 0],
+        ], $contactsUnits);
+    }
+
+    /** The public contacts page is served by the index agent and binds the live visible-contacts list. */
+    public function testPublicContactsPageUsesIndexOwnerAndBindsLiveList(): void
+    {
+        self::assertSame('hilos_public_contacts', PublicContactsPage::PAGE);
+        self::assertSame(HilosPageConstants::HILOS_PUBLIC_CONTACTS, PublicContactsPage::PAGE);
+        self::assertSame(PublicContactsPage::class, Hilos::PAGES[PublicContactsPage::PAGE]);
+        self::assertSame(AgentType::HILOS_INDEX, PublicContactsPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[PublicContactsPage::PAGE]);
+        self::assertSame(PageAccessLevel::PUBLIC, PublicContactsPage::ACCESS_LEVEL);
+        self::assertSame(PageReach::ROUTE, PublicContactsPage::REACH);
+        self::assertSame([
+            BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_PUBLIC_CONTACTS,
+        ], PublicContactsPage::BROWSER);
+        self::assertSame([HilosPublicContactsBrowserList::class], PublicContactsPage::REQUIRED_LISTS);
+        self::assertSame(
+            HilosPublicContactsBrowserList::class,
+            Hilos::BROWSER_LISTS[HilosPublicContactsBrowserList::LIST],
+        );
+        self::assertSame(
+            [HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING],
+            Hilos::PAGE_LISTS[PublicContactsPage::PAGE],
+        );
+        self::assertSame([], PublicContactsPage::ACTIONS);
+        self::assertSame([], PublicContactsPage::SIGNALS);
+        self::assertArrayNotHasKey(PublicContactsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertArrayNotHasKey(PublicContactsPage::PAGE, HilosPageCatalog::CATALOG);
+        self::assertArrayNotHasKey(PublicContactsPage::PAGE, PageCatalog::pages());
+        $factory = new HilosPageFactory($this->createStub(PageAgentInterface::class), Hilos::class);
+        self::assertInstanceOf(PublicContactsPage::class, $factory->getPage(PublicContactsPage::PAGE));
+    }
+
+    /** The admin contacts page is served by the index agent, binds both live lists, and sits in the catalog. */
+    public function testContactsAdminPageUsesIndexOwnerBindsBothLiveListsAndAppearsInCatalog(): void
+    {
+        self::assertSame('hilos_contacts', ContactsPage::PAGE);
+        self::assertSame(HilosPageConstants::HILOS_CONTACTS, ContactsPage::PAGE);
+        self::assertSame(ContactsPage::class, Hilos::PAGES[ContactsPage::PAGE]);
+        self::assertSame(AgentType::HILOS_INDEX, ContactsPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[ContactsPage::PAGE]);
+        self::assertSame(PageAccessLevel::ADMIN, ContactsPage::ACCESS_LEVEL);
+        self::assertSame(PageReach::ROUTE, ContactsPage::REACH);
+        self::assertSame([
+            BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CONTACTS,
+        ], ContactsPage::BROWSER);
+        self::assertSame([
+            HilosContactBlocksBrowserList::class,
+            HilosAdminContactsBrowserList::class,
+        ], ContactsPage::REQUIRED_LISTS);
+        self::assertSame(
+            HilosContactBlocksBrowserList::class,
+            Hilos::BROWSER_LISTS[HilosContactBlocksBrowserList::LIST],
+        );
+        self::assertSame(
+            HilosAdminContactsBrowserList::class,
+            Hilos::BROWSER_LISTS[HilosAdminContactsBrowserList::LIST],
+        );
+        self::assertSame([
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
+        ], Hilos::PAGE_LISTS[ContactsPage::PAGE]);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_ADD => HilosContactsBlockAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_DELETE => HilosContactsBlockDeleteActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_MOVE => HilosContactsBlockMoveActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_BLOCK_UPDATE => HilosContactsBlockUpdateActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACT_ADD => HilosContactAddActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_DELETE => HilosContactsContactDeleteActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_MOVE => HilosContactsContactMoveActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_UPDATE => HilosContactsContactUpdateActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_CONTACT_VISIBILITY_SET => HilosContactsContactVisibilitySetActionDTO::class,
+            HilosSignalConstants::HILOS_CONTACTS_INTRO_LINE_UPDATE => HilosContactsIntroLineUpdateActionDTO::class,
+        ], ContactsPage::ACTIONS);
+        self::assertSame([], ContactsPage::READING_ACTIONS);
+        self::assertSame([
+            SignalTypeConstants::AGENT_SIGNAL => [
+                HilosSignalConstants::HILOS_CONTACTS_WRITE_DONE => HandoverAnswerSignalData::class,
+            ],
+        ], ContactsPage::SIGNALS);
+        self::assertArrayNotHasKey(ContactsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertSame([
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Contacts',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'The public contacts page: blocks, contacts and their order.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Contacts',
+            PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
+        ], HilosPageCatalog::CATALOG[ContactsPage::PAGE]);
+        self::assertArrayNotHasKey(ContactsPage::PAGE, PageCatalog::pages());
+        $productSection = array_values(array_filter(
+            HilosPageCatalog::DASHBOARD_SECTIONS,
+            static fn (array $section): bool => $section[PageCatalogConstants::SECTION_TITLE] === 'Product',
+        ));
+        self::assertCount(1, $productSection);
+        $productItems = $productSection[0][PageCatalogConstants::SECTION_ITEMS];
+        self::assertContains(ContactsPage::PAGE, $productItems);
+        self::assertSame(
+            array_search(HilosPageConstants::HILOS_INTEGRATIONS, $productItems, true) + 1,
+            array_search(ContactsPage::PAGE, $productItems, true),
+        );
+        $factory = new HilosPageFactory($this->createStub(PageAgentInterface::class), Hilos::class);
+        self::assertInstanceOf(ContactsPage::class, $factory->getPage(ContactsPage::PAGE));
     }
 
     public function testIntegrationsPagesUseTheIndexAndOnlyServiceKeysBindsATable(): void
@@ -295,7 +508,9 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
                 CommunicationsDeliveriesPage::class,
                 IntegrationsPage::class,
                 IntegrationsSecretsPage::class,
+                ContactsPage::class,
                 AboutPage::class,
+                PublicContactsPage::class,
                 TermsPage::class,
                 PrivacyPage::class,
                 TermsHistoryPage::class,
@@ -422,6 +637,11 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
             ProfilePage::PAGE => [HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::BINDING],
             ProfileNotificationsPage::PAGE => [HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::BINDING],
             ProfileDataPage::PAGE => [HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::BINDING],
+            PublicContactsPage::PAGE => [HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING],
+            ContactsPage::PAGE => [
+                HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+                HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
+            ],
         ];
         self::assertSame(self::byPage($lists), self::byPage(Hilos::PAGE_LISTS));
     }

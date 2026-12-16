@@ -156,9 +156,10 @@ and the single `/hilos/contacts` admin section page. Vue supports adding,
 editing, deleting and ordering blocks and contacts, changing contact visibility
 inline, and editing the intro line. The intro-line modal saves through
 `SettingsLibraryAgent`, and the saved value reaches open public Contacts pages
-through live page data. The feature is planned for React
-(not in the code yet — HIL-2501) (not in the code yet — HIL-2502) and
-Angular (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
+through live page data. React ships the public page and a read-only section;
+its buttons and windows are planned (not in the code yet — HIL-2502). The
+feature is planned for Angular (not in the code yet — HIL-2503)
+(not in the code yet — HIL-2504).
 See [contacts.md](contacts.md).
 
 The project must NOT copy the table query, the catalog-merge, the value-source

@@ -299,12 +299,18 @@ ANSWERING_ASK_LINE = "Answering the placement ask of '{}': {}"
 # (framework/backend/Cluster/Peer/PeerLink.php).
 PEER_LINK_DROPPED_LINE = "Peer link dropped"
 
-# The slots scenarios 37/44 give each slave in place of the stand's 64: few enough that the fleet,
+# The slots scenario 44 gives each slave in place of the stand's 64: few enough that the fleet,
 # the demo's own placed agents and a handful more fill them.
 COSTLESS_SLOTS = 16
+# The slots scenario 37 gives each ecommerce-shop slave in place of the stand's 64. Before 37 asks
+# for anything, those slaves already hold the fleet's 10 and every agent the shop places itself:
+# 32 once its Contacts library came, which filled 2 x 16 to the last slot and left the ceiling
+# nothing to prove. 20 leaves 8 free: the next few agents a demo places on the shop still leave
+# room to fill, and the extra members that fill it stay a handful.
+SHOP_COSTLESS_SLOTS = 20
 # The fleet indexes scenario 37 asks for beyond the fleet's own 0..9: enough to fill two empty
-# slaves of COSTLESS_SLOTS and one more.
-EXTRA_FLEET_INDEXES = range(1000, 1033)
+# slaves of SHOP_COSTLESS_SLOTS and one more.
+EXTRA_FLEET_INDEXES = range(1000, 1041)
 # Scenario 44 uses its own range, also outside the supervisor's 0..9 declarations.
 WAITING_FLEET_INDEXES = range(2000, 2033)
 
@@ -5069,7 +5075,7 @@ def scenario_37_costless_agents_consume_slots():
 
     A fleet member declares no cost of its own, so before HIL-447 a node took any number of them.
     Now placement charges every placed agent one of the `slots` its node declares. Both slaves are
-    recreated declaring COSTLESS_SLOTS slots beside their own tag and ram, and once the stand has
+    recreated declaring SHOP_COSTLESS_SLOTS slots beside their own tag and ram, and once the stand has
     settled more fleet members are asked for, one at a time, under indexes far from the fleet's own
     0..9, each through a slave: a node that does not lead forwards the ask, so every answer is a
     verdict sent back over the mesh. What each assertion proves:
@@ -5094,7 +5100,7 @@ def scenario_37_costless_agents_consume_slots():
     refused = None
     try:
         for slave in SLAVES:
-            declared = [CAPABILITY_WORKER, f"{RESOURCE_SLOTS}={COSTLESS_SLOTS}"]
+            declared = [CAPABILITY_WORKER, f"{RESOURCE_SLOTS}={SHOP_COSTLESS_SLOTS}"]
             if slave in SLAVE_RAM:
                 declared.append(f"{RESOURCE_RAM}={SLAVE_RAM[slave]}")
             assignment = f"CLUSTER_NODE_CAPABILITIES={','.join(declared)}"
@@ -5104,9 +5110,9 @@ def scenario_37_costless_agents_consume_slots():
 
             def ready(v, node=slave):
                 return (converged(ALL_NODES)(v)
-                        and f"{RESOURCE_SLOTS}={COSTLESS_SLOTS}" in declared_capabilities(v, node))
+                        and f"{RESOURCE_SLOTS}={SHOP_COSTLESS_SLOTS}" in declared_capabilities(v, node))
 
-            wait_until(ready, CONVERGE_TIMEOUT, f"{slave} back online declaring {COSTLESS_SLOTS} slots")
+            wait_until(ready, CONVERGE_TIMEOUT, f"{slave} back online declaring {SHOP_COSTLESS_SLOTS} slots")
 
         # The demo's own placed agents come back on the policy's sweep rather than all at once, so
         # the placements are read only once they have held still for two of its intervals.
@@ -5122,9 +5128,9 @@ def scenario_37_costless_agents_consume_slots():
                     and time.time() - steady["since"] >= POLICY_PLACEMENT_RETRY_SEC * 2)
 
         views = wait_until(settled, CONVERGE_TIMEOUT, "the fleet started and every live placement still")
-        free = {slave: COSTLESS_SLOTS - live_on(views, slave) for slave in SLAVES}
+        free = {slave: SHOP_COSTLESS_SLOTS - live_on(views, slave) for slave in SLAVES}
         assert all(slots >= 0 for slots in free.values()), \
-            f"a slave holds more placements than its {COSTLESS_SLOTS} slots before anything was asked: {free}"
+            f"a slave holds more placements than its {SHOP_COSTLESS_SLOTS} slots before anything was asked: {free}"
         assert sum(free.values()) > 0, \
             f"the slaves have no free slot to fill before anything was asked ({free}), so the ceiling would prove nothing"
 
@@ -5145,8 +5151,8 @@ def scenario_37_costless_agents_consume_slots():
 
             views = wait_until(answered, CONVERGE_TIMEOUT, f"{agent_id} running, or the leader's refusal of it")
             held = {slave: live_on(views, slave) for slave in SLAVES}
-            assert all(count <= COSTLESS_SLOTS for count in held.values()), \
-                f"a slave holds more live placements than its {COSTLESS_SLOTS} slots after {agent_id}: {held}"
+            assert all(count <= SHOP_COSTLESS_SLOTS for count in held.values()), \
+                f"a slave holds more live placements than its {SHOP_COSTLESS_SLOTS} slots after {agent_id}: {held}"
             if runs(views, agent_id):
                 extras.append(agent_id)
                 continue
@@ -5175,8 +5181,8 @@ def scenario_37_costless_agents_consume_slots():
         assert row.get("reason") == refusal.get("reason") and refusals == expected, \
             f"{refused} waiting record and refusal disagree: {row}, {refusal}"
         held = {slave: live_on(views, slave) for slave in SLAVES}
-        assert all(count == COSTLESS_SLOTS for count in held.values()), \
-            f"{refused} was refused for want of a slot while the slaves hold {held} of {COSTLESS_SLOTS}"
+        assert all(count == SHOP_COSTLESS_SLOTS for count in held.values()), \
+            f"{refused} was refused for want of a slot while the slaves hold {held} of {SHOP_COSTLESS_SLOTS}"
         stopped = [agent_id for agent_id in extras if not runs(views, agent_id)]
         assert not stopped, f"extra fleet members stopped running once the slots ran out: {stopped}"
 
@@ -5193,13 +5199,13 @@ def scenario_37_costless_agents_consume_slots():
 
         def restored(v):
             return (fleet_started(v)
-                    and not any(f"{RESOURCE_SLOTS}={COSTLESS_SLOTS}" in declared_capabilities(v, slave)
+                    and not any(f"{RESOURCE_SLOTS}={SHOP_COSTLESS_SLOTS}" in declared_capabilities(v, slave)
                                 for slave in SLAVES))
 
         wait_until(restored, CONVERGE_TIMEOUT, "the stand back on its own room with only its own fleet")
 
     return (f"{asker} asked for {len(extras)} more fleet member(s) and all ran ({held} live of "
-            f"{COSTLESS_SLOTS} slots); {refused} was refused for want of a slot on {', '.join(SLAVES)}, "
+            f"{SHOP_COSTLESS_SLOTS} slots); {refused} was refused for want of a slot on {', '.join(SLAVES)}, "
             "with one Unplaced/null record")
 
 

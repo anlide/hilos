@@ -28,6 +28,7 @@ it('describes all defaults lazily and keeps contextual pages project-owned', () 
     HilosPages.MODERATION,
     HilosPages.MODERATION_KIND,
     HilosPages.MODERATION_KIND_RULES,
+    HilosPages.CONTACTS,
   ]) {
     expect(views).not.toHaveProperty(key)
   }

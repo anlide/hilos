@@ -5,6 +5,14 @@
 MODAL-ERROR-ROOM framework/frontend/angular/src/public/HilosSupportModal.ts 1 # HIL-2257
 MODAL-ERROR-ROOM framework/frontend/react/src/public/HilosSupportModal.tsx 1 # HIL-2257
 MODAL-ERROR-ROOM framework/frontend/vue/src/public/HilosSupportModal.vue 1 # HIL-2257
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactDelete.vue 8 # HIL-2502
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactModal.vue 15 # HIL-2502
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactRow.vue 3 # HIL-2502
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactsBlockAdd.vue 6 # HIL-2502
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactsBlockDelete.vue 6 # HIL-2502
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactsBlockEdit.vue 7 # HIL-2502
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactsIntroLineEdit.vue 6 # HIL-2502
+SHELL-PARITY framework/frontend/vue/src/admin/contacts/HilosContactsPage.vue 5 # HIL-2502
 SHELL-PARITY framework/frontend/vue/src/admin/security/HilosSecurityOauthProviderPage.vue 3 # HIL-1669
 SHELL-PARITY framework/frontend/vue/src/admin/security/HilosSecurityPage.vue 6 # HIL-1669
 SHELL-PARITY framework/frontend/vue/src/public/HilosContactsPage.vue 5 # HIL-2503
