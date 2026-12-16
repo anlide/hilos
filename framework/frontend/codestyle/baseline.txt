@@ -36,8 +36,6 @@ STYLE-INLINE framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue 1 # HIL-
 # HIL-2572 page and group subscription
 # HIL-2575 table frames the server sends
 # HIL-2576 file upload
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_credit.json 1 # HIL-2576
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_state.json 1 # HIL-2576
 # HIL-2577 sign-in and registration
 # HIL-2578 OAuth and passkey
 # HIL-2579 second factor and step-up

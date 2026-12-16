@@ -12,6 +12,7 @@ use Hilos\Core\Exception\UnsupportedOperationException;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Files\Upload\UploadFrame;
 use Hilos\Files\Upload\UploadMemoryInput;
 use Hilos\Files\Upload\UploadMemoryPool;
 use Hilos\Files\Upload\UploadMemoryPoolSink;
@@ -24,6 +25,8 @@ use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\Socket\WebSocket\Exception\InvalidFrameException;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -86,6 +89,22 @@ final class WebSocketClientBinaryFrameTest extends TestCase
 
         $this->assertNextBinaryPayload($probe, $payload);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testReceivesTheSampleUploadChunk(): void
+    {
+        WireContract::read('frame/frame_binary.json')->prove([
+            'file-chunk' => function (WireContractCase $case): void {
+                $probe = $this->handshakenProbe();
+                $probe->feed($this->binaryFrame($case->bytes(), true));
+
+                $frame = UploadFrame::parse($this->nextBinarySignal($probe)->payload);
+                $this->assertNotNull($frame);
+                $this->assertSame('u1', $frame->clientUploadId);
+                $this->assertSame("\x00\xff", $frame->bytes);
+                $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
     }
 
     /**
@@ -761,6 +780,15 @@ final class WebSocketClientBinaryFrameTest extends TestCase
      */
     private function assertNextBinaryPayload(WebSocketClientTestProbe $probe, string $payload): void
     {
+        $this->assertSame($payload, $this->nextBinarySignal($probe)->payload);
+    }
+
+    /**
+     * @param WebSocketClientTestProbe $probe Connection that must have queued the frame
+     * @return WebSocketFrameBinarySignalDTO Received application payload and its connection identity
+     */
+    private function nextBinarySignal(WebSocketClientTestProbe $probe): WebSocketFrameBinarySignalDTO
+    {
         $signal = Hilos::$sr->getNextQueuedSignal();
         $this->assertNotNull($signal);
         $this->assertSame(SignalSource::WEBSOCKET, $signal->signalSource->getSource());
@@ -768,7 +796,8 @@ final class WebSocketClientBinaryFrameTest extends TestCase
         $this->assertSame(SignalTypeConstants::FRAME_BINARY, $signal->signalName->getName());
         $this->assertInstanceOf(WebSocketFrameBinarySignalDTO::class, $signal->data);
         $this->assertSame($probe->acceptKey, $signal->data->acceptKey);
-        $this->assertSame($payload, $signal->data->payload);
+
+        return $signal->data;
     }
 }
 

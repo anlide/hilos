@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { ActionLifecycle } from '../../src/connection/actionLifecycle.js'
 import {
@@ -19,6 +19,7 @@ import { bindTableViewport } from '../../src/subscription/bindTableViewport.js'
 import { TableViewportController } from '../../src/table/TableViewportController.js'
 import { type TablePresentationChange } from '../../src/table/tableViewportGeometry.js'
 import { INTEGRATIONS_SERVICE_KEYS_TABLE } from '../../src/table/tableWindowApplication.js'
+import { signUploadChunk } from '../../src/uploads/uploadProtocol.js'
 import {
   readWireContract,
   type WireContractCase,
@@ -1734,6 +1735,26 @@ describe('binary send', () => {
     const chunk = new Uint8Array([1, 2, 3]).buffer
     expect(connection.sendBinary(chunk)).toBe(true)
     expect(socket.sent).toEqual([chunk])
+  })
+
+  it('sends the sample upload chunk as binary', async () => {
+    await readWireContract('frame/frame_binary.json').prove({
+      'file-chunk': (sample) => {
+        const { connection } = createConnection()
+        connection.connect()
+        const socket = MockWebSocket.last
+        socket.open()
+
+        const fileBytes = new Uint8Array([0, 255])
+        expect(
+          connection.sendBinary(signUploadChunk('u1', fileBytes.buffer)),
+        ).toBe(true)
+        expect(socket.sent).toHaveLength(1)
+        const [sent] = socket.sent
+        assert(sent instanceof ArrayBuffer)
+        sample.expectSent(new Uint8Array(sent))
+      },
+    })
   })
 
   it('sends nothing unless connected', () => {

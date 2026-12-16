@@ -31,6 +31,8 @@ final class WireNames
 
     public const string PONG = self::PONG_TYPE;
 
+    public const string FRAME_BINARY = 'frame_binary';
+
     public const string BEAT = 'beat';
 
     public const string KNOCK = 'knock';

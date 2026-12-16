@@ -26,7 +26,7 @@ server half; what the browser half shares with them, and where it differs,
 stands there.
 
 The server half reads every contract the server declares off the cross-file
-index, in three kinds declared in four places:
+index in three kinds:
 
 - **action** — a key of a page's own `ACTIONS` or an agent's own
   `AGENT_ACTIONS`;
@@ -39,7 +39,10 @@ index, in three kinds declared in four places:
   constant in `WebSocketClient::handleFrame`, either operand first —
   `$frame->payload === WebSocketConstants::KEEPALIVE_TEXT_PING` declares
   `frame/ping.json`. The line it is reported at is the comparison's. A
-  `handleFrame` that compares no payload declares no text frame.
+  `handleFrame` that compares no payload declares no text frame;
+- **binary frame** — the `case self::OPCODE_BINARY` in
+  `WebSocketClient::handleFrame` calls `onFrameBinary`. The constant in the
+  `SignalType` it queues gives the address, `frame/frame_binary.json`.
 
 The sample of a text frame holds a text case instead of a frame:
 `{"from": "browser", "text": "ping"}` — exactly one of `frame` and `text`, the
@@ -50,6 +53,12 @@ equality of two strings. The two readers,
 `framework/tests/Fixtures/WireContract.php` and
 `framework/frontend/core/test/wireContract/wireContract.ts`, keep that format and
 its refusals in one list.
+
+A binary case holds `from` and `hex`, for example
+`{"from": "browser", "hex": "02753100ff"}`. The hex encodes the application
+payload after WebSocket framing is removed. The browser proof compares the
+bytes it sends with the sample. The server proof feeds the sample into the
+binary reader and checks what it receives against independently chosen values.
 
 A page whose own `BROWSER` carries no signal key answers its subscription with
 `page_response` all the same — every accepted subscription is answered — but the
@@ -85,8 +94,8 @@ whatever their case needs.
 
 An uncovered contract is one report line at its address, line 1; the
 declaration is named in the message — the class line for an action or a page,
-since the index carries no line of a constant, and the `case` label line for a
-frame:
+since the index carries no line of a constant. For a frame the declaration is
+at the `case` label, the text comparison or the queued binary `SignalType`:
 
 ```text
 WIRE-CONTRACT framework/tests/wire-contracts/action/backup_create.json:1 — action 'backup_create' declared by AbstractHilosBackupPage::ACTIONS at framework/backend/Pages/Backup/AbstractHilosBackupPage.php:78 is not covered: no sample file; no PHP test names 'action/backup_create.json'; no browser test names 'action/backup_create.json' (see docs/agents/testing/wire-contracts.md)
@@ -146,6 +155,10 @@ holds — the page or agent base, the frame reader or its `handleFrame`, the sig
 key — or an `onFrame` without a `case` label; an anchor that is gone has no
 place, so its line stands on the rule file, line 1. It is never passed in silence
 and never recorded in the baseline: fix the declaration.
+
+A missing binary dispatch or handler, or a queued signal whose type cannot be
+read as a class constant resolving to a non-empty string, earns a line at the
+unreadable declaration.
 
 A text frame is read only where the whole payload — `$<variable>->payload` or
 `$<variable>?->payload`, as in `$frame->payload` — stands as one operand of

@@ -7,6 +7,7 @@ import {
   type ActionResult,
 } from '../../src/connection/actionLifecycle.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
+import { type ProjectSignalSchemas } from '../../src/protocol/parseSignal.js'
 import {
   bindSessionScope,
   SESSION_SIGNAL_SCHEMAS,
@@ -39,17 +40,19 @@ type Reply =
  *
  * @param send The feature's normal dispatch, in a fresh session for each case.
  * @param reply The result expected when the case is a server answer.
+ * @param projectSchemas Additional signal schemas needed to prepare the feature.
  */
 export function sessionActionProof(
   send: SessionActionSender,
   reply?: Reply,
+  projectSchemas?: ProjectSignalSchemas,
 ): WireContractProof {
   return async (wireCase) => {
     const socket = new Socket()
     const connection = new HilosConnection({
       url: 'ws://test/ws',
       webSocketFactory: () => socket,
-      projectSchemas: SESSION_SIGNAL_SCHEMAS,
+      projectSchemas: { ...SESSION_SIGNAL_SCHEMAS, ...projectSchemas },
     })
     const scopes = new ScopeManager()
     bindSessionScope(connection, scopes)

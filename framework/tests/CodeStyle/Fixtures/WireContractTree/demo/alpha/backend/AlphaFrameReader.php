@@ -24,4 +24,13 @@ final class AlphaFrameReader extends FrameReader
     protected function onUnknownFrame(string $type): void
     {
     }
+
+    /**
+     * Drops binary frames received by the project reader.
+     *
+     * @param string $payload Bytes carried by a browser frame
+     */
+    protected function onFrameBinary(string $payload): void
+    {
+    }
 }

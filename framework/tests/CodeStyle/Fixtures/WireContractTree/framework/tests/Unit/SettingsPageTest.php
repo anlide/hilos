@@ -20,6 +20,7 @@ final class SettingsPageTest
             'action/php_only.json',
             'frame/pong.json',
             'frame/beat.json',
+            'frame/frame_binary.json',
             'page/users.json',
             'page/alpha_board.json',
         ];

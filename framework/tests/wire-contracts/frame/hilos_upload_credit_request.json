@@ -1,0 +1,12 @@
+{
+  "cases": {
+    "declared-file": {
+      "from": "browser",
+      "frame": {
+        "type": "hilos_upload_credit_request",
+        "clientUploadId": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+        "bytes": 10
+      }
+    }
+  }
+}

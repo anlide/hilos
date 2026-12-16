@@ -9,7 +9,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { readWireContract, type WireContractCase } from './wireContract.js'
+import {
+  readWireContract,
+  type WireContractCase,
+  type WireJsonObject,
+} from './wireContract.js'
 
 /** A sample that passes the reader; the refusal cases depart from it in one place each. */
 const HOLD =
@@ -18,6 +22,9 @@ const HOLD =
 
 /** A text case that passes the reader: the keepalive text the browser sends. */
 const BEAT = '{"cases": {"keepalive": {"from": "browser", "text": "ping"}}}'
+
+/** A binary case holding an upload ID and two content bytes. */
+const CHUNK = { from: 'browser', hex: '02753100ff' }
 
 /** A server case whose moment and token the sender mints anew on every run. */
 const MADE =
@@ -52,6 +59,9 @@ const beat = (contractCase: string): string =>
 const pingFile = 'frame/ping.json'
 const notText = 'text is not a non-empty string'
 const json = 'text is JSON — write it as frame'
+const binaryFile = 'frame/frame_binary.json'
+const chunkSample = (contractCase: WireJsonObject): string =>
+  JSON.stringify({ cases: { 'file-chunk': contractCase } })
 
 let home: string
 
@@ -108,6 +118,53 @@ function refusal(act: () => unknown): string {
 }
 
 describe('readWireContract', () => {
+  const badHex =
+    'hex is not a non-empty string of lowercase hexadecimal byte pairs'
+  const twoForms = 'the case has hex together with frame or text'
+  const address = 'hex is only allowed in frame/frame_binary.json'
+  const any = 'any on a binary case: bytes have no pointers'
+
+  it.each([
+    ['hex as a number', binaryFile, { hex: 275100 }, badHex],
+    ['empty hex', binaryFile, { hex: '' }, badHex],
+    ['unpaired hex digit', binaryFile, { hex: '02753100f' }, badHex],
+    ['uppercase hex', binaryFile, { hex: '02753100FF' }, badHex],
+    ['separated hex bytes', binaryFile, { hex: '02  75' }, badHex],
+    [
+      'hex with a trailing line break',
+      binaryFile,
+      { hex: '02753100ff\r\n' },
+      badHex,
+    ],
+    ['prefixed hex', binaryFile, { hex: '0x02753100ff' }, badHex],
+    [
+      'hex with frame',
+      binaryFile,
+      { frame: { type: 'frame_binary' } },
+      twoForms,
+    ],
+    ['hex with text', binaryFile, { text: null }, twoForms],
+    ['hex under another frame name', 'frame/file_chunk.json', {}, address],
+    ['hex under another kind', 'action/frame_binary.json', {}, address],
+    [
+      'hex from server',
+      binaryFile,
+      { from: 'server' },
+      'hex is only allowed from browser',
+    ],
+    ['any on a binary case', binaryFile, { any: {} }, any],
+    ['null any on a binary case', binaryFile, { any: null }, any],
+  ] satisfies [string, string, WireJsonObject, string][])(
+    'refuses a binary sample with %s, naming file and case',
+    (_label, path, fields, reason) => {
+      sample(path, chunkSample({ ...CHUNK, ...fields }))
+
+      expect(refusal(() => readWireContract(path, homeUrl()))).toContain(
+        `${join(home, path)}, case "file-chunk": ${reason}`,
+      )
+    },
+  )
+
   it.each([
     ['file is not JSON', focusFile, '{"cases": ', null, 'the file is not JSON'],
     [
@@ -168,7 +225,7 @@ describe('readWireContract', () => {
       'the case is not an object',
     ],
     [
-      'case key other than from, frame, text, any',
+      'unknown case key',
       focusFile,
       HOLD.replace('"from"', '"note": "why", "from"'),
       'hold',
@@ -582,6 +639,52 @@ describe('WireContractCase', () => {
       'case "keepalive": a text case has no frame',
     )
   })
+
+  it('feeds a copy of the binary payload and accepts the same bytes', async () => {
+    sample(binaryFile, chunkSample(CHUNK))
+    const contractCase = await onlyCase(binaryFile, 'file-chunk')
+    const expected = new Uint8Array([0x02, 0x75, 0x31, 0x00, 0xff])
+
+    expect(contractCase.from).toBe('browser')
+    const received = contractCase.bytes
+    expect(received).toStrictEqual(expected)
+    received[0] = 0xff
+    contractCase.expectSent(expected)
+    expect(refusal(() => contractCase.frame)).toContain(
+      'case "file-chunk": a binary case has no frame',
+    )
+    expect(refusal(() => contractCase.text)).toContain(
+      'case "file-chunk": a binary case has no text',
+    )
+  })
+
+  it.each([
+    [
+      'different bytes',
+      [0x02, 0x75, 0x31, 0x01, 0xfe],
+      'offset 3: expected 00, sent 01',
+    ],
+    [
+      'a missing last byte',
+      [0x02, 0x75, 0x31, 0x00],
+      'offset 4: expected length 5, sent length 4',
+    ],
+    [
+      'an extra last byte',
+      [0x02, 0x75, 0x31, 0x00, 0xff, 0x00],
+      'offset 5: expected length 5, sent length 6',
+    ],
+  ] satisfies [string, number[], string][])(
+    'compares sent bytes through the first difference: %s',
+    async (_label, sent, difference) => {
+      sample(binaryFile, chunkSample(CHUNK))
+      const contractCase = await onlyCase(binaryFile, 'file-chunk')
+
+      expect(
+        refusal(() => contractCase.expectSent(new Uint8Array(sent))),
+      ).toContain(`case "file-chunk": the sent bytes differ at ${difference}`)
+    },
+  )
 
   it.each([
     ['the same text', 'ping', null],

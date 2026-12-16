@@ -3,4 +3,5 @@ export const samples: readonly string[] = [
   'action/unsampled.json',
   'frame/pong.json',
   'frame/beat.json',
+  'frame/frame_binary.json',
 ]

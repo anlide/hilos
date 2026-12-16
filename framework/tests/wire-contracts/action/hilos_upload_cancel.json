@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_upload_cancel",
+        "data": {
+          "clientUploadId": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"
+        },
+        "requestId": "2"
+      }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_upload_cancel",
+          "requestId": "2"
+        },
+        "outcome": "success",
+        "requestId": "2"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_upload_cancel",
+          "reason": "View mode: you can look around, but not change anything.",
+          "requestId": "2",
+          "errorCode": "view_mode"
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    }
+  }
+}

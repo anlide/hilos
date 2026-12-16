@@ -1,0 +1,14 @@
+{
+  "cases": {
+    "extended-window": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_upload_credit",
+        "data": {
+          "clientUploadId": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+          "sendUpToBytes": 5
+        }
+      }
+    }
+  }
+}

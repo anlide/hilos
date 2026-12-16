@@ -21,7 +21,11 @@ use Hilos\Files\Upload\DTO\UploadCreditRequestSignalData;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Action\ActionMessages;
@@ -93,6 +97,8 @@ final class UploadsAgentIntegrationTest extends TestCase
     private const string ADMIN = UploadsAgentIntegrationTestKeys::ADMIN;
 
     private const int ADMIN_USER = UploadsAgentIntegrationTestKeys::ADMIN_USER;
+
+    private const string WIRE_UPLOAD_ID = '2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a';
 
     /** A 1x1 PNG: the smallest content libmagic names image/png. */
     private const string PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -319,6 +325,92 @@ final class UploadsAgentIntegrationTest extends TestCase
         } finally {
             $network->close();
         }
+    }
+
+    public function testUploadInitWireContract(): void
+    {
+        $router = $this->uploadActionRouter();
+        $init = new UploadInitActionDTO(UploadsTestHilos::OPEN, self::WIRE_UPLOAD_ID, 'a.txt', 'text/plain', 10);
+        $request = new WebSocketActionSignalDTO(self::GUEST, $init->getAction(), $init->toArray(), '1');
+
+        WireContract::read('action/hilos_upload_init.json')->prove([
+            'request' => function (WireContractCase $case) use ($router, $request): void {
+                $this->dispatchUploadAction($router, $this->receiveUploadAction($case, $request), SignalConstants::ACTION_SUCCESS);
+                $upload = $this->upload(self::GUEST, self::WIRE_UPLOAD_ID);
+                self::assertSame(UploadPhase::READY, $upload->phase);
+                self::assertSame('a.txt', $upload->filename);
+            },
+            'reply' => function (WireContractCase $case) use ($router, $init): void {
+                $request = new WebSocketActionSignalDTO(self::SIGNED_IN, $init->getAction(), $init->toArray(), '1');
+                $case->assertSent($this->dispatchUploadAction($router, $request, SignalConstants::ACTION_SUCCESS));
+                self::assertSame(UploadPhase::READY, $this->upload(self::SIGNED_IN, self::WIRE_UPLOAD_ID)->phase);
+            },
+            'refused' => function (WireContractCase $case) use ($router): void {
+                $init = new UploadInitActionDTO('nope', self::WIRE_UPLOAD_ID, 'a.txt', 'text/plain', 10);
+                $request = new WebSocketActionSignalDTO(self::ADMIN, $init->getAction(), $init->toArray(), '1');
+                $case->assertSent($this->dispatchUploadAction($router, $request, SignalConstants::ACTION_ERROR));
+                self::assertNull(Hilos::$rt->hilosUploads->find(self::ADMIN, self::WIRE_UPLOAD_ID));
+            },
+        ]);
+    }
+
+    public function testUploadCancelWireContract(): void
+    {
+        $router = $this->uploadActionRouter();
+        $cancel = new UploadCancelActionDTO(self::WIRE_UPLOAD_ID);
+        $request = new WebSocketActionSignalDTO(self::GUEST, $cancel->getAction(), $cancel->toArray(), '2');
+
+        WireContract::read('action/hilos_upload_cancel.json')->prove([
+            'request' => function (WireContractCase $case) use ($router, $request): void {
+                $this->declare(self::GUEST, self::WIRE_UPLOAD_ID, size: 10);
+                $this->frames();
+                $this->dispatchUploadAction($router, $this->receiveUploadAction($case, $request), SignalConstants::ACTION_SUCCESS);
+                self::assertNull(Hilos::$rt->hilosUploads->find(self::GUEST, self::WIRE_UPLOAD_ID));
+            },
+            'reply' => function (WireContractCase $case) use ($router, $request): void {
+                $this->declare(self::GUEST, self::WIRE_UPLOAD_ID, size: 10);
+                $path = $this->path($this->upload(self::GUEST, self::WIRE_UPLOAD_ID));
+                $this->frames();
+                $case->assertSent($this->dispatchUploadAction($router, $request, SignalConstants::ACTION_SUCCESS));
+                self::assertFileDoesNotExist($path);
+            },
+            'refused' => function (WireContractCase $case) use ($router, $cancel): void {
+                $this->switchMode(false);
+                $this->declare(self::ADMIN, self::WIRE_UPLOAD_ID, target: UploadsTestHilos::ADMIN);
+                $this->browser->adminRights = false;
+                $this->switchMode(true);
+                $this->frames();
+
+                $request = new WebSocketActionSignalDTO(self::ADMIN, $cancel->getAction(), $cancel->toArray(), '2');
+                $case->assertSent($this->dispatchUploadAction($router, $request, SignalConstants::ACTION_ERROR));
+                self::assertSame(UploadPhase::READY, $this->upload(self::ADMIN, self::WIRE_UPLOAD_ID)->phase);
+            },
+        ]);
+    }
+
+    /** The agent frames a partial upload and the removal of its declaration. */
+    public function testUploadStateWireContract(): void
+    {
+        WireContract::read('frame/hilos_upload_state.json')->prove([
+            'uploading' => function (WireContractCase $case): void {
+                $this->declare(self::GUEST, self::WIRE_UPLOAD_ID, size: 10);
+                $this->frames();
+
+                $this->chunk(self::GUEST, self::WIRE_UPLOAD_ID, 'abc');
+                $this->assertUploadStateFrame($case, self::GUEST);
+            },
+            'gone' => function (WireContractCase $case): void {
+                $this->declare(self::SIGNED_IN, self::WIRE_UPLOAD_ID, size: 10);
+                $this->frames();
+
+                $this->agent->onAgentAction(
+                    self::SIGNED_IN,
+                    HilosSignalConstants::HILOS_UPLOAD_CANCEL,
+                    new UploadCancelActionDTO(self::WIRE_UPLOAD_ID),
+                );
+                $this->assertUploadStateFrame($case, self::SIGNED_IN);
+            },
+        ]);
     }
 
     public function testADeclarationOpensAReadyUploadWithAnEmptyFile(): void
@@ -755,6 +847,78 @@ final class UploadsAgentIntegrationTest extends TestCase
         $this->assertFileDoesNotExist($guestPath);
         $this->assertFileDoesNotExist($signedInPath);
         $this->assertSame([[self::SIGNED_IN, 'u2', null, null]], $this->frames());
+    }
+
+    /** @return PageSignalRouter Dispatcher with the upload agent's declared action routes */
+    private function uploadActionRouter(): PageSignalRouter
+    {
+        Hilos::$sr = new class extends SignalRouter {
+            /** @return class-string<Hilos> Project declaring the test upload targets and agent */
+            protected function hilosClass(): string
+            {
+                return UploadsTestHilos::class;
+            }
+        };
+
+        return new PageSignalRouter(new HilosPageFactory($this->agent, UploadsTestHilos::class), new ActionRouteConfig());
+    }
+
+    /**
+     * @param WireContractCase $case Browser's sample request
+     * @param WebSocketActionSignalDTO $expected Request constructed from the scenario's own values
+     * @return WebSocketActionSignalDTO Request queued by the socket reader
+     */
+    private function receiveUploadAction(WireContractCase $case, WebSocketActionSignalDTO $expected): WebSocketActionSignalDTO
+    {
+        $socket = WebSocketClientTestProbe::createSocketless();
+        $socket->acceptKey = $expected->acceptKey;
+        $socket->acceptedActions = array_keys(UploadsAgent::AGENT_ACTIONS);
+        $socket->acceptJson($case->json());
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+        self::assertSame($expected->toArray(), $signal->data->toArray());
+
+        return $signal->data;
+    }
+
+    /**
+     * @param PageSignalRouter $router Dispatcher on the upload agent worker
+     * @param WebSocketActionSignalDTO $request Action to dispatch
+     * @param string $answerName Expected success or error signal
+     * @return string Answer as encoded for the browser
+     */
+    private function dispatchUploadAction(PageSignalRouter $router, WebSocketActionSignalDTO $request, string $answerName): string
+    {
+        $router->dispatchAction($request, SignalSource::WEBSOCKET);
+        $answer = Hilos::$sr->getNextQueuedSignal();
+        if ($answer?->signalName->getName() === HilosSignalConstants::HILOS_UPLOAD_STATE) {
+            $answer = Hilos::$sr->getNextQueuedSignal();
+        }
+        self::assertNotNull($answer);
+        self::assertSame($answerName, $answer->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $answer->data);
+        self::assertSame($request->acceptKey, $answer->data->targetAcceptKey);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return WireContractServer::frame($answer);
+    }
+
+    /**
+     * @param WireContractCase $case Sample of the expected outgoing state
+     * @param string $acceptKey Connection owning the upload
+     */
+    private function assertUploadStateFrame(WireContractCase $case, string $acceptKey): void
+    {
+        do {
+            $signal = Hilos::$sr->getNextQueuedSignal();
+        } while ($signal !== null && $signal->signalName->getName() !== HilosSignalConstants::HILOS_UPLOAD_STATE);
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
+        $case->assertSent(WireContractServer::frame($signal));
     }
 
     /**

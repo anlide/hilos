@@ -20,6 +20,7 @@ use stdClass;
  *
  * A text case holds a frame that is text and not JSON: {@see text()} is that text, its check is the
  * exact equality of two strings, and it has no frame to read — {@see $frame} and {@see json()} refuse.
+ * A binary case exposes the raw payload through {@see bytes()} and compares it one byte at a time.
  */
 final class WireContractCase
 {
@@ -35,8 +36,9 @@ final class WireContractCase
      * @param string $file Sample file the case was read from
      * @param string $name Case name
      * @param WireContractSide $from Sending side
-     * @param stdClass|string $sample Frame as decoded from the sample, objects kept apart from arrays; the text of a text case
+     * @param stdClass|string $sample Decoded JSON frame, literal text or raw bytes
      * @param array<string, string> $any `any` kind by JSON Pointer inside the frame
+     * @param bool $binary Whether the sample string carries bytes
      */
     public function __construct(
         private readonly string $file,
@@ -44,14 +46,18 @@ final class WireContractCase
         public readonly WireContractSide $from,
         private readonly stdClass|string $sample,
         private readonly array $any,
+        private readonly bool $binary = false,
     ) {
     }
 
     /**
-     * @return string Frame text of the case, to feed the receiving side's own entry; a text case has none and refuses
+     * @return string Frame JSON to feed the receiving side; text and binary cases refuse
      */
     public function json(): string
     {
+        if ($this->binary) {
+            $this->refuse('a binary case has no frame');
+        }
         if (is_string($this->sample)) {
             $this->refuse('a text case has no frame');
         }
@@ -60,22 +66,42 @@ final class WireContractCase
     }
 
     /**
-     * @return string The case as it crosses the wire, to feed the receiving side's own entry: the text of a text case,
-     *     the frame text of any other
+     * @return string Literal text or frame JSON to feed the receiving side; binary cases refuse
      */
     public function text(): string
     {
+        if ($this->binary) {
+            $this->refuse('a binary case has no text');
+        }
+
         return is_string($this->sample) ? $this->sample : $this->json();
     }
 
     /**
-     * Fail unless the sent text is exactly the frame of the case, `any` pointers checked for key and type; a text case
-     * wants the very same string.
+     * @return string Raw payload to feed the receiving side; JSON and text cases refuse
+     */
+    public function bytes(): string
+    {
+        if (!$this->binary || !is_string($this->sample)) {
+            $this->refuse('only a binary case has bytes');
+        }
+
+        return $this->sample;
+    }
+
+    /**
+     * Compare the whole frame. JSON checks `any` pointers for key and type, text checks exact
+     * string equality, and binary checks bytes and length.
      *
-     * @param string $text Frame text as the sending side's real code handed it to the socket
+     * @param string $text Frame text or raw payload as the sending side handed it to the socket
      */
     public function assertSent(string $text): void
     {
+        if ($this->binary) {
+            $this->assertSentBytes($text);
+
+            return;
+        }
         if (is_string($this->sample)) {
             Assert::assertSame($this->sample, $text, $this->place() . ': the sent text differs from the sample: expected '
                 . self::show($this->sample) . ', sent ' . self::show($text));
@@ -89,6 +115,29 @@ final class WireContractCase
         }
         $differences = $this->differences($this->sample, $sent, '');
         Assert::assertSame([], $differences, $this->place() . ": the sent frame differs from the sample\n" . implode("\n", $differences));
+    }
+
+    /**
+     * @param string $sent Raw payload the sending side produced
+     */
+    private function assertSentBytes(string $sent): void
+    {
+        $expected = $this->bytes();
+        $expectedLength = strlen($expected);
+        $sentLength = strlen($sent);
+        $commonLength = min($expectedLength, $sentLength);
+        for ($offset = 0; $offset < $commonLength; $offset++) {
+            if ($expected[$offset] !== $sent[$offset]) {
+                $this->refuse("the sent bytes differ at offset {$offset}: expected "
+                    . bin2hex($expected[$offset]) . ', sent ' . bin2hex($sent[$offset]));
+            }
+        }
+        Assert::assertSame(
+            $expectedLength,
+            $sentLength,
+            $this->place() . ": the sent bytes differ at offset {$commonLength}: expected length {$expectedLength}, "
+                . "sent length {$sentLength}",
+        );
     }
 
     /**

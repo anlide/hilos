@@ -94,6 +94,9 @@ use Hilos\Socket\Worker\DTO\WorkerUploadSettingsDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Socket\WebSocket\Exception\InvalidFrameException;
 use Hilos\Socket\Transport\PlainSocketTransport;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestClient;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestServer;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -570,6 +573,53 @@ final class UploadMemoryMasterActivationTest extends TestCase
         self::assertInstanceOf(UploadCreditRequestSignalData::class, $queued->data);
         self::assertSame('actual', $queued->data->acceptKey);
         self::assertSame(SignalSource::WEBSOCKET, $queued->signalSource->getSource());
+    }
+
+    /** A browser demand is read on the socket offering upload credit. */
+    public function testUploadCreditRequestWireContract(): void
+    {
+        WireContract::read('frame/hilos_upload_credit_request.json')->prove([
+            'declared-file' => function (WireContractCase $case): void {
+                $client = $this->uploadClient('browser');
+                $client->acceptJson($case->json());
+
+                $queued = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($queued);
+                self::assertSame(SignalTypeConstants::UPLOAD_CREDIT_REQUEST, $queued->signalType->getType());
+                self::assertSame(SignalSource::WEBSOCKET, $queued->signalSource->getSource());
+                self::assertInstanceOf(UploadCreditRequestSignalData::class, $queued->data);
+                self::assertSame($client->acceptKey, $queued->data->acceptKey);
+                self::assertSame('2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a', $queued->data->clientUploadId);
+                self::assertSame(10, $queued->data->bytes);
+            },
+        ]);
+    }
+
+    /** A larger pool produces a second grant for the same declaration. */
+    public function testUploadCreditWireContract(): void
+    {
+        WireContract::read('frame/hilos_upload_credit.json')->prove([
+            'extended-window' => function (WireContractCase $case): void {
+                $acceptKey = 'browser';
+                $id = '2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a';
+                $this->memory->getUploadInput($acceptKey);
+                $this->declare($acceptKey, $id, 10);
+                $this->manager->drain();
+
+                $worker = $this->manager->workers->worker;
+                $worker->receive(new WorkerUploadSettingsDTO(2));
+                $this->memory->requestCredit(new UploadCreditRequestSignalData($acceptKey, $id, 10));
+                self::assertSame([[$acceptKey, $id, 2]], $this->takeCredits());
+
+                $worker->receive(new WorkerUploadSettingsDTO(5));
+                $grant = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($grant);
+                self::assertInstanceOf(WebSocketSignalData::class, $grant->data);
+                self::assertSame($acceptKey, $grant->data->targetAcceptKey);
+                $case->assertSent(WireContractServer::frame($grant));
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
     }
 
     public function testARemoteOwnerWaitsWithMetadataWithoutPublishingOrAcceptingRawBytes(): void

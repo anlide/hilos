@@ -36,13 +36,17 @@ use stdClass;
  * File. One key, `cases`: an object of at least one named case. A case name is kebab-case starting with
  * a letter (`^[a-z][a-z0-9-]*$`). A case has `from` (`"browser"` or `"server"` — the side that sends
  * it), exactly one of `frame` (an object with a non-empty string `type`: the frame exactly as it crosses
- * the wire) and `text`, and an optional `any`. There is no version, contract or note key: the path says
- * what the contract is, and an old format is not read.
+ * the wire), `text` and `hex`, and an optional `any` for `frame`. The path says what the contract is.
  *
  * A text case, `{"from": "browser", "text": "ping"}`, holds a frame that is text and not JSON, exactly as
  * it crosses the wire. Only a frame sample holds one, and its file name is the text itself. Text that
  * parses as JSON — any JSON value, not only an object — is refused: a JSON frame is written as `frame`,
  * so the comparison reads it key by key. A text has no pointers, so a text case has no `any`.
+ *
+ * A binary case holds `hex`, a non-empty string of lowercase hexadecimal byte pairs. Only a
+ * browser case of `frame/frame_binary.json` can hold it. The bytes are the payload after WebSocket
+ * framing is removed, with no `any` pointers. A receiving proof reads {@see WireContractCase::bytes()},
+ * and a sending proof passes raw bytes to {@see WireContractCase::assertSent()}.
  *
  * `any` maps a JSON Pointer (RFC 6901) inside `frame` to a kind, `"time"` or `"id"` — the only values
  * a sample may leave open, because the sending side mints them anew every run. The value at the
@@ -58,11 +62,12 @@ use stdClass;
  * Refusals, each naming the file and, where there is one, the case: the address is not
  * `<kind>/<name>.json` or its kind is not frame, action or page; the file cannot be read, is not JSON
  * or is not a JSON object; a file key other than `cases`; `cases` absent, not an object or empty; a case
- * name off the pattern; a case that is not an object; a case key other than `from`, `frame`, `text`,
- * `any`; `from` other than the two sides; a case with both `frame` and `text`, or with neither; `frame`
+ * name off the pattern; a case that is not an object; an unknown case key; `from` other than the
+ * two sides; a case without exactly one of `frame`, `text` and `hex`; `frame`
  * not an object or without a non-empty string `type`; `text` not a non-empty string, text that is JSON,
  * `text` in a kind other than frame, `text` that is not the file name, `any` on a text case; `any` not
- * an object (null too), a pointer at a field the contract is told apart by, a pointer that does not
+ * an object (null too); malformed `hex` or `hex` with the wrong address, side or with `any`;
+ * a pointer at a field the contract is told apart by, a pointer that does not
  * resolve in `frame`, a pointed value that is not a scalar, a kind other than the two; the file name not
  * matching the wire as described under Address.
  *
@@ -105,6 +110,9 @@ final class WireContract
 
     /** Case key holding a frame that is text and not JSON, as it crosses the wire. */
     private const string TEXT = 'text';
+
+    /** Case key holding the binary payload as lowercase hexadecimal byte pairs. */
+    private const string HEX = 'hex';
 
     /** Case key mapping pointers inside the frame to the values they leave open. */
     private const string ANY = 'any';
@@ -274,7 +282,7 @@ final class WireContract
             self::refuse($place, 'the case is not an object');
         }
         foreach (array_keys(get_object_vars($case)) as $key) {
-            if (!in_array($key, [self::FROM, self::FRAME, self::TEXT, self::ANY], true)) {
+            if (!in_array($key, [self::FROM, self::FRAME, self::TEXT, self::HEX, self::ANY], true)) {
                 self::refuse($place, "unknown case key \"{$key}\"");
             }
         }
@@ -282,6 +290,13 @@ final class WireContract
         $side = is_string($from) ? WireContractSide::tryFrom($from) : null;
         if ($side === null) {
             self::refuse($place, 'from is not "browser" or "server"');
+        }
+        if (property_exists($case, self::HEX)) {
+            if (property_exists($case, self::FRAME) || property_exists($case, self::TEXT)) {
+                self::refuse($place, 'the case has hex together with frame or text');
+            }
+
+            return new WireContractCase($file, $caseName, $side, self::readHex($place, $case, $file, $side), [], binary: true);
         }
         if (property_exists($case, self::FRAME) && property_exists($case, self::TEXT)) {
             self::refuse($place, 'the case has both frame and text');
@@ -341,6 +356,32 @@ final class WireContract
         }
 
         return $text;
+    }
+
+    /**
+     * @param string $place Sample file and case, for a refusal
+     * @param stdClass $case Decoded case holding `hex`
+     * @param string $file Sample file
+     * @param WireContractSide $side Sending side
+     * @return string Decoded binary payload
+     */
+    private static function readHex(string $place, stdClass $case, string $file, WireContractSide $side): string
+    {
+        $hex = $case->{self::HEX};
+        if (!is_string($hex) || strlen($hex) % 2 !== 0 || preg_match('/\A[0-9a-f]++\z/', $hex) !== 1) {
+            self::refuse($place, 'hex is not a non-empty string of lowercase hexadecimal byte pairs');
+        }
+        if (!str_ends_with($file, '/' . self::KIND_FRAME . '/' . SignalTypeConstants::FRAME_BINARY . '.json')) {
+            self::refuse($place, 'hex is only allowed in frame/frame_binary.json');
+        }
+        if ($side !== WireContractSide::Browser) {
+            self::refuse($place, 'hex is only allowed from browser');
+        }
+        if (property_exists($case, self::ANY)) {
+            self::refuse($place, 'any on a binary case: bytes have no pointers');
+        }
+
+        return hex2bin($hex);
     }
 
     /**

@@ -41,6 +41,9 @@ final class WireContractSampleTest extends TestCase
     /** A text case that passes the reader: the keepalive text the browser sends. */
     private const string BEAT = '{"cases": {"keepalive": {"from": "browser", "text": "ping"}}}';
 
+    /** A binary case holding an upload ID and two content bytes. */
+    private const array CHUNK = ['from' => 'browser', 'hex' => '02753100ff'];
+
     /** A server case whose moment and token the sender mints anew on every run. */
     private const string MADE = '{"cases": {"made": {"from": "server", "frame": '
         . '{"type": "row_made", "data": {"createdAt": "2026-12-10T10:00:00Z", "token": "a1b2", "n": 1}}, '
@@ -107,7 +110,7 @@ final class WireContractSampleTest extends TestCase
             'case name starts with a digit' => [$focusFile, str_replace('"hold"', '"1-hold"', self::HOLD), '1-hold', $kebab],
             'case name with an underscore' => [$focusFile, str_replace('"hold"', '"hold_on"', self::HOLD), 'hold_on', $kebab],
             'case is not an object' => [$focusFile, '{"cases": {"hold": []}}', 'hold', 'the case is not an object'],
-            'case key other than from, frame, text, any' => [$focusFile, str_replace('"from"', '"note": "why", "from"', self::HOLD), 'hold',
+            'unknown case key' => [$focusFile, str_replace('"from"', '"note": "why", "from"', self::HOLD), 'hold',
                 'unknown case key "note"'],
             'from is another side' => [$focusFile, str_replace('"browser"', '"client"', self::HOLD), 'hold', $side],
             'from is absent' => [$focusFile, str_replace('"from": "browser", ', '', self::HOLD), 'hold', $side],
@@ -170,12 +173,46 @@ final class WireContractSampleTest extends TestCase
     }
 
     /**
+     * @return array<string, array{string, string, string, string}> Address, file text, case and reason
+     */
+    public static function binaryRefusals(): array
+    {
+        $file = 'frame/frame_binary.json';
+        $badHex = 'hex is not a non-empty string of lowercase hexadecimal byte pairs';
+        $twoForms = 'the case has hex together with frame or text';
+        $address = 'hex is only allowed in frame/frame_binary.json';
+        $any = 'any on a binary case: bytes have no pointers';
+        $cases = [
+            'hex as a number' => [$file, ['hex' => 275100], $badHex],
+            'empty hex' => [$file, ['hex' => ''], $badHex],
+            'unpaired hex digit' => [$file, ['hex' => '02753100f'], $badHex],
+            'uppercase hex' => [$file, ['hex' => '02753100FF'], $badHex],
+            'separated hex bytes' => [$file, ['hex' => '02  75'], $badHex],
+            'hex with a trailing line break' => [$file, ['hex' => "02753100ff\r\n"], $badHex],
+            'prefixed hex' => [$file, ['hex' => '0x02753100ff'], $badHex],
+            'hex with frame' => [$file, ['frame' => ['type' => SignalTypeConstants::FRAME_BINARY]], $twoForms],
+            'hex with text' => [$file, ['text' => null], $twoForms],
+            'hex under another frame name' => ['frame/file_chunk.json', [], $address],
+            'hex under another kind' => ['action/frame_binary.json', [], $address],
+            'hex from server' => [$file, ['from' => 'server'], 'hex is only allowed from browser'],
+            'any on a binary case' => [$file, ['any' => (object)[]], $any],
+            'null any on a binary case' => [$file, ['any' => null], $any],
+        ];
+
+        return array_map(
+            static fn(array $case): array => [$case[0], self::chunkSample([...self::CHUNK, ...$case[1]]), 'file-chunk', $case[2]],
+            $cases,
+        );
+    }
+
+    /**
      * @param string $path Sample address
      * @param string $text Sample file text
      * @param ?string $case Case the refusal names, null for a refusal of the whole file
      * @param string $reason Why the reader refuses
      */
     #[DataProvider('refusals')]
+    #[DataProvider('binaryRefusals')]
     public function testTheReaderRefusesASampleOffTheFormatNamingFileAndCase(string $path, string $text, ?string $case, string $reason): void
     {
         $this->sample($path, $text);
@@ -310,6 +347,47 @@ final class WireContractSampleTest extends TestCase
         }
     }
 
+    public function testABinaryCaseFeedsItsBytesAndAcceptsTheSamePayload(): void
+    {
+        $this->sample('frame/frame_binary.json', self::chunkSample(self::CHUNK));
+        $case = $this->onlyCase('frame/frame_binary.json', 'file-chunk');
+
+        self::assertSame(WireContractSide::Browser, $case->from);
+        self::assertSame("\x02u1\x00\xff", $case->bytes());
+        $case->assertSent("\x02u1\x00\xff");
+        self::assertStringContainsString('case "file-chunk": a binary case has no frame', $this->refusal(fn() => $case->frame));
+        self::assertStringContainsString('case "file-chunk": a binary case has no frame', $this->refusal(fn() => $case->json()));
+        self::assertStringContainsString('case "file-chunk": a binary case has no text', $this->refusal(fn() => $case->text()));
+    }
+
+    /**
+     * @return array<string, array{string, string}> Sent payload and the first difference
+     */
+    public static function binaryDifferences(): array
+    {
+        return [
+            'different bytes' => ["\x02u1\x01\xfe", 'offset 3: expected 00, sent 01'],
+            'a missing last byte' => ["\x02u1\x00", 'offset 4: expected length 5, sent length 4'],
+            'an extra last byte' => ["\x02u1\x00\xff\x00", 'offset 5: expected length 5, sent length 6'],
+        ];
+    }
+
+    /**
+     * @param string $sent Raw payload the sending side produced
+     * @param string $difference Offset and expected and sent bytes or lengths
+     */
+    #[DataProvider('binaryDifferences')]
+    public function testSentBytesAreComparedThroughTheFirstDifference(string $sent, string $difference): void
+    {
+        $this->sample('frame/frame_binary.json', self::chunkSample(self::CHUNK));
+        $case = $this->onlyCase('frame/frame_binary.json', 'file-chunk');
+
+        self::assertStringContainsString(
+            'case "file-chunk": the sent bytes differ at ' . $difference,
+            $this->refusal(fn() => $case->assertSent($sent)),
+        );
+    }
+
     /**
      * @return array<string, array{string, ?string}> Sent text, and the difference line expected, null when it is accepted
      */
@@ -437,6 +515,15 @@ final class WireContractSampleTest extends TestCase
 
         self::assertSame($daemon->prepareSignalFrame($signal)?->json, $frame);
         self::assertSame($router, Hilos::$sr);
+    }
+
+    /**
+     * @param array<string, mixed> $case Binary case to write
+     * @return string Sample JSON with one case
+     */
+    private static function chunkSample(array $case): string
+    {
+        return json_encode(['cases' => ['file-chunk' => $case]], JSON_THROW_ON_ERROR);
     }
 
     /**

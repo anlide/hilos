@@ -24,14 +24,19 @@
  * File. One key, `cases`: an object of at least one named case. A case name is kebab-case starting
  * with a letter (`^[a-z][a-z0-9-]*$`). A case has `from` (`"browser"` or `"server"` — the side that
  * sends it), exactly one of `frame` (an object with a non-empty string `type`: the frame exactly as
- * it crosses the wire) and `text`, and an optional `any`. There is no version, contract or note
- * key: the path says what the contract is, and an old format is not read.
+ * it crosses the wire), `text` and `hex`, and an optional `any` for `frame`. The path says
+ * what the contract is.
  *
  * A text case, `{"from": "browser", "text": "ping"}`, holds a frame that is text and not JSON,
  * exactly as it crosses the wire. Only a frame sample holds one, and its file name is the text
  * itself. Text that parses as JSON — any JSON value, not only an object — is refused: a JSON frame
  * is written as `frame`, so the comparison reads it key by key. A text has no pointers, so a text
  * case has no `any`.
+ *
+ * A binary case holds `hex`, a non-empty string of lowercase hexadecimal byte pairs. Only a
+ * browser case of `frame/frame_binary.json` can hold it. The bytes are the payload after WebSocket
+ * framing is removed, with no `any` pointers. A receiving proof reads `bytes`, and a sending
+ * proof passes the raw bytes to `expectSent()`.
  *
  * `any` maps a JSON Pointer (RFC 6901) inside `frame` to a kind, `"time"` or `"id"` — the only
  * values a sample may leave open, because the sending side mints them anew every run. The value at
@@ -48,11 +53,12 @@
  * Refusals, each naming the file and, where there is one, the case: the address is not
  * `<kind>/<name>.json` or its kind is not frame, action or page; the file cannot be read, is not
  * JSON or is not a JSON object; a file key other than `cases`; `cases` absent, not an object or
- * empty; a case name off the pattern; a case that is not an object; a case key other than `from`,
- * `frame`, `text`, `any`; `from` other than the two sides; a case with both `frame` and `text`, or
- * with neither; `frame` not an object or without a non-empty string `type`; `text` not a non-empty
+ * empty; a case name off the pattern; a case that is not an object; an unknown case key;
+ * `from` other than the two sides; a case without exactly one of `frame`, `text` and `hex`;
+ * `frame` not an object or without a non-empty string `type`; `text` not a non-empty
  * string, text that is JSON, `text` in a kind other than frame, `text` that is not the file name,
- * `any` on a text case; `any` not an object (null too), a pointer at a field the contract is told
+ * `any` on a text case; malformed `hex` or `hex` with the wrong address, side or with `any`;
+ * `any` not an object (null too), a pointer at a field the contract is told
  * apart by, a pointer that does not resolve in `frame`, a pointed value that is not a scalar, a kind
  * other than the two; the file name not matching the wire as described under Address.
  *
@@ -100,22 +106,23 @@ export interface WireContractCase {
   /** Sending side. */
   readonly from: WireContractSide
   /**
-   * Frame of the case, for reading expected values; a copy of its own on every read. A text case
-   * has no frame, and reading it refuses.
+   * Decoded JSON frame for reading expected values, copied on every read. Text and binary
+   * cases refuse.
    */
   readonly frame: WireJsonObject
   /**
-   * The case as it crosses the wire, to feed the receiving side's own entry: the text of a text
-   * case, the frame text of any other.
+   * Literal text or frame JSON to feed the receiving side. Binary cases refuse.
    */
   readonly text: string
+  /** Raw payload to feed the receiving side, copied on every read. JSON and text cases refuse. */
+  readonly bytes: Uint8Array
   /**
-   * Fail unless the sent text is exactly the frame of the case, `any` pointers checked for key and
-   * type; a text case wants the very same string.
+   * Compare the whole frame. JSON checks `any` pointers for key and type, text checks exact
+   * string equality, and binary checks bytes and length.
    *
-   * @param text Frame text as the sending side's real code handed it to the socket
+   * @param sent Frame text or raw payload as the sending side handed it to the socket
    */
-  expectSent(text: string): void
+  expectSent(sent: string | Uint8Array): void
 }
 
 /** A proof of one case; it may be async. */
@@ -161,8 +168,9 @@ const CASES = 'cases'
 const FROM = 'from'
 const FRAME = 'frame'
 const TEXT = 'text'
+const HEX = 'hex'
 const ANY = 'any'
-const CASE_KEYS: readonly string[] = [FROM, FRAME, TEXT, ANY]
+const CASE_KEYS: readonly string[] = [FROM, FRAME, TEXT, HEX, ANY]
 const CASE_NAME = /^[a-z][a-z0-9-]*$/
 const ADDRESS = /^([^/]+)\/([^/]+)\.json$/
 const ITEM_INDEX = /^(0|[1-9][0-9]*)$/
@@ -344,6 +352,18 @@ function readCase(
   if (!isSide(from)) {
     refuse(place, 'from is not "browser" or "server"')
   }
+  if (Object.hasOwn(value, HEX)) {
+    if (Object.hasOwn(value, FRAME) || Object.hasOwn(value, TEXT)) {
+      refuse(place, 'the case has hex together with frame or text')
+    }
+
+    return binaryCase(
+      place,
+      caseName,
+      from,
+      readHex(place, value, kind, name, from),
+    )
+  }
   if (Object.hasOwn(value, FRAME) && Object.hasOwn(value, TEXT)) {
     refuse(place, 'the case has both frame and text')
   }
@@ -378,7 +398,13 @@ function readCase(
       return JSON.parse(text) as WireJsonObject
     },
     text,
-    expectSent(sent: string): void {
+    get bytes(): Uint8Array {
+      return refuse(place, 'only a binary case has bytes')
+    },
+    expectSent(sent: string | Uint8Array): void {
+      if (typeof sent !== 'string') {
+        refuse(place, 'a JSON case expects sent text')
+      }
       let decoded: WireJson
       try {
         decoded = JSON.parse(sent) as WireJson
@@ -451,11 +477,113 @@ function textCase(
       return refuse(place, 'a text case has no frame')
     },
     text,
-    expectSent(sent: string): void {
+    get bytes(): Uint8Array {
+      return refuse(place, 'only a binary case has bytes')
+    },
+    expectSent(sent: string | Uint8Array): void {
+      if (typeof sent !== 'string') {
+        refuse(place, 'a text case expects sent text')
+      }
       if (sent !== text) {
         refuse(
           place,
           `the sent text differs from the sample: expected ${show(text)}, sent ${show(sent)}`,
+        )
+      }
+    },
+  }
+}
+
+/**
+ * @param place Sample file and case, for a refusal
+ * @param value Decoded case holding `hex`
+ * @param kind Kind from the address
+ * @param name Wire value from the address
+ * @param from Sending side
+ * @returns Decoded binary payload
+ */
+function readHex(
+  place: string,
+  value: WireJsonObject,
+  kind: string,
+  name: string,
+  from: WireContractSide,
+): Uint8Array {
+  const hex = value[HEX]
+  if (
+    typeof hex !== 'string' ||
+    hex.length === 0 ||
+    hex.length % 2 !== 0 ||
+    /[^0-9a-f]/.test(hex)
+  ) {
+    refuse(
+      place,
+      'hex is not a non-empty string of lowercase hexadecimal byte pairs',
+    )
+  }
+  if (kind !== KIND_FRAME || name !== 'frame_binary') {
+    refuse(place, 'hex is only allowed in frame/frame_binary.json')
+  }
+  if (from !== 'browser') {
+    refuse(place, 'hex is only allowed from browser')
+  }
+  if (Object.hasOwn(value, ANY)) {
+    refuse(place, 'any on a binary case: bytes have no pointers')
+  }
+
+  const bytes = new Uint8Array(hex.length / 2)
+  for (let offset = 0; offset < bytes.length; offset++) {
+    bytes[offset] = Number.parseInt(hex.slice(offset * 2, offset * 2 + 2), 16)
+  }
+
+  return bytes
+}
+
+/**
+ * @param place Sample file and case, for a refusal
+ * @param caseName Case name as written in the file
+ * @param from Sending side
+ * @param bytes Raw payload of the case
+ * @returns Binary case whose sending proof compares bytes and length
+ */
+function binaryCase(
+  place: string,
+  caseName: string,
+  from: WireContractSide,
+  bytes: Uint8Array,
+): WireContractCase {
+  return {
+    name: caseName,
+    from,
+    get frame(): WireJsonObject {
+      return refuse(place, 'a binary case has no frame')
+    },
+    get text(): string {
+      return refuse(place, 'a binary case has no text')
+    },
+    get bytes(): Uint8Array {
+      return bytes.slice()
+    },
+    expectSent(sent: string | Uint8Array): void {
+      if (typeof sent === 'string') {
+        refuse(place, 'a binary case expects sent bytes')
+      }
+
+      const commonLength = Math.min(bytes.length, sent.length)
+      for (let offset = 0; offset < commonLength; offset++) {
+        if (bytes[offset] !== sent[offset]) {
+          const expected = bytes[offset].toString(16).padStart(2, '0')
+          const actual = sent[offset].toString(16).padStart(2, '0')
+          refuse(
+            place,
+            `the sent bytes differ at offset ${offset}: expected ${expected}, sent ${actual}`,
+          )
+        }
+      }
+      if (bytes.length !== sent.length) {
+        refuse(
+          place,
+          `the sent bytes differ at offset ${commonLength}: expected length ${bytes.length}, sent length ${sent.length}`,
         )
       }
     },

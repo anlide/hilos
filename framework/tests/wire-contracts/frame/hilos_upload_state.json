@@ -1,0 +1,32 @@
+{
+  "cases": {
+    "uploading": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_upload_state",
+        "data": {
+          "clientUploadId": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+          "phase": "uploading",
+          "receivedBytes": 3,
+          "declaredSize": 10,
+          "errorCode": null,
+          "errorMessage": null
+        }
+      }
+    },
+    "gone": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_upload_state",
+        "data": {
+          "clientUploadId": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+          "phase": null,
+          "receivedBytes": null,
+          "declaredSize": null,
+          "errorCode": null,
+          "errorMessage": null
+        }
+      }
+    }
+  }
+}

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\CodeStyle\Rule;
 
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Hilos;
 use Hilos\Tests\CodeStyle\SourceScanner;
 use Hilos\Tests\CodeStyle\Throws\ClassRecord;
 use Hilos\Tests\CodeStyle\Throws\CrossFileRule;
@@ -15,13 +18,14 @@ use Hilos\Tests\CodeStyle\Violation;
  * Enforces wire-contracts.md: every contract the server declares is proven on both sides
  * of the wire, or is recorded as owed in the baseline.
  *
- * Three kinds of contract are declared on the server, in four places, and each is read off the
+ * Three kinds of contract are declared on the server, and each is read off the
  * index alone: an action — a key of a page's own ACTIONS or an agent's own AGENT_ACTIONS; the
  * reply of a page subscription — a page whose own BROWSER carries the signal key, named by the
  * PAGE its parent chain resolves; and a frame the core reads off a browser socket — a `case`
  * label of the frame reader's onFrame, or, for a text frame that is not JSON and so never reaches
  * onFrame, a comparison of the frame's whole payload with a class constant in the reader's
- * handleFrame, in either order of the operands. Every name on the wire is read the way it stands
+ * handleFrame, in either order of the operands. A binary frame follows the OPCODE_BINARY case of
+ * handleFrame to onFrameBinary, which names it by the queued signal type. Every name is read the way it stands
  * in the source: a class constant whose value, followed through constants, is a string literal.
  * Anything else is a line of its own, at its place: an unreadable declaration is a contract the
  * guard cannot see, so it is never passed in silence and never recorded as debt — it is fixed. The
@@ -81,6 +85,11 @@ final class WireContractCoverageRule implements CrossFileRule
 
     /** The reader method whose comparisons of a frame's whole payload with a constant are the text frames. */
     private const string HANDLE_FRAME = 'handleFrame';
+
+    /** The opcode case and handler that take the binary payload to the signal queue. */
+    private const string OPCODE_BINARY = 'OPCODE_BINARY';
+
+    private const string ON_FRAME_BINARY = 'onFrameBinary';
 
     /** The property holding a frame's whole payload, read on whichever variable handleFrame names it by. */
     private const string PAYLOAD = 'payload';
@@ -259,7 +268,12 @@ final class WireContractCoverageRule implements CrossFileRule
      */
     public function check(SourceIndex $index): iterable
     {
-        $read = [...$this->readAnchors($index), ...$this->readFrames($index), ...$this->readTextFrames($index)];
+        $read = [
+            ...$this->readAnchors($index),
+            ...$this->readFrames($index),
+            ...$this->readTextFrames($index),
+            ...$this->readBinaryFrames($index),
+        ];
         foreach ($index->classes() as $class) {
             $read = [
                 ...$read,
@@ -592,6 +606,87 @@ final class WireContractCoverageRule implements CrossFileRule
     }
 
     /**
+     * The binary payload reaches the queue through handleFrame, so its address comes from the
+     * signal type queued by onFrameBinary. The reader and handleFrame themselves are checked above.
+     *
+     * @param SourceIndex $index Indexed source tree
+     * @return list<array<string, int|string>|Violation> The binary frame contract or a line at its unreadable declaration
+     */
+    private function readBinaryFrames(SourceIndex $index): array
+    {
+        $reader = $index->find($this->frameReader);
+        $owner = $reader === null ? null : $this->ownerOf($reader->path);
+        $dispatch = $reader->methods[strtolower(self::HANDLE_FRAME)] ?? null;
+        if ($reader === null || $owner === null || $dispatch === null) {
+            return [];
+        }
+
+        $by = $reader->shortName() . '::' . self::ON_FRAME_BINARY;
+        $dispatchLine = $this->binaryDispatchLine($dispatch);
+        if ($dispatchLine === null) {
+            return [$this->refusal($reader->path, $dispatch->line, $reader->shortName() . '::' . self::HANDLE_FRAME
+                . ' does not call ' . self::ON_FRAME_BINARY . ' under case self::' . self::OPCODE_BINARY . ': the binary frame cannot be read')];
+        }
+
+        $handler = $reader->methods[strtolower(self::ON_FRAME_BINARY)] ?? null;
+        if ($handler === null) {
+            return [$this->refusal($reader->path, $dispatchLine, "{$by} is missing: the binary frame cannot be read")];
+        }
+
+        $queue = preg_quote(Hilos::class, '~') . '\s*::\s*\$sr\s*->\s*queueSignal\s*\(';
+        $source = '\s*new\s+' . preg_quote(SignalSource::class, '~') . '\s*\([^()]*\)\s*,';
+        $type = '\s*new\s+' . preg_quote(SignalType::class, '~') . '\s*\(([^()]*)\)\s*,';
+        if (preg_match('~' . $queue . $source . $type . '~', $handler->bodySource, $match, PREG_OFFSET_CAPTURE) !== 1) {
+            return [$this->refusal($reader->path, $handler->line, "{$by} does not queue a readable SignalType: the binary frame cannot be read")];
+        }
+
+        [$argument, $offset] = $match[1];
+        $line = $handler->bodyLine + substr_count(substr($handler->bodySource, 0, $offset), "\n");
+        $constant = implode('', array_column($this->significantTokens($argument), 1));
+        $name = preg_match(self::CLASS_CONSTANT, $constant) === 1 ? $this->literal($index, $reader, $constant, []) : null;
+
+        return [$name === null
+            ? $this->unresolved($reader->path, $line, "{$by} queued SignalType {$constant}")
+            : $this->contract($owner, self::KIND_FRAME, $name, $reader->path, $line, $by)];
+    }
+
+    /**
+     * @param MethodRecord $method The reader's handleFrame
+     * @return ?int Line of the call in the binary opcode case, or null when the dispatch is unreadable
+     */
+    private function binaryDispatchLine(MethodRecord $method): ?int
+    {
+        $tokens = $this->significantTokens($method->bodySource);
+        $depth = 0;
+        $caseDepth = null;
+        foreach ($tokens as $at => $token) {
+            if ($depth === $caseDepth && in_array($token[0], [T_CASE, T_DEFAULT, '}'], true)) {
+                $caseDepth = null;
+            }
+            $depth += match ($token[0]) {
+                '{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES => 1,
+                '}' => -1,
+                default => 0,
+            };
+            if ($token[0] === T_CASE || $token[0] === T_DEFAULT) {
+                $label = array_column(array_slice($tokens, $at, 4), 1);
+                if ($label === ['case', 'self', '::', self::OPCODE_BINARY]
+                    && in_array($tokens[$at + 4][0] ?? null, [':', ';'], true)
+                ) {
+                    $caseDepth = $depth;
+                }
+            }
+            if ($caseDepth !== null && $token[0] === T_VARIABLE
+                && array_column(array_slice($tokens, $at, 4), 1) === ['$this', '->', self::ON_FRAME_BINARY, '(']
+            ) {
+                return $method->bodyLine + $token[2] - 1;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * A frame a class reads for itself never reaches the labels the guard reads, so the
      * framework's reader is the only place the server may read one.
      *
@@ -609,7 +704,7 @@ final class WireContractCoverageRule implements CrossFileRule
         }
 
         $read = [];
-        foreach ([self::ON_FRAME, self::ON_UNKNOWN_FRAME] as $method) {
+        foreach ([self::ON_FRAME, self::ON_UNKNOWN_FRAME, self::ON_FRAME_BINARY] as $method) {
             $override = $class->methods[strtolower($method)] ?? null;
             if ($override !== null) {
                 $read[] = $this->refusal($class->path, $override->line, $class->shortName() . "::{$method} overrides the"
