@@ -10,7 +10,7 @@ function normalizeText(text: string | null | undefined): string {
 }
 
 describe('Main', () => {
-  it('introduces Hilos and lists the four pages before the author contacts', () => {
+  it('introduces Hilos, lists the four pages and links to Contacts', () => {
     const wrapper = mount(Main)
 
     expect(wrapper.findAll('h1')).toHaveLength(1)
@@ -26,14 +26,7 @@ describe('Main', () => {
     ])
 
     const list = wrapper.get('header + ul')
-    const contacts = wrapper.get(
-      'section[aria-labelledby="home-contact-title"]',
-    )
-    expect(
-      wrapper
-        .findAll('ul')
-        .filter((candidate) => !contacts.element.contains(candidate.element)),
-    ).toHaveLength(1)
+    expect(wrapper.findAll('ul')).toHaveLength(1)
     expect(
       list.findAll(':scope > li').map((item) => {
         expect(item.findAll('a')).toHaveLength(1)
@@ -63,12 +56,13 @@ describe('Main', () => {
       ],
     ])
 
-    expect(normalizeText(contacts.get('h2').element.textContent)).toBe(
-      'Contact the author',
-    )
     expect(
-      list.element.compareDocumentPosition(contacts.element) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+      wrapper
+        .findAll('a[href="/contacts"]')
+        .map((link) => [
+          normalizeText(link.element.textContent),
+          normalizeText(link.element.parentElement?.textContent),
+        ]),
+    ).toEqual([['Contacts', 'To write to the author, see Contacts.']])
   })
 })

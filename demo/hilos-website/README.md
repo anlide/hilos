@@ -19,7 +19,7 @@ root.
 
 | Address | Heading | What the page shows | Its text lives in |
 |---|---|---|---|
-| `/` | "Hilos" | The name, one line, two paragraphs and four links, a line each — The factory, Demos, Video, History; "Contact the author" at the bottom | `frontend/src/views/Main/Main.vue` |
+| `/` | "Hilos" | The name, one line, two paragraphs and four links, a line each — The factory, Demos, Video, History; at the bottom, a line leading to Contacts | `frontend/src/views/Main/Main.vue` |
 | `/factory` | "The factory" | How Hilos is built: the figures as of 7 December 2026, what makes it a factory, what it does not need, four practices, four vendors, self-observation | `frontend/src/views/Factory/Factory.vue` |
 | `/factory/pipeline` | "How a task travels" | How a task travels from the plan to merged code: who leads it, the plan, the estimate, the interview in three phases, the work, Verify, Ready and Done | `frontend/src/views/Factory/Pipeline.vue` |
 | `/factory/checks` | "Checks and acceptance" | How work is checked and accepted: guards, tests, the pass and the full run, the shared run, flaky tests, review, acceptance, learning from mistakes | `frontend/src/views/Factory/Checks.vue` |
@@ -27,7 +27,8 @@ root.
 | `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" | `frontend/src/views/Demos/Demos.vue`; the cards in `frontend/src/views/Demos/DemoCatalog.vue` |
 | `/video` | "Video" | The video about Hilos under the page head; when it cannot be played, a line leading to `/demos` | `frontend/src/views/Video/Video.vue`; the player in `frontend/src/views/Video/VideoPlayer.vue` |
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab | `frontend/src/views/History/History.vue` |
-| `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; the author's contacts at the bottom | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
+| `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; at the bottom, a line leading to Contacts | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
+| `/contacts` | "Contacts" | The author's contacts: an intro line and the blocks Author and Project with their links. A framework page; its content is the data of the Contacts admin section (see "Contacts" below) | the framework's `HilosContactsPage`, bound in `frontend/src/views/Contacts/Contacts.vue` |
 
 Terms, Privacy and License — with their revision histories and Dependencies —
 are framework pages that carry the site's text; they open from the footer's
@@ -46,9 +47,9 @@ There is no sign-in button. Static brand assets come from
 
 ### Menu and the factory section
 
-- **Header menu**: Factory · Demos · Video · History, in the order of the home
-  page's links. The item of the current page is marked, and Factory stays
-  marked throughout its section. On a narrow screen the menu folds under a
+- **Header menu**: Factory · Demos · Video · History · Contacts, in the order of
+  the home page's links. The item of the current page is marked, and Factory
+  stays marked throughout its section. On a narrow screen the menu folds under a
   button; it opens and is walked from the keyboard. The menu fills the `nav`
   slot of the SDK shell
   (`framework/frontend/vue/src/HilosLayout.vue`), the way
@@ -72,9 +73,16 @@ There is no sign-in button. Static brand assets come from
 
 ### Around the pages
 
-- **Contacts**: the author's name and links — LinkedIn, an email address,
-  Telegram and GitHub — close the home page under "Contact the author" and
-  follow the About text. They live in `frontend/src/contacts/authorContacts.ts`.
+- **Contacts**: `/contacts` and the admin section `/hilos/contacts` are the
+  framework's (`docs/agents/architecture/contacts.md`); the site supplies the
+  rows. The block Author — LinkedIn, an email address, Telegram and GitHub — and
+  the block Project — the source repository — are written once by the site's
+  own migration `backend/Database/Migration/Schema/006_populate_site_contacts.sql`,
+  after the framework's install pair 004 and 005, and only while
+  `hilos_contact_block` holds no block. The intro line is the default of
+  `contacts.intro_line` in `backend/Database/Settings/HilosWebsiteSettingsCatalog.php`.
+  From then on the contacts and the intro line change only in the admin
+  section.
 - **Video**: put `hilos.mp4` in the installation's `media/` data directory
   (`demo/hilos-website/data/media/hilos.mp4` locally). nginx serves it
   read-only at `/media/hilos.mp4`. When the file is missing, the `/video`
@@ -96,8 +104,8 @@ There is no sign-in button. Static brand assets come from
   by a command — `admin:create <sessionToken>` makes the browser session an
   administrator; on the profile's "Ways to sign in" tab the owner then adds a
   password, confirmed by a code sent by mail.
-- **Admin**: Analytics — the visits of the site — Settings, and the journal of
-  the email deliveries.
+- **Admin**: Analytics — the visits of the site — Settings, Contacts, and the
+  journal of the email deliveries.
 
 The site has no e2e: its PHP tests and frontend checks and unit tests run in
 its test stack, and the owner accepts the visible result by hand.
@@ -107,9 +115,9 @@ its test stack, and the owner accepts the visible result by hand.
 The words of each page live in its view,
 `frontend/src/views/<Page>/<Page>.vue`, in a folder named by the page key
 (`docs/agents/frontend/page-module-structure.md`); the catalog cards live in
-`frontend/src/views/Demos/DemoCatalog.vue`, the video player and its fallback
-line in `frontend/src/views/Video/VideoPlayer.vue`, and the author's contacts in
-`frontend/src/contacts/authorContacts.ts`. The words are accepted by the
+`frontend/src/views/Demos/DemoCatalog.vue`, and the video player and its
+fallback line in `frontend/src/views/Video/VideoPlayer.vue`; the contacts are
+data of the Contacts section, not text of a page. The words are accepted by the
 maintainer: a task that builds, moves or re-lays a page carries them over
 verbatim, and changing them is the maintainer's decision.
 

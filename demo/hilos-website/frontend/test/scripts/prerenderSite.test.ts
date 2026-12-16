@@ -23,6 +23,7 @@ const PUBLIC_FILES = {
   '/factory/dark': 'factory/dark.html',
   '/demos': 'demos.html',
   '/video': 'video.html',
+  '/contacts': 'contacts.html',
 }
 
 function normalizeText(text: string | null | undefined): string {
@@ -112,13 +113,13 @@ describe('renderSite', () => {
       ['Video', '/video'],
       ['History', '/history'],
     ])
-    const contacts = document.querySelector(
-      '#app section[aria-labelledby="home-contact-title"]',
-    )
-    expect(normalizeText(contacts?.querySelector('h2')?.textContent)).toBe(
-      'Contact the author',
-    )
-    expect(contacts?.querySelectorAll('a[href]').length).toBeGreaterThan(0)
+    expect(document.querySelectorAll('#app section')).toHaveLength(0)
+    expect(
+      [...document.querySelectorAll('#app a[href="/contacts"]')].map((link) => [
+        normalizeText(link.textContent),
+        normalizeText(link.parentElement?.textContent),
+      ]),
+    ).toEqual([['Contacts', 'To write to the author, see Contacts.']])
     expect(document.querySelectorAll('#app article')).toHaveLength(0)
     expect(document.title).toBe('Real-time PHP framework · Hilos')
     expectPreviewMetadata(
@@ -133,6 +134,7 @@ describe('renderSite', () => {
     expect(files['sitemap.xml'].match(/<loc>[^<]+<\/loc>/g)?.sort()).toEqual([
       '<loc>https://hilos-dev.org/</loc>',
       '<loc>https://hilos-dev.org/about</loc>',
+      '<loc>https://hilos-dev.org/contacts</loc>',
       '<loc>https://hilos-dev.org/demos</loc>',
       '<loc>https://hilos-dev.org/factory/checks</loc>',
       '<loc>https://hilos-dev.org/factory/dark</loc>',
@@ -171,7 +173,13 @@ describe('renderSite', () => {
           route === '/'
             ? HOME_DESCRIPTION
             : normalizeText(subtitle?.textContent)
-        expect(description, route).toBeTruthy()
+        // The Contacts page has no line under its heading, so both
+        // description tags are left out of its head.
+        if (route === '/contacts') {
+          expect(description, route).toBe('')
+        } else {
+          expect(description, route).toBeTruthy()
+        }
         if (route === '/factory/dark') {
           expect(description).toBe(
             "A dark factory runs with nobody on the floor. Hilos's factory keeps a person in the loop, on purpose.",
@@ -183,17 +191,19 @@ describe('renderSite', () => {
             .querySelector('link[rel="canonical"]')
             ?.getAttribute('href'),
         )
-        descriptions.add(
-          document.head
-            .querySelector('meta[name="description"]')
-            ?.getAttribute('content'),
-        )
+        if (description) {
+          descriptions.add(
+            document.head
+              .querySelector('meta[name="description"]')
+              ?.getAttribute('content'),
+          )
+        }
       }
     } finally {
       await window.happyDOM.close()
     }
     expect(canonicalUrls.size).toBe(Object.keys(PUBLIC_FILES).length)
-    expect(descriptions.size).toBe(Object.keys(PUBLIC_FILES).length)
+    expect(descriptions.size).toBe(Object.keys(PUBLIC_FILES).length - 1)
     expect(files['sitemap.xml'].match(/<loc>[^<]+<\/loc>/g)?.sort()).toEqual(
       [...canonicalUrls].map((url) => `<loc>${url}</loc>`).sort(),
     )
@@ -314,6 +324,19 @@ describe('renderSite', () => {
     expect(document.querySelector('#app h1')?.textContent?.trim()).toBe('Video')
     expect(document.querySelector('#app video')?.getAttribute('src')).toBe(
       '/media/hilos.mp4',
+    )
+    await window.happyDOM.close()
+  })
+
+  it('renders the contacts frame without data or browser globals', async () => {
+    const files = await renderSite(TEMPLATE, 'https://hilos-dev.org')
+    const window = new Window()
+    window.document.write(files['contacts.html'])
+    const document = window.document
+
+    expect(document.title).toBe('Contacts · Hilos')
+    expect(document.querySelector('#app h1')?.textContent?.trim()).toBe(
+      'Contacts',
     )
     await window.happyDOM.close()
   })

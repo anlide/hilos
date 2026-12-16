@@ -1,0 +1,6 @@
+-- Migration Rollback: Move the author's contacts into the Contacts section (HIL-2505)
+-- Created: 2026-12-16
+-- Index: 006
+--
+-- Irreversible: the rows are the installation's data, and the author may have edited them
+-- since; nothing is removed.

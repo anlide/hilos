@@ -134,7 +134,9 @@ non-indexed, permanent without `IDLE_TIMEOUT`, with no project subclass and
 `MAX_IDLE_SLEEP_SECONDS = 600`) — is the sole writer of both tables, holding the
 full `OWNS_DB` claim (`TruthSourceOperation::ALL` on `HilosDbContext::contactBlocks`
 and `HilosDbContext::contacts`) under [entity-libraries.md](entity-libraries.md)
-and [truth-source.md](truth-source.md).
+and [truth-source.md](truth-source.md). The one write past it is the populating
+migration of `demo/hilos-website`
+([Switching It On](#switching-it-on-front-rollout-and-carriers)).
 
 The `/hilos/contacts` page (`AbstractHilosContactsPage extends AbstractHilosPage`,
 `PageAccessLevel::ADMIN`) keeps browser action names on the page, checks
@@ -203,6 +205,10 @@ contact already has the requested value and refuses with
 the outcome to the originating action through `HILOS_CONTACTS_WRITE_DONE`.
 
 Neither the page nor ordinary demo migration seeds write either table directly.
+The populating migration of hilos-dev.org (`demo/hilos-website`,
+`006_populate_site_contacts.sql`) is the only write to them past the library: it
+runs once, while no block exists, with the daemon stopped — migrations are
+applied before the daemon starts — and from then on only the library writes.
 
 Both entities (`ContactBlock` and `Contact`) are journaled from birth
 (`_journaled = true`, `_journalSecrets = []`, `_journalNoise = []`,
@@ -247,7 +253,10 @@ and the explicit empty-state line `No contacts yet.`.
 During prerender builds (`demo/hilos-website`), prerender `/contacts` as a
 static frame without reading the database (heading and loading state, matching
 `Terms` and `Privacy`); blocks and contacts arrive over the page subscription
-after mount (not in the code yet — HIL-2505).
+after mount. The site's `demo/hilos-website/frontend/scripts/prerenderSite.ts`
+renders it through its own wrapper and adds it to `sitemap.xml`, without a
+`prerender` flag in `HILOS_SITE_MAP`; with no line under the heading, the page
+carries no description tags.
 
 ## The Admin Section (/hilos/contacts), Actions And View Mode
 
@@ -472,12 +481,18 @@ the remaining React and Angular ordinary demos activate
 empty without contact seeds
 (not in the code yet — HIL-2501) (not in the code yet — HIL-2503).
 `demo/hilos-website` activates `HilosFeature::CONTACTS`, mounts `/contacts` (in
-prerender and sitemap) and `/hilos/contacts`, populates initial contacts once
-on deploy only while no blocks exist (leaving non-empty databases untouched:
-intro line `Questions, ideas or work together — write to the author.`, plus the
-`Author` and `Project` blocks), removes the old hardcoded author-contacts block
-from Home and About (leaving `To write to the author, see Contacts` on About),
-and deletes the old static contacts module (not in the code yet — HIL-2505).
+prerender and sitemap, and fifth in its header menu) and `/hilos/contacts`, and
+populates its contacts once on deploy only while no blocks exist, leaving
+non-empty databases untouched. The mechanism is the framework's install pair
+(`004_framework_install_contact_block.sql`, `005_framework_install_contact.sql`)
+followed by the site's own populating migration
+`006_populate_site_contacts.sql`, which writes the `Author` and `Project`
+blocks with their contacts; the intro line
+`Questions, ideas or work together — write to the author.` is the default of
+`contacts.intro_line` in the site's settings catalog
+(`HilosWebsiteSettingsCatalog`), not a row. The site's frontend code holds no
+contacts: Home and About carry only the line
+`To write to the author, see Contacts.` linking to `/contacts`.
 Residual dead-code cleanup across the epic belongs to HIL-2507.
 
 ## Anti-Patterns
@@ -493,7 +508,9 @@ Residual dead-code cleanup across the epic belongs to HIL-2507.
   Forward every block and contact mutation from the `ADMIN` page through
   gatekeeper handover to the single Contacts library agent, keep the twelve
   ordinary demos empty without seeds, and populate `demo/hilos-website` only
-  once on deploy while no blocks exist.
+  once on deploy while no blocks exist. Its populating migration is the only
+  write to the tables past the library, made with the daemon stopped; from then
+  on only the library writes.
 - **Do not create a dedicated table for the intro line.**
   Store the intro line under its setting key in the `HilosFeature::CONTACTS`
   settings catalog fragment and write it through `SettingsLibraryAgent`.

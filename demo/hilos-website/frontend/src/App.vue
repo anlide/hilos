@@ -68,10 +68,11 @@ const props = defineProps<{ authGate: AuthGate }>()
 // history page, the demo catalog, the video and the four pages of its factory
 // section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
-// backend serves (Hilos.php PAGES): the Analytics and Settings sections and the
-// delivery journal — mapped by the site itself, because those pages need the
-// project's context and hilosAdminViews leaves them out — the profile pages, and
-// the footer pages whose text is this site's.
+// backend serves (Hilos.php PAGES): the Analytics, Settings and Contacts
+// sections and the delivery journal — mapped by the site itself, because those
+// pages need the project's context and hilosAdminViews leaves them out — the
+// profile pages, the public Contacts page the header links to, and the footer
+// pages whose text is this site's.
 // Each descriptor is created once for this App instance; selecting a page
 // loads only its project wrapper and SDK section. The prose pages stay eager.
 const pages: Record<string, PageView<Component>> = {
@@ -86,6 +87,9 @@ const pages: Record<string, PageView<Component>> = {
   ...hilosAdminViews(),
   [HilosPages.SETTINGS]: lazyPage(() =>
     import('./views/Hilos/Settings/Settings.vue').then((m) => m.default),
+  ),
+  [HilosPages.CONTACTS]: lazyPage(() =>
+    import('./views/Hilos/Contacts/Contacts.vue').then((m) => m.default),
   ),
   [HilosPages.ANALYTICS]: lazyPage(() =>
     import('./views/Hilos/Analytics/Analytics.vue').then((m) => m.default),
@@ -117,6 +121,9 @@ const pages: Record<string, PageView<Component>> = {
   [HilosPages.PROFILE_DATA]: ProfileData,
   [HilosPages.PROFILE_SIGN_IN]: ProfileSignIn,
   [HilosPages.ABOUT]: About,
+  [HilosPages.PUBLIC_CONTACTS]: lazyPage(() =>
+    import('./views/Contacts/Contacts.vue').then((m) => m.default),
+  ),
   [HilosPages.TERMS]: Terms,
   [HilosPages.TERMS_HISTORY]: TermsHistory,
   [HilosPages.PRIVACY]: Privacy,
@@ -136,6 +143,7 @@ const headerLinks = [
   { page: PAGE_DEMOS, label: 'Demos' },
   { page: PAGE_VIDEO, label: 'Video' },
   { page: PAGE_HISTORY, label: 'History' },
+  { page: HilosPages.PUBLIC_CONTACTS, label: 'Contacts' },
 ].map(({ page, label }) => ({ page, label, href: router.path(page) ?? '' }))
 
 const hilosRouter = inject(hilosRouterKey, undefined)

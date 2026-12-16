@@ -1,8 +1,8 @@
 <!-- The public introduction, independent of the session. -->
 <script setup lang="ts">
+import { HilosPages } from '@hilos/core/base'
 import { HilosLink } from '@hilos/vue/base'
 
-import AuthorContacts from '../../contacts/AuthorContacts.vue'
 import {
   PAGE_DEMOS,
   PAGE_FACTORY,
@@ -17,6 +17,7 @@ const factoryHref = router.path(PAGE_FACTORY) ?? ''
 const demosHref = router.path(PAGE_DEMOS) ?? ''
 const videoHref = router.path(PAGE_VIDEO) ?? ''
 const historyHref = router.path(PAGE_HISTORY) ?? ''
+const contactsHref = router.path(HilosPages.PUBLIC_CONTACTS) ?? ''
 </script>
 
 <template>
@@ -63,9 +64,9 @@ const historyHref = router.path(PAGE_HISTORY) ?? ''
       </ul>
     </div>
 
-    <section aria-labelledby="home-contact-title">
-      <h2 id="home-contact-title">Contact the author</h2>
-      <AuthorContacts />
-    </section>
+    <p class="mb-0">
+      To write to the author, see
+      <HilosLink :to="contactsHref">Contacts</HilosLink>.
+    </p>
   </div>
 </template>

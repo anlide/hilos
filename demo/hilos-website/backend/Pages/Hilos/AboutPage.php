@@ -16,5 +16,5 @@ final class AboutPage extends AbstractHilosAboutPage
 
     // Maintain the About text dates by hand. Update MODIFIED_ON when the text changes.
     protected const ?string CREATED_ON = '2026-06-14';
-    protected const ?string MODIFIED_ON = '2026-11-26';
+    protected const ?string MODIFIED_ON = '2026-12-16';
 }

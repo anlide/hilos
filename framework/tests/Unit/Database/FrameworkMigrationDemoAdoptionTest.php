@@ -1133,6 +1133,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             3 => [122, 123],
             7 => [33, 34],
             10 => [25, 26],
+            12 => [4, 5],
         ];
         foreach ($projects as $index => $project) {
             $selected = array_column($schema->selectedUnits($project->facade), 'key');

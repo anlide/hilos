@@ -40,10 +40,11 @@ const menuLinks = [
   ['Demos', '/demos'],
   ['Video', '/video'],
   ['History', '/history'],
+  ['Contacts', '/contacts'],
 ] as const
 
 describe('App header menu', () => {
-  it('links to the four site pages in order', () => {
+  it('links to the five site pages in order', () => {
     const { links } = mountMenu('/')
 
     expect(

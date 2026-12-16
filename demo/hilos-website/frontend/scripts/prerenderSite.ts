@@ -21,6 +21,7 @@ import {
 import { appName, pageTitles } from '../src/pages/pageTitles.js'
 import { router } from '../src/pages/routes.js'
 import About from '../src/views/About/About.vue'
+import Contacts from '../src/views/Contacts/Contacts.vue'
 import Demos from '../src/views/Demos/Demos.vue'
 import Checks from '../src/views/Factory/Checks.vue'
 import Dark from '../src/views/Factory/Dark.vue'
@@ -38,6 +39,15 @@ const publicPages: Record<string, Component> = {
   [HilosPages.TERMS]: Terms,
   [HilosPages.PRIVACY]: Privacy,
   [HilosPages.LICENSE]: License,
+}
+
+/**
+ * Framework pages the site prerenders through its own wrapper: their Site map
+ * entry carries no prerender flag, so the loop over HILOS_PRERENDER_PAGES never
+ * reaches them. /contacts is written as its frame before any data arrives.
+ */
+const siteRenderedFrameworkPages: Record<string, Component> = {
+  [HilosPages.PUBLIC_CONTACTS]: Contacts,
 }
 
 /** The site's own static pages, prerendered alongside the framework pages. */
@@ -152,7 +162,10 @@ export async function renderSite(
     prerenderedRoutes.push(route)
   }
 
-  for (const [page, component] of Object.entries(projectPages)) {
+  for (const [page, component] of Object.entries({
+    ...siteRenderedFrameworkPages,
+    ...projectPages,
+  })) {
     const route = router.path(page)
     if (route === undefined) {
       continue

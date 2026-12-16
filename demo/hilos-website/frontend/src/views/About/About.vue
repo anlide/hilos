@@ -4,9 +4,9 @@ end of the text (HilosAboutPage), and this project owns the content. The page
 subscribes like any other but the framework page sends no payload, so nothing
 here depends on the socket. -->
 <script setup lang="ts">
+import { HilosPages } from '@hilos/core/base'
 import { HilosAboutPage, HilosLink } from '@hilos/vue/base'
 
-import AuthorContacts from '../../contacts/AuthorContacts.vue'
 import {
   PAGE_DEMOS,
   PAGE_FACTORY,
@@ -21,6 +21,7 @@ const factoryHref = router.path(PAGE_FACTORY) ?? ''
 const demosHref = router.path(PAGE_DEMOS) ?? ''
 const videoHref = router.path(PAGE_VIDEO) ?? ''
 const historyHref = router.path(PAGE_HISTORY) ?? ''
+const contactsHref = router.path(HilosPages.PUBLIC_CONTACTS) ?? ''
 </script>
 
 <template>
@@ -42,6 +43,9 @@ const historyHref = router.path(PAGE_HISTORY) ?? ''
       <HilosLink :to="historyHref">the history of the project</HilosLink> since
       2009.
     </p>
-    <AuthorContacts />
+    <p>
+      To write to the author, see
+      <HilosLink :to="contactsHref">Contacts</HilosLink>.
+    </p>
   </HilosAboutPage>
 </template>

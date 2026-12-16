@@ -1,13 +1,12 @@
 import { enableAutoUnmount, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { AUTHOR_CONTACTS } from '../../contacts/authorContacts.js'
 import About from './About.vue'
 
 enableAutoUnmount(afterEach)
 
 describe('About', () => {
-  it('shows three project paragraphs with four links before the author contacts', () => {
+  it('shows three project paragraphs with four links and a link to Contacts', () => {
     const wrapper = mount(About)
     const lead = wrapper.get('[data-id="hilos-page-head"] + p.lead').element
     const site = lead.nextElementSibling
@@ -20,13 +19,14 @@ describe('About', () => {
       contacts?.localName,
     ]).toEqual(['p', 'p', 'p'])
     expect(
-      [lead, site, navigation].map((paragraph) =>
+      [lead, site, navigation, contacts].map((paragraph) =>
         paragraph?.textContent?.replace(/\s+/g, ' ').trim(),
       ),
     ).toEqual([
       'This is the official website of Hilos — a PHP framework for real-time, no-refresh web applications, where a daemon, its workers and agents hold the live state and the browser follows it over a WebSocket.',
       "The site is itself an application on Hilos, built from the same SDK as the framework's demos and by the same factory that builds the framework.",
       'On it: what Hilos is, how the factory works, the demos, a video and the history of the project since 2009.',
+      'To write to the author, see Contacts.',
     ])
     expect(
       Array.from(navigation?.querySelectorAll('a') ?? [], (link) => [
@@ -40,13 +40,11 @@ describe('About', () => {
       ['the history of the project', '/history'],
     ])
 
-    expect(contacts?.textContent?.replace(/\s+/g, ' ')).toContain(
-      'Hilos is made by',
-    )
-    const contactLinks =
-      contacts?.nextElementSibling?.querySelectorAll('a[href]')
     expect(
-      Array.from(contactLinks ?? [], (link) => link.getAttribute('href')),
-    ).toEqual(AUTHOR_CONTACTS.map((contact) => contact.href))
+      Array.from(contacts?.querySelectorAll('a') ?? [], (link) => [
+        link.textContent?.replace(/\s+/g, ' ').trim(),
+        link.getAttribute('href'),
+      ]),
+    ).toEqual([['Contacts', '/contacts']])
   })
 })
