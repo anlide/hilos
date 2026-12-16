@@ -11,12 +11,14 @@ use Hilos\Core\Daemon\ActionPageDelivery;
 use Hilos\Core\Daemon\PendingPageIndex;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
+use Hilos\Socket\Client\WebSocketClient;
 
-/** One browser control shared by the exact returns of an open registration. */
+/** Browser controls and exact return proofs of one open registration. */
 final class PageOpeningRecovery
 {
     public bool $enqueued = false;
 
+    /** A control for the whole opening has started. */
     public bool $started = false;
 
     public bool $openingReturned = false;
@@ -27,7 +29,14 @@ final class PageOpeningRecovery
     /** Exact accepted request available to new actions after the first control starts. */
     public ?string $pendingActionDeliveryId = null;
 
-    /** @var ?Closure(self): array{PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, bool} Source and writer wait */
+    /** Exact NODE UPDATE that earned the queued frame's place. */
+    public ?string $queuedNodeUpdateDeliveryId = null;
+
+    /**
+     * @var ?Closure(self, WebSocketClient): array{
+     *     PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, bool, ?Closure(): void
+     * } Source, writer wait, and optional readmission after the frame is discarded
+     */
     public ?Closure $writerSource = null;
 
     public ?PolicyPageRecoverySource $policy = null;
@@ -58,16 +67,17 @@ final class PageOpeningRecovery
     }
 
     /**
+     * @param WebSocketClient $client Original socket owning the opening
      * @param PageOpeningRecoveryBasis $basis Exact addressed return or local recovery fact
      * @param bool $ready Whether the return may release a browser control
      */
-    public function remember(PageOpeningRecoveryBasis $basis, bool $ready): void
+    public function remember(WebSocketClient $client, PageOpeningRecoveryBasis $basis, bool $ready): void
     {
         if ($this->started && $basis->action === null && !isset($this->waiting[$basis->deliveryId])) {
             return;
         }
         if ($ready) {
-            if (!$this->started) {
+            if ($this->admitsBrowserBasis($client, $basis)) {
                 self::rememberLatest($this->ready, $basis);
             }
             if ($basis->action !== null) {
@@ -83,12 +93,13 @@ final class PageOpeningRecovery
     }
 
     /**
+     * @param WebSocketClient $client Original socket owning the opening
      * @param RelayedPageRecovery $relay Live local authority admitted for this opening
      * @param bool $ready Whether the returned attempt was eligible for a browser control
      */
-    public function rememberRelay(RelayedPageRecovery $relay, bool $ready): void
+    public function rememberRelay(WebSocketClient $client, RelayedPageRecovery $relay, bool $ready): void
     {
-        if ($ready && !$this->started) {
+        if ($ready && $this->admitsBrowserBasis($client, $relay)) {
             $this->relay = $relay;
         }
         if ($this->currentRelayAction()?->deliveryId !== $this->openingId) {
@@ -131,48 +142,67 @@ final class PageOpeningRecovery
         return isset($this->waiting[$deliveryId]) && ($this->waiting[$deliveryId]->currentParams)() !== null;
     }
 
-    /** Fixes the browser frame while the opening can still accept exact FIFO proofs. */
-    public function startWrite(): void
+    /**
+     * Fixes the browser frame while the opening can still accept exact FIFO proofs.
+     *
+     * @param ?string $nodeUpdateDeliveryId Exact UPDATE being recovered, or null for a whole opening
+     */
+    public function startWrite(?string $nodeUpdateDeliveryId): void
     {
-        $this->started = true;
         $this->enqueued = false;
+        $this->queuedNodeUpdateDeliveryId = null;
         $this->writerSource = null;
-        $this->policy = null;
+        if ($nodeUpdateDeliveryId === null) {
+            $this->started = true;
+            $this->policy = null;
+        }
     }
 
     /**
      * @param PendingPageIndex $pages Original address boundaries of this socket master
-     * @param string $acceptKey Original socket owning the opening
+     * @param WebSocketClient $client Original socket owning the opening
+     * @param ?string $queuedUpdate Exact UPDATE allowed to use an existing position, or null for a new selection
      * @return array{PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, list<int>, bool} Source and waits
      */
-    public function readySource(PendingPageIndex $pages, string $acceptKey): array
+    public function readySource(PendingPageIndex $pages, WebSocketClient $client, ?string $queuedUpdate = null): array
     {
+        $current = fn (PageOpeningRecoveryBasis|RelayedPageRecovery $source): bool => $this->admitsBrowserBasis($client, $source);
         $boundaries = [];
-        $available = static function (PageOpeningRecoveryBasis|RelayedPageRecovery $source) use ($pages, &$boundaries): bool {
+        $available = static function (PageOpeningRecoveryBasis|RelayedPageRecovery $source) use ($pages, $queuedUpdate, &$boundaries): bool {
+            if ($queuedUpdate !== null && $source->deliveryId !== $queuedUpdate) {
+                return false;
+            }
             $boundary = $source->sourceId === null ? null : $pages->blockingNodeAddress($source->nodeId, $source->sourceId);
             if ($boundary !== null) {
                 $boundaries[$boundary] = true;
             }
             return $boundary === null;
         };
-        $basis = self::firstLive($this->ready, $available);
+        $basis = self::firstLive($this->ready, $available, $current);
         if ($basis !== null) {
             return [$basis, [], false];
         }
         $relay = $this->currentRelay();
+        if ($relay !== null && !$current($relay)) {
+            $this->relay = $relay = null;
+        }
         if ($relay !== null && $available($relay)) {
             return [$relay, [], false];
+        }
+        if ($queuedUpdate !== null) {
+            return [null, array_keys($boundaries), false];
         }
         if ($this->policy !== null && ($this->policy->currentParams)() === null) {
             $this->policy = null;
         }
-        if ($this->policy !== null && $boundaries === []) {
+        // A written exact UPDATE covers this address. An accepted refinement can wake the same mirror.
+        if ($this->policy !== null && $boundaries === [] && !$client->coversWrittenNodeUpdate()) {
             if (($this->policy->currentProof)() === null) {
                 // Discard the unstarted frame and keep the opening eligible on the next usable proof.
                 $this->policy->awaitProof();
                 return [null, [], false];
             }
-            return $this->policy->ready($pages, $acceptKey, $this->page) ? [$this->policy, [], false] : [null, [], true];
+            return $this->policy->ready($pages, $client->acceptKey, $this->page) ? [$this->policy, [], false] : [null, [], true];
         }
         return [null, array_keys($boundaries), false];
     }
@@ -211,6 +241,16 @@ final class PageOpeningRecovery
     }
 
     /**
+     * @param WebSocketClient $client Original socket owning the opening
+     * @param PageOpeningRecoveryBasis|RelayedPageRecovery $source Exact return under consideration
+     * @return bool Whether the candidate can still supply a browser control
+     */
+    private function admitsBrowserBasis(WebSocketClient $client, PageOpeningRecoveryBasis|RelayedPageRecovery $source): bool
+    {
+        return !$this->started && $client->admitsOpeningRecoveryBasis($this, $source);
+    }
+
+    /**
      * @param array<string, PageOpeningRecoveryBasis> Live authority under one purpose per source node
      * @param PageOpeningRecoveryBasis $basis Exact return that can advance that authority
      */
@@ -228,12 +268,13 @@ final class PageOpeningRecovery
     /**
      * @param array<string, PageOpeningRecoveryBasis> $bases Candidate returns owned by this opening
      * @param ?Closure(PageOpeningRecoveryBasis): bool $available Whether the caller can use the live basis yet
+     * @param ?Closure(PageOpeningRecoveryBasis): bool $current Whether the basis still owns its browser obligation
      * @return ?PageOpeningRecoveryBasis First usable basis after removing expired authority
      */
-    private static function firstLive(array &$bases, ?Closure $available): ?PageOpeningRecoveryBasis
+    private static function firstLive(array &$bases, ?Closure $available, ?Closure $current = null): ?PageOpeningRecoveryBasis
     {
         foreach ($bases as $key => $basis) {
-            if ($basis->session?->session->endReason() !== null || ($basis->currentParams)() === null) {
+            if (($current !== null && !$current($basis)) || $basis->session?->session->endReason() !== null || ($basis->currentParams)() === null) {
                 unset($bases[$key]);
             } elseif ($available === null || $available($basis)) {
                 return $basis;

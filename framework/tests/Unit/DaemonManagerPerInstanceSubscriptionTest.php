@@ -13,6 +13,7 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentIdleTracker;
@@ -61,6 +62,7 @@ use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use LogicException;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
@@ -72,10 +74,12 @@ use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionProperty;
+use stdClass;
 use WeakReference;
 
 require_once __DIR__ . '/DaemonManagerLeaderPageRecoveryTest.php';
 require_once __DIR__ . '/SignalRouterPerInstancePageRoutingTest.php';
+require_once __DIR__ . '/WebSocketClientTestProbe.php';
 require_once __DIR__ . '/ConnectionRosterReconcilerTest.php';
 
 /**
@@ -316,7 +320,7 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         $this->assertSame([], $manager->deliveries());
     }
 
-    public function testNodeLeavingAndRejoiningRebindsThePageAndSendsFreshSubscribes(): void
+    public function testNodeLeavingAndRejoiningRebindsThePageAndRequestsFreshSubscribes(): void
     {
         $this->enableCluster();
         $peer = NodeIdentity::of('node-B', 'Node node-B', NodeRole::Master, []);
@@ -324,17 +328,33 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         $manager = $this->manager();
         $server = new LeaderPageRecoveryServer();
         $manager->registerServer($server);
-        $server->attach(new LeaderPageRecoveryClient(self::ACCEPT_KEY));
-        $this->queueSubscribe(PerInstanceNodePage::PAGE, ['nodeId' => 'node-B']);
+        $frames = [];
+        $server->attach(new NodeRerouteTestClient(
+            self::ACCEPT_KEY,
+            static function (string $acceptKey, DeliveryFrame $frame) use (&$frames): void {
+                $frames[] = [$acceptKey, json_decode($frame->json, true, flags: JSON_THROW_ON_ERROR)];
+            },
+        ));
+        $params = ['nodeId' => 'node-B', 'filter' => 'accepted'];
+        $control = [
+            self::ACCEPT_KEY,
+            ['type' => SignalConstants::PAGE_RESUBSCRIBE, 'data' => ['page' => PerInstanceNodePage::PAGE, 'params' => $params]],
+        ];
+        $this->queueSubscribe(PerInstanceNodePage::PAGE, $params);
         $manager->drainQueue();
         $this->assertSame('node-B', Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->agentNode);
+        $this->assertNull(Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->socketDeliveryId);
+        $frames = [];
+        $agentDeliveriesBeforeMove = count($manager->addressed());
         $manager->forgetDeliveries();
 
         Hilos::$cluster->registry()->markOffline('node-B', microtime(true));
         $manager->onNodeLeft(ClusterNode::fromIdentity($peer, false, microtime(true)));
         $manager->drainQueue();
         $this->assertSame(PerInstanceFallbackAgent::AGENT_TYPE, Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->agentType);
-        $this->assertContains(
+        $this->assertSame($params, Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->params);
+        $this->assertSame([$control], $frames);
+        $this->assertNotContains(
             SignalTypeConstants::PAGE_SUBSCRIBE . '@' . PerInstanceFallbackAgent::AGENT_TYPE,
             $manager->deliveries(),
         );
@@ -343,10 +363,17 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         $manager->onNodeJoined(ClusterNode::fromIdentity($peer, true, microtime(true)));
         $manager->drainQueue();
         $this->assertSame('node-B', Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->agentNode);
-        $this->assertContains(
+        $this->assertSame($params, Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->params);
+        $this->assertSame([$control, $control], $frames);
+        $this->assertContains(SignalTypeConstants::PAGE_UNSUBSCRIBE . '@' . PerInstanceFallbackAgent::AGENT_TYPE, $manager->deliveries());
+        $this->assertNotContains(
             SignalTypeConstants::PAGE_SUBSCRIBE . '@node-B/' . PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE,
-            $manager->addressed(),
+            array_slice($manager->addressed(), $agentDeliveriesBeforeMove),
         );
+
+        $manager->onNodeJoined(ClusterNode::fromIdentity($peer, true, microtime(true)));
+        $manager->drainQueue();
+        $this->assertSame([$control, $control], $frames);
     }
 
     public function testNodeRerouteRetainsItsIndexedCohortAndDoesNotOverwriteANewerSubscription(): void
@@ -358,9 +385,13 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         Hilos::$sr = new PerInstanceIndexOnlyTestRouter();
         $server = new LeaderPageRecoveryServer();
         $manager->registerServer($server);
+        $frames = [];
+        $record = static function (string $acceptKey, DeliveryFrame $frame) use (&$frames): void {
+            $frames[] = [$acceptKey, json_decode($frame->json, true, flags: JSON_THROW_ON_ERROR)];
+        };
         for ($index = 0; $index < 260; $index++) {
             $acceptKey = 'node-viewer-' . $index;
-            $server->attach(new LeaderPageRecoveryClient($acceptKey));
+            $server->attach(new NodeRerouteTestClient($acceptKey, $record));
             Hilos::$sr->subscribeToPage(PerInstanceNodePage::PAGE,
                 new WebSocketPageSubscribeSignalDTO($acceptKey, PerInstanceNodePage::PAGE, ['nodeId' => 'node-B']));
             Hilos::$sr->bindPageAgent($acceptKey, PerInstanceNodePage::PAGE, PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE, null, 'node-B');
@@ -374,14 +405,19 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         Hilos::$sr->bindPageAgent('node-viewer-259', PerInstanceChatPage::PAGE, PerInstanceChatPage::SUBSCRIPTION_AGENT_TYPE, 'replacement');
         $replacement = Hilos::$sr->pageSubscription('node-viewer-259');
         $state = SignalDispatcherFixture::owner($manager)->retainedState();
-        for ($portion = 0; $portion < 256 && $state->effects !== []; $portion++) {
+        for ($portion = 0; $portion < 256 && ($state->effects !== [] || count($frames) < 259); $portion++) {
             $manager->drainQueue();
         }
+        $manager->drainQueue();
         self::assertSame([], $state->effects);
         self::assertSame($replacement, Hilos::$sr->pageSubscription('node-viewer-259'));
         self::assertSame(PerInstanceFallbackAgent::AGENT_TYPE, Hilos::$sr->pageSubscription('node-viewer-258')->agentType);
-        self::assertSame(array_map(static fn(int $index): string => 'node-viewer-' . $index, range(0, 258)),
-            new ReflectionProperty(PerInstanceMasterTestManager::class, 'workerServer')->getValue($manager)->subscribeAcceptKeys);
+        $control = [
+            'type' => SignalConstants::PAGE_RESUBSCRIBE,
+            'data' => ['page' => PerInstanceNodePage::PAGE, 'params' => ['nodeId' => 'node-B']],
+        ];
+        self::assertSame(array_map(static fn (int $index): array => ['node-viewer-' . $index, $control], range(0, 258)), $frames);
+        self::assertSame([], new ReflectionProperty(PerInstanceMasterTestManager::class, 'workerServer')->getValue($manager)->subscribeAcceptKeys);
     }
 
     public function testAQueuedOldOwnerUnsubscribeCannotUseAReplacementSubscription(): void
@@ -1200,6 +1236,27 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
             new SignalName($signalName),
             $data,
         );
+    }
+}
+
+final class NodeRerouteTestClient extends WebSocketClientTestProbe
+{
+    /**
+     * @param string $acceptKey Address under test
+     * @param Closure(string, DeliveryFrame): void $record Shared sink that retains delivery order across sockets
+     */
+    public function __construct(string $acceptKey, private readonly Closure $record)
+    {
+        $this->acceptKey = $acceptKey;
+        $this->socket = new stdClass();
+        $this->handshakeCompleted = true;
+    }
+
+    /** @param DeliveryFrame $frame Queued browser frame recorded in socket admission order */
+    public function sendDeliveryFrame(DeliveryFrame $frame): void
+    {
+        parent::sendDeliveryFrame($frame);
+        ($this->record)($this->acceptKey, $frame);
     }
 }
 

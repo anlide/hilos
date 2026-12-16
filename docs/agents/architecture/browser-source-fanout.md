@@ -204,11 +204,10 @@ It must not query daemon state directly.
 Every source master watches the available consensus epoch (leader id and term,
 with quorum), including a source that stays follower after the election. A new
 available epoch starts a bounded walk over that master's immutable subscription
-records. Topology selects only `CLUSTER` + `LEADER` page owners; NODE, POLICY
-and standalone pages keep their existing paths. Before addressing each socket,
-the walk checks that its current subscription still matches. A newer epoch
-replaces an unfinished walk; a stable epoch does not duplicate it, and an
-unavailable leader sends nothing.
+records. Topology limits this walk to `CLUSTER` + `LEADER` page owners.
+Before addressing each socket, the walk checks that its current subscription
+still matches. A newer epoch replaces an unfinished walk. A stable epoch does
+not duplicate it, and an unavailable leader sends nothing.
 
 The master queues `page_resubscribe {page,params}` to that exact accept key
 through existing `WS_USER` delivery. The browser replies on the same socket
@@ -220,6 +219,37 @@ window/row cache and replicates no subscription registry; its private epoch and
 cursor only schedule its own walk and lose meaning on restart. Browser scope,
 filters, focus and facets survive; actions are never replayed. This owner change
 is separate from the failed-delivery debt and flush ordering described below.
+
+### A changed NODE serving address
+
+Departure or return of the node named by a `NODE_PARAM` page can switch its
+serving address between the replica and the configured fallback. When the
+address changes, the socket master routes `page_unsubscribe` to the previous
+owner, rechecks the current opening and the selected address, settles eligible
+pending attempts captured by the event, and binds the new address. The address
+change warrants recovery even for an already answered page. If the serving
+address stays the same, only captured pending attempts can trigger recovery,
+and the binding stays in place.
+
+The master reads the current registration after any bind and admits an
+addressed `WS_USER` `page_resubscribe {page,params}` for that opening on the
+same socket. Each changed binding takes its own place in the outgoing queue.
+Before offering its first byte, the writer checks the original socket,
+identity, opening and binding. A superseded control is dropped in place. The
+writer waits for the master's verdict on parsed updates and encodes the full
+accepted address, including the node parameter (such as `nodeId`) and any
+accepted filters. A first written byte or a retained TLS prefix fixes the
+frame through completion. A later update can still ask for its own ordinary
+recovery if it loses its owner. The accept key and `deliveryId` stay in
+server-side routing and delivery.
+
+The matching tab sends an ordinary `page_subscribe` on the same socket with
+its current `tableWindows`. The new attempt follows the ordinary subscribe
+guards, registers the viewer in the selected worker's local mirror, and
+returns one complete `page_response`. Once the new opening takes over,
+server-side delivery drops a late ordinary `page_response` tagged with the
+previous attempt's `deliveryId`.
+See the [page subscription wire protocol](../frontend/wire-protocol.md#page-subscriptions-01).
 
 ### A changed POLICY worker
 

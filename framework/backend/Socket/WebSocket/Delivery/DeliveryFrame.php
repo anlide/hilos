@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\WebSocket\Delivery;
 
+use Closure;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\PageRerouteRefusalSource;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\PageSubscription;
 use Hilos\Socket\WebSocket\DTO\PageSubscriptionProof;
 use JsonException;
 use stdClass;
@@ -30,6 +32,8 @@ final class DeliveryFrame
      * @param bool $recovery Whether the socket accepted this control under a recovery lifetime
      * @param ?PageRerouteRefusalSource $reroute Registration owed a refusal while the frame waits for the socket
      * @param bool $subscriptionIndependentRefusal Whether a master already proved this correlated refusal
+     * @param ?Closure(): ?PageSubscription $nodeRecovery NODE registration while its original recovery scope still holds
+     * @param bool $nodeUpdateRecovery Whether the guard also requires the exact lost NODE update
      */
     private function __construct(
         public readonly string $json,
@@ -40,6 +44,8 @@ final class DeliveryFrame
         public readonly bool $recovery = false,
         public readonly ?PageRerouteRefusalSource $reroute = null,
         public readonly bool $subscriptionIndependentRefusal = false,
+        public readonly ?Closure $nodeRecovery = null,
+        public readonly bool $nodeUpdateRecovery = false,
     ) {
     }
 
@@ -113,12 +119,17 @@ final class DeliveryFrame
     }
 
     /**
-     * @param string $deliveryId Exact request ended by the recovery control
+     * @param string $deliveryId Exact request or opening authorizing the recovery control
+     * @param ?Closure(): ?PageSubscription $nodeRecovery Live registration for an exact NODE bind
+     * @param bool $nodeUpdateRecovery Whether the guard requires the exact lost NODE update
      * @return self Prepared text with the local lifetime of the accepted recovery
      */
-    public function withRecoveryScope(string $deliveryId): self
+    public function withRecoveryScope(string $deliveryId, ?Closure $nodeRecovery = null, bool $nodeUpdateRecovery = false): self
     {
-        return new self($this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, $deliveryId, recovery: true);
+        return new self(
+            $this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, $deliveryId,
+            recovery: true, nodeRecovery: $nodeRecovery, nodeUpdateRecovery: $nodeUpdateRecovery,
+        );
     }
 
     /** @return self Correlated transport refusal that remains owed if a held subscription is canceled */

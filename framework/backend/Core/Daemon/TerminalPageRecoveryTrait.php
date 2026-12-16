@@ -16,6 +16,7 @@ use Hilos\Hilos;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\Delivery\PageOpeningRecovery;
 use Hilos\Socket\WebSocket\Delivery\PageOpeningRecoveryBasis;
 use Hilos\Socket\WebSocket\Delivery\PolicyPageRecoverySource;
@@ -67,8 +68,10 @@ trait TerminalPageRecoveryTrait
         $policy = $pendingOrdinary
             && AgentRegistry::placement(Hilos::appClass()::AGENTS[AgentId::fromId($pending->agentId)->type] ?? null) === AgentPlacement::POLICY;
         $localPolicyLoss = $localLoss && $policy;
+        $nodeUpdate = $request instanceof WebSocketPageUpdateSubscriptionSignalDTO && $pending?->handoff === false
+            && $client->isAcceptedNodePageUpdate($page, $deliveryId);
         $latest = ($admission !== null && !$pending?->handoff) || ($policy && ($relayedOrdinary || $localLoss))
-            ? $client->isAcceptedPageDelivery($deliveryId) : $client->isLatestPageDelivery($deliveryId);
+            ? $client->isAcceptedPageDelivery($deliveryId) : ($nodeUpdate || $client->isLatestPageDelivery($deliveryId));
         if (($request === null && $policySettlement === null && ($requiresRequest || $admission === null || !$latest))
             || ($pending?->handoff && !self::samePageParams($request?->params, $params))) {
             return;
@@ -161,7 +164,7 @@ trait TerminalPageRecoveryTrait
                 );
             }
         }
-        $currentParams = $admission === null && !$localPolicyLoss && $latest && !$hasOpeningRecovery && $recovery === null
+        $currentParams = $admission === null && !$localPolicyLoss && $latest && (!$hasOpeningRecovery || $nodeUpdate) && $recovery === null
             ? $this->canceledPageRecoveryParams($client, $page, $subscribe, null) : null;
         if ($request !== null) {
             $client->cancelDelivery($page, $deliveryId);
@@ -273,7 +276,7 @@ trait TerminalPageRecoveryTrait
             }
         };
         $pages = $this->pendingPageIndex();
-        [$source, $boundaries] = $recovery->readySource($pages, $acceptKey);
+        [$source, $boundaries] = $recovery->readySource($pages, $client);
         $params = $source === null ? null : ($source->currentParams)();
         if ($params === null) {
             foreach ($boundaries as $boundary) {
@@ -286,12 +289,19 @@ trait TerminalPageRecoveryTrait
             return;
         }
         $pages->takeCompletionRecovery($acceptKey, $page);
+        $nodeUpdateDeliveryId = $client->openingRecoveryNodeUpdateId($recovery, $source);
+        if ($client->nodeRecoveryMatchesOpeningSource($recovery, $nodeUpdateDeliveryId, $params)) {
+            return;
+        }
         try {
             $message = $this->prepareSignalFrame(self::terminalPageRecoverySignal($acceptKey, $page, $params));
             if ($message !== null) {
                 $relay = $source instanceof RelayedPageRecovery ? $source : null;
-                $recovery->writerSource = self::openingRecoveryWriter($pages, $acceptKey, $page, $resume);
+                $recovery->writerSource = $this->openingRecoveryWriter($pages, $resume);
                 $client->sendPageRecovery($page, $deliveryId, $message, $recovery, $relay);
+                if ($recovery->enqueued) {
+                    $recovery->queuedNodeUpdateDeliveryId = $nodeUpdateDeliveryId;
+                }
             }
         } catch (InvalidFormatException $failure) {
             Logger::error("Failed to prepare recovery for acceptKey {$acceptKey}: " . $failure->getMessage());
@@ -301,20 +311,29 @@ trait TerminalPageRecoveryTrait
 
     /**
      * @param PendingPageIndex $pages Source addresses and their freeze effects
-     * @param string $acceptKey Connection owning the packed frame
-     * @param string $page Page of the exact opening
      * @param Closure(SignalDispatch): Generator<int, void> $resume Wake for the still-current frame
-     * @return Closure(PageOpeningRecovery): array{PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, bool} Source and wait
+     * @return Closure(PageOpeningRecovery, WebSocketClient): array{
+     *     PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null, bool, ?Closure(): void
+     * } Source, wait, and readmission after discarding an obsolete UPDATE position
      */
-    private static function openingRecoveryWriter(PendingPageIndex $pages, string $acceptKey, string $page, Closure $resume): Closure
+    private function openingRecoveryWriter(PendingPageIndex $pages, Closure $resume): Closure
     {
         $waiting = [];
-        return static function (PageOpeningRecovery $recovery) use ($pages, $acceptKey, $page, $resume, &$waiting): array {
-            [$source, $boundaries, $waitingForPolicy] = $recovery->readySource($pages, $acceptKey);
+        $readmit = fn () => $this->queueSignalEffectInDispatch($resume, null, defer: true);
+        return static function (PageOpeningRecovery $recovery, WebSocketClient $client) use ($pages, $resume, $readmit, &$waiting): array {
+            $queuedUpdate = $recovery->queuedNodeUpdateDeliveryId;
+            [$source, $boundaries, $waitingForPolicy] = $recovery->readySource($pages, $client, $queuedUpdate);
+            if ($queuedUpdate !== null && $source === null && $boundaries === []) {
+                [$next] = $recovery->readySource($pages, $client);
+                $params = $next === null ? null : ($next->currentParams)();
+                $nextUpdate = $client->openingRecoveryNodeUpdateId($recovery, $next);
+                $covered = $params !== null && $client->nodeRecoveryMatchesOpeningSource($recovery, $nextUpdate, $params);
+                return [null, false, $covered ? null : $readmit];
+            }
             foreach ($boundaries as $boundary) {
                 if (!isset($waiting[$boundary])) {
                     $waiting[$boundary] = true;
-                    $pages->deferRecoveryEffect($boundary, $acceptKey, $page, static function (SignalDispatch $retry) use (
+                    $pages->deferRecoveryEffect($boundary, $client->acceptKey, $recovery->page, static function (SignalDispatch $retry) use (
                         $boundary, $resume, &$waiting,
                     ): Generator {
                         unset($waiting[$boundary]);
@@ -322,7 +341,7 @@ trait TerminalPageRecoveryTrait
                     });
                 }
             }
-            return [$source, $waitingForPolicy || $boundaries !== []];
+            return [$source, $waitingForPolicy || $boundaries !== [], null];
         };
     }
 
@@ -384,7 +403,8 @@ trait TerminalPageRecoveryTrait
     ): void {
         $acceptKey = $client->acceptKey;
         $pages = $this->pendingPageIndex();
-        if (!$client->isLatestPageDelivery($deliveryId) || $pages->get($acceptKey, $deliveryId) !== null
+        $nodeUpdate = $client->isAcceptedNodePageUpdate($page, $deliveryId);
+        if ((!$nodeUpdate && !$client->isLatestPageDelivery($deliveryId)) || $pages->get($acceptKey, $deliveryId) !== null
             || $client->isDeliveryPending($page, $deliveryId)) {
             return;
         }
@@ -406,11 +426,20 @@ trait TerminalPageRecoveryTrait
             return;
         }
         try {
-            $message = $this->prepareSignalFrame(self::terminalPageRecoverySignal($acceptKey, $page, $params));
-            if ($message !== null) {
-                $client->sendPageRecovery($page, $deliveryId, $message);
-                $this->cancelPendingPageDeliveries($dispatch, $acceptKey, $page, cancelSocket: false);
+            if ($nodeUpdate && $client->hasUnstartedNodeRecoveryForUpdate($page, $deliveryId)) {
+                return;
             }
+            $message = $this->prepareSignalFrame(self::terminalPageRecoverySignal($acceptKey, $page, $params));
+            if ($message === null) {
+                return;
+            }
+            if ($nodeUpdate) {
+                // This attempt has already settled. The binding's own recovery may still be parked.
+                $client->sendNodePageUpdateRecovery($page, $deliveryId, $message);
+                return;
+            }
+            $client->sendPageRecovery($page, $deliveryId, $message);
+            $this->cancelPendingPageDeliveries($dispatch, $acceptKey, $page, cancelSocket: false);
         } catch (InvalidFormatException $failure) {
             Logger::error("Failed to prepare recovery for acceptKey {$acceptKey}: " . $failure->getMessage());
             $this->queueSignalEffectInDispatch($resume, $dispatch, defer: true);

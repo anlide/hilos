@@ -19344,6 +19344,8 @@ abstract class DaemonManager extends BaseManager implements
         }
         $pages = $this->pendingPageIndex();
         $latest = null;
+        $canceledNodeUpdate = null;
+        $canceledOpening = false;
         $policyStop = null;
         foreach ($addresses as $address) {
             yield;
@@ -19359,11 +19361,17 @@ abstract class DaemonManager extends BaseManager implements
             }
             $request = $client->pendingPageDeliveryRequest($registration->page, $address->deliveryId);
             if ($request !== null && self::samePageParams($request->params, $pending->params)) {
+                if ($bind === null && !$pending->handoff && $request instanceof WebSocketPageUpdateSubscriptionSignalDTO
+                    && $client->isAcceptedNodePageUpdate($registration->page, $address->deliveryId)) {
+                    $canceledNodeUpdate = $address->deliveryId;
+                }
+                $canceledOpening = $canceledOpening || $address->deliveryId === $registration->socketDeliveryId;
                 $client->cancelDelivery($registration->page, $address->deliveryId);
                 if ($stopped && $bind === null && !$pending->handoff && $address->nodeId === null
                     && AgentRegistry::placement(Hilos::appClass()::AGENTS[AgentId::fromId($pending->agentId)->type] ?? null)
                         === AgentPlacement::POLICY
-                    && ($policyStop === null || $address->deliveryId === $registration->socketDeliveryId)) {
+                    && ($policyStop === null || $address->deliveryId === $registration->socketDeliveryId
+                        || ($policyStop->deliveryId !== $registration->socketDeliveryId && $address->deliveryId === $canceledNodeUpdate))) {
                     $policyStop = $address;
                 }
             }
@@ -19386,12 +19394,12 @@ abstract class DaemonManager extends BaseManager implements
         if ($bind !== null) {
             $original->router->bindPageAgent($original->acceptKey, $registration->page, $bind->agentType, $bind->agentIndex, $bind->agentNode);
         }
-        if ($registration->socketDeliveryId === null) {
-            $this->queueCompletedPageRecovery($original, $current);
-            return;
-        }
         $bound = $original->router->pageSubscription($original->acceptKey);
         $target = new PageSubscriptionContext($original->router, $original->acceptKey, $bound);
+        if ($registration->socketDeliveryId === null) {
+            $this->queueCompletedPageRecovery($target, static fn (): bool => $current($target));
+            return;
+        }
         if ($policyStop !== null && $current($target)) {
             $params = $this->canceledPageRecoveryParams($client, $registration->page, null, null, sharedOpening: true);
             if ($params !== null) {
@@ -19406,8 +19414,13 @@ abstract class DaemonManager extends BaseManager implements
             }
             return;
         }
+        $socketGuard = $bind === null ? null : $dispatch->clientTarget?->sessionGuard($client->sessionTokenHash);
+        if ($bind !== null && $socketGuard === null) {
+            return;
+        }
         yield from $this->admitRegistrationRecoveryControl(
-            $target, WeakReference::create($client), static fn (): bool => $current($target), $addresses, $latest, $bind, $stopped,
+            $target, WeakReference::create($client), static fn (): bool => ($socketGuard === null || $socketGuard()) && $current($target),
+            $addresses, $latest, $canceledOpening ? null : $canceledNodeUpdate, $bind, $stopped,
         );
     }
 
@@ -19417,6 +19430,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param Closure(): bool $current Original identity and exact registration after binding
      * @param array<int, PendingPageRecoveryAddress> $addresses Attempts already canceled or settled by the original effect
      * @param ?string $latest Latest original request when the cancellation was admitted
+     * @param ?string $canceledNodeUpdate Last accepted NODE update actually canceled on the unchanged binding
      * @param ?PageAgentAddress $bind Serving address selected by this fact, if it bound the page
      * @param bool $stopped Whether any subsequent update ends this stop control
      * @param bool $revalidate Whether a failed enqueue waited on a subsequent freeze boundary
@@ -19432,6 +19446,7 @@ abstract class DaemonManager extends BaseManager implements
         Closure $current,
         array $addresses,
         ?string $latest,
+        ?string $canceledNodeUpdate,
         ?PageAgentAddress $bind,
         bool $stopped,
         bool $revalidate = false,
@@ -19440,7 +19455,7 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
         $resume = fn (): Generator => $this->admitRegistrationRecoveryControl(
-            $target, $socket, $current, $addresses, $latest, $bind, $stopped, revalidate: true,
+            $target, $socket, $current, $addresses, $latest, $canceledNodeUpdate, $bind, $stopped, revalidate: true,
         );
         $recheck = $this->pageRegistrationRecoveryAdmission($target, $current, $addresses, $resume);
         if ($revalidate && !(yield from $recheck())) {
@@ -19460,7 +19475,11 @@ abstract class DaemonManager extends BaseManager implements
                 return;
             }
             try {
-                if ($latest === $registration->socketDeliveryId && $client->isLatestPageDelivery($latest)
+                if ($bind !== null) {
+                    $this->sendNodePageRecovery($client, $target, $current, $message);
+                } elseif ($canceledNodeUpdate !== null && $client->isAcceptedNodePageUpdate($registration->page, $canceledNodeUpdate)) {
+                    $client->sendNodePageUpdateRecovery($registration->page, $canceledNodeUpdate, $message);
+                } elseif ($latest === $registration->socketDeliveryId && $client->isLatestPageDelivery($latest)
                     && !$client->hasPendingDeliveries($registration->page)) {
                     $client->sendPageRecovery($registration->page, $latest, $message);
                 } else {
@@ -19476,6 +19495,23 @@ abstract class DaemonManager extends BaseManager implements
                 return;
             }
         }
+    }
+
+    /**
+     * @param WebSocketClient $client Socket of the moved opening
+     * @param PageSubscriptionContext $target Exact binding after the owner changed
+     * @param Closure(): bool $current Original socket, identity, opening and binding
+     * @param DeliveryFrame $message Initial control before the writer samples full params again
+     * @throws InvalidStateException When the socket handshake is incomplete
+     * @throws InvalidFormatException When the delivery window or merged envelope refuses admission
+     */
+    private function sendNodePageRecovery(
+        WebSocketClient $client, PageSubscriptionContext $target, Closure $current, DeliveryFrame $message,
+    ): void {
+        $client->sendDeliveryFrame($message->withRecoveryScope(
+            $target->subscription->socketDeliveryId,
+            static fn (): ?PageSubscription => $current() ? $target->currentRecoveryRegistration() : null,
+        ));
     }
 
     /**
@@ -19544,8 +19580,8 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Rebinds open pages naming a node whose membership changed and gives their new
-     * owner the original subscribe frame. The browser's table windows stay intact.
+     * Rebinds open pages naming a node whose membership changed and asks those
+     * browsers to subscribe again with their current table windows.
      *
      * @param string $nodeId Node whose membership changed
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
@@ -19575,7 +19611,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param Generator<int, int> $candidates Finite indexed subscription cohort, excluding future navigation
      * @param int $watermark Last address at the membership fact
      * @param Closure(string, string, int): Generator<int, ?PendingPageRecoveryAddress> $addresses Original membership addresses
-     * @return Generator<int, void> Old-owner delivery, binding and fresh subscribe in that order
+     * @return Generator<int, void> Old-owner release, binding and addressed browser recovery in that order
      */
     private function nodePageReroute(
         SignalDispatch $dispatch, SignalRouter $router, string $nodeId, Generator $candidates, int $watermark, Closure $addresses,
@@ -19674,22 +19710,7 @@ abstract class DaemonManager extends BaseManager implements
         if ($subscription === null || $address != $this->settledPageAgentAddress($page, $acceptKey, $subscription->params)) {
             return;
         }
-        if ($addresses !== []) {
-            yield from $this->recoverPageRegistration($dispatch, $original, $current, $addresses, $resume, $address, $admits);
-            return;
-        }
-        $router->bindPageAgent($acceptKey, $page, $address->agentType, $address->agentIndex, $address->agentNode);
-        $workerServer = $this->findWorkerServer();
-        if ($workerServer === null) {
-            return;
-        }
-        $bound = new PageSubscriptionContext($router, $acceptKey, $router->pageSubscription($acceptKey));
-        yield from $this->whileSubscriptionCurrent($bound, $this->agentDestinationDelivery(
-            $dispatch,
-            $workerServer, $this->findPeerServer(), $router->placeAgentDestination($next),
-            new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
-                new SignalName($page), new WebSocketPageSubscribeSignalDTO($acceptKey, $page, $subscription->params)),
-        ));
+        yield from $this->recoverPageRegistration($dispatch, $original, $current, $addresses, $resume, $address, $admits);
     }
 
     /**

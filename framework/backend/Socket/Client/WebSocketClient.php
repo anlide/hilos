@@ -40,6 +40,7 @@ use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\PageConnectionIdentity;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PageReturnAdmission;
+use Hilos\Core\Daemon\PageSubscriptionContext;
 use Hilos\Core\Daemon\ProtectedModeAdmissionRecorder;
 use Hilos\Core\Daemon\ProtectedModeWelcomeWorkProvider;
 use Hilos\Core\Daemon\WorkerManager;
@@ -47,7 +48,9 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Page\Config\PageAgentIndexSource;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Router\PageSubscription;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
@@ -345,6 +348,24 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /** @var ?SplQueue<ScopedSocketWrite> Complete scoped frames whose first byte has not started */
     private ?SplQueue $scopedWrites = null;
+
+    /** @var ?WeakReference<Closure> Guard of the admitted NODE control while its frame can still change */
+    private ?WeakReference $unstartedNodeRecovery = null;
+
+    /** @var ?WeakReference<Closure> Guard of a standalone control for the accepted NODE update */
+    private ?WeakReference $unstartedNodeUpdateRecovery = null;
+
+    /** @var ?WeakReference<Closure|PageOpeningRecovery> Equivalent earlier control that can pay a NODE retry at its first byte */
+    private ?WeakReference $nodeRecoveryPredecessor = null;
+
+    /** Exact accepted NODE update whose browser control started. */
+    private ?string $writtenNodeUpdateDeliveryId = null;
+
+    /** Binding covered by that control, including when its NODE retry was still parked. */
+    private ?PageSubscription $writtenNodeUpdateRegistration = null;
+
+    /** Exact NODE update selected in the current transport offer. */
+    private ?string $offeredNodeUpdateDeliveryId = null;
 
     /** @var ?SplQueue<IndependentRefusalWrite> Refusal frames stored at positions between ordinary buffer bytes */
     private ?SplQueue $independentRefusalWrites = null;
@@ -1473,6 +1494,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 $packet->recovery,
                 $fallback === null ? '' : $this->buildFrameHeader(strlen($fallback), self::OPCODE_TEXT) . $fallback,
                 $packet->reroute,
+                $packet->nodeRecovery,
+                $packet->nodeUpdateRecovery,
             ));
         } elseif ($packet->subscriptionIndependentRefusal && $this->scopedWrites !== null) {
             $this->independentRefusalWrites ??= new SplQueue();
@@ -1490,6 +1513,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     protected function bytesToWrite(): string
     {
         $this->independentRefusalOffer = null;
+        $this->offeredNodeUpdateDeliveryId = null;
         if ($this->offeredIndependentRefusal !== null) {
             return $this->offeredIndependentRefusal;
         }
@@ -1520,17 +1544,32 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 }
                 $before = $frame->offset - $this->writePosition;
             }
-            $recovery = $frame->recovery && $this->openingRecovery?->openingId === $frame->deliveryId ? $this->openingRecovery : null;
-            $current = $frame->recovery ? $this->recoveryDeliveryId() : $this->pagePublicationScope();
-            if ($recovery !== null) {
+            $boundRecovery = $frame->nodeRecovery;
+            $recovery = $boundRecovery === null && $frame->recovery && $this->openingRecovery?->openingId === $frame->deliveryId
+                ? $this->openingRecovery : null;
+            $current = $boundRecovery === null ? ($frame->recovery ? $this->recoveryDeliveryId() : $this->pagePublicationScope())
+                : $this->subscriptionDeliveryId;
+            $readmit = null;
+            if ($boundRecovery !== null || $recovery !== null) {
                 if ($discardedBeforeFrame) {
                     $limit = $before;
                     $this->markReady();
                     break;
                 }
-                [$source, $waiting] = $recovery->writerSource?->__invoke($recovery) ?? [null, false];
-                $recovery->offeredByPolicy = $source instanceof PolicyPageRecoverySource;
-                $params = $source === null ? null : ($source->currentParams)();
+                $registration = null;
+                if ($boundRecovery !== null) {
+                    $waiting = false;
+                    $registration = $frame->deliveryId === $current ? $boundRecovery() : null;
+                    $params = $registration?->params;
+                    if ($frame->nodeUpdateRecovery && $registration !== null) {
+                        $this->offeredNodeUpdateDeliveryId = $this->acceptedPageDeliveryId;
+                    }
+                } else {
+                    [$source, $waiting, $readmit] = $recovery->writerSource?->__invoke($recovery, $this) ?? [null, false, null];
+                    $recovery->offeredByPolicy = $source instanceof PolicyPageRecoverySource;
+                    $params = $source === null ? null : ($source->currentParams)();
+                    $this->offeredNodeUpdateDeliveryId = $this->openingRecoveryNodeUpdateId($recovery, $source);
+                }
                 if ($waiting || ($params !== null && $this->unpreparedPageUpdates !== [])) {
                     if ($waiting && $before === 0 && $refusal !== null) {
                         return $this->offerIndependentRefusal();
@@ -1538,8 +1577,21 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                     $limit = $before;
                     break;
                 }
-                $json = $params === null ? null : $recovery->encode($params);
+                if ($registration !== null && $this->coversWrittenNodeUpdate($registration)) {
+                    $registration = null;
+                    $params = null;
+                }
+                if ($recovery !== null && $params !== null
+                    && $this->nodeRecoveryMatchesOpeningSource($recovery, $this->offeredNodeUpdateDeliveryId, $params)
+                    && ($this->nodeRecoveryPredecessor?->get() !== $recovery
+                        || $recovery->queuedNodeUpdateDeliveryId !== $this->offeredNodeUpdateDeliveryId)) {
+                    $params = null;
+                }
+                $json = $registration !== null
+                    ? (new PageOpeningRecovery($registration->page, $frame->deliveryId))->encode($registration->params)
+                    : ($params === null ? null : $recovery->encode($params));
                 if ($json === null) {
+                    $this->offeredNodeUpdateDeliveryId = null;
                     $current = null;
                 } else {
                     $frame = $this->refreshOpeningRecoveryWrite($frame, $json, $before);
@@ -1565,7 +1617,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $discarded += $frame->length;
             $this->writePosition += $frame->length - strlen($fallback);
             if ($recovery !== null) {
+                if ($this->nodeRecoveryPredecessor?->get() === $recovery) {
+                    $this->nodeRecoveryPredecessor = null;
+                }
                 $recovery->enqueued = false;
+                $recovery->queuedNodeUpdateDeliveryId = null;
                 $recovery->writerSource = null;
                 if (!$recovery->hasLiveBasis() && $recovery->policy === null) {
                     $this->recoveryPage = null;
@@ -1575,6 +1631,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 }
             }
             $this->forgetScopedWrite();
+            $readmit?->__invoke();
         }
 
         if ($discarded > 0) {
@@ -1684,7 +1741,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         // Keep the following frames' absolute offsets when replacing an unstarted prefix.
         $this->writePosition += $frame->length - $length;
         $this->writeBuffer = substr_replace($this->writeBuffer, $bytes, $before, $frame->length);
-        $updated = new ScopedSocketWrite($this->writePosition + $before, $length, $frame->deliveryId, true, '');
+        $updated = new ScopedSocketWrite(
+            $this->writePosition + $before, $length, $frame->deliveryId, true, '',
+            nodeRecovery: $frame->nodeRecovery, nodeUpdateRecovery: $frame->nodeUpdateRecovery,
+        );
         $this->scopedWrites[0] = $updated;
         return $updated;
     }
@@ -1713,9 +1773,13 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->writePosition += $written;
         if ($frame !== null && $frame->offset < $startedThrough) {
             // The peer is owed the complete WebSocket frame, including upon a later scope change.
-            if ($frame->recovery && $this->openingRecovery?->openingId === $frame->deliveryId) {
-                $this->openingRecovery->startWrite();
-                if ($this->openingRecovery->openingReturned && !$this->openingRecovery->offeredByPolicy) {
+            if ($this->offeredNodeUpdateDeliveryId !== null) {
+                $this->writtenNodeUpdateDeliveryId = $this->offeredNodeUpdateDeliveryId;
+                $this->writtenNodeUpdateRegistration = Hilos::$sr?->pageSubscription($this->acceptKey);
+            }
+            if ($frame->nodeRecovery === null && $frame->recovery && $this->openingRecovery?->openingId === $frame->deliveryId) {
+                $this->openingRecovery->startWrite($this->offeredNodeUpdateDeliveryId);
+                if ($this->openingRecovery->started && $this->openingRecovery->openingReturned && !$this->openingRecovery->offeredByPolicy) {
                     $this->openingRecovery->pendingActionDeliveryId = $this->acceptedPageDeliveryId;
                     $this->retirePagePublication();
                 }
@@ -1747,7 +1811,14 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** Ends scope checks for the first frame once it has started or its unstarted bytes are replaced. */
     private function forgetScopedWrite(): void
     {
-        $this->scopedWrites->dequeue();
+        $frame = $this->scopedWrites->dequeue();
+        if ($frame->nodeRecovery !== null && $this->unstartedNodeRecovery?->get() === $frame->nodeRecovery) {
+            $this->unstartedNodeRecovery = null;
+            $this->nodeRecoveryPredecessor = null;
+        }
+        if ($frame->nodeUpdateRecovery && $this->unstartedNodeUpdateRecovery?->get() === $frame->nodeRecovery) {
+            $this->unstartedNodeUpdateRecovery = null;
+        }
         if ($this->scopedWrites->isEmpty()) {
             $this->scopedWrites = null;
         }
@@ -2559,13 +2630,25 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($this->shouldClose || $this->terminalCloseFrame !== null) {
             return BrowserDeliveryAdmission::Ended;
         }
-        $authority = $frame->recovery ? $this->recoveryDeliveryId() : $this->pagePublicationScope();
+        $boundRecovery = $frame->nodeRecovery;
+        $authority = $boundRecovery === null ? ($frame->recovery ? $this->recoveryDeliveryId() : $this->pagePublicationScope())
+            : $this->subscriptionDeliveryId;
         if ($frame->pageDeliveryId !== null && $frame->pageDeliveryId !== $authority) {
             return BrowserDeliveryAdmission::Ended;
         }
 
         $this->effectiveDeliveryQueue()->enqueue($frame, $this->deliveryNowMs());
-        return $this->finishFrameAdmission();
+        $admission = $this->finishFrameAdmission();
+        if ($admission !== BrowserDeliveryAdmission::Ended && ($registration = $boundRecovery?->__invoke()) !== null) {
+            if (!$frame->nodeUpdateRecovery) {
+                $predecessor = $this->nodeRecoveryPredecessor($registration);
+                $this->unstartedNodeRecovery = WeakReference::create($frame->nodeRecovery);
+                $this->nodeRecoveryPredecessor = $predecessor === null ? null : WeakReference::create($predecessor);
+            } else {
+                $this->unstartedNodeUpdateRecovery = WeakReference::create($boundRecovery);
+            }
+        }
+        return $admission;
     }
 
     /** @return BrowserDeliveryAdmission Socket ownership after the admitted frame is counted against the cap */
@@ -2755,7 +2838,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             return null;
         }
         $recovery ??= $this->openingRecovery = new PageOpeningRecovery($page, $openingId);
-        $recovery->rememberRelay(new RelayedPageRecovery($deliveryId, $nodeId, $sourceId, $currentParams, $action), $ready);
+        $recovery->rememberRelay($this, new RelayedPageRecovery($deliveryId, $nodeId, $sourceId, $currentParams, $action), $ready);
         $this->markReady();
 
         return $recovery;
@@ -2778,7 +2861,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             }
             $recovery = $this->openingRecovery = new PageOpeningRecovery($page, $openingId);
         }
-        $recovery->remember($basis, $ready);
+        $recovery->remember($this, $basis, $ready);
         if ($ready) {
             $this->forgetPageReturnAdmission($basis->deliveryId);
         }
@@ -2978,6 +3061,151 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     }
 
     /**
+     * The queued NODE control keeps its original position and reads the accepted update at the first write.
+     *
+     * @param string $page Page of the canceled request
+     * @param string $deliveryId Token of that request, distinct from the opening for an update
+     * @return bool Whether a live NODE control for this opening can still carry the update
+     */
+    public function hasUnstartedNodeRecoveryForUpdate(string $page, string $deliveryId): bool
+    {
+        $registration = $this->unstartedNodeRecoveryRegistration();
+        return $registration?->page === $page && $registration->socketDeliveryId === $this->pageOpeningId($page)
+            && $this->isAcceptedNodePageUpdate($page, $deliveryId);
+    }
+
+    /**
+     * @param string $page Page of the update
+     * @param string $deliveryId Socket token of the request
+     * @return bool Whether the registry accepted this request as the current refinement of a NODE opening
+     */
+    public function isAcceptedNodePageUpdate(string $page, string $deliveryId): bool
+    {
+        $opening = $this->pageOpeningId($page);
+        return $opening !== null && $opening !== $deliveryId && $this->isAcceptedPageDelivery($deliveryId)
+            && Hilos::$sr?->pageAgentIndexRoute($page)?->source === PageAgentIndexSource::NODE_PARAM;
+    }
+
+    /**
+     * @param PageOpeningRecovery $recovery Opening of the candidate return
+     * @param PageOpeningRecoveryBasis|RelayedPageRecovery $source Return whose opening and binding are also checked by currentParams
+     * @return bool Whether the candidate still has browser authority before considering its freeze
+     */
+    public function admitsOpeningRecoveryBasis(PageOpeningRecovery $recovery, PageOpeningRecoveryBasis|RelayedPageRecovery $source): bool
+    {
+        return $source->deliveryId === $recovery->openingId
+            || Hilos::$sr?->pageAgentIndexRoute($recovery->page)?->source !== PageAgentIndexSource::NODE_PARAM
+            || ($source->deliveryId !== $this->writtenNodeUpdateDeliveryId
+                && $this->getSocket() !== null && !$this->shouldClose && $this->terminalCloseFrame === null
+                && $this->isCurrentPageSubscription($recovery->page, $recovery->openingId)
+                && $this->pageOpeningSessionHash === $this->sessionTokenHash && $this->isAcceptedPageDelivery($source->deliveryId));
+    }
+
+    /**
+     * @param ?PageSubscription $registration Guarded binding, or null to check the current registration
+     * @return bool Whether a started exact UPDATE already carried this bound address
+     */
+    public function coversWrittenNodeUpdate(?PageSubscription $registration = null): bool
+    {
+        if ($this->acceptedPageDeliveryId === null || $this->writtenNodeUpdateDeliveryId !== $this->acceptedPageDeliveryId) {
+            return false;
+        }
+        $registration ??= Hilos::$sr?->pageSubscription($this->acceptKey);
+        return $registration !== null && $registration->socketDeliveryId === $this->subscriptionDeliveryId
+            && $this->writtenNodeUpdateRegistration?->isSamePageReturnRegistration($registration) === true
+            && $this->writtenNodeUpdateRegistration->params === $registration->params;
+    }
+
+    /**
+     * @param PageOpeningRecovery $recovery Opening arbitrating the shared browser control
+     * @param ?string $nodeUpdateDeliveryId Exact UPDATE selected for this offer, if any
+     * @param array<string, mixed> $params Full address of the selected basis
+     * @return bool Whether the live NODE control covers this selected update
+     */
+    public function nodeRecoveryMatchesOpeningSource(
+        PageOpeningRecovery $recovery, ?string $nodeUpdateDeliveryId, array $params,
+    ): bool {
+        if ($nodeUpdateDeliveryId === null || !$this->isAcceptedPageDelivery($nodeUpdateDeliveryId)) {
+            return false;
+        }
+        $registration = $this->unstartedNodeRecoveryRegistration();
+        return $registration?->page === $recovery->page && $registration->socketDeliveryId === $recovery->openingId
+            && $registration->params === $params;
+    }
+
+    /** @return ?PageSubscription Exact NODE binding still waiting for its own first byte */
+    private function unstartedNodeRecoveryRegistration(): ?PageSubscription
+    {
+        $registration = $this->shouldClose || $this->terminalCloseFrame !== null ? null : $this->unstartedNodeRecovery?->get()?->__invoke();
+        return $registration !== null && !$this->coversWrittenNodeUpdate($registration) ? $registration : null;
+    }
+
+    /**
+     * A selected FULL or POLICY mirror recovers the whole opening.
+     *
+     * @param PageOpeningRecovery $recovery Opening of the selected source
+     * @param PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null $source Selected source
+     * @return ?string Exact accepted NODE update when this control pays a single browser obligation
+     */
+    public function openingRecoveryNodeUpdateId(
+        PageOpeningRecovery $recovery, PageOpeningRecoveryBasis|RelayedPageRecovery|PolicyPageRecoverySource|null $source,
+    ): ?string {
+        return ($source instanceof PageOpeningRecoveryBasis || $source instanceof RelayedPageRecovery)
+            && $this->isAcceptedNodePageUpdate($recovery->page, $source->deliveryId) ? $source->deliveryId : null;
+    }
+
+    /**
+     * @param PageSubscription $registration Binding a newly admitted NODE control would cover
+     * @return Closure|PageOpeningRecovery|null Earlier control that can pay this duty if it starts first
+     */
+    private function nodeRecoveryPredecessor(PageSubscription $registration): Closure|PageOpeningRecovery|null
+    {
+        $guard = $this->unstartedNodeUpdateRecovery?->get();
+        if ($guard?->__invoke() === $registration) {
+            return $guard;
+        }
+        $recovery = $this->pageOpeningRecovery($registration->page);
+        // The queued position survives a source freeze. The writer confirms the selected basis before covering the later control.
+        return $recovery?->enqueued && $recovery->openingId === $registration->socketDeliveryId
+            && $recovery->queuedNodeUpdateDeliveryId !== null
+            && $this->isAcceptedNodePageUpdate($registration->page, $recovery->queuedNodeUpdateDeliveryId) ? $recovery : null;
+    }
+
+    /**
+     * @param string $page Page of the canceled update
+     * @param string $deliveryId Accepted update token even if a later request was vetoed
+     * @param DeliveryFrame $frame Prepared browser recovery for the current address
+     * @throws InvalidStateException When the socket handshake is incomplete
+     * @throws InvalidFormatException When the effective window or a merged envelope refuses admission
+     */
+    public function sendNodePageUpdateRecovery(string $page, string $deliveryId, DeliveryFrame $frame): void
+    {
+        if (!$this->isAcceptedNodePageUpdate($page, $deliveryId) || $this->hasUnstartedNodeRecoveryForUpdate($page, $deliveryId)) {
+            return;
+        }
+        $router = Hilos::$sr;
+        $registration = $router->pageSubscription($this->acceptKey);
+        $opening = $this->pageOpeningId($page);
+        if ($registration?->page !== $page || $registration->socketDeliveryId !== $opening
+            || $this->unstartedNodeUpdateRecovery?->get()?->__invoke() === $registration) {
+            return;
+        }
+        $target = new PageSubscriptionContext($router, $this->acceptKey, $registration);
+        $socket = WeakReference::create($this);
+        $identity = $this->pageConnectionIdentity();
+        $session = $this->sessionTokenHash;
+        $guard = static function () use ($socket, $identity, $session, $target, $page, $opening, $deliveryId): ?PageSubscription {
+            $client = $socket->get();
+            return $client?->getSocket() !== null && !$client->shouldClose() && $client->sessionTokenHash === $session
+                && $client->isCurrentPageSubscription($page, $opening) && $client->isAcceptedPageDelivery($deliveryId)
+                && $client->pageConnectionIdentity() === $identity ? $target->currentRecoveryRegistration() : null;
+        };
+        if ($this->admitDeliveryFrame($frame->withRecoveryScope($opening, $guard, nodeUpdateRecovery: true)) !== BrowserDeliveryAdmission::Ended) {
+            $this->forgetPageReturnAdmission($deliveryId);
+        }
+    }
+
+    /**
      * Retire the page authority while admitting the one recovery control that replaces it.
      *
      * @param string $page Page leaving its current authority
@@ -3024,6 +3252,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->subscribedPage = null;
         $this->subscriptionDeliveryId = null;
         $this->acceptedPageDeliveryId = null;
+        $this->writtenNodeUpdateRegistration = null;
         $this->pageDeliveryIdentity = null;
         $this->pageDeliveryIdentityLost = false;
         $this->expiredPageDeliveryScope = null;
@@ -3058,6 +3287,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->effectiveDeliveryQueue()->holdPageHandoff($deliveryId, $this->deliveryNowMs());
         $this->openingRecovery = null;
         $this->recoveryPage = null;
+        $this->writtenNodeUpdateRegistration = null;
         $this->unpreparedPageUpdates = [];
         $this->clearPageReturnAdmissions();
         $this->rememberDeliveryRequest($page, $deliveryId, $request);
@@ -3100,8 +3330,13 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 && $this->pageReturnAdmission($previous)?->policySettlement === null) {
                 $this->forgetPageReturnAdmission($previous);
             }
+            if ($previous !== null && $previous === $this->writtenNodeUpdateDeliveryId) {
+                $this->writtenNodeUpdateRegistration = null;
+                // The earlier control carried the old params. The mirror can now recover the refined opening.
+                $this->openingRecovery?->policy?->wake->__invoke();
+            }
         }
-        if ($this->unpreparedPageUpdates === [] && $this->openingRecovery?->enqueued) {
+        if ($this->unpreparedPageUpdates === [] && ($this->openingRecovery?->enqueued || $this->scopedWrites?->bottom()->nodeRecovery !== null)) {
             $this->markReady();
         }
     }
@@ -3116,6 +3351,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     {
         if (!$this->isDeliveryPending($page, $deliveryId)) {
             return;
+        }
+        if ($this->pendingSubscribe?->deliveryId === $deliveryId) {
+            $this->unstartedNodeRecovery = null;
         }
         $this->forgetDeliveryRequest($page, $deliveryId);
         $this->deliveryQueue?->cancelDelivery($deliveryId);
@@ -3158,6 +3396,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         }
         if ($page === null || $page === $this->subscribedPage || $page === $this->openingRecovery?->page) {
             $this->acceptedPageDeliveryId = null;
+            $this->writtenNodeUpdateRegistration = null;
             $this->unpreparedPageUpdates = [];
         }
         if ($page === null || $page === $this->openingRecovery?->page) {
@@ -3175,6 +3414,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($page === null) {
             $this->deliveryGeneration++;
             $this->pendingSubscribe = null;
+            $this->unstartedNodeRecovery = null;
             $this->deliveryQueue?->cancelPending();
             $this->deliveryCleanup->retire($this->deliveryRequests);
             $this->deliveryCleanup->retire($this->deliveryRequestPages);
@@ -3190,6 +3430,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $lifetime->active = false;
         unset($this->deliveryPageLifetimes[$page]);
         if ($this->pendingSubscribe?->page === $page) {
+            $this->unstartedNodeRecovery = null;
             $this->deliveryQueue?->cancelDelivery($this->pendingSubscribe->deliveryId);
             $this->pendingSubscribe = null;
         }

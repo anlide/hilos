@@ -444,6 +444,7 @@ final class DeliveryQueue
                         ? new DeliveryPacket(
                             $frame->json, $frame->pageDeliveryId, recovery: $frame->recovery, reroute: $frame->reroute,
                             subscriptionIndependentRefusal: $frame->subscriptionIndependentRefusal,
+                            nodeRecovery: $frame->nodeRecovery, nodeUpdateRecovery: $frame->nodeUpdateRecovery,
                         )
                         : null;
                     continue;

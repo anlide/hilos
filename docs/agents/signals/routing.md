@@ -390,16 +390,16 @@ non-`NODE` fallback. The master reads the parameter from the subscription and
 uses its in-memory membership registry: its own id addresses its local replica;
 an online peer id addresses that peer's replica directly, bypassing placement;
 an absent, unknown or offline id goes to the fallback agent. Off-cluster only
-the standalone node id names a replica. The node id is stored beside the agent
-type on the subscription record and every later frame follows that address.
+the standalone node id names a replica.
 
 **The address is resolved on `page_subscribe` and remembered on the subscription
-record.** Node-addressed pages are re-resolved when membership changes.
-Everything that follows — `page_update_subscription`, `table_viewport`,
-`action`, `page_unsubscribe` — is addressed off that record. This is not an optimization:
-an unsubscribe carries nothing but the accept key, so a per-signal recomputation would
-have nothing to recompute from, and a recomputation mid-subscription would hand a live
-client to a different instance and leave a phantom subscription on the old one.
+record.** For `NODE_PARAM`, the socket master re-resolves the serving address
+when the named node leaves or returns. If the address changes, it rebinds the
+record and asks the current tab to subscribe again. Later
+`page_update_subscription`, `table_viewport`, `action` and `page_unsubscribe`
+frames use the stored route. An unsubscribe carries only the accept key. The
+stored route also keeps a live client attached to its owner until the master
+can release that subscription.
 
 The value form matches an indexed agent signal's: positive `int` or non-empty `string`.
 Anything else — no such param, an empty value, a guest on a "my" page — is not an error:
@@ -443,10 +443,15 @@ Consequences worth knowing before declaring one:
   waits up to 500 ms at the master for a confirmed connection row. If the row
   is still missing or unconfirmed at the deadline, the master ends the attempt
   with a delivery refusal.
-- **Node membership.** A node-addressed page is re-resolved when its named node
-  joins or leaves. The old agent is unsubscribed, the new address is bound, and
-  the new agent receives a fresh copy of the subscribe. The browser's table
-  windows and facets are not reset; the new worker answers the page whole.
+- **Node membership.** When the named node leaves or returns and the serving
+  address changes, the socket master releases the previous owner, binds the new
+  address, and sends `page_resubscribe` to that exact socket with the page and
+  the full accepted params from the registration, including the node parameter
+  and any accepted filters. The tab sends an ordinary `page_subscribe` with its
+  current table windows. The selected owner answers with one complete
+  `page_response`. Once the new opening takes over, server-side delivery drops
+  late ordinary responses tagged with the previous attempt's `deliveryId`.
+  See [NODE serving address changes](../architecture/browser-source-fanout.md#a-changed-node-serving-address).
 
 `TopologyValidator` requires a param for `PARAM` and `NODE_PARAM` and a
 registered `FALLBACK_AGENT_TYPE` for every indexed route. Both session sources
