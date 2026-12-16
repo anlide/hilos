@@ -47,6 +47,7 @@ use Demo\ConcertTickets\Groups\Hilos\NotificationsGroup;
 use Demo\ConcertTickets\Legal\ConcertTicketsLegalCatalog;
 use Demo\ConcertTickets\Notification\ConcertTicketsDeliveryChannelRegistry;
 use Demo\ConcertTickets\Pages\Hilos\AboutPage;
+use Demo\ConcertTickets\Pages\Hilos\PublicContactsPage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
@@ -59,6 +60,7 @@ use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogTableTriggersPage;
 use Demo\ConcertTickets\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\ConcertTickets\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\ConcertTickets\Pages\Hilos\Integrations\IntegrationsSecretsPage;
+use Demo\ConcertTickets\Pages\Hilos\Contacts\ContactsPage;
 use Demo\ConcertTickets\Pages\Hilos\DashboardPage;
 use Demo\ConcertTickets\Pages\Hilos\AnalyticsPage;
 use Demo\ConcertTickets\Pages\Hilos\Analytics\BrowserSessionsPage;
@@ -110,6 +112,8 @@ use Hilos\Auth\Code\AuthCodeAgent;
 use Hilos\Auth\Code\AuthCodeAgentDaemon;
 use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -188,6 +192,9 @@ use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
 use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Tables\Users\HilosUserPhotoBrowserTable;
+use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
+use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 
 /**
@@ -253,6 +260,7 @@ final class Hilos extends HilosFacade
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
         IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
+        ContactsPage::PAGE => ContactsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileSignInPage::PAGE => ProfileSignInPage::class,
@@ -263,6 +271,7 @@ final class Hilos extends HilosFacade
         UsersPage::PAGE => UsersPage::class,
         UserPage::PAGE => UserPage::class,
         AboutPage::PAGE => AboutPage::class,
+        PublicContactsPage::PAGE => PublicContactsPage::class,
         TermsPage::PAGE => TermsPage::class,
         PrivacyPage::PAGE => PrivacyPage::class,
         TermsHistoryPage::PAGE => TermsHistoryPage::class,
@@ -316,6 +325,11 @@ final class Hilos extends HilosFacade
         SettingsLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => SettingsLibraryAgent::class,
             AgentRegistryKey::DAEMON => SettingsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         UserAgent::AGENT_TYPE => [
@@ -463,6 +477,9 @@ final class Hilos extends HilosFacade
     public const array BROWSER_LISTS = [
         HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::class,
         ProfileSessionsBrowserList::LIST => ProfileSessionsBrowserList::class,
+        HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
+        HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::class,
+        HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::class,
     ];
 
     public const array BROWSER_TABLES = [
@@ -500,6 +517,13 @@ final class Hilos extends HilosFacade
         ],
         ProfileDataPage::PAGE => [
             HilosProfileIdentitiesBrowserList::LIST => HilosProfileIdentitiesBrowserList::BINDING,
+        ],
+        PublicContactsPage::PAGE => [
+            HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
+        ],
+        ContactsPage::PAGE => [
+            HilosContactBlocksBrowserList::LIST => HilosContactBlocksBrowserList::BINDING,
+            HilosAdminContactsBrowserList::LIST => HilosAdminContactsBrowserList::BINDING,
         ],
     ];
 
@@ -659,6 +683,7 @@ final class Hilos extends HilosFacade
         HilosFeature::DAEMON,
         HilosFeature::LOGS,
         HilosFeature::CHANGE_LOG,
+        HilosFeature::CONTACTS,
     ];
 
     protected const array DATABASE_GUARANTEES = [

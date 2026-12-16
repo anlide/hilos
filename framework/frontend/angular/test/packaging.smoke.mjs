@@ -30,7 +30,7 @@ for (const [subpath, target] of Object.entries(manifest.exports)) {
   entries.set(name, target.default.replace(/^\.\//, ''))
   typeFiles.set(name, target.types)
 }
-assert.equal(entries.size, 24)
+assert.equal(entries.size, 25)
 for (const name of ['@hilos/angular', '@hilos/core']) {
   assert.throws(
     () => import.meta.resolve(name),
@@ -52,6 +52,7 @@ const { HilosDashboardPage } = await loadEntry('@hilos/angular/admin/dashboard')
 const { HilosSettingsPage } = await loadEntry('@hilos/angular/admin/settings')
 const moderation = await loadEntry('@hilos/angular/admin/moderation')
 const integrations = await loadEntry('@hilos/angular/admin/integrations')
+const contacts = await loadEntry('@hilos/angular/admin/contacts')
 const changeLog = await loadEntry('@hilos/angular/admin/change-log')
 const status = await loadEntry('@hilos/angular/admin/status')
 const publicStatus = await loadEntry('@hilos/angular/status')
@@ -111,6 +112,20 @@ for (const [name, component] of Object.entries(integrations)) {
   assert.ok(component.ɵcmp.inputs.context, `Required context: ${name}`)
   assert.equal(name in base, false)
 }
+assert.deepEqual(Object.keys(contacts), ['HilosContactsPage'])
+assert.ok(
+  contacts.HilosContactsPage.ɵcmp,
+  'Real Angular page: HilosContactsPage',
+)
+assert.equal(contacts.HilosContactsPage.ɵcmp.standalone, true)
+assert.ok(contacts.HilosContactsPage.ɵcmp.inputs.context)
+assert.ok(base.HilosContactsPage.ɵcmp, 'Real Angular public Contacts page')
+assert.equal(base.HilosContactsPage.ɵcmp.standalone, true)
+assert.ok(base.HilosContactsPage.ɵcmp.inputs.scopes)
+assert.ok(base.HilosContactsPage.ɵcmp.inputs.navigation)
+assert.notEqual(contacts.HilosContactsPage, base.HilosContactsPage)
+assert.equal('HilosContactRow' in contacts, false)
+assert.equal('HilosContactRow' in base, false)
 const { HilosChangeLogArchivePage } = changeLog
 assert.ok(HilosChangeLogArchivePage.ɵcmp)
 assert.equal(HilosChangeLogArchivePage.ɵcmp.standalone, true)
@@ -458,6 +473,13 @@ for (const name of Object.keys(integrations)) {
   )
 }
 assert.ok(!graph.get(metadataName).dynamicImports.includes(integrationsName))
+const contactsName = entries.get('@hilos/angular/admin/contacts')
+for (const name of ['HilosContactsPage', 'HilosContactRow']) {
+  assert.equal(owners.get(`src/admin/contacts/${name}.ts`), contactsName)
+}
+assert.equal(owners.get('src/public/HilosContactsPage.ts'), baseName)
+assert.ok(!graph.get(metadataName).dynamicImports.includes(contactsName))
+assert.ok(!closure(baseName).has(contactsName))
 const changeLogName = entries.get('@hilos/angular/admin/change-log')
 for (const name of [
   'HilosChangeLogArchivePage',
@@ -545,5 +567,5 @@ assert.ok(
   'Bootstrap RTL margin utilities must be shipped',
 )
 console.log(
-  'Angular dist: 24 APF entries, admin/public Status exports and compiled closures, moderation and integrations pages, base ownership, internal table image, acyclic graph, 29 lazy defaults and singleton injection verified',
+  'Angular dist: 25 APF entries, admin/public Status exports and compiled closures, moderation, integrations and admin/public contacts pages, base ownership, internal table image, acyclic graph, 29 lazy defaults and singleton injection verified',
 )

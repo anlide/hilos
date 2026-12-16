@@ -1054,7 +1054,16 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $base = $project->root . '/' . $indicesForPair[$index] . '_' . $pair;
                 $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
             }
-            $contactsPairs = [0 => [184, 185], 1 => [141, 142], 3 => [122, 123], 4 => [140, 141]];
+            $contactsPairs = [
+                0 => [184, 185],
+                1 => [141, 142],
+                2 => [141, 142],
+                3 => [122, 123],
+                4 => [140, 141],
+                5 => [124, 125],
+                6 => [32, 33],
+                8 => [26, 27],
+            ];
             if (isset($contactsPairs[$index])) {
                 [$blockNumber, $contactNumber] = $contactsPairs[$index];
                 $origins[] = $this->contactsInstallPair($project->root, $blockNumber, 'contact_block', $catalog, $schema);
@@ -1131,9 +1140,13 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $contactsPairs = [
             0 => [184, 185],
             1 => [141, 142],
+            2 => [141, 142],
             3 => [122, 123],
             4 => [140, 141],
+            5 => [124, 125],
+            6 => [32, 33],
             7 => [33, 34],
+            8 => [26, 27],
             9 => [25, 26],
             10 => [25, 26],
             11 => [24, 25],

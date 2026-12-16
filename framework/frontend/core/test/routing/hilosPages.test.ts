@@ -773,7 +773,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     ])
     expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
     expect(hilosUnbuiltPages('react').has(page)).toBe(false)
-    expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('angular').has(page)).toBe(false)
   })
 
   it('addresses the Moderation admin page without parameters with the PHP key', () => {

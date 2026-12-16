@@ -373,38 +373,26 @@ describe('hilosUnbuiltPages', () => {
     }
   })
 
-  it('serves the public Contacts page in Vue and React while Angular stays unbuilt', () => {
-    expect(HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS]).toEqual(['angular'])
-    expect(hilosUnbuiltPages('vue').has(HilosPages.PUBLIC_CONTACTS)).toBe(false)
-    expect(hilosUnbuiltPages('react').has(HilosPages.PUBLIC_CONTACTS)).toBe(
-      false,
-    )
-    expect(hilosUnbuiltPages('angular').has(HilosPages.PUBLIC_CONTACTS)).toBe(
-      true,
-    )
-    expect(
-      hilosUnbuiltPages('angular', [HilosPages.PUBLIC_CONTACTS]).has(
-        HilosPages.PUBLIC_CONTACTS,
-      ),
-    ).toBe(false)
+  it('serves the public Contacts page in all three view layers', () => {
+    expect(HILOS_UNBUILT_PAGES).not.toHaveProperty(HilosPages.PUBLIC_CONTACTS)
+    for (const layer of ['vue', 'react', 'angular'] as const) {
+      expect(hilosUnbuiltPages(layer).has(HilosPages.PUBLIC_CONTACTS)).toBe(
+        false,
+      )
+    }
   })
 
-  it('serves the admin Contacts page in Vue and React while Angular stays unbuilt', () => {
-    expect(HILOS_UNBUILT_PAGES[HilosPages.CONTACTS]).toEqual(['angular'])
-    expect(hilosUnbuiltPages('vue').has(HilosPages.CONTACTS)).toBe(false)
-    expect(hilosUnbuiltPages('react').has(HilosPages.CONTACTS)).toBe(false)
-    expect(hilosUnbuiltPages('angular').has(HilosPages.CONTACTS)).toBe(true)
-    expect(
-      hilosUnbuiltPages('angular', [HilosPages.CONTACTS]).has(
-        HilosPages.CONTACTS,
-      ),
-    ).toBe(false)
+  it('serves the admin Contacts page in all three view layers', () => {
+    expect(HILOS_UNBUILT_PAGES).not.toHaveProperty(HilosPages.CONTACTS)
+    for (const layer of ['vue', 'react', 'angular'] as const) {
+      expect(hilosUnbuiltPages(layer).has(HilosPages.CONTACTS)).toBe(false)
+    }
   })
 
   it('lists admin pages and only approved public exceptions, with distinct layers', () => {
     for (const [key, layers] of Object.entries(HILOS_UNBUILT_PAGES)) {
       expect(HILOS_ROUTE_DECLARATIONS[key as HilosPageKey].admin).toBe(
-        key !== HilosPages.PUBLIC_STATUS && key !== HilosPages.PUBLIC_CONTACTS,
+        key !== HilosPages.PUBLIC_STATUS,
       )
       expect(layers.length).toBeGreaterThan(0)
       expect(new Set(layers).size).toBe(layers.length)

@@ -66,15 +66,13 @@ export function checkTree(root: string): string[] {
   const spent = new Set(staged.filter(wellFormed))
   const found: Finding[] = []
   for (const entry of entries) {
-    // Public Status reads nginx files and has no PHP catalog/admin view. Public
-    // Contacts stays listed here for React and Angular until HIL-2503 lands.
+    // Public Status reads nginx files and has no PHP catalog/admin view. Only
+    // that approved public key may record its unavailable SDK layers here.
     if (
       !pages.some(
         (page) =>
           page.key === entry.key &&
-          (page.admin ||
-            page.key === HilosPages.PUBLIC_STATUS ||
-            page.key === HilosPages.PUBLIC_CONTACTS),
+          (page.admin || page.key === HilosPages.PUBLIC_STATUS),
       )
     ) {
       found.push({

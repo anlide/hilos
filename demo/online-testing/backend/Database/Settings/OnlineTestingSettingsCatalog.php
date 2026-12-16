@@ -7,6 +7,7 @@ namespace Demo\OnlineTesting\Database\Settings;
 use Demo\OnlineTesting\Notification\OnlineTestingDeliveryChannelRegistry;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
@@ -74,6 +75,7 @@ final class OnlineTestingSettingsCatalog implements CatalogProviderInterface
             AuthThrottleSettingsCatalog::getCatalog(),
             ModerationSettingsCatalog::getCatalog(),
             ChangeLogSettingsCatalog::getCatalog(),
+            ContactsSettingsCatalog::getCatalog(),
             CopyrightSettingsCatalog::entriesFor('Hilos Testing'),
         );
     }

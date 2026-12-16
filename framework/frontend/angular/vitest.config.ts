@@ -148,6 +148,10 @@ export default defineConfig({
         packageDir,
         'src/admin/communications/index.ts',
       ),
+      '@hilos/angular/admin/contacts': resolve(
+        packageDir,
+        'src/admin/contacts/index.ts',
+      ),
       '@hilos/angular/admin/daemon': resolve(
         packageDir,
         'src/admin/daemon/index.ts',

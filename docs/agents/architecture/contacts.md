@@ -434,17 +434,18 @@ in `Hilos::PAGES`, bind their live lists in `Hilos::BROWSER_LISTS` and
 `HilosContactsPage` from `@hilos/react/base` and a read-only `/hilos/contacts`
 via `HilosContactsPage` from `@hilos/react/admin/contacts` over
 `@hilos/core/admin/contacts` are live; the React admin actions are planned
-(not in the code yet — HIL-2502)), and Angular
-(not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
+(not in the code yet — HIL-2502)), and Angular (`/contacts` via
+`HilosContactsPage` from `@hilos/angular/base` and a read-only `/hilos/contacts`
+via `HilosContactsPage` from `@hilos/angular/admin/contacts` are live; the
+Angular admin actions are planned (not in the code yet — HIL-2504)).
 
 Roll the frontend out layer by layer under `SHELL-PARITY`:
 
 - **Vue first** across the four Vue demos (`chat`, `binance-btc-tracker`,
   `pmd`, `roblox-game-server`), listing Contacts in `HILOS_UNBUILT_PAGES` for
-  the view layers that have not built it
-  (`HILOS_UNBUILT_PAGES[HilosPages.CONTACTS]` and
-  `HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS]`, both `['angular']` since the
-  React step):
+  the view layers that had not built it (`HilosPages.CONTACTS` and
+  `HilosPages.PUBLIC_CONTACTS`; the React and Angular steps each struck their
+  layer, and both entries are gone):
   both `/contacts` and `/hilos/contacts` with `Add block`
   (`HilosContactsBlockAdd.vue` over `createHilosContactsBlockAdd`), block
   edit (`HilosContactsBlockEdit.vue` over `createHilosContactsBlockEdit`),
@@ -464,8 +465,9 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   `/hilos/contacts` are live; the section's buttons and windows are planned
   (not in the code yet — HIL-2502).
 - **Angular parity** across the four Angular demos (`polls`, `online-testing`,
-  `concert-tickets`, `preferans`), removing Angular from `HILOS_UNBUILT_PAGES`
-  (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
+  `concert-tickets`, `preferans`): both pages are mounted and Angular is out of
+  `HILOS_UNBUILT_PAGES`; the section's actions
+  (not in the code yet — HIL-2504).
 
 Prepare end-to-end test preconditions through the four test-only CLI commands
 (`test:contacts:block:create`, `test:contacts:block:clear`,
@@ -486,9 +488,10 @@ the four React demos (`demo/tasks`,
 `demo/ecommerce-shop`, `demo/file-gallery-manager` and `demo/solar-system-model`)
 do the same and also start empty without contact seeds, with the Change Log
 service triggers in the three that declare `CHANGE_LOG`;
-`demo/solar-system-model` keeps no journal. The remaining Angular ordinary demos
-activate `HilosFeature::CONTACTS`, mount `/contacts` and `/hilos/contacts`, and
-start empty without contact seeds (not in the code yet — HIL-2503).
+`demo/solar-system-model` keeps no journal. The four Angular demos
+(`demo/polls`, `demo/online-testing`, `demo/concert-tickets` and
+`demo/preferans`) do the same, with the Change Log service triggers in the three
+that declare `CHANGE_LOG`; `demo/preferans` keeps no journal.
 `demo/hilos-website` activates `HilosFeature::CONTACTS`, mounts `/contacts` (in
 prerender and sitemap, and fifth in its header menu) and `/hilos/contacts`, and
 populates its contacts once on deploy only while no blocks exist, leaving

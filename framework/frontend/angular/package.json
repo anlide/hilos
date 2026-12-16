@@ -17,6 +17,7 @@
     "admin/billing/package.json",
     "admin/change-log/package.json",
     "admin/communications/package.json",
+    "admin/contacts/package.json",
     "admin/daemon/package.json",
     "admin/dashboard/package.json",
     "admin/i18n/package.json",

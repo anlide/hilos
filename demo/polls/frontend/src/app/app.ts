@@ -187,6 +187,11 @@ export class App {
         (module) => module.IntegrationsSecrets,
       ),
     ),
+    [HilosPages.CONTACTS]: lazyPage(() =>
+      import('./views/hilos/contacts/contacts.js').then(
+        (module) => module.Contacts,
+      ),
+    ),
     // The framework settings admin page, activated configure-only: the framework
     // owns the table and the add/update/delete lifecycle; the project binds only its
     // scope stores + action lifecycle (views/hilos/settings) and its catalog on the backend.
@@ -601,6 +606,9 @@ export class App {
     [HilosPages.TERMS_HISTORY]: TermsHistory,
     [HilosPages.PUBLIC_STATUS]: lazyPage(() =>
       import('./views/status/status.js').then((module) => module.Status),
+    ),
+    [HilosPages.PUBLIC_CONTACTS]: lazyPage(() =>
+      import('./views/contacts/contacts.js').then((module) => module.Contacts),
     ),
     [HilosPages.PRIVACY]: Privacy,
     [HilosPages.PRIVACY_HISTORY]: PrivacyHistory,

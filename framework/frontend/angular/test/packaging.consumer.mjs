@@ -36,11 +36,13 @@ try {
     import { HilosSettingsPage } from '@hilos/angular/admin/settings'
     import { HilosModerationPage, HilosModerationKindPage, HilosModerationKindRulesPage } from '@hilos/angular/admin/moderation'
     import { HilosIntegrationsPage, HilosIntegrationsSecretsPage } from '@hilos/angular/admin/integrations'
+    import { HilosContactsPage } from '@hilos/angular/admin/contacts'
     import { HilosChangeLogArchivePage, HilosChangeLogPage } from '@hilos/angular/admin/change-log'
     import { HilosStatusPage } from '@hilos/angular/admin/status'
     import { HilosStatusPage as PublicStatusPage } from '@hilos/angular/status'
     import { Component, createEnvironmentInjector, Injector, runInInjectionContext, type EnvironmentInjector } from '@angular/core'
     import {
+      HilosContactsPage as PublicContactsPage,
       HilosProfileHead,
       HilosTableCell,
       HilosTableEmptyState,
@@ -57,9 +59,11 @@ try {
       type HilosTableColumn,
       type HilosTableFrame,
       type HilosTableViews,
+      type ScopeManager,
     } from '@hilos/core/base'
     import type { HilosModerationRulesContext } from '@hilos/core/admin/moderation'
     import type { HilosIntegrationsOverviewContext, HilosIntegrationsServiceKeysContext } from '@hilos/core/admin/integrations'
+    import type { HilosContactsAdminContext } from '@hilos/core/admin/contacts'
     import type { HilosChangeLogContext, HilosChangeLogReceiptContext } from '@hilos/core/admin/change-log'
     import type { HilosStatusContext } from '@hilos/core/admin/status'
     import * as coreBase from '@hilos/core/base'
@@ -90,6 +94,19 @@ try {
     class HilosIntegrationsConsumer {
       readonly overview!: HilosIntegrationsOverviewContext
       readonly serviceKeys!: HilosIntegrationsServiceKeysContext
+    }
+    @Component({
+      selector: 'hilos-contacts-consumer',
+      standalone: true,
+      imports: [HilosContactsPage, PublicContactsPage],
+      template: \`
+        <hilos-contacts-page [context]="context" />
+        <hilos-public-contacts-page [scopes]="scopes" />
+      \`,
+    })
+    class HilosContactsConsumer {
+      readonly context!: HilosContactsAdminContext
+      readonly scopes!: ScopeManager
     }
     @Component({
       selector: 'hilos-change-log-consumer',
@@ -317,6 +334,8 @@ try {
       moderationHost: HilosModerationConsumer,
       integrationsPages: [HilosIntegrationsPage, HilosIntegrationsSecretsPage],
       integrationsHost: HilosIntegrationsConsumer,
+      contactsPages: [HilosContactsPage, PublicContactsPage],
+      contactsHost: HilosContactsConsumer,
       changeLogPages: [HilosChangeLogPage, HilosChangeLogArchivePage],
       changeLogHost: HilosChangeLogConsumer,
       statusPages: [HilosStatusPage, PublicStatusPage],
@@ -355,6 +374,9 @@ try {
           ],
           '@hilos/core/admin/integrations': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/integrations'),
+          ],
+          '@hilos/core/admin/contacts': [
+            join(consumer, 'node_modules/@hilos/core/dist/admin/contacts'),
           ],
           '@hilos/core/admin/change-log': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/changeLog'),
@@ -452,6 +474,18 @@ try {
     assert.ok(page.ɵcmp.inputs.context)
     assert.equal(typeof page.ɵcmp.template, 'function')
   }
+  assert.equal(result.contactsPages.length, 2)
+  assert.notEqual(result.contactsPages[0], result.contactsPages[1])
+  assert.ok(result.contactsHost.ɵcmp, 'Real AOT contextual contacts host')
+  assert.equal(result.contactsHost.ɵcmp.standalone, true)
+  assert.equal(typeof result.contactsHost.ɵcmp.template, 'function')
+  for (const page of result.contactsPages) {
+    assert.ok(page.ɵcmp, 'Real AOT Contacts page')
+    assert.equal(page.ɵcmp.standalone, true)
+    assert.equal(typeof page.ɵcmp.template, 'function')
+  }
+  assert.ok(result.contactsPages[0].ɵcmp.inputs.context)
+  assert.ok(result.contactsPages[1].ɵcmp.inputs.scopes)
   assert.equal(result.changeLogPages.length, 2)
   assert.ok(result.changeLogHost.ɵcmp, 'Real AOT Change Log context host')
   assert.equal(result.changeLogHost.ɵcmp.standalone, true)

@@ -6,6 +6,7 @@ namespace Demo\Preferans\Database\Settings;
 
 use Demo\Preferans\Notification\PreferansDeliveryChannelRegistry;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -50,6 +51,7 @@ final class PreferansSettingsCatalog implements CatalogProviderInterface
             DeliveryLogSettingsCatalog::getCatalog(),
             ThemeSettingsCatalog::getCatalog(),
             AnalyticsSettingsCatalog::getCatalog(),
+            ContactsSettingsCatalog::getCatalog(),
             CopyrightSettingsCatalog::entriesFor('Hilos Preferans'),
         );
     }

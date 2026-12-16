@@ -248,6 +248,7 @@ function completedAngular(): void {
     'admin/billing',
     'admin/change-log',
     'admin/communications',
+    'admin/contacts',
     'admin/daemon',
     'admin/dashboard',
     'admin/i18n',

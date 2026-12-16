@@ -936,13 +936,12 @@ For the section's rules, read [service-keys.md](service-keys.md).
 ### contacts — the Contacts section
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
-full rules live in [contacts.md](contacts.md). Steps 1 to 4, the Vue and React
-mounts of step 5 and the Vue admin actions are in the code
+full rules live in [contacts.md](contacts.md). Steps 1 to 4, the Vue, React
+and Angular mounts of step 5 and the Vue admin actions are in the code
 (`ContactsFeature::requirements()->requiredPages` enforces
 `AbstractHilosPublicContactsPage::class` and
-`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the React admin actions
-and the Angular mounts of step 5 stay with their marked leaves. Activate it in
-five steps:
+`AbstractHilosContactsPage::class` in `Hilos::PAGES`); the React and Angular
+admin actions stay with their marked leaves. Activate it in five steps:
 
 1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
    `ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, and run
@@ -993,9 +992,11 @@ five steps:
    `context={{ scopes, actions }}`). The React views are mounted in `tasks`,
    `ecommerce-shop`, `file-gallery-manager` and `solar-system-model`. The React
    admin view is read-only; its buttons and windows are planned
-   (not in the code yet — HIL-2502). Angular
-   (not in the code yet — HIL-2503) (not in the code yet — HIL-2504) follows in
-   its own rollout step.
+   (not in the code yet — HIL-2502). The Angular views — `HilosContactsPage`
+   from `@hilos/angular/base` and from `@hilos/angular/admin/contacts` — are
+   mounted in `polls`, `online-testing`, `concert-tickets` and `preferans`. The
+   Angular admin view is read-only too; its buttons and windows are planned
+   (not in the code yet — HIL-2504).
 
 Do not generate against unbuilt class names for the unbuilt parts of step 5:
 each marked leaf supplies its concrete contract, and the detailed behavior

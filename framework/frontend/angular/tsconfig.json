@@ -13,6 +13,7 @@
       "@hilos/angular/admin/communications": [
         "./src/admin/communications/index.ts"
       ],
+      "@hilos/angular/admin/contacts": ["./src/admin/contacts/index.ts"],
       "@hilos/angular/admin/daemon": ["./src/admin/daemon/index.ts"],
       "@hilos/angular/admin/dashboard": ["./src/admin/dashboard/index.ts"],
       "@hilos/angular/admin/i18n": ["./src/admin/i18n/index.ts"],

@@ -143,6 +143,11 @@ export class App {
         (module) => module.IntegrationsSecrets,
       ),
     ),
+    [HilosPages.CONTACTS]: lazyPage(() =>
+      import('./views/hilos/contacts/contacts.js').then(
+        (module) => module.Contacts,
+      ),
+    ),
     [HilosPages.SETTINGS]: lazyPage(() =>
       import('./views/hilos/settings/settings.js').then(
         (module) => module.Settings,
@@ -230,6 +235,9 @@ export class App {
       ),
     ),
     [HilosPages.ABOUT]: About,
+    [HilosPages.PUBLIC_CONTACTS]: lazyPage(() =>
+      import('./views/contacts/contacts.js').then((module) => module.Contacts),
+    ),
     [HilosPages.PROFILE]: Profile,
     [HilosPages.PROFILE_DATA]: ProfileData,
     [HilosPages.TERMS]: Terms,
