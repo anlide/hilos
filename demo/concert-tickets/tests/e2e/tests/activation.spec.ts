@@ -17,6 +17,7 @@ import {
   watchDeliveryFrames,
   watchPageReplies,
   watchSocketFrames,
+  zoneClearOfMidnight,
   type SocketFrame,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { AUTH_ACTION_LOGIN } from '../../../../../framework/frontend/core/src/auth/authProtocol.js'
@@ -48,52 +49,69 @@ test('guest opens the empty home and is refused the admin Analytics', async ({
   )
 })
 
-test('a real sign-in shows up in the working Analytics section', async ({
-  page,
-}) => {
-  const user = await seedTestUser({ email: uniqueEmail() })
-  const frames: SocketFrame[] = []
-  const observer = watchSocketFrames(page, (frame) => frames.push(frame))
-  const delivery = watchDeliveryFrames(page)
-  try {
-    await gotoPage(expect, page, '/', PAGE_READY)
-    await openSignIn(expect, page)
-    await login(expect, page, user.email, PASSWORD)
-    await setAdmin(user.userId, true)
-    await waitAnalyticsBrowserSession(
-      expect,
-      sendCommand,
-      user.userId,
-      AUTH_ACTION_LOGIN,
-    )
+test.describe(() => {
+  test.use({
+    // Playwright requires a fixture pattern even without dependencies.
+    // eslint-disable-next-line no-empty-pattern
+    timezoneId: async ({}, use) => {
+      await use(zoneClearOfMidnight(['Antarctica/Casey', 'Asia/Muscat']))
+    },
+  })
 
-    const overviewOpening = frames.length
-    await gotoPage(
-      expect,
-      page,
-      resolveHilosPath(HilosPages.ANALYTICS),
-      PAGE_READY,
-    )
-    const snapshot = readAnalyticsOverviewSnapshot(
-      frames.slice(overviewOpening),
-    )
-    expect(snapshot.visitorsToday).toBeGreaterThan(0)
-    const browserTimeZone = await page.evaluate(
-      () => Intl.DateTimeFormat().resolvedOptions().timeZone,
-    )
-    await expectAnalyticsOverviewTiles(expect, page, snapshot, browserTimeZone)
+  test('a real sign-in shows up in the working Analytics section', async ({
+    page,
+    timezoneId,
+  }) => {
+    const user = await seedTestUser({ email: uniqueEmail() })
+    const frames: SocketFrame[] = []
+    const observer = watchSocketFrames(page, (frame) => frames.push(frame))
+    const delivery = watchDeliveryFrames(page)
+    try {
+      await gotoPage(expect, page, '/', PAGE_READY)
+      await openSignIn(expect, page)
+      await login(expect, page, user.email, PASSWORD)
+      await setAdmin(user.userId, true)
+      await waitAnalyticsBrowserSession(
+        expect,
+        sendCommand,
+        user.userId,
+        AUTH_ACTION_LOGIN,
+      )
 
-    await page.getByTestId('hilos-page-tab-hilos_analytics_people').click()
-    await expectPageReady(expect, page)
-    const people = await expectAnalyticsPeopleWindow(
-      expect,
-      page,
-      delivery,
-      'today',
-    )
-    await expectAnalyticsPeoplePerson(expect, page, people, user)
-  } finally {
-    observer.stop()
-    delivery.stop()
-  }
+      const overviewOpening = frames.length
+      await gotoPage(
+        expect,
+        page,
+        resolveHilosPath(HilosPages.ANALYTICS),
+        PAGE_READY,
+      )
+      const snapshot = readAnalyticsOverviewSnapshot(
+        frames.slice(overviewOpening),
+      )
+      expect(snapshot.visitorsToday).toBeGreaterThan(0)
+      const browserTimeZone = await page.evaluate(
+        () => Intl.DateTimeFormat().resolvedOptions().timeZone,
+      )
+      expect(browserTimeZone).toBe(timezoneId)
+      await expectAnalyticsOverviewTiles(
+        expect,
+        page,
+        snapshot,
+        browserTimeZone,
+      )
+
+      await page.getByTestId('hilos-page-tab-hilos_analytics_people').click()
+      await expectPageReady(expect, page)
+      const people = await expectAnalyticsPeopleWindow(
+        expect,
+        page,
+        delivery,
+        'today',
+      )
+      await expectAnalyticsPeoplePerson(expect, page, people, user)
+    } finally {
+      observer.stop()
+      delivery.stop()
+    }
+  })
 })

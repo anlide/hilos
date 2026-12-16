@@ -36,6 +36,8 @@ import {
   expectPageReady,
   gotoPage,
   grantAdminToSelf,
+  timeZoneContextOptions,
+  zoneClearOfMidnight,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { createStandCommandChannel } from '../../../../../framework/frontend/scripts/standCommand.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
@@ -256,6 +258,7 @@ test('People filters real sessions and opens the scoped Person through navigatio
   baseURL,
   ignoreHTTPSErrors,
 }) => {
+  const adminTimeZone = zoneClearOfMidnight(['Asia/Kathmandu', 'Asia/Tehran'])
   const user = await seedTestUser({ email: `person-${uniqueEmail()}` })
   await gotoPage(expect, page, '/')
   await openSignIn(expect, page)
@@ -264,11 +267,9 @@ test('People filters real sessions and opens the scoped Person through navigatio
     () => navigator.userAgent.match(/Chrome\/(\d+)/)?.[1],
   )
   expect(browserMajor).toBeDefined()
-  const adminContext = await browser.newContext({
-    baseURL,
-    ignoreHTTPSErrors,
-    timezoneId: 'Asia/Kathmandu',
-  })
+  const adminContext = await browser.newContext(
+    timeZoneContextOptions({ baseURL, ignoreHTTPSErrors }, adminTimeZone),
+  )
   const admin = await adminContext.newPage()
   const frames = watchDeliveryFrames(admin)
   try {
@@ -391,6 +392,11 @@ test('People filters real sessions and opens the scoped Person through navigatio
       ).toHaveLength(1)
       const browserTimeZone = await admin.evaluate(
         () => Intl.DateTimeFormat().resolvedOptions().timeZone,
+      )
+      expect(browserTimeZone).toBe(
+        new Intl.DateTimeFormat('en', {
+          timeZone: adminTimeZone,
+        }).resolvedOptions().timeZone,
       )
       expect(
         new Intl.DateTimeFormat('en-GB', {

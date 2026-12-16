@@ -58,6 +58,8 @@ import {
   STATUS_WORKS_PATH,
   statusPagePayload,
   statusTableWindow,
+  timeZoneContextOptions,
+  zoneClearOfMidnight,
 } from '../../../../../framework/frontend/e2e/index.js'
 
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
@@ -594,18 +596,27 @@ test.describe('Profile time zone accessibility', () => {
 })
 
 test.describe('Analytics accessibility', () => {
-  test.use({ timezoneId: 'Asia/Kathmandu' })
+  test.use({
+    // Playwright requires a fixture pattern even without dependencies.
+    // eslint-disable-next-line no-empty-pattern
+    timezoneId: async ({}, use) => {
+      await use(zoneClearOfMidnight(['Asia/Kathmandu', 'Asia/Tehran']))
+    },
+  })
 
   test('exposes visitor data and keyboard Browser sessions/People/Person navigation, sorting and table names', async ({
     page,
     browser,
     baseURL,
     ignoreHTTPSErrors,
+    timezoneId,
   }) => {
     const frames: SocketFrame[] = []
     const observer = watchSocketFrames(page, (frame) => frames.push(frame))
     const delivery = watchDeliveryFrames(page)
-    const userContext = await browser.newContext({ baseURL, ignoreHTTPSErrors })
+    const userContext = await browser.newContext(
+      timeZoneContextOptions({ baseURL, ignoreHTTPSErrors }, 'Asia/Kathmandu'),
+    )
     try {
       const user = await seedTestUser({ email: `person-${uniqueEmail()}` })
       const userPage = await userContext.newPage()
@@ -625,6 +636,11 @@ test.describe('Analytics accessibility', () => {
       await grantAdminToSelf(expect, page)
       const browserTimeZone = await page.evaluate(
         () => Intl.DateTimeFormat().resolvedOptions().timeZone,
+      )
+      expect(browserTimeZone).toBe(
+        new Intl.DateTimeFormat('en', {
+          timeZone: timezoneId,
+        }).resolvedOptions().timeZone,
       )
       const opening = frames.length
       await gotoPage(expect, page, '/hilos/analytics')

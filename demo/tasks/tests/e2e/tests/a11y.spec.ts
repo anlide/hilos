@@ -60,6 +60,7 @@ import {
   gotoPublicStatus,
   watchPublicStatus,
   watchStatusFrames,
+  zoneClearOfMidnight,
 } from '../../../../../framework/frontend/e2e/index.js'
 
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
@@ -401,217 +402,232 @@ test.describe('Analytics accessibility', () => {
     }
   })
 
-  test('Analytics Browser sessions, People and Person name their tables and support keyboard navigation and sorting', async ({
-    page,
-  }) => {
-    const user = await seedTestUser({ email: uniqueEmail() })
-    await gotoPage(expect, page, '/')
-    await openSignIn(expect, page)
-    await login(expect, page, user.email, PASSWORD)
-    await grantAdminToSelf(expect, page)
-    const session = await waitAnalyticsBrowserSession(
-      expect,
-      createStandCommandChannel({ timeoutMs: 5_000 }),
-      user.userId,
-      AUTH_ACTION_LOGIN,
-    )
-    const frames = watchDeliveryFrames(page)
-    try {
-      await gotoPage(expect, page, '/hilos/analytics')
-      await expectAnalyticsOverview(expect, page, 'react')
+  test.describe(() => {
+    test.use({
+      // Playwright requires a fixture pattern even without dependencies.
+      // eslint-disable-next-line no-empty-pattern
+      timezoneId: async ({}, use) => {
+        await use(zoneClearOfMidnight(['Africa/Malabo', 'Indian/Mahe']))
+      },
+    })
 
-      const sessions = page.getByTestId(
-        'hilos-page-tab-hilos_analytics_browser_sessions',
+    test('Analytics Browser sessions, People and Person name their tables and support keyboard navigation and sorting', async ({
+      page,
+      timezoneId,
+    }) => {
+      const browserTimeZone = await page.evaluate(
+        () => Intl.DateTimeFormat().resolvedOptions().timeZone,
       )
-      await sessions.focus()
-      await expect(sessions).toBeFocused()
-      let changing = frames.sent.length
-      await sessions.press('Enter')
-      await expect(page).toHaveURL(ANALYTICS_SESSION_LIST_PATH)
-      await expectPageReady(expect, page)
-      const listed = await expectAnalyticsSessionListWindow(
+      expect(browserTimeZone).toBe(timezoneId)
+      const user = await seedTestUser({ email: uniqueEmail() })
+      await gotoPage(expect, page, '/')
+      await openSignIn(expect, page)
+      await login(expect, page, user.email, PASSWORD)
+      await grantAdminToSelf(expect, page)
+      const session = await waitAnalyticsBrowserSession(
         expect,
-        page,
-        frames,
-        'today',
-        changing,
+        createStandCommandChannel({ timeoutMs: 5_000 }),
+        user.userId,
+        AUTH_ACTION_LOGIN,
       )
-      await expectAnalyticsSessionListAccessibility(
-        expect,
-        page,
-        'descending',
-        'react',
-      )
-      changing = frames.sent.length
-      const listSort = page
-        .getByTestId(ANALYTICS_SESSION_LIST_HANDLE)
-        .getByTestId('hilos-table-sort-lastSeenTs')
-      await listSort.focus()
-      await expect(listSort).toBeFocused()
-      await listSort.press('Enter')
-      const listAscending = await expectAnalyticsSessionListWindow(
-        expect,
-        page,
-        frames,
-        'today',
-        changing,
-      )
-      expect(listAscending.request.sort).toEqual([
-        { field: 'lastSeenTs', direction: 'asc' },
-      ])
-      expect(listAscending.request.filter).toEqual(listed.request.filter)
-      await expectAnalyticsSessionListAccessibility(
-        expect,
-        page,
-        'ascending',
-        'react',
-      )
-      await expect(listSort).toBeFocused()
+      const frames = watchDeliveryFrames(page)
+      try {
+        await gotoPage(expect, page, '/hilos/analytics')
+        await expectAnalyticsOverview(expect, page, 'react')
 
-      const people = page.getByTestId('hilos-page-tab-hilos_analytics_people')
-      await people.focus()
-      await expect(people).toBeFocused()
-      await people.press('Enter')
-      await expect(page).toHaveURL('/hilos/analytics/people')
-      await expectPageReady(expect, page)
-      const today = await expectAnalyticsPeopleWindow(
-        expect,
-        page,
-        frames,
-        'today',
-      )
-      await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
-      await expectAnalyticsPeopleAccessibility(
-        expect,
-        page,
-        'descending',
-        'react',
-      )
-      const sorting = frames.sent.length
-      const sort = page
-        .getByTestId('hilos-analytics-people-table')
-        .getByTestId('hilos-table-sort-lastSeenTs')
-      await sort.focus()
-      await expect(sort).toBeFocused()
-      await sort.press('Enter')
-      const ascending = await expectAnalyticsPeopleWindow(
-        expect,
-        page,
-        frames,
-        'today',
-        sorting,
-      )
-      expect(ascending.request.sort).toEqual([
-        { field: 'lastSeenTs', direction: 'asc' },
-      ])
-      expect(ascending.request.filter).toEqual(today.request.filter)
-      await expectAnalyticsPeopleAccessibility(
-        expect,
-        page,
-        'ascending',
-        'react',
-      )
-      await expect(sort).toBeFocused()
+        const sessions = page.getByTestId(
+          'hilos-page-tab-hilos_analytics_browser_sessions',
+        )
+        await sessions.focus()
+        await expect(sessions).toBeFocused()
+        let changing = frames.sent.length
+        await sessions.press('Enter')
+        await expect(page).toHaveURL(ANALYTICS_SESSION_LIST_PATH)
+        await expectPageReady(expect, page)
+        const listed = await expectAnalyticsSessionListWindow(
+          expect,
+          page,
+          frames,
+          'today',
+          changing,
+        )
+        await expectAnalyticsSessionListAccessibility(
+          expect,
+          page,
+          'descending',
+          'react',
+        )
+        changing = frames.sent.length
+        const listSort = page
+          .getByTestId(ANALYTICS_SESSION_LIST_HANDLE)
+          .getByTestId('hilos-table-sort-lastSeenTs')
+        await listSort.focus()
+        await expect(listSort).toBeFocused()
+        await listSort.press('Enter')
+        const listAscending = await expectAnalyticsSessionListWindow(
+          expect,
+          page,
+          frames,
+          'today',
+          changing,
+        )
+        expect(listAscending.request.sort).toEqual([
+          { field: 'lastSeenTs', direction: 'asc' },
+        ])
+        expect(listAscending.request.filter).toEqual(listed.request.filter)
+        await expectAnalyticsSessionListAccessibility(
+          expect,
+          page,
+          'ascending',
+          'react',
+        )
+        await expect(listSort).toBeFocused()
 
-      const descendingSort = frames.sent.length
-      await sort.press('Enter')
-      const descending = await expectAnalyticsPeopleWindow(
-        expect,
-        page,
-        frames,
-        'today',
-        descendingSort,
-      )
-      expect(descending.request.sort).toEqual([
-        { field: 'lastSeenTs', direction: 'desc' },
-      ])
-      expect(descending.request.filter).toEqual(today.request.filter)
-      await expectAnalyticsPeopleAccessibility(
-        expect,
-        page,
-        'descending',
-        'react',
-      )
-      await expectAnalyticsPeoplePerson(expect, page, descending, user)
-      await expect(sort).toBeFocused()
+        const people = page.getByTestId('hilos-page-tab-hilos_analytics_people')
+        await people.focus()
+        await expect(people).toBeFocused()
+        await people.press('Enter')
+        await expect(page).toHaveURL('/hilos/analytics/people')
+        await expectPageReady(expect, page)
+        const today = await expectAnalyticsPeopleWindow(
+          expect,
+          page,
+          frames,
+          'today',
+        )
+        await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
+        await expectAnalyticsPeopleAccessibility(
+          expect,
+          page,
+          'descending',
+          'react',
+        )
+        const sorting = frames.sent.length
+        const sort = page
+          .getByTestId('hilos-analytics-people-table')
+          .getByTestId('hilos-table-sort-lastSeenTs')
+        await sort.focus()
+        await expect(sort).toBeFocused()
+        await sort.press('Enter')
+        const ascending = await expectAnalyticsPeopleWindow(
+          expect,
+          page,
+          frames,
+          'today',
+          sorting,
+        )
+        expect(ascending.request.sort).toEqual([
+          { field: 'lastSeenTs', direction: 'asc' },
+        ])
+        expect(ascending.request.filter).toEqual(today.request.filter)
+        await expectAnalyticsPeopleAccessibility(
+          expect,
+          page,
+          'ascending',
+          'react',
+        )
+        await expect(sort).toBeFocused()
 
-      const person = analyticsPersonLink(page, user.userId)
-      await person.focus()
-      await expect(person).toBeFocused()
-      await person.press('Enter')
-      await expect(page).toHaveURL(`/hilos/analytics/person/${user.userId}`)
-      await expectPageReady(expect, page)
-      await expectAnalyticsPersonNavigation(expect, page, frames, user)
-      const heading = page.getByRole('heading', { level: 1 })
-      const label = `${user.name} (#${user.userId})`
-      const table = page
-        .getByTestId('hilos-analytics-browser-sessions-table')
-        .getByRole('table', { name: label, exact: true })
-      await expect(table).toBeVisible()
-      await expect(table).toHaveAttribute(
-        'aria-labelledby',
-        (await heading.getAttribute('id'))!,
-      )
-      const head = page.getByTestId('hilos-page-head')
-      const avatar = head.getByTestId('analytics-person-head-avatar')
-      await expect(avatar).toHaveAttribute('aria-hidden', 'true')
-      await expect(avatar.locator('img:not([alt=""])')).toHaveCount(0)
-      await expect(head.getByRole('img')).toHaveCount(0)
-      const breadcrumb = head.getByTestId('hilos-breadcrumb')
-      await expect(breadcrumb).toHaveRole('navigation')
-      await expect(breadcrumb).toHaveAccessibleName('Breadcrumb')
-      const current = breadcrumb.locator('[aria-current="page"]')
-      await expect(current).toHaveCount(1)
-      await expectBreadcrumbLabels(expect, current, [label], (label) =>
-        label.replace(/\s+/g, ' '),
-      )
-      await expect(current.getByRole('link')).toHaveCount(0)
+        const descendingSort = frames.sent.length
+        await sort.press('Enter')
+        const descending = await expectAnalyticsPeopleWindow(
+          expect,
+          page,
+          frames,
+          'today',
+          descendingSort,
+        )
+        expect(descending.request.sort).toEqual([
+          { field: 'lastSeenTs', direction: 'desc' },
+        ])
+        expect(descending.request.filter).toEqual(today.request.filter)
+        await expectAnalyticsPeopleAccessibility(
+          expect,
+          page,
+          'descending',
+          'react',
+        )
+        await expectAnalyticsPeoplePerson(expect, page, descending, user)
+        await expect(sort).toBeFocused()
 
-      const sessionId = session.browserSessionId!
-      const open = analyticsSessionLink(page, sessionId)
-      await open.focus()
-      await expect(open).toBeFocused()
-      await open.press('Enter')
-      await expect(page).toHaveURL(analyticsBrowserSessionPath(sessionId))
-      await expectPageReady(expect, page)
-      await expectAnalyticsBrowserSessionHead(
-        expect,
-        page,
-        `Browser session #${sessionId}`,
-      )
-      const crumb = page.getByTestId(
-        'hilos-breadcrumb-hilos_analytics_browser_sessions',
-      )
-      await crumb.focus()
-      await expect(crumb).toBeFocused()
-      changing = frames.sent.length
-      await crumb.press('Enter')
-      await expect(page).toHaveURL(ANALYTICS_SESSION_LIST_PATH)
-      await expectPageReady(expect, page)
-      await expectAnalyticsSessionListWindow(
-        expect,
-        page,
-        frames,
-        'today',
-        changing,
-      )
-      await expectAnalyticsSessionListAccessibility(
-        expect,
-        page,
-        'descending',
-        'react',
-      )
-    } finally {
-      await test.info().attach('analytics-people-accessibility', {
-        body: JSON.stringify(
-          { sent: frames.sent, packets: frames.packets },
-          null,
-          2,
-        ),
-        contentType: 'application/json',
-      })
-      frames.stop()
-    }
+        const person = analyticsPersonLink(page, user.userId)
+        await person.focus()
+        await expect(person).toBeFocused()
+        await person.press('Enter')
+        await expect(page).toHaveURL(`/hilos/analytics/person/${user.userId}`)
+        await expectPageReady(expect, page)
+        await expectAnalyticsPersonNavigation(expect, page, frames, user)
+        const heading = page.getByRole('heading', { level: 1 })
+        const label = `${user.name} (#${user.userId})`
+        const table = page
+          .getByTestId('hilos-analytics-browser-sessions-table')
+          .getByRole('table', { name: label, exact: true })
+        await expect(table).toBeVisible()
+        await expect(table).toHaveAttribute(
+          'aria-labelledby',
+          (await heading.getAttribute('id'))!,
+        )
+        const head = page.getByTestId('hilos-page-head')
+        const avatar = head.getByTestId('analytics-person-head-avatar')
+        await expect(avatar).toHaveAttribute('aria-hidden', 'true')
+        await expect(avatar.locator('img:not([alt=""])')).toHaveCount(0)
+        await expect(head.getByRole('img')).toHaveCount(0)
+        const breadcrumb = head.getByTestId('hilos-breadcrumb')
+        await expect(breadcrumb).toHaveRole('navigation')
+        await expect(breadcrumb).toHaveAccessibleName('Breadcrumb')
+        const current = breadcrumb.locator('[aria-current="page"]')
+        await expect(current).toHaveCount(1)
+        await expectBreadcrumbLabels(expect, current, [label], (label) =>
+          label.replace(/\s+/g, ' '),
+        )
+        await expect(current.getByRole('link')).toHaveCount(0)
+
+        const sessionId = session.browserSessionId!
+        const open = analyticsSessionLink(page, sessionId)
+        await open.focus()
+        await expect(open).toBeFocused()
+        await open.press('Enter')
+        await expect(page).toHaveURL(analyticsBrowserSessionPath(sessionId))
+        await expectPageReady(expect, page)
+        await expectAnalyticsBrowserSessionHead(
+          expect,
+          page,
+          `Browser session #${sessionId}`,
+        )
+        const crumb = page.getByTestId(
+          'hilos-breadcrumb-hilos_analytics_browser_sessions',
+        )
+        await crumb.focus()
+        await expect(crumb).toBeFocused()
+        changing = frames.sent.length
+        await crumb.press('Enter')
+        await expect(page).toHaveURL(ANALYTICS_SESSION_LIST_PATH)
+        await expectPageReady(expect, page)
+        await expectAnalyticsSessionListWindow(
+          expect,
+          page,
+          frames,
+          'today',
+          changing,
+        )
+        await expectAnalyticsSessionListAccessibility(
+          expect,
+          page,
+          'descending',
+          'react',
+        )
+      } finally {
+        await test.info().attach('analytics-people-accessibility', {
+          body: JSON.stringify(
+            { sent: frames.sent, packets: frames.packets },
+            null,
+            2,
+          ),
+          contentType: 'application/json',
+        })
+        frames.stop()
+      }
+    })
   })
 })
 

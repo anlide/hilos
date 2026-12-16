@@ -441,6 +441,22 @@ generator into a config or call it from `globalSetup` or a test run. Do not add
 a time-zone matrix or randomize zones at runtime. A zone literal is test data,
 not a reason to introduce a product constant.
 
+When a Today assertion needs a positive visitor count or must find the person
+or session from a fresh sign-in, give the reader two fixed browser zones.
+Keep its existing suitable zone first. Draw the fallback with the same
+stand command while writing the spec. Preserve the role's requirements in both
+zones, including a fractional offset or the absence of daylight saving time
+when the scenario depends on it. Choose zones whose 30-minute margins around
+local date changes stay disjoint year-round. Cover the pair in the toolbox
+unit test with fixed instants near each zone's midnight across seasons.
+
+At the start of each attempt, before sign-in and before creating the reader's
+context, call `zoneClearOfMidnight` once with that pair. Use the returned zone
+for the reader throughout the attempt, including an explicit administrator or
+observer context. The helper returns the first zone whose previous and next
+local date changes are both at least 30 minutes away. If neither qualifies,
+it reports a test data error. Choose a better-separated pair in the spec.
+
 The command reads metadata through the project's Hilos facade in the selected
 stand's **application service**, with a PHP entrypoint and `--no-deps`.
 `EntrypointPrelude::initEnvironment` reads that service's process environment,

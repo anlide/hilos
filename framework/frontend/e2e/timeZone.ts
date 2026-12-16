@@ -2,10 +2,12 @@ import type { BrowserContextOptions, Expect, Page } from '@playwright/test'
 
 import { deliveryObject } from './deliveryFrames.js'
 import { clickSubmit, typeInto } from './input.js'
+import { readerMillisecondMoment } from './moments.js'
 import type { SocketFrame } from './socket.js'
 
 /** The accessible-name text a row that no browser clock can display carries. */
 const UNAVAILABLE_ROW_TEXT = 'Unavailable in this browser'
+const MIDNIGHT_MARGIN_MS = 30 * 60 * 1000
 
 /**
  * Context options for a scenario that opens its own browser context in one
@@ -31,6 +33,56 @@ export function timeZoneContextOptions(
   timeZone: string,
 ): BrowserContextOptions {
   return { ...options, timezoneId: timeZone, colorScheme: 'light' }
+}
+
+/** Pick the first reader zone at least 30 minutes from either local date change. */
+export function zoneClearOfMidnight(
+  zones: readonly [string, string],
+  nowMs = Date.now(),
+): string {
+  const firstMs = nowMs - MIDNIGHT_MARGIN_MS
+  // A date change exactly at either limit is safe. The last instant to
+  // compare is the millisecond before the forward limit.
+  const lastMs = nowMs + MIDNIGHT_MARGIN_MS - 1
+  for (const zone of zones) {
+    if (staysOnOneDate(zone, firstMs, lastMs)) return zone
+  }
+  throw new Error(
+    `Invalid Today test data: neither ${zones[0]} nor ${zones[1]} is clear of midnight`,
+  )
+}
+
+/** Whether the reader sees one date throughout this hour of elapsed time. */
+function staysOnOneDate(
+  zone: string,
+  firstMs: number,
+  lastMs: number,
+): boolean {
+  const dateAt = (ms: number) =>
+    readerMillisecondMoment(ms, zone, { kind: 'date', now: firstMs })
+  const date = dateAt(firstMs)
+  if (dateAt(lastMs) !== date) return false
+
+  // A rollback just after midnight can briefly show another date even when
+  // the endpoints agree. An hour can contain one IANA offset transition.
+  const formatter = new Intl.DateTimeFormat('en', {
+    timeZone: zone,
+    timeZoneName: 'longOffset',
+  })
+  const offsetAt = (ms: number) =>
+    formatter.formatToParts(ms).find((part) => part.type === 'timeZoneName')!
+      .value
+  const firstOffset = offsetAt(firstMs)
+  if (offsetAt(lastMs) === firstOffset) return true
+
+  let before = firstMs
+  let after = lastMs
+  while (after - before > 1) {
+    const middle = before + Math.floor((after - before) / 2)
+    if (offsetAt(middle) === firstOffset) before = middle
+    else after = middle
+  }
+  return dateAt(before) === date && dateAt(after) === date
 }
 
 /** The two zones an environment check expects, each named by the spec. */

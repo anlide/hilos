@@ -17,6 +17,7 @@ import {
   watchDeliveryFrames,
   watchPageReplies,
   watchSocketFrames,
+  zoneClearOfMidnight,
   type SocketFrame,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { AUTH_ACTION_LOGIN } from '../../../../../framework/frontend/core/src/auth/authProtocol.js'
@@ -48,11 +49,19 @@ test('guest opens the empty home and is refused the admin Analytics', async ({
   )
 })
 
-// FIXME(F-154, 2026-12-09): visitorsToday reads 0 when sign-in and analytics overview cross America/Cayenne midnight · foreign · attempt 1 · HIL-2478
-test(
-  'a real sign-in shows up in the working Analytics section',
-  { tag: '@quarantine:F-154' },
-  async ({ page }) => {
+test.describe(() => {
+  test.use({
+    // Playwright requires a fixture pattern even without dependencies.
+    // eslint-disable-next-line no-empty-pattern
+    timezoneId: async ({}, use) => {
+      await use(zoneClearOfMidnight(['America/Cayenne', 'Australia/Eucla']))
+    },
+  })
+
+  test('a real sign-in shows up in the working Analytics section', async ({
+    page,
+    timezoneId,
+  }) => {
     const user = await seedTestUser({ email: uniqueEmail() })
     const frames: SocketFrame[] = []
     const observer = watchSocketFrames(page, (frame) => frames.push(frame))
@@ -83,6 +92,7 @@ test(
       const browserTimeZone = await page.evaluate(
         () => Intl.DateTimeFormat().resolvedOptions().timeZone,
       )
+      expect(browserTimeZone).toBe(timezoneId)
       await expectAnalyticsOverviewTiles(
         expect,
         page,
@@ -103,5 +113,5 @@ test(
       observer.stop()
       delivery.stop()
     }
-  },
-)
+  })
+})

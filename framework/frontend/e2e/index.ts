@@ -480,6 +480,7 @@ export {
   expectTimeZoneEnvironment,
   openProfileTimeZone,
   timeZoneContextOptions,
+  zoneClearOfMidnight,
   type TimeZoneEnvironment,
 } from './timeZone.js'
 export {

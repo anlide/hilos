@@ -5,6 +5,7 @@ import { createSocketFrameReader } from '../socket.js'
 import {
   expectTimeZoneEnvironment,
   timeZoneContextOptions,
+  zoneClearOfMidnight,
 } from '../timeZone.js'
 
 const checks = expect as unknown as Expect
@@ -55,6 +56,121 @@ describe('timeZoneContextOptions', () => {
       colorScheme: 'dark',
     })
   })
+})
+
+describe('zoneClearOfMidnight', () => {
+  // Kathmandu is UTC+05:45. Its local date changes at 18:15 UTC.
+  const zones = ['Asia/Kathmandu', 'Asia/Tokyo'] as const
+
+  it('prefers the first zone when both are clear of midnight', () => {
+    expect(zoneClearOfMidnight(zones, Date.parse('2026-07-14T06:00:00Z'))).toBe(
+      zones[0],
+    )
+  })
+
+  it.each([
+    '2026-07-14T17:45:00.001Z',
+    '2026-07-14T18:14:59.999Z',
+    '2026-07-14T18:15:00.000Z',
+    '2026-07-14T18:44:59.999Z',
+  ])('uses the fallback inside the midnight margin at %s', (instant) => {
+    expect(zoneClearOfMidnight(zones, Date.parse(instant))).toBe(zones[1])
+  })
+
+  it.each(['2026-07-14T17:45:00Z', '2026-07-14T18:45:00Z'])(
+    'accepts exactly 30 minutes from midnight at %s',
+    (instant) => {
+      expect(zoneClearOfMidnight(zones, Date.parse(instant))).toBe(zones[0])
+    },
+  )
+
+  it.each([
+    ['2026-12-09T02:59:57Z', '2026-12-09T15:15:00Z'],
+    ['2026-06-09T03:00:00Z', '2026-06-09T15:15:00Z'],
+  ])(
+    'keeps the Preferans Today reader clear of both midnights (%s, %s)',
+    (cayenneMidnight, euclaMidnight) => {
+      const zones = ['America/Cayenne', 'Australia/Eucla'] as const
+      expect(zoneClearOfMidnight(zones, Date.parse(cayenneMidnight))).toBe(
+        zones[1],
+      )
+      expect(zoneClearOfMidnight(zones, Date.parse(euclaMidnight))).toBe(
+        zones[0],
+      )
+    },
+  )
+
+  it.each([
+    ['2026-12-09T16:00:00Z', '2026-12-09T20:00:00Z'],
+    ['2026-06-09T16:00:00Z', '2026-06-09T20:00:00Z'],
+  ])(
+    'keeps the Concert Tickets Today reader clear of both midnights (%s, %s)',
+    (caseyMidnight, muscatMidnight) => {
+      const zones = ['Antarctica/Casey', 'Asia/Muscat'] as const
+      expect(zoneClearOfMidnight(zones, Date.parse(caseyMidnight))).toBe(
+        zones[1],
+      )
+      expect(zoneClearOfMidnight(zones, Date.parse(muscatMidnight))).toBe(
+        zones[0],
+      )
+    },
+  )
+
+  it.each([
+    ['Asia/Kathmandu', 'Asia/Tehran', '18:15:00', '20:30:00'],
+    ['Asia/Baghdad', 'Asia/Tokyo', '21:00:00', '15:00:00'],
+    ['America/Santarem', 'America/Phoenix', '03:00:00', '07:00:00'],
+    ['Africa/Malabo', 'Indian/Mahe', '23:00:00', '20:00:00'],
+  ])(
+    'keeps the Analytics reader clear of both midnights in %s and %s',
+    (primary, fallback, primaryMidnightUtc, fallbackMidnightUtc) => {
+      const zones = [primary, fallback] as const
+      for (const date of ['2026-06-09', '2026-12-09']) {
+        expect(
+          zoneClearOfMidnight(
+            zones,
+            Date.parse(`${date}T${primaryMidnightUtc}Z`),
+          ),
+        ).toBe(fallback)
+        expect(
+          zoneClearOfMidnight(
+            zones,
+            Date.parse(`${date}T${fallbackMidnightUtc}Z`),
+          ),
+        ).toBe(primary)
+      }
+    },
+  )
+
+  it('names both zones when neither has the required margin', () => {
+    const overlapping = ['Asia/Kathmandu', 'Asia/Kolkata'] as const
+    expect(() =>
+      zoneClearOfMidnight(overlapping, Date.parse('2026-07-14T18:20:00Z')),
+    ).toThrow(/Asia\/Kathmandu.*Asia\/Kolkata/)
+  })
+
+  it('measures from the date change when the clock skips to 01:00', () => {
+    const zones = ['America/Santiago', 'Asia/Tokyo'] as const
+    expect(zoneClearOfMidnight(zones, Date.parse('2024-09-08T04:05:00Z'))).toBe(
+      zones[1],
+    )
+  })
+
+  it('keeps the first zone when a clock rollback stays on the same date', () => {
+    const zones = ['America/Santiago', 'Asia/Tokyo'] as const
+    expect(zoneClearOfMidnight(zones, Date.parse('2024-04-07T02:55:00Z'))).toBe(
+      zones[0],
+    )
+  })
+
+  // St. John's spent one minute on November 1 before returning to October 31.
+  it.each(['2009-11-01T02:20:00Z', '2009-11-01T02:45:00Z'])(
+    'detects a brief date change on either side of the reader at %s',
+    (instant) => {
+      const zones = ['America/St_Johns', 'Asia/Tokyo'] as const
+      expect(zoneClearOfMidnight(zones, Date.parse(instant))).toBe(zones[1])
+    },
+  )
 })
 
 describe('expectTimeZoneEnvironment', () => {
