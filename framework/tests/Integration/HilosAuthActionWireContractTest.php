@@ -62,6 +62,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -86,9 +87,14 @@ use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\Entity\Item\UserVerification as EntityUserVerification;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Collection\UserVerifications;
+use Hilos\Database\Object\Item\Identity;
 use Hilos\Database\Object\Item\PasskeyCredential;
+use Hilos\Database\Object\Item\UserVerification;
+use Hilos\Database\SqlParam;
+use Hilos\Database\SqlParamCollection;
 use Hilos\Database\Verification\VerificationType;
 use Hilos\Hilos;
 use Hilos\Legal\LegalCatalogProviderInterface;
@@ -116,6 +122,7 @@ use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestSettings;
 use Hilos\Tests\Unit\Auth\WebAuthn\WebAuthnTestVectors;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /** Browser action proofs through the users library and the session holder's normal handoff. */
@@ -161,6 +168,11 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         'userAgent' => 'Fixture browser',
     ];
 
+    private static ?string $preparedPasswordHash = null;
+
+    /** @var array<string, string> Distinct open secret to the one hash stored for it */
+    private static array $preparedSecretHashes = [];
+
     private ClassLoader $demoLoader;
     /** @var class-string<Hilos> Facade active before installing the carrier */
     private string $previousAppClass;
@@ -184,7 +196,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         self::assertTrue($reservations->markProven(self::SESSION_TOKEN, self::EMAIL));
         $proven = $this->reply($action, $address);
         self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
-        Hilos::$db->identities->createPasswordIdentity(self::USER_ID, self::EMAIL, self::PASSWORD, verified: true);
+        Hilos::$db->identities->createPasswordIdentityWithHash(self::USER_ID, self::EMAIL, self::preparedPasswordHash(), verified: true);
         $active = $this->reply($action, $address);
         $invalid = $this->reply($action, ['identifier' => 'ada@']);
 
@@ -211,7 +223,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         $unknown = $this->reply($action, $credentials);
         self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
         $noPassword = $this->reply($action, $credentials);
-        Hilos::$db->identities->createPasswordIdentity(self::USER_ID, self::EMAIL, self::PASSWORD, verified: true);
+        Hilos::$db->identities->createPasswordIdentityWithHash(self::USER_ID, self::EMAIL, self::preparedPasswordHash(), verified: true);
         $wrong = $this->reply($action, ['email' => self::EMAIL, 'password' => self::WRONG_PASSWORD]);
 
         Hilos::$db->users[self::USER_ID]->actions->setBlock(true);
@@ -1101,6 +1113,22 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         }
     }
 
+    /** Hashes the fixture password once, with the parameters ordinary creation uses. */
+    private static function preparedPasswordHash(): string
+    {
+        return self::$preparedPasswordHash ??= Identity::hashPassword(self::PASSWORD);
+    }
+
+    /**
+     * Hashes one open verification secret once, the way a challenge stores it.
+     *
+     * @param string $secret Code or link token the fixture already holds
+     */
+    private static function preparedSecretHash(string $secret): string
+    {
+        return self::$preparedSecretHashes[$secret] ??= password_hash($secret, PASSWORD_DEFAULT);
+    }
+
     /** @param callable(): void $prove Ceremony using an independent test installation secret */
     private function withPasskeySecret(callable $prove): void
     {
@@ -1306,7 +1334,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     private function seedPasswordAccount(): void
     {
         self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
-        Hilos::$db->identities->createPasswordIdentity(self::USER_ID, self::EMAIL, self::PASSWORD, verified: true);
+        Hilos::$db->identities->createPasswordIdentityWithHash(self::USER_ID, self::EMAIL, self::preparedPasswordHash(), verified: true);
     }
 
     /** @param string $acceptKey Connection that proves the independently seeded code */
@@ -1534,6 +1562,12 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     }
 
     /**
+     * Writes one already-issued challenge, reusing one hash per distinct secret.
+     *
+     * Open columns go through the object, which is how a challenge is inserted. The
+     * hash column stays outside that mapping, so one parameterized update stores the
+     * prepared hash after the row has its id. Each call keeps its own issue moment.
+     *
      * @param string $type Verification type consumed by the action
      * @param string $identifier Address or number assigned to the challenge
      * @param string $secret Code or link token assigned to the challenge
@@ -1544,7 +1578,27 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         $collection = Hilos::$db->getObjectCollection(HilosDbContext::verifications);
         self::assertInstanceOf(UserVerifications::class, $collection);
 
-        $collection->createChallenge($type, $identifier, null, $secret, self::CODE_TTL, $channel);
+        $issuedAt = TimeHelper::nowMs();
+        $verification = UserVerification::create();
+        $verification->userId = null;
+        $verification->type = $type;
+        $verification->identifier = $identifier;
+        $verification->channel = $channel;
+        $verification->createdAt = $issuedAt;
+        $verification->expiresAt = $issuedAt + self::CODE_TTL * TimeConstants::MS_PER_SECOND;
+        $verification->sync();
+
+        $id = $verification->id;
+        self::assertIsInt($id);
+        $params = SqlParamCollection::empty();
+        $params->add(SqlParam::string(self::preparedSecretHash($secret)));
+        $params->add(SqlParam::int($id));
+        Database::sql(
+            'UPDATE `' . EntityUserVerification::_table . '` SET `' . EntityUserVerification::code_hash
+                . '` = ? WHERE `' . EntityUserVerification::id . '` = ?',
+            $params,
+        );
+        $collection[$id] = $verification;
     }
 
     /**
