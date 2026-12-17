@@ -1556,6 +1556,7 @@ test('Next retrieves the row an own create pushed below the first page', async (
   const key = await tableRowKeyByText(expect, page, name)
   expect(await tableRowKeys(page)).not.toContain(lastKey)
 
+  await dismissToasts(page)
   await page.getByTestId('hilos-table-next').click()
   await expect.poll(async () => (await tableRowKeys(page))[0]).toBe(lastKey)
   await pageBackOnce(expect, page)
@@ -1589,6 +1590,7 @@ test('an own create on a Back window pushes its first row above and Back retriev
   expect(after.indexOf(davidKey)).toBe(after.indexOf(key) + 1)
   await expect(page.getByTestId('hilos-table-prev')).toBeEnabled()
 
+  await dismissToasts(page)
   await pageBackOnce(expect, page)
   expect((await tableRowKeys(page))[0]).toBe(topKey)
   await deleteBot(page, key)
