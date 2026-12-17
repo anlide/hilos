@@ -12,7 +12,15 @@ import {
   tableRowKeyByText,
   type TestCleanup,
 } from '../../../../../framework/frontend/e2e/index.js'
+import {
+  cancelCronPause,
+  pauseCronRule,
+} from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
 import { createStandCommandChannel } from '../../../../../framework/frontend/scripts/standCommand.mjs'
+import {
+  forgetModelKey,
+  modelKey,
+} from '../../../../../framework/frontend/scripts/standModel.mjs'
 
 // A bot's own reaction waits a random delay and draws a chance. A spec that
 // needs a bot's answer asks Chat's test-only command to send that bot to the
@@ -127,6 +135,27 @@ export async function restoreBot(
   await page.getByTestId('admin-bots-active').setChecked(bot.active)
   await clickSubmit(expect, page.getByTestId('admin-bots-save'))
   await expect(page.getByTestId('admin-bots-save')).toHaveCount(0)
+}
+
+/**
+ * Prepare a unique model key and pause history cleanup for a bot-answer test.
+ *
+ * Registers cron-pause cancellation first and model-key cleanup second so LIFO
+ * teardown forgets the key before resuming history cleanup. Callers register
+ * their own bot deactivation or restoration afterwards and call
+ * `dictateModelAnswer` with the returned key.
+ *
+ * @param cleanup The test-scoped, awaited cleanup owner.
+ * @returns The fresh model key reserved for this test.
+ * @throws {Error} When pausing `daemon/cleanup_history` fails.
+ */
+export async function prepareBotAnswer(cleanup: TestCleanup): Promise<string> {
+  const key = modelKey()
+  const { pauseId } = await pauseCronRule('daemon/cleanup_history')
+  cleanup.defer(() => cancelCronPause(pauseId))
+  cleanup.defer(() => forgetModelKey(key))
+
+  return key
 }
 
 /**

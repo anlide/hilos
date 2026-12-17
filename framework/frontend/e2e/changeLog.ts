@@ -479,6 +479,35 @@ export async function expectChangeLogValues(
 }
 
 /**
+ * The open receipt's entry for one record names the custom trigger on a field.
+ *
+ * @param expect The spec's expect.
+ * @param page The page showing the open receipt.
+ * @param record Exact record label shown on the entry, such as `product #1`.
+ * @param field Changed column name in the custom-trigger test id.
+ * @param triggerName Custom trigger name expected after `Custom trigger `.
+ */
+export async function expectChangeLogCustomTrigger(
+  expect: Expect,
+  page: Page,
+  record: string,
+  field: string,
+  triggerName: string,
+): Promise<void> {
+  const entry = page
+    .getByTestId('hilos-change-log-detail')
+    .getByTestId(/^hilos-change-log-entry-\d+$/)
+    .filter({ has: page.getByText(record, { exact: true }) })
+  await expect(
+    entry.getByTestId(
+      new RegExp(
+        `^hilos-change-log-custom-trigger-\\d+-${escapeRegExp(field)}$`,
+      ),
+    ),
+  ).toHaveText(`Custom trigger ${triggerName}`)
+}
+
+/**
  * A person's history opens with the registration: the creation as a fact, and
  * the time zone the browser named at sign-up as a fact without its value, both
  * on the registration's receipt. Reads that receipt's number.

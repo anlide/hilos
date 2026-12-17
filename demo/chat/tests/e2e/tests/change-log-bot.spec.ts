@@ -7,6 +7,7 @@ import {
   cleanupFixtures,
   type TestCleanup,
   dismissToasts,
+  expectChangeLogCustomTrigger,
   expectChangeLogFeedRow,
   expectChangeLogReceiptOpen,
   expectChangeLogValues,
@@ -19,15 +20,13 @@ import {
   tableRowKeyByText,
   createTestAdmin,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { dictateModelAnswer } from '../../../../../framework/frontend/scripts/standModel.mjs'
 import {
-  cancelCronPause,
-  pauseCronRule,
-} from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
-import {
-  dictateModelAnswer,
-  modelKey,
-} from '../../../../../framework/frontend/scripts/standModel.mjs'
-import { answerBotNow, openBotEdit, watchBotSearch } from '../helpers/bots.js'
+  answerBotNow,
+  openBotEdit,
+  prepareBotAnswer,
+  watchBotSearch,
+} from '../helpers/bots.js'
 
 // spec-owner: demo — chat's bots supply journaled long text and custom-trigger writes; chat's bot message counter is the only custom trigger in a Vue demo
 
@@ -105,9 +104,7 @@ test("a bot's new message raises its message count under the message's receipt, 
   page,
   cleanup,
 }) => {
-  const { pauseId } = await pauseCronRule('daemon/cleanup_history')
-  cleanup.defer(() => cancelCronPause(pauseId))
-  const key = modelKey()
+  const key = await prepareBotAnswer(cleanup)
   const name = `AAA journal ${key}`
   const answer = `A journaled bot reply ${key}`
   const botSearch = await watchBotSearch(page)
@@ -175,9 +172,13 @@ test("a bot's new message raises its message count under the message's receipt, 
   const before = Number(await oldValue.textContent())
   const after = Number(await newValue.textContent())
   expect(after - before).toBe(1)
-  await expect(
-    entry.getByTestId(/^hilos-change-log-custom-trigger-\d+-message_count$/),
-  ).toHaveText('Custom trigger chat_bot_message_count')
+  await expectChangeLogCustomTrigger(
+    expect,
+    page,
+    record,
+    'message_count',
+    'chat_bot_message_count',
+  )
 })
 
 test('opens an untracked table from Tracked tables when a custom trigger hangs on it', async ({

@@ -48,13 +48,7 @@ import {
 } from '../../../../../framework/frontend/e2e/index.js'
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
 import {
-  cancelCronPause,
-  pauseCronRule,
-} from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
-import {
   dictateModelAnswer,
-  forgetModelKey,
-  modelKey,
   readModelRequests,
 } from '../../../../../framework/frontend/scripts/standModel.mjs'
 import { PAGE_ADMIN_BOTS } from '../../../frontend/src/pages/keys.js'
@@ -63,6 +57,7 @@ import {
   type ActivatedBot,
   answerBotNow,
   createBotExtras,
+  prepareBotAnswer,
   restoreBot,
   watchBotSearch,
 } from '../helpers/bots.js'
@@ -2121,14 +2116,11 @@ test("a bot's reply raises its message count on the open bots page", async ({
   page,
   cleanup,
 }) => {
-  const { pauseId } = await pauseCronRule('daemon/cleanup_history')
-  cleanup.defer(() => cancelCronPause(pauseId))
+  const key = await prepareBotAnswer(cleanup)
   const tableWindows = countTableWindows(page)
   const delivery = watchDeliveryFrames(page)
   const windows = await watchBotSearch(page)
   await grantAdminToSelf(expect, page)
-  const key = modelKey()
-  cleanup.defer(() => forgetModelKey(key))
   const activated: ActivatedBot[] = []
   cleanup.defer(async () => {
     for (const bot of activated.reverse()) {

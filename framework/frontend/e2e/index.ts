@@ -329,6 +329,7 @@ export {
   expectFreshChangeLogReceiptWriter,
   expectChangeLogReceiptWriter,
   expectChangeLogValues,
+  expectChangeLogCustomTrigger,
   expectRegistrationFeedRow,
   expectRegistrationHistory,
   expectRegistrationReceiptFacts,

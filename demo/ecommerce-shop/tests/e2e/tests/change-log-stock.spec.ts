@@ -16,6 +16,7 @@ import {
   changeLogFeedRecordRows,
   chooseChangeLogFeedTable,
   cleanupFixtures,
+  expectChangeLogCustomTrigger,
   expectChangeLogValues,
   expectDocumentUnchanged,
   expectPageReady,
@@ -201,12 +202,13 @@ test('an admin traces a warehouse stock change from its trigger to the receipt',
     await receiptButton.click()
 
     const detail = history.getByTestId('hilos-change-log-detail')
-    const entry = detail.getByTestId(/^hilos-change-log-entry-\d+$/).filter({
-      has: history.getByText(`product #${productId}`, { exact: true }),
-    })
-    await expect(
-      entry.getByTestId(/^hilos-change-log-custom-trigger-\d+-stock_units$/),
-    ).toContainText(insertTrigger)
+    await expectChangeLogCustomTrigger(
+      expect,
+      history,
+      `product #${productId}`,
+      'stock_units',
+      insertTrigger,
+    )
     await expect(
       detail.getByText('product_stock_set_units', { exact: true }),
     ).toBeVisible()
