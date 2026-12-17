@@ -6,6 +6,7 @@ namespace Demo\Chat\Tests\Integration;
 
 use Closure;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\CustomTriggerRefusalAssertions;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Error;
 use Hilos\Backup\Anonymization\AnonymizationStrategy;
@@ -1201,75 +1202,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * Checks every active file before any DDL, even if only its declarations changed.
-     *
-     * @param list<string> $declarations File header describing the direct writes
-     * @param string $statements Statements inside the compound body, already indented
-     * @param string $reason Exact report for the inconsistent or unsupported body
-     */
-    #[DataProvider('customBodyRefusals')]
-    public function testCustomBodyRefusesBeforeAnyDdl(array $declarations, string $statements, string $reason): void
-    {
-        $this->createCustomWriteTables();
-        $this->writeCustomTrigger('custom_probe', 'BEFORE', "BEGIN\n    DO 0;\nEND", self::PROBE_TABLE);
-        JournalTriggerInstaller::apply();
-        Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
-        $this->writeCustomTrigger('custom_probe', 'BEFORE', "BEGIN\n{$statements}\nEND", self::PROBE_TABLE, $declarations);
-        $catalog = self::catalog();
-        $before = self::ddlCounts();
-
-        try {
-            JournalTriggerInstaller::apply();
-            $this->fail('An inconsistent or unsupported body must refuse before the first trigger DDL');
-        } catch (DatabaseException $e) {
-            $this->assertSame("Trigger preflight failed: Custom trigger files refused: custom_probe.sql: {$reason}", $e->getMessage());
-        }
-        $this->assertSame($before, self::ddlCounts());
-        $this->assertSame($catalog, self::catalog());
-    }
-
-    /** @return iterable<string, array{list<string>, string, string}> Header, body statements and exact refusal */
-    public static function customBodyRefusals(): iterable
-    {
-        $subject = self::PROBE_TABLE;
-        $target = self::WRITE_TARGET;
-        yield 'undeclared column' => [
-            ["-- writes {$subject}: value"],
-            '    SET NEW.value = 1, NEW.note = 2;',
-            "body writes {$subject}.note, but the header does not declare it",
-        ];
-        yield 'undeclared table' => [
-            ["-- writes {$subject}: value"],
-            "    SET NEW.value = 1;\n    UPDATE `{$target}` SET value = 1 WHERE id = NEW.id;",
-            "body writes {$target}.value, but the header does not declare it",
-        ];
-        yield 'undeclared insert' => [
-            [],
-            "    INSERT INTO `{$target}` (id, value) VALUES (NEW.id, 1);",
-            "body inserts into {$target}, but the header does not declare it",
-        ];
-        yield 'undeclared delete' => [
-            [],
-            "    DELETE FROM `{$target}` WHERE id = NEW.id;",
-            "body deletes from {$target}, but the header does not declare it",
-        ];
-        yield 'unused declarations on an installed body' => [
-            ["-- deletes from {$target}", "-- writes {$subject}: value, note", "-- inserts into {$target}"],
-            '    DO 0;',
-            "header declares a write to {$subject}.note, but the body does not write it, "
-            . "header declares a write to {$subject}.value, but the body does not write it, "
-            . "header declares inserts into {$target}, but the body does not insert into it, "
-            . "header declares deletes from {$target}, but the body does not delete from it",
-        ];
-        yield 'unsupported procedure call' => [
-            [],
-            '    CALL refresh_probe();',
-            'unsupported custom trigger body at body line 2, column 5: CALL is not supported',
-        ];
-    }
-
-    /**
-     * Rejects an invalid custom file before even repairing a missing service trigger.
+     * Rejects an invalid custom file against full Chat metadata before repairing a missing service trigger.
      *
      * @param string $filename Invalid trigger filename
      * @param string $content Trigger file with a single preflight error
@@ -1287,150 +1220,21 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         ?string $sqlMode = null,
         bool $checkPlan = false,
     ): void {
-        JournalTriggerInstaller::apply();
-        Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
-        file_put_contents($this->path . '/' . $filename, $content . "\n");
-        $catalog = self::catalog();
-        $before = self::ddlCounts();
-        $originalCharset = Database::sql('SELECT @@SESSION.character_set_client AS charset')->field('charset');
-        $originalMode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
-
-        FixtureCleanup::run(
-            function () use ($clientCharset, $sqlMode, $filename, $reason, $checkPlan): void {
-                try {
-                    if ($clientCharset !== null) {
-                        Database::sql('SET SESSION character_set_client = ?', [$clientCharset]);
-                    }
-                    if ($sqlMode !== null) {
-                        Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
-                    }
-                    JournalTriggerInstaller::apply();
-                    $this->fail('An invalid custom file must refuse before the first DROP or CREATE');
-                } catch (DatabaseException $e) {
-                    $this->assertStringStartsWith('Trigger preflight failed: ', $e->getMessage());
-                    $this->assertStringContainsString($filename . ': ', $e->getMessage());
-                    $this->assertStringContainsString($reason, $e->getMessage());
-                    if ($checkPlan) {
-                        $this->assertSame("Trigger preflight failed: Custom trigger writes refused: {$filename}: {$reason}", $e->getMessage());
-                    }
-                }
-            },
-            static function () use ($clientCharset, $originalCharset): void {
-                if ($clientCharset !== null) {
-                    Database::sql('SET SESSION character_set_client = ?', [$originalCharset], tryReconnect: false);
-                }
-            },
-            static function () use ($sqlMode, $originalMode): void {
-                if ($sqlMode !== null) {
-                    Database::sql('SET SESSION sql_mode = ?', [$originalMode], tryReconnect: false);
-                }
-            },
+        CustomTriggerRefusalAssertions::assertInvalidCustomFileRefusesBeforeAnyDdl(
+            $this->path,
+            $this->plan[0]->name,
+            $filename,
+            $content,
+            $reason,
+            $clientCharset,
+            $sqlMode,
+            $checkPlan,
         );
-        $this->assertSame($before, self::ddlCounts());
-        $this->assertSame($catalog, self::catalog());
-
-        if ($checkPlan) {
-            $this->expectException(DatabaseException::class);
-            $this->expectExceptionMessageMatches('/\A' . preg_quote("Custom trigger writes refused: {$filename}: {$reason}", '/') . '\z/');
-            JournalTriggerGenerator::plan();
-        }
     }
 
-    /** @return iterable<string, array{string, string, string, 3?: ?string, 4?: ?string, 5?: bool}> Files and expected refusals */
+    /** @return iterable<string, array{string, string, string, 3?: ?string, 4?: ?string, 5?: bool}> Full-schema Chat metadata refusal files */
     public static function customFileRefusals(): iterable
     {
-        $valid = <<<'SQL'
-            -- valid from migration #0
-            CREATE TRIGGER `custom_probe` AFTER INSERT ON `hilos_setting`
-            FOR EACH ROW BEGIN
-                SET @custom_probe = 1;
-            END;
-            SQL;
-        yield 'reserved prefix' => [
-            'Hilos_probe.sql', str_replace('`custom_probe`', '`Hilos_probe`', $valid), 'must not start with hilos',
-        ];
-        yield 'unknown header' => [
-            'custom_probe.sql', str_replace('CREATE TRIGGER', "-- unknown declaration\nCREATE TRIGGER", $valid), 'unknown header line',
-        ];
-        yield 'name mismatch' => ['other_probe.sql', $valid, 'the statement names trigger custom_probe'];
-        yield 'wrong statement form' => [
-            'custom_probe.sql', str_replace('CREATE TRIGGER', 'CREATE OR REPLACE TRIGGER', $valid), 'expected one statement CREATE TRIGGER',
-        ];
-        yield 'single block with invalid SQL syntax' => [
-            'custom_probe.sql', str_replace('= 1;', '= ;', $valid), 'MariaDB did not accept the statement',
-        ];
-        yield 'additional inert statement' => [
-            'custom_probe.sql', $valid . "\nDO 0;\nEND;", 'MariaDB did not accept the statement',
-        ];
-        yield 'extra content before a second END' => [
-            'custom_probe.sql', $valid . "\n/* extra content */\nEND;", 'MariaDB did not accept the statement',
-        ];
-        yield 'extra content after a bracket-quoted identifier' => [
-            'custom_probe.sql',
-            str_replace('= 1;', '= NEW.[key];', $valid) . "\n/* extra content */\nEND;",
-            'MariaDB did not accept the statement',
-            null,
-            'MSSQL',
-        ];
-        yield 'END inside an unclosed comment' => [
-            'custom_probe.sql', substr($valid, 0, -4) . "/*\nEND;", 'MariaDB did not accept the statement',
-        ];
-        $modeDependentFile = <<<'SQL'
-            -- valid from migration #0
-            CREATE TRIGGER `custom_probe` AFTER INSERT ON `hilos_setting`
-            FOR EACH ROW BEGIN
-                SET @marker = 'inert\'; END;
-            BEGIN NOT ATOMIC
-                -- ';
-                SET @marker = 1;
-            END;
-            SQL;
-        yield 'escaped apostrophe with backslash escapes' => [
-            'custom_probe.sql', $modeDependentFile, 'the MariaDB catalog rewrites this string literal', null, '',
-        ];
-        yield 'statement boundary with literal backslashes' => [
-            'custom_probe.sql', $modeDependentFile, 'MariaDB did not accept the statement', null, 'NO_BACKSLASH_ESCAPES',
-        ];
-        $commentProblem = 'executable comments /*! … */ and /*M! … */ are not allowed in a custom trigger; write the code as plain SQL';
-        yield 'executable comment' => [
-            'custom_probe.sql', str_replace('SET @custom_probe = 1;', '/*!100500 SET @custom_probe = 1 */;', $valid), $commentProblem,
-        ];
-        yield 'MariaDB executable comment' => [
-            'custom_probe.sql', str_replace('SET @custom_probe = 1;', '/*M!100500 SET @custom_probe = 1 */;', $valid), $commentProblem,
-        ];
-        yield 'unbound parameter' => [
-            'custom_probe.sql', str_replace('= 1;', '= ?;', $valid), 'parameter markers',
-        ];
-        yield 'unbound Oracle parameter' => [
-            'custom_probe.sql', str_replace('SET @custom_probe = 1;', 'DO :message_count;', $valid), 'parameter markers', null, 'ORACLE',
-        ];
-        yield 'parameter after a multibyte character ending in a backslash byte' => [
-            'custom_probe.sql',
-            str_replace('= 1;', "= '\x83\x5c';\n    DO ?;\n    -- '", $valid),
-            'parameter markers',
-            'sjis',
-        ];
-        yield 'escaped double quote' => [
-            'custom_probe.sql', str_replace('= 1;', '= "a\"b";', $valid), 'catalog rewrites backslash-escaped double quotes',
-        ];
-        yield 'double quote escaped in a single-quoted string' => [
-            'custom_probe.sql', str_replace('= 1;', "= 'a\\\"b';", $valid), 'catalog rewrites backslash-escaped double quotes',
-        ];
-        yield 'backslash pair in a single-quoted string' => [
-            'custom_probe.sql', str_replace('= 1;', "= 'a\\\\b';", $valid), 'catalog rewrites escaped backslash pairs in string literals',
-        ];
-        yield 'backslash pair in a double-quoted string' => [
-            'custom_probe.sql', str_replace('= 1;', '= "a\\\\\\\\b";', $valid), 'catalog rewrites escaped backslash pairs in string literals',
-        ];
-        yield 'missing subject table' => [
-            'custom_probe.sql',
-            str_replace('ON `hilos_setting`', 'ON `missing_subject`', $valid),
-            'missing_subject is not a primary-schema base table',
-        ];
-        yield 'future migration' => [
-            'custom_probe.sql', str_replace('migration #0', 'migration #999999', $valid), 'exceeds applied level',
-        ];
-
         $trigger = <<<'SQL'
             -- valid from migration #0
             -- %s
