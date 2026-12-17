@@ -2,15 +2,17 @@
 
 import io
 import json
+import subprocess
 import tempfile
 import threading
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import browser
+import cluster
 from stand import StandRefused, _node
 
 
@@ -94,6 +96,7 @@ class BrowserQuarantineTest(unittest.TestCase):
         self.start = stack.enter_context(patch.object(browser.control, "start", side_effect=self.switch("start")))
         self.own_env = stack.enter_context(patch.object(browser.control, "own_env", side_effect=self.switch("env")))
         self.ensure = stack.enter_context(patch.object(browser.control, "ensure_open_for_tests", side_effect=self.open))
+        self.controller_class = browser._DaemonController
         self.daemon_factory = stack.enter_context(patch.object(browser, "_DaemonController", side_effect=self.daemon))
         self.delivery_factory = stack.enter_context(patch.object(browser.delivery, "DeliveryController",
                                                                 side_effect=self.delivery))
@@ -145,7 +148,7 @@ class BrowserQuarantineTest(unittest.TestCase):
                         self.assertEqual(code, browser.run(self.stand, []))
                     self.assertIn("cluster e2e: galera waits: observer", self.output.getvalue())
 
-    def views(self, nodes):
+    def views(self, nodes, **kwargs):
         self.events.append(("converge", tuple(nodes)))
         return {node: {"consensusRole": "leader" if node == self.leader else "follower",
                        "lifecycleState": "MasterLeader" if node == self.leader else "MasterFollower",
@@ -210,6 +213,20 @@ class BrowserQuarantineTest(unittest.TestCase):
             selected = [test for test in self.plan if not projects or test["project"] in projects]
             self.write_sidecar(self.host_path(env["HILOS_E2E_PLAN_FILE"]), selected)
             return self.codes.get("plan", 0)
+        if "--list" in args:
+            self.events.append(("i18n-list",))
+            self.assertEqual(["--project=i18n-loss"], [arg for arg in args if arg.startswith("--project")])
+            self.assertIn("--retries=0", args)
+            self.assertIn("--repeat-each=1", args)
+            self.assertNotIn("CLUSTER_I18N_LOSS_CONTROL_DIR", env)
+            self.assertEqual("i18n-loss", env["CLUSTER_E2E_PHASE"])
+            selector_file = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--test-list="))
+            selected, = (test for test in self.plan if test["project"] == "i18n-loss")
+            self.assertEqual(selected["selector"] + "\n", self.host_path(selector_file).read_text())
+            if self.i18n_attempt_report is not None:
+                report = self.host_path(env["HILOS_I18N_LOSS_ATTEMPTS_FILE"])
+                self.write_sidecar(report, self.i18n_attempt_report)
+            return self.codes.get("i18n-list", 0)
         project = args[-1].removeprefix("--project=")
         self.assertEqual(1, sum(arg.startswith("--project") for arg in args))
         if "delivery" in stand.e2e.capabilities and project == "live":
@@ -413,6 +430,530 @@ class BrowserQuarantineTest(unittest.TestCase):
                 self.assertEqual(expected, browser.run(self.stand, ["--require-after-loss"]))
                 self.assertEqual(expected == 0, any(project == "after-loss" for _, project, _, _ in self.calls))
 
+    def arrange_i18n_loss(self, stock_owner="s1"):
+        selected = planned("i18n-loss")
+        self.plan = [selected, planned("live"), planned("after-loss")]
+        self.i18n_attempt_report = [selected | {"retries": 0, "expectedStatus": "passed"}]
+        self.stand.e2e.capabilities = frozenset(("i18n-loss",))
+        self.stand.masters = ["m1", "m2"]
+        self.stand.members.pop("m3", None)
+        self.calls.clear()
+        self.events.clear()
+        self.output.seek(0)
+        self.output.truncate()
+        self.write_fault = False
+        self.owners = {"hilos_i18n_library": "s1", "stock_library": stock_owner}
+        self.i18n_request = {}
+        self.i18n_verification = {}
+        self.i18n_write_start = True
+        self.i18n_after_kill = lambda: None
+        self.i18n_after_exchange = lambda: None
+        self.i18n_result = None
+        self.finish_stamp = "2026-05-01T10:01:00.123999999Z"
+        self.start_stamp = "2026-05-01T10:01:00.124Z"
+        self.journals = {node: browser.control.node_log_path(self.stand.members[node])
+                         for node in self.stand.slaves}
+        for node, journal in self.journals.items():
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text("[2026-05-01T10:00:00.000Z] Daemon started with epoll\n")
+        for agent, node in self.owners.items():
+            self.write_agent_start(agent, node, "2026-05-01T10:00:01.000Z")
+
+        def placements(nodes, **kwargs):
+            views = self.views(nodes)
+            views[self.leader]["placements"] = [
+                {"agentId": agent, "nodeId": node, "state": "started"}
+                for agent, node in self.owners.items()
+            ]
+            return views
+
+        def kill(stand, node, *, container_id, timeout=None):
+            self.assertEqual(f"{node}-container", container_id)
+            survivor = next(slave for slave in stand.slaves if slave != node)
+            for agent, owner in self.owners.items():
+                if owner == node:
+                    self.owners[agent] = survivor
+                    if agent != "hilos_i18n_library" or self.i18n_write_start:
+                        self.write_agent_start(agent, survivor, self.start_stamp)
+            self.i18n_after_kill()
+            return self.switch("kill")(stand, node)
+
+        def restore(stand, node, *, timeout=None):
+            with self.journals[node].open("a") as log:
+                log.write("[2026-05-01T10:01:00.125Z] Daemon started with epoll\n")
+            return self.switch("restore")(stand, node)
+
+        def container_state(stand, node, *, include_finished=False, timeout=None):
+            boot = "2026-05-01T10:00:00Z"
+            state = f"{node}-container false {boot} {self.finish_stamp}" if include_finished else (
+                f"{node}-container true {boot}")
+            return SimpleNamespace(code=0, out=state)
+
+        def finish_loss(predicate, timeout, description, nodes, **kwargs):
+            views = placements(nodes)
+            if not predicate(views):
+                raise browser.scenarios.ScenarioTimeout(description)
+            return views
+
+        def controller(*args, **kwargs):
+            self.i18n_controller = self.controller_class(*args, **kwargs)
+            return self.i18n_controller
+
+        outer = self
+
+        class BrowserDrivenThread(_InlineThread):
+            def start(self):
+                self.ident = 1
+                self.alive = True
+                outer.i18n_thread = self
+
+            def join(self):
+                outer.assertTrue(outer.i18n_controller.stop.is_set())
+                outer.events.append(("join", "i18n-loss"))
+                super().join()
+
+        def exchange(phase, project, env):
+            if project == "i18n-loss":
+                self.i18n_directory = self.host_path(env["CLUSTER_I18N_LOSS_CONTROL_DIR"])
+                run_id = env["CLUSTER_I18N_LOSS_RUN_ID"]
+                self.assertEqual(browser._run_path(self.stand, "i18n-loss", run_id), self.i18n_directory)
+                self.assertEqual(str(round(browser.scenarios.FAILOVER_TIMEOUT * 1000)),
+                                 env["CLUSTER_FAILOVER_TIMEOUT_MS"])
+                self.assertNotIn("CLUSTER_FAULT_FILE", env)
+                if self.i18n_request is not None:
+                    request = {"runId": run_id, "action": "kill-agent-owner",
+                               "agentId": "hilos_i18n_library", "nodeId": "s1"} | self.i18n_request
+                    browser._atomic_json(self.i18n_directory / "request.json", request)
+                    self.i18n_thread.target()
+                    self.i18n_result = json.loads((self.i18n_directory / "result.json").read_text())
+                    self.assertEqual(run_id, self.i18n_result["runId"])
+                    if self.i18n_result["ok"] and self.i18n_verification is not None:
+                        browser._atomic_json(self.i18n_directory / "verified.json",
+                                             {"runId": run_id, "verified": True} | self.i18n_verification)
+                self.i18n_after_exchange()
+            elif phase == "main" and project == "live":
+                self.fault = {"stop": self.owners["stock_library"],
+                              "agentId": "stock_library", "reason": "the captured Stock owner"}
+                browser._atomic_json(self.host_path(env["CLUSTER_FAULT_FILE"]), self.fault)
+            elif project == "after-loss":
+                browser._atomic_json(self.host_path(env["CLUSTER_AFTER_LOSS_PROOF_FILE"]), {"verified": True})
+
+        self.gateway_hook = exchange
+        self.kill.side_effect = kill
+        self.start.side_effect = restore
+        self.daemon_factory.side_effect = controller
+        self.enterContext(patch.object(browser.threading, "Thread", BrowserDrivenThread))
+        self.enterContext(patch.object(browser.control, "container_state", side_effect=container_state))
+        self.i18n_inspect = self.enterContext(patch.object(browser.scenarios, "inspect_all", side_effect=placements))
+        self.i18n_wait = self.enterContext(patch.object(browser.scenarios, "wait_until", side_effect=finish_loss))
+
+    def write_agent_start(self, agent, node, stamp):
+        with self.journals[node].open("a") as log:
+            log.write(f"[{stamp}] Agent '{agent}' started on worker #2\n")
+
+    def test_i18n_loss_restores_before_live_captures_the_stock_owner(self):
+        for stock_owner in ("s1", "s2"):
+            with self.subTest(stock_owner=stock_owner):
+                self.arrange_i18n_loss(stock_owner)
+                self.assertEqual(0, browser.run(self.stand, ["--require-after-loss"]))
+                self.assertEqual({"runId": self.i18n_directory.name, "ok": True, "agentId": "hilos_i18n_library",
+                                  "stopped": "s1", "startedOn": "s2"}, self.i18n_result)
+                self.assertEqual("s2", self.fault["stop"])
+                self.assertEqual(self.fault, json.loads(browser._run_path(self.stand, "fault.json").read_text()))
+                sequence = [("plan",), ("i18n-list",), ("main", "i18n-loss"), ("kill", "s1"), ("join", "i18n-loss"),
+                            ("restore", "s1"), ("converge", tuple(self.stand.members)),
+                            ("main", "live"), ("kill", "s2"), ("main", "after-loss")]
+                index = 0
+                for event in sequence:
+                    index = self.events.index(event, index) + 1
+                self.assertFalse(self.i18n_directory.exists())
+                self.own_env.assert_not_called()
+
+    def test_i18n_loss_uses_the_native_filter_and_does_not_arm_during_collection(self):
+        self.arrange_i18n_loss()
+        with patch.object(browser.control, "run_e2e_runner", wraps=self.runner) as gateway:
+            self.assertEqual(0, browser.run(self.stand, ["--project=live", "--repeat-each=3"]))
+        self.assertEqual([("diagnostic", "live")], [call[:2] for call in self.calls])
+        self.daemon_factory.assert_not_called()
+        self.assertFalse(browser._run_path(self.stand, "i18n-loss").exists())
+        plan = next(call for call in gateway.call_args_list if "--hilos-phase=plan" in call.args)
+        self.assertNotIn("CLUSTER_I18N_LOSS_CONTROL_DIR", plan.args[1])
+        self.assertNotIn("CLUSTER_I18N_LOSS_RUN_ID", plan.args[1])
+        self.assertNotIn(("i18n-list",), self.events)
+        self.kill.assert_not_called()
+
+        self.calls.clear()
+        self.assertEqual(0, browser.run(self.stand, ["--project=i18n-loss", "--repeat-each=1"]))
+        self.assertEqual([("main", "i18n-loss")], [call[:2] for call in self.calls])
+        self.kill.assert_called_once_with(self.stand, "s1", container_id="s1-container", timeout=ANY)
+        self.assertGreater(self.kill.call_args.kwargs["timeout"], 0)
+
+    def test_native_list_does_not_boot_the_cluster_or_arm_owner_loss(self):
+        self.arrange_i18n_loss()
+        with patch.object(browser.control, "down") as down, \
+                patch.object(browser.control, "run_e2e_runner", return_value=0) as runner:
+            self.assertEqual(0, cluster.run_e2e(
+                self.stand, ["--list", "--project=i18n-loss", "--reporter=list"], "cluster"))
+        down.assert_not_called()
+        self.wait.assert_not_called()
+        self.daemon_factory.assert_not_called()
+        self.assertIn("--list", runner.call_args.args)
+        self.assertIn("--project=i18n-loss", runner.call_args.args)
+        self.assertEqual({"no_deps": True}, runner.call_args.kwargs)
+
+    def test_i18n_loss_required_plan_refuses_empty_tagged_or_repeated_execution(self):
+        self.stand.e2e.capabilities = frozenset(("i18n-loss",))
+        main = [planned("live"), planned("after-loss")]
+        i18n = planned("i18n-loss")
+        cases = (
+            ([], ["--require-after-loss"], {}, "exactly one test"),
+            (main, [], {}, "exactly one test"),
+            (main, ["--reporter=list"], {}, "exactly one test"),
+            (main, ["--reporter", "list", "--workers", "1"], {}, "exactly one test"),
+            (main, ["--require-after-loss"], {}, "exactly one test"),
+            ([*main, planned("i18n-loss", "F-101")], ["--require-after-loss"], {}, "exactly one test"),
+            ([*main, i18n, planned("i18n-loss", title="second check")], [], {}, "exactly one test"),
+            ([*main, i18n], ["--require-after-loss"], {"i18n-loss": "paused for diagnosis"}, "exactly one test"),
+            ([*main, i18n], ["--repeat-each=2"], {}, "requires --repeat-each=1"),
+            ([*main, i18n], ["--repeat-each", "2"], {}, "requires --repeat-each=1"),
+            ([*main, i18n], ["--retries=1"], {}, "requires --retries=0"),
+            ([*main, i18n], ["--retries", "1"], {}, "requires --retries=0"),
+        )
+        for plan, args, skip, reason in cases:
+            with self.subTest(plan=plan, args=args, skip=skip), patch.dict(browser.FLAKY_SKIP, skip):
+                self.plan = plan
+                self.calls.clear()
+                self.output.seek(0)
+                self.output.truncate()
+                self.assertEqual(1, browser.run(self.stand, args))
+                self.assertIn(reason, self.output.getvalue())
+                if any(test["flake"] for test in plan):
+                    self.assertEqual(["notRun"], [row["status"] for row in self.lines()])
+                self.assertEqual([], self.calls)
+                self.daemon_factory.assert_not_called()
+                self.kill.assert_not_called()
+
+    def test_i18n_loss_refuses_effective_suite_retries_at_project_zero(self):
+        self.arrange_i18n_loss()
+        self.i18n_attempt_report[0]["retries"] = 1
+
+        self.assertEqual(1, browser.run(self.stand, ["--require-after-loss"]))
+
+        self.assertIn("effective retries must be zero (got 1)", self.output.getvalue())
+        self.assertEqual([], self.calls)
+        self.daemon_factory.assert_not_called()
+        self.kill.assert_not_called()
+        self.assertEqual([], list(browser._run_path(self.stand, "quarantine").iterdir()))
+
+    def test_i18n_loss_refuses_incomplete_native_attempt_collection(self):
+        test = planned("i18n-loss") | {"expectedStatus": "passed"}
+        observed = test | {"retries": 0}
+        cases = (
+            (2, [observed], "attempt collection exited 2"),
+            (0, None, "attempt report"),
+            (0, [], "exactly one observation"),
+            (0, [observed, observed], "duplicate quarantine test identity"),
+            (0, [observed | planned("i18n-loss", title="another check")], "does not match the main plan"),
+            (0, [test], "effective retries must be a nonnegative integer"),
+            (0, [observed | {"retries": False}], "effective retries must be a nonnegative integer"),
+            (0, [observed | {"expectedStatus": "skipped"}], "test is statically skipped"),
+        )
+        for code, report, reason in cases:
+            with self.subTest(code=code, report=report):
+                self.arrange_i18n_loss()
+                self.codes["i18n-list"] = code
+                self.i18n_attempt_report = report
+
+                self.assertEqual(1, browser.run(self.stand, ["--project=i18n-loss"]))
+                self.assertIn(reason, self.output.getvalue())
+                self.assertEqual([], self.calls)
+                self.daemon_factory.assert_not_called()
+                self.kill.assert_not_called()
+                self.assertEqual([], list(browser._run_path(self.stand, "quarantine").iterdir()))
+
+    def test_i18n_loss_refuses_requests_from_the_wrong_run_or_fixture(self):
+        for mismatch in ({"runId": "earlier-run"}, {"action": "kill-leader"},
+                         {"agentId": "stock_library"}, {"nodeId": "m1"}, {"reason": "extra field"}):
+            with self.subTest(mismatch=mismatch):
+                self.arrange_i18n_loss()
+                self.i18n_request = mismatch
+                self.assertEqual(1, browser.run(self.stand, ["--project=i18n-loss"]))
+                self.assertFalse(self.i18n_result["ok"])
+                self.assertIn("invalid i18n-loss readiness request", self.i18n_result["error"])
+                self.kill.assert_not_called()
+                self.start.assert_not_called()
+
+    def test_i18n_loss_checks_owner_master_deadline_and_runner_before_kill(self):
+        for changed, reason in (
+                ("owner", "requested s1, started on ['s2']"),
+                ("leader", "leader, term or quorum changed"), ("term", "leader, term or quorum changed"),
+                ("quorum", "leader, term or quorum changed"), ("deadline", "deadline expired"),
+                ("runner", "browser exited")):
+            with self.subTest(changed=changed):
+                self.arrange_i18n_loss()
+                real_inspect = self.i18n_inspect.side_effect
+                now = 100
+
+                def inspect(nodes, **kwargs):
+                    nonlocal now
+                    views = real_inspect(nodes)
+                    if changed == "owner":
+                        views["m1"]["placements"][0]["nodeId"] = "s2"
+                    elif changed == "leader":
+                        views["m2"] = views["m1"]
+                        views["m1"] = None
+                    elif changed == "term":
+                        views["m1"]["term"] += 1
+                    elif changed == "quorum":
+                        views["m1"]["hasQuorum"] = False
+                    elif changed == "deadline":
+                        now += browser.scenarios.FAILOVER_TIMEOUT
+                    elif changed == "runner":
+                        self.i18n_controller.stop.set()
+                    return views
+
+                self.i18n_inspect.side_effect = inspect
+                with patch.object(browser.time, "monotonic", side_effect=lambda: now):
+                    self.assertEqual(1, browser.run(self.stand, ["--require-after-loss"]))
+                self.assertIn(reason, self.i18n_result["error"])
+                self.assertEqual([("main", "i18n-loss")], [call[:2] for call in self.calls])
+                self.kill.assert_not_called()
+                self.start.assert_not_called()
+
+    def test_i18n_loss_requires_the_follower_at_both_master_checks(self):
+        for stage in ("before", "after"):
+            for drift in ("unavailable", "term", "quorum", "leader"):
+                with self.subTest(stage=stage, drift=drift):
+                    self.arrange_i18n_loss()
+                    snapshot = self.i18n_inspect.side_effect
+
+                    def inspect(nodes, **kwargs):
+                        views = snapshot(nodes)
+                        if any(event[0] == "kill" for event in self.events) == (stage == "after"):
+                            if drift == "unavailable":
+                                views["m2"] = None
+                            elif drift == "term":
+                                views["m2"]["term"] -= 1
+                            elif drift == "quorum":
+                                views["m2"]["hasQuorum"] = False
+                            else:
+                                views["m2"]["leaderId"] = None
+                        return views
+
+                    self.i18n_inspect.side_effect = inspect
+                    self.kill.reset_mock()
+                    self.start.reset_mock()
+                    code = browser.run(self.stand, ["--require-after-loss"])
+                    self.assertEqual(1, code)
+                    self.assertFalse(self.i18n_result["ok"])
+                    self.assertEqual([("main", "i18n-loss")], [call[:2] for call in self.calls])
+                    self.assertEqual(stage == "after", self.kill.called)
+                    self.assertEqual(stage == "after", self.start.called)
+
+    def test_i18n_loss_cleans_the_owned_language_after_join_and_restore(self):
+        def clear(stand, node, command, code, *, timeout):
+            self.assertEqual([("join", "i18n-loss"), ("restore", "s1"),
+                              ("converge", tuple(self.stand.members)),
+                              ("converge", tuple(self.stand.masters))], self.events[-4:])
+            self.assertEqual((self.leader, "test:i18n:language:clear", "de"), (node, command, code))
+            self.assertGreater(timeout, 0)
+            self.events.append(("clear", code))
+            return browser.control.Outcome(0, json.dumps({"code": code}), "")
+
+        for records in (
+                {"owned-language.json": {"id": 9, "code": "de"}},
+                {"owned-language.json.tmp": {"id": 9, "code": "de"}},
+                {"owned-language.json": {"id": 9, "code": "de"},
+                 "owned-language.json.tmp": {"id": 10, "code": "fr"}}):
+            with self.subTest(records=records):
+                self.arrange_i18n_loss()
+                self.i18n_write_start = False
+                self.plan.append(planned("live", "F-101"))
+                self.codes[("main", "i18n-loss")] = 7
+
+                def leave_owned_languages():
+                    for name, row in records.items():
+                        (self.i18n_directory / name).write_text(
+                            json.dumps({"runId": self.i18n_directory.name, **row}), encoding="utf-8")
+
+                self.i18n_after_exchange = leave_owned_languages
+                with patch.object(browser.control, "client", side_effect=clear) as client:
+                    self.assertEqual(7, browser.run(self.stand, ["--require-after-loss"]))
+                client.assert_called_once()
+                self.assertIn("started on a surviving slave after the kill", self.i18n_result["error"])
+                self.assertEqual([("main", "i18n-loss"), ("quarantine", "live")],
+                                 [call[:2] for call in self.calls])
+                self.assertLess(self.events.index(("clear", "de")), self.events.index(("quarantine", "live")))
+                self.assertFalse(self.i18n_directory.exists())
+
+    def test_i18n_loss_keeps_the_runner_failure_when_ownership_cannot_be_proven(self):
+        complete = '{"runId": "%s", "id": 9, "code": "de"}'
+        for records in (
+                {},
+                {"owned-language.json.tmp": '{"runId": "%s", "id":'},
+                {"owned-language.json.tmp": '{"runId": "%s", "code": "de"}'},
+                {"owned-language.json": '{"runId": "%s", "id":',
+                 "owned-language.json.tmp": complete}):
+            with self.subTest(records=records):
+                self.arrange_i18n_loss()
+                self.i18n_request = None
+                self.codes[("main", "i18n-loss")] = 7
+
+                def leave_records():
+                    for name, content in records.items():
+                        (self.i18n_directory / name).write_text(
+                            content % self.i18n_directory.name, encoding="utf-8")
+
+                self.i18n_after_exchange = leave_records
+                with patch.object(browser.control, "client") as client:
+                    self.assertEqual(7, browser.run(self.stand, ["--project=i18n-loss"]))
+                client.assert_not_called()
+                self.kill.assert_not_called()
+                self.assertEqual(bool(records), "language cleanup failed:" in self.output.getvalue())
+                self.assertFalse(self.i18n_directory.exists())
+
+    def test_i18n_loss_reports_cleanup_refusal_alongside_original_failure(self):
+        self.arrange_i18n_loss()
+        self.i18n_write_start = False
+        self.codes[("main", "i18n-loss")] = 7
+
+        def leave_owned_language():
+            path = self.i18n_directory / "owned-language.json"
+            browser._atomic_json(path, {"runId": self.i18n_directory.name, "id": 9, "code": "de"})
+
+        self.i18n_after_exchange = leave_owned_language
+        refused = browser.control.Outcome(1, "", "library refused fixture clear")
+        with patch.object(browser.control, "client", return_value=refused) as client:
+            self.assertEqual(7, browser.run(self.stand, ["--require-after-loss"]))
+        client.assert_called_once()
+        output = self.output.getvalue()
+        self.assertIn("started on a surviving slave after the kill", output)
+        self.assertIn("language cleanup failed: library refused fixture clear", output)
+        self.assertEqual([("main", "i18n-loss")], [call[:2] for call in self.calls])
+        self.assertFalse(self.i18n_directory.exists())
+
+    def test_i18n_loss_finished_at_timeout_still_attempts_restore_and_keeps_both_errors(self):
+        container_state = browser.control.container_state
+        for restart_fails in (False, True):
+            with self.subTest(restart_fails=restart_fails):
+                self.arrange_i18n_loss()
+                self.stand.member = self.stand.members.__getitem__
+                self.codes[("main", "i18n-loss")] = 7
+                now = 100
+
+                def after_kill():
+                    nonlocal now
+                    now += 4
+
+                def inspect_container(args, *, timeout=None):
+                    if "FinishedAt" in args[3]:
+                        self.assertAlmostEqual(browser.scenarios.FAILOVER_TIMEOUT - 4, timeout)
+                        raise subprocess.TimeoutExpired("docker inspect FinishedAt", timeout)
+                    self.assertAlmostEqual(browser.scenarios.FAILOVER_TIMEOUT, timeout)
+                    return browser.control.Outcome(0, "s1-container true 2026-05-01T10:00:00Z", "")
+
+                self.i18n_after_kill = after_kill
+                self.start.reset_mock()
+                if restart_fails:
+                    self.start.side_effect = RuntimeError("restart failed")
+                with patch.object(browser.time, "monotonic", side_effect=lambda: now), \
+                        patch.object(browser.control, "container_state", container_state), \
+                        patch.object(browser.control, "_run", side_effect=inspect_container):
+                    self.assertEqual(7, browser.run(self.stand, ["--require-after-loss"]))
+                self.start.assert_called_once()
+                self.assertIn("FinishedAt", self.i18n_result["error"])
+                self.assertIn("timed out", self.i18n_result["error"])
+                output = self.output.getvalue()
+                self.assertIn("docker inspect FinishedAt", output)
+                self.assertEqual(restart_fails, "slave recovery failed: restart failed" in output)
+                self.assertEqual([("main", "i18n-loss")], [call[:2] for call in self.calls])
+
+    def test_i18n_loss_only_reports_a_fresh_surviving_worker_start(self):
+        for state in ("placed-only", "old-log", "at-finish", "still-on-lost-node",
+                      "new-term", "unconfirmed-stop", "fresh"):
+            with self.subTest(state=state):
+                self.arrange_i18n_loss()
+                self.i18n_write_start = state not in ("placed-only", "old-log")
+                if state == "old-log":
+                    self.write_agent_start("hilos_i18n_library", "s2", self.start_stamp)
+                if state == "at-finish":
+                    self.start_stamp = self.finish_stamp = "2026-05-01T10:01:00.123Z"
+
+                def after_kill():
+                    if state == "still-on-lost-node":
+                        self.owners["stock_library"] = "s1"
+                    elif state == "new-term":
+                        self.term = 5
+                    elif state == "unconfirmed-stop":
+                        self.finish_stamp = "2026-05-01T10:00:00Z"
+
+                self.i18n_after_kill = after_kill
+                self.assertEqual(int(state != "fresh"), browser.run(self.stand, ["--project=i18n-loss"]))
+                self.assertEqual(state == "fresh", self.i18n_result["ok"])
+                if state == "fresh":
+                    self.assertEqual("s2", self.i18n_result["startedOn"])
+                self.assertIn(("restore", "s1"), self.events)
+                self.term = 4
+
+    def test_i18n_loss_requires_current_browser_verification_and_restores_after_failure(self):
+        for failure, code in (("no-request", 1), ("no-proof", 1), ("wrong-run", 1), ("not-verified", 1),
+                              ("browser-rc", 7), ("browser-error", 1)):
+            with self.subTest(failure=failure):
+                self.arrange_i18n_loss()
+                self.i18n_request = None if failure == "no-request" else {}
+                self.i18n_verification = {"no-proof": None, "wrong-run": {"runId": "earlier-run"},
+                                          "not-verified": {"verified": False}}.get(failure, {})
+                self.codes[("main", "i18n-loss")] = 7 if failure == "browser-rc" else 0
+                if failure == "browser-error":
+                    self.i18n_after_exchange = Mock(side_effect=RuntimeError("browser connection closed"))
+                self.plan.append(planned("live", "F-101"))
+                self.assertEqual(code, browser.run(self.stand, ["--require-after-loss"]))
+                self.assertEqual([("main", "i18n-loss"), ("quarantine", "live")],
+                                 [call[:2] for call in self.calls])
+                self.assertEqual(["passed"], [row["status"] for row in self.lines()])
+                self.assertEqual(failure != "no-request", ("restore", "s1") in self.events)
+                self.assertFalse(self.i18n_directory.exists())
+
+    def test_i18n_loss_recovery_and_cleanup_errors_stay_red_and_preserve_native_rc(self):
+        for failure, native_rc in (("mark", 0), ("start", 0), ("converge", 0), ("refusal", 0),
+                                   ("cleanup", 0), ("cleanup", 7)):
+            with self.subTest(failure=failure, native_rc=native_rc), ExitStack() as stack:
+                self.arrange_i18n_loss()
+                self.codes[("main", "i18n-loss")] = native_rc
+                self.start.reset_mock()
+                self.refusal.reset_mock()
+                if failure == "mark":
+                    stack.enter_context(patch.object(browser.scenarios, "node_log_mark",
+                                                     side_effect=OSError("cannot read log mark")))
+                elif failure == "start":
+                    self.start.side_effect = RuntimeError("restart failed")
+                elif failure == "converge":
+                    def converge(nodes, **kwargs):
+                        if ("restore", "s1") in self.events:
+                            raise RuntimeError("s1 did not converge")
+                        return self.views(nodes)
+                    stack.enter_context(patch.object(browser.scenarios, "wait_converge", side_effect=converge))
+                elif failure == "refusal":
+                    stack.enter_context(patch.object(browser.scenarios, "assert_no_startup_refusal",
+                                                     side_effect=AssertionError("startup refused")))
+                elif failure == "cleanup":
+                    other = browser._run_path(self.stand, "i18n-loss", "other-run")
+                    other.mkdir(parents=True, exist_ok=True)
+                    (other / "request.json").write_text("{}")
+                    def leave_files():
+                        (self.i18n_directory / "request.json.tmp").write_text("{}")
+                        (self.i18n_directory / "runner-note").write_text("leave this file")
+                    self.i18n_after_exchange = leave_files
+                self.assertEqual(native_rc or 1, browser.run(self.stand, ["--require-after-loss"]))
+                self.assertEqual([("main", "i18n-loss")], [call[:2] for call in self.calls])
+                self.start.assert_called_once_with(self.stand, "s1", timeout=browser.scenarios.CONVERGE_TIMEOUT)
+                self.assertIn({"mark": "log mark failed", "start": "slave recovery failed",
+                               "converge": "recovery convergence failed", "refusal": "recovery start failed",
+                               "cleanup": "control cleanup failed"}[failure], self.output.getvalue())
+                if failure == "cleanup":
+                    self.assertEqual(["runner-note"], [path.name for path in self.i18n_directory.iterdir()])
+                    self.assertEqual("{}", (other / "request.json").read_text())
+
     def test_docker_time_preserves_all_nine_fraction_digits(self):
         whole = "2026-11-23T07:58:03"
         base = browser._docker_time(whole + "Z")
@@ -615,6 +1156,8 @@ class BrowserQuarantineTest(unittest.TestCase):
              "e2e daemon needs at least three masters and one slave"),
             ("delivery", ["m1", "m2"], ["s1"], "e2e delivery needs at least three masters"),
             ("env-mismatch", ["m1", "m2", "m3"], [], "e2e env-mismatch needs at least one slave"),
+            ("i18n-loss", ["m1"], ["s1", "s2"], "e2e i18n-loss needs at least two masters and two slaves"),
+            ("i18n-loss", ["m1", "m2"], ["s1"], "e2e i18n-loss needs at least two masters and two slaves"),
         )
         for capability, masters, slaves, message in cases:
             with self.subTest(capability=capability, masters=masters, slaves=slaves):
@@ -629,6 +1172,7 @@ class BrowserQuarantineTest(unittest.TestCase):
         self.stand.e2e = SimpleNamespace(capabilities=frozenset())
         browser.FLAKY_SKIP["daemon"] = "F-023: switched off"
         for test, capability in ((planned("daemon"), "daemon"),
+                                 (planned("i18n-loss"), "i18n-loss"),
                                  (planned("live", file=browser.ENV_MISMATCH_SPEC), "env-mismatch"),
                                  (planned("live", file=browser.DELIVERY_SPEC), "delivery")):
             with self.subTest(capability=capability):

@@ -39,6 +39,13 @@ export default defineConfig({
   },
   projects: [
     {
+      name: 'i18n-loss',
+      testDir: './cluster/i18n-loss',
+      outputDir: 'test-results/cluster-i18n-loss',
+      retries: 0,
+      use: { ...devices['Desktop Chrome'] },
+    },
+    {
       name: 'live',
       testDir: './cluster/live',
       outputDir: 'test-results/cluster-live',

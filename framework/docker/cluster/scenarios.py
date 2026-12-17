@@ -613,8 +613,8 @@ def container_log(node):
     return ctl_out("container-log", node)
 
 
-def _inspect(subcmd, node):
-    out = control.execute(STAND, subcmd, node).out
+def _inspect(subcmd, node, **options):
+    out = control.execute(STAND, subcmd, node, **options).out
     brace = out.find("{")
     if brace < 0:
         return None
@@ -625,21 +625,24 @@ def _inspect(subcmd, node):
         return None
 
 
-def inspect(node):
+def inspect(node, **options):
     """Return a node's test:cluster:inspect reply as a dict, or None if unreachable."""
-    return _inspect("inspect", node)
+    return _inspect("inspect", node, **options)
 
 
-def inspect_local(node):
+def inspect_local(node, **options):
     """Inspect a node from inside its own container (works while it is partitioned off the network)."""
-    return _inspect("inspect-local", node)
+    return _inspect("inspect-local", node, **options)
 
 
 # Every `nodes=None` below means the stand's ALL_NODES, looked up at the call: a default written
 # as `nodes=ALL_NODES` would be read when the function is defined, before bind() names a node.
 
-def inspect_all(nodes=None):
-    return {n: inspect(n) for n in (ALL_NODES if nodes is None else nodes)}
+def inspect_all(nodes=None, *, budget=None):
+    nodes = ALL_NODES if nodes is None else nodes
+    if budget is not None:
+        return {n: inspect(n, timeout=budget()) for n in nodes}
+    return {n: inspect(n) for n in nodes}
 
 
 # ------------------------------------------------------------------- verdicts
@@ -938,22 +941,30 @@ class ScenarioPreconditionLost(ScenarioTimeout):
     test, so it is retried like a timeout and printed with the retries rather than failed."""
 
 
-def wait_until(predicate, timeout, desc, nodes=None, local=False):
+def wait_until(predicate, timeout, desc, nodes=None, local=False, *, budget=None):
     """Poll inspect(nodes) until predicate(views) is truthy; return the final views.
 
     `local` asks each node from inside its own container instead of over the network, which is
     the only way to ask one that is partitioned off it - and a partitioned node is exactly where
     some answers only become true after a delay (a link takes a keepalive to be noticed dead).
+    When supplied, `budget` returns the time left on the caller's deadline for each subprocess.
     """
     nodes = ALL_NODES if nodes is None else nodes
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
-        views = {n: inspect_local(n) for n in nodes} if local else inspect_all(nodes)
+        if budget is None:
+            views = {n: inspect_local(n) for n in nodes} if local else inspect_all(nodes)
+        elif local:
+            views = {n: inspect_local(n, timeout=budget()) for n in nodes}
+        else:
+            views = inspect_all(nodes, budget=budget)
         last = views
+        if budget is not None:
+            budget()
         if predicate(views):
             return views
-        time.sleep(POLL_INTERVAL)
+        time.sleep(POLL_INTERVAL if budget is None else min(POLL_INTERVAL, budget()))
     raise ScenarioTimeout(f"timed out after {timeout:.0f}s waiting for: {desc}\n"
                           f"last view: {summarize(last)}")
 
@@ -1049,11 +1060,11 @@ def converged(expected_nodes):
     return check
 
 
-def wait_converge(expected_nodes=None, timeout=CONVERGE_TIMEOUT):
+def wait_converge(expected_nodes=None, timeout=CONVERGE_TIMEOUT, **options):
     expected_nodes = ALL_NODES if expected_nodes is None else expected_nodes
     return wait_until(converged(expected_nodes), timeout,
                       f"single leader + online roster {sorted(expected_nodes)}"
-                      f" + no {'/'.join(UNSETTLED_PLACEMENT_STATES)} placement on the leader")
+                      f" + no {'/'.join(UNSETTLED_PLACEMENT_STATES)} placement on the leader", **options)
 
 
 def summarize(views):

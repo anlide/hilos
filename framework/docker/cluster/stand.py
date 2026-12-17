@@ -15,8 +15,9 @@ of the same file:
       optional: a cluster directory of the stand's project, which scenario 29 gives one node a
       copy of its own and scenario 30 reads
     scenarios: [<numbers of the scenarios this stand carries>]
-    e2e: {runner: <the Playwright service, under profile e2e>, capabilities: [daemon, delivery, env-mismatch]}
-      optional; needs entry; daemon: leader loss, delivery: live faults, env-mismatch: foreign env; host checks shape
+    e2e: {runner: <the Playwright service, under profile e2e>, capabilities: [daemon, delivery, env-mismatch, i18n-loss]}
+      optional; needs entry; daemon: leader loss, delivery: live faults, env-mismatch: foreign env,
+      i18n-loss: language library owner loss with at least two masters and two slaves; host checks shape
 
 The database the nodes share is found the way the tooling finds it on every stand: the service
 labelled `hilos.role: database`, with the credentials its image is started with (MYSQL_USER,
@@ -78,7 +79,7 @@ REPLICA_ENV = "MARIADB_MASTER_HOST"
 DATABASE_DATA_DIR = "/var/lib/mysql"
 ROLE_MASTER = "master"
 ROLE_SLAVE = "slave"
-E2E_CAPABILITIES = ("daemon", "delivery", "env-mismatch")
+E2E_CAPABILITIES = ("daemon", "delivery", "env-mismatch", "i18n-loss")
 # The grace a slave keeps its work for when no node of the stand sets CLUSTER_SLAVE_WORK_GRACE_MS;
 # mirrors the framework's default for it (framework/backend/Environment/EnvCatalogStub.php).
 DEFAULT_SLAVE_WORK_GRACE_MS = 6000

@@ -1,19 +1,27 @@
 import {
   closeSync,
+  existsSync,
   fstatSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { isIP } from 'node:net'
 import { basename, dirname, isAbsolute, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import type { Browser, Expect, Page } from '@playwright/test'
 
 import { createCommandChannel } from '../scripts/commandChannel.mjs'
+import {
+  i18nFixtures,
+  type I18nFixtureScope,
+} from '../scripts/i18nFixtures.mjs'
 import {
   ANALYTICS_WRITER_TIMEOUT_MS,
   readAnalyticsBrowserSession,
@@ -314,6 +322,174 @@ export function readClusterCarry(): Record<string, unknown> {
     readFileSync(required('CLUSTER_FAULT_FILE'), 'utf8'),
   ) as { carry?: Record<string, unknown> }
   return request.carry ?? {}
+}
+
+const I18N_LOSS_AGENT_ID = 'hilos_i18n_library'
+
+/** A completed i18n owner transfer reported by the host controller. */
+export interface ClusterAgentLossResult {
+  runId: string
+  ok: true
+  agentId: typeof I18N_LOSS_AGENT_ID
+  stopped: string
+  startedOn: string
+}
+
+function agentLossRun(): { runId: string; directory: string } {
+  const runId = required('CLUSTER_I18N_LOSS_RUN_ID')
+  const directory = required('CLUSTER_I18N_LOSS_CONTROL_DIR')
+  if (!isAbsolute(directory) || basename(directory) !== runId) {
+    throw new Error('i18n-loss control directory must belong to this run')
+  }
+  return { runId, directory }
+}
+
+function publishAgentLossFile(path: string, value: object): void {
+  const temporary = `${path}.tmp`
+  writeFileSync(temporary, JSON.stringify(value), {
+    encoding: 'utf8',
+    flag: 'wx',
+  })
+  // Hold the temporary name while checking whether another call has published.
+  if (existsSync(path)) {
+    unlinkSync(temporary)
+    throw new Error(`i18n-loss already published ${basename(path)}`)
+  }
+  renameSync(temporary, path)
+}
+
+/**
+ * Use the ordinary language fixture and leave ownership with the host if
+ * teardown cannot reach the library during an owner loss.
+ *
+ * @param _fixtures The fixture's empty dependency set.
+ * @param use The Playwright callback for the test's single language fixture.
+ */
+export async function i18nLossFixtures(
+  // eslint-disable-next-line no-empty-pattern -- Playwright reads fixture dependencies from this pattern.
+  {},
+  use: (scope: Pick<I18nFixtureScope, 'language'>) => Promise<void>,
+): Promise<void> {
+  const { runId, directory } = agentLossRun()
+  const path = join(directory, 'owned-language.json')
+  let created = false
+  await i18nFixtures({}, async (scope) => {
+    await use({
+      async language(options) {
+        const row = await scope.language(options)
+        publishAgentLossFile(path, { runId, id: row.id, code: row.code })
+        created = true
+        return row
+      },
+    })
+  })
+  if (created) unlinkSync(path)
+}
+
+function readAgentLossResult(
+  path: string,
+  runId: string,
+): ClusterAgentLossResult {
+  const result = JSON.parse(readFileSync(path, 'utf8')) as Record<
+    string,
+    unknown
+  > | null
+  if (result?.runId !== runId) {
+    throw new Error('i18n-loss result does not belong to this run')
+  }
+  const fieldCount = Object.keys(result).length
+  if (
+    result.ok === false &&
+    typeof result.error === 'string' &&
+    fieldCount === 3
+  ) {
+    throw new Error(`i18n-loss host failed: ${result.error}`)
+  }
+  if (
+    fieldCount !== 5 ||
+    result.ok !== true ||
+    result.agentId !== I18N_LOSS_AGENT_ID ||
+    typeof result.stopped !== 'string' ||
+    typeof result.startedOn !== 'string' ||
+    result.startedOn === result.stopped
+  ) {
+    throw new Error(`Invalid i18n-loss host result: ${JSON.stringify(result)}`)
+  }
+  return {
+    runId,
+    ok: true,
+    agentId: I18N_LOSS_AGENT_ID,
+    stopped: result.stopped,
+    startedOn: result.startedOn,
+  }
+}
+
+/**
+ * Ask the host for one i18n owner loss and wait for its transfer result.
+ *
+ * @param expect The spec's expect.
+ * @param stand The running stand's slave roles.
+ * @param node The slave currently hosting the i18n library.
+ */
+export async function requestClusterAgentLoss(
+  expect: Expect,
+  stand: Pick<ClusterBrowserStand, 'slaves'>,
+  node: string,
+): Promise<ClusterAgentLossResult> {
+  const { runId, directory } = agentLossRun()
+  const timeout = Number(required('CLUSTER_FAILOVER_TIMEOUT_MS'))
+  if (!Number.isSafeInteger(timeout) || timeout <= 0) {
+    throw new Error('Invalid CLUSTER_FAILOVER_TIMEOUT_MS')
+  }
+  if (!stand.slaves.includes(node)) {
+    throw new Error(`A cluster browser spec may stop a slave only: ${node}`)
+  }
+
+  const resultPath = join(directory, 'result.json')
+  const resultAlreadyPublished = existsSync(resultPath)
+  if (!resultAlreadyPublished) {
+    publishAgentLossFile(join(directory, 'request.json'), {
+      runId,
+      action: 'kill-agent-owner',
+      agentId: I18N_LOSS_AGENT_ID,
+      nodeId: node,
+    })
+    await expect
+      .poll(() => existsSync(resultPath), {
+        timeout,
+        message: 'Waiting for the i18n-loss host result',
+      })
+      .toBe(true)
+  }
+
+  const result = readAgentLossResult(resultPath, runId)
+  if (result.stopped !== node || !stand.slaves.includes(result.startedOn)) {
+    throw new Error(`Invalid i18n-loss host result: ${JSON.stringify(result)}`)
+  }
+  if (resultAlreadyPublished) {
+    throw new Error('i18n-loss already published result.json')
+  }
+  return result
+}
+
+/**
+ * Confirm a successful i18n transfer after both browser checks pass.
+ *
+ * @param result The transfer result returned to this run's spec.
+ */
+export function confirmClusterAgentLoss(result: ClusterAgentLossResult): void {
+  const { runId, directory } = agentLossRun()
+  if (result.runId !== runId) {
+    throw new Error('Cannot confirm an i18n-loss result from another run')
+  }
+  const published = readAgentLossResult(join(directory, 'result.json'), runId)
+  if (!isDeepStrictEqual(result, published)) {
+    throw new Error('Cannot confirm a different i18n-loss result')
+  }
+  publishAgentLossFile(join(directory, 'verified.json'), {
+    runId,
+    verified: true,
+  })
 }
 
 const ANALYTICS_READER = 'hilos_analytics'

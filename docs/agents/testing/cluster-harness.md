@@ -294,16 +294,36 @@ ecommerce-shop's, online-testing's, roblox-game-server's,
 file-gallery-manager's and concert-tickets'.
 
 From `demo/ecommerce-shop`, run `composer run test:cluster:e2e` for the shop's
-cross-master inventory checks. It selects `docker/docker-compose.cluster-browser.yml`
+cross-master language and inventory checks. It selects `docker/docker-compose.cluster-browser.yml`
 with `e2e --require-after-loss`. A one-shot seed prepares the database before
-the four nodes start. Live records the stock change and requests the loss of
-the owning slave. The stand declares `x-hilos-cluster.e2e.required-loss-agent: stock_library`.
-With `--require-after-loss` the host checks the requested agent against this
-declaration and the leader's placement before stopping the container. It then
-requires a worker start logged strictly after Docker's finish time on the
-slave that now hosts the agent. After-loss checks the surviving placement and another stock
-change against the other master's warehouse view. Acceptance requires both
-main phases and a proof from the current run.
+the four nodes start. The stand declares `x-hilos-cluster.e2e.capabilities: [i18n-loss]`.
+The full run requires one main `i18n-loss` test with one attempt. Before any
+main phase, a native listing of that test checks its effective suite retry
+limit and refuses a nonzero limit or a statically skipped test. The test
+requests the loss of the slave hosting `hilos_i18n_library` with the Languages
+list and guest language menu already open on different masters. The host checks
+placement and agreement among the masters before stopping the owner. It waits
+for a new worker start on the surviving slave logged strictly after Docker's
+finish time, then checks the masters again before reporting the transfer.
+The browser confirms the transfer after a language switch-off reaches both
+windows on their original sockets. After the runner exits, the host joins
+the controller and attempts to return the stopped slave. The host then
+clears the fixture through the test command if it finds a valid ownership
+record for this run. It reads a complete temporary record when the published
+file is missing. An unreadable or incomplete record fails cleanup.
+Convergence and successful cleanup are required before `live`.
+
+Reporter and other nonselecting options still require the phase in a full
+run. A pointed run uses Playwright's selected tests. Native `--list` collects
+tests without booting the cluster or starting a fault controller.
+
+Live records the stock change and requests the loss of its owning slave. With
+`--require-after-loss` the host checks the requested agent against
+`x-hilos-cluster.e2e.required-loss-agent: stock_library` and verifies the loss
+against placement and a fresh worker start. After-loss checks the surviving
+placement and another stock change against the other master's warehouse view.
+The three main phases require both confirmations from the current run. The
+quarantine tail follows the main phases.
 
 In the full graph, `ecommerce-shop-cluster-e2e` depends on `ecommerce-shop-e2e`
 for the finished frontend build, shared dependencies and reports. Both cluster

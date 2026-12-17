@@ -3,6 +3,7 @@
 import calendar
 import json
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -21,6 +22,11 @@ PLAYWRIGHT_ENTRY = "../../../../framework/frontend/scripts/playwright-run.mjs"
 QUARANTINE_STATUSES = frozenset(("passed", "failed", "timedOut", "skipped", "interrupted", "notRun"))
 ENV_MISMATCH_SPEC = "live/daemon-env-mismatch.spec.ts"
 DELIVERY_SPEC = "live/delivery-window.spec.ts"
+I18N_LOSS = "i18n-loss"
+I18N_AGENT = "hilos_i18n_library"
+I18N_OWNED_LANGUAGE = "owned-language.json"
+I18N_ATTEMPT_ARGS = ("--retries=0", "--repeat-each=1")
+I18N_ATTEMPT_REPORTER = "/hilos/framework/docker/cluster/i18n-attempt-reporter.mjs"
 # Host-owned run files live under the demo's tracked tests/, never data/: Docker may create
 # data/ as root on a fresh tree before this step starts (HIL-2111).
 RUN_FILES = ".hilos-cluster-e2e"
@@ -72,6 +78,8 @@ def _refuse_unfit_shape(stand):
         raise StandRefused("e2e delivery needs at least three masters")
     if "env-mismatch" in stand.e2e.capabilities and not stand.slaves:
         raise StandRefused("e2e env-mismatch needs at least one slave")
+    if I18N_LOSS in stand.e2e.capabilities and (len(stand.masters) < 2 or len(stand.slaves) < 2):
+        raise StandRefused("e2e i18n-loss needs at least two masters and two slaves")
 
 
 def daemon_phase_selected(stand, extra_args):
@@ -130,6 +138,30 @@ def _phase(stand, env, phase, extra_args, hilos_phase="main", run_env=None):
         "-c", "playwright.cluster.config.ts", *args, f"--project={phase}")
 
 
+def list_tests(stand, extra_args):
+    """Collect and print the native plan with no running cluster or fault controller."""
+    leader, follower = stand.masters[:2]
+    env = _environment(stand, leader, follower, "live")
+    env.pop("CLUSTER_FAULT_FILE")
+    args = [arg for arg in extra_args if arg not in ("--daemon", "--require-after-loss")]
+    if "--daemon" in extra_args:
+        args.append("--project=daemon")
+    root = _run_path(stand)
+    root.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="list-", dir=root) as path:
+        directory = root / PurePosixPath(path).name
+        # A delivery spec can read this directory on import even during native listing.
+        env.update({"CLUSTER_DELIVERY_RUN_ID": directory.name,
+                    "CLUSTER_DELIVERY_CONTROL_DIR": _child_path(stand, directory)})
+        code = control.run_e2e_runner(
+            stand, env, "node", "../../../../framework/frontend/scripts/npm-install-if-stale.mjs",
+            no_deps=True)
+        if code != 0:
+            return code
+        return control.run_e2e_runner(stand, env, "node", PLAYWRIGHT_ENTRY,
+                                      "-c", "playwright.cluster.config.ts", *args, no_deps=True)
+
+
 def _switch(outcome):
     """Keep the fault and recovery evidence in the harness log, including refused switches."""
     if outcome.code != 0:
@@ -151,19 +183,21 @@ class _DaemonController:
     agent participates. Only this thread kills a node; the caller joins it before recovery.
     """
 
-    def __init__(self, stand, directory, run_id, leader, term):
+    def __init__(self, stand, directory, run_id, leader, term, *, agent_loss=None):
         self.stand = stand
         self.directory = directory
         self.run_id = run_id
         self.leader = leader
         self.term = term
+        self.agent_loss = agent_loss
+        self.phase = I18N_LOSS if agent_loss is not None else "daemon"
         self.stop = threading.Event()
         self.kill_attempted = False
         self.completed = False
         self.error = None
 
     def run(self):
-        """Accept one matching readiness request, then inspect only surviving members."""
+        """Accept one readiness request in the host-selected mode."""
         try:
             # A missing readiness request must not leave a thread alive behind a hung runner.
             # Use the existing host budgets; do not change any browser timeout or its scale.
@@ -172,49 +206,90 @@ class _DaemonController:
             while not self.stop.is_set():
                 if request_path.exists():
                     request = json.loads(request_path.read_text(encoding="utf-8"))
-                    if request != {"runId": self.run_id, "action": "kill-leader", "nodeId": self.leader}:
-                        raise RuntimeError(f"invalid daemon readiness request: {request!r}")
-                    # The runner may have exited while the file was being read.
-                    if self.stop.is_set():
-                        return
-                    initial = scenarios.inspect(self.leader)
-                    if (not scenarios.is_leader(initial) or initial.get("term") != self.term
-                            or initial.get("hasQuorum") is not True):
-                        raise RuntimeError("initial daemon leader moved before the requested kill")
-                    if self.stop.is_set():
-                        return
-                    self.kill_attempted = True
-                    _switch(control.kill(self.stand, self.leader))
-                    survivors = [node for node in self.stand.members if node != self.leader]
-
-                    def elected(views):
-                        leaders = scenarios.leaders(views)
-                        return (len(leaders) == 1 and leaders[0] in self.stand.masters
-                                and views[leaders[0]].get("hasQuorum") is True
-                                and isinstance(views[leaders[0]].get("term"), int)
-                                and views[leaders[0]]["term"] > self.term)
-
-                    views = scenarios.wait_until(elected, scenarios.ELECTION_TIMEOUT,
-                                                 "a new daemon leader with quorum and a higher term",
-                                                 nodes=survivors)
-                    leader = scenarios.leaders(views)[0]
-                    result = {"runId": self.run_id, "ok": True, "stopped": self.leader,
-                              "leaderId": leader, "term": views[leader]["term"]}
-                    print(f"cluster e2e daemon: elected {json.dumps(result)}")
-                    _atomic_json(self.directory / "result.json", result)
-                    self.completed = True
+                    if self.agent_loss is None:
+                        result = self._kill_leader(request)
+                    else:
+                        _loss_timeout(deadline, self.stop)
+                        result = self._kill_agent_owner(request)
+                    if result is not None:
+                        _atomic_json(self.directory / "result.json", result)
+                        self.completed = True
                     return
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("timed out waiting for daemon browser readiness request")
+                    raise RuntimeError(f"timed out waiting for {self.phase} browser readiness request")
                 self.stop.wait(scenarios.POLL_INTERVAL)
         except Exception as error:
             self.error = str(error)
-            print(f"cluster e2e daemon: controller failed: {error}")
+            print(f"cluster e2e {self.phase}: controller failed: {error}")
             try:
                 _atomic_json(self.directory / "result.json",
                              {"runId": self.run_id, "ok": False, "error": self.error})
             except OSError as write_error:
-                print(f"cluster e2e daemon: could not publish failure: {write_error}")
+                print(f"cluster e2e {self.phase}: could not publish failure: {write_error}")
+
+    def _kill_leader(self, request):
+        if request != {"runId": self.run_id, "action": "kill-leader", "nodeId": self.leader}:
+            raise RuntimeError(f"invalid daemon readiness request: {request!r}")
+        if self.stop.is_set():
+            return None
+        initial = scenarios.inspect(self.leader)
+        if (not scenarios.is_leader(initial) or initial.get("term") != self.term
+                or initial.get("hasQuorum") is not True):
+            raise RuntimeError("initial daemon leader moved before the requested kill")
+        if self.stop.is_set():
+            return None
+        self.kill_attempted = True
+        _switch(control.kill(self.stand, self.leader))
+        survivors = [node for node in self.stand.members if node != self.leader]
+
+        def elected(views):
+            leaders = scenarios.leaders(views)
+            return (len(leaders) == 1 and leaders[0] in self.stand.masters
+                    and views[leaders[0]].get("hasQuorum") is True
+                    and isinstance(views[leaders[0]].get("term"), int)
+                    and views[leaders[0]]["term"] > self.term)
+
+        views = scenarios.wait_until(elected, scenarios.ELECTION_TIMEOUT,
+                                     "a new daemon leader with quorum and a higher term",
+                                     nodes=survivors)
+        leader = scenarios.leaders(views)[0]
+        result = {"runId": self.run_id, "ok": True, "stopped": self.leader,
+                  "leaderId": leader, "term": views[leader]["term"]}
+        print(f"cluster e2e daemon: elected {json.dumps(result)}")
+        return result
+
+    def _kill_agent_owner(self, request):
+        loss = self.agent_loss
+        target = request.get("nodeId") if isinstance(request, dict) else None
+        if target not in self.stand.slaves or request != {
+                "runId": self.run_id, "action": "kill-agent-owner",
+                "agentId": loss.required_agent, "nodeId": target}:
+            raise ValueError(f"invalid {self.phase} readiness request: {request!r}")
+        deadline = time.monotonic() + scenarios.FAILOVER_TIMEOUT
+
+        def budget():
+            return _loss_timeout(deadline, self.stop)
+
+        def check_masters(views):
+            budget()
+            if scenarios.leaders(views) != [self.leader] or any(
+                    not (view := views.get(master))
+                    or view.get("leaderId") != self.leader
+                    or view.get("term") != self.term
+                    or view.get("hasQuorum") is not True
+                    or (master != self.leader and view.get("consensusRole") != "follower")
+                    for master in self.stand.masters):
+                raise ValueError(f"{self.phase} leader, term or quorum changed during owner loss")
+
+        _stop_agent_owner(self.stand, target, loss.required_agent, loss,
+                          before_kill=check_masters, budget=budget)
+        views = _wait_for_loss(self.stand, loss, budget=budget)
+        check_masters(scenarios.inspect_all(self.stand.masters, budget=budget))
+        started_on, = _started_hosts(views, loss.agent_id)
+        result = {"runId": self.run_id, "ok": True, "agentId": loss.agent_id,
+                  "stopped": target, "startedOn": started_on}
+        print(f"cluster e2e {self.phase}: transferred {json.dumps(result)}")
+        return result
 
 
 def _daemon_phase(stand, extra_args, hilos_phase="main", run_env=None):
@@ -307,6 +382,134 @@ def _daemon_phase(stand, extra_args, hilos_phase="main", run_env=None):
     return result
 
 
+def _i18n_loss_phase(stand, extra_args, run_env):
+    """Run the one-shot i18n exchange and restore the affected slave before live."""
+    run_id = str(uuid.uuid4())
+    directory = _run_path(stand, I18N_LOSS, run_id)
+    loss = _LossState(required_agent=I18N_AGENT)
+    result = _PhaseResult()
+    directory_created = False
+    thread = None
+    controller = None
+    try:
+        env, leader, term = _roles(stand, I18N_LOSS)
+        directory.mkdir(parents=True)
+        directory_created = True
+        env.pop("CLUSTER_FAULT_FILE")
+        env.update({"CLUSTER_I18N_LOSS_RUN_ID": run_id,
+                    "CLUSTER_I18N_LOSS_CONTROL_DIR": _child_path(stand, directory),
+                    "CLUSTER_FAILOVER_TIMEOUT_MS": str(round(scenarios.FAILOVER_TIMEOUT * 1000))})
+        controller = _DaemonController(stand, directory, run_id, leader, term, agent_loss=loss)
+        thread = threading.Thread(target=controller.run, name=f"i18n-loss-e2e-{run_id}")
+        thread.start()
+        result.started = True
+        result.native_rc = _phase(stand, env, I18N_LOSS, [*extra_args, *I18N_ATTEMPT_ARGS],
+                                  "main", run_env)
+    except Exception as error:
+        result.fail(f"cluster e2e i18n-loss: failed: {error}")
+    finally:
+        if controller is not None:
+            controller.stop.set()
+            if thread is not None and thread.ident is not None:
+                thread.join()
+            if controller.error is not None:
+                result.fail(f"cluster e2e i18n-loss: {controller.error}")
+            elif result.code == 0:
+                try:
+                    if not controller.completed:
+                        raise ValueError("no successful agent owner loss handshake")
+                    proof = json.loads((directory / "verified.json").read_text(encoding="utf-8"))
+                    if (not isinstance(proof, dict) or proof.keys() != {"runId", "verified"}
+                            or proof["runId"] != run_id or proof["verified"] is not True):
+                        raise ValueError("verified.json must confirm this run with verified=true")
+                except (OSError, ValueError) as error:
+                    result.fail(f"cluster e2e i18n-loss: browser verification failed: {error}")
+            if loss.stopped is not None:
+                _restore_i18n_slave(stand, loss.stopped, result)
+            _clear_owned_i18n_language(stand, directory, run_id, result)
+        if directory_created:
+            # Only these files (including interrupted writes) belong to this handshake.
+            for name in ("request.json", "result.json", "verified.json", I18N_OWNED_LANGUAGE):
+                for path in (directory / name, directory / f"{name}.tmp"):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as error:
+                        result.fail(f"cluster e2e i18n-loss: control cleanup failed: {error}")
+            try:
+                directory.rmdir()
+            except OSError as error:
+                result.fail(f"cluster e2e i18n-loss: control cleanup failed: {error}")
+    print(f"cluster e2e: phase i18n-loss {'failed' if result.code else 'passed; slave restored'}")
+    return result
+
+
+def _restore_i18n_slave(stand, node, result):
+    # A missing log mark fails the proof, but the node still has to come back.
+    mark = None
+    try:
+        mark = scenarios.node_log_mark(node)
+    except Exception as error:
+        result.fail(f"cluster e2e i18n-loss: recovery log mark failed: {error}")
+    try:
+        _switch(control.start(stand, node, timeout=scenarios.CONVERGE_TIMEOUT))
+    except Exception as error:
+        result.fail(f"cluster e2e i18n-loss: slave recovery failed: {error}")
+    deadline = time.monotonic() + scenarios.CONVERGE_TIMEOUT
+    try:
+        scenarios.wait_converge(stand.members, budget=lambda: _remaining(deadline, "slave convergence"))
+    except Exception as error:
+        result.fail(f"cluster e2e i18n-loss: recovery convergence failed: {error}")
+    if mark is not None:
+        try:
+            scenarios.assert_no_startup_refusal(node, mark, "after its i18n-loss restart")
+        except Exception as error:
+            result.fail(f"cluster e2e i18n-loss: recovery start failed: {error}")
+
+
+def _clear_owned_i18n_language(stand, directory, run_id, result):
+    """Finish an outstanding language teardown over the restored command channel."""
+    try:
+        # The runner has exited. A complete write can survive an interrupted rename.
+        for name in (I18N_OWNED_LANGUAGE, f"{I18N_OWNED_LANGUAGE}.tmp"):
+            try:
+                raw = (directory / name).read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
+            break
+        else:
+            return
+    except (OSError, UnicodeError) as error:
+        result.fail(f"cluster e2e i18n-loss: language ownership read failed: {error}")
+        return
+    try:
+        owned = json.loads(raw)
+        if (not isinstance(owned, dict) or owned.keys() != {"runId", "id", "code"}
+                or owned["runId"] != run_id or type(owned["id"]) is not int or owned["id"] <= 0
+                or not isinstance(owned["code"], str) or not re.fullmatch(r"[a-z]{2}", owned["code"])):
+            raise ValueError(f"{name} must identify the language created by this run")
+        # A converged roster can still contain an unplaced library. Resolve its
+        # current placement before addressing the clear to the current leader.
+        def library_ready(views):
+            leaders = scenarios.leaders(views)
+            if len(leaders) != 1 or views[leaders[0]].get("hasQuorum") is not True:
+                return False
+            hosts = _started_hosts(views, I18N_AGENT)
+            return len(hosts) == 1 and hosts[0] in stand.slaves
+
+        deadline = time.monotonic() + scenarios.CONVERGE_TIMEOUT
+        views = scenarios.wait_until(library_ready, scenarios.CONVERGE_TIMEOUT,
+                                     "the i18n library to accept fixture cleanup", nodes=stand.masters,
+                                     budget=lambda: _remaining(deadline, "language cleanup"))
+        master, = scenarios.leaders(views)
+        outcome = control.client(stand, master, "test:i18n:language:clear", owned["code"],
+                                 timeout=_remaining(deadline, "language cleanup"))
+        if outcome.code != 0:
+            raise RuntimeError(outcome.err or outcome.out or f"language clear exited {outcome.code}")
+        print(f"cluster e2e i18n-loss: cleared language fixture {owned['code']} after browser exit")
+    except Exception as error:
+        result.fail(f"cluster e2e i18n-loss: language cleanup failed: {error}")
+
+
 def _env_mismatch_selected(tests):
     """The native plan, after filters and phase partitioning, owns fixture selection."""
     return any(test["project"] == "live" and test["file"] == ENV_MISMATCH_SPEC for test in tests)
@@ -314,8 +517,8 @@ def _env_mismatch_selected(tests):
 
 def _needed_capability(test):
     """Only the known host-controlled projects and files need an explicit capability."""
-    if test["project"] == "daemon":
-        return "daemon"
+    if test["project"] in ("daemon", I18N_LOSS):
+        return test["project"]
     if test["project"] == "live" and test["file"] == ENV_MISMATCH_SPEC:
         return "env-mismatch"
     if test["project"] == "live" and test["file"] == DELIVERY_SPEC:
@@ -330,6 +533,97 @@ def _refuse_undeclared(stand, tests):
         if needed is not None and needed not in stand.e2e.capabilities:
             raise StandRefused(f"{stand.compose}: {test['file']} ({test['project']}) needs capability "
                                f"{needed} in x-hilos-cluster.e2e.capabilities")
+
+
+def _refuse_i18n_loss_plan(tests, required, extra_args):
+    """Return the sole main owner-loss test after checking the caller's attempt options."""
+    selected = [test for test in tests if test["project"] == I18N_LOSS]
+    if not (selected or required):
+        return None
+    if len(selected) != 1 or selected[0]["flake"] is not None:
+        raise ValueError("i18n-loss needs exactly one test in the main plan")
+    for option, allowed in (("--repeat-each", 1), ("--retries", 0)):
+        for index, arg in enumerate(extra_args):
+            name, equals, value = arg.partition("=")
+            if name != option:
+                continue
+            if not equals:
+                value = extra_args[index + 1] if index + 1 < len(extra_args) else ""
+            if not re.fullmatch(rf"0*{allowed}", value):
+                raise ValueError(f"i18n-loss requires {option}={allowed}")
+    return selected[0]
+
+
+def _check_i18n_loss_attempt(stand, selected, extra_args, env, directory):
+    """Inspect the selected TestCase's effective limit before starting any phase."""
+    selector = directory / "i18n-attempt.txt"
+    selector.write_text(selected["selector"] + "\n", encoding="utf-8")
+    report = directory / "i18n-attempt.json"
+    env = {**env, "CLUSTER_E2E_PHASE": I18N_LOSS,
+           "HILOS_I18N_LOSS_ATTEMPTS_FILE": _child_path(stand, report)}
+    # The plan already applied these selectors. The native list is limited to
+    # its exact entry, as the real main phase is, and uses only our reporter.
+    args = []
+    values = {"--reporter", "--add-reporter", "--test-list", "--test-list-invert", "--shard"}
+    index = 0
+    while index < len(extra_args):
+        arg = extra_args[index]
+        index += 1
+        option, equals, _ = arg.partition("=")
+        if option in values:
+            if not equals:
+                index += 1
+        elif option == "--only-changed":
+            if not equals and index < len(extra_args) and not extra_args[index].startswith("-"):
+                index += 1
+        elif option != "--last-failed":
+            args.append(arg)
+    started = time.monotonic()
+    code = _phase(stand, env, I18N_LOSS,
+                  [*args, *I18N_ATTEMPT_ARGS, "--list", "--no-deps", f"--reporter={I18N_ATTEMPT_REPORTER}",
+                   f"--test-list={_child_path(stand, selector)}"])
+    print(f"cluster e2e: i18n-loss attempt collection took {time.monotonic() - started:.2f}s", flush=True)
+    if code != 0:
+        raise RuntimeError(f"i18n-loss attempt collection exited {code}")
+    try:
+        tests = _read_tests(report, plan=True)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"i18n-loss attempt report: {error}") from error
+    if len(tests) != 1:
+        raise ValueError("i18n-loss attempt report needs exactly one observation")
+    observed, = tests
+    if _identity(observed) != _identity(selected) or observed["line"] != selected["line"]:
+        raise ValueError("i18n-loss attempt report does not match the main plan")
+    retries = observed.get("retries")
+    if type(retries) is not int or retries < 0:
+        raise ValueError("i18n-loss effective retries must be a nonnegative integer")
+    if retries != 0:
+        raise ValueError(f"i18n-loss effective retries must be zero (got {retries})")
+    if observed.get("expectedStatus") == "skipped":
+        raise ValueError("i18n-loss test is statically skipped")
+    if observed.get("expectedStatus") not in ("passed", "failed"):
+        raise ValueError("i18n-loss attempt report is missing the test's expected status")
+
+
+def _has_native_test_filter(args):
+    """Distinguish selector operands from the values of Playwright run options."""
+    selectors = {"--browser", "--grep", "--grep-invert", "--last-failed", "--only-changed",
+                 "--project", "--shard", "--test-list", "--test-list-invert"}
+    values = {"-c", "-j", "-u", "--add-reporter", "--config", "--debug", "--global-timeout",
+              "--last-failed-file", "--max-failures", "--output", "--repeat-each", "--reporter",
+              "--retries", "--run-agents", "--shuffle", "--timeout", "--trace", "--tsconfig",
+              "--ui-host", "--ui-port", "--update-snapshots", "--update-source-method", "--workers"}
+    index = 0
+    while index < len(args):
+        option, equals, _ = args[index].partition("=")
+        index += 1
+        if option == "--":
+            return index < len(args)
+        if not option.startswith("-") or option in selectors or option.startswith(("-g", "-G")):
+            return True
+        if option in values and not equals and index < len(args) and not args[index].startswith("-"):
+            index += 1
+    return False
 
 
 def _live_phase(stand, env, extra_args, leader, term, hilos_phase="main", run_env=None,
@@ -543,9 +837,24 @@ def _live_start(node, mark, agent_id):
     return active[0][1] if len(active) == 1 else None
 
 
-def _stop_agent_owner(stand, target, agent_id, loss):
+def _remaining(deadline, operation):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError(f"{operation} deadline expired")
+    return remaining
+
+
+def _loss_timeout(deadline, stop):
+    if stop.is_set():
+        raise RuntimeError("browser exited before the i18n-loss handshake completed")
+    return _remaining(deadline, "i18n-loss handshake")
+
+
+def _stop_agent_owner(stand, target, agent_id, loss, *, before_kill=None, budget=None):
     """Capture the survivor logs, check the owner, and identify the finish of that same container run."""
     def capture(_views):
+        if budget is not None:
+            budget()
         try:
             loss.restart_marks = {node: control.node_log_segments(stand.members[node]).parts
                                   for node in stand.slaves if node != target}
@@ -554,21 +863,28 @@ def _stop_agent_owner(stand, target, agent_id, loss):
             return False
 
     if not capture(None):
-        scenarios.wait_until(capture, scenarios.FAILOVER_TIMEOUT, "stable survivor journals before kill", nodes=stand.masters)
-    state = control.container_state(stand, target)
+        options = {"budget": budget} if budget is not None else {}
+        scenarios.wait_until(capture, budget() if budget else scenarios.FAILOVER_TIMEOUT,
+                             "stable survivor journals before kill", nodes=stand.masters, **options)
+    state = control.container_state(stand, target, **({"timeout": budget()} if budget else {}))
     running = state.out.split()
     if state.code or len(running) != 3 or running[1] != "true":
         raise ValueError(f"cannot identify running container on {target}")
     container, _, started = running
     started_at = _docker_time(started)
-    hosts = _started_hosts(scenarios.inspect_all(stand.masters), agent_id)
+    views = scenarios.inspect_all(stand.masters, budget=budget) if budget else scenarios.inspect_all(stand.masters)
+    hosts = _started_hosts(views, agent_id)
     if hosts != [target]:
         raise ValueError(f"stale fault for {agent_id}: requested {target}, started on {hosts}")
+    if before_kill is not None:
+        before_kill(views)
     print(f"cluster e2e: leader confirms {agent_id} started on {target}")
+    timeout = {"timeout": budget()} if budget else {}
     loss.agent_id = agent_id
     loss.stopped = target
-    _switch(control.kill(stand, target, container_id=container))
-    state = control.container_state(stand, target, include_finished=True)
+    _switch(control.kill(stand, target, container_id=container, **timeout))
+    state = control.container_state(stand, target, include_finished=True,
+                                    **({"timeout": budget()} if budget else {}))
     stopped = state.out.split()
     if state.code or len(stopped) != 4 or stopped[:3] != [container, "false", started]:
         raise ValueError(f"cannot confirm the stopped container incarnation on {target}")
@@ -598,11 +914,18 @@ def _prepare_loss(stand, fault_file, loss):
         else:
             loss.stopped = target
             _switch(control.kill(stand, target))
+    _wait_for_loss(stand, loss)
+
+
+def _wait_for_loss(stand, loss, *, budget=None):
+    """Read the leader's placement and require a live worker start after Docker FinishedAt."""
     if loss.agent_id and loss.finished_at is None:
         raise ValueError(f"unconfirmed container stop on {loss.stopped}")
     survivors = [node for node in stand.members if node != loss.stopped]
 
     def recovered(current):
+        if budget is not None:
+            budget()
         if len(scenarios.leaders(current)) != 1 or any(
                 row.get("nodeId") == loss.stopped and row.get("state") in ("placing", "started")
                 for row in scenarios.leader_placements(current)):
@@ -626,8 +949,11 @@ def _prepare_loss(stand, fault_file, loss):
     condition = f"no hosted placement remains on {loss.stopped}"
     if loss.agent_id:
         condition += f" and {loss.agent_id} started on a surviving slave after the kill"
-    scenarios.wait_until(recovered, scenarios.FAILOVER_TIMEOUT, condition, nodes=survivors)
+    options = {"budget": budget} if budget is not None else {}
+    views = scenarios.wait_until(recovered, budget() if budget else scenarios.FAILOVER_TIMEOUT,
+                                 condition, nodes=survivors, **options)
     loss.ready = True
+    return views
 
 
 def _main(stand, tests, extra_args, run_env, fault_file, loss, hilos_phase, proof_file=None):
@@ -637,6 +963,10 @@ def _main(stand, tests, extra_args, run_env, fault_file, loss, hilos_phase, proo
         raise ValueError("--require-after-loss needs both live and after-loss in the main plan")
     if "daemon" in projects:
         result = _daemon_phase(stand, extra_args, hilos_phase, run_env)
+        if result.code:
+            return result.code
+    if I18N_LOSS in projects:
+        result = _i18n_loss_phase(stand, extra_args, run_env)
         if result.code:
             return result.code
     if "live" in projects:
@@ -756,13 +1086,19 @@ def run(stand, extra_args):
         tests = _read_tests(plan_file, plan=True)
         _refuse_undeclared(stand, tests)
         allowed = {"daemon"} if daemon_only else {"live", "after-loss"} | ({"daemon"} if run_daemon else set())
+        if not daemon_only and I18N_LOSS in stand.e2e.capabilities:
+            allowed.add(I18N_LOSS)
         for project in sorted(allowed & FLAKY_SKIP.keys()):
             print(f"cluster e2e: phase {project} SKIP ({FLAKY_SKIP[project]})")
         tests = [test for test in tests if test["project"] in allowed - FLAKY_SKIP.keys()]
+        quarantine = [] if diagnostic else [test for test in tests if test["flake"] is not None]
+        i18n_required = I18N_LOSS in allowed and (require_after_loss or not _has_native_test_filter(extra_args))
+        i18n_selected = _refuse_i18n_loss_plan(tests, i18n_required, extra_args)
+        if i18n_selected is not None:
+            _check_i18n_loss_attempt(stand, i18n_selected, extra_args, collection_env, directory)
         if not tests:
             raise RuntimeError("No tests found in the selected cluster projects")
         _atomic_json(plan_file, {"version": 1, "tests": tests})
-        quarantine = [] if diagnostic else [test for test in tests if test["flake"] is not None]
         main = tests if diagnostic else [test for test in tests if test["flake"] is None]
         fault_file = _run_path(stand, "fault.json")
         fault_file.unlink(missing_ok=True)
@@ -803,7 +1139,7 @@ def run(stand, extra_args):
             try:
                 # Address only this UUID's own protocol files, never another run or the parent.
                 for name in ("plan.json", "plan.json.tmp", "after-loss.json", "live.json", "daemon.json",
-                             "after-loss-proof.json"):
+                             "after-loss-proof.json", "i18n-attempt.txt", "i18n-attempt.json"):
                     (directory / name).unlink(missing_ok=True)
                 directory.rmdir()
             except OSError as error:

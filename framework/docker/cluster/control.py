@@ -67,12 +67,12 @@ def _said(outcome, line):
     return Outcome(0, line + "\n", outcome.err)
 
 
-def compose(stand, *args, capture=True):
+def compose(stand, *args, capture=True, timeout=None):
     """`docker compose` on the stand's file: an Outcome when captured, the exit code otherwise."""
     command = ["docker", "compose", "-f", str(stand.compose), *args]
     if capture:
-        return _run(command)
-    return subprocess.run(command).returncode
+        return _run(command, timeout=timeout)
+    return subprocess.run(command, timeout=timeout).returncode
 
 
 def _cli_profiles(stand):
@@ -223,10 +223,11 @@ def up_e2e(stand):
     return compose(stand, "--profile", "e2e", "up", "-d", "--build", *stand.e2e.services, capture=False)
 
 
-def run_e2e_runner(stand, env, *argv):
+def run_e2e_runner(stand, env, *argv, no_deps=False):
     """Run one Playwright-side command with the cluster browser environment."""
     flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
-    return compose(stand, "--profile", "e2e", "run", "--rm", *flags,
+    dependencies = ["--no-deps"] if no_deps else []
+    return compose(stand, "--profile", "e2e", "run", "--rm", *dependencies, *flags,
                    stand.e2e.runner_service, *argv, capture=False)
 
 
@@ -237,22 +238,20 @@ def restart(stand, prog):
 
 # ------------------------------------------------------------------ reading the nodes
 
-def inspect(stand, node_id):
+def inspect(stand, node_id, *, timeout=None):
     """A node's test:cluster:inspect reply, asked through the cli container."""
-    node = stand.member(node_id)
     # The cli container faces every node, so it carries no HILOS_DAEMON_HOST of its own and the
     # node's address is named here, per call.
-    return _run(["docker", "exec", "-e", f"HILOS_DAEMON_HOST={node.ip}", stand.cli_container,
-                 *CLI_ENTRY, "test:cluster:inspect"])
+    return client(stand, node_id, "test:cluster:inspect", timeout=timeout)
 
 
-def inspect_local(stand, node_id):
+def inspect_local(stand, node_id, *, timeout=None):
     """Inspect a node from INSIDE its own container over localhost. Needed when the node is
     network-partitioned (unreachable from the shared cli container and from MySQL):
     test:cluster:inspect is DB-free, so it still answers over the local command socket."""
     node = stand.member(node_id)
     return _run(["docker", "exec", "-e", "APP_ENV=test", node.container,
-                 *CLI_ENTRY, "test:cluster:inspect"])
+                 *CLI_ENTRY, "test:cluster:inspect"], timeout=timeout)
 
 
 def client(stand, node_id, *args, timeout=None):
@@ -786,19 +785,20 @@ def status(stand):
 
 # ------------------------------------------------------------------ fault switches
 
-def kill(stand, node_id, *, container_id=None):
+def kill(stand, node_id, *, container_id=None, timeout=None):
     node = stand.member(node_id)
-    return _said(_run(["docker", "kill", container_id or node.container]), f"cluster: killed {node.container}")
+    return _said(_run(["docker", "kill", container_id or node.container], timeout=timeout),
+                 f"cluster: killed {node.container}")
 
 
-def start(stand, node_id):
+def start(stand, node_id, *, timeout=None):
     """Restart the EXISTING container instead of recreating it: a node has to come back on its
     own hardware, leftovers and all. A daemon that crashed internally orphans workers that keep
     holding its ports, and the watchdog now sweeps them before the next daemon binds
     (Hilos\\Core\\Daemon\\OrphanReaper) — so `--force-recreate` here would hide exactly what
     scenario 9 guards."""
     node = stand.member(node_id)
-    return _said(compose(stand, "up", "-d", node.service), f"cluster: started {node.container}")
+    return _said(compose(stand, "up", "-d", node.service, timeout=timeout), f"cluster: started {node.container}")
 
 
 def recreate(stand, node_id):
@@ -815,11 +815,11 @@ def container_id(stand, node_id):
     return _run(["docker", "inspect", "-f", "{{.Id}}", node.container])
 
 
-def container_state(stand, node_id, *, include_finished=False):
+def container_state(stand, node_id, *, include_finished=False, timeout=None):
     fields = "{{.Id}} {{.State.Running}} {{.State.StartedAt}}"
     if include_finished:
         fields += " {{.State.FinishedAt}}"
-    return _run(["docker", "inspect", "-f", fields, stand.member(node_id).container])
+    return _run(["docker", "inspect", "-f", fields, stand.member(node_id).container], timeout=timeout)
 
 
 def container_log(stand, node_id):
@@ -1530,7 +1530,7 @@ NODE_COMMANDS = {
 }
 
 
-def execute(stand, command, *args):
+def execute(stand, command, *args, **options):
     """Run one of the commands that answer with an Outcome, by the name cluster.py gives it."""
     if command == "stranger":
         return stranger(stand, *args[:1])
@@ -1589,7 +1589,7 @@ def execute(stand, command, *args):
         return NODE_COMMANDS[command](stand, *args)
     if not args:
         raise StandRefused(f"unknown node '' (expected one of: {' '.join(stand.members)})")
-    return NODE_COMMANDS[command](stand, *args)
+    return NODE_COMMANDS[command](stand, *args, **options)
 
 
 # ------------------------------------------------------------------ node logs

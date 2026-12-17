@@ -159,6 +159,10 @@ def run_e2e(stand, args, prog):
     if stand.e2e is None:
         raise StandRefused(f"{stand.compose}: no e2e block in x-hilos-cluster")
     browser.daemon_phase_selected(stand, args)
+    if "--list" in args:
+        if "--daemon" in args and "daemon" in browser.FLAKY_SKIP:
+            return browser.run(stand, args)
+        return browser.list_tests(stand, args)
     bundle = stand.demo_dir / "frontend" / "dist"
     if not any((bundle / name).is_file() for name in ("index.html", "index.csr.html")):
         raise StandRefused(f"e2e: no index.html or index.csr.html at {bundle} - build it: composer run test:e2e-build")

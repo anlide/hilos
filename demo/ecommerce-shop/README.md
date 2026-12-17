@@ -681,13 +681,18 @@ advancing `updated_at` within the command's observed interval. Cleanup removes
 the owned fixture and restarts the original stand without deleting volumes.
 
 The browser acceptance run uses `docker/docker-compose.cluster-browser.yml`.
-It adds a second master so the author and observer can enter through different
-masters. Live checks the placements of the warehouse, category, product and
+It adds a second master so browsers can connect through different masters.
+The `i18n-loss` phase stops the slave hosting `hilos_i18n_library`. After the
+library moves, the same open Languages list and guest language menu receive
+the result of a language switch-off. The harness checks the browser's
+confirmation and waits for the restarted slave to rejoin before running
+`live`. Live checks the placements of the warehouse, category, product and
 stock libraries and observes changes to a warehouse address, a category name
-and stock across the two connections. The harness stops the slave holding
-`stock_library`. On the same seeded database, after-loss checks that both
+and stock across the two connections. The harness then stops the slave holding
+`stock_library`. On the same seeded database, `after-loss` checks that both
 masters retain quorum, finds the library on the surviving slave, and verifies a
-second stock edit against the totals in the observer's open window.
+second stock edit against the totals in the observer's open window. The
+quarantine tail follows the main phases.
 
 | Command | What it does |
 |---|---|
@@ -698,7 +703,7 @@ second stock edit against the totals in the observer's open window.
 | `composer run test:cluster:logs -- m1` | follow one node's container logs; Ctrl-C stops following |
 | `composer run test:cluster:client -- m1 test:cluster:inspect` | run an existing CLI command through the selected node |
 | `composer run test:cluster:scenarios` | the stand's scenario matrix on a fresh stand; `-- 14 18` runs only the ones named |
-| `composer run test:cluster:e2e` | run live and after-loss together on a fresh browser stand and require the current run's after-loss confirmation |
+| `composer run test:cluster:e2e` | run `i18n-loss`, `live` and `after-loss` on a fresh browser stand and require both loss confirmations from the current run |
 | `composer run test:cluster:down-volumes` | take the stand down and wipe its primary and journal databases |
 | `composer run test:cluster:down` | stop the stand, retaining database data and protected-mode stores |
 
