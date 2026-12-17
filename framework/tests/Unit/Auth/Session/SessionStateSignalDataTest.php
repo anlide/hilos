@@ -62,6 +62,15 @@ final class SessionStateSignalDataTest extends TestCase
         }
     }
 
+    public function testRightsRestatementSurvivesEveryCopyAndRoundtripWithNoKnownSockets(): void
+    {
+        $frame = new SessionStateSignalData('token', 17, 41, [], reassessUserPages: true);
+        foreach ([$frame->withAccountBlocked(null), $frame->withAccountStanding(null), $frame->withAccessLossReason(null)] as $copy) {
+            self::assertEquals($frame, $copy);
+            self::assertEquals($frame, SessionStateSignalData::fromArray($copy->toArray()));
+        }
+    }
+
     public function testMissingAccessLossReasonIsRefused(): void
     {
         $frame = new SessionStateSignalData('token', 17, null, ['socket']);

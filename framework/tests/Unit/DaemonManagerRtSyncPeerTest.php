@@ -6333,7 +6333,7 @@ final class DaemonManagerRtSyncPeerTestWorkerServer extends WorkerServer
      */
     public function addWorker(int $index = DaemonManagerRtSyncPeerTestWorkerClient::WORKER_INDEX): DaemonManagerRtSyncPeerTestWorkerClient
     {
-        $worker = new DaemonManagerRtSyncPeerTestWorkerClient();
+        $worker = new DaemonManagerRtSyncPeerTestWorkerClient($this);
         $worker->setWorkerIndex($index);
         $this->addClient($worker);
         $this->attachClient($worker);
@@ -6434,8 +6434,10 @@ final class DaemonManagerRtSyncPeerTestWorkerClient extends WorkerClient
      */
     private array $streamed = [];
 
-    public function __construct()
+    /** @param WorkerServer $server Real coordinator for this socketless transport */
+    public function __construct(WorkerServer $server)
     {
+        new ReflectionProperty(WorkerClient::class, 'workerServer')->setValue($this, $server);
         $this->setWorkerIndex(self::WORKER_INDEX);
     }
 

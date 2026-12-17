@@ -43,6 +43,9 @@ final class ClusterClientLocation implements ClientLocation
     /** @var array<string, true> Accept keys this node announced to the mesh last time it spoke */
     private array $announcedLocal = [];
 
+    /** @var array<string, array<string, true>> Last accepted keys while the next picture is still outstanding */
+    private array $withdrawnKeysByNode = [];
+
     /** @var array<string, true> Accept keys attached through the test door */
     private array $attachedLocal = [];
 
@@ -91,6 +94,17 @@ final class ClusterClientLocation implements ClientLocation
     }
 
     /**
+     * @param string $nodeId Original source of a closure fact
+     * @param string $acceptKey Connection named by the source
+     * @return bool Whether a previously accepted picture attributed this connection to the source
+     */
+    public function witnessedConnection(string $nodeId, string $acceptKey): bool
+    {
+        $current = $this->nodeByAcceptKey[$acceptKey] ?? null;
+        return $current === $nodeId || ($current === null && isset($this->withdrawnKeysByNode[$nodeId][$acceptKey]));
+    }
+
+    /**
      * Names the accept keys the index attributes to other nodes. An agent starting
      * on this node must keep their connection rows during roster reconciliation.
      *
@@ -110,14 +124,19 @@ final class ClusterClientLocation implements ClientLocation
      *
      * @param string $nodeId Node the connections belong to
      * @param list<string> $acceptKeys Every accept key that node holds right now
+     * @return list<string> Previously witnessed sockets absent from the newly accepted complete picture
      */
-    public function applySnapshot(string $nodeId, array $acceptKeys): void
+    public function applySnapshot(string $nodeId, array $acceptKeys): array
     {
         $this->forgetNode($nodeId);
+        $previous = $this->withdrawnKeysByNode[$nodeId] ?? [];
+        unset($this->withdrawnKeysByNode[$nodeId]);
 
         foreach ($acceptKeys as $acceptKey) {
             $this->bind($nodeId, $acceptKey);
+            unset($previous[$acceptKey]);
         }
+        return self::asKeyList($previous);
     }
 
     /**
@@ -154,11 +173,13 @@ final class ClusterClientLocation implements ClientLocation
      */
     public function forgetNode(string $nodeId): void
     {
-        foreach (array_keys($this->acceptKeysByNode[$nodeId] ?? []) as $acceptKey) {
-            unset($this->nodeByAcceptKey[$acceptKey]);
+        if (isset($this->acceptKeysByNode[$nodeId])) {
+            $this->withdrawnKeysByNode[$nodeId] = $this->acceptKeysByNode[$nodeId];
+            foreach ($this->acceptKeysByNode[$nodeId] as $acceptKey => $_) {
+                unset($this->nodeByAcceptKey[$acceptKey]);
+            }
+            unset($this->acceptKeysByNode[$nodeId]);
         }
-
-        unset($this->acceptKeysByNode[$nodeId]);
     }
 
     /**

@@ -187,15 +187,14 @@ agent of the new address, which the client's next subscription reaches
 
 ## Subscription Mirror
 
-The daemon still owns the global subscription registry for WebSocket routing.
-Workers keep a local mirror for browser decisions:
+The daemon keeps page addresses for WebSocket routing. Workers keep a local
+page subscription mirror for browser source decisions.
 
 - page subscribe stores page and params by accept key;
 - page update merges params;
-- page unsubscribe and connection close remove local entries;
-- group subscriptions are mirrored for completeness.
+- page unsubscribe and connection close remove local entries.
 
-Browser fan-out code should use this local router mirror, for example
+Page source fan-out should use this local router mirror, for example
 `Hilos::$sr->getPageSubscriptions()` or `Hilos::$sr->getAcceptKeysForPage()`.
 It must not query daemon state directly.
 
@@ -351,6 +350,38 @@ The browser sends its current windows in an ordinary subscribe. The confirmed
 worker builds the full answer and starts serving live changes from its own
 mirror. See [the subscription lifetime](../signals/subscriptions.md#update-subscription).
 
+## Group Fan-out
+
+Each group entry belongs to the master `S` holding its live WebSocket.
+`SubscriptionRegistry` keys membership by the exact socket, its accept key and
+the full group name. `GroupSubscription` holds the params and
+`membershipGeneration` for that entry.
+S alone applies joins, updates and leaves and reads the entry for delivery.
+A fresh RT connection row confirms the generation. The registry, cutoffs and
+prepared operations live with the socket and are released on close, read error
+or master stop. RT can confirm or retire an entry but cannot recreate one.
+
+A `WS_GROUP` publication expands in bounded portions on the publishing master
+and travels once to the other masters as `peer_client_fanout`. Each receiving
+master expands it only against its own local physical sockets, even when the
+publishing master and the group owner have no local members. Both walks apply
+`excludeAcceptKey`. A remote master performs local delivery with no addressed
+route back to another node and no peer echo. A candidate must still name a
+current membership on the accepted generation at physical delivery.
+
+The serving worker may move or restart while S and the WebSocket stay live.
+An accepted membership still participates in the next admissible publication
+from the new owner, without a new join or an automatic `group_response`.
+The serving worker's unfinished requests end with their original attempt.
+If S restarts or the socket closes, the new socket needs its own join.
+
+An owner's downtime creates no group-content snapshot or publication backlog.
+Continuing membership preserves the audience for future publications. A new
+browser join, when requested, builds the group's current content. Page and
+table snapshot recovery below applies to their own deliveries. See
+[group admission and responses](../signals/subscriptions.md#group-subscription)
+and [group operation transport](transport.md#group-operations-on-the-socket-master).
+
 ## Page Snapshots
 
 `AbstractPage::onSubscribe()` answers a subscription with one `page_response`
@@ -375,11 +406,13 @@ answer; work that may only run once the subscription is answered goes in
 connection on a live push list, the viewers of a section — is not written by
 that hook itself: the hook hands the record to `AbstractPage::recordAudience()`,
 and the record lands only as the answer leaves the worker (see
-[What A Debt Is Paid With](#what-a-debt-is-paid-with)). A group join stays
-as it is: it runs at once, and its `group_join` word to the master is no frame
-of the answer, so it leaves even when the answer is canceled. The access checks
-ride on neither hook: `PageSignalRouter` reaches the whole verdict — level,
-freeze, declared params, declared guards — before `onSubscribe()` runs at all.
+[What A Debt Is Paid With](#what-a-debt-is-paid-with)). A server-side group join
+from the hook is an independent request to S and can proceed if the page answer
+is canceled. Put sends that need the membership behind its result, as described
+in [group operation transport](transport.md#group-operations-on-worker-ipc).
+The join itself produces no browser `group_response`. `PageSignalRouter`
+reaches the whole verdict on level, freeze, declared params and declared guards
+before `onSubscribe()` calls either hook.
 
 The Security overview is another page-owned projection. `AbstractHilosSecurityPage::buildPagePayload()` reads `settings` and `oauthProviders` through `HilosSecurityOverviewData::fromSources()` into `data.securityOverview` in its first answer; it opens no table windows. `AbstractHilosSecurityPage::observesOverviewChange()` recognizes committed changes to either source. `BrowserContext::addBrowserChange()` checks the current `acceptKey` still names the Security subscription after the normal page guard, then uses the existing `PageResender` path. The existing `publishedWholeThisFlush` ledger deduplicates whole answers by accept key within the flush. Its `dataFields()` and the viewer bridge continue to shape the page data.
 

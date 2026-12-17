@@ -15,6 +15,8 @@ use Closure;
 use Generator;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeConfirmDTO;
+use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
@@ -22,6 +24,8 @@ use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupRequest;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
@@ -42,13 +46,18 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\SubscriptionRegistry;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\FreezeReassessmentDecision;
 use Hilos\ProtectedMode\FreezeWindowReassessment;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\DeliveryClass;
+use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+use SplQueue;
 
 /** The browser routing index under a fresh handshake, a writer cut and the end of a session. */
 final class PeerConnectionsTopicTest extends TestCase
@@ -377,6 +386,48 @@ final class PeerConnectionsTopicTest extends TestCase
         self::assertSame([], $fromB[0]->picture->applied);
     }
 
+    public function testANewPublisherStartRetiresOnlyItsObservedBrowserJoins(): void
+    {
+        $issuer = $this->network->server('a');
+        $recipient = $this->network->server('b');
+        $key = ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+        $observed = new ConnectionsGroupRequest(
+            $key, new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 2, 'cart:a', [], groupJoinAttemptId: 'old-opening'),
+        );
+        $unseen = new ConnectionsGroupRequest(
+            $key, new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 2, 'cart:a', [], groupJoinAttemptId: 'unseen-opening'),
+        );
+        $retired = [];
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(static function (): Generator {
+            yield from [];
+            return ConnectionOrderResult::Deferred;
+        });
+        $sink->expects(self::once())->method('retirePeerGroupJoin')->willReturnCallback(
+            static function (ConnectionsOrder $order) use (&$retired): void {
+                $retired[] = $order;
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $this->network->within('a', static fn () => $issuer->requestSocketGroupOrder($observed));
+        $this->network->run();
+        self::assertSame([], $retired);
+        $first->hold('a');
+        $this->network->within('a', static fn () => $issuer->requestSocketGroupOrder($unseen));
+        $this->network->run();
+
+        $this->network->restart('a');
+        $this->registerIndex('a');
+        $this->network->link('a', 'b');
+        $this->network->run();
+
+        self::assertSame([$observed->publishedOrder->id], array_column($retired, 'id'));
+        self::assertSame([$recipient->localStart()], array_column($retired, 'toStart'));
+        self::assertSame('old-opening', $retired[0]->groupOperation->groupJoinAttemptId);
+    }
+
     public function testANewPublisherCanReuseItsFirstNumberDuringTheLocalFreezeBootstrap(): void
     {
         $effects = [];
@@ -673,6 +724,385 @@ final class PeerConnectionsTopicTest extends TestCase
         self::assertSame([$orders[0]->id], array_column($fromSlave[0]->picture->applied, 'id'));
         self::assertSame([$orders[0]->id], $fromA[1]->change->removeOrders);
         self::assertEquals($fromSlave[0]->picture->applied, $fromSlave[1]->change->removeApplied);
+    }
+
+    public function testSocketGroupRequestsBindToOneStartAndResumeInOrderOnAReadinessFact(): void
+    {
+        $this->network->addNode('c');
+        $this->registerIndex('c');
+        $this->expectNoClose('c');
+        $neighbor = $this->network->link('a', 'c');
+        $this->network->link('b', 'c');
+        $this->network->run();
+        $key = ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+        $compare = new ConnectionsGroupRequest($key, new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 2, family: 'cart'));
+        $leave = new ConnectionsGroupRequest($key, throughMembershipGeneration: 2);
+        $issuer = $this->network->server('a');
+        $recipient = $this->network->server('b');
+        $this->network->within('a', static function () use ($issuer, $compare, $leave): void {
+            $issuer->requestSocketGroupOrder($compare);
+            $issuer->requestSocketGroupOrder($leave);
+        });
+        $this->network->run();
+        self::assertCount(1, $this->publications($neighbor));
+
+        $ready = false;
+        $visits = [];
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::exactly(3))->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order) use ($recipient, &$ready, &$visits): Generator {
+                yield from [];
+                self::assertSame('b', $order->to);
+                self::assertSame($recipient->localStart(), $order->toStart);
+                $visits[] = $order->kind;
+                return match (true) {
+                    !$ready => ConnectionOrderResult::Deferred,
+                    $order->kind === ConnectionsOrderKind::CompareGroupFamily => ConnectionOrderResult::Empty,
+                    default => ConnectionOrderResult::Applied,
+                };
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $direct = $this->network->link('a', 'b');
+        $this->network->run();
+        $snapshot = $this->publications($direct)[0];
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $snapshot);
+        self::assertSame(['b', 'b'], array_column($snapshot->picture->orders, 'to'));
+        self::assertSame([ConnectionsOrderKind::CompareGroupFamily], $visits);
+        self::assertNull($compare->result);
+        self::assertNull($leave->result);
+
+        $ready = true;
+        $this->network->within('b', static fn () => $recipient->resumeConnectionsOrdersOnLocalFact(false));
+        $this->network->run();
+        self::assertSame(
+            [ConnectionsOrderKind::CompareGroupFamily, ConnectionsOrderKind::CompareGroupFamily, ConnectionsOrderKind::LeaveGroups],
+            $visits,
+        );
+        self::assertSame(ConnectionOrderResult::Empty, $compare->result);
+        self::assertSame(ConnectionOrderResult::Applied, $leave->result);
+    }
+
+    #[TestWith([false], 'a new writer of the witnessed start')]
+    #[TestWith([true], 'a new socket master start')]
+    public function testTheFirstBrowserJoinWaitsForEarlierOrdersAtItsWitnessedStart(bool $restart): void
+    {
+        $issuer = $this->network->server('a');
+        $socket = $this->network->server('b');
+        $key = ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+        $this->network->within('a', static function (): void {
+            Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of('b', 'Node b', NodeRole::Master, []), microtime(true));
+        });
+        $this->issueReassessment($key, new FreezeWindowReassessment(
+            static fn (): FreezeReassessmentDecision => FreezeReassessmentDecision::Release,
+            static fn () => self::fail('The reassessment is already authorized'),
+        ));
+        $leave = new ConnectionsGroupRequest($key, new ConnectionsGroupOperation(ConnectionsOrderKind::LeaveGroupFamily, 2, family: 'cart'));
+        $this->network->within('a', static fn () => $issuer->requestSocketGroupOrder($leave));
+
+        $work = new SplQueue();
+        $issuer->setSourceInterestDelivery(static function (Closure $delivery) use ($work): void {
+            $work->enqueue($delivery(SignalDispatcherFixture::direct()));
+        });
+        $issuer->setRtSyncStreamWake(static function (): void {});
+        $drain = static function () use ($work): void {
+            while (!$work->isEmpty()) {
+                foreach ($work->dequeue() as $_) {
+                }
+            }
+        };
+        $sessions = new ReflectionProperty($issuer, 'sessions');
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $original = $sessions->getValue($issuer)['b'];
+        $stream = $original->rtSyncStream();
+        $this->network->within('a', static function () use ($stream, $drain, $key): void {
+            $stream->send(new RtSyncDeletedSignalData('connections', $key), 'a');
+            $drain();
+        });
+        self::assertNull($leave->publishedOrder);
+        self::assertSame(1, (new ReflectionProperty($original, 'waitingWindowTurns'))->getValue($original));
+
+        $results = [];
+        $join = new ConnectionsGroupRequest(
+            $key, new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 2, 'cart:a', [], groupJoinAttemptId: 'first-browser-join'),
+            complete: static function (ConnectionOrderResult $result) use (&$results): void {
+                $results[] = $result;
+            },
+        );
+        $this->network->within('a', static fn () => $issuer->requestSocketGroupOrder($join, $original));
+        self::assertNull($join->publishedOrder);
+
+        $writer = $original->writer();
+        if ($restart) {
+            $this->network->restart('b');
+            $this->registerIndex('b');
+        } else {
+            $first->cut();
+            $this->network->run();
+        }
+        $visits = [];
+        $sink = $this->createStub(ClientSignalSink::class);
+        $sink->method('applyConnectionOrder')->willReturnCallback(static function (ConnectionsOrder $order) use (&$visits): Generator {
+            yield;
+            $visits[] = $order;
+            return ConnectionOrderResult::Applied;
+        });
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $recipient = $sessions->getValue($issuer)['b'];
+        self::assertNotSame($writer, $recipient->writer());
+        $this->network->within('a', static function () use ($stream, $drain, $restart): void {
+            if (!$restart) {
+                while ($stream->pump(new RtWorkBudget())) {
+                }
+            }
+            $drain();
+        });
+        $this->network->run();
+        $this->network->within('a', $drain);
+        self::assertNotNull($leave->publishedOrder);
+        if ($restart) {
+            self::assertNotSame($socket->localStart(), $recipient->remoteStart);
+            self::assertNull($join->publishedOrder);
+            self::assertSame([ConnectionOrderResult::Absent], $results);
+            self::assertSame(
+                $leave->publishedOrder->id + 1,
+                (new ReflectionProperty($issuer, 'connectionsOrders'))->getValue($issuer)->nextId(),
+            );
+            return;
+        }
+        self::assertSame($original, $recipient);
+        self::assertNotNull($join->publishedOrder);
+        self::assertSame($leave->publishedOrder->id + 1, $join->publishedOrder->id);
+        self::assertSame('b', $join->publishedOrder->to);
+        self::assertSame($socket->localStart(), $join->publishedOrder->toStart);
+        $groups = array_values(array_filter($visits, static fn (ConnectionsOrder $order): bool => $order->groupOperation !== null));
+        self::assertSame([$leave->publishedOrder->id, $join->publishedOrder->id], array_column($groups, 'id'));
+        self::assertSame([ConnectionOrderResult::Applied], $results);
+    }
+
+    public function testRevocationKeepsThePublishedJoinAddressAheadOfAnUnboundTail(): void
+    {
+        $this->network->addNode('c');
+        $this->registerIndex('c');
+        $this->expectNoClose('c');
+        $neighbor = $this->network->link('a', 'c');
+        $issuer = $this->network->server('a');
+        $recipient = $this->network->server('b');
+        $key = ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+        $join = new ConnectionsGroupRequest(
+            $key, new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 2, 'cart:a', [], groupJoinAttemptId: 'original-join'),
+        );
+        $results = [];
+        $revocation = new ConnectionsGroupRequest(
+            $key, $join->browserJoinRevocation(),
+            complete: static function (ConnectionOrderResult $result) use (&$results): void {
+                $results[] = $result;
+            },
+        );
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(static function (): Generator {
+            yield from [];
+            return ConnectionOrderResult::Deferred;
+        });
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $this->network->within('a', static fn () => $issuer->requestSocketGroupOrder($join));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $published = $this->publications($neighbor)[1];
+        $order = $published->change->putOrders[0];
+        self::assertSame($recipient->localStart(), $order->toStart);
+
+        $first->cut();
+        $this->network->run();
+        $this->network->within('a', static function () use ($issuer, $key, $join, $revocation): void {
+            // Leave the next request at the boundary before the direct binding pass reaches it.
+            $orders = (new ReflectionProperty($issuer, 'connectionsOrders'))->getValue($issuer);
+            $orders->requestGroup('b', null, new ConnectionsGroupRequest($key, throughMembershipGeneration: 2));
+            $join->cancel();
+            $issuer->revokeSocketGroupJoin($revocation, $join->publishedOrder);
+        });
+        $this->network->run();
+
+        $changes = $this->publications($neighbor);
+        self::assertCount(3, $changes);
+        $revoked = $changes[2];
+        self::assertSame($published->version + 1, $revoked->version);
+        self::assertSame([$order->id], $revoked->change->removeOrders);
+        self::assertCount(1, $revoked->change->putOrders);
+        $revoke = $revoked->change->putOrders[0];
+        self::assertSame(ConnectionsOrderKind::RevokeGroupJoin, $revoke->kind);
+        self::assertSame($order->to, $revoke->to);
+        self::assertSame($order->toStart, $revoke->toStart);
+
+        $this->network->restart('b');
+        $this->registerIndex('b');
+        $successor = $this->createMock(ClientSignalSink::class);
+        $successor->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order): Generator {
+                yield from [];
+                self::assertSame(ConnectionsOrderKind::LeaveGroups, $order->kind);
+                return ConnectionOrderResult::Applied;
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($successor));
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertEquals($revoke, $this->publications($next)[0]->picture->orders[0]);
+        self::assertSame([ConnectionOrderResult::Absent], $results);
+    }
+
+    public function testRevocationBeforeTheFirstDirectBindingSkipsTheCanceledJoin(): void
+    {
+        $issuer = $this->network->server('a');
+        $key = ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+        $join = new ConnectionsGroupRequest(
+            $key, new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 2, 'cart:a', [], groupJoinAttemptId: 'original-join'),
+        );
+        $revocation = new ConnectionsGroupRequest($key, $join->browserJoinRevocation());
+        $this->network->within('a', static function () use ($issuer, $join, $revocation): void {
+            $issuer->requestSocketGroupOrder($join);
+            $join->cancel();
+            $issuer->revokeSocketGroupJoin($revocation, null);
+        });
+        $direct = $this->network->link('a', 'b');
+        $this->network->run();
+
+        $orders = $this->publications($direct)[0]->picture->orders;
+        self::assertSame([ConnectionsOrderKind::RevokeGroupJoin], array_column($orders, 'kind'));
+        self::assertSame([$this->network->server('b')->localStart()], array_column($orders, 'toStart'));
+    }
+
+    public function testTheLostGroupComparisonKeepsItsOriginalResultAcrossSessionsAndReleasesItOnRemoval(): void
+    {
+        $key = ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+        $comparison = new ConnectionsGroupRequest(
+            $key, new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 2, 'cart:a', family: 'cart'),
+        );
+        $selection = ConnectionOrderResult::Empty;
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(
+            static function () use (&$selection): Generator {
+                yield from [];
+                return $selection;
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $first->hold('b');
+        $this->network->within('a', fn () => $this->network->server('a')->requestSocketGroupOrder($comparison));
+        $this->network->run();
+        self::assertNull($comparison->result);
+
+        $selection = ConnectionOrderResult::Different;
+        $first->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+
+        $orders = $this->publications($next)[0]->picture->orders;
+        $fromSocket = $this->publications($next, 'b');
+        $applied = $fromSocket[0]->picture->applied;
+        self::assertSame([ConnectionOrderResult::Empty], array_column($applied, 'groupResult'));
+        self::assertSame(ConnectionOrderResult::Empty, $comparison->result);
+        self::assertSame([$orders[0]->id], $this->publications($next)[1]->change->removeOrders);
+        self::assertEquals($applied, $fromSocket[1]->change->removeApplied);
+    }
+
+    #[TestWith([false], 'comparison receipt')]
+    #[TestWith([true], 'revocation receipt')]
+    public function testTheUndeliveredGroupResultReplaysOnceAfterWriterReplacement(bool $revoking): void
+    {
+        $issuer = $this->network->server('a');
+        $socketMaster = $this->network->server('b');
+        $request = new ConnectionsGroupRequest(
+            ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH)),
+            $revoking ? new ConnectionsGroupOperation(ConnectionsOrderKind::RevokeGroupJoin, 2, 'cart:a', groupJoinAttemptId: 'original-join')
+                : new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 2, 'cart:a', family: 'cart'),
+        );
+        $appliedOrder = null;
+        $result = $revoking ? ConnectionOrderResult::Applied : ConnectionOrderResult::Empty;
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order) use (&$appliedOrder, $result): Generator {
+                yield from [];
+                $appliedOrder = $order;
+                return $result;
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $issuerWriter = $issuer->activeLinkSnapshot()['b'];
+        $socketWriter = $socketMaster->activeLinkSnapshot()['a'];
+        $sessionId = $issuer->sessionClaimFor('b')->id;
+
+        $first->hold('b');
+        $this->network->within('a', static fn () => $issuer->requestSocketGroupOrder($request));
+        $this->network->run();
+        $published = $this->publications($first)[1];
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $published);
+        self::assertCount(1, $published->change->putOrders);
+        $orderId = $published->change->putOrders[0]->id;
+        self::assertSame($orderId, $appliedOrder->id);
+        self::assertSame($socketMaster->localStart(), $appliedOrder->toStart);
+
+        $replacement = $this->network->link('a', 'b');
+        // Let the welcome arrive and hold the acceptor's subsequent decision.
+        $replacement->dialerEnd()->onReadBatch = static function () use ($replacement): void {
+            $replacement->hold('b');
+        };
+        $this->network->run();
+        $replacement->dialerEnd()->onReadBatch = null;
+        $decision = new PeerResumeDecisionDTO($sessionId, true)->toJson();
+        self::assertSame(new PeerResumeConfirmDTO($sessionId)->toJson(), $replacement->deliveredFrames('a')[1]);
+        self::assertSame($decision . "\n", $replacement->dialerEnd()->heldInput());
+        self::assertSame($issuerWriter, $issuer->activeLinkSnapshot()['b']);
+        self::assertSame($socketWriter, $socketMaster->activeLinkSnapshot()['a']);
+        self::assertNull($request->result);
+
+        $replacement->release('b');
+        $this->network->settleResumeBeforeOldClose($replacement, 'a', 'b');
+        $this->network->run();
+        self::assertSame($decision, $replacement->deliveredFrames('b')[1]);
+        self::assertTrue($first->isCut());
+        self::assertSame($sessionId, $issuer->sessionClaimFor('b')->id);
+        self::assertSame($result, $request->result);
+
+        $receipt = new ConnectionsApplied('a', $issuer->localStart(), $orderId, $result);
+        $fromSocket = $this->publications($replacement, 'b');
+        $fromIssuer = $this->publications($replacement);
+        self::assertCount(2, $fromSocket);
+        self::assertCount(1, $fromIssuer);
+        self::assertEquals([$receipt], $fromSocket[0]->change->putApplied);
+        self::assertSame([$orderId], $fromIssuer[0]->change->removeOrders);
+        self::assertEquals([$receipt], $fromSocket[1]->change->removeApplied);
+    }
+
+    public function testANewSocketMasterStartSettlesAnOldGroupOrderAsAbsent(): void
+    {
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $start = $this->network->server('b')->localStart();
+        $first->cut();
+        $this->network->run();
+        $request = new ConnectionsGroupRequest(
+            ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH)),
+            new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 2, 'cart:a', []),
+        );
+        $this->network->within('a', fn () => $this->network->server('a')->requestSocketGroupOrder($request));
+        $this->network->restart('b');
+        $this->registerIndex('b');
+        $this->expectNoClose('b');
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame([$start], array_column($this->publications($next)[0]->picture->orders, 'toStart'));
+        self::assertSame(ConnectionOrderResult::Absent, $request->result);
+        self::assertSame([ConnectionOrderResult::Absent], array_column($this->publications($next, 'b')[1]->change->putApplied, 'groupResult'));
     }
 
     #[TestWith([false, true, false], 'by exact keys with a witnessed start')]

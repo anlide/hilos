@@ -32,6 +32,8 @@ use Hilos\Core\Daemon\Cron\Exception\CronException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Core\Daemon\DeferredGroupSocketReplies;
 use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Page\Exception\ActionAccountFrozenException;
 use Hilos\Core\Page\PageAgentInterface;
@@ -688,6 +690,7 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * @param string $acceptKey Accept key of the connection being told
      * @param HandshakeResponseSignalData $identity Who the session is, as handshakeIdentity() builds it
      * @param SessionStateSignalData $state Session state frame the response answers
+     * @param ?Closure(bool): void $afterHandshake Continues this socket's work after queuing its handshake, or receives a refusal
      * @throws InvalidArgumentException When the signal name is empty, the card's export membership
      *     cannot be announced, the session row read for the card or a row read for the language choice does not
      *     match its collection, or the queued RT-sync signal of the language write cannot be named
@@ -705,40 +708,59 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
         string $acceptKey,
         HandshakeResponseSignalData $identity,
         SessionStateSignalData $state,
+        ?Closure $afterHandshake = null,
     ): void {
-        if ($state->accountBlocked !== null) {
-            $blockedUserId = Hilos::$db->sessions->findByToken($state->sessionToken)?->blockedUserId;
+        $blockedUserId = $state->accountBlocked === null ? null : Hilos::$db->sessions->findByToken($state->sessionToken)?->blockedUserId;
+        $leaveExport = $state->accountBlocked === null && $state->userId === null;
+        $generation = $blockedUserId !== null || $leaveExport ? GroupMembership::generation($acceptKey) : null;
+        $replies = null;
+        $source = $this->getAgentSignalSource();
+        if ($generation !== null) {
+            $replies = new DeferredGroupSocketReplies($acceptKey, $generation, $source);
+            Hilos::$sr->rememberSessionGroupReplies($state, $replies);
+            $complete = static function (?ConnectionOrderResult $result) use ($replies, $leaveExport, $afterHandshake): void {
+                if (!$replies->isPending()) {
+                    return;
+                }
+                $applied = $replies->isCurrent() && ($result === ConnectionOrderResult::Applied
+                    || ($leaveExport && $result === ConnectionOrderResult::Absent));
+                $replies->settle($applied);
+                $afterHandshake?->__invoke($applied);
+            };
             if ($blockedUserId !== null) {
-                DataExportGroup::join($acceptKey, $blockedUserId, $this->getAgentSignalSource());
+                DataExportGroup::join($acceptKey, $blockedUserId, $source, $complete, $replies);
+            } else {
+                DataExportGroup::leave($acceptKey, $source, $complete, $replies);
             }
-        } elseif ($state->userId === null) {
-            DataExportGroup::leave($acceptKey, $this->getAgentSignalSource());
         }
         $choice = TabLanguageChoice::of($identity->selfId, $state->sessionToken);
         $decision = $this->settleTabLanguage($acceptKey, $state, $choice);
 
-        $this->sendToUser(
-            $signalName,
-            $acceptKey,
-            $identity
-                ->withSessionContext(
-                    TimeHelper::nowMs(),
-                    $state->pendingAuthStep,
-                    new CodeDeliveryAvailability()->toArray(),
-                    EnabledAuthMethods::toWire(),
-                    PasskeyAddressPolicy::allowsUnproven(),
-                )
-                ->withPendingAck($state->pendingAck)
-                ->withAccessLossReason($state->accessLossReason)
-                ->withAccountBlocked($state->accountBlocked)
-                ->withAccountStanding($state->accountStanding)
-                ->withAdminViewMode(Hilos::$rt?->hilosAdminViewModeRuntime?->enabled === true)
-                ->withImpersonationPolicy(ImpersonationPolicySignalData::current()->toArray())
-                ->withThemeSettings(ThemeSettingsSignalData::current()->toArray())
-                ->withTabLanguage($decision?->tab->toArray())
-                ->withLanguageChoice($choice?->toArray())
-                ->withLanguageAddresses($this->tabLanguageAddresses($decision?->byAddress === true)?->toArray()),
-        );
+        $response = $identity
+            ->withSessionContext(
+                TimeHelper::nowMs(),
+                $state->pendingAuthStep,
+                new CodeDeliveryAvailability()->toArray(),
+                EnabledAuthMethods::toWire(),
+                PasskeyAddressPolicy::allowsUnproven(),
+            )
+            ->withPendingAck($state->pendingAck)
+            ->withAccessLossReason($state->accessLossReason)
+            ->withAccountBlocked($state->accountBlocked)
+            ->withAccountStanding($state->accountStanding)
+            ->withAdminViewMode(Hilos::$rt?->hilosAdminViewModeRuntime?->enabled === true)
+            ->withImpersonationPolicy(ImpersonationPolicySignalData::current()->toArray())
+            ->withThemeSettings(ThemeSettingsSignalData::current()->toArray())
+            ->withTabLanguage($decision?->tab->toArray())
+            ->withLanguageChoice($choice?->toArray())
+            ->withLanguageAddresses($this->tabLanguageAddresses($decision?->byAddress === true)?->toArray());
+
+        if ($replies === null) {
+            $this->sendToUser($signalName, $acceptKey, $response);
+            $afterHandshake?->__invoke(true);
+            return;
+        }
+        Hilos::$sr->queueSessionHandshake($signalName, $response, $replies);
     }
 
     /**

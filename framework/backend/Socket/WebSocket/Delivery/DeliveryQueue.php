@@ -411,7 +411,7 @@ final class DeliveryQueue
     private static function standsAlone(DeliveryFrame $frame): bool
     {
         return $frame->getType() === null || $frame->getType() === SignalTypeConstants::SIGNAL_BATCH
-            || $frame->recovery || $frame->reroute !== null || $frame->subscriptionIndependentRefusal;
+            || $frame->recovery || $frame->reroute !== null || $frame->subscriptionIndependentRefusal || $frame->groupAuthority !== null;
     }
 
     /**
@@ -445,6 +445,7 @@ final class DeliveryQueue
                             $frame->json, $frame->pageDeliveryId, recovery: $frame->recovery, reroute: $frame->reroute,
                             subscriptionIndependentRefusal: $frame->subscriptionIndependentRefusal,
                             nodeRecovery: $frame->nodeRecovery, nodeUpdateRecovery: $frame->nodeUpdateRecovery,
+                            groupAuthority: $frame->groupAuthority,
                         )
                         : null;
                     continue;

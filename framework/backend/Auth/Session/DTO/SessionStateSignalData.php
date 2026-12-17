@@ -28,11 +28,13 @@ use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
  *
  * It names a LIST of sockets rather than one, because the mechanics behind it are
  * per-session: signing out, marking an ack and clearing it bring every live socket of one
- * session to a single state. A handshake is the case where that list holds one, not a
- * different kind of frame. The list is built by the library from the project's own
- * connection rows, which it may read but not write. A restatement may carry an empty list
- * when the library's copy knows no sockets yet; the project also resolves sockets by the
- * session token through its own register and returns immediately when it finds none.
+ * session to a single state. A handshake names its own socket. The library builds the
+ * list for restatements from its copy of the project's connection rows, and may know
+ * none. The project also resolves sockets by the session token through its own register
+ * and returns immediately when it finds none.
+ *
+ * A restatement sent after an admin grant or revoke carries {@see self::$reassessUserPages}.
+ * The person's pages need a new verdict even when all connection identities stay the same.
  *
  * A frame that carries a {@see self::$rotationTicket} or an answer to an action names
  * exactly ONE socket - the one that acted. Both are addressed to it: a one-time rotation
@@ -76,6 +78,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
     public const string acceptLanguage = 'acceptLanguage';
     public const string connectionCountry = 'connectionCountry';
     public const string pageOrigin = 'pageOrigin';
+    public const string reassessUserPages = 'reassessUserPages';
 
     /**
      * @param string $sessionToken Session cookie token the named sockets belong to now
@@ -107,6 +110,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
      *     only on the handshake frame, null on every other and when the country is unknown
      * @param ?string $pageOrigin Origin header of the socket that connected - the address of its page - as its
      *     browser sent it; only on the handshake frame, null on every other
+     * @param bool $reassessUserPages Whether this restatement follows a write to the user's admin rights
      * @throws InvalidArgumentException When a frame that answers, hands over a ticket or carries a browser header, a
      *     connection country or a page address names multiple sockets, the connection country is not two uppercase
      *     letters, or the access-loss reason is invalid for the identity
@@ -128,6 +132,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
         public readonly ?string $acceptLanguage = null,
         public readonly ?string $connectionCountry = null,
         public readonly ?string $pageOrigin = null,
+        public readonly bool $reassessUserPages = false,
     ) {
         if ($accessLossReason !== null) {
             if (!in_array($accessLossReason, SessionAccessLossReason::ALL, true)) {
@@ -186,6 +191,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
             acceptLanguage: $this->acceptLanguage,
             connectionCountry: $this->connectionCountry,
             pageOrigin: $this->pageOrigin,
+            reassessUserPages: $this->reassessUserPages,
         );
     }
 
@@ -217,6 +223,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
             acceptLanguage: $this->acceptLanguage,
             connectionCountry: $this->connectionCountry,
             pageOrigin: $this->pageOrigin,
+            reassessUserPages: $this->reassessUserPages,
         );
     }
 
@@ -251,6 +258,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
             acceptLanguage: $this->acceptLanguage,
             connectionCountry: $this->connectionCountry,
             pageOrigin: $this->pageOrigin,
+            reassessUserPages: $this->reassessUserPages,
         );
     }
 
@@ -278,6 +286,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
             self::acceptLanguage => $this->acceptLanguage,
             self::connectionCountry => $this->connectionCountry,
             self::pageOrigin => $this->pageOrigin,
+            self::reassessUserPages => $this->reassessUserPages,
         ];
     }
 
@@ -326,6 +335,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
             acceptLanguage: self::optionalString($data, self::acceptLanguage),
             connectionCountry: self::optionalString($data, self::connectionCountry),
             pageOrigin: self::optionalString($data, self::pageOrigin),
+            reassessUserPages: self::optionalBool($data, self::reassessUserPages) ?? false,
         );
     }
 

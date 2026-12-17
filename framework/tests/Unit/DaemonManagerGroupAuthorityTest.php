@@ -35,6 +35,14 @@ use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Group\GroupNameMatch;
 use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupMembership;
+use Hilos\Core\Group\GroupOperationDispatch;
+use Hilos\Socket\AbstractSocket;
+use Hilos\Socket\Worker\DaemonConnectionState;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestClient;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestServer;
 use Hilos\Core\Router\Destination\RemoteClientDestination;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -55,11 +63,11 @@ use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
-use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -71,6 +79,9 @@ use RuntimeException;
 use Socket;
 use Throwable;
 use WeakReference;
+
+require_once __DIR__ . '/Socket/WebSocket/DaemonManagerDeliveryTest.php';
+require_once __DIR__ . '/Socket/WebSocket/WebSocketClientDeliveryTest.php';
 
 /**
  * The selection-to-send window is inside one master pass, shorter than a stand tick.
@@ -94,6 +105,10 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
     private Socket $peerEnd;
     private GroupAuthorityConsumer $consumer;
     private SignalRouter $mirror;
+    private DeliveryTestServer $socketServer;
+    private DeliveryTestClient $browser;
+    private WorkerDaemonClient $ipc;
+    private bool $legacyAddressedFixture = false;
 
     protected function setUp(): void
     {
@@ -117,7 +132,18 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         Hilos::$sr = $master;
         $roster = new ReflectionProperty(DaemonManager::class, 'agentManagerDaemon')->getValue($this->manager);
         $this->workers = new GroupAuthorityWorkers($roster);
+        $this->manager->registerServer($this->workers);
+        $this->socketServer = new DeliveryTestServer();
+        $this->manager->registerServer($this->socketServer);
+        [$browser] = $this->pair();
+        $this->browser = new DeliveryTestClient($browser);
+        $this->browser->acceptKey = 'C';
+        $this->socketServer->attach($this->browser);
         [$local, $this->workerEnd] = $this->pair();
+        $this->ipc = new WorkerDaemonClient();
+        new ReflectionProperty(AbstractSocket::class, 'socket')->setValue($this->ipc, $this->workerEnd);
+        new ReflectionProperty(WorkerDaemonClient::class, 'state')->setValue($this->ipc, DaemonConnectionState::CONNECTED);
+        new ReflectionProperty(WorkerManager::class, 'daemonClient')->setValue($this->consumer, $this->ipc);
         $this->worker = new WorkerClient($local, $roster, $this->workers);
         $this->worker->setWorkerIndex(1);
         new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($this->worker, true);
@@ -167,6 +193,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
     #[DataProvider('remoteWindows')]
     public function testRemoteGroupForwardKeepsOriginalMembershipAtEveryPhysicalYield(int $step, string $change): void
     {
+        $this->legacyAddressedFixture = true;
         $this->join('g', ['person' => 'old']);
         $location = new ClusterClientLocation('A');
         $location->applySnapshot('B', ['C']);
@@ -262,8 +289,8 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         }
         $old = $this->operation($update, ['seat' => 'stale']);
         $dispatch = $this->operationWork($old);
-        // Admission, preparation boundary, then the original name cursor's first effect-free yield.
-        $this->portion($dispatch, 3);
+        // Socket lookup, admission, preparation, then the original name cursor's first effect-free yield.
+        $this->portion($dispatch, 4);
         if (!$present) {
             $this->portion($dispatch, 64);
             self::assertTrue($dispatch->hasWork(), 'A whole portion cannot complete the original nonmatching name scan');
@@ -281,10 +308,9 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertFalse($this->worker->hasPendingWrite());
         $fresh = $this->operation($update, ['seat' => 'updated']);
         $this->drain($this->operationWork($fresh));
+        self::assertSame($update ? ['seat' => 'fresh'] : null, $this->params($fullName));
+        $this->assertGroupForward($fresh, $this->consumeWorker(), $fullName);
         self::assertSame($update ? ['seat' => 'updated'] : null, $this->params($fullName));
-        $this->worker->write();
-        self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $fresh))->toJson() . "\n",
-            $this->readBytes($this->workerEnd));
     }
 
     /** @param bool $update Update params rather than unsubscribe */
@@ -295,15 +321,13 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $this->drain($this->operationWork($absent));
         self::assertNull($this->params('g'));
         $this->worker->write();
-        self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $absent))->toJson() . "\n",
-            $this->readBytes($this->workerEnd));
+        $this->assertGroupForward($absent, $this->readBytes($this->workerEnd));
         $this->join('g:7', ['seat' => 'original']);
         $held = $this->operation($update, ['seat' => 'updated']);
         $this->drain($this->operationWork($held));
+        self::assertSame($update ? ['seat' => 'original'] : null, $this->params('g:7'));
+        $this->assertGroupForward($held, $this->consumeWorker(), 'g:7');
         self::assertSame($update ? ['seat' => 'updated'] : null, $this->params('g:7'));
-        $this->worker->write();
-        self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $held))->toJson() . "\n",
-            $this->readBytes($this->workerEnd));
     }
 
     /** @return iterable<string, array{bool}> Both ordinary group operations */
@@ -345,7 +369,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
             $this->portion($dispatch, 1);
         }
         self::assertSame(SignalDispatchPhase::Destinations, $dispatch->phase);
-        self::assertSame($present && $update ? ['seat' => 'stale'] : null, $this->params($fullName));
+        self::assertSame($present && $update ? ['seat' => 'old'] : null, $this->params($fullName));
         $this->portion($dispatch, $step);
         self::assertFalse($this->worker->hasPendingWrite(), 'Preparation and physical selection still precede the worker frame');
         $this->receive(new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['C'], throughMembershipGeneration: 0)));
@@ -357,16 +381,15 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
             $this->drain($dispatch);
         }
         $bytes = $this->consumeWorker();
-        self::assertSame([$params, $params, []], [$this->params($fullName), $this->mirrorParams($fullName), $this->consumer->agent->operations],
+        self::assertSame([$params, null, []], [$this->params($fullName), $this->mirrorParams($fullName), $this->consumer->agent->operations],
             'The actual worker consumer must leave both mirrors on the newly admitted membership');
         self::assertSame('', $bytes, 'An old prepared operation must emit no worker frame');
         self::assertSame(SignalDispatchPhase::Canceled, $dispatch->phase);
         $fresh = $this->operation($update, ['seat' => 'updated'], $requested);
         $this->drain($this->operationWork($fresh));
-        self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $fresh))->toJson() . "\n",
-            $this->consumeWorker());
+        $this->assertGroupForward($fresh, $this->consumeWorker(), $fullName);
         $expected = $update ? ['seat' => 'updated'] : null;
-        self::assertSame([$expected, $expected], [$this->params($fullName), $this->mirrorParams($fullName)]);
+        self::assertSame([$expected, null], [$this->params($fullName), $this->mirrorParams($fullName)]);
         self::assertSame([$update ? SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION : SignalTypeConstants::GROUP_UNSUBSCRIBE],
             $this->consumer->agent->operations);
     }
@@ -413,17 +436,19 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $this->link->write();
         self::assertSame('', $this->readBytes($this->peerEnd));
         self::assertSame(SignalDispatchPhase::Canceled, $dispatch->phase);
-        self::assertSame([['seat' => 'new'], ['seat' => 'new'], []],
+        self::assertSame([['seat' => 'new'], null, []],
             [$this->params($fullName), $this->mirrorParams($fullName), $this->consumer->agent->operations]);
         $fresh = $this->operation($update, ['seat' => 'updated'], $requested);
         $this->drain($this->operationWork($fresh, $this->peers));
         $this->link->write();
         $bytes = $this->readBytes($this->peerEnd);
-        $signalJson = (new PeerSignalDTO('A', 'B', GroupAuthorityAgent::AGENT_TYPE, null, $fresh))->toJson();
+        $frame = PeerSignalDTO::fromArray(json_decode(trim($bytes), true, flags: JSON_THROW_ON_ERROR));
+        $forward = $this->forwardedGroupSignal($fresh, $frame->signal, $fullName);
+        $signalJson = (new PeerSignalDTO('A', 'B', GroupAuthorityAgent::AGENT_TYPE, null, $forward))->toJson();
         self::assertSame('{"after":0,' . substr($signalJson, 1) . "\n", $bytes);
-        $this->consumeSignal(PeerSignalDTO::fromArray(json_decode(trim($bytes), true, flags: JSON_THROW_ON_ERROR))->signal);
+        $this->consumeSignal($frame->signal);
         $expected = $update ? ['seat' => 'updated'] : null;
-        self::assertSame([$expected, $expected], [$this->params($fullName), $this->mirrorParams($fullName)]);
+        self::assertSame([$expected, null], [$this->params($fullName), $this->mirrorParams($fullName)]);
     }
 
     /** @param bool $update Update rather than unsubscribe */
@@ -434,11 +459,11 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $operation = $this->operation($update, ['seat' => 'updated']);
         $dispatch = $this->prepared($operation);
         $this->join('other', ['other' => 'C']);
-        $this->receive(new WorkerGroupJoinDTO(new GroupJoinSignalData('g:7', 'D', ['other' => 'D'], 0)));
+        $this->join('other:second', ['other' => 'D']);
         $this->drain($dispatch);
-        self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $operation))->toJson() . "\n", $this->consumeWorker());
+        $this->assertGroupForward($operation, $this->consumeWorker(), 'g:7');
         $expected = $update ? ['seat' => 'updated'] : null;
-        self::assertSame([$expected, $expected, ['other' => 'C']],
+        self::assertSame([$expected, null, ['other' => 'C']],
             [$this->params('g:7'), $this->mirrorParams('g:7'), $this->params('other')]);
         self::assertSame(SignalDispatchPhase::Complete, $dispatch->phase);
     }
@@ -449,7 +474,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
     {
         $operation = $this->operation($update, ['seat' => 'absent']);
         $this->drain($this->operationWork($operation));
-        self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $operation))->toJson() . "\n", $this->consumeWorker());
+        $this->assertGroupForward($operation, $this->consumeWorker());
         self::assertSame([$update ? SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION : SignalTypeConstants::GROUP_UNSUBSCRIBE],
             $this->consumer->agent->operations);
         self::assertNull($this->mirrorParams('g'));
@@ -506,12 +531,12 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $bytes = $this->consumeWorker();
         if ($replace) {
             self::assertSame('', $bytes);
-            self::assertSame([['seat' => 'new'], ['seat' => 'new'], []],
+            self::assertSame([['seat' => 'new'], null, []],
                 [$this->params('g:7'), $this->mirrorParams('g:7'), $this->consumer->agent->operations]);
         } else {
-            self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $operation))->toJson() . "\n", $bytes);
+            $this->assertGroupForward($operation, $bytes, 'g:7');
             $expected = $update ? ['seat' => 'updated'] : null;
-            self::assertSame([$expected, $expected], [$this->params('g:7'), $this->mirrorParams('g:7')]);
+            self::assertSame([$expected, null], [$this->params('g:7'), $this->mirrorParams('g:7')]);
         }
         self::assertNull($authority->get());
         self::assertSame(0, $holds->getParkedCount());
@@ -521,7 +546,6 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
     /** A real parked delivery leaves ordinary preparation free to remove the connection's last other membership. */
     public function testLastUnrelatedRemovalKeepsParkedUnsubscribeThroughTheRealScheduler(): void
     {
-        $this->manager->registerServer($this->workers);
         $this->join('g:7', ['seat' => 'first']);
         $this->join('g:8', ['seat' => 'last']);
         $roster = new ReflectionProperty(DaemonManager::class, 'agentManagerDaemon')->getValue($this->manager);
@@ -533,7 +557,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertSame(1, $holds->getParkedCount());
         $firstId = $holds->candidates()->current();
         $authority = WeakReference::create($holds->get($firstId)->parked->groupOperation);
-        self::assertSame([null, ['seat' => 'first']], [$this->params('g:7'), $this->mirrorParams('g:7')]);
+        self::assertSame([null, null], [$this->params('g:7'), $this->mirrorParams('g:7')]);
         self::assertSame('', $this->consumeWorker(), 'The first prepared removal is parked before any worker frame');
         $last = $this->operation(false, [], 'g:8');
         Hilos::$sr->queueSignal($last->signalSource, $last->signalType, $last->signalName, $last->data);
@@ -543,17 +567,15 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $this->drainScheduler();
         self::assertSame(2, $holds->getParkedCount(), 'A parked predecessor permits the next ordinary preparation');
         self::assertSame([null, null], [$this->params('g:7'), $this->params('g:8')]);
-        self::assertSame([['seat' => 'first'], ['seat' => 'last']], [$this->mirrorParams('g:7'), $this->mirrorParams('g:8')]);
+        self::assertSame([null, null], [$this->mirrorParams('g:7'), $this->mirrorParams('g:8')]);
         self::assertSame('', $this->consumeWorker());
         $currentAfterLastRemoval = $authority->get()?->isCurrent();
         $this->receive(new WorkerAgentStartedDTO(GroupAuthorityAgent::AGENT_TYPE, GroupAuthorityAgent::AGENT_TYPE));
         $this->drainScheduler();
-        self::assertSame(
-            (new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $first))->toJson() . "\n"
-                . (new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $last))->toJson() . "\n",
-            $this->consumeWorker(),
-            'Both actual worker frames must arrive once, in same-agent predecessor order',
-        );
+        $lines = explode("\n", rtrim($this->consumeWorker(), "\n"));
+        self::assertCount(2, $lines, 'Both actual worker frames arrive once');
+        $this->assertGroupForward($first, $lines[0] . "\n", 'g:7');
+        $this->assertGroupForward($last, $lines[1] . "\n", 'g:8');
         self::assertSame([null, null, null, null],
             [$this->params('g:7'), $this->params('g:8'), $this->mirrorParams('g:7'), $this->mirrorParams('g:8')]);
         self::assertSame([SignalTypeConstants::GROUP_UNSUBSCRIBE, SignalTypeConstants::GROUP_UNSUBSCRIBE],
@@ -583,8 +605,10 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $state->browsers->captureActive($dispatch);
         self::assertFalse($state->stop->isReadyForAccounting());
         self::assertFalse($state->browsers->isReadyForAccounting());
-        $this->receive(new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['C'], throughMembershipGeneration: 0)));
+        $this->receive(new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['C'], throughMembershipGeneration: 0)), nextUser: 41);
         $this->join('g', ['seat' => 'new']);
+        self::assertSame(41, Hilos::$rt->connectionsRegistry()['C']->userId);
+        self::assertSame(1, Hilos::$rt->connectionsRegistry()['C']->membershipGeneration);
         $this->drain($dispatch);
         $state->stop->settle($dispatch);
         $state->browsers->settle($dispatch);
@@ -599,7 +623,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertTrue($state->browsers->isReadyForAccounting());
         self::assertSame(SignalDispatchPhase::Canceled, $dispatch->phase);
         self::assertSame('', $this->consumeWorker());
-        self::assertSame([['seat' => 'new'], ['seat' => 'new'], []],
+        self::assertSame([['seat' => 'new'], null, []],
             [$this->params('g'), $this->mirrorParams('g'), $this->consumer->agent->operations]);
     }
 
@@ -607,13 +631,14 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
     #[DataProvider('ordinaryOperations')]
     public function testSchedulerAccountsStaleGroupWorkBeforeReleasingBrowsersOnce(bool $update): void
     {
-        $this->manager->registerServer($this->workers);
         $releases = 0;
         $browsers = $this->createMock(WebSocketServer::class);
         $browsers->expects(self::once())->method('closeClientsOnceWritten')->willReturnCallback(
             static function () use (&$releases): void { $releases++; },
         );
+        $browsers->method('clientTarget')->willReturnCallback($this->socketServer->clientTarget(...));
         $this->manager->registerServer($browsers);
+        new ReflectionProperty(DaemonManager::class, 'servers')->setValue($this->manager, [$this->workers, $browsers, $this->socketServer]);
         $this->join('g', ['seat' => 'old']);
         $dispatch = $this->prepared($this->operation($update, ['seat' => 'stale']));
         $state = SignalDispatcherFixture::owner($this->manager)->signalDispatchState();
@@ -649,7 +674,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $release->invoke($this->manager);
         self::assertSame(1, $releases);
         self::assertSame('', $this->consumeWorker());
-        self::assertSame([['seat' => 'new'], ['seat' => 'new'], []],
+        self::assertSame([['seat' => 'new'], null, []],
             [$this->params('g'), $this->mirrorParams('g'), $this->consumer->agent->operations]);
     }
 
@@ -657,7 +682,6 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
     #[DataProvider('ordinaryOperations')]
     public function testSchedulerAccountsStaleReleasedAuthorityBeforeAcknowledgingItsExactStopGeneration(bool $update): void
     {
-        $this->manager->registerServer($this->workers);
         $this->join('g', ['seat' => 'old']);
         $roster = new ReflectionProperty(DaemonManager::class, 'agentManagerDaemon')->getValue($this->manager);
         new ReflectionProperty(AgentManagerDaemon::class, 'startedAgentIds')->setValue($roster, []);
@@ -721,7 +745,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertFalse($neighbor->hasWork());
         self::assertNull($this->workers->pendingStopDispatch());
         self::assertSame('', $this->consumeWorker());
-        self::assertSame([['seat' => 'new'], ['seat' => 'new'], []],
+        self::assertSame([['seat' => 'new'], null, []],
             [$this->params('g'), $this->mirrorParams('g'), $this->consumer->agent->operations]);
         $this->drainScheduler();
         self::assertSame('', $this->consumeWorker());
@@ -783,7 +807,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertFalse($state->stop->complete);
         self::assertFalse($state->browsers->complete);
         self::assertSame('', $this->consumeWorker());
-        self::assertSame([['seat' => 'new'], ['seat' => 'new'], []],
+        self::assertSame([['seat' => 'new'], null, []],
             [$this->params('g'), $this->mirrorParams('g'), $this->consumer->agent->operations]);
     }
 
@@ -802,7 +826,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertNull($router->get());
         self::assertNull($registry->get());
         self::assertSame('', $this->consumeWorker());
-        self::assertSame([['seat' => 'new'], ['seat' => 'new']], [$this->params('g'), $this->mirrorParams('g')]);
+        self::assertSame([['seat' => 'new'], null], [$this->params('g'), $this->mirrorParams('g')]);
     }
 
     public function testIndependentReentrantHoldDoesNotInheritTheOriginalGroupQualification(): void
@@ -834,7 +858,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $this->drain($released);
         $holds->settle($id);
         self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $independent))->toJson() . "\n", $this->consumeWorker());
-        self::assertSame([['seat' => 'new'], ['seat' => 'new']], [$this->params('g'), $this->mirrorParams('g')]);
+        self::assertSame([['seat' => 'new'], null], [$this->params('g'), $this->mirrorParams('g')]);
     }
 
     /**
@@ -890,15 +914,18 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         return $link;
     }
 
-    /** @param WorkerDTO $frame Actual worker receipt to parse */
-    private function receive(WorkerDTO $frame): void
+    /**
+     * @param WorkerDTO $frame Actual worker receipt to parse
+     * @param ?int $nextUser Person bound during the identity write that precedes a cutoff
+     */
+    private function receive(WorkerDTO $frame, ?int $nextUser = null): void
     {
         if ($frame instanceof WorkerGroupLeaveAllDTO) {
             $master = Hilos::$sr;
             Hilos::$sr = $this->mirror;
             try {
                 ExecutionContext::setCurrentAgentId(self::CONNECTION_OWNER);
-                Hilos::$rt->connectionsRegistry()['C']->actions->bindUser(null, resetMemberships: true);
+                Hilos::$rt->connectionsRegistry()['C']->actions->bindUser($nextUser, resetMemberships: true);
                 foreach ($this->consumeMirrorSignals() as $signal) {
                     if ($signal->data instanceof GroupLeaveAllSignalData) {
                         $frame = new WorkerGroupLeaveAllDTO($signal->data);
@@ -920,17 +947,15 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
      */
     private function join(string $group, array $params = []): void
     {
-        $master = Hilos::$sr;
-        Hilos::$sr = $this->mirror;
-        try {
-            (new GroupAuthorityGroup($this->consumer->agent))->onSubscribe($group, 'C', $params);
-            $joins = array_values(array_filter($this->consumeMirrorSignals(),
-                static fn (SignalDTO $signal): bool => $signal->data instanceof GroupJoinSignalData));
-        } finally {
-            Hilos::$sr = $master;
+        $generation = GroupMembership::generation('C');
+        self::assertNotNull($generation);
+        if ($this->legacyAddressedFixture) {
+            Hilos::$sr->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('C', $group, $params), $generation);
+            return;
         }
-        self::assertCount(1, $joins);
-        $this->receive(new WorkerGroupJoinDTO($joins[0]->data));
+        $target = $this->socketServer->clientTarget('C');
+        self::assertNotNull($target);
+        $this->manager->applyLocalGroupJoin($target, new GroupJoinSignalData($group, 'C', $params, $generation));
     }
 
     /** @return string Complete bytes delivered through the actual worker consumer */
@@ -946,6 +971,38 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
             }
         }
         return $bytes;
+    }
+
+    /**
+     * @param SignalDTO $original Ordinary client request
+     * @param string $bytes Exact worker frame including delimiter
+     * @param ?string $resolved Full name held by the original socket
+     */
+    private function assertGroupForward(SignalDTO $original, string $bytes, ?string $resolved = null): void
+    {
+        $frame = WorkerDTO::factoryWorkerDTO(trim($bytes));
+        self::assertInstanceOf(DaemonAgentMessageDTO::class, $frame);
+        $expected = $this->forwardedGroupSignal($original, $frame->signal, $resolved);
+        self::assertSame((new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $expected))->toJson() . "\n", $bytes);
+    }
+
+    /**
+     * @param SignalDTO $original Ordinary client request with the requested name
+     * @param SignalDTO $forward Routed signal bearing the original generation and prepared operation
+     * @param ?string $resolved Full name held by the original socket
+     * @return SignalDTO Expected trusted envelope with the original client data
+     */
+    private function forwardedGroupSignal(SignalDTO $original, SignalDTO $forward, ?string $resolved): SignalDTO
+    {
+        $meta = [SignalDTO::GROUP_MEMBERSHIP_GENERATION => GroupMembership::generation('C')];
+        if ($resolved !== null) {
+            $meta[SignalDTO::RESOLVED_GROUP] = $resolved;
+        }
+        $id = $forward->meta[SignalDTO::GROUP_OPERATION_ID] ?? null;
+        self::assertIsString($id);
+        self::assertNotSame('', $id);
+        $meta[SignalDTO::GROUP_OPERATION_ID] = $id;
+        return new SignalDTO($original->signalSource, $original->signalType, $original->signalName, $original->data, $meta);
     }
 
     /** @return list<SignalDTO> Actual worker output drained in FIFO order */
@@ -967,8 +1024,24 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
             new ReflectionMethod(WorkerManager::class, 'handleAgentMessage')->invoke(
                 $this->consumer, new DaemonAgentMessageDTO(GroupAuthorityAgent::AGENT_TYPE, $signal),
             );
+            if (Hilos::$sr->hasQueuedSignals() && $signal->data instanceof WebSocketGroupUpdateSubscriptionSignalDTO
+                && isset($signal->meta[SignalDTO::RESOLVED_GROUP])) {
+                $effect = Hilos::$sr->takeNextQueuedSignal();
+                self::assertInstanceOf(GroupOperationDispatch::class, $effect);
+                new ReflectionMethod(WorkerManager::class, 'dispatchGroupOperation')->invoke($this->consumer, $effect);
+            }
         } finally {
             Hilos::$sr = $master;
+        }
+        if ($this->ipc->hasPendingWrite()) {
+            $this->ipc->write();
+            $this->worker->read();
+            $this->drainScheduler();
+            $this->worker->write();
+            $this->ipc->read();
+            $result = $this->ipc->getNextMessage();
+            self::assertInstanceOf(GroupOperationResultDTO::class, $result);
+            $this->consumer->handleDaemonMessage($result);
         }
     }
 
@@ -1041,7 +1114,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         return new SignalDispatch($signal, fn(SignalDispatch $dispatch): Generator =>
             new ReflectionMethod(SignalDispatcher::class, 'walkSignal')->invoke(
                 new ReflectionMethod(DaemonManager::class, 'signalDispatcher')->invoke($this->manager),
-                $dispatch, true, $this->workers, null, null, null, $peers,
+                $dispatch, true, $this->workers, $this->socketServer, null, null, $peers,
             ));
     }
 

@@ -19,6 +19,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageRouteParams;
@@ -42,6 +43,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\RollbackIntegrationTestCase;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -118,6 +120,8 @@ abstract class PrivacyPageIntegrationEnvironment extends RollbackIntegrationTest
 #[IntegrationTest]
 final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
 {
+    private ?string $legalMembership = null;
+
     private const string ACCEPT_KEY = 'legal-privacy-accept';
 
     public function testAGuestReadsTheCurrentPolicyAndHistoryWithoutPersonalState(): void
@@ -141,7 +145,7 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
         self::assertSame(['first', 'project'], array_column($privacy['revisions'], 'origin'));
         self::assertSame([null, 1], array_column($privacy['revisions'], 'previousSetVersion'));
         self::assertNull($privacy['changes']);
-        self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME));
+        self::assertNull($this->legalMembership);
     }
 
     public function testAReaderHoldingTheCurrentPolicyReceivesTheirTimestampAndJoinsTheGroup(): void
@@ -347,9 +351,7 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
      */
     private function assertJoined(int $userId): void
     {
-        self::assertSame(LegalAgreementsGroup::forUser($userId), Hilos::$sr->groupSubscriptionName(
-            self::ACCEPT_KEY, LegalAgreementsGroup::forUser($userId),
-        ));
+        self::assertSame(LegalAgreementsGroup::forUser($userId), $this->legalMembership);
     }
 
     /** @return array<string, mixed> Data in the single initial page answer */
@@ -361,20 +363,30 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
         });
         $answers = [];
         $names = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            $names[] = $signal->signalName->getName();
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
-                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $answers[] = $signal->data->data->toArray();
+        $socket = new GroupSocketFixture();
+        $socket->open(self::ACCEPT_KEY);
+        try {
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                if ($signal instanceof GroupOperationDispatch) {
+                    $socket->apply($signal);
+                }
+                $names[] = $signal->signalName->getName();
+                if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
+                    self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                    self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
+                    self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+                    $answers[] = $signal->data->data->toArray();
+                }
             }
+            $this->legalMembership = $socket->router->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME);
+        } finally {
+            $socket->close();
         }
         self::assertCount(1, $answers);
         self::assertSame(PrivacyPage::PAGE, $answers[0][PageResponseSignalData::page]);
         self::assertSame(Hilos::$browser->resolveActionUserId(self::ACCEPT_KEY) === null
             ? [SignalTypeConstants::PAGE_RESPONSE]
-            : [SignalTypeConstants::PAGE_RESPONSE, SignalTypeConstants::GROUP_JOIN], $names);
+            : [SignalTypeConstants::PAGE_RESPONSE, SignalTypeConstants::GROUP_OPERATION], $names);
 
         return $answers[0][PageResponseSignalData::payload][PagePayload::data];
     }

@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Core\Router\TableViewportSubscription;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -16,19 +17,28 @@ use PHPUnit\Framework\TestCase;
  */
 final class SubscriptionRegistryGroupLeaveAllTest extends TestCase
 {
-    public function testEveryGroupOfTheConnectionGoes(): void
+    /** @param bool $closed Whether the whole connection ended */
+    #[TestWith([false], 'identity cutoff')]
+    #[TestWith([true], 'connection close')]
+    public function testEveryGroupOfTheConnectionGoes(bool $closed): void
     {
         $registry = new SubscriptionRegistry();
         $this->join($registry, 'ak', 'hilos_notifications:7');
         $this->join($registry, 'ak', 'hilos_second_factor:7');
         $this->join($registry, 'ak', 'session');
 
-        $registry->unsubscribeFromAllGroups('ak');
+        if ($closed) {
+            $registry->unsubscribeFromAll('ak');
+        } else {
+            $registry->unsubscribeFromAllGroups('ak');
+        }
 
         $this->assertNull($registry->groupSubscriptionName('ak', 'hilos_notifications'));
         $this->assertNull($registry->groupSubscriptionName('ak', 'hilos_second_factor'));
         $this->assertNull($registry->groupSubscriptionName('ak', 'session'));
         $this->assertSame([], $registry->acceptKeysForGroup('hilos_notifications:7'));
+        $this->assertSame([], $registry->acceptKeysForGroup('hilos_second_factor:7'));
+        $this->assertSame([], $registry->acceptKeysForGroup('session'));
     }
 
     public function testTheGroupsOfAnotherConnectionStay(): void

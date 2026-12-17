@@ -12,6 +12,7 @@ use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageRouteParams;
@@ -22,6 +23,7 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\DataExport\DataExportGroup;
 use Hilos\DataExport\DataExportStateProjector;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /** Only the Data section carries the person's own copy and joins its live group. */
@@ -37,6 +39,7 @@ final class ProfileDataPageTest extends IntegrationTestCase
     private const int EXPIRES_AT = 1791108060000;
 
     private ?SignalRouter $previousRouter;
+    private ?string $exportMembership = null;
 
     /** @var list<int> People whose requests and rows belong to this case */
     private array $userIds = [];
@@ -85,14 +88,14 @@ final class ProfileDataPageTest extends IntegrationTestCase
             $payload = $this->subscribe($pageClass);
             if ($pageClass === ProfilePage::class) {
                 self::assertArrayNotHasKey(DataExportStateProjector::SECTION, $payload[PagePayload::data]);
-                self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, DataExportGroup::NAME));
+                self::assertNull($this->exportMembership);
                 continue;
             }
             self::assertArrayHasKey(DataExportStateProjector::SECTION, $payload[PagePayload::data]);
             self::assertNull($payload[PagePayload::data][DataExportStateProjector::SECTION]);
             self::assertSame(
                 DataExportGroup::forUser($userId),
-                Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, DataExportGroup::NAME),
+                $this->exportMembership,
             );
         }
 
@@ -101,7 +104,7 @@ final class ProfileDataPageTest extends IntegrationTestCase
         foreach ([ProfileDataPage::class, ProfilePage::class] as $pageClass) {
             if ($pageClass === ProfilePage::class) {
                 self::assertArrayNotHasKey(DataExportStateProjector::SECTION, $this->subscribe($pageClass)[PagePayload::data]);
-                self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, DataExportGroup::NAME));
+                self::assertNull($this->exportMembership);
                 continue;
             }
             self::assertSame(
@@ -119,7 +122,7 @@ final class ProfileDataPageTest extends IntegrationTestCase
                 DataExportStateProjector::SECTION,
                 $this->subscribe($pageClass)[PagePayload::data] ?? [],
             );
-            self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, DataExportGroup::NAME));
+            self::assertNull($this->exportMembership);
         }
     }
 
@@ -137,16 +140,26 @@ final class ProfileDataPageTest extends IntegrationTestCase
             },
         );
         $payload = null;
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() !== SignalTypeConstants::PAGE_RESPONSE) {
-                continue;
-            }
-            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-            self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-            $response = $signal->data->data->toArray();
-            self::assertSame($pageClass::PAGE, $response[PageResponseSignalData::page]);
+        $socket = new GroupSocketFixture();
+        $socket->open(self::ACCEPT_KEY);
+        try {
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                if ($signal instanceof GroupOperationDispatch) {
+                    $socket->apply($signal);
+                }
+                if ($signal->signalName->getName() !== SignalTypeConstants::PAGE_RESPONSE) {
+                    continue;
+                }
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+                $response = $signal->data->data->toArray();
+                self::assertSame($pageClass::PAGE, $response[PageResponseSignalData::page]);
 
-            $payload = $response[PageResponseSignalData::payload] ?? [];
+                $payload = $response[PageResponseSignalData::payload] ?? [];
+            }
+            $this->exportMembership = $socket->router->groupSubscriptionName(self::ACCEPT_KEY, DataExportGroup::NAME);
+        } finally {
+            $socket->close();
         }
         self::assertNotNull($payload, 'The page sent no response');
 

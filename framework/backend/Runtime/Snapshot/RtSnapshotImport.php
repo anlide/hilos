@@ -176,6 +176,9 @@ final class RtSnapshotImport
     /** @var ?Closure(string): void Observation of the live row before preparing its staged replacement */
     private ?Closure $beforeRowReplacement = null;
 
+    /** @var ?Closure(string, bool, RtRowValues): void Callback on the published row's announcement turn */
+    private ?Closure $afterRowPublication = null;
+
     private bool $canceledByLiveChange = false;
 
     /**
@@ -346,6 +349,15 @@ final class RtSnapshotImport
     }
 
     /**
+     * @internal Runs before each row's announcement, on the ordinary RT budget after the switch.
+     * @param Closure(string, bool, RtRowValues): void $observe Row id, whether it arrived, and its values or the values swept
+     */
+    public function afterRowPublication(Closure $observe): void
+    {
+        $this->afterRowPublication = $observe;
+    }
+
+    /**
      * Prepares within the allowance: rows, later changes, the candidate and the history first,
      * the announcements and the settling of kept rows after publication.
      *
@@ -487,6 +499,7 @@ final class RtSnapshotImport
         $this->step = null;
         $this->arrived = new RtStalenessBacking();
         $this->swept = new RtStalenessBacking();
+        $this->afterRowPublication = null;
     }
 
     /**
@@ -886,6 +899,10 @@ final class RtSnapshotImport
      */
     private function announce(bool $created, string $id, RtRowValues $values): Generator
     {
+        if ($this->afterRowPublication !== null) {
+            yield new RtWork();
+            ($this->afterRowPublication)($id, $created, $values);
+        }
         yield new RtWork();
         $change = $created
             ? SourceChange::rtCreated($this->collectionKey, $id, $values, $this->acceptKey, $this->requestId)
@@ -1017,6 +1034,7 @@ final class RtSnapshotImport
         $this->historyBytes = 0;
         $this->arrived = new RtStalenessBacking();
         $this->swept = new RtStalenessBacking();
+        $this->afterRowPublication = null;
         $this->draft = null;
         $this->batch?->cancel();
         $this->collection?->get()?->closeStaging($this);

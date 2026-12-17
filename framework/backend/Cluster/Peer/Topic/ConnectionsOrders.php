@@ -18,8 +18,11 @@ final class ConnectionsOrders
     /** @var array<string, array<int, ConnectionsApplied>> Local outcomes by publisher and number */
     public private(set) array $applied = [];
 
-    /** @var array<string, SplQueue<array{ConnectionsOrderKind, string|int, bool}>> Issued debt pending address binding */
+    /** @var array<string, SplQueue<array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest>> Debt pending start binding */
     private array $unbound = [];
+
+    /** @var array<int, ConnectionsGroupRequest> Issuer-local waits, held only while the numbered debt is open */
+    private array $groupRequests = [];
 
     /** @var array<string, ConnectionsOrderObservation> Last observed open orders, for identity checks across sessions */
     private array $observed = [];
@@ -68,6 +71,50 @@ final class ConnectionsOrders
             return null;
         }
         return $this->issue($this->prepare($nodeId, $start, $kind, $target));
+    }
+
+    /**
+     * @param string $nodeId Only recipient of this group request
+     * @param ?string $start Last direct start, absent when still unwitnessed
+     * @param ConnectionsGroupRequest $request Original requester and operation
+     * @return ?ConnectionsOrder Published debt, or null until the unbound FIFO reaches it
+     * @throws PeerTransportException When the address or order number is invalid
+     */
+    public function requestGroup(string $nodeId, ?string $start, ConnectionsGroupRequest $request): ?ConnectionsOrder
+    {
+        if ($start === null || isset($this->unbound[$nodeId])) {
+            ($this->unbound[$nodeId] ??= new SplQueue())->enqueue($request);
+            return null;
+        }
+        return $this->issueGroup($nodeId, $start, $request);
+    }
+
+    /**
+     * @param string $nodeId Recipient of an already addressed request
+     * @param string $start Immutable process start of that recipient
+     * @param ConnectionsGroupRequest $request Original requester and operation
+     * @return ConnectionsOrder Published debt at the exact address
+     * @throws PeerTransportException When the address or order number is invalid
+     */
+    public function issueGroup(string $nodeId, string $start, ConnectionsGroupRequest $request): ConnectionsOrder
+    {
+        $order = $this->issue($request->bind($this->nextId(), $nodeId, $start));
+        $this->groupRequests[$order->id] = $request;
+        $request->notePublished($order);
+        return $order;
+    }
+
+    /**
+     * @param string $start Current local process
+     * @param ConnectionsGroupRequest $request Original local group request
+     * @return ConnectionsOrder Direct order with a number that never enters the peer topic
+     * @throws PeerTransportException When the order cannot be addressed
+     */
+    public function bindLocalGroup(string $start, ConnectionsGroupRequest $request): ConnectionsOrder
+    {
+        $order = $request->bind($this->nextId(), $this->localNodeId, $start);
+        $this->lastId = $order->id;
+        return $order;
     }
 
     /**
@@ -144,9 +191,9 @@ final class ConnectionsOrders
 
     /**
      * @param string $nodeId Recipient whose first snapshot still awaits binding
-     * @return ?array{ConnectionsOrderKind, string|int, bool} Original head, kept until the issue commits
+     * @return array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest|null Original head, kept until issue commits
      */
-    public function unboundHead(string $nodeId): ?array
+    public function unboundHead(string $nodeId): array|ConnectionsGroupRequest|null
     {
         return ($this->unbound[$nodeId] ?? null)?->bottom();
     }
@@ -159,11 +206,25 @@ final class ConnectionsOrders
     public function bindRequest(PeerNodeSession $recipient, ConnectionsOrder $order): void
     {
         $this->issue($order);
-        $queue = $this->unbound[$recipient->nodeId];
-        $queue->dequeue();
-        if ($queue->isEmpty()) {
-            unset($this->unbound[$recipient->nodeId]);
+        $request = $this->takeUnboundHead($recipient->nodeId);
+        if ($request instanceof ConnectionsGroupRequest) {
+            $this->groupRequests[$order->id] = $request;
+            $request->notePublished($order);
         }
+    }
+
+    /**
+     * @param string $nodeId Recipient with a nonempty unbound FIFO
+     * @return array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest Original queue head
+     */
+    public function takeUnboundHead(string $nodeId): array|ConnectionsGroupRequest
+    {
+        $queue = $this->unbound[$nodeId];
+        $request = $queue->dequeue();
+        if ($queue->isEmpty()) {
+            unset($this->unbound[$nodeId]);
+        }
+        return $request;
     }
 
     /**
@@ -282,6 +343,34 @@ final class ConnectionsOrders
 
     /**
      * @param PeerNodeSession $publisher Authenticated source of the next connection picture
+     * @return ?Generator<int, ConnectionsOrder> Open local orders when the authenticated process has changed
+     */
+    public function replacedPublisherOrders(PeerNodeSession $publisher): ?Generator
+    {
+        $start = $this->publisherStarts[$publisher->nodeId] ?? null;
+        return $start !== null && $start !== $publisher->remoteStart
+            ? ($this->observed[$publisher->nodeId] ?? null)?->local->orders() : null;
+    }
+
+    /**
+     * @param PeerNodeSession $recipient Newly authenticated recipient of original admission cancellations
+     * @return list<int> Cancellation orders whose exact recipient process has gone
+     */
+    public function settleReplacedAdmissionRecipients(PeerNodeSession $recipient): array
+    {
+        $removed = [];
+        foreach ($this->orders as $order) {
+            if ($order->kind === ConnectionsOrderKind::CancelGroupAdmission
+                && $order->to === $recipient->nodeId && $order->toStart !== $recipient->remoteStart) {
+                $removed[] = $order->id;
+                $this->settle($order->id);
+            }
+        }
+        return $removed;
+    }
+
+    /**
+     * @param PeerNodeSession $publisher Authenticated source of the next connection picture
      * @return list<ConnectionsApplied> Outcomes retired when this is a different process
      */
     public function beginPublisher(PeerNodeSession $publisher): array
@@ -297,21 +386,29 @@ final class ConnectionsOrders
         return $records;
     }
 
-    /** @param int $id Number confirmed by the addressed node */
-    public function settle(int $id): void
+    /**
+     * @param int $id Number confirmed by the addressed node
+     * @return ?ConnectionsGroupRequest Original wait, to be notified after the removal is published
+     */
+    public function settle(int $id): ?ConnectionsGroupRequest
     {
-        unset($this->orders[$id]);
+        $request = $this->groupRequests[$id] ?? null;
+        unset($this->orders[$id], $this->groupRequests[$id]);
+        return $request;
     }
 
     /** @param ConnectionsApplied $record Locally completed effect */
     public function markApplied(ConnectionsApplied $record): void
     {
-        $this->applied[$record->originNodeId][$record->id] = $record;
+        $this->applied[$record->originNodeId][$record->id] ??= $record;
     }
 
     /** @param ConnectionsApplied $record Outcome no longer owed to its publisher */
     public function forgetApplied(ConnectionsApplied $record): void
     {
         unset($this->applied[$record->originNodeId][$record->id]);
+        if (($this->applied[$record->originNodeId] ?? null) === []) {
+            unset($this->applied[$record->originNodeId]);
+        }
     }
 }

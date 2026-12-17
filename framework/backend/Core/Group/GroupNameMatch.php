@@ -19,6 +19,8 @@ use Hilos\Hilos;
  */
 final class GroupNameMatch
 {
+    public const string PARAM_SEPARATOR = ':';
+
     /**
      * @param class-string<AbstractGroup> $groupClass Registered class answering the name
      * @param ?string $param Param the name carried after the colon, or null when it carried none
@@ -43,17 +45,32 @@ final class GroupNameMatch
             return new self($exact, null);
         }
 
-        $colon = strpos($group, ':');
-        if ($colon === false) {
-            return null;
-        }
-
-        $head = substr($group, 0, $colon);
-        $byHead = $groupClasses[$head] ?? null;
+        $head = self::parameterizedBase($group);
+        $byHead = $head === null ? null : ($groupClasses[$head] ?? null);
         if ($byHead === null) {
             return null;
         }
 
-        return new self($byHead, substr($group, $colon + 1));
+        return new self($byHead, substr($group, strlen($head) + strlen(self::PARAM_SEPARATOR)));
+    }
+
+    /**
+     * @param string $group Name that may carry an address after the separator
+     * @return ?string Base name of an addressed group
+     */
+    public static function parameterizedBase(string $group): ?string
+    {
+        $separator = strpos($group, self::PARAM_SEPARATOR);
+        return $separator === false ? null : substr($group, 0, $separator);
+    }
+
+    /**
+     * @param string $group Full membership name
+     * @param string $family Declared group family
+     * @return bool Whether the name has the family's exact head
+     */
+    public static function belongsToFamily(string $group, string $family): bool
+    {
+        return $group === $family || str_starts_with($group, $family . self::PARAM_SEPARATOR);
     }
 }

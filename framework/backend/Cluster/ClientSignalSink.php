@@ -90,10 +90,17 @@ interface ClientSignalSink
     public function deliverCommandReply(SignalDTO $signal): void;
 
     /**
+     * @param string $acceptKey Connection whose node is being resolved from a legacy key
+     * @return bool Whether a live local socket supplies positive evidence of its address
+     */
+    public function hasLocalConnection(string $acceptKey): bool;
+
+    /**
      * @param ConnectionsOrder $order Local effect, retained across sessions while the publisher still owes it
      * @param ConnectionsApplied $identity Exact identity of the ongoing effect, across session replacements
      * @param Closure(): bool $isCurrent Whether the order still owns the effect about to run
      * @return Generator<int, ?true, mixed, ConnectionOrderResult> Portioned execution and its result, with true marking a budget wait
+     * @throws InvalidFormatException When an addressed browser cancellation cannot be encoded for its original IPC
      */
     public function applyConnectionOrder(ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent): Generator;
 
@@ -109,6 +116,16 @@ interface ClientSignalSink
      * @param list<string> $closed Original connection keys explicitly closed by that peer
      */
     public function recoverPeerPageReturns(string $nodeId, array $closed = []): void;
+
+    /**
+     * @param string $nodeId Socket master that confirmed the end of the keys
+     * @param list<string> $closed Previously witnessed keys removed by that source
+     * @throws InvalidFormatException When an original IPC cancellation cannot be encoded
+     */
+    public function retirePeerGroupConnections(string $nodeId, array $closed): void;
+
+    /** @param ConnectionsOrder $order Open browser join observed at the previous authenticated publisher start */
+    public function retirePeerGroupJoin(ConnectionsOrder $order): void;
 
     /** @param PeerNodeSession $session Ended socket-master generation whose return authority expired */
     public function retirePeerPageReturns(PeerNodeSession $session): void;

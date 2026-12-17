@@ -4,6 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
+use Hilos\Socket\Worker\DTO\DaemonGroupAdmissionCanceledDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerGroupOperationDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
@@ -37,6 +46,7 @@ use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -56,6 +66,110 @@ use PHPUnit\Framework\TestCase;
  */
 final class PeerClientFramesTest extends TestCase
 {
+    public function testAddressedGroupRequestsAndResultsUseTheWorkerEnvelope(): void
+    {
+        $join = new WorkerGroupJoinDTO(new GroupJoinSignalData('cart:42', 'ak-1', ['unit' => 'kg'], 7, 'join-1', 'cart'));
+        self::assertSame([
+            'type' => 'group_join',
+            'payload' => [
+                'group' => 'cart:42', 'acceptKey' => 'ak-1', 'params' => ['unit' => 'kg'],
+                'membershipGeneration' => 7, 'requestId' => 'join-1', 'family' => 'cart',
+            ],
+        ], $join->toArray());
+
+        $requests = [
+            $join,
+            new WorkerGroupOperationDTO('update-1', 'ak-1', new ConnectionsGroupOperation(
+                ConnectionsOrderKind::UpdateGroup, 7, 'cart:42', ['unit' => 'lb'], groupOperationId: 'basis-1',
+            )),
+            new WorkerGroupOperationDTO('leave-1', 'ak-1', new ConnectionsGroupOperation(
+                ConnectionsOrderKind::LeaveGroupFamily, 7, family: 'cart',
+            )),
+            new WorkerGroupOperationDTO('compare-1', 'ak-1', new ConnectionsGroupOperation(
+                ConnectionsOrderKind::CompareGroupFamily, 7, family: 'cart',
+            )),
+            new WorkerGroupOperationDTO('compare-2', 'ak-1', new ConnectionsGroupOperation(
+                ConnectionsOrderKind::CompareGroupFamily, 7, 'cart:42', family: 'cart',
+            )),
+        ];
+        foreach ($requests as $request) {
+            self::assertEquals($request, WorkerDTO::factoryWorkerDTO($request->toJson()));
+        }
+        foreach (ConnectionOrderResult::cases() as $result) {
+            if ($result->isGroupResult()) {
+                $frame = new GroupOperationResultDTO('done-1', $result);
+                self::assertEquals($frame, WorkerDTO::factoryWorkerDTO($frame->toJson()));
+            }
+        }
+        $failure = new GroupOperationResultDTO('failed-1', null);
+        self::assertSame([
+            'type' => 'group_operation_result',
+            'payload' => ['requestId' => 'failed-1', 'groupResult' => 'failed'],
+        ], $failure->toArray());
+        self::assertEquals($failure, WorkerDTO::factoryWorkerDTO($failure->toJson()));
+
+        $joinResult = new GroupOperationResultDTO('join-1', ConnectionOrderResult::Applied, '6:issuer:start-1:17');
+        self::assertSame([
+            'type' => 'group_operation_result',
+            'payload' => ['requestId' => 'join-1', 'groupResult' => 'applied', 'groupOperationId' => '6:issuer:start-1:17'],
+        ], $joinResult->toArray());
+        self::assertEquals($joinResult, WorkerDTO::factoryWorkerDTO($joinResult->toJson()));
+    }
+
+    public function testGroupMetadataSurvivesEveryInternalEnvelope(): void
+    {
+        $meta = [
+            SignalDTO::GROUP_OPERATION_ID => 'basis-1',
+            SignalDTO::GROUP_MEMBERSHIP_GENERATION => 7,
+            SignalDTO::RESOLVED_GROUP => 'cart:42',
+        ];
+        $plain = $this->innerSignal();
+        $signal = new SignalDTO($plain->signalSource, $plain->signalType, $plain->signalName, $plain->data, $meta);
+        $frames = [
+            new PeerSignalDTO('node-A', 'node-B', 'group-agent', null, $signal),
+            new PeerClientSignalDTO('node-A', 'node-B', 'ak-1', $signal),
+        ];
+        foreach ($frames as $frame) {
+            self::assertSame($meta, PeerDTO::fromWire($frame->toJson())->signal->meta);
+        }
+        $workerFrame = new WorkerAgentMessageDTO(null, $signal);
+        self::assertSame($meta, WorkerDTO::factoryWorkerDTO($workerFrame->toJson())->signal->meta);
+        $daemonFrame = new DaemonWorkerSignalDTO($signal->signalName->getName(), $signal->data, $meta);
+        self::assertSame($meta, WorkerDTO::factoryWorkerDTO($daemonFrame->toJson())->meta);
+
+        unset($meta[SignalDTO::RESOLVED_GROUP]);
+        $unresolved = new DaemonWorkerSignalDTO($signal->signalName->getName(), $signal->data, $meta);
+        self::assertSame($meta, WorkerDTO::factoryWorkerDTO($unresolved->toJson())->meta);
+    }
+
+    public function testBrowserGroupAttemptUsesTheAddressedWorkerEnvelope(): void
+    {
+        $meta = [
+            SignalDTO::GROUP_MEMBERSHIP_GENERATION => 7,
+            SignalDTO::GROUP_JOIN_ATTEMPT_ID => 'pending-join',
+        ];
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::GROUP_SUBSCRIBE),
+            new SignalName('cart'), new WebSocketGroupSubscribeSignalDTO('ak-1', 'cart'), $meta,
+        );
+        $peer = new PeerSignalDTO('node-A', 'node-B', 'group-agent', null, $signal);
+        $delivered = PeerDTO::fromWire($peer->toJson());
+        self::assertInstanceOf(PeerSignalDTO::class, $delivered);
+        $worker = WorkerDTO::factoryWorkerDTO(new DaemonAgentMessageDTO('group-agent', $delivered->signal)->toJson());
+        self::assertInstanceOf(DaemonAgentMessageDTO::class, $worker);
+        self::assertSame($meta, $worker->signal->meta);
+    }
+
+    public function testBrowserGroupAdmissionCanEndBeforeTheWorkerHasARequestId(): void
+    {
+        $cancellation = new DaemonGroupAdmissionCanceledDTO('ak-1', 7, 'pending-join');
+        self::assertSame([
+            'type' => 'group_admission_canceled',
+            'payload' => ['acceptKey' => 'ak-1', 'membershipGeneration' => 7, 'groupJoinAttemptId' => 'pending-join'],
+        ], $cancellation->toArray());
+        self::assertEquals($cancellation, WorkerDTO::factoryWorkerDTO($cancellation->toJson()));
+    }
+
     public function testAConnectionsSnapshotRoundTripsThroughTheWire(): void
     {
         $frame = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 3, new ConnectionsPicture(['ak-1', 'ak-2']));
@@ -542,25 +656,26 @@ final class PeerClientFramesTest extends TestCase
     }
 
     /**
-     * The worker-link twin travels both ways with one shape: the sender's frame names nobody to
-     * skip, and the master's fan-out to the other workers names nobody either.
+     * A worker announces the exact connection keys and generation cutoff to its daemon.
      */
     public function testAWorkerGroupLeaveAllRoundTripsThroughTheWorkerLink(): void
     {
         $parsed = WorkerDTO::factoryWorkerDTO(
-            (new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'], exceptWorkerIndex: 2, throughMembershipGeneration: 3)))->toJson(),
+            (new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'], throughMembershipGeneration: 3)))->toJson(),
         );
 
         $this->assertInstanceOf(WorkerGroupLeaveAllDTO::class, $parsed);
         $this->assertSame(['ak-1'], $parsed->data->acceptKeys);
-        $this->assertSame(2, $parsed->data->exceptWorkerIndex);
         $this->assertSame(3, $parsed->data->throughMembershipGeneration);
 
-        $bare = WorkerDTO::factoryWorkerDTO(
-            (new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'], throughMembershipGeneration: 0)))->toJson(),
-        );
+        $leave = new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'], throughMembershipGeneration: 0));
+        self::assertSame([
+            'type' => 'group_leave_all',
+            'payload' => ['acceptKeys' => ['ak-1'], 'throughMembershipGeneration' => 0],
+        ], $leave->toArray());
+        $bare = WorkerDTO::factoryWorkerDTO($leave->toJson());
         $this->assertInstanceOf(WorkerGroupLeaveAllDTO::class, $bare);
-        $this->assertNull($bare->data->exceptWorkerIndex);
+        self::assertSame(0, $bare->data->throughMembershipGeneration);
     }
 
     public function testAWorkerGroupLeaveAllRejectsAnEmptyOrMalformedKeyList(): void

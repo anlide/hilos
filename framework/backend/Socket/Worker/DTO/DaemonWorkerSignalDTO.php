@@ -22,10 +22,9 @@ use Hilos\Socket\Worker\WorkerDTO;
  *
  * The frame behind {@see MasterSignalSender::sendToWorkers()}: the master writes one of
  * these to each worker link, and the worker hands it to {@see WorkerManager::onDaemonSignal()}.
- * It carries only what that hook takes - the signal name the project chose and the payload -
- * rather than a whole routed signal, because there is nothing left
- * to route once the frame is addressed: the destination is "every worker here", and the
- * source and type a {@see SignalDTO} carries would be answers to questions no receiver asks.
+ * The project hook receives its signal name and payload. The IPC envelope also carries any
+ * server-issued group metadata from the {@see SignalDTO}. The destination is every worker
+ * on this master.
  *
  * The payload travels in the shared `{data, dataType}` envelope, so a worker rebuilds the
  * concrete payload class the project sent and degrades to {@see SignalData} when it cannot -
@@ -39,16 +38,22 @@ class DaemonWorkerSignalDTO extends WorkerDTO
     // Message type (daemon -> worker); the master's broadcast door, distinct from the per-agent frame
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_DAEMON_WORKER_SIGNAL;
 
+    /** @var array<string, mixed> Server-issued group operation metadata */
+    public readonly array $meta;
+
     /**
      * Creates the daemon-to-workers signal frame.
      *
      * @param string $signalName Signal name the project addressed its workers under
      * @param SignalDataInterface $data Signal payload
+     * @param array<string, mixed> $meta Server metadata from the routed signal
      */
     public function __construct(
         public readonly string $signalName,
         public readonly SignalDataInterface $data,
+        array $meta = [],
     ) {
+        $this->meta = SignalDTO::groupMeta($meta);
     }
 
     /**
@@ -78,13 +83,14 @@ class DaemonWorkerSignalDTO extends WorkerDTO
      */
     public function toArray(): array
     {
-        return array_merge(
-            [
-                self::TYPE => $this->getType(),
-                self::SIGNAL_NAME => $this->signalName,
-            ],
-            SignalDataEnvelope::encode($this->data),
-        );
+        $frame = [
+            self::TYPE => $this->getType(),
+            self::SIGNAL_NAME => $this->signalName,
+        ] + SignalDataEnvelope::encode($this->data);
+        if ($this->meta !== []) {
+            $frame[SignalDTO::FIELD_META] = $this->meta;
+        }
+        return $frame;
     }
 
     /**
@@ -106,6 +112,7 @@ class DaemonWorkerSignalDTO extends WorkerDTO
                 self::optionalArray($data, SignalPayloadConstants::FIELD_DATA) ?? [],
                 self::optionalString($data, SignalPayloadConstants::FIELD_DATA_TYPE),
             ),
+            meta: self::optionalArray($data, SignalDTO::FIELD_META) ?? [],
         );
     }
 }

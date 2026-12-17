@@ -134,6 +134,29 @@ final class GroupOperationAuthorityTest extends TestCase
         $this->assertEmptyObservations();
     }
 
+    /** A delayed generation-scoped leave ends old names and preserves newly prepared observations. */
+    public function testGenerationCutoffRetiresOnlyOldExactAndAbsentObservations(): void
+    {
+        $this->join('C', 'g:7');
+        $old = Hilos::$sr->groupOperationAuthority('C', 'g', 'g:7', 0);
+        $oldAbsent = Hilos::$sr->groupOperationAuthority('C', 'missing', null, 0);
+        Hilos::$sr->subscribeToGroup('g:8', new WebSocketGroupSubscribeSignalDTO('C', 'g:8'), membershipGeneration: 1);
+        $current = Hilos::$sr->groupOperationAuthority('C', 'g', 'g:8', 1);
+        $currentAbsent = Hilos::$sr->groupOperationAuthority('C', 'missing', null, 1);
+        self::assertTrue($old->isCurrent());
+        self::assertTrue($oldAbsent->isCurrent());
+
+        Hilos::$sr->unsubscribeFromAllGroups('C', 0);
+
+        self::assertFalse($old->isCurrent());
+        self::assertFalse($oldAbsent->isCurrent());
+        self::assertTrue($current->isCurrent());
+        self::assertTrue($currentAbsent->isCurrent());
+        self::assertSame('g:8', Hilos::$sr->groupSubscriptionName('C', 'g'));
+        unset($old, $oldAbsent, $current, $currentAbsent);
+        $this->assertEmptyObservations();
+    }
+
     public function testQualificationDoesNotPinAReplacedRouterOrItsRegistry(): void
     {
         $router = WeakReference::create(Hilos::$sr);

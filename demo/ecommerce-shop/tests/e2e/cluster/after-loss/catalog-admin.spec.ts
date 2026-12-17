@@ -1,9 +1,17 @@
 import { writeFileSync } from 'node:fs'
 
 import { expect, test as base } from '../../test.js'
+import { PAGE_ADMIN_WAREHOUSES } from '../../../../frontend/src/pages/keys.js'
+import {
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+  SIGNAL_TYPE_PAGE_SUBSCRIBE,
+  SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
+} from '../../../../../../framework/frontend/core/src/base/index.js'
 import {
   cleanupFixtures,
   clusterPlacementNode,
+  deliveryObject,
   expectClusterLeaderUnchanged,
   expectClusterSingleAgents,
   gotoPage,
@@ -26,6 +34,77 @@ import {
 
 const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
 const stand = readClusterBrowserStand()
+
+function warehouseOpening(
+  observer: Awaited<ReturnType<typeof openCatalogAdmin>>,
+  startedAt: number,
+) {
+  const { delivery, userId } = observer
+  // Keep frame metadata and compare the reported identity to the grant.
+  const sent = delivery.sent.map(({ socket, at, wire }) => {
+    const { type, page } = deliveryObject(wire)
+    return {
+      socket,
+      at,
+      type: typeof type === 'string' ? type : undefined,
+      warehouses: page === PAGE_ADMIN_WAREHOUSES,
+    }
+  })
+  const received = delivery.packets.flatMap(({ at, frames }) =>
+    frames.map(({ socket, message, wire, failure }) => {
+      const { type, data } = deliveryObject(wire)
+      const payload = deliveryObject(data)
+      const user = deliveryObject(payload.entities).currentUser
+      return {
+        socket,
+        message,
+        at,
+        type: typeof type === 'string' ? type : undefined,
+        failure: failure?.kind,
+        warehouses: payload.page === PAGE_ADMIN_WAREHOUSES,
+        httpCode:
+          type === SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR &&
+          typeof payload.httpCode === 'number'
+            ? payload.httpCode
+            : undefined,
+        grantedIdentity:
+          type === SIGNAL_HANDSHAKE_RESPONSE
+            ? deliveryObject(user).id === userId
+            : undefined,
+      }
+    }),
+  )
+  const firstSubscribe = sent.find(
+    ({ at, type, warehouses }) =>
+      at >= startedAt && type === SIGNAL_TYPE_PAGE_SUBSCRIBE && warehouses,
+  )
+  // A later subscribe on the same socket starts a different opening.
+  const nextSubscribe = sent.find(
+    ({ socket, at, type }) =>
+      socket === firstSubscribe?.socket &&
+      at > firstSubscribe.at &&
+      type === SIGNAL_TYPE_PAGE_SUBSCRIBE,
+  )
+  const firstAnswer = received.find(
+    ({ socket, at, type, warehouses }) =>
+      socket === firstSubscribe?.socket &&
+      at >= firstSubscribe.at &&
+      (nextSubscribe === undefined || at < nextSubscribe.at) &&
+      warehouses &&
+      (type === SIGNAL_TYPE_PAGE_RESPONSE ||
+        type === SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR),
+  )
+  return {
+    timeOrigin: performance.timeOrigin,
+    startedAt,
+    finishedAt: performance.now(),
+    connections: delivery.connections,
+    firstSubscribe: firstSubscribe ?? null,
+    firstAnswer: firstAnswer ?? null,
+    sent,
+    received,
+  }
+}
 
 test('stock survives the worker loss and a second edit reaches the other master', async ({
   browser,
@@ -109,7 +188,20 @@ test('stock survives the worker loss and a second edit reaches the other master'
       name: 'warehouses.png',
     },
   )
-  await gotoPage(expect, observer.page, '/hilos/warehouses')
+  const path = '/hilos/warehouses'
+  const startedAt = performance.now()
+  try {
+    await gotoPage(expect, observer.page, path)
+  } finally {
+    await info.attach('warehouses-opening.json', {
+      body: JSON.stringify({
+        master: stand.follower,
+        path,
+        ...warehouseOpening(observer, startedAt),
+      }),
+      contentType: 'application/json',
+    })
+  }
   await expectWarehouseTotals(observer.page, warehouseId, seededTotals)
   for (const { id, totals } of unchangedWarehouses) {
     await expectWarehouseTotals(observer.page, id, totals)

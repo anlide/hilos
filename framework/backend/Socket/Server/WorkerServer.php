@@ -253,6 +253,9 @@ abstract class WorkerServer extends AbstractServer implements
     /** @var ?WeakMap<DaemonAgentMessageDTO, ?EventLoopTimer> Direct admissions that still owe their first byte */
     private ?WeakMap $directSignalTimers = null;
 
+    /** @var ?WeakMap<WorkerClient, true> Physical IPC links with group debt in their admission index */
+    private ?WeakMap $groupAttemptDebt = null;
+
     /** @var array<string, WorkerAgentRecovery> Only local addressees waiting for unwritten IPC delivery */
     private array $agentRecoveries = [];
 
@@ -352,6 +355,9 @@ abstract class WorkerServer extends AbstractServer implements
 
     /** @var ?LiveConnectionRoster Master seam naming the node's live sockets, wired at registration */
     private ?LiveConnectionRoster $liveConnectionRoster = null;
+
+    /** Master handling of addressed group requests admitted on this server. */
+    public private(set) ?DaemonManager $groupAttempts = null;
 
     /** Page-only restart entrance, wired by this server's master at registration. */
     private ?PageAgentRestartDoor $pageAgentRestartDoor = null;
@@ -596,6 +602,32 @@ abstract class WorkerServer extends AbstractServer implements
     public function setLiveConnectionRoster(LiveConnectionRoster $liveConnectionRoster): void
     {
         $this->liveConnectionRoster = $liveConnectionRoster;
+    }
+
+    /** @param DaemonManager $master Owner of the addressed group attempts received here */
+    public function setGroupAttempts(DaemonManager $master): void
+    {
+        $this->groupAttempts = $master;
+    }
+
+    /**
+     * @param WorkerClient $origin Exact IPC that owns the indexed slots
+     * @param bool $pending Whether it now holds any group debt
+     */
+    public function noteGroupAttemptDebt(WorkerClient $origin, bool $pending): void
+    {
+        if ($pending) {
+            $this->groupAttemptDebt ??= new WeakMap();
+            $this->groupAttemptDebt[$origin] = true;
+        } elseif ($this->groupAttemptDebt !== null) {
+            unset($this->groupAttemptDebt[$origin]);
+        }
+    }
+
+    /** @return bool Whether any IPC owes group work, including admissions before numbering */
+    public function hasGroupAttemptDebt(): bool
+    {
+        return $this->groupAttemptDebt !== null && count($this->groupAttemptDebt) > 0;
     }
 
     /** @param TestOrmForgetDoor $door Master owning the command waits */
@@ -4430,6 +4462,12 @@ abstract class WorkerServer extends AbstractServer implements
             return;
         }
         if (ActionRequestSource::trackedAction($signal) === null) {
+            if ($signal->signalType->getType() === SignalTypeConstants::GROUP_SUBSCRIBE) {
+                $workerClient->rememberBrowserGroupAdmission($signal, $agentDaemon);
+                $previousPermission = $permitted;
+                $permitted = static fn (): bool => $workerClient->mayWriteBrowserGroupAdmission($signal)
+                    && ($previousPermission === null || $previousPermission());
+            }
             $onStarted = $messageDto->onWriteStarted;
             $observe = $onStarted === null ? null : function () use ($agentId, $agentDaemon, $workerClient, $onStarted): void {
                 if ($this->agentManager->getAgent($agentId) === $agentDaemon && $agentDaemon->hasWorkerClient()

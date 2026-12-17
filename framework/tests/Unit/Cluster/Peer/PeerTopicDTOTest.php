@@ -8,6 +8,7 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
@@ -22,6 +23,9 @@ use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
@@ -69,6 +73,80 @@ use stdClass;
 
 final class PeerTopicDTOTest extends TestCase
 {
+    /** @return iterable<string, array{string, array<string, mixed>, ?string}> Order arguments and exact receipt fields */
+    public static function connectionOrderBodies(): iterable
+    {
+        yield 'old close' => ['close', [], null];
+        yield 'old leave' => ['leaveGroups', ['throughMembershipGeneration' => 1], null];
+        yield 'old reassessment' => ['reassessConnection', [], null];
+        yield 'join with family' => ['joinGroup', [
+            'membershipGeneration' => 2, 'group' => 'cart:a', 'params' => ['unit' => 'kg'], 'family' => 'cart',
+        ], 'applied'];
+        yield 'revocation of an unfinished join' => ['revokeGroupJoin', [
+            'membershipGeneration' => 2, 'group' => 'cart:a', 'groupJoinAttemptId' => 'pending-join',
+        ], 'applied'];
+        yield 'cancellation at the original agent master' => ['cancelGroupAdmission', [
+            'membershipGeneration' => 2, 'groupJoinAttemptId' => 'pending-join',
+        ], 'applied'];
+        yield 'update' => ['updateGroup', [
+            'membershipGeneration' => 2, 'group' => 'cart:a', 'params' => [], 'groupOperationId' => 'pending-update',
+        ], 'stale'];
+        yield 'leave family' => ['leaveGroupFamily', ['membershipGeneration' => 2, 'family' => 'cart'], 'absent'];
+        yield 'compare empty target' => ['compareGroupFamily', ['membershipGeneration' => 2, 'family' => 'cart'], 'empty'];
+        foreach (['same', 'different'] as $result) {
+            yield "compare {$result}" => ['compareGroupFamily', [
+                'membershipGeneration' => 2, 'group' => 'cart:a', 'family' => 'cart',
+            ], $result];
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $arguments Flat operation fields from the publisher
+     */
+    #[DataProvider('connectionOrderBodies')]
+    public function testConnectionOrdersAndReceiptsKeepTheirExactTopicWire(string $kind, array $arguments, ?string $outcome): void
+    {
+        $orderWire = ['id' => 3, 'to' => 'socket', 'toStart' => 'socket-start', 'kind' => $kind, 'acceptKey' => 'tab'] + $arguments;
+        $receiptWire = ['originNodeId' => 'admission', 'originStart' => 'admission-start', 'id' => 3]
+            + ($outcome === null ? [] : ['groupResult' => $outcome]);
+        $order = ConnectionsOrder::fromArray($orderWire);
+        $receipt = ConnectionsApplied::fromArray($receiptWire);
+        self::assertSame($orderWire, $order->toArray());
+        self::assertSame($receiptWire, $receipt->toArray());
+        self::assertTrue($order->kind->acceptsGroupResult($receipt->groupResult));
+        $pictured = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([], [$order], [$receipt]));
+        $changed = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange(
+            [], [], putOrders: [$order], putApplied: [$receipt],
+        ));
+        foreach ([$pictured, $changed] as $frame) {
+            self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
+            self::assertSame($order->kind === ConnectionsOrderKind::ReassessConnection, $frame->frameDelivery()->carriesAfter());
+        }
+    }
+
+    public function testAJoinOrderChargesItsGroupAndParamsAndRequiresThemOnTheWire(): void
+    {
+        $fields = [
+            'id' => 3, 'to' => 'socket', 'toStart' => 'socket-start', 'kind' => 'joinGroup', 'acceptKey' => 'tab',
+            'membershipGeneration' => 2, 'group' => 'cart:a', 'params' => ['unit' => 'kg'],
+        ];
+        $order = ConnectionsOrder::fromArray($fields);
+        $withoutParams = ConnectionsOrder::fromArray(array_replace($fields, ['params' => []]));
+        self::assertSame(strlen('unitkg'), $order->usefulBytes() - $withoutParams->usefulBytes());
+        unset($fields['params']);
+        $this->expectException(PeerTransportException::class);
+        ConnectionsOrder::fromArray($fields);
+    }
+
+    public function testADeferredOrderCannotBeAcknowledgedAsComplete(): void
+    {
+        self::assertFalse(ConnectionsOrderKind::UpdateGroup->acceptsGroupResult(null));
+        self::assertFalse(ConnectionsOrderKind::CompareGroupFamily->acceptsGroupResult(ConnectionOrderResult::Applied));
+        self::assertFalse(ConnectionsOrderKind::LeaveGroups->acceptsGroupResult(ConnectionOrderResult::Applied));
+        $this->expectException(PeerTransportException::class);
+        ConnectionsApplied::fromArray(['originNodeId' => 'admission', 'originStart' => 'admission-start', 'id' => 3, 'groupResult' => 'deferred']);
+    }
+
     public function testSnapshotCarriesTheCurrentVersionAndTheCompletePicture(): void
     {
         $node = new PeerNodeEntry('b', 'Bee', NodeRole::Slave, [], null);

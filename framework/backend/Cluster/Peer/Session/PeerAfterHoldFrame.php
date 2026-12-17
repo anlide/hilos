@@ -6,6 +6,7 @@ namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Core\Daemon\PeerGroupRequestSource;
 
 /** One accepted control frame and its generation-owned dispatch. */
 final readonly class PeerAfterHoldFrame
@@ -19,6 +20,7 @@ final readonly class PeerAfterHoldFrame
      * @param ?Closure(): bool $isPlacementRelease Whether this membership frame can pass the placement group when first on its topic
      * @param ?Closure(Closure(): void): bool $awaitCapacity Parks an eligible frame until its dispatch capacity is available
      * @param array<string, true> $hostedAgentGroups Agent keys named by a direct hosted publication, a subset of its admission groups
+     * @param ?PeerGroupRequestSource $groupSource Authenticated browser subscribe still waiting to dispatch
      */
     public function __construct(
         public int $bytes,
@@ -29,6 +31,7 @@ final readonly class PeerAfterHoldFrame
         public ?Closure $isPlacementRelease = null,
         public ?Closure $awaitCapacity = null,
         public array $hostedAgentGroups = [],
+        public ?PeerGroupRequestSource $groupSource = null,
     ) {
     }
 }

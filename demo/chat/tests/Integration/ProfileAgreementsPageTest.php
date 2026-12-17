@@ -17,6 +17,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
@@ -33,6 +34,7 @@ use Hilos\Pages\Legal\DTO\LegalRevisionTextActionDTO;
 use Hilos\Pages\Legal\DTO\LegalRevisionTextReplyDTO;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -83,13 +85,23 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
         ExecutionContext::run(new ExecutionFrame(acceptKey: self::ACCEPT_KEY), static function () use ($pageClass): void {
             new $pageClass(new ChatAgent())->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
         });
+        $socket = new GroupSocketFixture();
+        $socket->open(self::ACCEPT_KEY);
         $answers = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $answers[] = $signal->data->data->toArray();
+        try {
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                if ($signal instanceof GroupOperationDispatch) {
+                    $socket->apply($signal);
+                }
+                if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
+                    self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                    self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+                    $answers[] = $signal->data->data->toArray();
+                }
             }
+            $legalMembership = $socket->router->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME);
+        } finally {
+            $socket->close();
         }
         self::assertCount(1, $answers);
         self::assertSame($pageClass::PAGE, $answers[0][PageResponseSignalData::page]);
@@ -101,7 +113,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
             self::assertArrayNotHasKey(ChatBrowserList::PROFILE_SESSIONS, $lists);
             self::assertArrayHasKey(PageCatalogConstants::WIRE_PAGE_HEAD_OWNER, $sections);
             self::assertArrayNotHasKey(LegalAgreementsProjector::SECTION, $sections);
-            self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::forUser($this->userId)));
+            self::assertNull($legalMembership);
             return;
         }
         self::assertSame(['none', 'none'], array_column($sections[LegalAgreementsProjector::SECTION]['documents'], 'standing'));
@@ -121,7 +133,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
         }
         self::assertSame(
             LegalAgreementsGroup::forUser($this->userId),
-            Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::forUser($this->userId)),
+            $legalMembership,
         );
     }
 

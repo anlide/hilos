@@ -72,6 +72,9 @@ final class SignalDispatch
 
     public ?int $identityReleaseId = null;
 
+    /** Local refusal chosen when this opening's identity wait expired. */
+    public ?PageDeliveryRefusal $identityDeadlineRefusal = null;
+
     public ?int $peerFanoutId = null;
 
     public ?string $peerOrigin = null;

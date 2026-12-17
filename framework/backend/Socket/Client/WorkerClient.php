@@ -10,6 +10,9 @@ use Hilos\Core\Daemon\MaintenanceSubscribeHold;
 use Hilos\Core\Daemon\RtReplicaFreezeVisit;
 use Hilos\Core\Daemon\ConnectionOrderWrite;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Daemon\SignalHoldIndex;
+use Hilos\Core\Daemon\WorkerGroupAttempt;
+use Hilos\Core\Daemon\WorkerGroupSnapshotTurn;
 use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Socket\Worker\DTO\WorkerPingDTO;
 use Hilos\Socket\Worker\DTO\WorkerPongDTO;
@@ -18,6 +21,13 @@ use Hilos\Socket\Worker\WorkerBusy;
 use Hilos\Socket\Worker\WorkerSilenceWatch;
 use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupRequest;
+use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
+use Hilos\Core\Daemon\PeerGroupRequestSource;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\FreezeCircle;
 use Hilos\Cluster\Peer\Topic\FreezeJsonScan;
 use Hilos\ProtectedMode\FreezeWindowReassessment;
@@ -30,6 +40,7 @@ use Hilos\Socket\Worker\WorkerCircleInput;
 use Closure;
 use Generator;
 use Hilos\Constants\AgentConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
@@ -52,6 +63,7 @@ use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -112,8 +124,11 @@ use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncMessageInterface;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
+use Hilos\Socket\Worker\DTO\DaemonGroupAdmissionCanceledDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
+use Hilos\Socket\Worker\DTO\WorkerGroupOperationDTO;
 use Hilos\Socket\Worker\DTO\WorkerLogWriteLevelDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
@@ -245,6 +260,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var array<string, int> Current stop order by agent address on this link */
     private array $stopsAwaitingReport = [];
 
+    /** @var array<int, AgentDaemonInterface> Exact execution kept until its numbered stop report */
+    private array $groupOwnersAwaitingStop = [];
+
     /** @var array<int, string> Stop reports still due on this link after a failed start settled their orders */
     private array $stopsSettledByFailedStart = [];
 
@@ -278,6 +296,22 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      *      Only this IPC can finish them. Retain the correlation without another copy of their payloads.
      */
     private array $heldAgentSends = [];
+
+    /**
+     * Revocations reserved for browser admissions still on this IPC.
+     * @var array<string, array{ConnectionsGroupRequest, AgentDaemonInterface, ?PeerGroupRequestSource}>
+     */
+    private array $browserGroupAdmissions = [];
+
+    /** @var array<int, ConnectionsGroupRequest|WorkerGroupAttempt> Live group work in original IPC admission order */
+    private array $groupAttemptSlots = [];
+
+    /** @var array<string, int> Position of the original browser admission */
+    private array $browserGroupSlots = [];
+
+    private ?SignalHoldIndex $groupAttemptIndex = null;
+
+    private int $lastGroupAttemptSlot = 0;
 
     /** Largest window request number admitted on this connection, including requests waiting for RT. */
     private int $lastWindowRequestId = 0;
@@ -881,6 +915,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $workerDTO instanceof WorkerSourceInterestDTO => $this->handleWorkerSourceInterestMessage($workerDTO),
             $workerDTO instanceof WorkerRtSnapshotRequestDTO => $this->handleWorkerRtSnapshotRequestMessage($workerDTO),
             $workerDTO instanceof WorkerGroupJoinDTO => $this->handleGroupJoinMessage($workerDTO),
+            $workerDTO instanceof WorkerGroupOperationDTO => $this->submitGroupAttempt(
+                $workerDTO->requestId, $workerDTO->acceptKey, $workerDTO->operation,
+            ),
             $workerDTO instanceof WorkerGroupLeaveAllDTO => $this->handleGroupLeaveAllMessage($workerDTO),
             $workerDTO instanceof WorkerAgentRestartRequestDTO => $this->handleAgentRestartRequestMessage($workerDTO),
             $workerDTO instanceof WorkerProtectedModeEnableDTO => $this->handleProtectedModeEnableMessage($workerDTO),
@@ -1031,6 +1068,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             || $workerDTO instanceof WorkerPageAccessReassessConnectionsMessageDTO || $workerDTO instanceof WorkerTestCronFiredDTO
             || $workerDTO instanceof WorkerDbSyncMessageInterface || $workerDTO instanceof WorkerDbSyncClearedMessageDTO
             || $workerDTO instanceof WorkerProtectedModeWindowRequestDTO || $workerDTO instanceof WorkerProtectedModeRequestDTO
+            || $workerDTO instanceof WorkerGroupLeaveAllDTO || $workerDTO instanceof WorkerGroupOperationDTO
+            || ($workerDTO instanceof WorkerGroupJoinDTO && $workerDTO->data->requestId !== null)
             || ($workerDTO instanceof WorkerProtectedModeCircleDTO && $workerDTO->last);
 
         return $inTurn && ($this->hasRtHeldInput() || $this->rtSyncStream?->isReading() === true);
@@ -1313,7 +1352,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         if ($pending && $this->awaitsStopReport($agentId)) {
             // A failed start already establishes the absence that the stop behind it reports.
             $this->stopsSettledByFailedStart[$this->stopsAwaitingReport[$agentId]] = $agentId;
-            unset($this->stopsAwaitingReport[$agentId]);
+            unset($this->groupOwnersAwaitingStop[$this->stopsAwaitingReport[$agentId]], $this->stopsAwaitingReport[$agentId]);
             $this->workerServer->noteWorkerStopReport($this, $agentId);
         }
         if ($agent?->hasWorkerClient() !== true || $agent->getWorkerClient() !== $this
@@ -1362,7 +1401,18 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $agent = $this->agentManager->getAgent($agentId);
         $awaited = $this->awaitsStopReport($agentId);
+        $expectedStop = $this->stopsAwaitingReport[$agentId] ?? null;
+        $stopping = $expectedStop === null
+            ? ($agent?->hasWorkerClient() === true && $agent->getWorkerClient() === $this ? $agent : null)
+            : ($this->groupOwnersAwaitingStop[$expectedStop] ?? null);
         unset($this->stopsAwaitingReport[$agentId], $this->startsAwaitingReport[$agentId]);
+        if ($expectedStop !== null) {
+            unset($this->groupOwnersAwaitingStop[$expectedStop]);
+        }
+        if ($stopping !== null) {
+            $this->forgetBrowserGroupAdmissions(agent: $stopping);
+            $this->workerServer->groupAttempts?->forgetWorkerGroupAttempts($this, $stopping);
+        }
         $this->agentDeliveries?->refuseRecovery($dto->agentId);
         if ($agent?->hasWorkerClient() === true && $agent->getWorkerClient() === $this) {
             $this->workerServer->refuseAgentRecovery($dto->agentId);
@@ -1391,6 +1441,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         if ($dto->sendId !== null) {
             unset($this->heldAgentSends[$dto->sendId]);
+        }
+        if ($dto->signal->signalName->getName() === SignalConstants::SUBSCRIPTION_GROUP_ERROR) {
+            $id = $dto->signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] ?? null;
+            if (is_string($id)) {
+                $this->forgetBrowserGroupAdmission($id);
+            }
         }
         $this->agentManager->handleAgentMessage($dto, $this);
     }
@@ -1813,56 +1869,338 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function streamRtSnapshot(string $collectionKey, int $announcement, ?SignalDispatch $origin = null): void
     {
-        $this->rtSyncStream()->sendSnapshot(
-            $collectionKey,
-            RtSnapshotScope::whole(),
-            staleRows: RtStaleness::cut($collectionKey),
-            announcement: $announcement,
-            origin: $origin,
-        );
-    }
-
-    /**
-     * Records a group membership the worker admitted.
-     *
-     * The master keeps the registry every fan-out is resolved against, but it stopped writing
-     * to it off the client frame: a join is judged in the worker that owns the group, and only
-     * that side knows who is behind the socket and what full name their identity builds. So
-     * this is the master doing as it is told, and the frame arrives only for a join that has
-     * already passed the group's own admission.
-     *
-     * @param WorkerGroupJoinDTO $dto DTO carrying the admitted membership and its generation
-     */
-    private function handleGroupJoinMessage(WorkerGroupJoinDTO $dto): void
-    {
-        if ($dto->data->membershipGeneration !== null) {
-            Hilos::$sr?->subscribeToGroup($dto->data->group, new WebSocketGroupSubscribeSignalDTO(
-                acceptKey: $dto->data->acceptKey,
-                group: $dto->data->group,
-                params: $dto->data->params,
-            ), $dto->data->membershipGeneration);
+        $scope = RtSnapshotScope::whole();
+        $marks = RtStaleness::cut($collectionKey);
+        $tail = $this->groupAttemptIndex?->lastIdentity();
+        $master = $tail === null ? null : $this->workerServer->groupAttempts;
+        $read = $master?->captureWorkerGroupSnapshot($collectionKey, $scope);
+        $stream = $this->rtSyncStream();
+        $snapshot = $stream->sendSnapshot($collectionKey, $scope, staleRows: $marks, announcement: $announcement, origin: $origin);
+        if ($read !== null && $snapshot !== null && $read->export->revision() === $snapshot->cutRevision
+            && $stream->outgoingRevision() === $snapshot->revision) {
+            $turn = new WorkerGroupSnapshotTurn();
+            $current = fn (): bool => $this->rtSyncStream === $stream && $this->canReturnGroupResult()
+                && $this->awaitsRtSnapshotFor($collectionKey, $announcement)
+                && $this->agentManager->workerReaderMap()->holds(
+                    AgentManagerDaemon::workerHolderId($this->workerIndex), SourceChange::KIND_RT, $collectionKey,
+                );
+            $work = $master->retireGroupAttemptsAtWorkerSnapshot($this, $read, $snapshot, $tail, $current, $turn);
+            $work->current();
+            $stream->reserveFreezeTurn(
+                static fn (): bool => true,
+                function () use ($snapshot, $work, $turn): bool {
+                    if ($snapshot->isLost()) {
+                        return true;
+                    }
+                    if (!$turn->complete) {
+                        $work->next();
+                        return false;
+                    }
+                    if (!$turn->outputs->isEmpty()) {
+                        $frame = $turn->outputs->dequeue();
+                        $this->queueInTurnWrite($frame->toJson(), $this->canReturnGroupResult(...));
+                    }
+                    return $turn->outputs->isEmpty();
+                },
+            );
+            $master->wakeRtSyncStream($stream, $origin);
         }
     }
 
     /**
-     * Drops every group membership of connections whose person changed, then has it fanned out (HIL-1284).
-     *
-     * Applied to the master's registry at receipt, as {@see handleGroupJoinMessage()} records a
-     * join, so the two take effect in the order the worker sent them. Queued instead, the leave
-     * would be overtaken by the join the same worker sends right after it - the block notice's
-     * export group - and would then erase that join on its way through. Only the fan-out to the
-     * other workers and the other nodes is queued, naming this worker as the one to skip.
-     *
-     * @param WorkerGroupLeaveAllDTO $dto Connections leaving every group
-     * @throws InvalidArgumentException When the queued fan-out carries an empty name
+     * @param WorkerGroupJoinDTO $dto Admitted membership on the original connection generation
+     */
+    private function handleGroupJoinMessage(WorkerGroupJoinDTO $dto): void
+    {
+        $join = $dto->data;
+        if ($join->requestId === null) {
+            return;
+        }
+        try {
+            $operation = new ConnectionsGroupOperation(
+                ConnectionsOrderKind::JoinGroup, $join->membershipGeneration, $join->group, $join->params, $join->family,
+                groupJoinAttemptId: $join->groupJoinAttemptId,
+            );
+        } catch (PeerTransportException) {
+            $this->sendGroupOperationResult(new GroupOperationResultDTO($join->requestId, null));
+            return;
+        }
+        $this->submitGroupAttempt($join->requestId, $join->acceptKey, $operation);
+    }
+
+    /**
+     * @param string $requestId Attempt on the originating link
+     * @param string $acceptKey Connection named by the request
+     * @param ConnectionsGroupOperation $operation Requested effect on the socket master
+     */
+    private function submitGroupAttempt(string $requestId, string $acceptKey, ConnectionsGroupOperation $operation): void
+    {
+        if (!$this->canReturnGroupResult()) {
+            return;
+        }
+
+        $master = $this->workerServer->groupAttempts;
+        if ($master === null || $acceptKey === '') {
+            $this->sendGroupOperationResult(new GroupOperationResultDTO($requestId, null));
+            return;
+        }
+        $agent = null;
+        $source = null;
+        $admission = null;
+        $slot = null;
+        if ($operation->groupJoinAttemptId !== null) {
+            [$admission, $agent, $source] = $this->browserGroupAdmissions[$operation->groupJoinAttemptId] ?? [null, null, null];
+            if ($admission?->acceptKey !== $acceptKey
+                || $admission->operation->membershipGeneration !== $operation->membershipGeneration) {
+                $this->sendGroupOperationResult(new GroupOperationResultDTO($requestId, ConnectionOrderResult::Stale));
+                return;
+            }
+            $slot = $this->forgetBrowserGroupAdmission($operation->groupJoinAttemptId);
+        }
+        $master->submitWorkerGroupAttempt($this, $requestId, $acceptKey, $operation, $agent, $source, $admission, $slot);
+    }
+
+    /**
+     * @param SignalDTO $signal Original browser subscription bound to this IPC
+     * @param AgentDaemonInterface $agent Exact owner selected for the handoff
+     * @throws PeerTransportException When the addressed revocation is incomplete
+     */
+    public function rememberBrowserGroupAdmission(SignalDTO $signal, AgentDaemonInterface $agent): void
+    {
+        $data = $signal->data;
+        $id = $signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] ?? null;
+        $generation = $signal->meta[SignalDTO::GROUP_MEMBERSHIP_GENERATION] ?? null;
+        if (!$data instanceof WebSocketGroupSubscribeSignalDTO || !is_string($id) || !is_int($generation)) {
+            return;
+        }
+        $revocation = new ConnectionsGroupRequest(
+            $data->acceptKey,
+            new ConnectionsGroupOperation(
+                ConnectionsOrderKind::RevokeGroupJoin, $generation, $data->group ?? $signal->signalName->getName(), groupJoinAttemptId: $id,
+            ),
+            generationWitnessed: $this->workerServer->groupAttempts?->confirmedGroupGeneration($data->acceptKey) === $generation,
+        );
+        $source = $signal->signalSource instanceof PeerGroupRequestSource ? $signal->signalSource : null;
+        if (!$this->canReturnGroupResult()) {
+            $this->workerServer->groupAttempts?->revokeWorkerBrowserJoin($revocation, $source?->session);
+            return;
+        }
+        if (isset($this->browserGroupAdmissions[$id])) {
+            return;
+        }
+        $this->browserGroupAdmissions[$id] = [$revocation, $agent, $source];
+        $slot = ++$this->lastGroupAttemptSlot;
+        $this->browserGroupSlots[$id] = $slot;
+        $this->retainGroupAttemptSlot($slot, $revocation);
+        $this->workerServer->groupAttempts?->noteLocalGroupJoinHandoff($signal, $this);
+    }
+
+    /** @param SignalDTO $signal Browser admission queued for delivery on this link */
+    public function mayWriteBrowserGroupAdmission(SignalDTO $signal): bool
+    {
+        $id = $signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] ?? null;
+        return !is_string($id) || isset($this->browserGroupAdmissions[$id]);
+    }
+
+    /**
+     * @param DaemonGroupAdmissionCanceledDTO $fact Pending admission withdrawn by its socket master
+     * @param ?ConnectionsApplied $source Authenticated coordinates for a remote cancellation
+     * @return ConnectionOrderResult Whether this IPC still held the admission
+     */
+    public function cancelBrowserGroupAdmission(
+        DaemonGroupAdmissionCanceledDTO $fact, ?ConnectionsApplied $source,
+    ): ConnectionOrderResult {
+        [$request, , $from] = $this->browserGroupAdmissions[$fact->groupJoinAttemptId] ?? [null, null, null];
+        if ($request?->acceptKey !== $fact->acceptKey || $request->operation->membershipGeneration !== $fact->membershipGeneration
+            || $from?->session->nodeId !== $source?->originNodeId || $from?->session->remoteStart !== $source?->originStart) {
+            return ConnectionOrderResult::Stale;
+        }
+        $this->forgetBrowserGroupAdmission($fact->groupJoinAttemptId);
+        $this->sendBrowserGroupAdmissionCanceled($fact);
+        return ConnectionOrderResult::Applied;
+    }
+
+    /**
+     * @param ?string $acceptKey Connection covered by the fact, or null for a whole owner or link
+     * @param ?int $throughGeneration Largest retired generation, or null for every generation in scope
+     * @param ?AgentDaemonInterface $agent Exact stopped execution, when only its attempts are affected
+     * @param bool $closed Whether the worker needs a physical closure fact independently of RT
+     * @param ?string $socketNode Original source of a remote closure fact
+     * @throws InvalidFormatException Never: the original browser join supplies the cancellation fields
+     */
+    public function forgetBrowserGroupAdmissions(
+        ?string $acceptKey = null, ?int $throughGeneration = null, ?AgentDaemonInterface $agent = null, bool $closed = false,
+        ?string $socketNode = null,
+    ): void {
+        foreach ($this->browserGroupAdmissions as $id => [$request, $owner, $source]) {
+            if (($acceptKey !== null && $request->acceptKey !== $acceptKey) || ($agent !== null && $owner !== $agent)
+                || ($throughGeneration !== null && $request->operation->membershipGeneration > $throughGeneration)
+                || ($closed && $source?->session->nodeId !== $socketNode)) {
+                continue;
+            }
+            $this->forgetBrowserGroupAdmission((string)$id);
+            if ($closed) {
+                $this->sendBrowserGroupAdmissionCanceled(
+                    new DaemonGroupAdmissionCanceledDTO($request->acceptKey, $request->operation->membershipGeneration, $id),
+                );
+            } else {
+                $this->workerServer->groupAttempts?->revokeWorkerBrowserJoin($request, $source?->session);
+            }
+        }
+    }
+
+    /**
+     * @param string $acceptKey Connection covered by an ordinary RT announcement
+     * @param int $generation Confirmed generation from that announcement
+     * @param int $snapshot Last direct snapshot taken by the master
+     * @throws InvalidFormatException Never: an ordinary generation announcement creates no cancellation DTO
+     */
+    public function reconcileBrowserGroupAdmissions(string $acceptKey, int $generation, int $snapshot): void
+    {
+        foreach ($this->browserGroupAdmissions as [$request]) {
+            if ($request->acceptKey === $acceptKey) {
+                if ($request->operation->membershipGeneration < $generation) {
+                    $this->reconcileBrowserGroupAdmission($request, absent: false);
+                } else {
+                    $request->witnessGeneration($generation, $snapshot);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param ConnectionsGroupRequest $request Exact original pre-number admission visited at this IPC
+     * @param bool $absent Whether the confirmed cut omitted the connection
+     * @return ?DaemonGroupAdmissionCanceledDTO Cancellation to write at the cut when one is owed
+     * @throws InvalidFormatException Never: the original browser join supplies the cancellation fields
+     */
+    public function reconcileBrowserGroupAdmission(ConnectionsGroupRequest $request, bool $absent): ?DaemonGroupAdmissionCanceledDTO
+    {
+        $id = $request->operation->groupJoinAttemptId;
+        if ($id === null || ($this->browserGroupAdmissions[$id][0] ?? null) !== $request) {
+            return null;
+        }
+        $source = $this->browserGroupAdmissions[$id][2];
+        $this->forgetBrowserGroupAdmission($id);
+        $this->workerServer->groupAttempts?->revokeWorkerBrowserJoin($request, $source?->session);
+        return $absent ? new DaemonGroupAdmissionCanceledDTO($request->acceptKey, $request->operation->membershipGeneration, $id) : null;
+    }
+
+    /** @param DaemonGroupAdmissionCanceledDTO $fact Released authority on this IPC */
+    public function sendBrowserGroupAdmissionCanceled(DaemonGroupAdmissionCanceledDTO $fact): void
+    {
+        if ($this->canReturnGroupResult()) {
+            $this->writeInAgentTurn(null, fn () => $this->queueInTurnWrite($fact->toJson(), $this->canReturnGroupResult(...)), budgeted: true);
+        }
+    }
+
+    /**
+     * @param ?int $tail Last position admitted before a captured RT cut
+     * @return iterable<int> Original live slots, in IPC admission order
+     */
+    public function groupAttemptCandidates(?int $tail = null): iterable
+    {
+        return $this->groupAttemptIndex?->candidates($tail) ?? [];
+    }
+
+    /**
+     * @param int $slot Original admission position
+     * @return ConnectionsGroupRequest|WorkerGroupAttempt|null Original live admission or subsequent numbered request
+     */
+    public function groupAttemptAt(int $slot): ConnectionsGroupRequest|WorkerGroupAttempt|null
+    {
+        return $this->groupAttemptSlots[$slot] ?? null;
+    }
+
+    /**
+     * @param WorkerGroupAttempt $attempt Issued request on this IPC
+     * @param ?int $admissionSlot Original pre-number position, when this was a browser handoff
+     */
+    public function trackGroupAttempt(WorkerGroupAttempt $attempt, ?int $admissionSlot): void
+    {
+        $slot = $admissionSlot ?? ++$this->lastGroupAttemptSlot;
+        $attempt->slot = $slot;
+        $this->retainGroupAttemptSlot($slot, $attempt);
+    }
+
+    /** @param WorkerGroupAttempt $attempt Exact issued request leaving this IPC's ordering index */
+    public function untrackGroupAttempt(WorkerGroupAttempt $attempt): void
+    {
+        if (($this->groupAttemptSlots[$attempt->slot] ?? null) === $attempt) {
+            $this->releaseGroupAttemptSlot($attempt->slot);
+        }
+    }
+
+    /**
+     * @param string $id Exact browser handoff id
+     * @return ?int Original admission position, when it still waited
+     */
+    private function forgetBrowserGroupAdmission(string $id): ?int
+    {
+        $slot = $this->browserGroupSlots[$id] ?? null;
+        if ($slot !== null) {
+            unset($this->browserGroupSlots[$id]);
+            $this->releaseGroupAttemptSlot($slot);
+        }
+        unset($this->browserGroupAdmissions[$id]);
+        return $slot;
+    }
+
+    /**
+     * @param int $slot Original IPC admission position
+     * @param ConnectionsGroupRequest|WorkerGroupAttempt $entry Unnumbered or numbered group debt
+     */
+    private function retainGroupAttemptSlot(int $slot, ConnectionsGroupRequest|WorkerGroupAttempt $entry): void
+    {
+        if ($this->groupAttemptSlots === []) {
+            $this->workerServer->noteGroupAttemptDebt($this, true);
+        }
+        $this->groupAttemptSlots[$slot] = $entry;
+        ($this->groupAttemptIndex ??= new SignalHoldIndex())->add($slot);
+    }
+
+    /** @param int $slot Original IPC position whose debt ended */
+    private function releaseGroupAttemptSlot(int $slot): void
+    {
+        unset($this->groupAttemptSlots[$slot]);
+        $this->groupAttemptIndex?->remove($slot);
+        if ($this->groupAttemptSlots === []) {
+            $this->workerServer->noteGroupAttemptDebt($this, false);
+        }
+    }
+
+    /** @return bool Whether this exact registered IPC still has its return path */
+    public function canReturnGroupResult(): bool
+    {
+        return $this->isRegistered && !$this->shouldClose && !$this->linkClosed;
+    }
+
+    /**
+     * @param GroupOperationResultDTO $result Terminal outcome for this IPC
+     * @param ?Closure(): bool $current Authority of the original connection at the result's write turn
+     * @param ?Closure(): void $retire Ends the master wait once the line starts or its authority is withdrawn
+     */
+    public function sendGroupOperationResult(GroupOperationResultDTO $result, ?Closure $current = null, ?Closure $retire = null): void
+    {
+        if (!$this->canReturnGroupResult()) {
+            $retire?->__invoke();
+            return;
+        }
+        $this->writeInAgentTurn(null, static fn (self $client) => $client->queueInTurnWrite(
+            $result->toJson(), $current, onStarted: $retire, onRevoked: $retire,
+        ), budgeted: true, unwritten: $retire);
+    }
+
+    /**
+     * @param WorkerGroupLeaveAllDTO $dto Exact cutoff received behind the worker's preceding RT writes
+     * @throws HilosException When an addressed leave cannot be formed or published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     private function handleGroupLeaveAllMessage(WorkerGroupLeaveAllDTO $dto): void
     {
         foreach ($dto->data->acceptKeys as $acceptKey) {
-            Hilos::$sr?->unsubscribeFromAllGroups($acceptKey, $dto->data->throughMembershipGeneration);
+            $this->workerServer->groupAttempts?->requestSocketGroupLeave($acceptKey, $dto->data->throughMembershipGeneration);
         }
-
-        $this->agentManager->handleWorkerGroupLeaveAll($dto, $this->getWorkerIndex());
     }
 
     /**
@@ -3266,11 +3604,15 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param ?string $agentId Address whose subsequent named frames must follow this one
      * @param Closure(self): void $write Append the line to this exact link at its RT turn
      * @param ?Closure(bool): void $finishActionTurn Finishes the action's position with whether it was unwritten
+     * @param bool $budgeted Whether this position spends one outgoing RT step
+     * @param ?Closure(): void $unwritten Releases a result if the outgoing stream retires
      */
-    private function writeInAgentTurn(?string $agentId, Closure $write, ?Closure $finishActionTurn = null): void
-    {
+    private function writeInAgentTurn(
+        ?string $agentId, Closure $write, ?Closure $finishActionTurn = null, bool $budgeted = false, ?Closure $unwritten = null,
+    ): void {
         if ($this->shouldClose || $this->linkClosed) {
             $finishActionTurn?->__invoke(true);
+            $unwritten?->__invoke();
             return;
         }
         if ($this->rtSyncStream === null) {
@@ -3302,7 +3644,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 }
                 $write($client);
             }
-        });
+        }, budgeted: $budgeted, unwritten: $unwritten);
+        if ($budgeted) {
+            $this->workerServer->groupAttempts?->wakeRtSyncStream($this->rtSyncStream);
+        }
     }
 
     /**
@@ -3586,8 +3931,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $agentId = $agentType . ($agentIndex !== null ? ":{$agentIndex}" : '');
         $this->agentDeliveries?->refuseRecovery($agentId);
         $stopId = $this->stopsAwaitingReport[$agentId] ??= ++$this->stopSequence;
+        $execution = $this->agentManager->getAgent($agentId);
+        if ($execution?->hasWorkerClient() === true && $execution->getWorkerClient() === $this) {
+            $this->groupOwnersAwaitingStop[$stopId] ??= $execution;
+        }
         if ($keepPageMirrors) {
-            $execution = $this->agentManager->getAgent($agentId);
             $generation = $this->agentManager->isAgentStarted($agentId)
                 && $execution?->hasWorkerClient() === true && $execution->getWorkerClient() === $this
                 && !$this->linkClosed && !$this->shouldClose()
@@ -3871,6 +4219,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->rosterClosed = true;
         $this->linkClosed = true;
+        if ($this->groupAttemptSlots !== []) {
+            $this->workerServer->noteGroupAttemptDebt($this, false);
+        }
+        $this->workerServer->groupAttempts?->forgetWorkerGroupAttempts($this);
+        $this->forgetBrowserGroupAdmissions();
+        $this->groupOwnersAwaitingStop = [];
         $this->rtSyncStream?->retireWorkerOutgoing(
             $this->nativeWindowIpc ? $this->workerServer->circleWork()->deferRelease : null,
         );

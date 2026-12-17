@@ -5,14 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Auth\SecondFactor;
 
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
-use Hilos\Core\Router\SignalName;
+use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Router\SignalSourceInterface;
-use Hilos\Core\Router\SignalType;
-use Hilos\Hilos;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 
 /**
  * SecondFactorGroup - the per-person WebSocket group the profile's second-factor section listens on (HIL-494).
@@ -45,9 +40,7 @@ final class SecondFactorGroup
     /**
      * Puts one connection on the person's group.
      *
-     * The same two writes a group's own join makes: the membership in this worker's mirror, and
-     * the word to the master, which keeps the fan-out list every process sends through. Asked by
-     * every profile page carrying the section, once its subscription is answered.
+     * The profile page asks the socket master to record the membership after its answer.
      *
      * @param string $acceptKey WebSocket accept key of the subscribing connection
      * @param int $userId Person the connection is signed in as
@@ -56,17 +49,6 @@ final class SecondFactorGroup
      */
     public static function join(string $acceptKey, int $userId, SignalSourceInterface $source): void
     {
-        $group = self::forUser($userId);
-        Hilos::$sr?->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO(
-            acceptKey: $acceptKey,
-            group: $group,
-            params: [],
-        ));
-        Hilos::$sr?->queueSignal(
-            signalSource: $source,
-            signalType: new SignalType(SignalTypeConstants::GROUP_JOIN),
-            signalName: new SignalName(SignalTypeConstants::GROUP_JOIN),
-            signalData: new GroupJoinSignalData($group, $acceptKey, []),
-        );
+        GroupMembership::join($acceptKey, self::forUser($userId), $source);
     }
 }

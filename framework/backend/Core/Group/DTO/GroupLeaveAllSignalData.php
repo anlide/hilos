@@ -14,15 +14,12 @@ use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
  * GroupLeaveAllSignalData - connections whose person changed, on their way out of every group (HIL-1284).
  *
  * Queued by {@see GroupMembership::leaveAll()} and drained by the worker into a
- * {@see WorkerGroupLeaveAllDTO}; the master queues it again, naming the sender, to fan the
- * same frame out to the other workers of its node. It names connections and no group: the
- * rule ends every membership the connection held, and the group a membership was written
- * under is not the sender's to know - another worker, or another node, may have admitted it.
+ * {@see WorkerGroupLeaveAllDTO}. Each exact socket master removes memberships through the
+ * stated generation.
  */
 final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterface
 {
     public const string acceptKeys = 'acceptKeys';
-    public const string exceptWorkerIndex = 'exceptWorkerIndex';
     public const string throughMembershipGeneration = 'throughMembershipGeneration';
 
     /**
@@ -30,14 +27,10 @@ final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterfa
      *
      * @param list<string> $acceptKeys Connections leaving every group; never empty
      * @param int $throughMembershipGeneration Largest membership generation to remove
-     * @param ?int $exceptWorkerIndex Worker the master does not forward the frame to - the one that
-     *     sent it, which has already cleared its mirror and may have joined again since; null from
-     *     the sending worker and on the frame the master hands its workers
      */
     public function __construct(
         public readonly array $acceptKeys,
         public readonly int $throughMembershipGeneration,
-        public readonly ?int $exceptWorkerIndex = null,
     ) {
     }
 
@@ -50,7 +43,6 @@ final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterfa
     {
         return [
             self::acceptKeys => $this->acceptKeys,
-            self::exceptWorkerIndex => $this->exceptWorkerIndex,
             self::throughMembershipGeneration => $this->throughMembershipGeneration,
         ];
     }
@@ -64,7 +56,7 @@ final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterfa
      * @param array<string, mixed> $data Source data
      * @return static Restored DTO instance
      * @throws InvalidFormatException When the key list is missing, empty, or holds anything but
-     *     accept keys, or the worker index is not an integer
+     *     accept keys, or the cutoff is invalid
      */
     public static function fromArray(array $data): static
     {
@@ -85,7 +77,6 @@ final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterfa
 
         return new static(
             acceptKeys: $acceptKeys,
-            exceptWorkerIndex: self::optionalInt($data, self::exceptWorkerIndex),
             throughMembershipGeneration: $generation,
         );
     }

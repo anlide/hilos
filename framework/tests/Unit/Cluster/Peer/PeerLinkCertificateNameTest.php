@@ -210,6 +210,7 @@ final class PeerLinkCertificateNameTest extends TestCase
     #[TestWith([true, 49], 'v49 complete handshake')]
     #[TestWith([true, 50], 'v50 complete handshake')]
     #[TestWith([true, 53, true], 'v53 two-frame resume')]
+    #[TestWith([true, 54, true], 'v54 complete handshake')]
     public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version, bool $withLimits = false): void
     {
         foreach ([false, true] as $dialer) {

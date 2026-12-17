@@ -24,6 +24,8 @@ use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
@@ -32,26 +34,37 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Hilos;
+use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Server\WorkerServer;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementViewTestExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementViewTestMesh;
 use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestClient;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestServer;
+use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
+use Socket;
 use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 require_once __DIR__ . '/DaemonManagerHeldAgentSignalTest.php';
 require_once __DIR__ . '/Cluster/Placement/ClusterPlacementViewTest.php';
+require_once __DIR__ . '/HilosConnectionBindUserGroupsTest.php';
+require_once __DIR__ . '/Socket/WebSocket/DaemonManagerDeliveryTest.php';
+require_once __DIR__ . '/Socket/WebSocket/WebSocketClientDeliveryTest.php';
 
 /** Actual owner facts and due-now native deadlines, with no worker processes or production-clock waits. */
 final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 {
     use MembershipLeadershipFixture;
+
+    private const string CONNECTION_OWNER = 'parked-release-connection-owner';
 
     private HeldAgentSignalTestManager $manager;
     private EventLoop $loop;
@@ -59,6 +72,9 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     private PlacementViewTestMesh $mesh;
     private ?ClusterContext $previousCluster;
     private ?SignalRouter $previousRouter;
+    private ?RtContext $previousRt;
+    private ?DeliveryTestClient $browser = null;
+    private ?Socket $browserEnd = null;
     /** @var class-string<Hilos> Facade restored after the scenario */
     private string $previousApp;
 
@@ -66,6 +82,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     {
         $this->previousCluster = Hilos::$cluster;
         $this->previousRouter = Hilos::$sr;
+        $this->previousRt = Hilos::$rt;
         $this->previousApp = Hilos::appClass();
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, ParkedReleaseTestHilos::class);
         Hilos::$cluster = new ClusterContext();
@@ -83,6 +100,12 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     protected function tearDown(): void
     {
         new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->manager);
+        $this->browser?->close();
+        if ($this->browserEnd !== null) {
+            socket_close($this->browserEnd);
+        }
+        RtTruthSourceRegistry::unregisterAgent(self::CONNECTION_OWNER);
+        Hilos::$rt = $this->previousRt;
         Hilos::$sr = $this->previousRouter;
         Hilos::$cluster = $this->previousCluster;
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
@@ -308,7 +331,29 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         $this->observeMaster('leader', 0);
         $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
         $group = HeldAgentSignalTestRouter::COLD_PUSH;
-        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO('tab', $group), membershipGeneration: 0);
+        $server = new DeliveryTestServer();
+        $this->manager->registerServer($server);
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets));
+        [$socket, $this->browserEnd] = $sockets;
+        socket_set_nonblock($socket);
+        $this->browser = new DeliveryTestClient($socket);
+        $this->browser->acceptKey = 'tab';
+        $server->attach($this->browser);
+        Hilos::$rt = new BindUserGroupsRtContext();
+        Hilos::$rt->configure();
+        RtTruthSourceRegistry::register(BindUserGroupsRtContext::connections, TruthSourceKeys::all(), self::CONNECTION_OWNER);
+        $previousAgent = ExecutionContext::currentAgentId();
+        try {
+            ExecutionContext::setCurrentAgentId(self::CONNECTION_OWNER);
+            Hilos::$rt->connectionsRegistry()->actions->register('tab', null);
+        } finally {
+            ExecutionContext::setCurrentAgentId($previousAgent);
+        }
+        $target = $server->clientTarget('tab');
+        self::assertNotNull($target);
+        $generation = $this->manager->currentLocalGroupGeneration($target);
+        self::assertNotNull($generation);
+        $this->manager->applyLocalGroupJoin($target, new GroupJoinSignalData($group, 'tab', membershipGeneration: $generation));
         Hilos::$sr->queueSignal(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION),
             new SignalName($group), new WebSocketGroupUpdateSubscriptionSignalDTO('tab', $group, ['seat' => 'new']));
         $this->settle();
@@ -343,7 +388,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
             }
         }
         self::assertTrue($authority->isCurrent());
-        Hilos::$sr->unsubscribeFromAllGroups('tab');
+        Hilos::$sr->unsubscribeFromGroup($group, new WebSocketGroupUnsubscribeSignalDTO('tab', $group));
         self::assertFalse($authority->isCurrent());
         if ($withCommand) {
             self::assertNull($timer->getDeadline());

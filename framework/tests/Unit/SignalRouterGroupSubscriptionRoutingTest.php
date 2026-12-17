@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -12,7 +13,8 @@ use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Group\Config\GroupAddressSource;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Core\Group\GroupOperationDispatch;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\Core\Group\DTO\GroupResponseSignalData;
 use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
 use Hilos\Core\Group\GroupErrorCode;
@@ -185,7 +187,8 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
 
         new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent())->dispatchSubscribe(
             new WebSocketGroupSubscribeSignalDTO('accept-key', SignalRouterTopologyTestGroup::GROUP),
-            SignalRouterTopologyTestGroup::GROUP,
+            SignalRouterTopologyTestGroup::GROUP, 0, static fn (): bool => true, static function (): void {
+            },
         );
 
         $queued = Hilos::$sr->getNextQueuedSignal();
@@ -197,6 +200,7 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
         $payload = $error->data;
         self::assertInstanceOf(GroupSubscriptionErrorSignalData::class, $payload);
         self::assertSame(GroupErrorCode::FORBIDDEN, $payload->errorCode);
+        self::assertNull(Hilos::$sr->takeNextQueuedSignal(), 'Refusal queues neither a join nor an initial group response');
 
         WireContract::read('frame/subscription_group_error.json')->prove([
             'forbidden' => static fn(WireContractCase $case) => $case->assertSent(WireContractServer::frame($queued)),
@@ -233,39 +237,40 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
     public function testASecondJoinOfAHeldGroupIsAnsweredAgainAndLeavesOneMembership(): void
     {
         $this->withRegisteredConnection(null, static function (int $initialMembershipGeneration): void {
-            $dispatcher = new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent());
-            $join = new WebSocketGroupSubscribeSignalDTO('accept-key', SignalRouterSnapshotTestGroup::GROUP);
-
-            $dispatcher->dispatchSubscribe($join, SignalRouterSnapshotTestGroup::GROUP);
-            $dispatcher->dispatchSubscribe($join, SignalRouterSnapshotTestGroup::GROUP);
-
-            $answers = [];
-            $joinGenerations = [];
-            while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
-                $name = $queued->signalName->getName();
-                self::assertNotSame(SignalConstants::SUBSCRIPTION_GROUP_ERROR, $name);
-                if ($name === SignalTypeConstants::GROUP_RESPONSE) {
-                    self::assertInstanceOf(WebSocketSignalData::class, $queued->data);
-                    $response = $queued->data->data;
-                    self::assertInstanceOf(GroupResponseSignalData::class, $response);
-                    self::assertNotNull($response->payload);
-                    $answers[] = $queued->data->targetAcceptKey;
+            $socket = new GroupSocketFixture();
+            $socket->open('accept-key');
+            try {
+                $dispatcher = new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent());
+                $join = new WebSocketGroupSubscribeSignalDTO('accept-key', SignalRouterSnapshotTestGroup::GROUP);
+                $answers = [];
+                $joinGenerations = [];
+                $operationIds = [];
+                for ($entry = 0; $entry < 2; ++$entry) {
+                    $dispatcher->dispatchSubscribe(
+                        $join, SignalRouterSnapshotTestGroup::GROUP, $initialMembershipGeneration,
+                        static fn (): bool => true, static function (): void {
+                        },
+                    );
+                    [$request, $answer] = $socket->drain();
+                    self::assertInstanceOf(GroupOperationDispatch::class, $request);
+                    $joinGenerations[] = $request->operation->membershipGeneration;
+                    self::assertSame(SignalTypeConstants::GROUP_RESPONSE, $answer->signalName->getName());
+                    self::assertInstanceOf(WebSocketSignalData::class, $answer->data);
+                    self::assertInstanceOf(GroupResponseSignalData::class, $answer->data->data);
+                    self::assertNotNull($answer->data->data->payload);
+                    $answers[] = $answer->data->targetAcceptKey;
+                    $operationIds[] = $answer->meta[SignalDTO::GROUP_OPERATION_ID];
                 }
-                if ($name === SignalTypeConstants::GROUP_JOIN) {
-                    self::assertInstanceOf(GroupJoinSignalData::class, $queued->data);
-                    $joinGenerations[] = $queued->data->membershipGeneration;
-                }
+                self::assertSame(['accept-key', 'accept-key'], $answers);
+                self::assertSame([$initialMembershipGeneration, $initialMembershipGeneration], $joinGenerations);
+                self::assertNotSame($operationIds[0], $operationIds[1]);
+                self::assertSame(
+                    SignalRouterSnapshotTestGroup::GROUP, $socket->router->groupSubscriptionName('accept-key', SignalRouterSnapshotTestGroup::GROUP),
+                );
+                self::assertNull(Hilos::$sr->groupSubscriptionName('accept-key', SignalRouterSnapshotTestGroup::GROUP));
+            } finally {
+                $socket->close();
             }
-
-            self::assertSame(['accept-key', 'accept-key'], $answers);
-            self::assertSame(
-                [$initialMembershipGeneration, $initialMembershipGeneration],
-                $joinGenerations,
-            );
-            self::assertSame(
-                SignalRouterSnapshotTestGroup::GROUP,
-                Hilos::$sr->groupSubscriptionName('accept-key', SignalRouterSnapshotTestGroup::GROUP),
-            );
         });
     }
 
@@ -317,17 +322,32 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
      */
     private function groupResponseFor(string $requestedGroup): SignalDTO
     {
-        new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent())->dispatchSubscribe(
-            new WebSocketGroupSubscribeSignalDTO('accept-key', $requestedGroup),
-            $requestedGroup,
-        );
+        $socket = new GroupSocketFixture();
+        $socket->open('accept-key');
+        try {
+            new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent())->dispatchSubscribe(
+                new WebSocketGroupSubscribeSignalDTO('accept-key', $requestedGroup), $requestedGroup, 0,
+                static fn (): bool => true, static function (): void {
+                },
+            );
+            $join = Hilos::$sr->takeNextQueuedSignal();
+            self::assertInstanceOf(GroupOperationDispatch::class, $join);
+            self::assertNull(Hilos::$sr->takeNextQueuedSignal(), 'A pending join cannot queue its initial response');
+            self::assertNull($socket->router->groupSubscriptionName('accept-key', $requestedGroup));
 
-        $join = Hilos::$sr->getNextQueuedSignal();
-        self::assertInstanceOf(SignalDTO::class, $join);
-        self::assertSame(SignalTypeConstants::GROUP_JOIN, $join->signalName->getName());
+            $receipt = $socket->apply($join);
+            self::assertSame(ConnectionOrderResult::Applied, $receipt->groupResult);
+            self::assertNotNull($receipt->groupOperationId);
+            self::assertNull(Hilos::$sr->takeNextQueuedSignal(), 'The originating worker has yet to consume the receipt');
 
-        $response = Hilos::$sr->getNextQueuedSignal();
-        self::assertInstanceOf(SignalDTO::class, $response);
+            self::assertNotNull($join->complete);
+            ($join->complete)($receipt->groupResult, $receipt->groupOperationId);
+            $response = Hilos::$sr->takeNextQueuedSignal();
+            self::assertInstanceOf(SignalDTO::class, $response);
+            self::assertSame($receipt->groupOperationId, $response->meta[SignalDTO::GROUP_OPERATION_ID]);
+        } finally {
+            $socket->close();
+        }
         self::assertSame(SignalTypeConstants::GROUP_RESPONSE, $response->signalName->getName());
         self::assertInstanceOf(WebSocketSignalData::class, $response->data);
         self::assertSame('accept-key', $response->data->targetAcceptKey);

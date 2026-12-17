@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Generator;
 use Hilos\Cluster\Peer\Topic\FreezePeerTurn;
 use Hilos\Cluster\Exception\PeerTransportException;
@@ -1360,6 +1361,17 @@ final class PeerNodeSession
     public function heldHostedAgentGroups(): array
     {
         return $this->incomingHold?->heldHostedAgentGroups() ?? [];
+    }
+
+    /**
+     * @param string $acceptKey Original socket named by this publisher
+     * @param int $generation Original membership generation
+     * @param string $attemptId Admission id assigned by this publisher
+     * @return ConnectionOrderResult Whether a subscribe admitted by this session took the cancellation
+     */
+    public function cancelHeldGroupAdmission(string $acceptKey, int $generation, string $attemptId): ConnectionOrderResult
+    {
+        return $this->incomingHold?->cancelGroupAdmission($acceptKey, $generation, $attemptId) ?? ConnectionOrderResult::Stale;
     }
 
     /** @return PeerAfterHold Receive hold for this generation, seeded from any RT work it already read */

@@ -6,9 +6,12 @@ namespace Hilos\Core\Daemon;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\PageMirrorProof;
 use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Constants\HttpConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Agent\AgentRegistry;
@@ -16,9 +19,19 @@ use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\ReadyWork;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\Destination\AgentDestination;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\Router\PageSubscription;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Client\WorkerClient;
@@ -411,6 +424,88 @@ trait PolicyPageRecoveryTrait
                 $pending->mirrorProof = $manager->pageMirrorDeliveryProof($pending, null);
             }
         };
+    }
+
+    /**
+     * Use the original deadline outcome before consulting current identity or placement.
+     *
+     * @param SignalDispatch $dispatch Original delivery lifetime
+     * @param SignalDTO $signal Browser delivery under preparation
+     * @param bool $wasParked Whether identity admission already completed
+     * @param ?PeerServer $peerServer Peer transport when clustered
+     * @return ?SignalDispatchPhase Terminal when held or refused, null to continue preparation
+     * @throws EnvException When placement reads invalid cluster configuration
+     * @throws EventLoopException When the original identity deadline cannot be armed
+     * @throws InvalidArgumentException When naming the refusal or its completion fails
+     */
+    private function prepareRemotePolicyPageOpening(
+        SignalDispatch $dispatch, SignalDTO $signal, bool $wasParked, ?PeerServer $peerServer,
+    ): ?SignalDispatchPhase {
+        $policyOpening = $dispatch->identityDeadlineRefusal ?? ($peerServer === null ? null : $this->pendingRemotePolicyPageOpening($signal));
+        if ($policyOpening !== null) {
+            if ($wasParked) {
+                $this->queueLocalPageOpeningRefusal(
+                    $policyOpening, HttpConstants::HTTP_SERVICE_UNAVAILABLE, self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE,
+                );
+            } else {
+                $this->signalDispatcher()->parkIdentitySignal(
+                    $signal, $policyOpening->acceptKey, $policyOpening->page, identityDeadlineRefusal: $policyOpening,
+                );
+            }
+            return SignalDispatchPhase::Terminal;
+        }
+        return null;
+    }
+
+    /**
+     * A remote policy worker's completion uses the socket master's original return admission.
+     * Capture it only after the connection row can identify the opening.
+     *
+     * @param SignalDTO $signal Original browser subscription
+     * @return ?PageDeliveryRefusal Exact opening waiting for the local identity verdict
+     * @throws EnvException When placement reads invalid cluster configuration
+     */
+    private function pendingRemotePolicyPageOpening(SignalDTO $signal): ?PageDeliveryRefusal
+    {
+        $data = $signal->data;
+        if ($signal->signalType->getType() !== SignalTypeConstants::PAGE_SUBSCRIBE
+            || $signal->signalSource->getSource() !== SignalSource::WEBSOCKET
+            || !$data instanceof WebSocketPageSubscribeSignalDTO || $data->deliveryId === null
+            || Hilos::$browser?->connectionIdentity($data->acceptKey)->pending !== true) {
+            return null;
+        }
+        $page = $data->page ?? $signal->signalName->getName();
+        $router = Hilos::$sr;
+        if ($router->pageAgentIndexRoute($page) !== null) {
+            return null;
+        }
+        $agentType = $router->getPageSubscriptionAgentType($page);
+        if ($agentType === null || !self::usesPolicyPageMirror(new AgentId($agentType))
+            || !$router->placeAgentDestination(new AgentDestination($agentType)) instanceof RemoteAgentDestination) {
+            return null;
+        }
+
+        return PageDeliveryRefusal::forSignal($signal);
+    }
+
+    /**
+     * @param PageDeliveryRefusal $request Exact opening held on this master
+     * @param int $httpCode HTTP status of the refusal
+     * @param string $errorCode Public reason for refusing the opening
+     * @throws InvalidArgumentException When naming the refusal or its completion fails
+     */
+    private function queueLocalPageOpeningRefusal(PageDeliveryRefusal $request, int $httpCode, string $errorCode): void
+    {
+        Hilos::$sr->queueSignalEnvelope(new SignalDTO(
+            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
+            new WebSocketSignalData(
+                PageSubscriptionErrorSignalData::forStatus($request->page, $httpCode, $errorCode),
+                targetAcceptKey: $request->acceptKey,
+            ),
+            [WebSocketPageSubscribeSignalDTO::PAGE => $request->page, WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $request->deliveryId],
+        ));
+        $this->completeRefusedDelivery($request->acceptKey, $request->page, $request->deliveryId);
     }
 
     private static function usesPolicyPageMirror(AgentId $address): bool

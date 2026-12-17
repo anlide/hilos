@@ -46,6 +46,7 @@ use Hilos\Notification\NotificationChannelPreferenceProjector;
 use Hilos\Pages\AbstractHilosProfileNotificationsPage;
 use Hilos\Pages\AbstractHilosProfileSecurityPage;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 
@@ -57,6 +58,8 @@ final class ProfileSessionsListTest extends IntegrationTestCase
     private const string TEST_AGENT_ID = 'profile-sessions-test-agent';
     private const string ACCEPT_KEY = 'ak-profile-sessions';
     private const string OTHER_ACCEPT_KEY = 'ak-profile-sessions-other';
+
+    private ?GroupSocketFixture $socket = null;
 
     protected function setUp(): void
     {
@@ -72,10 +75,19 @@ final class ProfileSessionsListTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
+        $heldGroupSocket = $this->socket !== null;
+        try {
+            $this->socket?->close();
+        } finally {
+            $this->socket = null;
+        }
         Hilos::$rt->connections->actions->clear();
         Hilos::$sr = null;
 
         parent::tearDown();
+        if ($heldGroupSocket) {
+            gc_collect_cycles();
+        }
     }
 
     public function testSnapshotCarriesOwnSessionsAndTabsWithoutTokens(): void
@@ -342,6 +354,8 @@ final class ProfileSessionsListTest extends IntegrationTestCase
     {
         [$userId] = $this->createUserWithTwoSessions();
         Hilos::$sr = new SignalRouter();
+        $this->socket = new GroupSocketFixture();
+        $this->socket->open(self::ACCEPT_KEY);
 
         ExecutionContext::run(
             new ExecutionFrame(acceptKey: self::ACCEPT_KEY),
@@ -358,9 +372,10 @@ final class ProfileSessionsListTest extends IntegrationTestCase
             SecondFactorStateProjector::stateFor($userId)->toArray(),
             $payload[PagePayload::data][AbstractHilosProfileSecurityPage::SECOND_FACTOR_SECTION],
         );
+        $this->socket->drain();
         self::assertSame(
             SecondFactorGroup::forUser($userId),
-            Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::forUser($userId)),
+            $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME),
         );
     }
 
@@ -368,6 +383,8 @@ final class ProfileSessionsListTest extends IntegrationTestCase
     {
         [$userId] = $this->createUserWithTwoSessions();
         Hilos::$sr = new SignalRouter();
+        $this->socket = new GroupSocketFixture();
+        $this->socket->open(self::ACCEPT_KEY);
 
         ExecutionContext::run(
             new ExecutionFrame(acceptKey: self::ACCEPT_KEY),
@@ -384,12 +401,13 @@ final class ProfileSessionsListTest extends IntegrationTestCase
         self::assertArrayNotHasKey(LegalAgreementsProjector::SECTION, $payload[PagePayload::data]);
         self::assertArrayNotHasKey(DataExportStateProjector::SECTION, $payload[PagePayload::data]);
         self::assertArrayNotHasKey(AbstractHilosProfileNotificationsPage::NOTIFICATION_SECTION, $payload[PagePayload::data]);
+        $this->socket->drain();
         self::assertSame(
             AccountDeletionGroup::forUser($userId),
-            Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, AccountDeletionGroup::forUser($userId)),
+            $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, AccountDeletionGroup::NAME),
         );
-        self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::forUser($userId)));
-        self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, DataExportGroup::forUser($userId)));
+        self::assertNull($this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME));
+        self::assertNull($this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, DataExportGroup::NAME));
     }
 
     /**

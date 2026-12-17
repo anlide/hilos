@@ -4,21 +4,20 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Group;
 
-use Hilos\Constants\SignalTypeConstants;
+use Closure;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Group\Config\GroupAddressSource;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupResponseSignalData;
 use Hilos\Core\Group\Exception\GroupSubscriptionException;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Router\SignalDataInterface;
-use Hilos\Core\Router\SignalName;
-use Hilos\Core\Router\SignalType;
-use Hilos\Core\Router\WebSocketSignalData;
-use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Throwable;
 
 /**
  * Base class for WebSocket group subscription ownership declarations.
@@ -86,19 +85,35 @@ abstract class AbstractGroup
      * @param string $group Full group name the framework resolved for this connection
      * @param string $acceptKey WebSocket accept key of the joining connection
      * @param array<string, string> $params Subscription params carried by the join frame
-     * @throws GroupSubscriptionException When this group refuses the connection
-     * @throws InvalidArgumentException When the response signal cannot be named
-     * @throws HilosException Whatever else this group's admission or content build raises
+     * @param int $generation Confirmed connection generation at admission
+     * @param Closure(): bool $current Whether the original worker and connection still own the attempt
+     * @param Closure(?ConnectionOrderResult, ?string, ?GroupResponseSignalData, ?Throwable): void $complete End of this join
+     * @param ?string $groupJoinAttemptId Original browser attempt on the socket master
+     * @throws InvalidArgumentException When the order signal cannot be named
+     * @throws PeerTransportException When the admitted group cannot be addressed
+     * @throws HilosException Whatever else this group's admission raises
      */
-    final public function onSubscribe(string $group, string $acceptKey, array $params): void
-    {
+    final public function onSubscribe(
+        string $group, string $acceptKey, array $params, int $generation, Closure $current, Closure $complete,
+        ?string $groupJoinAttemptId = null,
+    ): void {
         $this->fullGroupName = $group;
         $this->assertSubscribable($acceptKey, $params);
-        $this->join($group, $acceptKey, $params);
-        $this->sendToUser(
-            SignalTypeConstants::GROUP_RESPONSE,
-            $acceptKey,
-            new GroupResponseSignalData($group, $this->buildGroupPayload($params)),
+        GroupMembership::request(
+            $acceptKey, $this->agent->getAgentSignalSource(),
+            new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, $generation, $group, $params, groupJoinAttemptId: $groupJoinAttemptId),
+            function (?ConnectionOrderResult $result, ?string $groupOperationId) use ($group, $params, $complete): void {
+                $response = $failure = null;
+                if ($result === ConnectionOrderResult::Applied && $groupOperationId !== null) {
+                    try {
+                        $response = new GroupResponseSignalData($group, $this->buildGroupPayload($params));
+                    } catch (Throwable $failure) {
+                        // The dispatcher sends the group's normal refusal even if its content fails after admission.
+                    }
+                }
+                $complete($result, $groupOperationId, $response, $failure);
+            },
+            $current,
         );
     }
 
@@ -171,56 +186,5 @@ abstract class AbstractGroup
     protected function buildGroupPayload(array $params): ?SignalDataInterface
     {
         return null;
-    }
-
-    /**
-     * Records the membership this worker just admitted, here and on the master.
-     *
-     * Two writes, because there are two registries and each answers a different question: the
-     * worker-local mirror is what this worker's own fan-out reads, and the master's is what
-     * every fan-out from anywhere reads. The master is told rather than left to infer it from
-     * the client frame it forwarded - it knows neither who is behind the socket nor the full
-     * name that identity builds, and it is forbidden to read a session to find out.
-     *
-     * @param string $group Full group name the connection is being let into
-     * @param string $acceptKey WebSocket accept key of the joining connection
-     * @param array<string, string> $params Subscription params carried by the join frame
-     * @throws InvalidArgumentException When the join announcement cannot be named
-     */
-    private function join(string $group, string $acceptKey, array $params): void
-    {
-        Hilos::$sr?->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO(
-            acceptKey: $acceptKey,
-            group: $group,
-            params: $params,
-        ));
-
-        Hilos::$sr?->queueSignal(
-            signalSource: $this->agent->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::GROUP_JOIN),
-            signalName: new SignalName(SignalTypeConstants::GROUP_JOIN),
-            signalData: new GroupJoinSignalData($group, $acceptKey, $params),
-        );
-    }
-
-    /**
-     * Queues a signal to the joining connection by accept key.
-     *
-     * Uses the owning agent signal source for routing context without depending on the
-     * agent's concrete class, the way {@see AbstractPage::sendToUser()} does.
-     *
-     * @param string $signalName Signal name
-     * @param string $acceptKey Target connection acceptKey
-     * @param SignalDataInterface $data Signal payload
-     * @throws InvalidArgumentException When the signal name is empty
-     */
-    private function sendToUser(string $signalName, string $acceptKey, SignalDataInterface $data): void
-    {
-        Hilos::$sr?->queueSignal(
-            signalSource: $this->agent->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::WS_USER),
-            signalName: new SignalName($signalName),
-            signalData: new WebSocketSignalData(data: $data, targetAcceptKey: $acceptKey),
-        );
     }
 }

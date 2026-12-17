@@ -86,6 +86,7 @@ use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupRequest;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderObservation;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
@@ -188,6 +189,8 @@ use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Daemon\PeerGroupRequestSource;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Router\SignalDelivery;
@@ -358,6 +361,12 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private readonly WeakMap $deferredConnectionsOrders;
     private bool $connectionsLocalFactQueued = false;
+
+    /** @var array<string, SplQueue<ConnectionsGroupRequest>> Legacy keys awaiting a positive socket route */
+    private array $unroutedGroupRequests = [];
+
+    /** @var array<string, SplQueue<array{ConnectionsOrder, ConnectionsGroupRequest}>> Direct local orders in connection order */
+    private array $localGroupRequests = [];
 
     /** Null until the master has assembled its first local picture. */
     private ?PeerTopicPublisher $rtClaimsTopic = null;
@@ -2609,8 +2618,10 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         if (!$plan->resume) {
+            $this->retireGroupOrdersForNewPublisher($held);
             $removed = $this->connectionsOrders->beginPublisher($held);
-            $this->publishConnectionsChange(new ConnectionsChange([], [], removeApplied: $removed));
+            $cancellations = $this->connectionsOrders->settleReplacedAdmissionRecipients($held);
+            $this->publishConnectionsChange(new ConnectionsChange([], [], removeOrders: $cancellations, removeApplied: $removed));
             if (!$this->isCurrentPeerSession($held, $link)) {
                 return;
             }
@@ -5642,10 +5653,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?PeerRequestReply $reply Reply allocated at admission and owned by this generation
      * @param bool $signal Whether the request deadline follows the signal through local handoff
      * @param int $bytes Original ingress charge before releasing the ordered turn
+     * @param ?PeerGroupRequestSource $groupSource Authenticated browser admission from the original receive turn
      * @throws Throwable When a subsystem handler refuses or fails to apply a frame
      */
     public function dispatchSessionControl(
         PeerNodeSession $held, PeerDTO $frame, ?PeerRequestReply $reply, bool $signal, int $bytes = 0,
+        ?PeerGroupRequestSource $groupSource = null,
     ): void {
         if (!$this->isCurrentPeerSession($held)) {
             $reply?->discardBeforeHandler();
@@ -5663,7 +5676,7 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerRequestWorkingDTO => $this->requests->extendWorking(
                 $held, $frame->requestId, $frame->until, self::addRequestMilliseconds($frame->until, self::REQUEST_WORKER_STOP_ALLOWANCE_MS),
             ),
-            $frame instanceof PeerSignalDTO => $this->onSignalReceived($held, $frame, $reply, $bytes),
+            $frame instanceof PeerSignalDTO => $this->onSignalReceived($held, $frame, $reply, $bytes, $groupSource),
             $frame instanceof PeerSourceInterestAnsweredDTO => $this->onSourceInterestAnsweredReceived($held, $frame),
             $frame instanceof PeerRtReplicaOfferDTO => $this->onRtReplicaOfferReceived($held, $frame),
             $frame instanceof PeerCommandReplyDTO => $this->onCommandReplyReceived($held, $frame),
@@ -6175,6 +6188,29 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param PeerNodeSession $session Authenticated receive turn for the original signal
+     * @param PeerSignalDTO $frame Received application signal
+     * @return ?PeerGroupRequestSource Exact browser admission when this frame carries one
+     */
+    public function witnessPeerGroupRequest(PeerNodeSession $session, PeerSignalDTO $frame): ?PeerGroupRequestSource
+    {
+        $signal = $frame->signal;
+        $generation = $signal->meta[SignalDTO::GROUP_MEMBERSHIP_GENERATION] ?? null;
+        $id = $signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] ?? null;
+        if (!$signal->data instanceof WebSocketGroupSubscribeSignalDTO || !is_string($id) || !is_int($generation)
+            || $frame->targetNodeId !== $this->localIdentity->nodeId || $session->nodeId !== $frame->originNodeId
+            || !$this->isCurrentPeerSession($session)) {
+            return null;
+        }
+        $key = $signal->data->acceptKey;
+        $socketNode = ClusterAcceptKey::nodeOf($key) ?? Hilos::$cluster?->clientConnections()?->announcingNode($key);
+        if ($socketNode !== null && $socketNode !== $session->nodeId) {
+            return null;
+        }
+        return new PeerGroupRequestSource($signal->signalSource, $session, $key, $generation, $id);
+    }
+
+    /**
      * Delivers a received cross-node signal to the resolved agent on this node.
      *
      * Verifies the frame is addressed to this node, then hands the already-resolved target
@@ -6185,10 +6221,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerSignalDTO $frame Received signal-forward frame
      * @param ?PeerRequestReply $peerReply Answer owed by a confirmed delivery on this session
      * @param int $bytes Original line size when admitted to the session's ordered control stream
+     * @param ?PeerGroupRequestSource $groupSource Browser admission authenticated before the RT hold
      * @throws RandomException When the delivery cannot obtain entropy
      */
     public function onSignalReceived(
         PeerLink|PeerNodeSession $source, PeerSignalDTO $frame, ?PeerRequestReply $peerReply = null, int $bytes = 0,
+        ?PeerGroupRequestSource $groupSource = null,
     ): void {
         if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
             $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
@@ -6211,6 +6249,23 @@ final class PeerServer extends AbstractTlsServer implements
                 }
             }
             $signal = $frame->signal;
+            if ($signal->data instanceof WebSocketGroupSubscribeSignalDTO
+                && isset($signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID])) {
+                if ($session === null || !$this->isCurrentPeerSession($session, $link)) {
+                    return;
+                }
+                $groupSource ??= $this->witnessPeerGroupRequest($session, $frame);
+                if ($groupSource === null || $groupSource->canceled) {
+                    return;
+                }
+                if (ClusterAcceptKey::nodeOf($groupSource->acceptKey) === null) {
+                    $socketNode = Hilos::$cluster?->clientConnections()?->announcingNode($groupSource->acceptKey);
+                    if ($socketNode !== null && $socketNode !== $session->nodeId) {
+                        return;
+                    }
+                }
+                $signal = new SignalDTO($groupSource, $signal->signalType, $signal->signalName, $signal->data, $signal->meta);
+            }
             if ($signal->signalType->getType() === SignalTypeConstants::ACTION && $signal->signalSource->getSource() === SignalSource::WEBSOCKET) {
                 $action = $signal->data;
                 $socketSession = !$frame->placementRecoveryRelay && $frame->uploadReservation === null && $frame->pageAdmissionId === null
@@ -9169,6 +9224,7 @@ final class PeerServer extends AbstractTlsServer implements
         foreach ($this->connectionsCopies as $held => $copy) {
             $this->queueConnectionsOrders($held, $copy, retry: true);
         }
+        $this->resumeConnectionsOrdersOnLocalFact(false);
     }
 
     /**
@@ -9179,12 +9235,15 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function resumeConnectionsOrdersOnLocalFact(bool $deliveryInProgress): void
     {
-        if ($this->connectionsLocalFactQueued || (!$deliveryInProgress && count($this->deferredConnectionsOrders) === 0)) {
+        if ($this->peerOwnersRetired || $this->connectionsLocalFactQueued
+            || (!$deliveryInProgress && count($this->deferredConnectionsOrders) === 0
+                && $this->unroutedGroupRequests === [] && $this->localGroupRequests === [])) {
             return;
         }
         $this->connectionsLocalFactQueued = true;
         $this->queueSourceInterestWork(function (): Generator {
             $this->connectionsLocalFactQueued = false;
+            yield from $this->resumeSocketGroupRequests();
             foreach ($this->deferredConnectionsOrders as $held => $_) {
                 if (isset($this->connectionsCopies[$held])) {
                     $this->queueConnectionsOrders($held, $this->connectionsCopies[$held], retry: true);
@@ -9192,6 +9251,172 @@ final class PeerServer extends AbstractTlsServer implements
                 yield;
             }
         }, defer: true);
+    }
+
+    /**
+     * @param string $acceptKey Connection named by a group operation
+     * @return ?string Socket master, absent when a legacy key has no fresh route
+     */
+    public function resolveGroupOrderNode(string $acceptKey): ?string
+    {
+        return ClusterAcceptKey::nodeOf($acceptKey)
+            ?? (Hilos::$cluster?->clientSignalSink()?->hasLocalConnection($acceptKey) === true
+                ? $this->localIdentity->nodeId : Hilos::$cluster?->clientConnections()?->nodeFor($acceptKey));
+    }
+
+    /**
+     * Admits one group operation for the socket master. Its result has the lifetime of the original request.
+     *
+     * @param ConnectionsGroupRequest $request Original operation and its result wait
+     * @param ?PeerNodeSession $socketMaster Authenticated sender of the original browser subscribe
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When the addressed debt cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    public function requestSocketGroupOrder(ConnectionsGroupRequest $request, ?PeerNodeSession $socketMaster = null): void
+    {
+        if ($this->peerOwnersRetired) {
+            $request->finish(ConnectionOrderResult::Absent);
+            return;
+        }
+        if ($socketMaster !== null) {
+            $node = $socketMaster->nodeId;
+            $start = ($this->sessions[$node] ?? null)?->remoteStart ?? $this->membershipTopic->directStart($node);
+            if ($start !== null && $start !== $socketMaster->remoteStart) {
+                $request->finish(ConnectionOrderResult::Absent);
+                return;
+            }
+            $request->witnessSocketAddress($node, $socketMaster->remoteStart);
+            $this->addressSocketGroupRequest($request, $node);
+            $this->resumeConnectionsOrdersOnLocalFact(false);
+            return;
+        }
+        $key = $request->acceptKey;
+        $node = $this->resolveGroupOrderNode($key);
+        if ($node === null || isset($this->unroutedGroupRequests[$key])) {
+            ($this->unroutedGroupRequests[$key] ??= new SplQueue())->enqueue($request);
+        } else {
+            $this->addressSocketGroupRequest($request, $node);
+        }
+        $this->resumeConnectionsOrdersOnLocalFact(false);
+    }
+
+    /**
+     * @param ConnectionsGroupRequest $revocation Exact browser join to end at its socket
+     * @param ?ConnectionsOrder $order Exact debt when the join was published
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When the addressed debt cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    public function revokeSocketGroupJoin(ConnectionsGroupRequest $revocation, ?ConnectionsOrder $order): void
+    {
+        if ($order === null || $this->peerOwnersRetired) {
+            $this->requestSocketGroupOrder($revocation);
+            return;
+        }
+
+        $debt = $this->connectionsOrders->issueGroup($order->to, $order->toStart, $revocation);
+        $remove = ($this->connectionsOrders->orders[$order->id] ?? null) === $order;
+        if ($remove) {
+            $this->connectionsOrders->settle($order->id);
+        }
+        $this->publishConnectionsChange(new ConnectionsChange(
+            [], [], putOrders: [$debt], removeOrders: $remove ? [$order->id] : [],
+        ));
+        $this->resumeConnectionsOrdersOnLocalFact(false);
+    }
+
+    /**
+     * @param PeerNodeSession $recipient Original agent master or socket master selected for the handoff
+     * @param ConnectionsGroupRequest $request Cancellation for that exact process
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When the addressed debt cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    public function publishAddressedGroupCancellation(PeerNodeSession $recipient, ConnectionsGroupRequest $request): void
+    {
+        $start = ($this->sessions[$recipient->nodeId] ?? null)?->remoteStart ?? $this->membershipTopic->directStart($recipient->nodeId);
+        if ($this->peerOwnersRetired || ($start !== null && $start !== $recipient->remoteStart)) {
+            return;
+        }
+        $order = $this->connectionsOrders->issueGroup($recipient->nodeId, $recipient->remoteStart, $request);
+        $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+    }
+
+    /**
+     * @param ConnectionsGroupRequest $request Original operation whose single recipient is now known
+     * @param string $node Socket master resolved at issue time
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When the addressed debt cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function addressSocketGroupRequest(ConnectionsGroupRequest $request, string $node): void
+    {
+        if ($node === $this->localIdentity->nodeId) {
+            $order = $this->connectionsOrders->bindLocalGroup($this->localStart, $request);
+            ($this->localGroupRequests[$request->acceptKey] ??= new SplQueue())->enqueue([$order, $request]);
+            return;
+        }
+        $order = $this->connectionsOrders->requestGroup($node, $request->witnessedStart ?? $this->membershipTopic->directStart($node), $request);
+        if ($order !== null) {
+            $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+        }
+    }
+
+    /**
+     * @return Generator<int, ?true> One route or local order visit, including budget waits
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When the addressed debt or local identity cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function resumeSocketGroupRequests(): Generator
+    {
+        foreach ($this->unroutedGroupRequests as $key => $requests) {
+            while (!$requests->isEmpty() && !$this->peerOwnersRetired) {
+                if (!$requests->bottom()->isCurrent()) {
+                    $requests->dequeue();
+                    yield;
+                    continue;
+                }
+                $node = $this->resolveGroupOrderNode((string)$key);
+                if ($node === null) {
+                    break;
+                }
+                $this->addressSocketGroupRequest($requests->dequeue(), $node);
+                yield;
+            }
+            if ($requests->isEmpty() && ($this->unroutedGroupRequests[$key] ?? null) === $requests) {
+                unset($this->unroutedGroupRequests[$key]);
+            }
+            yield;
+        }
+        foreach ($this->localGroupRequests as $key => $requests) {
+            while (!$requests->isEmpty() && !$this->peerOwnersRetired) {
+                $sink = Hilos::$cluster?->clientSignalSink();
+                if ($sink === null) {
+                    break;
+                }
+                [$order, $request] = $requests->bottom();
+                if (!$request->isCurrent()) {
+                    $requests->dequeue();
+                    yield;
+                    continue;
+                }
+                $current = fn (): bool => $request->isCurrent() && !$this->peerOwnersRetired && Hilos::$cluster?->clientSignalSink() === $sink;
+                $identity = new ConnectionsApplied($this->localIdentity->nodeId, $this->localStart, $order->id);
+                $result = yield from $sink->applyConnectionOrder($order, $identity, $current);
+                if ($result === ConnectionOrderResult::Deferred && !$request->canceled) {
+                    break;
+                }
+                $requests->dequeue();
+                $request->finish($order->kind->requiresGroupResult() ? $result : ConnectionOrderResult::Applied, $identity);
+                yield;
+            }
+            if ($requests->isEmpty() && ($this->localGroupRequests[$key] ?? null) === $requests) {
+                unset($this->localGroupRequests[$key]);
+            }
+            yield;
+        }
     }
 
     /**
@@ -9560,6 +9785,21 @@ final class PeerServer extends AbstractTlsServer implements
     private function bindConnectionsRequests(PeerNodeSession $held, Closure $exact): Generator
     {
         while ($exact() && ($head = $this->connectionsOrders->unboundHead($held->nodeId)) !== null) {
+            if ($head instanceof ConnectionsGroupRequest) {
+                if (!$head->isCurrent()) {
+                    $this->connectionsOrders->takeUnboundHead($held->nodeId);
+                } elseif ($head->witnessedStart !== null
+                    && ($head->witnessedStart !== $held->remoteStart || $head->witnessedNodeId !== $held->nodeId)) {
+                    $this->connectionsOrders->takeUnboundHead($held->nodeId);
+                    $head->finish(ConnectionOrderResult::Absent);
+                } else {
+                    $order = $head->bind($this->connectionsOrders->nextId(), $held->nodeId, $head->witnessedStart ?? $held->remoteStart);
+                    $this->connectionsOrders->bindRequest($held, $order);
+                    $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+                }
+                yield;
+                continue;
+            }
             [$kind, $target, $window] = $head;
             if ($window) {
                 $prepared = null;
@@ -9925,10 +10165,33 @@ final class PeerServer extends AbstractTlsServer implements
         $this->connectionsOrders->observe($held, $orders);
         $this->connectionsCopies[$held] = $copy;
         if (!$held->announcedLeave) {
-            $connections->applySnapshot($held->nodeId, $picture->acceptKeys);
-            Hilos::$cluster?->clientSignalSink()?->recoverPeerPageReturns($held->nodeId);
+            $closed = $connections->applySnapshot($held->nodeId, $picture->acceptKeys);
+            $sink = Hilos::$cluster?->clientSignalSink();
+            $sink?->retirePeerGroupConnections($held->nodeId, $closed);
+            $sink?->recoverPeerPageReturns($held->nodeId);
+            if ($this->unroutedGroupRequests !== [] && $picture->acceptKeys !== []) {
+                $this->resumeConnectionsOrdersOnLocalFact(false);
+            }
         }
         $this->queueConnectionsOrders($held, $copy, reconcile: true);
+    }
+
+    /** @param PeerNodeSession $held Newly authenticated publisher */
+    private function retireGroupOrdersForNewPublisher(PeerNodeSession $held): void
+    {
+        $sink = Hilos::$cluster?->clientSignalSink();
+        $orders = $this->connectionsOrders->replacedPublisherOrders($held);
+        if ($sink !== null && $orders !== null) {
+            $this->queueSourceInterestWork(function () use ($orders, $sink): Generator {
+                foreach ($orders as $order) {
+                    if ($order->toStart === $this->localStart && $order->kind === ConnectionsOrderKind::JoinGroup
+                        && $order->groupOperation?->groupJoinAttemptId !== null) {
+                        $sink->retirePeerGroupJoin($order);
+                    }
+                    yield;
+                }
+            });
+        }
     }
 
     /**
@@ -9960,9 +10223,20 @@ final class PeerServer extends AbstractTlsServer implements
             if ($orders !== null) {
                 $this->connectionsOrders->observe($held, $orders);
             }
+            $closed = array_values(array_filter($change->closed, static function (string $key) use ($held, $connections): bool {
+                $mintedNode = ClusterAcceptKey::nodeOf($key);
+                return $mintedNode === null ? $connections->witnessedConnection($held->nodeId, $key) : $mintedNode === $held->nodeId;
+            }));
+            $sink = Hilos::$cluster?->clientSignalSink();
             if (!$held->announcedLeave && ($change->opened !== [] || $change->closed !== [])) {
                 $connections->applyDelta($held->nodeId, $change->opened, $change->closed);
-                Hilos::$cluster?->clientSignalSink()?->recoverPeerPageReturns($held->nodeId, $change->closed);
+                $sink?->recoverPeerPageReturns($held->nodeId, $change->closed);
+                if ($this->unroutedGroupRequests !== [] && $change->opened !== []) {
+                    $this->resumeConnectionsOrdersOnLocalFact(false);
+                }
+            }
+            if ($closed !== []) {
+                $sink?->retirePeerGroupConnections($held->nodeId, $closed);
             }
             if ($change->putOrders !== [] || $change->removeOrders !== [] || $change->putApplied !== []) {
                 $this->queueConnectionsOrders(
@@ -10025,8 +10299,18 @@ final class PeerServer extends AbstractTlsServer implements
                 if ($record->originNodeId === $this->localIdentity->nodeId && $record->originStart === $this->localStart
                     && $order?->to === $held->nodeId
                     && $copy->picture->appliedRecord($record) !== null) {
-                    $this->connectionsOrders->settle($order->id);
-                    $this->publishConnectionsChange(new ConnectionsChange([], [], removeOrders: [$order->id]));
+                    if (!$order->kind->acceptsGroupResult($record->groupResult)
+                        || ($record->groupResult !== null && $record->groupResult !== ConnectionOrderResult::Absent
+                            && $order->toStart !== $held->remoteStart)) {
+                        $this->refuseConnectionsInput($held, new PeerTransportException("Invalid outcome for connections order {$order->id}"));
+                        return;
+                    }
+                    $request = $this->connectionsOrders->settle($order->id);
+                    try {
+                        $this->publishConnectionsChange(new ConnectionsChange([], [], removeOrders: [$order->id]));
+                    } finally {
+                        $request?->finish($record->groupResult ?? ConnectionOrderResult::Applied, $record);
+                    }
                 }
                 yield;
             }
@@ -10075,7 +10359,8 @@ final class PeerServer extends AbstractTlsServer implements
             // The master cannot know which keys the workers' by-user search will find.
             $deferred = $userBlocked || ($acceptKey === null ? $blocked !== [] : isset($blocked[$acceptKey]))
                 || isset($this->deferredConnectionsOrders[$held][$order]);
-            if (!$deferred) {
+            if (!$deferred || $order->kind === ConnectionsOrderKind::RevokeGroupJoin
+                || $order->kind === ConnectionsOrderKind::CancelGroupAdmission) {
                 $deferred = (yield from $this->applyConnectionsOrder($held, $order, $orderCurrent)) === ConnectionOrderResult::Deferred;
                 if ($deferred && $orderCurrent()) {
                     $this->deferredConnectionsOrders[$held] ??= new WeakMap();
@@ -10115,14 +10400,25 @@ final class PeerServer extends AbstractTlsServer implements
             if ($sink === null) {
                 return ConnectionOrderResult::Deferred;
             }
+            $heldAdmissionResult = $order->kind === ConnectionsOrderKind::CancelGroupAdmission
+                ? $held->cancelHeldGroupAdmission(
+                    $order->acceptKey, $order->groupOperation->membershipGeneration, $order->groupOperation->groupJoinAttemptId,
+                )
+                : null;
             $result = yield from $sink->applyConnectionOrder(
                 $order, $record, static fn (): bool => $current() && Hilos::$cluster?->clientSignalSink() === $sink,
             );
+            if ($result === ConnectionOrderResult::Stale && $heldAdmissionResult !== null) {
+                $result = $heldAdmissionResult;
+            }
         }
-        if (!$current()) {
+        if (!$current() && (!$order->kind->requiresGroupResult() || $this->connectionsOrders->observedOrder($held, $order->id) !== $order)) {
             return ConnectionOrderResult::Deferred;
         }
         if ($result !== ConnectionOrderResult::Deferred) {
+            if ($order->kind->requiresGroupResult()) {
+                $record = new ConnectionsApplied($held->nodeId, $held->remoteStart, $order->id, $result);
+            }
             $this->connectionsOrders->markApplied($record);
             $this->publishConnectionsChange(new ConnectionsChange([], [], putApplied: [$record]));
         }

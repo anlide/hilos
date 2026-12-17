@@ -13,8 +13,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
-use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\Destination\WebSocketDestination;
@@ -23,7 +22,7 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
-use Hilos\Core\Router\SubscriptionRegistry;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\DataExport\DataExportGroup;
@@ -48,26 +47,16 @@ use Hilos\Runtime\View\Collection\HilosConnections;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosConnection;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
- * Two people in one tab: the groups of the first do not follow the second (HIL-1284).
+ * Proves that an identity cutoff ends the old groups on the physical socket's master.
  *
- * Every group a person's tab is let into is walked - the bell, the second factor, the account
- * deletion, the legal agreements and the data export - and the tab changes person on the live
- * connection, as a sign-out, a sign-in, an impersonation or a block does. Two registries are
- * read after it: this process's mirror, and the master's, rebuilt here by replaying the frames
- * this process queued in the order they would arrive. The second is the one every fan-out is
- * resolved against, so a key left in it is a frame of the previous person reaching the tab.
- *
- * The "Access closed" card is walked last: its export membership is the one a tab holds for a
- * person who is not behind it, and it has to join AFTER the change of person and leave with
- * the card. A group the server joins a connection to by name ({@see GroupMembership::join()})
- * is walked on its own, through the same two registries.
+ * The fixture submits the server's ordinary IPC operations and resolves recipients against
+ * that master's registry. The worker's separate router stays empty of group memberships.
+ * A blocked session also exercises the export family independently of an identity change.
  */
 final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionIntegrationTestCase
 {
@@ -82,7 +71,7 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
 
     private GroupMembershipTestAgent $agent;
 
-    private SubscriptionRegistry $master;
+    private GroupSocketFixture $socket;
 
     private ?SettingsAccessor $previousSetting = null;
 
@@ -103,11 +92,12 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         ExecutionContext::setCurrentAgentId(self::AGENT_ID);
         RtTruthSourceRegistry::register(GroupMembershipTestRtContext::connections, TruthSourceKeys::all(), self::AGENT_ID);
         $this->agent = new GroupMembershipTestAgent();
-        $this->master = new SubscriptionRegistry();
+        $this->socket = new GroupSocketFixture();
     }
 
     protected function tearDown(): void
     {
+        $this->socket->close();
         RtTruthSourceRegistry::unregisterAgent(self::AGENT_ID);
         ExecutionContext::setCurrentAgentId(null);
         Hilos::$sr = null;
@@ -147,13 +137,13 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         $connection->actions->bindUser($next);
         $this->assertSame(1, $connection->membershipGeneration);
         $this->replay();
-        $this->assertSame([self::TAB], $this->master->acceptKeysForGroup(self::SERVER_GROUP_OF_TAB));
-        $this->assertSame([self::TAB], $this->mirrorRecipients(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([self::TAB], $this->socketRecipients(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([], $this->workerRecipients(self::SERVER_GROUP_OF_TAB));
 
         foreach ($this->groupsOf(self::FIRST) as $group) {
-            $this->assertNotContains(self::TAB, $this->master->acceptKeysForGroup($group), "master still sends {$group} to the tab");
-            $this->assertNotContains(self::TAB, $this->mirrorRecipients($group), "the mirror still sends {$group} to the tab");
-            $this->assertSame([self::OTHER_TAB], $this->master->acceptKeysForGroup($group), "{$group} lost the other device");
+            $this->assertNotContains(self::TAB, $this->socketRecipients($group), "master still sends {$group} to the tab");
+            $this->assertNotContains(self::TAB, $this->workerRecipients($group), "the mirror still sends {$group} to the tab");
+            $this->assertSame([self::OTHER_TAB], $this->socketRecipients($group), "{$group} lost the other device");
         }
     }
 
@@ -175,8 +165,8 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
             self::assertSame(0, $connection->membershipGeneration);
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
             foreach ($this->groupsOf(self::FIRST) as $group) {
-                self::assertSame([self::TAB], $this->master->acceptKeysForGroup($group));
-                self::assertSame([self::TAB], $this->mirrorRecipients($group));
+                self::assertSame([self::TAB], $this->socketRecipients($group));
+                self::assertSame([], $this->workerRecipients($group));
             }
         } finally {
             $queue->cancel($held);
@@ -190,16 +180,17 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         $this->openTab(self::OTHER_TAB, self::FIRST);
         $this->joinEveryGroup(self::TAB, self::FIRST);
         $this->joinEveryGroup(self::OTHER_TAB, self::FIRST);
+        $this->replay();
 
         $this->connections()[self::TAB]->actions->bindUser(self::SECOND);
         $this->joinEveryGroup(self::TAB, self::SECOND);
         $this->replay();
 
         foreach ($this->groupsOf(self::SECOND) as $group) {
-            $this->assertSame([self::TAB], $this->master->acceptKeysForGroup($group));
+            $this->assertSame([self::TAB], $this->socketRecipients($group));
         }
         foreach ($this->groupsOf(self::FIRST) as $group) {
-            $this->assertSame([self::OTHER_TAB], $this->master->acceptKeysForGroup($group));
+            $this->assertSame([self::OTHER_TAB], $this->socketRecipients($group));
         }
     }
 
@@ -211,6 +202,7 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
     {
         $this->openTab(self::TAB, self::FIRST);
         $this->joinEveryGroup(self::TAB, self::FIRST);
+        $this->replay();
 
         $this->connections()[self::TAB]->actions->bindUser(null);
         $this->connections()[self::TAB]->actions->bindUser(self::FIRST);
@@ -218,8 +210,8 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         $this->replay();
 
         foreach ($this->groupsOf(self::FIRST) as $group) {
-            $this->assertSame([self::TAB], $this->master->acceptKeysForGroup($group), "{$group} did not take the tab back");
-            $this->assertSame([self::TAB], $this->mirrorRecipients($group));
+            $this->assertSame([self::TAB], $this->socketRecipients($group), "{$group} did not take the tab back");
+            $this->assertSame([], $this->workerRecipients($group));
         }
     }
 
@@ -240,7 +232,7 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
 
         foreach ($this->groupsOf(self::FIRST) as $group) {
             $expected = $group === DataExportGroup::forUser(self::FIRST) ? [self::TAB] : [];
-            $this->assertSame($expected, $this->master->acceptKeysForGroup($group), "after the block: {$group}");
+            $this->assertSame($expected, $this->socketRecipients($group), "after the block: {$group}");
         }
 
         // The card closes; the person behind the tab does not change, so only the card's own leave ends it.
@@ -248,20 +240,21 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         $this->replay();
 
         foreach ($this->groupsOf(self::FIRST) as $group) {
-            $this->assertSame([], $this->master->acceptKeysForGroup($group), "after the card closed: {$group}");
+            $this->assertSame([], $this->socketRecipients($group), "after the card closed: {$group}");
         }
     }
 
-    public function testAServerJoinPutsTheConnectionInTheMirrorAndTellsTheMasterOnce(): void
+    public function testAServerJoinIsAppliedOnceByTheSocketMaster(): void
     {
         $this->openTab(self::TAB, self::FIRST);
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
 
-        $this->assertSame(self::SERVER_GROUP_OF_TAB, Hilos::$sr->groupSubscriptionName(self::TAB, self::SERVER_GROUP));
+        $this->assertNull(Hilos::$sr->groupSubscriptionName(self::TAB, self::SERVER_GROUP));
         $joins = $this->drainJoins();
         $this->assertCount(1, $joins);
-        $this->assertSame(self::SERVER_GROUP_OF_TAB, $joins[0]->group);
+        $this->assertSame(self::SERVER_GROUP_OF_TAB, $joins[0]->operation->group);
         $this->assertSame(self::TAB, $joins[0]->acceptKey);
+        $this->assertSame([self::TAB], $this->socketRecipients(self::SERVER_GROUP_OF_TAB));
     }
 
     public function testARepeatedServerJoinKeepsOneMembership(): void
@@ -271,27 +264,28 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
         $this->replay();
 
-        $this->assertSame([self::TAB], $this->mirrorRecipients(self::SERVER_GROUP_OF_TAB));
-        $this->assertSame([self::TAB], $this->master->acceptKeysForGroup(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([], $this->workerRecipients(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([self::TAB], $this->socketRecipients(self::SERVER_GROUP_OF_TAB));
     }
 
     public function testLeavingEveryGroupEndsAServerJoin(): void
     {
         $this->openTab(self::TAB, self::FIRST);
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
+        $this->replay();
         $this->connections()[self::TAB]->actions->bindUser(self::SECOND);
         $this->replay();
 
         $this->assertNull(Hilos::$sr->groupSubscriptionName(self::TAB, self::SERVER_GROUP));
-        $this->assertSame([], $this->mirrorRecipients(self::SERVER_GROUP_OF_TAB));
-        $this->assertSame([], $this->master->acceptKeysForGroup(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([], $this->workerRecipients(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([], $this->socketRecipients(self::SERVER_GROUP_OF_TAB));
     }
 
     public function testAServerJoinWithoutAConnectionWritesNothing(): void
     {
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
 
-        $this->assertSame([], $this->mirrorRecipients(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([], $this->workerRecipients(self::SERVER_GROUP_OF_TAB));
         $this->assertSame([], $this->drainJoins());
     }
 
@@ -303,28 +297,19 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
      */
     private function openTab(string $acceptKey, int $userId): void
     {
+        $this->socket->open($acceptKey);
         $this->connections()->actions->register($acceptKey, $userId);
     }
 
     /**
-     * Lets one connection into all five groups a person's tab can hold, the way each is joined today.
-     *
-     * The bell is admitted by its group class on a client frame, which writes the same two things
-     * the four server-side joins write: this worker's mirror and the word to the master.
+     * Admits the bell membership through the common group operation and invokes the four server entry points.
      *
      * @param string $acceptKey Connection being let in
      * @param int $userId Person the groups are addressed by
      */
     private function joinEveryGroup(string $acceptKey, int $userId): void
     {
-        $bell = NotificationGroup::forUser($userId);
-        Hilos::$sr->subscribeToGroup($bell, new WebSocketGroupSubscribeSignalDTO(acceptKey: $acceptKey, group: $bell, params: []));
-        Hilos::$sr->queueSignal(
-            signalSource: $this->agent->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::GROUP_JOIN),
-            signalName: new SignalName(SignalTypeConstants::GROUP_JOIN),
-            signalData: new GroupJoinSignalData($bell, $acceptKey, []),
-        );
+        GroupMembership::join($acceptKey, NotificationGroup::forUser($userId), $this->agent->getAgentSignalSource());
         SecondFactorGroup::join($acceptKey, $userId, $this->agent->getAgentSignalSource());
         AccountDeletionGroup::join($acceptKey, $userId, $this->agent->getAgentSignalSource());
         LegalAgreementsGroup::join($acceptKey, $userId, $this->agent->getAgentSignalSource());
@@ -354,62 +339,43 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         $this->agent->sendHandshakeResponse('group_membership_test_handshake', self::TAB, new HandshakeResponseSignalData(), $state);
     }
 
-    /**
-     * Drains what this process queued and applies the group frames to the master's registry in order.
-     *
-     * The same three writes the master makes: a join at receipt, a leave-all at receipt, and a
-     * group leave of an agent as it is routed.
-     */
     private function replay(): void
     {
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) instanceof SignalDTO) {
-            $data = $signal->data;
-            switch ($signal->signalType->getType()) {
-                case SignalTypeConstants::GROUP_JOIN:
-                    $this->assertInstanceOf(GroupJoinSignalData::class, $data);
-                    $this->assertNotNull($data->membershipGeneration);
-                    $this->master->subscribeToGroup($data->acceptKey, $data->group, $data->params, $data->membershipGeneration);
-                    break;
-                case SignalTypeConstants::GROUP_LEAVE_ALL:
-                    $this->assertInstanceOf(GroupLeaveAllSignalData::class, $data);
-                    foreach ($data->acceptKeys as $acceptKey) {
-                        $this->master->unsubscribeFromAllGroups($acceptKey, $data->throughMembershipGeneration);
-                    }
-                    break;
-                case SignalTypeConstants::GROUP_UNSUBSCRIBE:
-                    $this->assertInstanceOf(WebSocketGroupUnsubscribeSignalDTO::class, $data);
-                    $this->master->unsubscribeFromGroup($data->acceptKey, $signal->signalName->getName());
-                    break;
-            }
-        }
+        $this->socket->drain();
+    }
+
+    /** @return list<GroupOperationDispatch> Server joins applied by the socket master */
+    private function drainJoins(): array
+    {
+        return array_values(array_filter($this->socket->drain(), static fn (SignalDTO $signal): bool => $signal instanceof GroupOperationDispatch));
     }
 
     /**
-     * Drains what this process queued and keeps the group joins, in order.
-     *
-     * @return list<GroupJoinSignalData> Join words this process queued for the master
+     * @param string $group Full group name
+     * @return list<string> Recipients resolved at the socket master
      */
-    private function drainJoins(): array
+    private function socketRecipients(string $group): array
     {
-        $joins = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) instanceof SignalDTO) {
-            if ($signal->signalType->getType() !== SignalTypeConstants::GROUP_JOIN) {
-                continue;
-            }
-            $this->assertInstanceOf(GroupJoinSignalData::class, $signal->data);
-            $joins[] = $signal->data;
-        }
+        return $this->groupRecipients($this->socket->router, $group);
+    }
 
-        return $joins;
+    /**
+     * @param string $group Full group name
+     * @return list<string> Recipients from the worker process's router
+     */
+    private function workerRecipients(string $group): array
+    {
+        return $this->groupRecipients(Hilos::$sr, $group);
     }
 
     /**
      * Resolves who a group frame sent from this process reaches.
      *
+     * @param SignalRouter $router Router receiving the publication
      * @param string $group Full group name
      * @return list<string> Accept keys the frame is written to
      */
-    private function mirrorRecipients(string $group): array
+    private function groupRecipients(SignalRouter $router, string $group): array
     {
         $signal = new SignalDTO(
             new SignalSource(SignalSource::AGENT),
@@ -419,7 +385,7 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         );
 
         $recipients = [];
-        foreach (Hilos::$sr->localClientDestinations($signal) as $destination) {
+        foreach ($router->localClientDestinations($signal) as $destination) {
             $this->assertInstanceOf(WebSocketDestination::class, $destination);
             $recipients[] = $destination->acceptKey;
         }

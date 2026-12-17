@@ -33,6 +33,11 @@ class SignalDTO extends BaseDTO
 {
     /** Master-issued parking identity on commands and their explicit continuations. */
     public const string COMMAND_ATTEMPT_ID = 'commandAttemptId';
+    public const string GROUP_OPERATION_ID = 'groupOperationId';
+    public const string GROUP_JOIN_ATTEMPT_ID = 'groupJoinAttemptId';
+    public const string GROUP_MEMBERSHIP_GENERATION = 'groupMembershipGeneration';
+    public const string RESOLVED_GROUP = 'resolvedGroup';
+    public const string FIELD_META = 'meta';
     public const string FIELD_DATA = 'data';
     public const string FIELD_DATA_TYPE = 'dataType';
 
@@ -119,7 +124,7 @@ class SignalDTO extends BaseDTO
             'signalName' => $this->signalName->getName(),
             self::FIELD_DATA => $dataArray,
             self::FIELD_DATA_TYPE => $dataType,
-            'meta' => $this->meta,
+            self::FIELD_META => $this->meta,
         ];
     }
 
@@ -153,8 +158,21 @@ class SignalDTO extends BaseDTO
                 self::optionalArray($data, self::FIELD_DATA) ?? [],
                 self::optionalString($data, self::FIELD_DATA_TYPE),
             ),
-            meta: self::optionalArray($data, 'meta') ?? [],
+            meta: self::optionalArray($data, self::FIELD_META) ?? [],
         );
+    }
+
+    /**
+     * @param array<string, mixed> $meta Internal routed signal metadata
+     * @return array<string, mixed> Group fields carried by the worker broadcast envelope
+     */
+    public static function groupMeta(array $meta): array
+    {
+        return array_intersect_key($meta, [
+            self::GROUP_OPERATION_ID => true,
+            self::GROUP_MEMBERSHIP_GENERATION => true,
+            self::RESOLVED_GROUP => true,
+        ]);
     }
 
     /**

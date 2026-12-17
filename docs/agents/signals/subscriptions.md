@@ -1,7 +1,8 @@
 # Signal Subscriptions
 
 Subscriptions track which WebSocket connection is on which page or group.
-The daemon updates subscriptions **before** routing each signal.
+The daemon tracks the current page address for routing. Group membership is
+committed at the master that holds the socket after the group admits the join.
 
 ## Subscription types
 
@@ -15,41 +16,53 @@ Agent:        onSignalPageSubscribe() called
 
 Page params carry route variables (e.g. `['id' => '42']` for `/users/42`).
 
+A new leader epoch triggers `page_resubscribe` for pages served by cluster
+agents with `LEADER` placement. A confirmed replacement of a `POLICY` page
+worker can also trigger a page subscribe.
+
 ### Group subscription
-One connection can subscribe to multiple groups simultaneously. A join is judged by
-the group's own class, and it is answered — with content, with nothing, or with a
-refusal — never with silence.
+One connection can subscribe to multiple groups simultaneously. The worker
+serving the group judges admission. The master that holds the live WebSocket
+(`S`) records the accepted membership. The owner builds the answer after S
+confirms that write.
 ```
 Client sends: GROUP_SUBSCRIBE { group, acceptKey, params }
-Worker:       GroupSubscriptionDispatcher resolves the class, checks the address
-              AbstractGroup::assertSubscribable()   -> refuse, or let through
-              membership recorded here and on the master (WorkerGroupJoinDTO)
-              AbstractGroup::buildGroupPayload()    -> content, or null
+Worker:       GroupSubscriptionDispatcher resolves the class and full name
+              AbstractGroup::assertSubscribable() -> refuse or request entry
+Socket master: apply the join to the exact socket and generation
+Worker:       on the applied result, AbstractGroup::buildGroupPayload()
 Server sends: GROUP_RESPONSE { group, payload? }
         or:   SUBSCRIPTION_GROUP_ERROR { group, httpCode, errorCode, message }
-Agent:        onSignalGroupSubscribe() called after, as a side channel
+Agent:        onSignalGroupSubscribe() runs once after the outcome is queued
 ```
 
-On a cluster, the group owner's worker and its local master record the join.
-The master hosting the socket on another node receives no join record. Only
-membership removals travel to peer processes witnessed at issue time through
-`leaveGroups` orders in the `browser_connections` topic.
-If the owner's node is lost, the membership is lost with its master. A socket
-on another node stays outside the group until its client joins again. The
-next client-initiated join can follow a new socket, a handshake response, a
-change of person, or the end of protected mode. A new leader epoch triggers
-`page_resubscribe` for pages served by cluster agents with `LEADER` placement.
-A confirmed replacement of a `POLICY` page worker can also trigger a page
-subscribe. Group recovery in either case depends on the client sending its
-own join.
+If the connection row is unconfirmed on S, it defers the identity read and
+admission together. Once the row is confirmed, S issues `groupJoinAttemptId`
+before handing admission to the group owner. The owner checks that the
+connection generation and serving attempt still hold before judging admission. S
+checks and consumes that exact attempt when it applies the order. A successful
+join records a separate `groupOperationId` on the accepted membership. The
+worker holds only unfinished admission work. If the worker or its IPC is
+replaced, its pending outcomes cannot release work for the replacement. See
+[group operation transport](../architecture/transport.md#group-operations-on-the-socket-master).
 
-The answer carries the FULL group name — the address the connection was actually let
-into, which for a group the server addresses itself is not the name the client sent.
-The refusal carries the name the client sent, because that is what it is waiting on.
-Its `errorCode` is one of four: `group_not_served` (no registered class answers this
-name), `group_forbidden` (the group's admission said no), `group_address_mismatch`
-(the name was addressed the wrong way), `group_unauthenticated` (the group belongs to
-whoever is behind the connection, and nobody is).
+For a current browser attempt, queue one answer or one refusal, including a
+`group_response` when the payload is empty. A repeat join can answer again and
+still leave one membership. A successful response and a refusal while building
+content are tied to the exact accepted entry and its generation through the
+first physical byte. Closing the
+socket, changing generation, leaving the group, or replacing that entry
+retires its queued answer. A stale attempt for an old connection or identity
+falls away silently. See [group fan-out](../architecture/browser-source-fanout.md#group-fan-out).
+
+The answer carries the full name that S accepted. The refusal echoes the
+requested name so the client can match its pending join.
+Domain refusals use `group_not_served` (no registered class serves the name or
+the socket master returns `absent` to a current join), `group_forbidden`
+(admission denied), `group_address_mismatch` (wrong address form), or
+`group_unauthenticated` (no person on an identity-addressed connection). A
+technical failure for a current attempt uses the same refusal frame with
+`internal_error`.
 
 **Admission defaults to DENY.** `AbstractGroup::assertSubscribable()` throws unless a
 group overrides it. A group is a fan-out channel, and one that admits by default leaks
@@ -74,10 +87,34 @@ name with a param sent to a group the server addresses itself is refused with
 "my" group cannot be NAMED, which is a stronger thing than "can be named, but we
 check".
 
+#### Update or leave a group
+
+For `GROUP_UPDATE_SUBSCRIPTION` and `GROUP_UNSUBSCRIBE`, S looks up the held
+name for that socket, preferring the exact name and then a matching held name
+under the requested head. It sends the original request and the resolved name
+separately. When no membership matches, the resolved name is absent and the
+owner receives the original request. The worker passes that decision to the
+existing handler without rebuilding the name from identity or a mirror.
+
+For an update with a match, S records a pending operation against that exact
+entry. The owner runs its existing update handler and the group's admission
+check. Only an admitted update can return `updateGroup` with the operation id
+and change params at S. A successful update sends no initial response, and an
+update without a held entry uses `subscription_group_error`.
+
+For a leave, S removes the matching entry locally before dispatching the
+original unsubscribe to the handler with the held full name, or the requested
+name on a miss. A leave also cancels pending joins under the requested name.
+A leave naming a held full name cancels a pending repeat join under its base
+name on the same socket and generation. `GroupOperationAuthority` holds the
+socket, generation and name observation through queueing, dispatch and
+physical delivery of any guarded response. A late operation loses its original handler and cannot
+remove a new membership of the same name.
+
 ### Update subscription
 Used when page params change without leaving the page (e.g. SPA navigation within same route).
 ```
-PAGE_UPDATE_SUBSCRIPTION / GROUP_UPDATE_SUBSCRIPTION
+PAGE_UPDATE_SUBSCRIPTION
 ```
 
 Each ordinary page update is its own tracked attempt with a `deliveryId`. When a
@@ -137,32 +174,32 @@ Sent on page leave or WS close. The same page cleanup (`onUnsubscribe`) also
 runs on a refusal
 ([A refusal releases what the page holds](../architecture/page-access-control.md#a-refusal-releases-what-the-page-holds)).
 ```
-PAGE_UNSUBSCRIBE / GROUP_UNSUBSCRIBE
+PAGE_UNSUBSCRIBE
 ```
 
 **A group membership does not outlive the person behind the connection (HIL-1284).**
 Writing a new person on a connection — `HilosConnectionActions::bindUser()` with a
 user id other than the one it held: sign-out, sign-in, the start and end of an
 impersonation from the browser or the CLI, a block — ends EVERY group membership of
-that connection through its previous membership generation. A join accepted in a
-later generation survives that cutoff. The master applies the worker's
-`group_leave_all` at receipt and forwards it to its other workers. It issues
-`leaveGroups` orders in `browser_connections` only for exact `(nodeId, start)` pairs
-known when the order is created, from a direct authenticated handshake or a
-published membership observation of a neighbour that handshook with that process.
-A node known only by `nodeId` gets no order, even after its start becomes known.
-Writing the same person again without another group reset leaves the groups alone. The connection is let back in by whoever lets it
-in today: the client (the notification bell joins the new person's group) and the
-page's answer (the joins a page makes in `onSubscribeAfterResponse()` when it is
-re-answered for the new person). The membership of the "Access closed" card's data
-export joins AFTER the leave, in `AbstractAgent::sendHandshakeResponse()`, and ends
-with the card. The rule hangs on the change of person, not on a group — a group
-addressed by nobody is covered just the same, and a new group addressed by the person
-gets it without a line of its own. A group the server joins a connection to is joined
-by `GroupMembership::join()` — the same pair of writes a client join makes, with no
-class in `Hilos::GROUPS`, so no browser can name it. The change of person ends it as
-well, and the connection is let back in by whoever joined it (the shop's cart: the
-connections agent, on every session-state frame).
+that connection through its previous `membershipGeneration`. S applies the
+cutoff for the socket. A fresh higher generation observed in RT also retires
+all earlier entries and prepared operations, including operations on an absent
+name and operations superseded by a newer membership. Later generations survive
+the cutoff. Writing the same person again without another group reset leaves
+the groups alone.
+
+The connection is let back in by whoever normally joins it. The notification
+bell asks for the new person's group, and a page can join from
+`onSubscribeAfterResponse()` when it is answered for the new person. The
+"Access closed" card's export joins after the cutoff in
+`AbstractAgent::sendHandshakeResponse()` and ends with the card. The handshake
+and the initiating session's matching ticket and action reply follow that
+exact family receipt in queue order. Each independent page answer carries its
+own authority. The same cutoff covers singleton and server-managed groups.
+`GroupMembership::join()` sends
+an addressed join to S for a group the server manages, such as the shop cart.
+A server-only group needs no browser subscription class in `Hilos::GROUPS`.
+Its join settles the server's own attempt and produces no `group_response`.
 
 ## One subscription answers everything the page renders
 
@@ -435,11 +472,12 @@ the content can be read at the join without the client having said whose it is.
 From daemon's `dispatchSignals()`, `getDestinations()` resolves:
 - PAGE signal → find agent declared by page `SUBSCRIPTION_AGENT_TYPE` through
   the project topology registry
-- GROUP_SUBSCRIBE / GROUP_UNSUBSCRIBE / GROUP_UPDATE_SUBSCRIPTION → find agent
-  declared by group `SUBSCRIPTION_AGENT_TYPE` through `Hilos::getGroupRoutes()`,
-  matching the name on the wire exactly and then by its head, so a name that carries
-  a param still reaches the owner that has to refuse it. A join that resolves to no
-  owner is refused by the master itself with `group_not_served` rather than dropped.
+- GROUP_SUBSCRIBE / GROUP_UNSUBSCRIBE / GROUP_UPDATE_SUBSCRIPTION → find the
+  agent declared by group `SUBSCRIPTION_AGENT_TYPE` through `Hilos::getGroupRoutes()`,
+  matching the requested name exactly and then by its head. The owner checks
+  the join's address form and admits the full name. Update and unsubscribe
+  handlers receive the name resolved at S when present, with the requested name
+  as fallback. The master refuses a join with no owner as `group_not_served`.
 
 ## Sending to subscribers
 

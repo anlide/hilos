@@ -23,6 +23,7 @@ use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\HilosPageFactory;
@@ -47,6 +48,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\RollbackIntegrationTestCase;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -129,6 +131,8 @@ abstract class PublicLegalHistoryEnvironment extends RollbackIntegrationTestCase
 #[IntegrationTest]
 final class PublicLegalHistoryPageTest extends PublicLegalHistoryEnvironment
 {
+    private ?string $legalMembership = null;
+
     private const string ACCEPT_KEY = 'public-history-accept';
 
     /**
@@ -160,7 +164,7 @@ final class PublicLegalHistoryPageTest extends PublicLegalHistoryEnvironment
             ], array_keys($row['slots']['revision']));
             self::assertSame($row['rowKey'], $row['slots']['revision']['revisionId']);
         }
-        self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME));
+        self::assertNull($this->legalMembership);
     }
 
     /**
@@ -184,9 +188,7 @@ final class PublicLegalHistoryPageTest extends PublicLegalHistoryEnvironment
         self::assertSame('covered', $state['standing']);
         self::assertNull($payload['data'][$section]['changes']);
         self::assertCount(count($revisions), $payload['windows'][$table]['rows']);
-        self::assertSame(LegalAgreementsGroup::forUser($reader), Hilos::$sr->groupSubscriptionName(
-            self::ACCEPT_KEY, LegalAgreementsGroup::forUser($reader),
-        ));
+        self::assertSame(LegalAgreementsGroup::forUser($reader), $this->legalMembership);
     }
 
     /**
@@ -340,16 +342,26 @@ final class PublicLegalHistoryPageTest extends PublicLegalHistoryEnvironment
             $router->dispatchPageSubscribe($subscribe, SignalTypeConstants::PAGE_SUBSCRIBE, $page);
         });
         $answers = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            self::assertNotSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $signal->signalName->getName());
-            self::assertNotSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_TERMS_HISTORY, $signal->signalName->getName());
-            self::assertNotSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_PRIVACY_HISTORY, $signal->signalName->getName());
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
-                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $answers[] = $signal->data->data->toArray();
+        $socket = new GroupSocketFixture();
+        $socket->open(self::ACCEPT_KEY);
+        try {
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                if ($signal instanceof GroupOperationDispatch) {
+                    $socket->apply($signal);
+                }
+                self::assertNotSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $signal->signalName->getName());
+                self::assertNotSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_TERMS_HISTORY, $signal->signalName->getName());
+                self::assertNotSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_PRIVACY_HISTORY, $signal->signalName->getName());
+                if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
+                    self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                    self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
+                    self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+                    $answers[] = $signal->data->data->toArray();
+                }
             }
+            $this->legalMembership = $socket->router->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME);
+        } finally {
+            $socket->close();
         }
         self::assertCount(1, $answers);
         self::assertSame($page, $answers[0]['page']);

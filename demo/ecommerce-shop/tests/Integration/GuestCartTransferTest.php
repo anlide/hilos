@@ -63,12 +63,17 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
+use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Exception\DuplicateValueException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -798,7 +803,9 @@ final class GuestCartTransferTest extends IntegrationTestCase
         }
     }
 
-    public function testSessionStateWithoutTabsWakesItsRecipientAndRecoveryRepairsLostReplies(): void
+    #[TestWith([false], 'no tabs')]
+    #[TestWith([true], 'selected tab closes before applying the comparison')]
+    public function testSessionStateWithoutTabsWakesItsRecipientAndRecoveryRepairsLostReplies(bool $closeSelectedTab): void
     {
         $userId = $this->person('Recipient of the saved cart');
         $otherId = $this->person('Other account');
@@ -816,8 +823,13 @@ final class GuestCartTransferTest extends IntegrationTestCase
 
         $carts = $this->startGuestCarts();
         $this->drainSignals();
-        $this->sendSessionStateWithoutTabs($session);
+        if ($closeSelectedTab) {
+            $this->closeTheSelectedTransferTab($session);
+        } else {
+            $this->sendSessionStateWithoutTabs($session);
+        }
         $wake = $this->queuedTransferFrame(self::WAKE);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'The saved assignment wakes its recipient once.');
         self::assertSame(['sessionId' => $session->id], $wake->data->data->toArray());
         $this->refuseSourceFrame(
             $carts,
@@ -1875,6 +1887,31 @@ final class GuestCartTransferTest extends IntegrationTestCase
     {
         self::assertNotNull($carts->armCronRuleForTest(self::RECOVERY_RULE));
         $this->underAgent($carts, $carts->onTick(...));
+    }
+
+    private function closeTheSelectedTransferTab(Session $session): void
+    {
+        $this->registerLoginTab($session);
+        $this->drainSignals();
+        $agent = new EcommerceShopAgent();
+        $agent->onSignalAgent(
+            new AgentSignalData(new SessionStateSignalData($session->token, $session->id, null, [self::MERGE_LOGIN_KEY])),
+            '',
+            HilosSignalConstants::HILOS_SESSION_STATE,
+        );
+        $comparison = Hilos::$sr->takeNextQueuedSignal();
+        self::assertInstanceOf(GroupOperationDispatch::class, $comparison);
+        self::assertSame(self::MERGE_LOGIN_KEY, $comparison->acceptKey);
+        $agent->onSignalConnectionClose(new WebSocketCloseSignalDTO(self::MERGE_LOGIN_KEY), '', SignalTypeConstants::CONNECTION_CLOSE);
+        $socket = new GroupSocketFixture();
+        try {
+            $receipt = $socket->apply($comparison);
+            self::assertSame(ConnectionOrderResult::Absent, $receipt->groupResult);
+            ($comparison->complete)($receipt->groupResult, $receipt->groupOperationId);
+        } finally {
+            $socket->close();
+            RtTruthSourceRegistry::unregisterDaemon(EcommerceShopRtContext::connections);
+        }
     }
 
     private function sendSessionStateWithoutTabs(Session $session): void

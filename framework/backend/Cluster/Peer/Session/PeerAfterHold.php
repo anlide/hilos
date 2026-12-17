@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerSignalDeadlines;
@@ -29,6 +30,8 @@ final class PeerAfterHold
 
     /** @var array<int, PeerAfterHoldFrame> The sole owner of each held frame */
     private array $held = [];
+    /** @var array<string, array<int, true>> Held browser subscribes by original attempt id */
+    private array $groupAdmissions = [];
     /** @var array<int, int> Number of groups in which the held frame still has a predecessor */
     private array $blockedGroups = [];
     /** @var array<string, SignalHoldIndex> Admission order of each group */
@@ -115,6 +118,9 @@ final class PeerAfterHold
 
         $id = ++$this->lastAdmission;
         $this->held[$id] = $frame;
+        if ($frame->groupSource !== null) {
+            $this->groupAdmissions[$frame->groupSource->attemptId][$id] = true;
+        }
         $this->admissions->add($id);
         $this->bytes += $frame->bytes;
         $this->groupReferences += $references;
@@ -169,6 +175,29 @@ final class PeerAfterHold
     public function heldHostedAgentGroups(): array
     {
         return $this->closed ? [] : array_fill_keys(array_keys($this->hostedAgentReferences), true);
+    }
+
+    /**
+     * @param string $acceptKey Original socket named by the cancellation on this session
+     * @param int $generation Original membership generation
+     * @param string $attemptId Admission id assigned by that socket master
+     * @return ConnectionOrderResult Whether a held subscribe took this cancellation
+     */
+    public function cancelGroupAdmission(string $acceptKey, int $generation, string $attemptId): ConnectionOrderResult
+    {
+        if ($this->closed) {
+            return ConnectionOrderResult::Stale;
+        }
+        $result = ConnectionOrderResult::Stale;
+        foreach ($this->groupAdmissions[$attemptId] ?? [] as $id => $_) {
+            $source = $this->held[$id]->groupSource;
+            if ($source->acceptKey === $acceptKey && $source->generation === $generation && !$source->canceled) {
+                // Keep the frame's turn and charge until the ordinary RT release.
+                $source->canceled = true;
+                $result = ConnectionOrderResult::Applied;
+            }
+        }
+        return $result;
     }
 
     /** Revoke dispatch immediately and surrender the physical entries to the master's cleanup budget. */
@@ -318,6 +347,13 @@ final class PeerAfterHold
         }
         unset($this->held[$id], $this->blockedGroups[$id]);
         $this->admissions->remove($id);
+        if ($frame->groupSource !== null) {
+            $attemptId = $frame->groupSource->attemptId;
+            unset($this->groupAdmissions[$attemptId][$id]);
+            if ($this->groupAdmissions[$attemptId] === []) {
+                unset($this->groupAdmissions[$attemptId]);
+            }
+        }
         $this->bytes -= $frame->bytes;
         $this->groupReferences -= count($frame->groups);
         foreach ($frame->groups as $key => $_) {

@@ -12,24 +12,33 @@ use WeakReference;
 /** Exact local transport and address incarnation found through the server index. */
 final readonly class BrowserDeliveryTarget
 {
+    /** @var WeakReference<WebSocketServer> Server whose roster contains this address */
+    private WeakReference $server;
+
+    /** @var WeakReference<WebSocketClient> Transport whose address this was */
+    private WeakReference $client;
+
+    public string $acceptKey;
+
     /**
      * @param WebSocketServer $server Original owning server
      * @param int $slot Original roster slot
      * @param WebSocketClient $client Original connection
-     * @param int $generation Original key incarnation on that slot
+     * @param int $keyGeneration Original index incarnation on that slot
      */
-    public function __construct(
-        private WebSocketServer $server,
-        private int $slot,
-        private WebSocketClient $client,
-        private int $generation,
-    ) {
+    public function __construct(WebSocketServer $server, private int $slot, WebSocketClient $client, public int $keyGeneration)
+    {
+        $this->server = WeakReference::create($server);
+        $this->client = WeakReference::create($client);
+        $this->acceptKey = $client->acceptKey;
     }
 
     /** @return ?WebSocketClient Original connection, absent after it leaves or starts closing */
     public function getClient(): ?WebSocketClient
     {
-        return $this->server->isCurrentClientTarget($this->slot, $this->client, $this->generation) ? $this->client : null;
+        $client = $this->client->get();
+        return $client !== null && $this->server->get()?->isCurrentClientTarget($this->slot, $client, $this->keyGeneration)
+            ? $client : null;
     }
 
     /**
@@ -38,15 +47,9 @@ final readonly class BrowserDeliveryTarget
      */
     public function sessionGuard(?string $sessionTokenHash): Closure
     {
-        $server = WeakReference::create($this->server);
-        $client = WeakReference::create($this->client);
-        $slot = $this->slot;
-        $generation = $this->generation;
-        return static function () use ($server, $client, $slot, $generation, $sessionTokenHash): bool {
-            $tab = $client->get();
-
-            return $tab !== null && $tab->sessionTokenHash === $sessionTokenHash
-                && $server->get()?->isCurrentClientTarget($slot, $tab, $generation) === true;
+        return function () use ($sessionTokenHash): bool {
+            $tab = $this->getClient();
+            return $tab !== null && $tab->sessionTokenHash === $sessionTokenHash;
         };
     }
 }

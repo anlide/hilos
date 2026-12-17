@@ -14,12 +14,14 @@ final readonly class GroupOperationBasis
      * @param string $acceptKey Original connection
      * @param string $group Exact name or absent lookup prefix
      * @param bool $prefix Whether descendant names also invalidate this observation
+     * @param ?int $membershipGeneration Identity generation of the original observation, if established
      */
     public function __construct(
         private WeakReference $registry,
         public string $acceptKey,
         public string $group,
         public bool $prefix,
+        public ?int $membershipGeneration,
     ) {
     }
 

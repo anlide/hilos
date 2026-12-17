@@ -4,17 +4,28 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Router;
 
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Core\Group\GroupNameMatch;
+
+use Closure;
 use Generator;
 use Hilos\API\Router\Exception\GroupSubscriptionNotFoundException;
 use Hilos\API\Router\Exception\PageSubscriptionMismatchException;
 use Hilos\API\Router\Exception\PageSubscriptionNotFoundException;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Agent\AgentId;
+use Hilos\Core\Daemon\BrowserDeliveryTarget;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Socket\Client\WorkerClient;
+use Hilos\Core\Daemon\RtMetadataMap;
+use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Page\PageResource;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Runtime\State\Item\HilosConnection;
+use SplQueue;
+use WeakMap;
 use WeakReference;
 
 /**
@@ -26,6 +37,8 @@ use WeakReference;
  */
 final class SubscriptionRegistry
 {
+    private const string UNCONFIRMED_GROUP_GENERATION = 'unconfirmed';
+
     /** @var array<string, PageSubscription> Page subscriptions keyed by accept key */
     private array $pages = [];
 
@@ -181,13 +194,34 @@ final class SubscriptionRegistry
     /** @var array<string, int> Highest membership generation removed for each connection in this mirror */
     private array $groupMembershipCutoffs = [];
 
+    /** @var ?WeakMap<BrowserDeliveryTarget, SplQueue<array{int, Generator<int, void>}>> Physical release owed by an exact socket */
+    private ?WeakMap $localGroupRetirements = null;
+
+    /** @var array<string, array{BrowserDeliveryTarget, int}> Highest confirmed generation of an exact local address */
+    private array $localGroupGenerations = [];
+
+    /** @var array<string, RtMetadataMap<array{int, PreparedGroupUpdate}>> Original updates and their live slots by operation ID */
+    private array $preparedLocalGroupUpdates = [];
+
+    /** @var array<string, RtMetadataMap<string>> Operation IDs by live update slot */
+    private array $preparedLocalGroupUpdateIds = [];
+
+    /** @var array<string, SignalHoldIndex> Live update positions in preparation order */
+    private array $preparedLocalGroupUpdateIndexes = [];
+
+    /**
+     * Unfinished browser joins by address, generation, name and id.
+     * @var array<string, array<int, array<string, array<string, true|WorkerClient|PeerNodeSession>>>>
+     */
+    private array $preparedLocalGroupJoins = [];
+
     /** @var array<string, int> Latest change to each connection's membership set, including removals */
     private array $groupRevisions = [];
 
-    /** @var array<string, array<string, WeakReference<GroupOperationBasis>>> Active exact-name observations only */
+    /** @var array<string, array<int|string, array<string, WeakReference<GroupOperationBasis>>>> Exact-name observations by generation */
     private array $groupOperationNames = [];
 
-    /** @var array<string, array<string, WeakReference<GroupOperationBasis>>> Active absent-prefix observations only */
+    /** @var array<string, array<int|string, array<string, WeakReference<GroupOperationBasis>>>> Absent-prefix observations by generation */
     private array $groupOperationPrefixes = [];
 
     /** Standalone worker mirrors consume cleanup; a master replaces this owner at binding. */
@@ -473,11 +507,20 @@ final class SubscriptionRegistry
      * @param string $group Group identifier
      * @param array<string, mixed> $params Route params
      * @param int $membershipGeneration Generation admitted by the worker
+     * @param ?BrowserDeliveryTarget $target Exact local address when recording a locally owned membership
+     * @param ?string $groupOperationId Exact order that admitted the membership
      */
     public function subscribeToGroup(
-        string $acceptKey, string $group, array $params, int $membershipGeneration = HilosConnection::INITIAL_MEMBERSHIP_GENERATION,
+        string $acceptKey,
+        string $group,
+        array $params,
+        int $membershipGeneration = HilosConnection::INITIAL_MEMBERSHIP_GENERATION,
+        ?BrowserDeliveryTarget $target = null,
+        ?string $groupOperationId = null,
     ): void {
         if ($acceptKey === ''
+            || ($target !== null && ($target->acceptKey !== $acceptKey || $target->getClient() === null
+                || ($this->localGroupGenerations[$acceptKey] ?? null) !== [$target, $membershipGeneration]))
             || (isset($this->groupMembershipCutoffs[$acceptKey]) && $membershipGeneration <= $this->groupMembershipCutoffs[$acceptKey])
             || (isset($this->groups[$acceptKey][$group]) && $membershipGeneration < $this->groups[$acceptKey][$group]->membershipGeneration)) {
             return;
@@ -497,8 +540,427 @@ final class SubscriptionRegistry
             $this->groupNameIndexes[$acceptKey]->add($generation);
         }
         $this->groupGenerations[$acceptKey][$group] = $generation;
-        $this->groups[$acceptKey][$group] = new GroupSubscription($params, $membershipGeneration);
+        $this->groups[$acceptKey][$group] = new GroupSubscription($params, $membershipGeneration, $target, $groupOperationId);
         $this->groupRevisions[$acceptKey] = $generation;
+    }
+
+    /**
+     * Remembers a confirmed row without letting an older copy reopen its generation.
+     *
+     * @param BrowserDeliveryTarget $target Exact local address the row describes
+     * @param int $generation Confirmed connection generation read from RT
+     * @return ?int Highest confirmed generation, absent when the address has ended
+     */
+    public function observeLocalGroupGeneration(BrowserDeliveryTarget $target, int $generation): ?int
+    {
+        if ($target->getClient() === null) {
+            return null;
+        }
+        $key = $target->acceptKey;
+        [$observedTarget, $observed] = $this->localGroupGenerations[$key] ?? [null, null];
+        if ($observedTarget === $target && $observed >= $generation) {
+            return $observed;
+        }
+        if ($observedTarget !== null && $observedTarget !== $target) {
+            $this->releaseLocalGroups($observedTarget);
+        }
+        $this->localGroupGenerations[$key] = [$target, $generation];
+        if ($generation > HilosConnection::INITIAL_MEMBERSHIP_GENERATION) {
+            $this->beginLocalGroupRetirement($target, $generation - 1);
+        }
+
+        return $generation;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket whose older authority is ending
+     * @param int $through Highest generation retired by this observation or leave
+     */
+    public function beginLocalGroupRetirement(BrowserDeliveryTarget $target, int $through): void
+    {
+        $key = $target->acceptKey;
+        if ($target->getClient() === null || $through <= ($this->groupMembershipCutoffs[$key] ?? -1)) {
+            return;
+        }
+        $this->groupMembershipCutoffs[$key] = $through;
+        if (isset($this->groupRevisions[$key])) {
+            $this->groupRevisions[$key] = ++$this->subscriptionSequence;
+        }
+        $this->localGroupRetirements ??= new WeakMap();
+        $queue = $this->localGroupRetirements[$target] ??= new SplQueue();
+        $unknownNames = $this->groupOperationNames[$key][self::UNCONFIRMED_GROUP_GENERATION] ?? [];
+        $unknownPrefixes = $this->groupOperationPrefixes[$key][self::UNCONFIRMED_GROUP_GENERATION] ?? [];
+        unset($this->groupOperationNames[$key][self::UNCONFIRMED_GROUP_GENERATION],
+            $this->groupOperationPrefixes[$key][self::UNCONFIRMED_GROUP_GENERATION]);
+        $queue->enqueue([
+            $through, $this->releaseLocalGroupGenerations($target, $through, $unknownNames, $unknownPrefixes, $this->subscriptionSequence),
+        ]);
+        $this->cleanup->schedule($this->finishLocalGroupRetirement($target, $through));
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket whose pending cleanup an order must await
+     * @param ?int $through Last cutoff to advance, or the current end of this socket's queue
+     * @return Generator<int, void> Visits shared with the registry's scheduled cleanup
+     */
+    public function finishLocalGroupRetirement(BrowserDeliveryTarget $target, ?int $through = null): Generator
+    {
+        $queue = $this->localGroupRetirements[$target] ?? null;
+        if ($queue === null || $queue->isEmpty()) {
+            return;
+        }
+        $through ??= $queue->top()[0];
+        while (!$queue->isEmpty() && $queue->bottom()[0] <= $through) {
+            yield;
+            if ($queue->isEmpty() || $queue->bottom()[0] > $through) {
+                return;
+            }
+            [, $cleanup] = $queue->bottom();
+            if ($cleanup->valid()) {
+                $cleanup->next();
+            } else {
+                $queue->dequeue();
+            }
+        }
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket owning the old records
+     * @param int $through Last retired generation
+     * @param array<string, WeakReference<GroupOperationBasis>> $unknownNames Detached observations without a generation
+     * @param array<string, WeakReference<GroupOperationBasis>> $unknownPrefixes Detached prefix observations without a generation
+     * @param int $updateTail Last preparation slot before this cutoff
+     * @return Generator<int, void> One visit or physical release per step
+     */
+    private function releaseLocalGroupGenerations(
+        BrowserDeliveryTarget $target, int $through, array $unknownNames, array $unknownPrefixes, int $updateTail,
+    ): Generator {
+        $key = $target->acceptKey;
+        $current = fn (): bool => $target->getClient() !== null
+            && (($this->localGroupGenerations[$key][0] ?? $target) === $target)
+            && ($this->groupMembershipCutoffs[$key] ?? -1) >= $through;
+        yield;
+        foreach (($this->groupNameIndexes[$key] ?? null)?->candidates() ?? [] as $slot) {
+            if (!$current()) {
+                break;
+            }
+            $name = $this->groupNames[$key][$slot] ?? null;
+            $membership = $name === null ? null : ($this->groups[$key][$name] ?? null);
+            if ($membership !== null && ($membership->target === $target || $membership->target === null)
+                && $membership->membershipGeneration <= $through) {
+                $this->removeGroupMembership($key, $name, logicalChange: false);
+            }
+            yield;
+        }
+        yield from $this->releaseLocalGroupGenerationsFrom($this->groupOperationNames, $key, $through, $current);
+        yield from $this->releaseLocalGroupGenerationsFrom($this->groupOperationPrefixes, $key, $through, $current);
+        yield from $this->releaseLocalGroupGenerationsFrom($this->preparedLocalGroupJoins, $key, $through, $current);
+        foreach ($this->localGroupUpdateCandidates($key, $updateTail) as $id => $update) {
+            if (!$current()) {
+                break;
+            }
+            if ($update->target === $target && $update->generation <= $through) {
+                $this->revokeLocalGroupUpdate($target, $id);
+            }
+            yield;
+        }
+        $names = DeliveryCleanup::release($unknownNames);
+        $unknownNames = [];
+        $prefixes = DeliveryCleanup::release($unknownPrefixes);
+        $unknownPrefixes = [];
+        yield from $names;
+        yield from $prefixes;
+    }
+
+    /**
+     * @param array<string, array<int|string, array<string, mixed>>> $index Live generations of observations or joins
+     * @param string $key Original connection
+     * @param int $through Last retired generation
+     * @param Closure(): bool $current Whether the original cutoff still belongs to the socket
+     * @return Generator<int, void> Generation visits and detached slots
+     */
+    private function releaseLocalGroupGenerationsFrom(array &$index, string $key, int $through, Closure $current): Generator
+    {
+        if (!isset($index[$key])) {
+            return;
+        }
+        foreach ($index[$key] as $generation => &$entry) {
+            unset($entry);
+            yield;
+            if (!$current()) {
+                return;
+            }
+            if (is_int($generation) && $generation <= $through && isset($index[$key][$generation])) {
+                $released = DeliveryCleanup::release($index[$key][$generation]);
+                unset($index[$key][$generation]);
+                yield from $released;
+            }
+        }
+        if (($index[$key] ?? null) === []) {
+            unset($index[$key]);
+        }
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact local address being resolved
+     * @return ?int Highest confirmed generation held for this address
+     */
+    public function observedLocalGroupGeneration(BrowserDeliveryTarget $target): ?int
+    {
+        [$observedTarget, $generation] = $this->localGroupGenerations[$target->acceptKey] ?? [null, null];
+        return $observedTarget === $target ? $generation : null;
+    }
+
+    /** @param BrowserDeliveryTarget $target Retired index entry that cannot accept new group operations */
+    public function releaseLocalGroups(BrowserDeliveryTarget $target): void
+    {
+        $key = $target->acceptKey;
+        $observedTarget = $this->localGroupGenerations[$key][0] ?? null;
+        if ($observedTarget === null || $observedTarget === $target) {
+            $this->unsubscribeFromAllGroups($key);
+        }
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact address applying the order
+     * @param int $generation Identity generation named by the order
+     * @return bool Whether the address still admits an operation at this generation
+     */
+    public function admitsLocalGroupGeneration(BrowserDeliveryTarget $target, int $generation): bool
+    {
+        return $target->getClient() !== null && ($this->localGroupGenerations[$target->acceptKey] ?? null) === [$target, $generation]
+            && (!isset($this->groupMembershipCutoffs[$target->acceptKey]) || $generation > $this->groupMembershipCutoffs[$target->acceptKey]);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact address whose family is being read
+     * @param string $family Declared group family
+     * @param int $generation Current identity generation
+     * @return list<string> Full names in this family on the exact address and generation
+     */
+    public function localGroupFamilyNames(BrowserDeliveryTarget $target, string $family, int $generation): array
+    {
+        $names = [];
+        foreach ($this->groups[$target->acceptKey] ?? [] as $group => $subscription) {
+            if ($subscription->target === $target && $subscription->membershipGeneration === $generation
+                && GroupNameMatch::belongsToFamily((string)$group, $family)) {
+                $names[] = (string)$group;
+            }
+        }
+        return $names;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact address changing the family
+     * @param string $family Declared family to clear
+     * @param int $generation Current identity generation
+     * @return ConnectionOrderResult Whether an existing family membership was removed
+     */
+    public function leaveLocalGroupFamily(BrowserDeliveryTarget $target, string $family, int $generation): ConnectionOrderResult
+    {
+        $names = $this->localGroupFamilyNames($target, $family, $generation);
+        foreach ($names as $group) {
+            $this->unsubscribeFromGroup($target->acceptKey, $group);
+        }
+        return $names === [] ? ConnectionOrderResult::Absent : ConnectionOrderResult::Applied;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket that received the browser request
+     * @param int $generation Confirmed identity of the original request
+     * @param string $requested Name sent by the browser
+     * @param string $attemptId Socket master's identity for this one browser request
+     */
+    public function rememberLocalGroupJoin(BrowserDeliveryTarget $target, int $generation, string $requested, string $attemptId): void
+    {
+        $this->preparedLocalGroupJoins[$target->acceptKey][$generation][$requested][$attemptId] = true;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket that received the browser request
+     * @param int $generation Confirmed identity of the original request
+     * @param string $requested Name sent by the browser
+     * @param string $attemptId Socket master's identity for the pending request
+     * @return bool Whether the original request still awaits admission
+     */
+    public function hasLocalGroupJoin(BrowserDeliveryTarget $target, int $generation, string $requested, string $attemptId): bool
+    {
+        return $this->admitsLocalGroupGeneration($target, $generation)
+            && isset($this->preparedLocalGroupJoins[$target->acceptKey][$generation][$requested][$attemptId]);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket that received the browser request
+     * @param int $generation Confirmed identity of the original request
+     * @param string $group Full name chosen by the admitting owner, or the requested name for a refusal
+     * @param string $attemptId Socket master's identity for this one browser request
+     * @return ?string Consumed original requested name, absent when the attempt has ended
+     */
+    public function consumeLocalGroupJoin(BrowserDeliveryTarget $target, int $generation, string $group, string $attemptId): ?string
+    {
+        $requested = $group;
+        if (!$this->hasLocalGroupJoin($target, $generation, $requested, $attemptId)) {
+            $requested = GroupNameMatch::parameterizedBase($group);
+            if ($requested === null || !$this->hasLocalGroupJoin($target, $generation, $requested, $attemptId)) {
+                return null;
+            }
+        }
+        $key = $target->acceptKey;
+        unset($this->preparedLocalGroupJoins[$key][$generation][$requested][$attemptId]);
+        if ($this->preparedLocalGroupJoins[$key][$generation][$requested] === []) {
+            $this->dropLocalGroupJoins($key, $generation, $requested);
+        }
+
+        return $requested;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket that received the browser unsubscribe
+     * @param int $generation Confirmed identity of the unsubscribe
+     * @param string $requested Original name the browser no longer wants
+     * @return array<string, true|WorkerClient|PeerNodeSession> Removed IDs and their original handoff addresses
+     */
+    public function cancelLocalGroupJoins(BrowserDeliveryTarget $target, int $generation, string $requested): array
+    {
+        if (!$this->admitsLocalGroupGeneration($target, $generation)) {
+            return [];
+        }
+        $key = $target->acceptKey;
+        $canceled = $this->preparedLocalGroupJoins[$key][$generation][$requested] ?? [];
+        $this->dropLocalGroupJoins($key, $generation, $requested);
+        $membership = $this->groups[$key][$requested] ?? null;
+        if ($membership?->target === $target && $membership->membershipGeneration === $generation) {
+            $base = GroupNameMatch::parameterizedBase($requested);
+            if ($base !== null) {
+                $canceled += $this->preparedLocalGroupJoins[$key][$generation][$base] ?? [];
+                $this->dropLocalGroupJoins($key, $generation, $base);
+            }
+        }
+        return $canceled;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact original socket
+     * @param int $generation Generation admitted before handoff
+     * @param string $requested Original requested name
+     * @param string $attemptId Exact prepared admission being handed off
+     * @param WorkerClient|PeerNodeSession $origin Original IPC or remote agent-master process
+     */
+    public function noteLocalGroupJoinHandoff(
+        BrowserDeliveryTarget $target, int $generation, string $requested, string $attemptId, WorkerClient|PeerNodeSession $origin,
+    ): void {
+        if ($this->hasLocalGroupJoin($target, $generation, $requested, $attemptId)) {
+            $key = $target->acceptKey;
+            if ($this->preparedLocalGroupJoins[$key][$generation][$requested][$attemptId] === true) {
+                $this->preparedLocalGroupJoins[$key][$generation][$requested][$attemptId] = $origin;
+            }
+        }
+    }
+
+    /**
+     * @param string $key Exact connection's key after checking its authority
+     * @param int $generation Generation owning the pending requests
+     * @param string $requested Request bucket to retire
+     */
+    private function dropLocalGroupJoins(string $key, int $generation, string $requested): void
+    {
+        if (!isset($this->preparedLocalGroupJoins[$key][$generation][$requested])) {
+            return;
+        }
+        $this->cleanup->retire($this->preparedLocalGroupJoins[$key][$generation][$requested]);
+        unset($this->preparedLocalGroupJoins[$key][$generation][$requested]);
+        if ($this->preparedLocalGroupJoins[$key][$generation] === []) {
+            unset($this->preparedLocalGroupJoins[$key][$generation]);
+        }
+        if ($this->preparedLocalGroupJoins[$key] === []) {
+            unset($this->preparedLocalGroupJoins[$key]);
+        }
+    }
+
+    /**
+     * @param string $operationId Server-issued id of the pending update
+     * @param PreparedGroupUpdate $update Original address, name and admission basis
+     * @return ?string Operation id ready for dispatch, absent when the original membership has ended
+     */
+    public function rememberLocalGroupUpdate(string $operationId, PreparedGroupUpdate $update): ?string
+    {
+        $key = $update->target->acceptKey;
+        $subscription = $this->groups[$key][$update->group] ?? null;
+        if ($subscription?->target !== $update->target || $subscription->membershipGeneration !== $update->generation
+            || !$update->authority->isCurrent()) {
+            return null;
+        }
+        $updates = $this->preparedLocalGroupUpdates[$key] ??= new RtMetadataMap();
+        $slot = $updates->get($operationId)[0] ?? ++$this->subscriptionSequence;
+        $updates->put($operationId, [$slot, $update]);
+        ($this->preparedLocalGroupUpdateIds[$key] ??= new RtMetadataMap())->put((string)$slot, $operationId);
+        ($this->preparedLocalGroupUpdateIndexes[$key] ??= new SignalHoldIndex())->add($slot);
+        return $operationId;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original socket address
+     * @param string $operationId Server-issued id whose verdict can no longer be delivered
+     */
+    public function revokeLocalGroupUpdate(BrowserDeliveryTarget $target, string $operationId): void
+    {
+        $key = $target->acceptKey;
+        $updates = $this->preparedLocalGroupUpdates[$key] ?? null;
+        [$slot, $update] = $updates?->get($operationId) ?? [null, null];
+        if ($update?->target !== $target) {
+            return;
+        }
+        $updates->forget($operationId);
+        $this->preparedLocalGroupUpdateIds[$key]->forget((string)$slot);
+        $this->preparedLocalGroupUpdateIndexes[$key]->remove($slot);
+        if ($updates->isEmpty()) {
+            unset($this->preparedLocalGroupUpdates[$key], $this->preparedLocalGroupUpdateIds[$key], $this->preparedLocalGroupUpdateIndexes[$key]);
+        }
+    }
+
+    /**
+     * @param string $key Exact connection whose update slots are visited
+     * @param ?int $tail Last preparation included, absent for the current cohort
+     * @return Generator<string, PreparedGroupUpdate> One live update per visit, including across settled slots
+     */
+    private function localGroupUpdateCandidates(string $key, ?int $tail = null): Generator
+    {
+        $index = $this->preparedLocalGroupUpdateIndexes[$key] ?? null;
+        foreach ($index?->candidates($tail) ?? [] as $slot) {
+            if (($this->preparedLocalGroupUpdateIndexes[$key] ?? null) !== $index) {
+                return;
+            }
+            $id = $this->preparedLocalGroupUpdateIds[$key]->get((string)$slot);
+            yield $id => $this->preparedLocalGroupUpdates[$key]->get($id)[1];
+        }
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket accepting the owner's update verdict
+     * @param int $generation Currently confirmed generation
+     * @param string $group Full name sent to the owner
+     * @param string $operationId Original pending update
+     * @param array<string, string> $params Parameters admitted by the owner
+     * @return ConnectionOrderResult Exact disposition after testing and consuming the original basis
+     */
+    public function applyPreparedLocalGroupUpdate(
+        BrowserDeliveryTarget $target, int $generation, string $group, string $operationId, array $params,
+    ): ConnectionOrderResult {
+        $key = $target->acceptKey;
+        $update = ($this->preparedLocalGroupUpdates[$key] ?? null)?->get($operationId)[1] ?? null;
+        if ($update?->target !== $target || $update->generation !== $generation || $update->group !== $group) {
+            return ConnectionOrderResult::Stale;
+        }
+        $this->revokeLocalGroupUpdate($target, $operationId);
+        if (!$update->authority->isCurrent()) {
+            return ConnectionOrderResult::Stale;
+        }
+        $subscription = $this->groups[$key][$group] ?? null;
+        if ($subscription === null) {
+            return ConnectionOrderResult::Absent;
+        }
+        $this->mergeGroupParams($key, $group, $subscription, $params);
+        return ConnectionOrderResult::Applied;
     }
 
     /**
@@ -508,7 +970,9 @@ final class SubscriptionRegistry
      */
     public function groupMembershipGeneration(string $acceptKey, string $group): ?int
     {
-        return ($this->groups[$acceptKey][$group] ?? null)?->membershipGeneration;
+        $subscription = $this->groups[$acceptKey][$group] ?? null;
+        return $subscription !== null && $this->isCurrentGroupSubscription($acceptKey, $group, $subscription)
+            ? $subscription->membershipGeneration : null;
     }
 
     /**
@@ -524,14 +988,25 @@ final class SubscriptionRegistry
         if ($acceptKey === '') {
             return;
         }
-        if (!isset($this->groups[$acceptKey][$group])) {
+        $subscription = $this->groups[$acceptKey][$group] ?? null;
+        if ($subscription === null) {
             throw new GroupSubscriptionNotFoundException($acceptKey, $group);
         }
 
-        $this->invalidateGroupOperationBases($acceptKey, $group);
-        $this->groups[$acceptKey][$group] = $this->groups[$acceptKey][$group]->withMergedParams($params);
-        $this->groupGenerations[$acceptKey][$group] = ++$this->subscriptionSequence;
-        $this->groupRevisions[$acceptKey] = $this->subscriptionSequence;
+        $this->mergeGroupParams($acceptKey, $group, $subscription, $params);
+    }
+
+    /**
+     * @param string $acceptKey Client accept key
+     * @param string $group Existing full group name
+     * @param GroupSubscription $subscription Exact current record
+     * @param array<string, mixed> $params Params to merge on top of the current ones
+     */
+    private function mergeGroupParams(string $acceptKey, string $group, GroupSubscription $subscription, array $params): void
+    {
+        $revision = ++$this->subscriptionSequence;
+        $this->groups[$acceptKey][$group] = $subscription->withMergedParams($params, $revision);
+        $this->groupRevisions[$acceptKey] = $revision;
     }
 
     /**
@@ -539,7 +1014,7 @@ final class SubscriptionRegistry
      * A later join never inherits the authority of a lookup that found no original membership.
      *
      * @param string $acceptKey Original connection
-     * @return ?int Membership-set revision, absent for an empty set
+     * @return ?int Group lookup revision, absent for an empty set
      */
     public function groupSubscriptionRevision(string $acceptKey): ?int
     {
@@ -550,18 +1025,20 @@ final class SubscriptionRegistry
      * @param string $acceptKey Original connection
      * @param string $group Exact name or absent lookup prefix
      * @param bool $prefix Whether descendant names also invalidate the observation
-     * @return GroupOperationBasis Shared observation for the current name lifetime
+     * @param ?int $membershipGeneration Generation established for the operation
+     * @return GroupOperationBasis Shared observation for the current name and identity lifetime
      */
-    public function groupOperationBasis(string $acceptKey, string $group, bool $prefix): GroupOperationBasis
+    public function groupOperationBasis(string $acceptKey, string $group, bool $prefix, ?int $membershipGeneration): GroupOperationBasis
     {
         $observations = &$this->groupOperationNames;
         if ($prefix) {
             $observations = &$this->groupOperationPrefixes;
         }
-        $basis = ($observations[$acceptKey][$group] ?? null)?->get();
+        $generation = $membershipGeneration ?? self::UNCONFIRMED_GROUP_GENERATION;
+        $basis = ($observations[$acceptKey][$generation][$group] ?? null)?->get();
         if ($basis === null) {
-            $basis = new GroupOperationBasis(WeakReference::create($this), $acceptKey, $group, $prefix);
-            $observations[$acceptKey][$group] = WeakReference::create($basis);
+            $basis = new GroupOperationBasis(WeakReference::create($this), $acceptKey, $group, $prefix, $membershipGeneration);
+            $observations[$acceptKey][$generation][$group] = WeakReference::create($basis);
         }
         return $basis;
     }
@@ -572,8 +1049,13 @@ final class SubscriptionRegistry
      */
     public function isCurrentGroupOperationBasis(GroupOperationBasis $basis): bool
     {
-        return ($basis->prefix ? ($this->groupOperationPrefixes[$basis->acceptKey][$basis->group] ?? null)
-            : ($this->groupOperationNames[$basis->acceptKey][$basis->group] ?? null))?->get() === $basis;
+        $cutoff = $this->groupMembershipCutoffs[$basis->acceptKey] ?? null;
+        if ($cutoff !== null && $basis->membershipGeneration !== null && $basis->membershipGeneration <= $cutoff) {
+            return false;
+        }
+        $generation = $basis->membershipGeneration ?? self::UNCONFIRMED_GROUP_GENERATION;
+        return ($basis->prefix ? ($this->groupOperationPrefixes[$basis->acceptKey][$generation][$basis->group] ?? null)
+            : ($this->groupOperationNames[$basis->acceptKey][$generation][$basis->group] ?? null))?->get() === $basis;
     }
 
     /** @param GroupOperationBasis $basis Last observer retiring; a newer observation keeps its own slot */
@@ -583,8 +1065,12 @@ final class SubscriptionRegistry
         if ($basis->prefix) {
             $observations = &$this->groupOperationPrefixes;
         }
-        if (($observations[$basis->acceptKey][$basis->group] ?? null)?->get() === $basis) {
-            unset($observations[$basis->acceptKey][$basis->group]);
+        $generation = $basis->membershipGeneration ?? self::UNCONFIRMED_GROUP_GENERATION;
+        if (($observations[$basis->acceptKey][$generation][$basis->group] ?? null)?->get() === $basis) {
+            unset($observations[$basis->acceptKey][$generation][$basis->group]);
+            if ($observations[$basis->acceptKey][$generation] === []) {
+                unset($observations[$basis->acceptKey][$generation]);
+            }
             if ($observations[$basis->acceptKey] === []) {
                 unset($observations[$basis->acceptKey]);
             }
@@ -646,13 +1132,25 @@ final class SubscriptionRegistry
         }
 
         $this->invalidateGroupOperationBases($acceptKey, $group);
+        $this->removeGroupMembership($acceptKey, $group);
+    }
+
+    /**
+     * @param string $acceptKey Connection that holds this membership
+     * @param string $group Name of an existing membership
+     * @param bool $logicalChange Whether this removal still changes the eligible group set
+     */
+    private function removeGroupMembership(string $acceptKey, string $group, bool $logicalChange = true): void
+    {
         $slot = $this->groupNameSlots[$acceptKey][$group];
         $this->groupNameIndexes[$acceptKey]->remove($slot);
         unset($this->groupNameSlots[$acceptKey][$group], $this->groupNames[$acceptKey][$slot],
             $this->groupGenerations[$acceptKey][$group], $this->groups[$acceptKey][$group]);
-        $this->groupRevisions[$acceptKey] = ++$this->subscriptionSequence;
+        if ($logicalChange) {
+            $this->groupRevisions[$acceptKey] = ++$this->subscriptionSequence;
+        }
         if ($this->groups[$acceptKey] === []) {
-            $this->retireGroupMemberships($acceptKey);
+            $this->retireGroupMemberships($acceptKey, keepRevision: !$logicalChange);
         }
     }
 
@@ -662,7 +1160,7 @@ final class SubscriptionRegistry
      * The person behind a connection changing ends every group membership it held
      * (HIL-1284); the page subscription, table windows, facet requests, focus and
      * delivery marks belong to the page and stay, so this is not {@see unsubscribeFromAll()}.
-     * Explicit leave_all revokes all pending group operations even when no memberships remain.
+     * Generation-scoped leave ends all observations of the retired identities, including absent names.
      *
      * @param string $acceptKey Client accept key
      * @param ?int $throughMembershipGeneration Largest generation to remove, or null for connection cleanup
@@ -680,14 +1178,30 @@ final class SubscriptionRegistry
             $this->groupMembershipCutoffs[$acceptKey] = $throughMembershipGeneration;
             foreach ($this->groups[$acceptKey] ?? [] as $group => $subscription) {
                 if ($subscription->membershipGeneration <= $throughMembershipGeneration) {
-                    $this->unsubscribeFromGroup($acceptKey, $group);
+                    $this->removeGroupMembership($acceptKey, $group);
                 }
             }
-            if (isset($this->groups[$acceptKey])) {
-                return;
+            $this->retireGroupOperationGenerations($this->groupOperationNames, $acceptKey, $throughMembershipGeneration);
+            $this->retireGroupOperationGenerations($this->groupOperationPrefixes, $acceptKey, $throughMembershipGeneration);
+            $this->retireLocalGroupJoinsThrough($acceptKey, $throughMembershipGeneration);
+            foreach ($this->localGroupUpdateCandidates($acceptKey) as $id => $update) {
+                if ($update->generation <= $throughMembershipGeneration) {
+                    $this->revokeLocalGroupUpdate($update->target, $id);
+                }
             }
+            return;
         }
 
+        if (isset($this->preparedLocalGroupUpdateIndexes[$acceptKey])) {
+            RtNativeRetirement::retireIndex($this->preparedLocalGroupUpdateIndexes[$acceptKey]);
+            unset($this->preparedLocalGroupUpdateIndexes[$acceptKey], $this->preparedLocalGroupUpdates[$acceptKey],
+                $this->preparedLocalGroupUpdateIds[$acceptKey]);
+        }
+        unset($this->groupMembershipCutoffs[$acceptKey], $this->localGroupGenerations[$acceptKey]);
+        if (isset($this->preparedLocalGroupJoins[$acceptKey])) {
+            $this->cleanup->retire($this->preparedLocalGroupJoins[$acceptKey]);
+            unset($this->preparedLocalGroupJoins[$acceptKey]);
+        }
         if (isset($this->groupOperationNames[$acceptKey])) {
             $this->cleanup->retire($this->groupOperationNames[$acceptKey]);
         }
@@ -696,6 +1210,24 @@ final class SubscriptionRegistry
         }
         unset($this->groupOperationNames[$acceptKey], $this->groupOperationPrefixes[$acceptKey]);
         $this->retireGroupMemberships($acceptKey);
+        unset($this->groupRevisions[$acceptKey]);
+    }
+
+    /**
+     * @param string $acceptKey Exact original connection key
+     * @param int $throughGeneration Largest generation covered by the retirement
+     */
+    public function retireLocalGroupJoinsThrough(string $acceptKey, int $throughGeneration): void
+    {
+        foreach ($this->preparedLocalGroupJoins[$acceptKey] ?? [] as $generation => $joins) {
+            if ($generation <= $throughGeneration) {
+                $this->cleanup->retire($joins);
+                unset($this->preparedLocalGroupJoins[$acceptKey][$generation]);
+            }
+        }
+        if (($this->preparedLocalGroupJoins[$acceptKey] ?? null) === []) {
+            unset($this->preparedLocalGroupJoins[$acceptKey]);
+        }
     }
 
     /**
@@ -707,7 +1239,10 @@ final class SubscriptionRegistry
     {
         $this->forgetNodePage($acceptKey);
         $this->forgetPageState($acceptKey);
-        $this->unsubscribeFromAllGroups($acceptKey);
+        // A live local address ends at the physical close. The terminal signal still retires legacy mirrors.
+        if (($this->localGroupGenerations[$acceptKey][0] ?? null)?->getClient() === null) {
+            $this->unsubscribeFromAllGroups($acceptKey);
+        }
     }
 
     /**
@@ -1262,7 +1797,8 @@ final class SubscriptionRegistry
     {
         $keys = [];
         foreach ($this->groups as $acceptKey => $groups) {
-            if (isset($groups[$group])) {
+            $subscription = $groups[$group] ?? null;
+            if ($subscription !== null && $this->isCurrentGroupSubscription((string)$acceptKey, $group, $subscription)) {
                 $keys[] = $acceptKey;
             }
         }
@@ -1283,6 +1819,22 @@ final class SubscriptionRegistry
     }
 
     /**
+     * @param BrowserDeliveryTarget $target Exact recipient of the answer
+     * @param string $group Full group name admitted by the original join
+     * @param int $generation Identity of the connection at admission
+     * @param string $groupOperationId Exact join order that paid the wait
+     * @return ?GroupSubscription Captured authority of the answer, absent once the original record is gone
+     */
+    public function confirmedGroupSubscription(
+        BrowserDeliveryTarget $target, string $group, int $generation, string $groupOperationId,
+    ): ?GroupSubscription {
+        $subscription = $this->groups[$target->acceptKey][$group] ?? null;
+        return $subscription?->target === $target && $subscription->membershipGeneration === $generation
+            && $subscription->groupOperationId === $groupOperationId && $this->isCurrentGroupSubscription($target->acceptKey, $group, $subscription)
+            ? $subscription : null;
+    }
+
+    /**
      * @param string $acceptKey Original subscribed connection
      * @param string $group Original full group name
      * @param GroupSubscription $subscription Captured immutable membership
@@ -1290,7 +1842,10 @@ final class SubscriptionRegistry
      */
     public function isCurrentGroupSubscription(string $acceptKey, string $group, GroupSubscription $subscription): bool
     {
-        return ($this->groups[$acceptKey][$group] ?? null) === $subscription;
+        $cutoff = $this->groupMembershipCutoffs[$acceptKey] ?? null;
+        return ($this->groups[$acceptKey][$group] ?? null) === $subscription
+            && ($cutoff === null || $subscription->membershipGeneration > $cutoff)
+            && ($subscription->target === null || $subscription->target->getClient() !== null);
     }
 
     /**
@@ -1308,8 +1863,9 @@ final class SubscriptionRegistry
      * Retires membership storage without revoking independent operations already prepared on this connection.
      *
      * @param string $acceptKey Connection whose membership indices are no longer needed
+     * @param bool $keepRevision Whether this release follows a published logical cutoff
      */
-    private function retireGroupMemberships(string $acceptKey): void
+    private function retireGroupMemberships(string $acceptKey, bool $keepRevision = false): void
     {
         $slot = $this->groupConnectionSlots[$acceptKey] ?? null;
         if ($slot === null) {
@@ -1325,7 +1881,10 @@ final class SubscriptionRegistry
         $this->groupConnectionIndex->remove($slot);
         unset($this->groups[$acceptKey], $this->groupConnectionSlots[$acceptKey], $this->groupConnections[$slot],
             $this->groupNameIndexes[$acceptKey], $this->groupNameSlots[$acceptKey], $this->groupNames[$acceptKey],
-            $this->groupGenerations[$acceptKey], $this->groupRevisions[$acceptKey]);
+            $this->groupGenerations[$acceptKey]);
+        if (!$keepRevision) {
+            unset($this->groupRevisions[$acceptKey]);
+        }
         $this->cleanup->retire($memberships);
         $this->cleanup->schedule(self::releaseGroupNameIndex($index));
     }
@@ -1336,21 +1895,54 @@ final class SubscriptionRegistry
      */
     private function invalidateGroupOperationBases(string $acceptKey, string $group): void
     {
-        unset($this->groupOperationNames[$acceptKey][$group]);
+        foreach ($this->localGroupUpdateCandidates($acceptKey) as $id => $update) {
+            if ($update->group === $group) {
+                $this->revokeLocalGroupUpdate($update->target, $id);
+            }
+        }
+        foreach (array_keys($this->groupOperationNames[$acceptKey] ?? []) as $generation) {
+            unset($this->groupOperationNames[$acceptKey][$generation][$group]);
+            if ($this->groupOperationNames[$acceptKey][$generation] === []) {
+                unset($this->groupOperationNames[$acceptKey][$generation]);
+            }
+        }
         if (($this->groupOperationNames[$acceptKey] ?? null) === []) {
             unset($this->groupOperationNames[$acceptKey]);
         }
-        $prefix = $group;
-        while (true) {
-            unset($this->groupOperationPrefixes[$acceptKey][$prefix]);
-            $separator = strrpos($prefix, ':');
-            if ($separator === false) {
-                break;
+        foreach (array_keys($this->groupOperationPrefixes[$acceptKey] ?? []) as $generation) {
+            $prefix = $group;
+            while (true) {
+                unset($this->groupOperationPrefixes[$acceptKey][$generation][$prefix]);
+                $separator = strrpos($prefix, ':');
+                if ($separator === false) {
+                    break;
+                }
+                $prefix = substr($prefix, 0, $separator);
             }
-            $prefix = substr($prefix, 0, $separator);
+            if ($this->groupOperationPrefixes[$acceptKey][$generation] === []) {
+                unset($this->groupOperationPrefixes[$acceptKey][$generation]);
+            }
         }
         if (($this->groupOperationPrefixes[$acceptKey] ?? null) === []) {
             unset($this->groupOperationPrefixes[$acceptKey]);
+        }
+    }
+
+    /**
+     * @param array<string, array<int|string, array<string, WeakReference<GroupOperationBasis>>>> $observations Exact or prefix index
+     * @param string $acceptKey Connection whose identity changed
+     * @param int $through Highest generation retired by the change
+     */
+    private function retireGroupOperationGenerations(array &$observations, string $acceptKey, int $through): void
+    {
+        foreach ($observations[$acceptKey] ?? [] as $generation => $names) {
+            if ($generation === self::UNCONFIRMED_GROUP_GENERATION || $generation <= $through) {
+                unset($observations[$acceptKey][$generation]);
+                $this->cleanup->retire($names);
+            }
+        }
+        if (($observations[$acceptKey] ?? null) === []) {
+            unset($observations[$acceptKey]);
         }
     }
 
@@ -1419,8 +2011,10 @@ final class SubscriptionRegistry
     {
         foreach ($slots as $slot) {
             $acceptKey = $this->groupConnections[$slot];
-            $generation = $this->groupGenerations[$acceptKey][$group] ?? null;
-            yield $acceptKey => $generation !== null && $generation <= $cutoff ? $this->groups[$acceptKey][$group] : null;
+            $subscription = $this->groups[$acceptKey][$group] ?? null;
+            $revision = $subscription?->paramsRevision ?? $this->groupGenerations[$acceptKey][$group] ?? null;
+            yield $acceptKey => $revision !== null && $revision <= $cutoff && $subscription !== null
+                && $this->isCurrentGroupSubscription($acceptKey, $group, $subscription) ? $subscription : null;
         }
     }
 
@@ -1428,22 +2022,28 @@ final class SubscriptionRegistry
      * @param Generator<int, int> $slots Original scalar membership insertion positions
      * @param string $acceptKey Original connection
      * @param string $group Name written by the browser
-     * @param int $cutoff Last allowed membership incarnation
+     * @param int $cutoff Last allowed membership or parameter revision
      * @param ?int $exactSlot Original exact name position, absent when it was not joined
      * @return Generator<int, void, void, ?string> First still-current matching full name, or null
      */
     private function walkGroupNames(Generator $slots, string $acceptKey, string $group, int $cutoff, ?int $exactSlot): Generator
     {
         yield;
-        if ($exactSlot !== null && ($this->groupNameSlots[$acceptKey][$group] ?? null) === $exactSlot
-            && $this->groupGenerations[$acceptKey][$group] <= $cutoff) {
+        $exact = $this->groups[$acceptKey][$group] ?? null;
+        if ($exact !== null && $exactSlot !== null && ($this->groupNameSlots[$acceptKey][$group] ?? null) === $exactSlot
+            && ($exact->paramsRevision ?? $this->groupGenerations[$acceptKey][$group]) <= $cutoff
+            && $this->isCurrentGroupSubscription($acceptKey, $group, $exact)) {
             return $group;
         }
         $prefix = $group . ':';
         foreach ($slots as $slot) {
             $name = $this->groupNames[$acceptKey][$slot] ?? null;
-            if ($name !== null && str_starts_with($name, $prefix) && $this->groupGenerations[$acceptKey][$name] <= $cutoff) {
-                return $name;
+            if ($name !== null && str_starts_with($name, $prefix)) {
+                $subscription = $this->groups[$acceptKey][$name];
+                if (($subscription->paramsRevision ?? $this->groupGenerations[$acceptKey][$name]) <= $cutoff
+                    && $this->isCurrentGroupSubscription($acceptKey, $name, $subscription)) {
+                    return $name;
+                }
             }
             yield;
         }

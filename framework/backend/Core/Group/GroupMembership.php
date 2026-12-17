@@ -4,18 +4,24 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Group;
 
+use Closure;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\DeferredGroupSocketReplies;
 use Hilos\Core\Exception\InvalidArgumentException;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Core\Router\SignalType;
-use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
+use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
+use Hilos\Runtime\RtStaleness;
 
 /**
  * GroupMembership - the framework rule that a group membership does not outlive the person behind a connection (HIL-1284).
@@ -31,47 +37,98 @@ use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 final class GroupMembership
 {
     /**
-     * Puts one connection into a group the server joins it to, everywhere it is written.
-     *
-     * For a group whose name the server builds and which has no class in `Hilos::GROUPS`, so a
-     * browser cannot name it. The same two writes a group's own join makes: the membership in
-     * this worker's mirror, and the `group_join` word to the master, which keeps the fan-out list
-     * every process sends through. A repeated join is idempotent: the membership is held by the
-     * group's name ({@see SubscriptionRegistry::subscribeToGroup()}). The change of person ends it
-     * like any other ({@see self::leaveAll()}). The frame leaves the queue ahead of everything the
-     * agent queues after it.
-     *
      * @param string $acceptKey Connection being let in
-     * @param string $group Full group name the server built
-     * @param SignalSourceInterface $source Signal source of the agent letting the connection in
-     * @throws InvalidArgumentException When the join announcement cannot be named
+     * @param string $group Full group name admitted by the server
+     * @param SignalSourceInterface $source Agent letting the connection in
+     * @param ?string $family Family whose selection changes with the join
+     * @param ?Closure(?ConnectionOrderResult, ?string): void $complete Continuation of the exact server entry
+     * @param ?DeferredGroupSocketReplies $socketReplies Replies explicitly produced for this family change
+     * @throws InvalidArgumentException When the join cannot be named
      */
-    public static function join(string $acceptKey, string $group, SignalSourceInterface $source): void
-    {
-        if ($acceptKey === '') {
+    public static function join(
+        string $acceptKey, string $group, SignalSourceInterface $source, ?string $family = null, ?Closure $complete = null,
+        ?DeferredGroupSocketReplies $socketReplies = null,
+    ): void {
+        $generation = self::generation($acceptKey);
+        if ($generation === null) {
+            $complete?->__invoke(null, null);
             return;
         }
+        try {
+            $operation = new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, $generation, $group, [], $family);
+        } catch (PeerTransportException $failure) {
+            throw new InvalidArgumentException($failure->getMessage(), previous: $failure);
+        }
+        self::request($acceptKey, $source, $operation, $complete, socketReplies: $socketReplies);
+    }
 
-        Hilos::$sr?->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO(
-            acceptKey: $acceptKey,
-            group: $group,
-            params: [],
-        ));
-        Hilos::$sr?->queueSignal(
-            signalSource: $source,
-            signalType: new SignalType(SignalTypeConstants::GROUP_JOIN),
-            signalName: new SignalName(SignalTypeConstants::GROUP_JOIN),
-            signalData: new GroupJoinSignalData($group, $acceptKey, []),
-        );
+    /**
+     * @param string $acceptKey Original connection
+     * @param string $family Family the server is leaving
+     * @param SignalSourceInterface $source Agent clearing the family
+     * @param ?Closure(?ConnectionOrderResult, ?string): void $complete Continuation of the exact server entry
+     * @param ?DeferredGroupSocketReplies $socketReplies Replies explicitly produced for this family change
+     * @throws InvalidArgumentException When the operation cannot be named
+     */
+    public static function leaveFamily(
+        string $acceptKey, string $family, SignalSourceInterface $source, ?Closure $complete = null,
+        ?DeferredGroupSocketReplies $socketReplies = null,
+    ): void {
+        $generation = self::generation($acceptKey);
+        if ($generation === null) {
+            $complete?->__invoke(null, null);
+            return;
+        }
+        try {
+            $operation = new ConnectionsGroupOperation(ConnectionsOrderKind::LeaveGroupFamily, $generation, family: $family);
+        } catch (PeerTransportException $failure) {
+            throw new InvalidArgumentException($failure->getMessage(), previous: $failure);
+        }
+        self::request($acceptKey, $source, $operation, $complete, socketReplies: $socketReplies);
+    }
+
+    /**
+     * @param string $acceptKey Original connection
+     * @param SignalSourceInterface $source Agent initiating the operation
+     * @param ConnectionsGroupOperation $operation Admitted operation on its original generation
+     * @param ?Closure(?ConnectionOrderResult, ?string): void $complete Continuation of the exact request
+     * @param ?Closure(): bool $current Whether the initiating attempt still owns the effect
+     * @param ?DeferredGroupSocketReplies $socketReplies Replies explicitly produced for this family change
+     * @throws InvalidArgumentException When the operation cannot be named
+     */
+    public static function request(
+        string $acceptKey, SignalSourceInterface $source, ConnectionsGroupOperation $operation,
+        ?Closure $complete = null, ?Closure $current = null, ?DeferredGroupSocketReplies $socketReplies = null,
+    ): void {
+        if ($acceptKey === '' || Hilos::$sr === null) {
+            $complete?->__invoke(null, null);
+            return;
+        }
+        Hilos::$sr->queueSignalEnvelope(new GroupOperationDispatch($source, $acceptKey, $operation, $complete, $current, $socketReplies));
+    }
+
+    /**
+     * @param string $acceptKey Connection whose identity is being checked
+     * @return ?int Generation from a readable row, absent until it can certify the identity
+     */
+    public static function generation(string $acceptKey): ?int
+    {
+        $connections = Hilos::$rt?->connectionsRegistry();
+        if ($connections === null || RtStaleness::staleSince($connections->getCollectionName(), $acceptKey) !== null) {
+            return null;
+        }
+        try {
+            return ($connections[$acceptKey] ?? null)?->membershipGeneration;
+        } catch (RtCollectionNotReadableException | RtActionsStateCollectionNullException) {
+            return null;
+        }
     }
 
     /**
      * Ends every group membership of one connection, everywhere it was written.
      *
-     * The mirror of this worker is cleared at once; the master and, through it, every other
-     * worker learn it from the `group_leave_all` frame. The master issues the peer orders.
-     * The owner calls this after its identity write stands, before the handshake answer and
-     * before any join for the new identity.
+     * The worker orders the previous generation's cutoff before later group requests.
+     * The caller queues this after the identity write commits.
      *
      * @param string $acceptKey Connection whose person changed
      * @param int $throughMembershipGeneration Largest generation to remove
@@ -83,7 +140,6 @@ final class GroupMembership
             return;
         }
 
-        Hilos::$sr?->unsubscribeFromAllGroups($acceptKey, $throughMembershipGeneration);
         Hilos::$sr?->queueSignal(
             signalSource: new SignalSource(SignalSource::RT),
             signalType: new SignalType(SignalTypeConstants::GROUP_LEAVE_ALL),

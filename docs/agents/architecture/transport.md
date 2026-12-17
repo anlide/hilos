@@ -367,49 +367,33 @@ key names its one master. An older key form is addressed to every remote
 master then known. Reassessment is addressed to every remote node then known,
 including slaves.
 
-Before queuing group-removal work, the publisher captures all nonempty process
-starts known for each remote node. The union draws on four sources.
-
-- The node's current session.
-- A usable candidate connection with an authenticated node identity and process
-  start.
-- The last process start the publisher authenticated directly for the node.
-- Every start for the node in a neighbor's fresh, continuous membership copy
-  for that neighbor's exact current session.
-
-For each accept key, the publisher assigns one immutable `leaveGroups` order
-number to each distinct `(nodeId, start)` pair in the union. A node known only
-by name contributes no order. The set stays fixed when later handshakes or
-membership updates reveal other addresses. Local cleanup stays at the issuing
-master.
+Only the socket master receives a group order, including a `leaveGroups`
+cutoff. See [Group Operations On The Socket Master](#group-operations-on-the-socket-master).
 
 A fresh snapshot presents open orders addressed to the recipient's node. A
 resumed session uses ordinary replay. A gap or stale session does not start
 work and cannot clear an applied record. When the recipient processes a
-`close` or `leaveGroups` order on a direct session, the order's immutable
-target start must match the recipient's authenticated process start for the
-effect to run. A mismatch completes as `Absent` with the ordinary `applied`
-record. Order sequencing and partial execution can defer processing to a
-later session. Indirect membership observations leave the order debt open.
+`close` or group order on a direct session, the order's immutable target start
+must match the recipient's authenticated process start for the effect to run.
+A mismatch completes as absent. The `applied` record carries an explicit
+`absent` only for an order that requires a typed group result. Order sequencing
+and partial execution can defer processing to a later session. Indirect
+membership observations leave the order debt open.
 
 The recipient records its outcome locally before publishing `applied`. If
 that publication is lost, the same process includes the record in its snapshot
-on a new logical session and does not repeat the effect. The publisher removes
-each numbered order only after seeing its applied record. The recipient
-removes its record only after a fresh publisher snapshot confirms the order is
-absent, or the publisher's process start changes. The authenticated start
-selects the recipient's order numbers and applied records before the first
-incoming picture, even while the local outbound freeze snapshot is still in
-progress. Link cuts, session ends, timeouts, and TTLs leave the debt open. The
-issuer's own restart is the boundary of this in-memory debt (HIL-2349).
+on a new logical session without repeating the effect. The publisher removes
+each numbered order after seeing its applied record. The recipient keeps its
+record until a fresh publisher copy confirms the order is absent or the
+publisher's process start changes. The authenticated start selects the
+recipient's order numbers and applied records before the first incoming
+picture, even while the local outbound freeze snapshot is still in progress.
+Link cuts, session ends, timeouts, and TTLs leave the debt open. The issuer's
+own restart is the boundary of this in-memory debt (HIL-2349).
 
 A matching close for a rotated session's sibling socket completes after
-closing the exact physical socket or verifying its absence. A matching
-`leaveGroups` order removes memberships through its target generation and
-preserves memberships from later generations. It completes after the
-recipient's master cleanup and complete writes to every original worker link,
-or verified absence of those IPCs. Partial completion keeps the order and its
-progress. A reassessment also keeps partial progress.
+closing the exact physical socket or verifying its absence. A reassessment
+keeps partial progress.
 An open `reassessConnection` or `reassessUser` order continues in the current
 process under the same order number after the restored RT copy becomes ready.
 Its local completion requires the full frame and delimiter to be written to
@@ -419,7 +403,7 @@ recipient publishes `applied` only after its local effect is complete.
 Reassessment snapshots and changes that add a reassessment order carry
 `afterWrites`: the snapshot is marked when `orders` contains
 `reassessUser` or `reassessConnection`, and a change is marked when
-`putOrders` adds one. The index, close and `leaveGroups` orders, order
+`putOrders` adds one. The index, close and group orders, order
 removals, and applied-record changes do not add the mark by themselves. Keep
 versions of this topic in order; a newer version cannot pass a held earlier
 one. On a fresh session, an old RT position is not proof that the restored RT
@@ -463,6 +447,73 @@ after preparation.
 When you add an obligation of that kind, put it into the state its owner hands
 over; do not send it as a `reliable` frame and hope the session holds.
 
+### Group Operations On The Socket Master
+
+`requestSocketGroupOrder()` addresses each operation to one master `S`. A
+cluster accept key carries its node. For an older key, a live local socket or a
+fresh cluster connection index supplies the route. An unresolved route waits
+for a route fact while the originating attempt is still current. A known remote
+node without a witnessed start takes the unbound FIFO and binds to the first
+suitable direct session. A browser subscribe handed off by a remote S already
+supplies a witnessed start. Its first order uses that address, and a known
+replacement ends the request with `absent` before numbering. Once bound,
+`toStart` remains fixed throughout the wait and apply. When S is local, the
+same checks and outcomes run in a local queue without a peer publication.
+
+A remote order has the common fields `{id, to, toStart, kind, acceptKey}`.
+The group fields are flat alongside them.
+
+| `kind` | Additional fields | Recipient and effect |
+|---|---|---|
+| `joinGroup` | `group`, `params`, `membershipGeneration`, optional `family` and `groupJoinAttemptId` | Apply the exact pending browser attempt when its id is present. Record the full group and, with `family`, replace that family's selection. |
+| `revokeGroupJoin` | `group`, `membershipGeneration`, `groupJoinAttemptId` | A asks S to retire that pending attempt on the exact socket. A join that S already applied keeps its membership. |
+| `cancelGroupAdmission` | `membershipGeneration`, `groupJoinAttemptId` | S withdraws the unfinished admission at the original start of A, with the original `acceptKey`. |
+| `updateGroup` | `group`, `params`, `membershipGeneration`, `groupOperationId` | Apply params to the exact entry through its prepared update. |
+| `leaveGroupFamily` | `family`, `membershipGeneration` | Remove the current generation's memberships in that family. |
+| `compareGroupFamily` | `family`, optional `group`, `membershipGeneration` | Compare the held selection to the desired full name. Omit `group` for an empty target selection. |
+| `leaveGroups` | `throughMembershipGeneration` | Remove memberships and retire prepared operations through the cutoff on the socket. Later generations survive. |
+
+A server-declared `family` matches a full name or its prefix followed by `:`.
+The existing topic accounting charges for the order and result fields. Typed
+validation checks that the fields and the outcome match the kind.
+`peer_topic_snapshot` and `peer_topic_change` carry pending orders and their
+results for the life of the debt. S keeps the membership registry locally.
+
+Before applying a group operation that reads or changes a membership, S
+checks the exact live socket and the confirmed RT generation. An unread,
+stale or behind RT copy, or a live socket still waiting for its row, leaves
+the order open. A readiness fact resumes it in portions,
+with the original socket, order and start checked again. It holds that
+publisher's later work for the same key in order while other keys can proceed.
+There is no blocking wait or promise of applying in isolation before a
+confirmed fact arrives. On a confirmed higher generation S retires the old
+entries and prepared operations even if the `leaveGroups` order has yet to
+arrive. A revocation only consumes a prepared attempt. It can apply while
+the exact socket's RT row is held.
+
+`ConnectionsApplied` carries `{originNodeId, originStart, id, groupResult?}`.
+The typed group kinds, including both browser admission cancellations, require `groupResult`.
+Older kinds, including `leaveGroups`, use the ordinary receipt with the field omitted.
+
+| `groupResult` | Meaning |
+|---|---|
+| `applied` | The addressed mutation took effect, including withdrawal of an unfinished admission at A. |
+| `same` | The live socket holds exactly the desired group of the family. |
+| `different` | The live socket holds a different nonempty selection. |
+| `empty` | The live socket holds no selection in that family. |
+| `absent` | The exact recipient start, socket or required membership is absent. |
+| `stale` | The generation or the prepared operation has expired. |
+
+While both process starts and the debt are current, the same publisher start
+and order `id` retain their terminal result across link replacement or a fresh
+logical session. A repeat reuses the result and leaves the mutation applied
+once. A new publisher start retires its previous order observations and
+receipts. The peer ACK covers the numbered transport position. The applied
+record pays the addressed order and settles the originating request while it
+is live. S also settles `cancelGroupAdmission` as `absent` when an authenticated
+new start of A confirms the old recipient has gone. The browser's physical
+write happens separately after the owner builds a response.
+
 ## The Node Session
 
 Two masters keep one node session across ordinary link cuts. The link discards
@@ -474,9 +525,9 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` before activating the link. Version 47 introduced the two
-placement topics and their repair frame. Version 48 added the receiver-side
-after-write mark on marked control. Version 49 made protected-mode enable and
+`PeerProtocol::VERSION` (currently `57`) before activating the link. Version 47
+introduced the two placement topics and their repair frame. Version 48 added
+the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
 condition a legacy repeat on the closed generation observed by the caller.
 Version 50 added multipart freeze publications carrying window facts. Version 51
@@ -485,7 +536,11 @@ adds the numbered `peer_request_working` notification for confirmed agent
 signals. Version 53 adds transport byte limits to both handshake frames and
 checks admission in both directions. Version 54 adds the link-local confirmation
 and decision frames for resuming a live session without changing either
-handshake frame's fields.
+handshake frame's fields. Version 55 adds group orders addressed to one socket
+master and their exact results to `browser_connections`, including the pending
+browser join id on its order. Version 56 lets that topic revoke an unfinished
+browser join by its attempt id. Version 57 adds `cancelGroupAdmission` from
+the socket master to the original agent master.
 
 **The start number.**
 
@@ -1688,6 +1743,14 @@ thaw keeps the marks for its own episode. At publication, the
 earliest mark in that episode wins. A delayed notice after a newer episode
 has already superseded it omits those rows.
 
+When a master streams a connection snapshot as changes, the final sweep
+carries the previous row in its delete. The publisher and the original workers
+retire the pending admissions through that row's generation. The empty delete
+of a replacement keeps the admission waiting for the replacement and its
+readiness. In a direct worker snapshot, absence only retires a previously
+witnessed connection generation within the guarded scope on the original IPC.
+A row still on its way leaves the attempt waiting for the first create.
+
 The departure completes only when its original worker visits have finished
 on their transports or those transports have left service. If the immediate
 retry fails, a timer cues the
@@ -2090,6 +2153,10 @@ How a row is read:
   even when it carries no mark of its own.
 - `peer_signal`, `peer_client_signal` and `peer_client_fanout` select their
   class from the signal they carry through `frameDelivery()`.
+- Group subscription requests and their addressed browser replies can carry
+  server-created `SignalDTO.meta` on `peer_signal` and `peer_client_signal`.
+  See [Group Operations On Worker IPC](#group-operations-on-worker-ipc) for
+  the metadata carried across both transports.
 - The handshake, the link-local resume confirmation and decision, and the
   keepalive stay below the session. The session numbers none of these frames
   and carries none of them over to another link.
@@ -2151,11 +2218,14 @@ The ordinary session ACK covers the numbered position.
 | `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. `actionPageDeliveryId` optionally correlates an action with its exact in-flight ordinary page attempt. A returned related attempt stops the action before admission; proven non-delivery can return `action_error` only with `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
 | `peer_signal`, the portion of an upload | unacknowledged portions replay on a replacement link within the same session | `reliable`, inside the upload's stream | `data` | no | — | today |
 | `peer_client_signal` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. A missed browser action response can time out even when the action ran | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
-| `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
+| `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. A group publication expands locally at each recipient without forwarding again. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |
 | `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | today |
 | close order in `browser_connections` | the exact process start closes the physical socket or verifies its absence. A different start completes the order as `Absent` | `state` | `control` | no | exact recipient start and topic version | today |
-| `leaveGroups` order in `browser_connections` | the exact process start removes memberships through the previous membership generation; partial local-worker completion remains owed | `state` | `control` | no | exact recipient start and topic version | today |
+| `leaveGroups` order in `browser_connections` | the exact socket master removes memberships and prepared operations through the stated generation, or verifies absence, and returns an ordinary applied record | `state` | `control` | no | exact recipient start and topic version | today |
+| `joinGroup`, `updateGroup`, `leaveGroupFamily`, `compareGroupFamily` orders in `browser_connections` | one socket master applies or compares against the exact live socket after its RT generation is confirmed. A terminal applied record carries the kind's typed result | `state` | `control` | no | exact recipient start and topic version | today |
+| `revokeGroupJoin` order in `browser_connections` | the socket master retires the exact unfinished browser attempt, even while RT remains held. A terminal record pays the revocation debt | `state` | `control` | no | exact recipient start and topic version | today |
+| `cancelGroupAdmission` order in `browser_connections` | the original agent master confirms cancellation of the held peer subscribe directly. If it already handed off the subscribe, it sends cancellation on the original IPC. The typed receipt settles the order | `state` | `control` | no | exact recipient start and topic version | today |
 | reassessment orders in `browser_connections` | local readers wait for the restored RT copy. Complete writes to the original workers precede the applied record | `state` | `control` | yes when a snapshot contains one or a change adds one | exact recipient and topic version | today |
 | `peer_upload_reserve` | `request`, correlated by the upload itself | `data` | no | — | today |
 | `peer_upload_granted` | `reliable`, inside the upload's stream | `data` | no | — | today |
@@ -2250,6 +2320,11 @@ Why a row stands as it does, where the row itself does not say:
   as the disposition of an exact interest version or repair after its
   snapshots. An offer follows the terminal RT prefix of the holder's exact
   session. Its `originNodeId` identifies the writer of the rows.
+- **Group membership orders rely on confirmed RT at the socket master.** The
+  group fields in a connections snapshot or change add no after-write mark.
+  An operation that reads or changes membership can leave its debt open
+  until the exact socket's generation is confirmed. Generation cutoffs and
+  join revocations apply directly to the local registry.
 - **Membership uses its placement order without a mark.** A valid withdrawal
   takes effect in membership version order even while placement waits for RT.
   A placement view keeps its own topic version order and carries no mark.
@@ -2314,12 +2389,15 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `daemon_agent_signal_outcome` | lost with the sender's worker connection | `reliable` | carries the original `sendId`, `agentId`, `signalName` and one of `done`, `refused`, `expired`, `not_delivered` or `unknown`. Only `refused` has a reason and only `busy` has `until`. The master omits `addressee` only for an unrouted `refused/no_agent` or a `not_delivered` before address resolution |
 | `protected_mode_window_outcome` | settles one `requestId` on its originating IPC. The master logs the outcome if that connection leaves before the answer is written | `reliable` | today |
 | `protected_mode_request_outcome` | confirms an enable or disable on its originating IPC and exact live agent instance | `reliable` | carries `agentId`, `requestId` and terminal outcome, with refusal details or the ready cluster generation where applicable |
+| `group_operation_result` | settles one live attempt on its original IPC. A successful join carries the exact accepted membership id | `reliable` | payload `{requestId, groupResult, groupOperationId?}` |
+| `group_admission_canceled` | ends a browser admission before it has a request id, on the original IPC | `reliable` | payload `{acceptKey, membershipGeneration, groupJoinAttemptId}` |
 | **Signal outcome, worker to master** | | | |
 | `worker_agent_signal_outcome` | a complete report settles its delivery on this connection before EOF | `reliable` | today |
 | **Signals from agents, worker to master** | | | |
 | `agent_message` | lost with the worker process, and nobody is told: what its agents queued and the worker had not written is gone | `reliable` | today: carries the worker-local `sendId`; confirmed outcomes return in `daemon_agent_signal_outcome`, unconfirmed sends have none |
-| `group_join` | lost with the worker process | `reliable` | today |
-| `group_leave_all` | lost with the worker process; the master also sends it on to its other workers | `reliable` | today |
+| `group_join` | requests one join on the socket master. Its result returns to the originating IPC | `reliable` | payload `{acceptKey, group, params, membershipGeneration, requestId, family?, groupJoinAttemptId?}` |
+| `group_operation` | requests an update, family leave or family comparison on the socket master. Its result returns to the originating IPC | `reliable` | payload `{requestId, kind, acceptKey, membershipGeneration, ...}` |
+| `group_leave_all` | issues one generation cutoff to the socket master per accept key | `reliable` | payload `{acceptKeys, throughMembershipGeneration}` |
 | `page_access_reassess_user` | lost with the worker process; the master also sends it on to every worker | `reliable` | today |
 | `page_access_reassess_connections` | as `page_access_reassess_user` | `reliable` | today |
 | `worker_agent_restart_request` | lost with the worker process | `reliable` | today |
@@ -2364,6 +2442,83 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `test_cron_schedule_result` | as `test_orm_forget` | `request`, in tests only | today |
 | `test_account_operation_probe` | as `test_orm_forget` | `request`, in tests only | today |
 | `test_account_operation_probed` | as `test_orm_forget` | `request`, in tests only | today |
+
+### Group Operations On Worker IPC
+
+These messages use the `{type, payload}` worker envelope. `group_operation`
+carries the fields of `updateGroup`, `leaveGroupFamily`, or
+`compareGroupFamily` from
+[the group order table](#group-operations-on-the-socket-master).
+The ordinary `group_operation` reader rejects `revokeGroupJoin` and
+`cancelGroupAdmission`.
+`group_join` and `group_operation` carry a nonempty `requestId` unique to the
+attempt. The master assigns the independent numbered order for S. For a
+browser join, S issues `groupJoinAttemptId` after confirming its connection
+row and before handing admission to the group owner. S consumes it against
+the original socket, name and generation when the order arrives.
+The id travels in the subscription signal's trusted metadata, in `group_join`
+and in the peer `joinGroup` order. A standalone server join omits it. The
+result uses the original request id on the original worker connection and
+reaches only the originating live owner instance. The original IPC and agent
+execution both bound an unfinished browser admission. A confirmed stop report
+retires the work of the execution that stopped. Its master A issues
+`revokeGroupJoin` with `group`, `membershipGeneration` and `groupJoinAttemptId`
+when that execution or its IPC ends. A uses the original published `to` and
+`toStart` and removes any still-open join in the same version as the revocation.
+The revocation includes admissions that reached the IPC before issuing a join.
+When S is local, A consumes the prepared admission directly without a topic
+publication. A remote S applies the revocation when its copy receives it.
+Already accepted membership keeps its own id and lifetime on S.
+
+S removes the exact pending IDs on unsubscribe and sends
+`cancelGroupAdmission` to the process start that took the original handoff.
+The peer order carries `acceptKey`, `membershipGeneration` and
+`groupJoinAttemptId` alongside its ordinary topic coordinates. The result is
+`applied` when it retires an unfinished admission, `stale` when that admission
+has already ended, or `absent` when the addressed start has gone. This order
+runs while RT is held. It can withdraw the subscribe directly in A's receive
+hold. If A has handed the subscribe to an IPC, it writes
+`group_admission_canceled` there with the same three admission fields. The
+worker can withdraw the subscribe in its own receive hold. Both holds keep
+their ordinary RT release order. The same IPC frame carries confirmed physical
+closure to an affected browser admission before it has a request id. Once a
+join carries a request id, its outcome uses `group_operation_result` on the
+original IPC. Removal of a pending ID at S or confirmed closure of its socket
+can settle that browser join as `stale`. A standalone server join closed before
+application gets `absent` on its original request id. The existing unsubscribe
+handler still receives its requested and resolved names.
+
+A physical close on S, a valid closed delta, or the absence of a previously
+witnessed key in a fresh complete picture of S can end an admission while RT
+is held. Route withdrawal alone leaves it pending. On authenticating a new
+start of A, S consumes only the pending IDs found in open joins observed from
+the earlier A and addressed to this S start.
+
+The IPC `groupResult` uses the peer result values, with `failed` for a final
+local failure before admission. A positive join result carries
+`groupOperationId`, derived from the accepted order's coordinates. The other
+results omit it. The exact entry on S retains that id through retirement of
+the order and receipt. After receiving `applied`, the group owner can build
+the response. For a server join, use the result continuation for work that
+needs the membership. A handshake with a family change puts its own reply
+and any matching session rotation and action reply behind the exact IPC
+result. The original generation guards those replies when they reenter the
+worker FIFO. Independent replies have their own authority and can proceed
+during the wait. The worker queues a generation cutoff behind the preceding
+RT writes and before later group requests.
+
+`SignalDTO::toArray()` and `fromArray()` carry the server's
+`groupJoinAttemptId`, `groupOperationId`, `groupMembershipGeneration` and
+`resolvedGroup` in `meta`.
+The addressed peer signal envelopes preserve these fields. The subscription
+request reaches the worker in `DaemonAgentMessageDTO`, and the worker returns
+answers in `WorkerAgentMessageDTO`. For update and unsubscribe, S gives the
+operation its id and generation, and supplies
+`resolvedGroup` only when it resolved a held name. The original requested name
+also travels for the handler and any refusal. A join response or a content
+refusal after acceptance carries the admitted membership's id and full name.
+S checks the exact entry and generation through the first physical byte.
+The browser response and publication keep their existing wire shapes.
 
 ### Protected-Mode Window Requests
 

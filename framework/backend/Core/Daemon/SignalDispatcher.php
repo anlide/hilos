@@ -78,6 +78,9 @@ use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
@@ -547,6 +550,7 @@ class SignalDispatcher
             $state->active = $this->createSignalDispatch($signal, true, $workerServer, $webSocketServer,
                 $commandServer, $httpServer, $peerServer);
             $state->active->identityReleaseId = $identityId;
+            $state->active->identityDeadlineRefusal = $identity->identityDeadlineRefusal;
             $state->active->windowSubscribeCurrent = $identity->windowCurrent;
             unset($identity);
         } elseif ($admission === self::SIGNAL_PEER_ADMISSION) {
@@ -3051,6 +3055,10 @@ class SignalDispatcher
                     $pending = $identityRouted ? PageHandoffIdentity::current($data->acceptKey) === null
                         : (Hilos::$browser?->connectionIdentity($data->acceptKey)->pending ?? false);
                 }
+                if ($data instanceof WebSocketGroupSubscribeSignalDTO || $data instanceof WebSocketGroupUpdateSubscriptionSignalDTO
+                    || $data instanceof WebSocketGroupUnsubscribeSignalDTO) {
+                    $pending = $this->host->groupAdmissionPending($data->acceptKey);
+                }
                 $identity = $this->identitySignals()->get($id);
                 if ($identity !== null && !$this->identitySignals()->isCanceled($identity)
                     && (!$pending || $due)) {
@@ -3058,7 +3066,7 @@ class SignalDispatcher
                         Logger::error("Subscription of connection {$data->acceptKey} routed without its identity:"
                             . ' it did not arrive within ' . self::SUBSCRIPTION_IDENTITY_WAIT_TIMEOUT_MS . 'ms');
                     }
-                    $this->releaseIdentitySignal($id);
+                    $this->releaseIdentitySignal($id, expired: $pending && $due);
                 }
             }
             unset($data, $parked, $identity);
@@ -3071,15 +3079,19 @@ class SignalDispatcher
     }
 
     /**
-     * @param int $id Exact identity wait made ready by the source or by loss of the window
+     * @param int $id Exact identity wait ready to leave parking
+     * @param bool $expired Whether the original deadline found the identity still pending
      * @throws EventLoopException When the next original identity deadline cannot be armed
      */
-    private function releaseIdentitySignal(int $id): void
+    private function releaseIdentitySignal(int $id, bool $expired = false): void
     {
         $identity = $this->identitySignals()->get($id);
         $parked = $this->parkedSignals[$id] ?? null;
         if ($identity === null || $parked === null || $this->identitySignals()->isCanceled($identity)) {
             return;
+        }
+        if (!$expired) {
+            $identity->identityDeadlineRefusal = null;
         }
         $identity->stopWindowWatch?->__invoke();
         $identity->stopWindowWatch = null;
@@ -3608,10 +3620,12 @@ class SignalDispatcher
      * @param string $page Original page
      * @param ?ClusterProtectedMode $mode Coordinator of a code-admitted Maintenance subscribe
      * @param ?Closure(): bool $windowCurrent Original verification authority of that subscribe
+     * @param ?PageDeliveryRefusal $identityDeadlineRefusal Exact opening to refuse if its wait expires
      * @throws EventLoopException When the original identity deadline cannot be armed
      */
     public function parkIdentitySignal(
-        SignalDTO $signal, string $acceptKey, string $page, ?ClusterProtectedMode $mode = null, ?Closure $windowCurrent = null,
+        SignalDTO $signal, string $acceptKey, string $page, ?ClusterProtectedMode $mode = null,
+        ?Closure $windowCurrent = null, ?PageDeliveryRefusal $identityDeadlineRefusal = null,
     ): void {
         $id = ++$this->parkedSignalSequence;
         $this->parkedSignals[$id] = new ParkedSignal(
@@ -3620,8 +3634,9 @@ class SignalDispatcher
                 + self::SUBSCRIPTION_IDENTITY_WAIT_TIMEOUT_MS / TimeConstants::MS_PER_SECOND,
         );
         $this->identitySignals()->add($id, $acceptKey, $page);
+        $identity = $this->identitySignals()->get($id);
+        $identity->identityDeadlineRefusal = $identityDeadlineRefusal;
         if ($mode !== null && $windowCurrent !== null) {
-            $identity = $this->identitySignals()->get($id);
             $identity->windowCurrent = $windowCurrent;
             $owner = WeakReference::create($this);
             $identity->stopWindowWatch = $mode->watchLocalWindowAdmission(

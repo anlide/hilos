@@ -13,6 +13,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Group\DTO\GroupResponseSignalData;
 use Hilos\Core\Group\GroupSubscriptionDispatcher;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -26,6 +27,7 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /** Exercises the group join and committed catalog changes through the serving library. */
@@ -108,16 +110,25 @@ final class I18nAvailableLanguagesGroupTest extends IntegrationTestCase
         });
 
         RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
-        Hilos::$rt->connections->actions->register(self::GUEST, userId: null);
-        $this->underAgent($this->agent, function (): void {
+        $guest = Hilos::$rt->connections->actions->register(self::GUEST, userId: null);
+        $this->underAgent($this->agent, function () use ($guest): void {
             new GroupSubscriptionDispatcher($this->agent)->dispatchSubscribe(
                 new WebSocketGroupSubscribeSignalDTO(self::GUEST, self::GROUP),
                 self::GROUP,
+                $guest->membershipGeneration,
+                static fn (): bool => true,
+                static function (): void {},
             );
         });
 
-        self::assertSame(self::GROUP, Hilos::$sr->groupSubscriptionName(self::GUEST, self::GROUP));
-        $frames = $this->drainWebSocketFrames();
+        $socket = new GroupSocketFixture();
+        $socket->open(self::GUEST);
+        try {
+            $frames = $this->webSocketFrames($socket->drain());
+            self::assertSame(self::GROUP, $socket->router->groupSubscriptionName(self::GUEST, self::GROUP));
+        } finally {
+            $socket->close();
+        }
         self::assertSame([SignalTypeConstants::GROUP_RESPONSE], array_keys($frames));
         self::assertCount(1, $frames[SignalTypeConstants::GROUP_RESPONSE]);
         $response = $frames[SignalTypeConstants::GROUP_RESPONSE][0];
@@ -271,8 +282,22 @@ final class I18nAvailableLanguagesGroupTest extends IntegrationTestCase
     /** @return array<string, list<WebSocketSignalData>> Queued browser frames by signal name */
     private function drainWebSocketFrames(): array
     {
-        $frames = [];
+        $signals = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $signals[] = $signal;
+        }
+
+        return $this->webSocketFrames($signals);
+    }
+
+    /**
+     * @param list<SignalDTO> $signals Signals in queue order
+     * @return array<string, list<WebSocketSignalData>> Browser frames by signal name
+     */
+    private function webSocketFrames(array $signals): array
+    {
+        $frames = [];
+        foreach ($signals as $signal) {
             if ($signal->data instanceof WebSocketSignalData) {
                 if ($signal->signalName->getName() === HilosSignalConstants::HILOS_LANGUAGES_STATE) {
                     self::assertSame(SignalTypeConstants::WS_GROUP, $signal->signalType->getType());

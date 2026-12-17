@@ -23,12 +23,13 @@ use Hilos\Auth\AccountDeletion\AccountDeletionStateProjector;
 use Hilos\Auth\SecondFactor\DTO\SecondFactorStateSignalData;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PagePayload;
@@ -38,6 +39,9 @@ use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -53,6 +57,7 @@ use Hilos\Pages\AbstractHilosProfileSignInPage;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Profile\HilosProfileTimeZones;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -72,8 +77,10 @@ final class ProfileHeadPageTest extends IntegrationTestCase
     private int $foreignUserId;
     private int $identityId;
     private ?SignalRouter $previousRouter = null;
-    /** @var list<string> Join announcements from the most recent answer */
+    /** @var list<string> Joins applied to the socket master for the most recent answer */
     private array $joins = [];
+    private ?GroupSocketFixture $socket = null;
+    private bool $commonJoinPrecededHook = false;
 
     /** The existing Chat harness owns the handler and DB claims; this case adds its personal-factor fixture. */
     protected function setUp(): void
@@ -98,14 +105,22 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         $session = Hilos::$db->sessions->actions->createAnonymous(substr(hash('sha256', $this->nameWithDataSet()), 0, 32));
         $session->actions->bindUser($this->userId);
         Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, $this->userId, $session->token, (int)$session->id);
+        $this->socket = new GroupSocketFixture();
     }
 
     /** Restores the router and releases the case's connections; the existing harness ends the handler. */
     protected function tearDown(): void
     {
+        try {
+            $this->socket?->close();
+        } finally {
+            $this->socket = null;
+        }
         Hilos::$rt->connections->actions->clear();
         Hilos::$sr = $this->previousRouter;
         parent::tearDown();
+        // The departed socket master and its worker server still refer to each other.
+        gc_collect_cycles();
     }
 
     /** @return iterable<string, array{class-string<AbstractHilosProfileSectionPage>}> Every served Chat profile page */
@@ -140,7 +155,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         self::assertCount(1, $items);
         self::assertSame([$this->identityId], array_column($items[0][PagePayload::slots][HilosDbContext::identities], Identity::id));
         self::assertSame(SecondFactorGroup::forUser($this->userId),
-            Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
+            $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
         self::assertSame(1, count(array_keys($this->joins, SecondFactorGroup::forUser($this->userId), true)));
         self::assertNotContains(SecondFactorGroup::forUser($this->foreignUserId), $this->joins);
         self::assertArrayHasKey(PageCatalogConstants::WIRE_PAGE_LABEL, $data);
@@ -198,6 +213,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
     public function testAGuestGetsNoPersonalResponseOrGroupMembership(string $pageClass): void
     {
         Hilos::$rt->connections->actions->register('profile-head-guest', null);
+        $this->socket->open('profile-head-guest');
         Hilos::$sr = new ChatSignalRouter();
         $subscription = new WebSocketPageSubscribeSignalDTO('profile-head-guest', $pageClass::PAGE);
         Hilos::$sr->subscribeToPage($pageClass::PAGE, $subscription);
@@ -211,7 +227,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         self::assertSame(401, $refusal->data->data->httpCode);
         self::assertSame($pageClass::PAGE, $refusal->data->data->page);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
-        self::assertNull(Hilos::$sr->groupSubscriptionName('profile-head-guest', SecondFactorGroup::NAME));
+        self::assertNull($this->socket->router->groupSubscriptionName('profile-head-guest', SecondFactorGroup::NAME));
     }
 
     public function testProjectHooksPreserveEveryPayloadSectionAndCannotReplaceTheCommonSnapshot(): void
@@ -232,7 +248,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         self::assertSame(['items' => []], $payload->lists['projectList']);
         self::assertArrayHasKey(HilosProfileIdentitiesBrowserList::LIST, $payload->lists);
         self::assertSame(['projectTable' => ['rows' => []]], $payload->tables);
-        self::assertTrue($page->commonJoinedBeforeOwnHook);
+        self::assertTrue($this->commonJoinPrecededHook);
         self::assertSame(1, count(array_keys($this->joins, SecondFactorGroup::forUser($this->userId), true)));
     }
 
@@ -242,6 +258,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
      */
     private function subscribe(AbstractPage $page): PagePayload
     {
+        $this->socket->open(self::ACCEPT_KEY);
         Hilos::$sr = new ChatSignalRouter();
         Hilos::$sr->subscribeToPage($page::PAGE, new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, $page::PAGE));
         ExecutionContext::run(new ExecutionFrame(acceptKey: self::ACCEPT_KEY), function () use ($page): void {
@@ -250,9 +267,13 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         $answers = [];
         $this->joins = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->data instanceof GroupJoinSignalData) {
-                self::assertSame(self::ACCEPT_KEY, $signal->data->acceptKey);
-                $this->joins[] = $signal->data->group;
+            if ($signal instanceof GroupOperationDispatch) {
+                self::assertSame(self::ACCEPT_KEY, $signal->acceptKey);
+                self::assertSame(ConnectionOrderResult::Applied, $this->socket->apply($signal)->groupResult);
+                $this->joins[] = $signal->operation->group;
+            } elseif ($signal->signalName->getName() === ProfileHeadProjectHookPage::AFTER_RESPONSE) {
+                $this->commonJoinPrecededHook = $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME)
+                    === SecondFactorGroup::forUser($this->userId);
             } elseif ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
                 self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
                 self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
@@ -272,7 +293,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
 /** Uses an existing page address only inside this test; no product registration changes. */
 final class ProfileHeadProjectHookPage extends AbstractHilosProfileSignInPage
 {
-    public bool $commonJoinedBeforeOwnHook = false;
+    public const string AFTER_RESPONSE = 'profile_head_after_response';
 
     /**
      * @param string $acceptKey Subscribing connection
@@ -310,8 +331,11 @@ final class ProfileHeadProjectHookPage extends AbstractHilosProfileSignInPage
      */
     protected function onProfileSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
-        $userId = Hilos::$browser->resolveActionUserId($acceptKey);
-        $this->commonJoinedBeforeOwnHook = $userId !== null
-            && Hilos::$sr->groupSubscriptionName($acceptKey, SecondFactorGroup::NAME) === SecondFactorGroup::forUser($userId);
+        Hilos::$sr->queueSignal(
+            $this->getAgentSignalSource(),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName(self::AFTER_RESPONSE),
+            new SignalData([]),
+        );
     }
 }

@@ -177,6 +177,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** @var ?Closure(WebSocketClient, string): void Process-local transport index, absent after removal */
     private ?Closure $acceptKeyChanged = null;
 
+    /** @var ?Closure(): void Releases the indexed group address with the transport */
+    private ?Closure $releaseGroupAddress = null;
+
     /**
      * @var ?string Hash of this connection's session token, computed on the 101; null before the
      * handshake and for a connection that carries no session at all.
@@ -548,12 +551,19 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->socketWorkTimer?->close();
         $this->socketWorkTimer = null;
         parent::markShouldClose();
+        ($this->releaseGroupAddress)?->__invoke();
     }
 
     /** @param ?Closure(WebSocketClient, string): void $changed Owning server's index hook, removed on departure */
     public function setAcceptKeyChanged(?Closure $changed): void
     {
         $this->acceptKeyChanged = $changed;
+    }
+
+    /** @param ?Closure(): void $release Exact group-address release owned by the server */
+    public function setReleaseGroupAddress(?Closure $release): void
+    {
+        $this->releaseGroupAddress = $release;
     }
 
     /**
@@ -1317,12 +1327,14 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     }
 
     /**
-     * Discard socket-local deliveries even when a project replaces the close notification hook.
+     * Releases the group address and socket-local deliveries even when a project replaces the notification hook.
      *
      * @throws HilosException When the subclass fails to announce the close
      */
     public function close(): void
     {
+        ($this->releaseGroupAddress)?->__invoke();
+        $this->acceptKeyChanged = null;
         $this->detachEventLoop();
         $this->requestHeadDeadlineMs = null;
         $this->forceDeliveryDrain = false;
@@ -1484,7 +1496,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     private function queueDeliveryPacket(DeliveryPacket $packet): void
     {
         $bytes = $this->buildFrameHeader(strlen($packet->text), self::OPCODE_TEXT) . $packet->text;
-        if ($packet->deliveryId !== null) {
+        if ($packet->deliveryId !== null || $packet->groupAuthority !== null) {
             $fallback = $packet->unscopedText;
             $this->scopedWrites ??= new SplQueue();
             $this->scopedWrites->enqueue(new ScopedSocketWrite(
@@ -1494,8 +1506,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 $packet->recovery,
                 $fallback === null ? '' : $this->buildFrameHeader(strlen($fallback), self::OPCODE_TEXT) . $fallback,
                 $packet->reroute,
-                $packet->nodeRecovery,
-                $packet->nodeUpdateRecovery,
+                nodeRecovery: $packet->nodeRecovery,
+                nodeUpdateRecovery: $packet->nodeUpdateRecovery,
+                groupAuthority: $packet->groupAuthority,
             ));
         } elseif ($packet->subscriptionIndependentRefusal && $this->scopedWrites !== null) {
             $this->independentRefusalWrites ??= new SplQueue();
@@ -1600,12 +1613,17 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                     }
                 }
             }
-            if ($frame->deliveryId === $current && ($frame->reroute === null || $frame->reroute->currentRegistration($this->acceptKey) !== null)) {
-                if ($frame->recovery || $this->hasCurrentPageDeliveryIdentity()) {
-                    $limit = $this->scopedWrites->count() === 1 ? null : $this->scopedWrites[1]->offset - $this->writePosition;
-                    break;
+            $canWrite = $frame->groupAuthority?->__invoke() ?? false;
+            if ($frame->deliveryId !== null && $frame->deliveryId === $current
+                && ($frame->reroute === null || $frame->reroute->currentRegistration($this->acceptKey) !== null)) {
+                $canWrite = $frame->recovery || $this->hasCurrentPageDeliveryIdentity();
+                if (!$canWrite) {
+                    $this->notePageDeliveryIdentityLost();
                 }
-                $this->notePageDeliveryIdentityLost();
+            }
+            if ($canWrite) {
+                $limit = $this->scopedWrites->count() === 1 ? null : $this->scopedWrites[1]->offset - $this->writePosition;
+                break;
             }
             if ($before > 0) {
                 // This prefix may include a partial frame or bytes native TLS has already accepted.
@@ -2990,6 +3008,12 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     public function rememberPageReturnAdmission(PageReturnAdmission $admission): void
     {
         $this->notePageReturnIdentityChanged();
+        if ($admission->deliveryId !== null && $admission->deliveryId === $this->subscriptionDeliveryId
+            && $this->pageOpeningIdentity?->browser?->pending === true
+            && $this->pageOpeningSessionHash === $this->sessionTokenHash && $admission->matchesIdentity($this->acceptKey)) {
+            // The first settled verdict can follow parsing on the same socket session.
+            $this->pageOpeningIdentity = $this->pageConnectionIdentity();
+        }
         if ($admission->deliveryId === null) {
             $this->syntheticPageReturnAdmission = $admission;
         } else {

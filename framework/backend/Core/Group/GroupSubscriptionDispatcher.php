@@ -4,18 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Group;
 
+use Closure;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Constants\HttpConstants;
-use Hilos\Constants\SignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Group\Config\GroupAddressSource;
+use Hilos\Core\Group\DTO\GroupResponseSignalData;
 use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
 use Hilos\Core\Group\Exception\GroupSubscriptionException;
 use Hilos\Core\Page\PageAgentInterface;
-use Hilos\Core\Router\SignalName;
-use Hilos\Core\Router\SignalType;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
@@ -30,11 +28,10 @@ use Throwable;
  * The worker-side entry of a join. It resolves which registered class answers the name,
  * checks the name was addressed the way that class declares, builds the full name for a
  * group the server addresses itself, and hands the rest to the class
- * ({@see AbstractGroup::onSubscribe()}). Every path out of here ends in a frame: the answer
- * the group built, or a {@see GroupSubscriptionErrorSignalData} saying why there is none.
+ * ({@see AbstractGroup::onSubscribe()}). The original worker handles the receipt and
+ * queues the corresponding browser answer while the connection generation still holds.
  *
- * Built per frame rather than kept, because it holds nothing between frames: the group
- * instance belongs to one join, and everything else it reads is the facade.
+ * The dispatcher and the group instance belong to one subscription attempt.
  */
 final class GroupSubscriptionDispatcher
 {
@@ -51,14 +48,20 @@ final class GroupSubscriptionDispatcher
      *
      * @param WebSocketGroupSubscribeSignalDTO $data Join frame as it arrived from the client
      * @param string $group Group name the client asked for
+     * @param int $generation Confirmed generation at the socket master and this worker
+     * @param Closure(): bool $current Whether this is still the original connection and agent
+     * @param Closure(): void $after Existing agent hook at the end of the subscription handler
+     * @param ?string $groupJoinAttemptId Original browser attempt at the socket master
      * @throws InvalidArgumentException When the answer or the refusal cannot be named
      */
-    public function dispatchSubscribe(WebSocketGroupSubscribeSignalDTO $data, string $group): void
-    {
+    public function dispatchSubscribe(
+        WebSocketGroupSubscribeSignalDTO $data, string $group, int $generation, Closure $current, Closure $after,
+        ?string $groupJoinAttemptId = null,
+    ): void {
+        if (!$current()) {
+            return;
+        }
         try {
-            // Through the router, never through the facade class by name: the registry lives on
-            // the PROJECT facade, and a static read here would resolve to the framework's own
-            // empty one ({@see SignalRouter::resolveGroupName()}).
             $match = Hilos::$sr?->resolveGroupName($group);
             if ($match === null) {
                 throw new GroupSubscriptionException(
@@ -67,23 +70,73 @@ final class GroupSubscriptionDispatcher
                     GroupErrorCode::NOT_SERVED,
                 );
             }
-
             $groupClass = $match->groupClass;
             $fullName = $this->resolveFullName($groupClass, $group, $match->param, $data->acceptKey);
-
-            (new $groupClass($this->agent))->onSubscribe($fullName, $data->acceptKey, $data->params);
-        } catch (GroupSubscriptionException $e) {
-            $this->refuse($group, $data->acceptKey, $e->httpCode, $e->errorCode, $e->getMessage());
-        } catch (Throwable $e) {
-            Logger::error("Unexpected group subscription error: group={$group}, exception={$e->getMessage()}");
-            $this->refuse(
-                $group,
-                $data->acceptKey,
-                HttpConstants::HTTP_INTERNAL_ERROR,
-                GroupErrorCode::INTERNAL_ERROR,
-                'Internal error during group subscription',
+            (new $groupClass($this->agent))->onSubscribe(
+                $fullName, $data->acceptKey, $data->params, $generation, $current,
+                function (
+                    ?ConnectionOrderResult $result,
+                    ?string $groupOperationId,
+                    ?GroupResponseSignalData $response,
+                    ?Throwable $failure,
+                ) use ($data, $group, $fullName, $generation, $current, $after, $groupJoinAttemptId): void {
+                    if (!$current() || $result === ConnectionOrderResult::Stale) {
+                        return;
+                    }
+                    if ($response !== null) {
+                        Hilos::$sr?->queueGroupSubscriptionAnswer(
+                            $this->agent->getAgentSignalSource(), $data->acceptKey, $response, $generation, $groupOperationId,
+                        );
+                    } elseif ($result === ConnectionOrderResult::Applied) {
+                        $this->refuseFailure($group, $data->acceptKey, $generation, $failure, null, $groupOperationId, $fullName);
+                    } elseif ($result === ConnectionOrderResult::Absent) {
+                        $this->refuse(
+                            $group, $data->acceptKey, $generation, HttpConstants::HTTP_NOT_FOUND,
+                            GroupErrorCode::NOT_SERVED, 'This connection could not join the group', groupJoinAttemptId: $groupJoinAttemptId,
+                        );
+                    } else {
+                        $this->refuseFailure($group, $data->acceptKey, $generation, $failure, $groupJoinAttemptId);
+                    }
+                    $after();
+                },
+                $groupJoinAttemptId,
             );
+        } catch (Throwable $failure) {
+            if ($current()) {
+                $this->refuseFailure($group, $data->acceptKey, $generation, $failure, $groupJoinAttemptId);
+                $after();
+            }
         }
+    }
+
+    /**
+     * @param string $group Name the browser requested
+     * @param string $acceptKey Original client connection
+     * @param int $generation Original connection generation
+     * @param ?Throwable $failure Group admission or content failure, absent for a transport failure
+     * @param ?string $groupJoinAttemptId Unfinished browser attempt ended by this refusal
+     * @param ?string $groupOperationId Exact join when the content failed after acceptance
+     * @param ?string $acceptedGroup Full name of the accepted join
+     * @throws InvalidArgumentException When the refusal signal cannot be named
+     */
+    private function refuseFailure(
+        string $group, string $acceptKey, int $generation, ?Throwable $failure, ?string $groupJoinAttemptId,
+        ?string $groupOperationId = null, ?string $acceptedGroup = null,
+    ): void {
+        if ($failure instanceof GroupSubscriptionException) {
+            $this->refuse(
+                $group, $acceptKey, $generation, $failure->httpCode, $failure->errorCode, $failure->getMessage(),
+                $groupOperationId, $groupJoinAttemptId, $acceptedGroup,
+            );
+            return;
+        }
+        if ($failure !== null) {
+            Logger::error("Unexpected group subscription error: group={$group}, exception={$failure->getMessage()}");
+        }
+        $this->refuse(
+            $group, $acceptKey, $generation, HttpConstants::HTTP_INTERNAL_ERROR,
+            GroupErrorCode::INTERNAL_ERROR, 'Internal error during group subscription', $groupOperationId, $groupJoinAttemptId, $acceptedGroup,
+        );
     }
 
     /**
@@ -96,14 +149,19 @@ final class GroupSubscriptionDispatcher
      *
      * @param WebSocketGroupUpdateSubscriptionSignalDTO $data Update frame as it arrived from the client
      * @param string $group Group name the client asked for
+     * @param ?string $held Full membership name resolved at the socket master
+     * @param int $generation Original connection generation
+     * @param ?string $operationId Pending operation at the socket master
      * @return ?string Full group name the update may be applied to, or null when it was refused
      * @throws InvalidArgumentException When the refusal cannot be named
      */
     public function dispatchUpdateSubscription(
         WebSocketGroupUpdateSubscriptionSignalDTO $data,
         string $group,
+        ?string $held,
+        int $generation,
+        ?string $operationId,
     ): ?string {
-        $held = Hilos::$sr?->groupSubscriptionName($data->acceptKey, $group);
         try {
             if ($held === null) {
                 throw new GroupSubscriptionException(
@@ -127,15 +185,17 @@ final class GroupSubscriptionDispatcher
 
             return $held;
         } catch (GroupSubscriptionException $e) {
-            $this->refuse($group, $data->acceptKey, $e->httpCode, $e->errorCode, $e->getMessage());
+            $this->refuse($group, $data->acceptKey, $generation, $e->httpCode, $e->errorCode, $e->getMessage(), $operationId);
         } catch (Throwable $e) {
             Logger::error("Unexpected group subscription update error: group={$group}, exception={$e->getMessage()}");
             $this->refuse(
                 $group,
                 $data->acceptKey,
+                $generation,
                 HttpConstants::HTTP_INTERNAL_ERROR,
                 GroupErrorCode::INTERNAL_ERROR,
                 'Internal error during group subscription update',
+                $operationId,
             );
         }
 
@@ -229,35 +289,28 @@ final class GroupSubscriptionDispatcher
     }
 
     /**
-     * Answers a join that will not happen.
-     *
-     * The name echoed back is the one the CLIENT sent: a refused join never reached the full
-     * name the server would have built, and what the client is waiting on is what it asked for.
+     * Echoes the client name. A content refusal can also carry the accepted name for the socket master's guard.
      *
      * @param string $group Group name the client asked for
      * @param string $acceptKey WebSocket accept key of the joining connection
+     * @param int $generation Original connection generation
      * @param int $httpCode HTTP status code for the refusal
      * @param string $errorCode Machine-readable refusal code
      * @param string $message Human-readable refusal message
+     * @param ?string $operationId Pending update or accepted join whose content failed
+     * @param ?string $groupJoinAttemptId Unfinished browser join to settle when the refusal arrives
+     * @param ?string $acceptedGroup Full name of the accepted join whose content failed
      * @throws InvalidArgumentException When the refusal signal cannot be named
      */
-    private function refuse(string $group, string $acceptKey, int $httpCode, string $errorCode, string $message): void
-    {
+    private function refuse(
+        string $group, string $acceptKey, int $generation, int $httpCode, string $errorCode, string $message,
+        ?string $operationId = null, ?string $groupJoinAttemptId = null, ?string $acceptedGroup = null,
+    ): void {
         Logger::info("Group subscription to '{$group}' refused for '{$acceptKey}': {$errorCode} - {$message}");
-
-        Hilos::$sr?->queueSignal(
-            signalSource: $this->agent->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::WS_USER),
-            signalName: new SignalName(SignalConstants::SUBSCRIPTION_GROUP_ERROR),
-            signalData: new WebSocketSignalData(
-                data: new GroupSubscriptionErrorSignalData(
-                    group: $group,
-                    httpCode: $httpCode,
-                    errorCode: $errorCode,
-                    message: $message,
-                ),
-                targetAcceptKey: $acceptKey,
-            ),
+        Hilos::$sr?->queueGroupSubscriptionAnswer(
+            $this->agent->getAgentSignalSource(), $acceptKey,
+            new GroupSubscriptionErrorSignalData($group, $httpCode, $errorCode, $message),
+            $generation, $operationId, $groupJoinAttemptId, $acceptedGroup,
         );
     }
 }

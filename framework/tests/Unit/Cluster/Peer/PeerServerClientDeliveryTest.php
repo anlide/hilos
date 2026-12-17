@@ -6,6 +6,17 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\Connections\ClusterAcceptKey;
+use Hilos\Core\Daemon\WorkerManager;
+use Hilos\Socket\AbstractSocket;
+use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\Server\AbstractServer;
+use Hilos\Socket\Worker\DaemonConnectionState;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Tests\Unit\GroupAuthorityConsumer;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestAgentManager;
+use ReflectionClass;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
@@ -30,6 +41,8 @@ use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupRequest;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
@@ -47,6 +60,8 @@ use Hilos\Core\Daemon\AgentDeliveryOutcome;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\PeerActionRequestSource;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessSessionSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
@@ -60,22 +75,27 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use Hilos\Tests\Unit\BindUserGroupsRtContext;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestClient;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestManager;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestServer;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestWorkerServer;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 use ReflectionMethod;
+use ReflectionProperty;
 use RuntimeException;
 use Socket;
 
@@ -96,6 +116,387 @@ use Socket;
  */
 final class PeerServerClientDeliveryTest extends TestCase
 {
+    public function testWorkerGroupAttemptsWaitForRtAndRecheckTheGenerationBeforeReturning(): void
+    {
+        $network = new ScriptedPeerNetwork();
+        $rt = new BindUserGroupsRtContext();
+        $owner = 'ipc-group-generation';
+        $browserReader = null;
+        $link = $ipc = null;
+        try {
+            $network->addNode('local', router: new SignalRouter(), rt: $rt);
+            $network->within('local', function () use ($rt, $owner, &$browserReader, &$link, &$ipc): void {
+                $rt->configure();
+                $daemon = new DeliveryTestManager();
+                new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, new EventLoop());
+                $server = new DeliveryTestServer();
+                $daemon->registerServer($server);
+                [$browser, $browserReader] = $this->connectBrowser($server);
+                $key = $browser->acceptKey;
+                RtTruthSourceRegistry::register(BindUserGroupsRtContext::connections, TruthSourceKeys::all(), $owner);
+                $workerServer = new DeliveryTestWorkerServer();
+                $daemon->registerServer($workerServer);
+                [$worker, $link, $ipc] = $this->groupWorkerIpc($workerServer);
+                $results = [];
+                $joinIdentities = [];
+                $complete = static function (GroupOperationResultDTO $result) use (&$results, &$joinIdentities): void {
+                    $results[] = $result->groupResult;
+                    $joinIdentities[] = $result->groupOperationId;
+                };
+                $current = static fn (): bool => true;
+                $daemon->rtCopyConfirmation()->awaitPeers(true);
+                $join = new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 0, 'cart:a', [], 'cart');
+                self::assertNotNull($worker->requestSocketGroupOperation($key, $join, $current, $complete));
+                self::moveGroupRequests($ipc, $link);
+                self::assertFalse($link->hasPendingWrite());
+                self::assertNull(Hilos::$sr->groupSubscriptionName($key, 'cart'));
+
+                $daemon->rtCopyConfirmation()->awaitPeers(false);
+                $daemon->noteSignalWorkerFact(null);
+                self::assertFalse($link->hasPendingWrite(), 'The socket is live while its row is still being registered');
+                self::assertNull(Hilos::$sr->groupSubscriptionName($key, 'cart'));
+
+                $daemon->rtCopyConfirmation()->awaitPeers(true);
+                ExecutionContext::setCurrentAgentId($owner);
+                try {
+                    $rt->connectionsRegistry()->actions->register($key, null);
+                } finally {
+                    ExecutionContext::setCurrentAgentId(null);
+                }
+                $daemon->noteSignalWorkerFact(null);
+                self::assertFalse($link->hasPendingWrite(), 'A local row cannot certify membership during RT restoration');
+                self::assertNull(Hilos::$sr->groupSubscriptionName($key, 'cart'));
+
+                $daemon->rtCopyConfirmation()->awaitPeers(false);
+                $daemon->noteSignalWorkerFact(null);
+                self::assertTrue($link->hasPendingWrite());
+                self::assertSame('cart:a', Hilos::$sr->groupSubscriptionName($key, 'cart'));
+                self::consumeGroupResults($worker, $link, $ipc);
+                self::assertSame([ConnectionOrderResult::Applied], $results);
+                self::assertNotNull($joinIdentities[0]);
+                $target = $server->clientTarget($key);
+                self::assertNotNull($target);
+                self::assertNotNull(Hilos::$sr->confirmedGroupDestination($target, 'cart:a', 0, $joinIdentities[0]));
+
+                $compare = new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 0, 'cart:a', family: 'cart');
+                self::assertNotNull($worker->requestSocketGroupOperation($key, $compare, $current, $complete));
+                self::moveGroupRequests($ipc, $link);
+                self::assertTrue($link->hasPendingWrite());
+
+                ExecutionContext::setCurrentAgentId($owner);
+                try {
+                    $rt->connectionsRegistry()[$key]->actions->bindUser(null, resetMemberships: true);
+                } finally {
+                    ExecutionContext::setCurrentAgentId(null);
+                }
+                $daemon->noteSignalWorkerFact(null);
+                $next = new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 1, 'cart:b', [], 'cart');
+                self::assertNotNull($worker->requestSocketGroupOperation($key, $next, $current, $complete));
+                self::moveGroupRequests($ipc, $link);
+                self::assertSame(1, self::consumeGroupResults($worker, $link, $ipc));
+                self::assertSame([ConnectionOrderResult::Applied, ConnectionOrderResult::Applied], $results);
+                self::assertNotSame($joinIdentities[0], $joinIdentities[1]);
+                self::assertNull(Hilos::$sr->confirmedGroupDestination($target, 'cart:a', 0, $joinIdentities[0]));
+                self::assertNotNull(Hilos::$sr->confirmedGroupDestination($target, 'cart:b', 1, $joinIdentities[1]));
+                $daemon->requestSocketGroupLeave($key, 0);
+                self::assertSame('cart:b', Hilos::$sr->groupSubscriptionName($key, 'cart'));
+                $link->close();
+                self::assertSame('cart:b', Hilos::$sr->groupSubscriptionName($key, 'cart'));
+            });
+        } finally {
+            $link?->close();
+            $ipc?->close();
+            if ($browserReader instanceof Socket) {
+                socket_close($browserReader);
+            }
+            RtTruthSourceRegistry::unregisterAgent($owner);
+            $network->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testReplayedGroupOutcomeUsesOnlyTheOriginalWorkerIpc(bool $replaceWorker): void
+    {
+        $network = new ScriptedPeerNetwork();
+        $link = $ipc = $nextLink = $nextIpc = null;
+        try {
+            $network->addNode('issuer', router: new SignalRouter());
+            $network->addNode('socket');
+            foreach (['issuer', 'socket'] as $node) {
+                $network->within($node, static fn () => Hilos::$cluster->registerClientConnections(new ClusterClientLocation($node)));
+            }
+            $sink = $this->createMock(ClientSignalSink::class);
+            $sink->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(static function (): Generator {
+                yield from [];
+                return ConnectionOrderResult::Empty;
+            });
+            $network->within('socket', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+            $peer = $network->link('issuer', 'socket');
+            $network->run();
+
+            $workerServer = new DeliveryTestWorkerServer();
+            $network->within('issuer', function () use ($network, $workerServer, &$worker, &$link, &$ipc): void {
+                $daemon = new DeliveryTestManager();
+                new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, new EventLoop());
+                // The scripted network drives its peer server. Only the worker link belongs to this loop.
+                new ReflectionProperty(DaemonManager::class, 'servers')->setValue($daemon, [$network->server('issuer')]);
+                $daemon->registerServer($workerServer);
+                [$worker, $link, $ipc] = $this->groupWorkerIpc($workerServer);
+            });
+
+            $key = ClusterAcceptKey::compose('socket', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+            $results = [];
+            $peer->hold('socket');
+            $network->within('issuer', static function () use ($worker, $link, $ipc, $key, &$results): void {
+                $operation = new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 2, family: 'cart');
+                self::assertNotNull($worker->requestSocketGroupOperation(
+                    $key, $operation, static fn (): bool => true,
+                    static function (GroupOperationResultDTO $result) use (&$results): void {
+                        $results[] = $result->groupResult;
+                    },
+                ));
+                self::moveGroupRequests($ipc, $link);
+            });
+            $network->run();
+            self::assertFalse($link->hasPendingWrite());
+            $issued = array_map(PeerDTO::fromWire(...), $peer->deliveredFrames('issuer'));
+            self::assertTrue(array_any($issued, static fn (PeerDTO $frame): bool =>
+                $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::BrowserConnections && $frame->change->putOrders !== []),
+            );
+            self::assertStringContainsString('putApplied', $peer->dialerEnd()->heldInput());
+
+            if ($replaceWorker) {
+                $network->within('issuer', function () use ($link, $ipc, $workerServer, &$nextLink, &$nextIpc): void {
+                    $workerServer->dropClient($link);
+                    $ipc->close();
+                    [, $nextLink, $nextIpc] = $this->groupWorkerIpc($workerServer);
+                    self::assertSame($nextLink, $workerServer->findWorkerClientById($link->getWorkerIndex()));
+                });
+            }
+
+            $replacement = $network->link('issuer', 'socket');
+            $replacement->dialerEnd()->onReadBatch = static function () use ($replacement): void {
+                $replacement->hold('socket');
+            };
+            $network->run();
+            $replacement->dialerEnd()->onReadBatch = null;
+            $replacement->release('socket');
+            $network->settleResumeBeforeOldClose($replacement, 'issuer', 'socket');
+            $network->run();
+            $publications = array_map(PeerDTO::fromWire(...), $replacement->deliveredFrames('socket'));
+            self::assertTrue(array_any($publications, static fn (PeerDTO $frame): bool =>
+                $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::BrowserConnections && $frame->change->putApplied !== []),
+            );
+            $network->within('issuer', static function () use ($replaceWorker, $nextLink, $worker, $link, $ipc, &$results): void {
+                if ($replaceWorker) {
+                    self::assertFalse($link->hasPendingWrite());
+                    self::assertFalse($nextLink->hasPendingWrite());
+                    self::assertSame([], $results);
+                } else {
+                    self::assertSame(1, self::consumeGroupResults($worker, $link, $ipc));
+                    self::assertSame([ConnectionOrderResult::Empty], $results);
+                }
+            });
+        } finally {
+            $link?->close();
+            $ipc?->close();
+            $nextLink?->close();
+            $nextIpc?->close();
+            $network->close();
+        }
+    }
+
+    /**
+     * @param DeliveryTestWorkerServer $server Server managing the master side of the channel
+     * @return array{WorkerManager, WorkerClient, WorkerDaemonClient} Worker and its two live IPC endpoints
+     */
+    private function groupWorkerIpc(DeliveryTestWorkerServer $server): array
+    {
+        $pair = [];
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        socket_set_nonblock($pair[1]);
+        $link = new WorkerClient($pair[0], new DeliveryTestAgentManager(), $server);
+        $link->setWorkerIndex(1);
+        new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($link, true);
+        new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);
+        $ipc = new WorkerDaemonClient();
+        new ReflectionProperty(AbstractSocket::class, 'socket')->setValue($ipc, $pair[1]);
+        new ReflectionProperty(WorkerDaemonClient::class, 'state')->setValue($ipc, DaemonConnectionState::CONNECTED);
+        $worker = new ReflectionClass(GroupAuthorityConsumer::class)->newInstanceWithoutConstructor();
+        new ReflectionProperty(WorkerManager::class, 'daemonClient')->setValue($worker, $ipc);
+        return [$worker, $link, $ipc];
+    }
+
+    /**
+     * @param WorkerDaemonClient $ipc Worker sending the requested frame
+     * @param WorkerClient $link Master accepting it through the ordinary IPC parser
+     */
+    private static function moveGroupRequests(WorkerDaemonClient $ipc, WorkerClient $link): void
+    {
+        $ipc->write();
+        $link->read();
+    }
+
+    /**
+     * @param WorkerManager $worker Original worker consuming the results
+     * @param WorkerClient $link Master link writing results
+     * @param WorkerDaemonClient $ipc Original receiving daemon connection
+     * @return int Complete IPC results handed to the worker
+     */
+    private static function consumeGroupResults(WorkerManager $worker, WorkerClient $link, WorkerDaemonClient $ipc): int
+    {
+        while ($link->hasPendingWrite()) {
+            $link->write();
+        }
+        $ipc->read();
+        $count = 0;
+        while (($frame = $ipc->getNextMessage()) !== null) {
+            self::assertInstanceOf(GroupOperationResultDTO::class, $frame);
+            $worker->handleDaemonMessage($frame);
+            ++$count;
+        }
+        return $count;
+    }
+
+    public function testGroupOrdersUseTheLiveSocketAndConsumeOnlyItsPreparedUpdate(): void
+    {
+        $network = new ScriptedPeerNetwork();
+        $rt = new BindUserGroupsRtContext();
+        $router = new SignalRouter();
+        $owner = 'group-order-connections';
+        $browserReader = null;
+        try {
+            $network->addNode('issuer');
+            $network->addNode('recipient', router: $router, rt: $rt);
+            foreach (['issuer', 'recipient'] as $node) {
+                $network->within($node, static fn () => Hilos::$cluster->registerClientConnections(new ClusterClientLocation($node)));
+            }
+            $recipient = $network->server('recipient');
+            $server = new DeliveryTestServer();
+            [$manager, $client, $browserReader] = $network->within('recipient', function () use ($rt, $server, $owner): array {
+                $rt->configure();
+                $manager = new DeliveryTestManager();
+                new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, new EventLoop());
+                $manager->registerServer($server);
+                [$client, $reader] = $this->connectBrowser($server);
+                RtTruthSourceRegistry::register(BindUserGroupsRtContext::connections, TruthSourceKeys::all(), $owner);
+                ExecutionContext::setCurrentAgentId($owner);
+                try {
+                    $rt->connectionsRegistry()->actions->register($client->acceptKey, null);
+                } finally {
+                    ExecutionContext::setCurrentAgentId(null);
+                }
+                $manager->rtCopyConfirmation()->awaitPeers(true);
+                Hilos::$cluster->registerClientSignalSink($manager);
+                return [$manager, $client, $reader];
+            });
+            $network->link('issuer', 'recipient');
+            $network->run();
+            $key = $client->acceptKey;
+            $target = $server->clientTarget($key);
+            self::assertNotNull($target);
+            $registry = new ReflectionProperty(SignalRouter::class, 'subscriptions')->getValue($router);
+            self::assertInstanceOf(SubscriptionRegistry::class, $registry);
+            $submit = static function (ConnectionsGroupOperation $operation, string $from = 'issuer') use ($network, $key): ConnectionsGroupRequest {
+                $request = new ConnectionsGroupRequest($key, $operation);
+                $network->within($from, static fn () => $network->server($from)->requestSocketGroupOrder($request));
+                $network->run();
+                return $request;
+            };
+            $compare = $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 0, family: 'cart'));
+            self::assertNull($compare->result, 'A legacy key needs a positive route');
+            $network->within('recipient', static function () use ($recipient, $key): void {
+                $delta = Hilos::$cluster->clientConnections()->diffLocal([$key]);
+                $recipient->broadcastConnectionsDelta($delta['opened'], $delta['closed']);
+            });
+            $network->run();
+            self::assertNull($compare->result, 'The cold RT copy cannot certify the live socket');
+            $network->within('recipient', static function () use ($manager, $recipient): void {
+                $manager->rtCopyConfirmation()->awaitPeers(false);
+                $recipient->resumeConnectionsOrdersOnLocalFact(false);
+            });
+            $network->run();
+            self::assertSame(ConnectionOrderResult::Empty, $compare->result);
+
+            $join = $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 0, 'cart:a', ['unit' => 'kg'], 'cart'), 'recipient');
+            self::assertSame(ConnectionOrderResult::Applied, $join->result);
+            self::assertSame(ConnectionOrderResult::Applied,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 0, 'cartography:a', []))->result);
+            self::assertSame(ConnectionOrderResult::Same,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 0, 'cart:a', family: 'cart'))->result);
+            self::assertSame(ConnectionOrderResult::Different,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 0, family: 'cart'))->result);
+            self::assertSame(ConnectionOrderResult::Applied,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 0, 'cart:b', ['unit' => 'lb'], 'cart'))->result);
+            self::assertSame([], $registry->acceptKeysForGroup('cart:a'));
+            self::assertSame([$key], $registry->acceptKeysForGroup('cart:b'));
+            self::assertSame([$key], $registry->acceptKeysForGroup('cartography:a'));
+
+            $prepare = static fn (): ?string => $network->within(
+                'recipient', static fn () => $manager->prepareLocalGroupUpdate($target, 0, 'cart', 'cart:b'),
+            );
+            $revoked = $prepare();
+            self::assertNotNull($revoked);
+            $network->within('recipient', static fn () => $manager->revokeLocalGroupUpdate($target, $revoked));
+            $rejectedUpdate = new ConnectionsGroupOperation(
+                ConnectionsOrderKind::UpdateGroup, 0, 'cart:b', ['unit' => 'g'], groupOperationId: $revoked,
+            );
+            self::assertSame(ConnectionOrderResult::Stale, $submit($rejectedUpdate)->result);
+            self::assertSame(['unit' => 'lb'], $registry->groupSubscriptionCandidates('cart:b')->current()?->params);
+
+            $admitted = $prepare();
+            $alsoAdmitted = $prepare();
+            self::assertNotNull($admitted);
+            self::assertNotNull($alsoAdmitted);
+            self::assertNotSame($admitted, $alsoAdmitted);
+            $update = new ConnectionsGroupOperation(ConnectionsOrderKind::UpdateGroup, 0, 'cart:b', ['unit' => 'kg'], groupOperationId: $admitted);
+            $nextUpdate = new ConnectionsGroupOperation(
+                ConnectionsOrderKind::UpdateGroup, 0, 'cart:b', ['count' => '2'], groupOperationId: $alsoAdmitted,
+            );
+            self::assertSame(ConnectionOrderResult::Applied, $submit($update)->result);
+            self::assertSame(ConnectionOrderResult::Stale, $submit($update)->result);
+            self::assertSame(['unit' => 'kg'], $registry->groupSubscriptionCandidates('cart:b')->current()?->params);
+            self::assertSame(ConnectionOrderResult::Applied, $submit($nextUpdate)->result);
+            self::assertSame(ConnectionOrderResult::Stale, $submit($nextUpdate)->result);
+            self::assertSame(['unit' => 'kg', 'count' => '2'], $registry->groupSubscriptionCandidates('cart:b')->current()?->params);
+
+            self::assertSame(ConnectionOrderResult::Applied,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::LeaveGroupFamily, 0, family: 'cart'))->result);
+            self::assertSame(ConnectionOrderResult::Absent,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::LeaveGroupFamily, 0, family: 'cart'))->result);
+            self::assertSame([$key], $registry->acceptKeysForGroup('cartography:a'));
+            $next = $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 1, 'cart:c', [], 'cart'));
+            self::assertNull($next->result, 'The topic can reach the socket before its next RT generation');
+            $network->within('recipient', static function () use ($rt, $owner, $key, $recipient): void {
+                ExecutionContext::setCurrentAgentId($owner);
+                try {
+                    $rt->connectionsRegistry()[$key]->actions->bindUser(null, resetMemberships: true);
+                } finally {
+                    ExecutionContext::setCurrentAgentId(null);
+                }
+                $recipient->resumeConnectionsOrdersOnLocalFact(false);
+            });
+            $network->run();
+            self::assertSame(ConnectionOrderResult::Applied, $next->result);
+            self::assertSame([], $registry->acceptKeysForGroup('cartography:a'));
+            self::assertSame(ConnectionOrderResult::Stale,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::JoinGroup, 0, 'cart:b', [], 'cart'))->result);
+            self::assertSame([$key], $registry->acceptKeysForGroup('cart:c'));
+            $network->within('recipient', static fn () => $server->dropClient($client));
+            self::assertSame(ConnectionOrderResult::Absent,
+                $submit(new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, 1, family: 'cart'))->result);
+            self::assertSame([], $registry->getSubscribedAcceptKeys());
+        } finally {
+            if ($browserReader instanceof Socket) {
+                socket_close($browserReader);
+            }
+            RtTruthSourceRegistry::unregisterAgent($owner);
+            $network->close();
+        }
+    }
+
     /** @var ?EnvAccessor Previous env accessor to restore after the case */
     private ?EnvAccessor $previousEnv = null;
 
@@ -890,6 +1291,15 @@ final class PeerServerClientDeliveryTest extends TestCase
             }
 
             /**
+             * @param string $acceptKey Connection named by a socket-order route
+             * @return bool Whether this fake owns the physical address
+             */
+            public function hasLocalConnection(string $acceptKey): bool
+            {
+                return false;
+            }
+
+            /**
              * @param ConnectionsOrder $order Order addressed to the local daemon
              * @param ConnectionsApplied $identity Identity assigned by the publisher
              * @param Closure(): bool $isCurrent Whether the order is still pending
@@ -914,6 +1324,14 @@ final class PeerServerClientDeliveryTest extends TestCase
              * @param string $nodeId Peer whose browser connection picture changed
              * @param list<string> $closed Connections explicitly closed by it
              */
+            public function retirePeerGroupConnections(string $nodeId, array $closed): void
+            {
+            }
+
+            public function retirePeerGroupJoin(ConnectionsOrder $order): void
+            {
+            }
+
             public function retirePeerPageReturns(PeerNodeSession $session): void
             {
             }

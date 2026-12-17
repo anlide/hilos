@@ -192,7 +192,7 @@ abstract class IntegrationTestCase extends TestCase
         }
 
         foreach ($rest as $signal) {
-            Hilos::$sr?->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
+            Hilos::$sr?->queueSignalEnvelope($signal);
         }
     }
 

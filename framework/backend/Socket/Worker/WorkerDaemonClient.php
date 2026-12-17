@@ -5,9 +5,17 @@ declare(strict_types=1);
 namespace Hilos\Socket\Worker;
 
 use Closure;
+use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeRequestDTO;
 use Event;
 use EventBase;
+use Generator;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Core\Daemon\SignalHoldIndex;
+use Hilos\Core\Agent\AgentInterface;
+use Hilos\Socket\Worker\DTO\DaemonGroupAdmissionCanceledDTO;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -72,6 +80,23 @@ class WorkerDaemonClient extends AbstractSocket
 
     /** @var array<int, ?int> Byte offset of each pending protected-mode request's first byte */
     private array $protectedModeRequestOffsets = [];
+
+    /** @var array<string, WorkerGroupWait> Original continuations by IPC request id */
+    private array $groupWaits = [];
+
+    /** @var array<string, SignalHoldIndex> Group waits that end on connection or generation loss */
+    private array $groupWaitsByConnection = [];
+
+    /** @var array<int, string> Original request id by slot */
+    private array $groupWaitRequests = [];
+
+    /** @var array<string, int> Slot by request id */
+    private array $groupWaitSlots = [];
+
+    /** @var array<string, string> Browser attempt id to the original request id on this link */
+    private array $browserGroupWaits = [];
+
+    private int $lastGroupWaitSlot = 0;
 
     /** @var array<WorkerDTO> Message queue for received messages */
     private array $messageQueue = [];
@@ -459,6 +484,190 @@ class WorkerDaemonClient extends AbstractSocket
         $this->sendEncodedLine(self::encodeLine($data));
     }
 
+    /**
+     * @param string $requestId Original request id
+     * @param WorkerGroupWait $wait Continuation for the exact initiating owner
+     * @return bool Whether the original IPC and owner can still take the request
+     */
+    public function awaitGroupAttempt(string $requestId, WorkerGroupWait $wait): bool
+    {
+        if (!$this->isConnected() || isset($this->groupWaits[$requestId]) || !($wait->isCurrent)()) {
+            return false;
+        }
+        $this->groupWaits[$requestId] = $wait;
+        $slot = ++$this->lastGroupWaitSlot;
+        $this->groupWaitSlots[$requestId] = $slot;
+        $this->groupWaitRequests[$slot] = $requestId;
+        ($this->groupWaitsByConnection[$wait->acceptKey] ??= new SignalHoldIndex())->add($slot);
+        if ($wait->operation->groupJoinAttemptId !== null) {
+            $this->browserGroupWaits[$wait->operation->groupJoinAttemptId] = $requestId;
+        }
+        return true;
+    }
+
+    /**
+     * @param string $requestId Frame's original request id
+     * @param string $line Encoded frame, including its delimiter
+     */
+    public function writeGroupAttempt(string $requestId, string $line): void
+    {
+        $append = function () use ($requestId, $line): void {
+            $wait = $this->groupWaits[$requestId] ?? null;
+            if ($wait === null) {
+                return;
+            }
+            if (!$this->isConnected() || !($wait->isCurrent)()) {
+                $this->cancelGroupAttempt($requestId);
+                return;
+            }
+            $this->writeBuffer .= $line;
+        };
+        if ($this->writeTurns === null) {
+            $append();
+        } else {
+            $this->writeTurns->enqueue($append);
+        }
+    }
+
+    /** @param GroupOperationResultDTO $result Outcome returned on this IPC */
+    public function acceptGroupResult(GroupOperationResultDTO $result): void
+    {
+        $wait = $this->groupWaits[$result->requestId] ?? null;
+        if ($wait === null || ($result->groupResult !== null && !$wait->operation->kind->acceptsGroupResult($result->groupResult))) {
+            return;
+        }
+        $acceptedJoin = $wait->operation->kind === ConnectionsOrderKind::JoinGroup && $result->groupResult === ConnectionOrderResult::Applied;
+        if ($acceptedJoin !== ($result->groupOperationId !== null)) {
+            return;
+        }
+        $this->forgetGroupAttempt($result->requestId);
+        if (($wait->isCurrent)()) {
+            ($wait->complete)($result);
+        } else {
+            foreach ($wait->retire?->__invoke() ?? [] as $_) {
+            }
+        }
+    }
+
+    /** @param string $requestId Exact attempt owned by the initiating instance */
+    public function cancelGroupAttempt(string $requestId): void
+    {
+        foreach ($this->retireGroupWait($requestId) ?? [] as $_) {
+        }
+    }
+
+    /**
+     * @param string $requestId Exact attempt leaving this IPC's wait set
+     * @return ?WorkerGroupWait Original wait, if still present
+     */
+    private function forgetGroupAttempt(string $requestId): ?WorkerGroupWait
+    {
+        $wait = $this->groupWaits[$requestId] ?? null;
+        if ($wait !== null) {
+            $slot = $this->groupWaitSlots[$requestId];
+            unset($this->groupWaits[$requestId], $this->groupWaitSlots[$requestId], $this->groupWaitRequests[$slot]);
+            $index = $this->groupWaitsByConnection[$wait->acceptKey];
+            $index->remove($slot);
+            if ($index->isEmpty()) {
+                unset($this->groupWaitsByConnection[$wait->acceptKey]);
+            }
+            $id = $wait->operation->groupJoinAttemptId;
+            if ($id !== null && ($this->browserGroupWaits[$id] ?? null) === $requestId) {
+                unset($this->browserGroupWaits[$id]);
+            }
+        }
+
+        return $wait;
+    }
+
+    /**
+     * @param string $acceptKey Changed or closed connection
+     * @param ?int $throughGeneration Largest retired generation, or null to retire every affected generation
+     * @param bool $withRepliesOnly Whether a lost RT copy retires only the family effects that hold replies
+     */
+    public function cancelConnectionGroupAttempts(string $acceptKey, ?int $throughGeneration = null, bool $withRepliesOnly = false): void
+    {
+        foreach (($this->groupWaitsByConnection[$acceptKey] ?? null)?->candidates() ?? [] as $slot) {
+            $id = $this->groupWaitRequests[$slot];
+            $wait = $this->groupWaits[$id];
+            if ((!$withRepliesOnly || $wait->retire !== null)
+                && ($throughGeneration === null || $wait->operation->membershipGeneration <= $throughGeneration)) {
+                $this->cancelGroupAttempt((string)$id);
+            }
+        }
+    }
+
+    /**
+     * @param string $acceptKey Connection covered by the original publication
+     * @param int $throughGeneration Last generation retired by the publication
+     * @param Closure(): bool $isCurrent Authority of the publication on this IPC
+     * @return Generator<int, RtWork, int, void> Visits and retirements of the original waits
+     */
+    public function reconcileSnapshotGroupWaits(string $acceptKey, int $throughGeneration, Closure $isCurrent): Generator
+    {
+        foreach (($this->groupWaitsByConnection[$acceptKey] ?? null)?->candidates() ?? [] as $slot) {
+            yield new RtWork();
+            if (!$isCurrent()) {
+                return;
+            }
+            $id = $this->groupWaitRequests[$slot] ?? null;
+            $wait = $id === null ? null : ($this->groupWaits[$id] ?? null);
+            if ($wait === null || $wait->operation->membershipGeneration > $throughGeneration) {
+                continue;
+            }
+            yield new RtWork();
+            if (!$isCurrent()) {
+                return;
+            }
+            if (($this->groupWaits[$id] ?? null) === $wait) {
+                yield from $this->retireGroupWait($id) ?? [];
+            }
+        }
+    }
+
+    /**
+     * @param DaemonGroupAdmissionCanceledDTO $fact Exact unfinished admission that ended
+     * @return ?Generator<int, RtWork, int, void> Physical release of replies, if any
+     */
+    public function cancelBrowserGroupAdmission(DaemonGroupAdmissionCanceledDTO $fact): ?Generator
+    {
+        $id = $this->browserGroupWaits[$fact->groupJoinAttemptId] ?? null;
+        $wait = $id === null ? null : ($this->groupWaits[$id] ?? null);
+        if ($wait?->acceptKey === $fact->acceptKey && $wait->operation->membershipGeneration === $fact->membershipGeneration) {
+            return $this->retireGroupWait($id);
+        }
+
+        return null;
+    }
+
+    /**
+     * @param string $id Original request id
+     * @return ?Generator<int, RtWork, int, void> Remaining physical release after the wait loses authority
+     */
+    private function retireGroupWait(string $id): ?Generator
+    {
+        $release = $this->forgetGroupAttempt($id)?->retire?->__invoke();
+        return $release instanceof Generator ? $release : null;
+    }
+
+    /** @param AgentInterface $agent The execution that has just stopped on this worker */
+    public function cancelAgentGroupAdmissions(AgentInterface $agent): void
+    {
+        foreach ($this->groupWaits as $id => $wait) {
+            if ($wait->agent === $agent && $wait->operation->groupJoinAttemptId !== null) {
+                $this->cancelGroupAttempt((string)$id);
+            }
+        }
+    }
+
+    /** @return iterable<string> Connections still represented by this IPC's group waits */
+    public function pendingGroupConnections(): iterable
+    {
+        foreach ($this->groupWaitsByConnection as $key => $_) {
+            yield (string)$key;
+        }
+    }
+
     /** @return int Next protected-mode request number on this connection */
     public function nextProtectedModeRequestId(): int
     {
@@ -776,6 +985,7 @@ class WorkerDaemonClient extends AbstractSocket
             }
         }
         $this->protectedModeRequestOffsets = [];
+        $this->retireGroupWaits();
         $this->writePosition = 0;
         $this->closeSocket();
         $this->state = DaemonConnectionState::IDLE;
@@ -803,8 +1013,23 @@ class WorkerDaemonClient extends AbstractSocket
         $this->finishLostWindowRequests();
         $this->closeSocket();
         $this->state = DaemonConnectionState::LOST;
+        $this->retireGroupWaits();
         $this->readBuffer = '';
         $this->writeBuffer = '';
+    }
+
+    /** Retires each attempt owned by this IPC direction. */
+    private function retireGroupWaits(): void
+    {
+        foreach ($this->groupWaits as $wait) {
+            foreach ($wait->retire?->__invoke() ?? [] as $_) {
+            }
+        }
+        $this->groupWaits = [];
+        $this->groupWaitsByConnection = [];
+        $this->groupWaitSlots = [];
+        $this->groupWaitRequests = [];
+        $this->browserGroupWaits = [];
     }
 
     /**

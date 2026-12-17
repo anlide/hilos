@@ -36,8 +36,11 @@ use Hilos\Socket\Worker\DTO\WorkerDbSyncClearedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
+use Hilos\Socket\Worker\DTO\DaemonGroupAdmissionCanceledDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
+use Hilos\Socket\Worker\DTO\WorkerGroupOperationDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeDisableDTO;
@@ -181,6 +184,9 @@ abstract class WorkerDTO extends BaseDTO
             WorkerSourceInterestDTO::MESSAGE_TYPE => WorkerSourceInterestDTO::fromArray($data),
             WorkerGroupJoinDTO::MESSAGE_TYPE => WorkerGroupJoinDTO::fromArray($data),
             WorkerGroupLeaveAllDTO::MESSAGE_TYPE => WorkerGroupLeaveAllDTO::fromArray($data),
+            WorkerGroupOperationDTO::MESSAGE_TYPE => WorkerGroupOperationDTO::fromArray($data),
+            GroupOperationResultDTO::MESSAGE_TYPE => GroupOperationResultDTO::fromArray($data),
+            DaemonGroupAdmissionCanceledDTO::MESSAGE_TYPE => DaemonGroupAdmissionCanceledDTO::fromArray($data),
             WorkerRtSnapshotRequestDTO::MESSAGE_TYPE => WorkerRtSnapshotRequestDTO::fromArray($data),
             WorkerDbInterestReadyMessageDTO::MESSAGE_TYPE => WorkerDbInterestReadyMessageDTO::fromArray($data),
             WorkerRtStalenessMessageDTO::MESSAGE_TYPE => WorkerRtStalenessMessageDTO::fromArray($data),

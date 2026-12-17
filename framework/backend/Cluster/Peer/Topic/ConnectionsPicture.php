@@ -60,14 +60,7 @@ final class ConnectionsPicture extends ConnectionsPayload implements PeerTopicPi
             $this->decodedOrders = [];
         }
 
-        if (!$indexedApplied) {
-            $byKey = [];
-            foreach ($applied as $record) {
-                $byKey[$record->key()] = $record;
-            }
-            $applied = $byKey;
-        }
-        $this->byKey = $applied;
+        $this->byKey = $indexedApplied ? $applied : ConnectionsApplied::index($applied);
     }
 
     /**
@@ -140,10 +133,7 @@ final class ConnectionsPicture extends ConnectionsPayload implements PeerTopicPi
             }
         }
 
-        $applied = $this->byKey;
-        foreach ($change->putApplied as $record) {
-            $applied[$record->key()] = $record;
-        }
+        $applied = ConnectionsApplied::index($change->putApplied, $this->byKey);
         foreach ($change->removeApplied as $record) {
             unset($applied[$record->key()]);
         }

@@ -41,6 +41,8 @@ use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
@@ -54,6 +56,7 @@ use Hilos\Runtime\View\Item\HilosSessionRotation;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\DTO\UserBlockWriteSignalData;
 use Hilos\Users\DTO\UserPasswordResetSignalData;
@@ -96,6 +99,7 @@ final class AccountBlockEnforcementTest extends IntegrationTestCase
     private const string SECRET_BYTES = 'hil-289-secret-bytes';
 
     private ChatAgent $holder;
+    private ?GroupSocketFixture $groupSocket = null;
 
     /**
      * Boots the agent holding the connections and the library's collections a case writes to.
@@ -132,9 +136,18 @@ final class AccountBlockEnforcementTest extends IntegrationTestCase
      */
     protected function tearDown(): void
     {
+        $heldGroupSocket = $this->groupSocket !== null;
+        try {
+            $this->groupSocket?->close();
+        } finally {
+            $this->groupSocket = null;
+        }
         Hilos::$rt->connections->actions->clear();
         Hilos::$rt->hilosOAuthTrips->actions->forgetEnded(-1);
         parent::tearDown();
+        if ($heldGroupSocket) {
+            gc_collect_cycles();
+        }
     }
 
     /**
@@ -328,8 +341,15 @@ final class AccountBlockEnforcementTest extends IntegrationTestCase
     {
         $userId = $this->registerUser($this->uniqueEmail());
         $this->signedInSession('unblock-ak', $userId);
+        $this->drainSignals();
+        $this->groupSocket = new GroupSocketFixture();
+        $this->groupSocket->open('unblock-ak');
         $this->block($userId);
         $this->sendBlockChanged($userId);
+        self::assertSame(
+            DataExportGroup::forUser($userId),
+            $this->groupSocket->router->groupSubscriptionName('unblock-ak', DataExportGroup::NAME),
+        );
         $card = $this->sessionOf('unblock-ak');
         $this->assertNotNull($card);
         $this->assertTrue($card->blockedSignedIn, 'The block threw a signed-in browser out');
@@ -357,7 +377,7 @@ final class AccountBlockEnforcementTest extends IntegrationTestCase
         $this->assertNull($response->accountBlocked);
         // Coming back in is a change of person on the tab, and that drops every group it held -
         // the card's export membership too (HIL-1284); a profile page lets it back in.
-        self::assertNull(Hilos::$sr->groupSubscriptionName('unblock-ak', DataExportGroup::NAME));
+        self::assertNull($this->groupSocket->router->groupSubscriptionName('unblock-ak', DataExportGroup::NAME));
         $this->assertSame([
             'event' => 'account_block_lifted',
             'user' => $userId,
@@ -819,6 +839,8 @@ final class AccountBlockEnforcementTest extends IntegrationTestCase
         $userId = $this->registerUser($this->uniqueEmail());
         $this->block($userId);
         $token = $this->anonymousSession('export-credit-ak');
+        $this->groupSocket = new GroupSocketFixture();
+        $this->groupSocket->open('export-credit-ak');
         $this->grant($token, $userId, 'export-credit-ak');
         self::assertTrue(Hilos::$db->stepUps->isConfirmed(
             StateProtectedModeRuntime::hashSessionToken($token), $userId, StepUpOperationKey::EXPORT_DATA,
@@ -829,7 +851,11 @@ final class AccountBlockEnforcementTest extends IntegrationTestCase
         );
         self::assertInstanceOf(StepUpOpeningReplyDTO::class, $opening);
         self::assertFalse($opening->required);
-        self::assertSame(DataExportGroup::forUser($userId), Hilos::$sr->groupSubscriptionName('export-credit-ak', DataExportGroup::NAME));
+        $this->carryGroupOperations();
+        self::assertSame(
+            DataExportGroup::forUser($userId),
+            $this->groupSocket->router->groupSubscriptionName('export-credit-ak', DataExportGroup::NAME),
+        );
 
         $path = sys_get_temp_dir() . '/hil303-order-' . bin2hex(random_bytes(8));
         $previousFs = Hilos::$fs;
@@ -1124,8 +1150,23 @@ final class AccountBlockEnforcementTest extends IntegrationTestCase
         $outcome = $this->deliverLibraryFrames($this->holder);
         // A refused sign-in of a blocked person credits the data copy through the person's agent (HIL-1407).
         $this->deliverPersonAgentFrames();
+        $this->carryGroupOperations();
 
         return $outcome;
+    }
+
+    /** Applies socket membership work and retains the other signals for the original readers. */
+    private function carryGroupOperations(): void
+    {
+        if ($this->groupSocket === null) {
+            return;
+        }
+
+        foreach ($this->groupSocket->drain() as $signal) {
+            if (!$signal instanceof GroupOperationDispatch && !$signal->data instanceof GroupLeaveAllSignalData) {
+                Hilos::$sr->queueSignalEnvelope($signal);
+            }
+        }
     }
 
     /**

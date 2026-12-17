@@ -216,6 +216,14 @@ final class WorkerConstants
     /** @var string Group join a worker admitted (worker -> daemon); canonical value in SignalTypeConstants */
     public const string MESSAGE_GROUP_JOIN = SignalTypeConstants::GROUP_JOIN;
 
+    /** A worker requests an operation on the socket master's group registry. */
+    public const string MESSAGE_GROUP_OPERATION = SignalTypeConstants::GROUP_OPERATION;
+
+    /** The worker's own master returns the exact outcome of its group attempt. */
+    public const string MESSAGE_GROUP_OPERATION_RESULT = 'group_operation_result';
+
+    public const string MESSAGE_GROUP_ADMISSION_CANCELED = 'group_admission_canceled';
+
     /** @var string Group leave-all for connections whose person changed (both ways); canonical value in SignalTypeConstants */
     public const string MESSAGE_GROUP_LEAVE_ALL = SignalTypeConstants::GROUP_LEAVE_ALL;
 

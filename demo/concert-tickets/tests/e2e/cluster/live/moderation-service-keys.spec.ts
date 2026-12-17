@@ -1,6 +1,15 @@
 import { expect, test as base } from '../../test.js'
 
 import { PROFILE_NAME_SET_ACTION } from '../../../../../../framework/frontend/core/src/profile/profileRename.js'
+import {
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_ACTION,
+} from '../../../../../../framework/frontend/core/src/protocol/constants.js'
+import {
+  profileNameStateSchema,
+  SIGNAL_PROFILE_NAME_STATE,
+  type HilosProfileNameChange,
+} from '../../../../../../framework/frontend/core/src/protocol/profileNameStateSignal.js'
 import { resolveHilosPath } from '../../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../../framework/frontend/core/src/routing/hilosPages.js'
 import {
@@ -15,7 +24,6 @@ import {
   clusterCommandChannel,
   clusterNodeHost,
   clusterPlacementNode,
-  countSentFrames,
   createTestAdmin,
   createTestUser,
   deliveryObject,
@@ -32,7 +40,10 @@ import {
   serviceKeyRow,
   typeInto,
   watchClusterMasterUpgrades,
+  watchDeliveryFrames,
   watchSocketFrames,
+  type DeliveryFrameLog,
+  type SignedInUser,
   type TestCleanup,
 } from '../../../../../../framework/frontend/e2e/index.js'
 import { captureSetting } from '../../../../../../framework/frontend/scripts/settings.mjs'
@@ -87,6 +98,76 @@ function moderatorLifecycle(node: string) {
           line,
         ),
     )
+}
+
+function renameRequests(delivery: DeliveryFrameLog) {
+  return delivery.sent.filter(({ wire }) => {
+    const request = deliveryObject(wire)
+    return (
+      request.type === SIGNAL_TYPE_ACTION &&
+      request.action === PROFILE_NAME_SET_ACTION
+    )
+  })
+}
+
+function observeRename(
+  delivery: DeliveryFrameLog,
+  user: SignedInUser,
+  name: string,
+) {
+  const request = renameRequests(delivery).find(
+    ({ wire }) => deliveryObject(deliveryObject(wire).data).name === name,
+  )
+  type Position = { message: number; inner: number }
+  const phases: Array<Position & { phase: HilosProfileNameChange['phase'] }> =
+    []
+  let requestId: string | null = null
+  let firstResponse: (Position & { name: 'old' | 'new' | 'other' }) | null =
+    null
+  let firstNewName: Position | null = null
+
+  // The handshake carries the identity. The rename state carries the attempt ID.
+  for (const packet of delivery.packets) {
+    if (!request || packet.socket !== request.socket || packet.at < request.at)
+      continue
+    for (const [inner, frame] of packet.frames.entries()) {
+      const wire = deliveryObject(frame.wire)
+      const position = { message: packet.message, inner }
+      if (wire.type === SIGNAL_PROFILE_NAME_STATE) {
+        const parsed = profileNameStateSchema.safeParse(wire.data)
+        if (!parsed.success || parsed.data.userId !== user.userId) continue
+        const change = parsed.data.change
+        if (change?.name !== name) continue
+        requestId ??= change.requestId
+        if (change.requestId === requestId)
+          phases.push({ ...position, phase: change.phase })
+      } else if (wire.type === SIGNAL_HANDSHAKE_RESPONSE) {
+        const entities = deliveryObject(deliveryObject(wire.data).entities)
+        const currentUser = deliveryObject(entities.currentUser)
+        if (
+          currentUser.id !== user.userId ||
+          typeof currentUser.name !== 'string'
+        )
+          continue
+        const responseName =
+          currentUser.name === name
+            ? 'new'
+            : currentUser.name === user.name
+              ? 'old'
+              : 'other'
+        firstResponse ??= { ...position, name: responseName }
+        if (responseName === 'new') firstNewName ??= position
+      }
+    }
+  }
+
+  return {
+    socket: request?.socket ?? null,
+    requestId,
+    phases,
+    firstResponse,
+    firstNewName,
+  }
 }
 
 test('the resident moderator uses the effective provider key on the first rename after a remote write', async ({
@@ -154,8 +235,14 @@ test('the resident moderator uses the effective provider key on the first rename
       await gotoPage(expect, admin, SERVICE_KEYS_PATH, PAGE_READY)
       const row = serviceKeyRow(admin, code)
       const current = row.getByTestId('integrations-service-key-source')
-      await expect(current).toHaveText(new RegExp(`^(${source}|Set here)$`))
-      if ((await current.textContent())?.trim() === 'Set here') {
+      let shownSource: string | undefined
+      await expect
+        .poll(async () => {
+          shownSource = (await current.textContent())?.trim()
+          return shownSource
+        })
+        .toMatch(new RegExp(`^(${source}|Set here)$`))
+      if (shownSource === 'Set here') {
         await row.getByTestId('integrations-service-key-reset').click()
         await clickSubmit(expect, confirmReset)
         await expect(modal).toHaveCount(0)
@@ -166,7 +253,8 @@ test('the resident moderator uses the effective provider key on the first rename
 
   const prepareRename = async (name: string) => {
     const { page, upgrades } = await openParticipant(profileNode)
-    const sends = countSentFrames(page, PROFILE_NAME_SET_ACTION)
+    const delivery = watchDeliveryFrames(page)
+    cleanup.defer(delivery.stop)
     const user = await createTestUser(expect, page, {
       commandHost: clusterNodeHost(stand, profileNode),
     })
@@ -182,8 +270,8 @@ test('the resident moderator uses the effective provider key on the first rename
     await typeInto(page.getByTestId('profile-name-input'), name)
     const save = await page.getByTestId('profile-rename-save').elementHandle()
     await save.click({ trial: true })
-    expect(sends()).toBe(0)
-    return { page, save, sends, user, upgrades }
+    expect(renameRequests(delivery)).toHaveLength(0)
+    return { page, save, delivery, user, upgrades }
   }
 
   const lifecycle = moderatorLifecycle(profileNode)
@@ -216,7 +304,8 @@ test('the resident moderator uses the effective provider key on the first rename
         value === null ? 'Reset' : index === 0 ? 'Set' : 'Replace'
       await test.step(`${operation} ${provider} on ${authorNode} and rename through ${profileNode} on ACK`, async () => {
         const name = `Ordinary ${provider} ${operation}`
-        const { page, save, sends, user, upgrades } = await prepareRename(name)
+        const { page, save, delivery, user, upgrades } =
+          await prepareRename(name)
         const credential = value ?? envKey
         if (credential !== null)
           await dictateExternalModerationVerdict(key, true, 'ok')
@@ -300,8 +389,23 @@ test('the resident moderator uses the effective provider key on the first rename
           await expect(page.getByTestId('profile-name')).toHaveText(user.name)
           expect((await captureSetting(textProvider)).rawValue).toBe('claude')
         } else {
-          await expect(page.getByTestId('modal')).toBeHidden()
-          await expect(page.getByTestId('profile-name')).toHaveText(name)
+          let dom = 'form open'
+          try {
+            await expect(page.getByTestId('modal')).toBeHidden()
+            dom = 'name did not update'
+            await expect(page.getByTestId('profile-name')).toHaveText(name)
+            dom = 'name updated'
+          } finally {
+            await test
+              .info()
+              .attach(`${operation} ${provider} rename delivery`, {
+                body: JSON.stringify({
+                  ...observeRename(delivery, user, name),
+                  dom,
+                }),
+                contentType: 'application/json',
+              })
+          }
           expectedRequests.push({
             ordinal: expectedRequests.length + 1,
             key,
@@ -312,7 +416,7 @@ test('the resident moderator uses the effective provider key on the first rename
             imageHashes: [],
           })
         }
-        expect(sends()).toBe(1)
+        expect(renameRequests(delivery)).toHaveLength(1)
         expect(await readExternalModelRequests(key)).toEqual(expectedRequests)
         expect(await readModelRequests(key)).toEqual([])
         await upgrades.assert()

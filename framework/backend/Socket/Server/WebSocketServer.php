@@ -44,6 +44,9 @@ abstract class WebSocketServer extends AbstractServer
     /** @var ?ConnectionDropper Master seam that force-closes a connection, wired at registration */
     private ?ConnectionDropper $connectionDropper = null;
 
+    /** @var ?Closure(BrowserDeliveryTarget): void Observer of the exact retiring group address */
+    private ?Closure $groupAddressRelease = null;
+
     /** @var ?ProtectedModeAdmissionRecorder Master seam that records an admitted verifier, wired at registration */
     private ?ProtectedModeAdmissionRecorder $protectedModeAdmissionRecorder = null;
 
@@ -61,8 +64,8 @@ abstract class WebSocketServer extends AbstractServer
     /** @var array<int, int> Client object identity to its original roster slot */
     private array $clientSlots = [];
 
-    /** @var array<int, int> Key incarnation per live slot, invalidated even by reusing a previous key */
-    private array $clientKeyGenerations = [];
+    /** @var array<int, BrowserDeliveryTarget> Exact keyed address per live slot */
+    private array $clientTargets = [];
 
     private int $clientKeySequence = 0;
 
@@ -119,6 +122,12 @@ abstract class WebSocketServer extends AbstractServer
     public function setConnectionDropper(ConnectionDropper $connectionDropper): void
     {
         $this->connectionDropper = $connectionDropper;
+    }
+
+    /** @param Closure(BrowserDeliveryTarget): void $release Releases attempts owned by a departing address */
+    public function setGroupAddressRelease(Closure $release): void
+    {
+        $this->groupAddressRelease = $release;
     }
 
     /**
@@ -199,11 +208,8 @@ abstract class WebSocketServer extends AbstractServer
     public function clientTarget(string $acceptKey): ?BrowserDeliveryTarget
     {
         $slot = $this->clientKeys[$acceptKey] ?? null;
-        $client = $slot === null ? null : ($this->clients[$slot] ?? null);
-        if (!$client instanceof WebSocketClient || !$this->isCurrentClient($slot, $client)) {
-            return null;
-        }
-        return new BrowserDeliveryTarget($this, $slot, $client, $this->clientKeyGenerations[$slot]);
+        $target = $slot === null ? null : ($this->clientTargets[$slot] ?? null);
+        return $target?->getClient() === null ? null : $target;
     }
 
     /** @return int Nonconsuming keyed admission, key-change and exact departure revision; no roster walk */
@@ -220,7 +226,7 @@ abstract class WebSocketServer extends AbstractServer
      */
     public function isCurrentClientTarget(int $slot, WebSocketClient $client, int $generation): bool
     {
-        return $this->isCurrentClient($slot, $client) && ($this->clientKeyGenerations[$slot] ?? null) === $generation
+        return $this->isCurrentClient($slot, $client) && ($this->clientTargets[$slot]->keyGeneration ?? null) === $generation
             && ($this->clientKeys[$client->acceptKey] ?? null) === $slot;
     }
 
@@ -263,12 +269,9 @@ abstract class WebSocketServer extends AbstractServer
         $keyCutoff = $this->clientKeySequence;
         return new LocalClientSignalBatch($name, $data, $slots,
             static function (int $slot) use ($server, $keyCutoff, $include): ?BrowserDeliveryTarget {
-                $owner = $server->get();
-                $client = $owner?->clients[$slot] ?? null;
-                $generation = $owner?->clientKeyGenerations[$slot] ?? null;
-                return $client instanceof WebSocketClient && $client->acceptKey !== ''
-                    && $generation !== null && $generation <= $keyCutoff && $include($client)
-                    ? new BrowserDeliveryTarget($owner, $slot, $client, $generation) : null;
+                $target = $server->get()?->clientTargets[$slot] ?? null;
+                $client = $target?->getClient();
+                return $client !== null && $target->keyGeneration <= $keyCutoff && $include($client) ? $target : null;
             }, $preparation);
     }
 
@@ -286,6 +289,7 @@ abstract class WebSocketServer extends AbstractServer
         if ($client->acceptKey !== '') {
             ++$this->localConnectionRevision;
         }
+        $this->releaseClientTarget($slot);
         if (($this->clientKeys[$client->acceptKey] ?? null) === $slot) {
             unset($this->clientKeys[$client->acceptKey]);
         }
@@ -300,7 +304,8 @@ abstract class WebSocketServer extends AbstractServer
         $this->handshakingClients?->remove($slot);
         $this->keyedClients?->remove($slot);
         $client->setAcceptKeyChanged(null);
-        unset($this->clientSlots[spl_object_id($client)], $this->clientKeyGenerations[$slot]);
+        $client->setReleaseGroupAddress(null);
+        unset($this->clientSlots[spl_object_id($client)]);
         parent::removeClient($client);
     }
 
@@ -401,6 +406,9 @@ abstract class WebSocketServer extends AbstractServer
             $client->setAcceptKeyChanged(static function (WebSocketClient $client, string $previous) use ($server): void {
                 $server->get()?->indexClientKey($client, $previous);
             });
+            $client->setReleaseGroupAddress(static function () use ($server, $slot): void {
+                $server->get()?->releaseClientTarget($slot);
+            });
             $this->indexClientKey($client, $client->acceptKey);
         }
     }
@@ -415,14 +423,19 @@ abstract class WebSocketServer extends AbstractServer
         if ($slot === null || ($this->clients[$slot] ?? null) !== $client) {
             return;
         }
-        if ($previous !== $client->acceptKey || ($client->acceptKey !== '' && !isset($this->clientKeyGenerations[$slot]))) {
+        if ($previous !== $client->acceptKey || ($client->acceptKey !== '' && !isset($this->clientTargets[$slot]))) {
             ++$this->localConnectionRevision;
         }
+        $this->releaseClientTarget($slot);
         if (($this->clientKeys[$previous] ?? null) === $slot) {
             unset($this->clientKeys[$previous]);
         }
-        $this->clientKeyGenerations[$slot] = ++$this->clientKeySequence;
-        if ($client->acceptKey !== '') {
+        if ($client->acceptKey !== '' && !$client->shouldClose()) {
+            $replacedSlot = $this->clientKeys[$client->acceptKey] ?? null;
+            if ($replacedSlot !== null) {
+                $this->releaseClientTarget($replacedSlot);
+            }
+            $this->clientTargets[$slot] = new BrowserDeliveryTarget($this, $slot, $client, ++$this->clientKeySequence);
             $this->clientKeys[$client->acceptKey] = $slot;
             ($this->keyedClients ??= new SignalHoldIndex())->add($slot);
         } else {
@@ -436,6 +449,17 @@ abstract class WebSocketServer extends AbstractServer
             ($this->handshakingClients ??= new SignalHoldIndex())->add($slot);
         } else {
             $this->handshakingClients?->remove($slot);
+        }
+    }
+
+    /** @param int $slot Original transport slot whose exact keyed address is ending */
+    private function releaseClientTarget(int $slot): void
+    {
+        $target = $this->clientTargets[$slot] ?? null;
+        if ($target !== null) {
+            unset($this->clientTargets[$slot]);
+            Hilos::$sr?->releaseLocalGroups($target);
+            ($this->groupAddressRelease)?->__invoke($target);
         }
     }
 

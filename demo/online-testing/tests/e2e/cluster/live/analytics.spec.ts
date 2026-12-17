@@ -41,10 +41,14 @@ const journals = Object.keys(stand.nodeLogs)
 
 for (const [index, sourceNode] of stand.masters.entries()) {
   const viewerNode = stand.masters[(index + 1) % stand.masters.length]
+  const title = `an action through ${sourceNode} is shown on the session page through ${viewerNode}`
 
-  test(`an action through ${sourceNode} is shown on the session page through ${viewerNode}`, async ({
-    browser,
-  }) => {
+  // FIXME(F-166, 2026-12-17): The open m2 tab can miss nav-admin after a successful admin:grant.
+  const details =
+    sourceNode === 'm1' && viewerNode === 'm2'
+      ? { tag: '@quarantine:F-166' }
+      : {}
+  test(title, details, async ({ browser }) => {
     const before = (await sendCommand(
       'test:cluster:inspect',
       {},

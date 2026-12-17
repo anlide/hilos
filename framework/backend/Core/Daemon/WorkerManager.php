@@ -5,6 +5,16 @@ declare(strict_types=1);
 namespace Hilos\Core\Daemon;
 
 use Closure;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
+use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
+use Hilos\Socket\Worker\DTO\DaemonGroupAdmissionCanceledDTO;
+use Hilos\Socket\Worker\DTO\WorkerGroupOperationDTO;
+use Hilos\Socket\Worker\WorkerGroupWait;
+use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Generator;
 use Hilos\Auth\AccountOperation\AccountOperationAsks;
 use Hilos\Cluster\Peer\PeerLink;
@@ -47,10 +57,12 @@ use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtSnapshotStatus;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Runtime\Snapshot\RtWorkDriver;
 use Hilos\Runtime\Snapshot\RtWorkLane;
 use Hilos\Runtime\Snapshot\RtWorkScheduler;
 use Hilos\Runtime\State\Item\HilosModerationCheck;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\RtSnapshot;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
@@ -86,6 +98,8 @@ use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupMembership;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Group\GroupSubscriptionDispatcher;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
@@ -226,6 +240,7 @@ use Hilos\Utils\Logger;
 use Hilos\WiringRefusal;
 use Hilos\Utils\WorkerTickFailureLog;
 use Random\RandomException;
+use SplQueue;
 use Throwable;
 use WeakMap;
 use Hilos\Database\OrmTestConstants;
@@ -259,6 +274,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     protected const array SIGNAL_FUNCTIONS = ['pcntl_sigprocmask'];
 
     /** Seconds between parent-process checks; a busy loop turns every 10 ms, an idle one waits on its socket. */
+    /** Bytes of entropy separating group attempts across worker incarnations. */
+    private const int GROUP_REQUEST_ID_BYTES = 16;
+
     private const float PARENT_CHECK_INTERVAL_SECONDS = 1.0;
 
     /** Maximum pass duration while worker-owned maintenance needs ticks. */
@@ -372,6 +390,18 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *      with the connection.
      */
     private array $heldForRtSyncStream = [];
+
+    private int $heldRtHead = 0;
+
+    /** @var ?WeakMap<DaemonAgentMessageDTO, true> Withdrawn subscribes that still occupy their original RT turn */
+    private ?WeakMap $canceledHeldSubscribes = null;
+
+    /** @var array<string, DaemonAgentMessageDTO> Browser subscribes parked on this daemon link, by attempt id */
+    private array $heldGroupSubscribes = [];
+
+    /** @var ?SplQueue<RtWorkDriver> Reply envelopes detached by exact cancellations */
+    private ?SplQueue $groupReplyRetirements = null;
+
     /**
      * @var array<string, int> Frames that wait for their turn behind the stream's operations and keep their order -
      *      reports of an agent's start or stop, answers to a socket, and journal row deliveries -
@@ -385,6 +415,21 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *      Process-local like the stream: gone with the connection.
      */
     private array $deferredPageAnswers = [];
+
+    /** @var ?SplQueue<SignalDTO> Eligible replies reenter the FIFO in their original order */
+    private ?SplQueue $releasedGroupSocketReplies = null;
+
+    /** @var array<string, list<array{WorkerDaemonClient, AgentInterface, DaemonAgentMessageDTO}>> Admissions waiting for confirmed RT */
+    private array $deferredGroupAdmissions = [];
+
+    /** @var array<string, SignalHoldIndex> Deferred slots by connection, in original frame order */
+    private array $deferredGroupSlots = [];
+
+    /** @var array<string, int> Deferred subscribe position by exact attempt id */
+    private array $deferredGroupSubscribes = [];
+
+    private int $lastDeferredGroupSlot = 0;
+
     /** Whether {@see self::cleanup()} is tearing this worker down, so queued page answers are rejected rather than written */
     private bool $cleaningUp = false;
     /**
@@ -1032,6 +1077,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->rtInterestAnswered = [];
         $this->rtSnapshotsContested = [];
         $this->heldForRtSyncStream = [];
+        $this->heldRtHead = 0;
+        $this->canceledHeldSubscribes = null;
+        $this->heldGroupSubscribes = [];
         $this->waitingInTurn = [];
         $this->deferredPageAnswers = [];
         $this->agentSignalOutcomes = [];
@@ -1163,15 +1211,15 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 PageAccessReassessment::sweepThisWorkerConnections($data->acceptKeys);
                 break;
 
-            case WorkerConstants::MESSAGE_GROUP_LEAVE_ALL:
-                if (!$data instanceof WorkerGroupLeaveAllDTO) {
-                    Logger::error("unsubscribeFromAllGroups - unexpected type: " . get_class($data));
-                    break;
+            case WorkerConstants::MESSAGE_GROUP_OPERATION_RESULT:
+                if ($data instanceof GroupOperationResultDTO) {
+                    $this->daemonClient?->acceptGroupResult($data);
                 }
-                // Another worker's connection changed person, or another node's (HIL-1284): this
-                // mirror drops every group of it, as the master's registry already has.
-                foreach ($data->data->acceptKeys as $acceptKey) {
-                    Hilos::$sr?->unsubscribeFromAllGroups($acceptKey, $data->data->throughMembershipGeneration);
+                break;
+
+            case WorkerConstants::MESSAGE_GROUP_ADMISSION_CANCELED:
+                if ($data instanceof DaemonGroupAdmissionCanceledDTO) {
+                    $this->cancelBrowserGroupAdmission($data);
                 }
                 break;
 
@@ -2379,6 +2427,74 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
+     * @param string $acceptKey Connection named by the admitted operation
+     * @param ConnectionsGroupOperation $operation Original arguments and generation
+     * @param Closure(): bool $isCurrent Whether the initiating instance still owns the attempt
+     * @param Closure(GroupOperationResultDTO): void $complete Receives the terminal outcome once
+     * @param ?Closure(): mixed $retire Drops local reply envelopes when the original attempt loses its place
+     * @param ?AgentInterface $agent Exact local admission owner
+     * @return ?string Attempt id for cancellation, or null when the local IPC cannot accept the request
+     * @throws InvalidFormatException When the operation cannot be encoded for IPC
+     * @throws RandomException When an attempt id cannot be minted
+     */
+    public function requestSocketGroupOperation(
+        string $acceptKey, ConnectionsGroupOperation $operation, Closure $isCurrent, Closure $complete, ?Closure $retire = null,
+        ?AgentInterface $agent = null,
+    ): ?string {
+        $client = $this->daemonClient;
+        if ($client?->isConnected() !== true || $this->cleaningUp) {
+            return null;
+        }
+        if ($acceptKey === '') {
+            throw new InvalidFormatException('Missing group operation connection address');
+        }
+
+        $requestId = RandomHelper::secureHex(self::GROUP_REQUEST_ID_BYTES);
+        $frame = $operation->kind === ConnectionsOrderKind::JoinGroup
+            ? new WorkerGroupJoinDTO(new GroupJoinSignalData(
+                $operation->group, $acceptKey, $operation->params, $operation->membershipGeneration, $requestId, $operation->family,
+                $operation->groupJoinAttemptId,
+            ))
+            : new WorkerGroupOperationDTO($requestId, $acceptKey, $operation);
+        $wait = new WorkerGroupWait(
+            $acceptKey, $operation,
+            function () use ($client, $acceptKey, $operation, $isCurrent): bool {
+                $generation = GroupMembership::generation($acceptKey);
+                return $this->daemonClient === $client && $isCurrent()
+                    && ($generation === null || $generation <= $operation->membershipGeneration);
+            },
+            $complete,
+            $retire,
+            $agent,
+        );
+        if (!$client->awaitGroupAttempt($requestId, $wait)) {
+            return null;
+        }
+        $this->sendToDaemon($frame);
+        return $requestId;
+    }
+
+    /** @param string $requestId Exact attempt owned by the initiating instance */
+    public function cancelSocketGroupOperation(string $requestId): void
+    {
+        $this->daemonClient?->cancelGroupAttempt($requestId);
+    }
+
+    /**
+     * @param string $acceptKey Connection named by an applied RT fact
+     * @param bool $deleted Whether this fact confirms the end of the row
+     */
+    private function retireGroupAttemptsOnRtFact(string $acceptKey, bool $deleted): void
+    {
+        $generation = GroupMembership::generation($acceptKey);
+        if ($generation !== null && $generation > 0) {
+            $this->daemonClient?->cancelConnectionGroupAttempts($acceptKey, $generation - 1);
+        } elseif ($deleted && $generation === null) {
+            $this->daemonClient?->cancelConnectionGroupAttempts($acceptKey);
+        }
+    }
+
+    /**
      * Writes one frame of this worker to the daemon. A frame the master reads against the writes this
      * worker streamed before it ({@see self::readsBehindRtWrites()}) goes, once the connection's RT
      * stream is open, in its turn among the stream's operations ({@see RtSyncStreamChannel::writeInTurn()}):
@@ -2397,9 +2513,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * ({@see self::cleanup()}). Handler outcomes and window requests require the preceding writes to have actually left.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
+     * @param ?Closure(): bool $current Original reply's authority at its after-write turn
      * @throws InvalidFormatException Never: a numbered local failure has a reason only for TooLarge
      */
-    private function sendToDaemon(WorkerDTO|array $message): void
+    private function sendToDaemon(WorkerDTO|array $message, ?Closure $current = null): void
     {
         if ($message instanceof WorkerAgentMessageDTO && $message->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
             try {
@@ -2420,6 +2537,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 return;
             }
             $write = static fn (WorkerDaemonClient $client) => $client->sendEncodedLine($line);
+        } elseif ($message instanceof WorkerGroupOperationDTO || ($message instanceof WorkerGroupJoinDTO && $message->data->requestId !== null)) {
+            $id = $message instanceof WorkerGroupOperationDTO ? $message->requestId : $message->data->requestId;
+            $line = WorkerDaemonClient::encodeLine($message);
+            $write = static fn (WorkerDaemonClient $client) => $client->writeGroupAttempt($id, $line);
         } elseif ($message instanceof WorkerProtectedModeWindowRequestDTO) {
             $write = $this->daemonClient?->prepareWindowRequest($message);
             if ($write === null) {
@@ -2440,14 +2561,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
         $client = $this->daemonClient;
         $requiresStream = $message instanceof WorkerAgentSignalOutcomeDTO || $message instanceof WorkerProtectedModeWindowRequestDTO;
-        $this->rtSyncStream->writeInTurn(function () use ($client, $write, $requiresStream, $orderKey): void {
+        $this->rtSyncStream->writeInTurn(function () use ($client, $write, $requiresStream, $orderKey, $current): void {
             if ($requiresStream && $this->rtSyncStream === null) {
                 return; // Cleanup detached the stream with unwritten parts ahead of this frame.
             }
             if ($orderKey !== null && isset($this->waitingInTurn[$orderKey]) && --$this->waitingInTurn[$orderKey] === 0) {
                 unset($this->waitingInTurn[$orderKey]);
             }
-            if ($client !== null) {
+            if ($client !== null && ($current === null || $current())) {
                 $write($client);
             }
         });
@@ -2495,7 +2616,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
         return $message instanceof WorkerRtSourceReleasedDTO || $message instanceof WorkerPageAccessReassessMessageDTO
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof WorkerTestCronFiredDTO
-            || $message instanceof WorkerAgentSignalOutcomeDTO
+            || $message instanceof WorkerAgentSignalOutcomeDTO || $message instanceof WorkerGroupOperationDTO
+            || $message instanceof WorkerGroupLeaveAllDTO
+            || ($message instanceof WorkerGroupJoinDTO && $message->data->requestId !== null)
             || $message instanceof WorkerDbSyncMessageInterface || $message instanceof WorkerDbSyncClearedMessageDTO
             || $message instanceof WorkerProtectedModeWindowRequestDTO;
     }
@@ -2601,7 +2724,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             do {
                 $this->rtPassAgain = false;
                 $this->rtWork->beginPass();
-                $this->rtStreamOwed = $this->rtSyncStream?->pump($this->rtWork->budget(RtWorkLane::Ordinary)) ?? false;
+                $ordinary = $this->rtWork->budget(RtWorkLane::Ordinary);
+                $this->advanceGroupReplyRetirements($ordinary);
+                $this->rtStreamOwed = $this->rtSyncStream?->pump($ordinary) ?? false;
+                $this->advanceCanceledHeldGroupSubscribes($ordinary);
                 $this->advanceRtCopyDrops($this->rtWork->budget(RtWorkLane::Snapshot));
                 RtNativeRetirement::advanceProcessShare($this->rtWork->budget(RtWorkLane::Retire));
             } while (($this->rtPassAgain || $this->hasRtPassWork()) && hrtime(true) < $deadline);
@@ -2617,7 +2743,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private function hasRtPassWork(): bool
     {
-        return $this->rtPassAgain || $this->rtStreamOwed || $this->rtCopyDrops !== [] || RtNativeRetirement::processHasPending();
+        return $this->rtPassAgain || $this->rtStreamOwed || $this->rtCopyDrops !== []
+            || $this->hasCanceledHeldGroupHead() || $this->groupReplyRetirements?->isEmpty() === false || RtNativeRetirement::processHasPending();
     }
 
     /**
@@ -2627,7 +2754,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private function rtPassOwes(): bool
     {
-        return $this->rtPassAgain || $this->rtStreamOwed || $this->rtCopyDrops !== [] || $this->rtRetireOwed;
+        return $this->rtPassAgain || $this->rtStreamOwed || $this->rtCopyDrops !== []
+            || $this->hasCanceledHeldGroupHead() || $this->groupReplyRetirements?->isEmpty() === false || $this->rtRetireOwed;
     }
 
     /**
@@ -2686,23 +2814,66 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private function nextDaemonMessage(): ?WorkerDTO
     {
         while (true) {
-            $held = $this->heldForRtSyncStream[0] ?? null;
+            $held = $this->heldForRtSyncStream[$this->heldRtHead] ?? null;
             // A parked freeze goes through once the parts and thaws ahead of it have been handed
             // on. An open snapshot can still need that notice before the master sends more parts.
             if ($held !== null && ($this->rtSyncStream?->isReading() !== true
                 || ($held instanceof WorkerRtStalenessMessageDTO && $held->since !== null))) {
-                return array_shift($this->heldForRtSyncStream);
+                if (isset($this->canceledHeldSubscribes[$held])) {
+                    return null;
+                }
+                $this->forgetHeldRtHead($held);
+                return $held;
             }
             $message = $this->daemonClient?->getNextMessage();
             if ($message === null || !$this->waitsForRtSyncStream($message)) {
                 return $message;
             }
             $this->heldForRtSyncStream[] = $message;
+            $id = self::browserGroupSubscribeId($message);
+            if ($id !== null) {
+                $this->heldGroupSubscribes[$id] = $message;
+            }
             if ($message instanceof WorkerRtStalenessMessageDTO && $message->collectionKey === StateProtectedModeRuntime::RT_ITEM
                 && $message->since !== null) {
                 // Remember revocation even when the stream still owes a turn for this notice.
                 RtStaleness::mark($message->collectionKey, $message->stateIds, $message->since);
             }
+        }
+    }
+
+    /** @param WorkerDTO $held Exact head being handled or discarded at its old position */
+    private function forgetHeldRtHead(WorkerDTO $held): void
+    {
+        unset($this->heldForRtSyncStream[$this->heldRtHead]);
+        ++$this->heldRtHead;
+        if ($this->heldForRtSyncStream === []) {
+            $this->heldForRtSyncStream = [];
+            $this->heldRtHead = 0;
+        }
+        $id = self::browserGroupSubscribeId($held);
+        if ($id !== null && ($this->heldGroupSubscribes[$id] ?? null) === $held) {
+            unset($this->heldGroupSubscribes[$id]);
+        }
+    }
+
+    /** @return bool Whether a canceled slot has reached the release position of its RT turn */
+    private function hasCanceledHeldGroupHead(): bool
+    {
+        $held = $this->heldForRtSyncStream[$this->heldRtHead] ?? null;
+        return $held !== null && isset($this->canceledHeldSubscribes[$held]) && $this->rtSyncStream?->isReading() !== true;
+    }
+
+    /**
+     * @param RtWorkBudget $budget Ordinary share for canceled FIFO positions
+     * @throws InvalidArgumentException Never: each position uses one structural step
+     */
+    private function advanceCanceledHeldGroupSubscribes(RtWorkBudget $budget): void
+    {
+        while ($this->hasCanceledHeldGroupHead() && $budget->take() !== null) {
+            $held = $this->heldForRtSyncStream[$this->heldRtHead];
+            unset($this->canceledHeldSubscribes[$held]);
+            $this->forgetHeldRtHead($held);
         }
     }
 
@@ -2727,7 +2898,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return $this->heldForRtSyncStream !== [] && !$message->frame->isAnswer();
         }
         if ($message instanceof DaemonAgentMessageDTO || $message instanceof DaemonAgentSignalOutcomeDTO
-            || $message instanceof ProtectedModeRequestOutcomeDTO
+            || $message instanceof ProtectedModeRequestOutcomeDTO || $message instanceof GroupOperationResultDTO
             || $message instanceof WorkerPageAccessReassessMessageDTO
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof AgentStartDTO
             || $message instanceof WorkerDbSyncMessageInterface || $message instanceof WorkerDbSyncClearedMessageDTO
@@ -2846,6 +3017,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *     published inside a transaction
      * @throws NativeLogicException When a page lease or the selector broke under the generation
      * @throws InvalidArgumentException Never: the allowances are not negative
+     * @throws InvalidFormatException When a swept connection cannot supply its previous fields
      * @throws HilosException Whatever a subscriber raises on an announcement of the published rows
      */
     private function stageStreamedRtSnapshot(RtSyncStreamSnapshot $snapshot, Closure $settled): Generator
@@ -2917,10 +3089,35 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 return;
             }
             $import->finishInput();
+            $runtime = Hilos::$rt;
+            $connections = $runtime?->connectionsRegistry();
+            $ipc = $this->daemonClient;
+            $groupFacts = new SplQueue();
+            $current = fn (): bool => Hilos::$rt === $runtime && $runtime?->connectionsRegistry() === $connections
+                && $this->daemonClient === $ipc && $ipc?->isConnected() === true && $this->rtSyncStream === $stream
+                && $this->answersRtInterest($collectionKey, $announcement);
+            if ($collectionKey === $connections?->getCollectionName()) {
+                $import->afterRowPublication(static function (string $acceptKey, bool $arrived, RtRowValues $values) use (
+                    $groupFacts, $current, $collectionKey,
+                ): void {
+                    if ($current() && RtStaleness::staleSince($collectionKey, $acceptKey) === null) {
+                        $generation = $values->field(StateHilosConnection::membershipGeneration)?->toNative()
+                            ?? StateHilosConnection::INITIAL_MEMBERSHIP_GENERATION;
+                        if (is_int($generation)) {
+                            $groupFacts->enqueue([$acceptKey, $arrived, $generation]);
+                        }
+                    }
+                });
+            }
             while (true) {
                 $granted = yield new RtWork(self::RT_SNAPSHOT_BYTES_PER_WORK);
                 $budget = new RtWorkBudget(self::RT_SNAPSHOT_STEPS_PER_WORK, $granted);
                 $status = $import->advance($budget);
+                while (!$groupFacts->isEmpty() && $current()) {
+                    [$acceptKey, $arrived, $generation] = $groupFacts->dequeue();
+                    yield from $ipc->reconcileSnapshotGroupWaits($acceptKey, $arrived ? $generation - 1 : $generation, $current);
+                    yield from $this->reconcileDeferredGroupAdmissions($acceptKey, $generation, !$arrived, $current);
+                }
                 if ($status === RtSnapshotStatus::Ready && $this->answersRtInterest($collectionKey, $announcement)) {
                     $marks = yield from $this->prepareRtSnapshotMarks($snapshot, $stream);
                     if (!$this->answersRtInterest($collectionKey, $announcement)) {
@@ -3219,11 +3416,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return;
         }
         $settled(true);
-        $this->wakePageHandoff(
-            $operation->collectionKey,
-            $operation->stateId,
-            $operation->signalType === SignalTypeConstants::RT_SYNC_DELETED,
-        );
+        $deleted = $operation->signalType === SignalTypeConstants::RT_SYNC_DELETED;
+        // A snapshot removes old copies with an empty delete before streaming their replacement.
+        $copyRemoved = $deleted && $operation->row->isEmptyMap();
+        $generation = $deleted && !$copyRemoved && $operation->collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()
+            ? ($operation->row->field(StateHilosConnection::membershipGeneration)?->toNative()
+                ?? StateHilosConnection::INITIAL_MEMBERSHIP_GENERATION)
+            : null;
+        $this->wakePageHandoff($operation->collectionKey, $operation->stateId, $deleted, $copyRemoved, $generation);
     }
 
     /**
@@ -3470,6 +3670,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return null;
         }
         if ($signalType === SignalTypeConstants::CONNECTION_CLOSE && $signalData instanceof WebSocketCloseSignalDTO) {
+            $this->daemonClient?->cancelConnectionGroupAttempts($signalData->acceptKey);
+            $this->wakeGroupAdmissions($signalData->acceptKey, deleted: true);
             $this->releaseDisconnectedRestartPageMirror($signalData->acceptKey);
         }
 
@@ -3896,60 +4098,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 break;
 
             case SignalTypeConstants::GROUP_SUBSCRIBE:
-                if ($signalData instanceof WebSocketGroupSubscribeSignalDTO) {
-                    // The dispatcher owns the join now: it judges it, records the membership on
-                    // both registries when it passes, and answers with a frame either way. The
-                    // agent hook stays and runs after, because it is a side channel nobody
-                    // implements rather than the place a join is decided.
-                    if ($agent instanceof PageAgentInterface) {
-                        (new GroupSubscriptionDispatcher($agent))
-                            ->dispatchSubscribe($signalData, $signalData->group ?? $name);
-                    } else {
-                        // Every agent built on AbstractAgent implements it; one that does not
-                        // cannot address a browser at all, so the join has nobody to answer it.
-                        Logger::error("onSignalGroupSubscribe - agent {$agentId} cannot answer a group join");
-                    }
-                    $agent->onSignalGroupSubscribe($signalData, $source, $name);
-                } else {
-                    Logger::error("onSignalGroupSubscribe - invalid signal data type: " . get_class($signalData));
-                }
-                break;
-
             case SignalTypeConstants::GROUP_UNSUBSCRIBE:
-                if ($signalData instanceof WebSocketGroupUnsubscribeSignalDTO) {
-                    $agent->onSignalGroupUnsubscribe($signalData, $source, $name);
-                    // The name the client wrote, resolved to the membership this connection
-                    // actually holds: for a group the server addresses itself the two differ.
-                    $requested = $signalData->group ?? $name;
-                    $group = Hilos::$sr?->groupSubscriptionName($signalData->acceptKey, $requested) ?? $requested;
-                    Hilos::$sr?->unsubscribeFromGroup($group, $signalData);
-                } else {
-                    Logger::error("onSignalGroupUnsubscribe - invalid signal data type: " . get_class($signalData));
-                }
-                break;
-
             case SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION:
-                if ($signalData instanceof WebSocketGroupUpdateSubscriptionSignalDTO) {
-                    $agent->onSignalGroupUpdateSubscription($signalData, $source, $name);
-                    // Judged before it is mirrored, and by the group's own admission: a
-                    // connection that would be refused at the door must not be able to re-aim
-                    // a membership it holds (HIL-721). A refused update mirrors nothing.
-                    $group = $agent instanceof PageAgentInterface
-                        ? (new GroupSubscriptionDispatcher($agent))
-                            ->dispatchUpdateSubscription($signalData, $signalData->group ?? $name)
-                        : null;
-                    if ($group === null) {
-                        break;
-                    }
-                    try {
-                        Hilos::$sr?->updateGroupSubscription($group, $signalData);
-                    } catch (Throwable $e) {
-                        Logger::error('WorkerManager: cannot mirror group subscription update:'
-                            . " acceptKey={$signalData->acceptKey} group={$group}, {$e->getMessage()}");
-                    }
-                } else {
-                    Logger::error("onSignalGroupUpdateSubscription - invalid signal data type: " . get_class($signalData));
-                }
+                $this->handleGroupSubscription($agent, $data);
                 break;
 
             case SignalTypeConstants::AGENT_SIGNAL:
@@ -4086,6 +4237,271 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 break;
         }
         return null;
+    }
+
+    /**
+     * @param AgentInterface $agent Exact owner instance that received the subscription
+     * @param DaemonAgentMessageDTO $frame Request resolved at the socket master
+     * @throws InvalidArgumentException When the response or update cannot be named
+     * @throws HilosException When an admitted operation cannot be addressed
+     */
+    private function handleGroupSubscription(AgentInterface $agent, DaemonAgentMessageDTO $frame): void
+    {
+        $signal = $frame->signal;
+        $data = $signal->data;
+        $generation = $signal->meta[SignalDTO::GROUP_MEMBERSHIP_GENERATION] ?? null;
+        if ((!$data instanceof WebSocketGroupSubscribeSignalDTO && !$data instanceof WebSocketGroupUnsubscribeSignalDTO
+                && !$data instanceof WebSocketGroupUpdateSubscriptionSignalDTO) || !is_int($generation)) {
+            return;
+        }
+        $name = $signal->signalName->getName();
+        $source = $signal->signalSource->getSource();
+        $ipc = $this->daemonClient;
+        if ($ipc?->isConnected() !== true || $this->agentManager->getAgent($frame->agentId) !== $agent) {
+            return;
+        }
+        $localGeneration = GroupMembership::generation($data->acceptKey);
+        if ($localGeneration === null || $localGeneration < $generation) {
+            $slot = ++$this->lastDeferredGroupSlot;
+            $this->deferredGroupAdmissions[$data->acceptKey][$slot] = [$ipc, $agent, $frame];
+            ($this->deferredGroupSlots[$data->acceptKey] ??= new SignalHoldIndex())->add($slot);
+            $id = self::browserGroupSubscribeId($frame);
+            if ($id !== null) {
+                $this->deferredGroupSubscribes[$id] = $slot;
+            }
+            return;
+        }
+        $current = fn (): bool => $this->daemonClient === $ipc && $ipc->isConnected()
+            && $this->agentManager->getAgent($frame->agentId) === $agent
+            && GroupMembership::generation($data->acceptKey) === $generation;
+        if (!$current()) {
+            return;
+        }
+
+        $resolved = $signal->meta[SignalDTO::RESOLVED_GROUP] ?? null;
+        $operationId = $signal->meta[SignalDTO::GROUP_OPERATION_ID] ?? null;
+        if (!$data instanceof WebSocketGroupSubscribeSignalDTO && (!is_string($operationId) || $operationId === '')) {
+            return;
+        }
+        if ($data instanceof WebSocketGroupUnsubscribeSignalDTO) {
+            $agent->onSignalGroupUnsubscribe($data, $source, is_string($resolved) ? $resolved : $name);
+            return;
+        }
+        if (!$agent instanceof PageAgentInterface) {
+            return;
+        }
+        $dispatcher = new GroupSubscriptionDispatcher($agent);
+        if ($data instanceof WebSocketGroupSubscribeSignalDTO) {
+            $groupJoinAttemptId = $signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] ?? null;
+            $dispatcher->dispatchSubscribe(
+                $data, $data->group ?? $name, $generation, $current, static fn () => $agent->onSignalGroupSubscribe($data, $source, $name),
+                is_string($groupJoinAttemptId) ? $groupJoinAttemptId : null,
+            );
+            return;
+        }
+
+        $agent->onSignalGroupUpdateSubscription($data, $source, is_string($resolved) ? $resolved : $name);
+        $group = $dispatcher->dispatchUpdateSubscription(
+            $data, $data->group ?? $name, is_string($resolved) ? $resolved : null, $generation, is_string($operationId) ? $operationId : null,
+        );
+        if ($group !== null && is_string($operationId)) {
+            GroupMembership::request(
+                $data->acceptKey, $agent->getAgentSignalSource(),
+                new ConnectionsGroupOperation(ConnectionsOrderKind::UpdateGroup, $generation, $group, $data->params, groupOperationId: $operationId),
+                current: $current,
+            );
+        }
+    }
+
+    /** @param DaemonGroupAdmissionCanceledDTO $fact Cancellation on our original daemon link */
+    private function cancelBrowserGroupAdmission(DaemonGroupAdmissionCanceledDTO $fact): void
+    {
+        $held = $this->heldGroupSubscribes[$fact->groupJoinAttemptId] ?? null;
+        if ($held !== null && self::matchesCanceledGroupAdmission($held, $fact)) {
+            $this->canceledHeldSubscribes ??= new WeakMap();
+            $this->canceledHeldSubscribes[$held] = true;
+        }
+        $slot = $this->deferredGroupSubscribes[$fact->groupJoinAttemptId] ?? null;
+        if ($slot !== null) {
+            [$ipc, , $frame] = $this->deferredGroupAdmissions[$fact->acceptKey][$slot] ?? [null, null, null];
+            if ($frame !== null && $this->daemonClient === $ipc && self::matchesCanceledGroupAdmission($frame, $fact)) {
+                $this->forgetDeferredGroupAdmission($fact->acceptKey, $slot);
+            }
+        }
+        $release = $this->daemonClient?->cancelBrowserGroupAdmission($fact);
+        if ($release !== null) {
+            ($this->groupReplyRetirements ??= new SplQueue())->enqueue(new RtWorkDriver($release));
+        }
+    }
+
+    /**
+     * @param RtWorkBudget $budget Ordinary share for detached reply envelopes
+     * @throws Throwable When a queued release violates the RT work protocol
+     */
+    private function advanceGroupReplyRetirements(RtWorkBudget $budget): void
+    {
+        while ($this->groupReplyRetirements?->isEmpty() === false) {
+            $work = $this->groupReplyRetirements->bottom();
+            try {
+                $work->advance($budget);
+            } catch (Throwable $failure) {
+                $this->groupReplyRetirements->dequeue();
+                throw $failure;
+            }
+            if (!$work->isFinished() || $budget->take() === null) {
+                return;
+            }
+            $this->groupReplyRetirements->dequeue();
+        }
+    }
+
+    /**
+     * @param WorkerDTO $frame Frame taken from the daemon link
+     * @return ?string Exact attempt id of a browser subscribe
+     */
+    private static function browserGroupSubscribeId(WorkerDTO $frame): ?string
+    {
+        if (!$frame instanceof DaemonAgentMessageDTO || !$frame->signal->data instanceof WebSocketGroupSubscribeSignalDTO) {
+            return null;
+        }
+        $id = $frame->signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] ?? null;
+        return is_string($id) ? $id : null;
+    }
+
+    /**
+     * @param DaemonAgentMessageDTO $frame Original subscribe on this IPC
+     * @param DaemonGroupAdmissionCanceledDTO $fact Withdrawal of one admission
+     * @return bool Whether both frames name the same browser attempt
+     */
+    private static function matchesCanceledGroupAdmission(DaemonAgentMessageDTO $frame, DaemonGroupAdmissionCanceledDTO $fact): bool
+    {
+        $signal = $frame->signal;
+        return $signal->data instanceof WebSocketGroupSubscribeSignalDTO && $signal->data->acceptKey === $fact->acceptKey
+            && self::browserGroupSubscribeId($frame) === $fact->groupJoinAttemptId
+            && ($signal->meta[SignalDTO::GROUP_MEMBERSHIP_GENERATION] ?? null) === $fact->membershipGeneration;
+    }
+
+    /**
+     * @param string $acceptKey Original connection
+     * @param int $slot Exact deferred position
+     */
+    private function forgetDeferredGroupAdmission(string $acceptKey, int $slot): void
+    {
+        $id = self::browserGroupSubscribeId($this->deferredGroupAdmissions[$acceptKey][$slot][2]);
+        unset($this->deferredGroupAdmissions[$acceptKey][$slot]);
+        $this->deferredGroupSlots[$acceptKey]->remove($slot);
+        if ($id !== null && ($this->deferredGroupSubscribes[$id] ?? null) === $slot) {
+            unset($this->deferredGroupSubscribes[$id]);
+        }
+        if ($this->deferredGroupAdmissions[$acceptKey] === []) {
+            unset($this->deferredGroupAdmissions[$acceptKey], $this->deferredGroupSlots[$acceptKey]);
+        }
+    }
+
+    /**
+     * @param string $acceptKey Connection named by the RT fact
+     * @param bool $deleted Whether the fact retires the original connection
+     * @param ?int $throughGeneration Generation covered by a final deletion carrying its previous row
+     */
+    private function wakeGroupAdmissions(string $acceptKey, bool $deleted, ?int $throughGeneration = null): void
+    {
+        $generation = $deleted ? ($throughGeneration ?? PHP_INT_MAX) : GroupMembership::generation($acceptKey);
+        if ($generation !== null) {
+            foreach ($this->reconcileDeferredGroupAdmissions($acceptKey, $generation, $deleted, static fn (): bool => true) as $_) {
+            }
+        }
+    }
+
+    /**
+     * @param string $acceptKey Connection named by the publication
+     * @param int $generation Generation installed or swept
+     * @param bool $deleted Whether this is the final sweep of the previous row
+     * @param Closure(): bool $isCurrent Authority of the publication on this IPC
+     * @return Generator<int, RtWork, int, void> One deferred visit or admission effect per step
+     */
+    private function reconcileDeferredGroupAdmissions(string $acceptKey, int $generation, bool $deleted, Closure $isCurrent): Generator
+    {
+        foreach (($this->deferredGroupSlots[$acceptKey] ?? null)?->candidates() ?? [] as $slot) {
+            yield new RtWork();
+            if (!$isCurrent()) {
+                return;
+            }
+            [$ipc, $agent, $frame] = $this->deferredGroupAdmissions[$acceptKey][$slot] ?? [null, null, null];
+            if ($frame === null) {
+                continue;
+            }
+            $requested = $frame->signal->meta[SignalDTO::GROUP_MEMBERSHIP_GENERATION];
+            if ($requested > $generation) {
+                continue;
+            }
+            yield new RtWork();
+            if (!$isCurrent()) {
+                return;
+            }
+            if (($this->deferredGroupAdmissions[$acceptKey][$slot][2] ?? null) !== $frame) {
+                continue;
+            }
+            if (!$deleted && $requested === $generation) {
+                $installed = GroupMembership::generation($acceptKey);
+                if ($installed === null || $installed < $generation) {
+                    continue;
+                }
+            }
+            $this->forgetDeferredGroupAdmission($acceptKey, $slot);
+            if (!$deleted && $requested === $generation && $this->daemonClient === $ipc && $ipc->isConnected()
+                && $this->agentManager->getAgent($frame->agentId) === $agent) {
+                ExecutionContext::run(
+                    new ExecutionFrame($frame->agentId, $acceptKey), fn () => $this->handleGroupSubscription($agent, $frame),
+                );
+            }
+        }
+    }
+
+    /**
+     * @param GroupOperationDispatch $dispatch Pending operation following its producer's earlier writes
+     * @throws InvalidFormatException When the admitted operation cannot be encoded
+     * @throws RandomException When its IPC id cannot be minted
+     */
+    private function dispatchGroupOperation(GroupOperationDispatch $dispatch): void
+    {
+        $source = $dispatch->signalSource;
+        $agentId = $this->agentManager->buildAgentId($source->getType(), $source->getIndex());
+        $agent = $agentId === null ? null : $this->agentManager->getAgent($agentId);
+        $current = fn (): bool => !$this->cleaningUp
+            && ($agentId === null || ($agent !== null && $this->agentManager->getAgent($agentId) === $agent))
+            && ($dispatch->current === null || ($dispatch->current)());
+        $complete = function (?ConnectionOrderResult $result, ?string $groupOperationId) use ($dispatch, $agentId): void {
+            try {
+                if ($dispatch->complete !== null) {
+                    ExecutionContext::run(
+                        new ExecutionFrame($agentId, $dispatch->acceptKey), static fn () => ($dispatch->complete)($result, $groupOperationId),
+                    );
+                }
+            } finally {
+                foreach ($dispatch->socketReplies?->takeReplies() ?? [] as $reply) {
+                    ($this->releasedGroupSocketReplies ??= new SplQueue())->enqueue($reply);
+                }
+            }
+        };
+        $replies = $dispatch->socketReplies;
+        try {
+            $requestId = $this->requestSocketGroupOperation(
+                $dispatch->acceptKey, $dispatch->operation, $current,
+                static fn (GroupOperationResultDTO $result) => $complete($result->groupResult, $result->groupOperationId),
+                $replies === null ? null : $replies->retireInPortions(...),
+                $agent,
+            );
+        } catch (InvalidFormatException | RandomException $failure) {
+            $replies?->retire();
+            throw $failure;
+        }
+        if ($requestId === null) {
+            if ($current()) {
+                $complete(null, null);
+            } else {
+                $replies?->retire();
+            }
+        }
     }
 
     /**
@@ -4943,13 +5359,28 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /**
      * @param string $collectionKey RT source that applied or recovered its copy
      * @param string $acceptKey Row that may now satisfy the waiting handoff
-     * @param bool $deleted Whether the applied fact removed this connection
+     * @param bool $deleted Whether the applied fact removed this connection row
+     * @param bool $copyRemoved Whether a snapshot removed a local copy
+     * @param ?int $throughGeneration Generation retired by a final delete carrying its previous row
      * @throws InvalidArgumentException When the terminal handoff signal cannot be named
      * @throws LogicException When ending source interest reads an unconfigured DB collection
      * @throws DatabaseException When ending source interest cannot re-read a DB collection
      */
-    private function wakePageHandoff(string $collectionKey, string $acceptKey, bool $deleted = false): void
-    {
+    private function wakePageHandoff(
+        string $collectionKey, string $acceptKey, bool $deleted = false, bool $copyRemoved = false, ?int $throughGeneration = null,
+    ): void {
+        if ($collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()) {
+            if ($copyRemoved) {
+                $this->daemonClient?->cancelConnectionGroupAttempts($acceptKey, withRepliesOnly: true);
+            } else {
+                if ($throughGeneration !== null) {
+                    $this->daemonClient?->cancelConnectionGroupAttempts($acceptKey, $throughGeneration);
+                } else {
+                    $this->retireGroupAttemptsOnRtFact($acceptKey, $deleted);
+                }
+                $this->wakeGroupAdmissions($acceptKey, $deleted, $throughGeneration);
+            }
+        }
         $this->settleAdmittedPageMirrorOnRtFact($collectionKey, $acceptKey, $deleted);
         $this->wakePendingPageHandoff($collectionKey, $acceptKey, $deleted);
     }
@@ -5798,6 +6229,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** Retires the exact IPC direction once the process no longer uses its physical stream. */
     private function retireDaemonRtStream(): void
     {
+        $this->deferredGroupAdmissions = [];
+        $this->deferredGroupSlots = [];
+        $this->deferredGroupSubscribes = [];
+        $this->heldGroupSubscribes = [];
+        $this->releasedGroupSocketReplies = null;
         $stream = $this->rtSyncStream;
         $this->rtSyncStream = null;
         $this->rtStreamOwed = false;
@@ -6072,6 +6508,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 $this->containFailure(WorkerTickUnit::AGENT, $agent->getId(), $failure);
             }
         }
+        foreach ($this->deferredGroupAdmissions as $key => $frames) {
+            foreach ($frames as $index => [, $owner]) {
+                if ($owner === $agent) {
+                    $this->forgetDeferredGroupAdmission((string)$key, $index);
+                }
+            }
+        }
+        $this->daemonClient?->cancelAgentGroupAdmissions($agent);
         $this->releaseStoppingAgentPageHandoffs($agent, $keepPageMirrors);
         // Containment clears the context of the failed cleanup unit. The hook still owns its grants.
         $this->setCurrentAgentId($agent->getId());
@@ -6669,6 +7113,16 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
+     * @param SignalRouter $router Current worker signal queue
+     * @return ?SignalDTO Oldest released socket reply or the next ordinary queued signal
+     */
+    private function nextWorkerSignal(SignalRouter $router): ?SignalDTO
+    {
+        return $this->releasedGroupSocketReplies?->isEmpty() === false
+            ? $this->releasedGroupSocketReplies->dequeue() : $router->takeNextQueuedSignal();
+    }
+
+    /**
      * Drains the current worker signal queue and forwards it to the daemon.
      *
      * Called before and after browser flush because flushes
@@ -6691,7 +7145,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
         // A page answer's main frame leaves either immediately (direct path) or behind the socket's
         // waiting RT turn (deferred path); during cleanup any queued page answer is rejected.
-        while (($router = Hilos::$sr) !== null && ($signal = $router->takeNextQueuedSignal()) !== null) {
+        while (($router = Hilos::$sr) !== null && ($signal = $this->nextWorkerSignal($router)) !== null) {
+            $groupReceipt = $router->groupReplyReceipt($signal);
+            if ($groupReceipt !== null && $groupReceipt->isPending()) {
+                if ($groupReceipt->isCurrent()) {
+                    $groupReceipt->hold($signal);
+                }
+                continue;
+            }
             if ($this->cleaningUp) {
                 $isPageResponse = $signal->signalType->getType() === SignalTypeConstants::WS_USER
                     && $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE
@@ -6864,16 +7325,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 continue;
             }
 
-            // A group join the worker admitted is a worker->own-daemon control frame for the same
-            // reason: the master holds the registry every fan-out is resolved against, but it may
-            // not decide a join itself - it knows neither the identity behind the socket nor the
-            // full name that identity builds (HIL-721).
-            if ($signalType === SignalTypeConstants::GROUP_JOIN) {
-                if ($signal->data instanceof GroupJoinSignalData && $signal->data->membershipGeneration !== null) {
-                    $this->sendToDaemon(new WorkerGroupJoinDTO($signal->data));
-                } else {
-                    Logger::error('dispatchQueuedSignalsToDaemon - group join carries invalid data: ' . get_class($signal->data));
-                }
+            if ($signal instanceof GroupOperationDispatch) {
+                $this->dispatchGroupOperation($signal);
                 continue;
             }
 
@@ -6882,6 +7335,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // master applies it at receipt, so no join that follows can be erased by it (HIL-1284).
             if ($signalType === SignalTypeConstants::GROUP_LEAVE_ALL) {
                 if ($signal->data instanceof GroupLeaveAllSignalData) {
+                    foreach ($signal->data->acceptKeys as $acceptKey) {
+                        $this->daemonClient?->cancelConnectionGroupAttempts($acceptKey, $signal->data->throughMembershipGeneration);
+                    }
                     $this->sendToDaemon(new WorkerGroupLeaveAllDTO($signal->data));
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - group leave-all carries invalid data: ' . get_class($signal->data));
@@ -6967,7 +7423,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // SignalDTO by its signal type and WebSocket target metadata.
             $frame = $this->buildWorkerAgentMessage($signal);
             if ($frame !== null) {
-                $this->sendToDaemon($frame);
+                $this->sendToDaemon($frame, $groupReceipt === null ? null : $groupReceipt->permitsReply(...));
             }
         }
         // The queue is empty, so every write made so far is on the stream: a stop that waited for a

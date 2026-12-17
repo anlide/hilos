@@ -8,9 +8,12 @@ use Generator;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupMembership;
+use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
@@ -23,7 +26,7 @@ use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
 use Hilos\Runtime\View\Collection\HilosConnections;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosConnection;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -31,10 +34,8 @@ use PHPUnit\Framework\TestCase;
 /**
  * A change of person on a connection ends every group it held (HIL-1284).
  *
- * The rule hangs on the one write that puts a new person on a connection, so these cases drive
- * that write and read what it leaves behind: this worker's mirror is cleared at once, and exactly
- * one leave-all naming the connection is queued for the master. Writing the same person again is
- * not a change - a repeated session frame must not throw the tab out of its groups.
+ * The tests observe the cutoff emitted by the identity write and apply it through the worker
+ * link to the real socket registry. Restating the person keeps the existing membership.
  */
 final class HilosConnectionBindUserGroupsTest extends TestCase
 {
@@ -42,8 +43,13 @@ final class HilosConnectionBindUserGroupsTest extends TestCase
     private const string ACCEPT_KEY = 'ak-tab';
     private const string GROUP = 'hilos_notifications:7';
 
+    private ?EnvAccessor $previousEnv = null;
+    private ?GroupSocketFixture $socket = null;
+
     protected function tearDown(): void
     {
+        $this->socket?->close();
+        Hilos::$env = $this->previousEnv;
         Hilos::$rt = null;
         Hilos::$sr = null;
         ExecutionContext::setCurrentAgentId(null);
@@ -65,17 +71,18 @@ final class HilosConnectionBindUserGroupsTest extends TestCase
     }
 
     #[DataProvider('changesOfPerson')]
-    public function testAChangeOfPersonClearsTheMirrorAndQueuesOneLeaveAll(?int $before, ?int $after): void
+    public function testAChangeOfPersonQueuesOneExactGenerationCutoff(?int $before, ?int $after): void
     {
         $connections = $this->arrangeConnection($before);
 
         $connections[self::ACCEPT_KEY]->actions->bindUser($after);
 
-        $this->assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, 'hilos_notifications'));
         $leaves = $this->queuedLeaveAlls();
         $this->assertCount(1, $leaves);
         $this->assertSame([self::ACCEPT_KEY], $leaves[0]->acceptKeys);
-        $this->assertNull($leaves[0]->exceptWorkerIndex, 'the sending worker names nobody to skip');
+        $this->assertSame($connections[self::ACCEPT_KEY]->membershipGeneration - 1, $leaves[0]->throughMembershipGeneration);
+        $this->socket->cutoff($leaves[0]);
+        $this->assertNull($this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, 'hilos_notifications'));
     }
 
     public function testTheSamePersonAgainLeavesTheGroupsAlone(): void
@@ -84,18 +91,20 @@ final class HilosConnectionBindUserGroupsTest extends TestCase
 
         $connections[self::ACCEPT_KEY]->actions->bindUser(7);
 
-        $this->assertSame(self::GROUP, Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, 'hilos_notifications'));
+        $this->assertSame(self::GROUP, $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, 'hilos_notifications'));
         $this->assertSame([], $this->queuedLeaveAlls());
     }
 
     /**
-     * Mounts one connection of the given person, holding one group in this worker's mirror.
+     * Opens a socket for the given person and admits one group on its master.
      *
      * @param ?int $userId Person behind the connection
      * @return BindUserGroupsConnections Collection the connection lives in
      */
     private function arrangeConnection(?int $userId): BindUserGroupsConnections
     {
+        $this->previousEnv = Hilos::$env;
+        Hilos::$env = new EnvAccessor();
         Hilos::$sr = new SignalRouter();
         Hilos::$rt = new BindUserGroupsRtContext();
         Hilos::$rt->configure();
@@ -105,14 +114,10 @@ final class HilosConnectionBindUserGroupsTest extends TestCase
         $connections = Hilos::$rt->connectionsRegistry();
         $this->assertInstanceOf(BindUserGroupsConnections::class, $connections);
         $connections->actions->register(self::ACCEPT_KEY, $userId);
-        Hilos::$sr->subscribeToGroup(self::GROUP, new WebSocketGroupSubscribeSignalDTO(
-            acceptKey: self::ACCEPT_KEY,
-            group: self::GROUP,
-            params: [],
-        ));
-        while (Hilos::$sr->getNextQueuedSignal() !== null) {
-            // The row's own creation sync is not what these cases are about.
-        }
+        $this->socket = new GroupSocketFixture();
+        $this->socket->open(self::ACCEPT_KEY);
+        GroupMembership::join(self::ACCEPT_KEY, self::GROUP, new SignalSource(SignalSource::WORKER));
+        $this->socket->drain();
 
         return $connections;
     }

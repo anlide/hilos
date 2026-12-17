@@ -5,6 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Core\Router;
 
 use Closure;
+use Hilos\Auth\Session\DTO\SessionRotateSignalData;
+use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
+use Hilos\Core\Daemon\DeferredGroupSocketReplies;
+use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use WeakMap;
 use Generator;
 use Hilos\API\Router\Exception\GroupSubscriptionNotFoundException;
@@ -18,6 +23,9 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\BrowserDeliveryTarget;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PeerActionRequestSource;
@@ -43,7 +51,10 @@ use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Core\Group\DTO\GroupResponseSignalData;
+use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
 use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Group\GroupNameMatch;
 use Hilos\Core\Daemon\DaemonManager;
@@ -198,6 +209,9 @@ class SignalRouter
     /** The membership admitted by the immediately preceding local group subscription. */
     private ?GroupJoinSignalData $admittedGroupJoin = null;
 
+    /** @var ?WeakMap<SessionStateSignalData, DeferredGroupSocketReplies> Initiating session replies for an exact handshake */
+    private ?WeakMap $deferredGroupSocketReplies = null;
+
     /** @var SplQueue<SignalDTO|LocalClientSignalBatch> Original FIFO; local batches occupy one finite obligation */
     private SplQueue $queuedSignals;
 
@@ -275,7 +289,7 @@ class SignalRouter
     /** Worker envelope currently passing through the synchronous, overridable queueSignal hook. */
     private ?SignalDTO $incomingWorkerSignal = null;
 
-    /** @var WeakMap<SignalDTO, Closure(): bool> Authority of locally queued effects */
+    /** @var WeakMap<SignalDTO, (Closure(): bool)|DeferredGroupSocketReplies> Authority of locally queued effects */
     private WeakMap $signalGuards;
 
     /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose consequences wait for this queued main frame to leave */
@@ -610,6 +624,110 @@ class SignalRouter
     }
 
     /**
+     * @internal
+     * @param string $name Project's handshake signal name
+     * @param HandshakeResponseSignalData $response Stamped handshake payload
+     * @param DeferredGroupSocketReplies $replies Exact family receipt the handshake waits for
+     * @throws InvalidArgumentException When the handshake name is empty
+     */
+    public function queueSessionHandshake(string $name, HandshakeResponseSignalData $response, DeferredGroupSocketReplies $replies): void
+    {
+        $this->enqueueSignal(
+            $replies->source, new SignalType(SignalTypeConstants::WS_USER), new SignalName($name),
+            new WebSocketSignalData(data: $response, targetAcceptKey: $replies->acceptKey), groupReplies: $replies,
+        );
+    }
+
+    /**
+     * @internal
+     * @param SignalDTO $signal Original worker queue entry
+     * @return ?DeferredGroupSocketReplies Family receipt explicitly associated at enqueue
+     */
+    public function groupReplyReceipt(SignalDTO $signal): ?DeferredGroupSocketReplies
+    {
+        $guard = $this->signalGuards[$signal] ?? null;
+        return $guard instanceof DeferredGroupSocketReplies ? $guard : null;
+    }
+
+    /**
+     * Associates the library's ticket and action reply with the initiating handshake when it has a family change.
+     *
+     * @internal
+     * @param SessionStateSignalData $state Original session state still owned by the producer
+     * @param DeferredGroupSocketReplies $replies Exact family receipt and generation
+     */
+    public function rememberSessionGroupReplies(SessionStateSignalData $state, DeferredGroupSocketReplies $replies): void
+    {
+        if ($state->initiatorAcceptKey() === $replies->acceptKey && ($state->rotationTicket !== null || $state->requestId !== null)) {
+            $this->deferredGroupSocketReplies ??= new WeakMap();
+            $this->deferredGroupSocketReplies[$state] = $replies;
+        }
+    }
+
+    /**
+     * @param SignalDTO $signal A newly produced browser signal
+     * @return ?DeferredGroupSocketReplies Original handshake whose session effect is being queued
+     */
+    private function sessionGroupRepliesFor(SignalDTO $signal): ?DeferredGroupSocketReplies
+    {
+        if ($this->deferredGroupSocketReplies === null || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
+            || !$signal->data instanceof WebSocketSignalData) {
+            return null;
+        }
+        $data = $signal->data->data;
+        if (!$data instanceof SessionRotateSignalData && !$data instanceof PageActionSuccessSignalData) {
+            return null;
+        }
+        $match = null;
+        foreach ($this->deferredGroupSocketReplies as $state => $replies) {
+            if ($replies->acceptKey === $signal->data->targetAcceptKey && $replies->source == $signal->signalSource
+                && ($data instanceof SessionRotateSignalData
+                    ? $data->ticket === $state->rotationTicket
+                    : $data->action === $state->action && $data->requestId === $state->requestId)) {
+                $match = $replies;
+            }
+        }
+
+        return $match;
+    }
+
+    /**
+     * @param SignalSourceInterface $source Agent serving the group subscription
+     * @param string $acceptKey Original client connection
+     * @param GroupResponseSignalData|GroupSubscriptionErrorSignalData $response Group content or refusal
+     * @param int $generation Confirmed connection generation at admission
+     * @param ?string $groupOperationId Exact join order, or the pending update ended by a refusal
+     * @param ?string $groupJoinAttemptId Unfinished browser join ended by a refusal
+     * @param ?string $acceptedGroup Full name of the accepted join whose content failed
+     * @throws InvalidArgumentException When the response cannot be named
+     */
+    public function queueGroupSubscriptionAnswer(
+        SignalSourceInterface $source,
+        string $acceptKey,
+        GroupResponseSignalData|GroupSubscriptionErrorSignalData $response,
+        int $generation,
+        ?string $groupOperationId = null,
+        ?string $groupJoinAttemptId = null,
+        ?string $acceptedGroup = null,
+    ): void {
+        $success = $response instanceof GroupResponseSignalData;
+        $meta = [SignalDTO::GROUP_MEMBERSHIP_GENERATION => $generation];
+        if ($groupOperationId !== null) {
+            $meta[SignalDTO::GROUP_OPERATION_ID] = $groupOperationId;
+        }
+        if ($success || $acceptedGroup !== null) {
+            $meta[SignalDTO::RESOLVED_GROUP] = $success ? $response->group : $acceptedGroup;
+        } elseif ($groupJoinAttemptId !== null) {
+            $meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] = $groupJoinAttemptId;
+        }
+        $this->enqueueSignal(
+            $source, new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName($success ? SignalTypeConstants::GROUP_RESPONSE : SignalConstants::SUBSCRIPTION_GROUP_ERROR),
+            new WebSocketSignalData($response, targetAcceptKey: $acceptKey), receivedMeta: $meta,
+        );
+    }
+
+    /**
      * Queues a whole response from the code that assembled it.
      *
      * @internal
@@ -661,6 +779,7 @@ class SignalRouter
      * @param ?array<string, mixed> $receivedMeta Metadata already declared on the worker, absent for a fresh send
      * @param ?PageSubscription $tableRegistration Original page registration of an addressed table frame
      * @param ?PageSubscriptionContext $standalonePageResponse Address of a full response outside an attempt
+     * @param ?DeferredGroupSocketReplies $groupReplies Exact family receipt of the handshake being queued
      * @throws InvalidArgumentException When the signal name is empty
      */
     private function enqueueSignal(
@@ -673,6 +792,7 @@ class SignalRouter
         ?array $receivedMeta = null,
         ?PageSubscription $tableRegistration = null,
         ?PageSubscriptionContext $standalonePageResponse = null,
+        ?DeferredGroupSocketReplies $groupReplies = null,
     ): void {
         $commandAttemptId = match ($signalType->getType()) {
             SignalTypeConstants::COMMAND_REQUEST => $signalData instanceof CommandRequestDTO ? $signalData->commandAttemptId : null,
@@ -781,10 +901,13 @@ class SignalRouter
             && !$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
             return;
         }
+        if ($current === null && $receivedMeta === null) {
+            $groupReplies ??= $this->sessionGroupRepliesFor($signal);
+        }
         if ($localSender !== null) {
             $localSend = $this->numberAgentSend($signal, $localSender, $localSendId);
         }
-        $queued = $this->enqueueEnvelope($signal, $localSend, $current);
+        $queued = $this->enqueueEnvelope($signal, $localSend, $current ?? $groupReplies);
         if ($attempt !== null && $attemptOutcome !== null) {
             $this->acceptPageAnswerFrame($attempt, $attemptOutcome, $queued);
         } elseif ($companionAttempt !== null) {
@@ -900,12 +1023,13 @@ class SignalRouter
     /**
      * @param SignalDTO $signal Original application envelope
      * @param ?LocalAgentSignalSend $receivedSend Original worker correlation on the master
-     * @param ?Closure(): bool $current Local authority of this queue entry
+     * @param Closure|DeferredGroupSocketReplies|null $current Local authority of this queue entry
      * @return SignalDTO Envelope as the FIFO holds it
      * @throws InvalidArgumentException When the signal name is empty
      */
-    private function enqueueEnvelope(SignalDTO $signal, ?LocalAgentSignalSend $receivedSend, ?Closure $current): SignalDTO
-    {
+    private function enqueueEnvelope(
+        SignalDTO $signal, ?LocalAgentSignalSend $receivedSend, Closure|DeferredGroupSocketReplies|null $current,
+    ): SignalDTO {
         if ($signal->isAgentSend()) {
             if ($receivedSend === null) {
                 $source = $signal->signalSource;
@@ -1270,7 +1394,7 @@ class SignalRouter
     {
         $current = $this->signalGuards[$signal] ?? null;
 
-        return $current === null || $current();
+        return $current instanceof DeferredGroupSocketReplies ? $current->permitsReply() : ($current === null || $current());
     }
 
     /**
@@ -2249,6 +2373,16 @@ class SignalRouter
 
     /**
      * @param string $acceptKey Original connection
+     * @param string $group Resolved full group name
+     * @return ?int Generation of the membership currently held under that name
+     */
+    public function groupMembershipGeneration(string $acceptKey, string $group): ?int
+    {
+        return $this->subscriptions->groupMembershipGeneration($acceptKey, $group);
+    }
+
+    /**
+     * @param string $acceptKey Original connection
      * @return ?int Local membership-set revision for validating an absent bounded lookup
      */
     public function groupSubscriptionRevision(string $acceptKey): ?int
@@ -2264,15 +2398,234 @@ class SignalRouter
      * @param string $acceptKey Original connection
      * @param string $requested Name written by the client
      * @param ?string $resolved Original full name, absent for the ordinary worker refusal
+     * @param ?int $membershipGeneration Identity generation of the original operation when known
+     * @param ?Closure(): bool $addressCurrent Fresh authority of the original locally indexed address when known
      * @return GroupOperationAuthority Qualification for this operation's remaining physical sends
      */
-    public function groupOperationAuthority(string $acceptKey, string $requested, ?string $resolved): GroupOperationAuthority
-    {
-        $bases = [$this->subscriptions->groupOperationBasis($acceptKey, $resolved ?? $requested, $resolved === null)];
+    public function groupOperationAuthority(
+        string $acceptKey, string $requested, ?string $resolved, ?int $membershipGeneration = null, ?Closure $addressCurrent = null,
+    ): GroupOperationAuthority {
+        $bases = [$this->subscriptions->groupOperationBasis($acceptKey, $resolved ?? $requested, $resolved === null, $membershipGeneration)];
         if ($resolved !== null && $resolved !== $requested) {
-            $bases[] = $this->subscriptions->groupOperationBasis($acceptKey, $requested, false);
+            $bases[] = $this->subscriptions->groupOperationBasis($acceptKey, $requested, false, $membershipGeneration);
         }
-        return new GroupOperationAuthority(WeakReference::create($this), $bases);
+        return new GroupOperationAuthority(WeakReference::create($this), $bases, $addressCurrent);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact local address the confirmed row describes
+     * @param int $generation Generation read from the connection's current RT copy
+     * @return ?int Highest confirmed generation of this address, absent after it ends
+     */
+    public function observeLocalGroupGeneration(BrowserDeliveryTarget $target, int $generation): ?int
+    {
+        return $this->subscriptions->observeLocalGroupGeneration($target, $generation);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact local address
+     * @return ?int Highest confirmed generation ever observed at this address
+     */
+    public function observedLocalGroupGeneration(BrowserDeliveryTarget $target): ?int
+    {
+        return $this->subscriptions->observedLocalGroupGeneration($target);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original local socket address
+     * @param int $generation Confirmed connection generation named by the operation
+     * @return bool Whether the registry admits the generation at that address
+     */
+    public function admitsLocalGroupGeneration(BrowserDeliveryTarget $target, int $generation): bool
+    {
+        return $this->subscriptions->admitsLocalGroupGeneration($target, $generation);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original local socket address
+     * @param int $generation Confirmed identity of the browser request
+     * @param string $requested Name sent by the browser
+     * @param string $attemptId Socket master's identity for the pending request
+     * @param Closure(): bool $addressCurrent Fresh authority of the original local address
+     * @return GroupOperationAuthority Dispatch guard for the original request
+     */
+    public function prepareLocalGroupJoin(
+        BrowserDeliveryTarget $target, int $generation, string $requested, string $attemptId, Closure $addressCurrent,
+    ): GroupOperationAuthority {
+        $this->subscriptions->rememberLocalGroupJoin($target, $generation, $requested, $attemptId);
+        $subscriptions = WeakReference::create($this->subscriptions);
+
+        return new GroupOperationAuthority(
+            WeakReference::create($this), [],
+            static fn (): bool => $addressCurrent()
+                && $subscriptions->get()?->hasLocalGroupJoin($target, $generation, $requested, $attemptId) === true,
+        );
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original local socket address
+     * @param int $generation Confirmed identity of the browser request
+     * @param string $group Full name chosen by the owner, or requested name for a refusal
+     * @param string $attemptId Socket master's identity for the pending request
+     * @return ?string Consumed requested name, absent when the attempt has ended
+     */
+    public function consumeLocalGroupJoin(BrowserDeliveryTarget $target, int $generation, string $group, string $attemptId): ?string
+    {
+        return $this->subscriptions->consumeLocalGroupJoin($target, $generation, $group, $attemptId);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact original socket
+     * @param int $generation Generation of the pending admission
+     * @param string $group Name selected by the admitting owner
+     * @param string $attemptId Original prepared admission
+     * @return bool Whether that exact request can still apply, independently of RT readiness
+     */
+    public function hasLocalGroupJoin(BrowserDeliveryTarget $target, int $generation, string $group, string $attemptId): bool
+    {
+        $base = GroupNameMatch::parameterizedBase($group);
+        return $this->subscriptions->hasLocalGroupJoin($target, $generation, $group, $attemptId)
+            || ($base !== null && $this->subscriptions->hasLocalGroupJoin($target, $generation, $base, $attemptId));
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original local socket address
+     * @param int $generation Confirmed identity of the browser unsubscribe
+     * @param string $requested Name the browser has stopped waiting for
+     * @return array<string, true|WorkerClient|PeerNodeSession> Removed IDs and their original handoff addresses
+     */
+    public function cancelLocalGroupJoins(BrowserDeliveryTarget $target, int $generation, string $requested): array
+    {
+        return $this->subscriptions->cancelLocalGroupJoins($target, $generation, $requested);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact original socket
+     * @param int $generation Generation admitted before handoff
+     * @param string $requested Original requested name
+     * @param string $attemptId Exact prepared admission being handed off
+     * @param WorkerClient|PeerNodeSession $origin Original IPC or remote agent-master process
+     */
+    public function noteLocalGroupJoinHandoff(
+        BrowserDeliveryTarget $target, int $generation, string $requested, string $attemptId, WorkerClient|PeerNodeSession $origin,
+    ): void {
+        $this->subscriptions->noteLocalGroupJoinHandoff($target, $generation, $requested, $attemptId, $origin);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket whose membership generation ended
+     * @param int $through Highest generation retired by the order
+     */
+    public function beginLocalGroupRetirement(BrowserDeliveryTarget $target, int $through): void
+    {
+        $this->subscriptions->beginLocalGroupRetirement($target, $through);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket whose retirement a local order must await
+     * @return Generator<int, void> Bounded visits and releases of the retired generation
+     */
+    public function finishLocalGroupRetirement(BrowserDeliveryTarget $target): Generator
+    {
+        return $this->subscriptions->finishLocalGroupRetirement($target);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact live socket whose RT row has been swept
+     * @param int $throughGeneration Largest retired membership generation
+     */
+    public function retireLocalGroupJoinsThrough(BrowserDeliveryTarget $target, int $throughGeneration): void
+    {
+        if ($target->getClient() !== null) {
+            $this->subscriptions->retireLocalGroupJoinsThrough($target->acceptKey, $throughGeneration);
+        }
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original local address with a confirmed generation
+     * @param GroupJoinSignalData $join Admitted membership for that address and generation
+     * @param ?string $family Family whose selection changes atomically with the join
+     * @param ?string $groupOperationId Exact order that admitted the membership
+     */
+    public function subscribeLocalGroup(
+        BrowserDeliveryTarget $target, GroupJoinSignalData $join, ?string $family = null, ?string $groupOperationId = null,
+    ): void {
+        $generation = $join->membershipGeneration;
+        if ($target->acceptKey !== $join->acceptKey || $generation === null || !$this->admitsLocalGroupGeneration($target, $generation)) {
+            return;
+        }
+        if ($family !== null) {
+            $this->subscriptions->leaveLocalGroupFamily($target, $family, $generation);
+        }
+        $this->subscriptions->subscribeToGroup($join->acceptKey, $join->group, $join->params, $generation, $target, $groupOperationId);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact original socket address
+     * @param string $family Declared family to clear
+     * @param int $generation Current identity generation
+     * @return ConnectionOrderResult Whether a family membership was removed
+     */
+    public function leaveLocalGroupFamily(BrowserDeliveryTarget $target, string $family, int $generation): ConnectionOrderResult
+    {
+        return $this->subscriptions->leaveLocalGroupFamily($target, $family, $generation);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact original socket address
+     * @param string $family Declared family to read
+     * @param ?string $group Desired full name, absent for an empty target selection
+     * @param int $generation Current identity generation
+     * @return ConnectionOrderResult Current selection relative to the desired one
+     */
+    public function compareLocalGroupFamily(
+        BrowserDeliveryTarget $target, string $family, ?string $group, int $generation,
+    ): ConnectionOrderResult {
+        $names = $this->subscriptions->localGroupFamilyNames($target, $family, $generation);
+        return match (true) {
+            $names === [] => ConnectionOrderResult::Empty,
+            $names === [$group] => ConnectionOrderResult::Same,
+            default => ConnectionOrderResult::Different,
+        };
+    }
+
+    /**
+     * @param string $operationId Server-issued id of the pending update
+     * @param PreparedGroupUpdate $update Original address, name and admission basis
+     * @return ?string Operation id ready for dispatch, absent when the original membership has ended
+     */
+    public function rememberLocalGroupUpdate(string $operationId, PreparedGroupUpdate $update): ?string
+    {
+        return $this->subscriptions->rememberLocalGroupUpdate($operationId, $update);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original socket address
+     * @param string $operationId Server-issued update whose verdict is no longer owed
+     */
+    public function revokeLocalGroupUpdate(BrowserDeliveryTarget $target, string $operationId): void
+    {
+        $this->subscriptions->revokeLocalGroupUpdate($target, $operationId);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact socket accepting the owner's update verdict
+     * @param int $generation Current identity generation
+     * @param string $group Full membership name sent to the owner
+     * @param string $operationId Original pending update
+     * @param array<string, string> $params Parameters admitted by the owner
+     * @return ConnectionOrderResult Whether the original prepared operation could be applied
+     */
+    public function applyPreparedLocalGroupUpdate(
+        BrowserDeliveryTarget $target, int $generation, string $group, string $operationId, array $params,
+    ): ConnectionOrderResult {
+        return $this->subscriptions->applyPreparedLocalGroupUpdate($target, $generation, $group, $operationId, $params);
+    }
+
+    /** @param BrowserDeliveryTarget $target Indexed address that just ended */
+    public function releaseLocalGroups(BrowserDeliveryTarget $target): void
+    {
+        $this->subscriptions->releaseLocalGroups($target);
     }
 
     /**
@@ -2961,6 +3314,20 @@ class SignalRouter
     }
 
     /**
+     * @param BrowserDeliveryTarget $target Original socket reached by an addressed response
+     * @param string $group Admitted full group name
+     * @param int $generation Identity of the connection at admission
+     * @param string $groupOperationId Order that created the original membership
+     * @return ?WebSocketDestination Exact subscription for the scoped write
+     */
+    public function confirmedGroupDestination(
+        BrowserDeliveryTarget $target, string $group, int $generation, string $groupOperationId,
+    ): ?WebSocketDestination {
+        $membership = $this->subscriptions->confirmedGroupSubscription($target, $group, $generation, $groupOperationId);
+        return $membership === null ? null : new WebSocketDestination($target->acceptKey, $membership, $group);
+    }
+
+    /**
      * Rechecked at the physical send after any lookup portions; equal params are insufficient.
      * An explicitly addressed destination without a captured subscription keeps its old contract.
      *
@@ -3143,7 +3510,8 @@ class SignalRouter
         }
 
         foreach ($destinations as $index => $destination) {
-            if (!$destination instanceof WebSocketDestination) {
+            if (!$destination instanceof WebSocketDestination
+                || ($destination->subscription instanceof GroupSubscription && $destination->subscription->target !== null)) {
                 continue;
             }
 
@@ -3888,11 +4256,12 @@ class SignalRouter
             case SignalTypeConstants::WS_GROUP:
                 // Return clients subscribed to targetGroup, excluding excludeAcceptKey
                 if ($targetGroup !== null) {
-                    foreach ($this->subscriptions->acceptKeysForGroup($targetGroup) as $acceptKey) {
-                        if ($excludeAcceptKey !== null && $acceptKey === $excludeAcceptKey) {
+                    foreach ($this->subscriptions->groupSubscriptionCandidates($targetGroup) as $acceptKey => $membership) {
+                        if ($membership === null || $acceptKey === $excludeAcceptKey) {
                             continue;
                         }
-                        $destinations[] = new WebSocketDestination($acceptKey);
+                        $destinations[] = $membership->target === null
+                            ? new WebSocketDestination($acceptKey) : new WebSocketDestination($acceptKey, $membership, $targetGroup);
                     }
                 }
                 break;

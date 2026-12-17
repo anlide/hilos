@@ -364,6 +364,7 @@ final class RtSyncStreamChannel
      * @param ?int $announcement Number of the worker's interest report the snapshot answers; only a master's stream
      *     to its worker carries one
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @return ?RtSyncStreamSnapshot Exact queued cut, absent after worker output retirement
      * @throws InvalidFormatException When a standalone row's set field is malformed; the snapshot then takes no
      *     revision, so no position of the stream is left without a frame
      * @throws LogicException When the source's version pages have closed; no revision is taken either
@@ -377,9 +378,9 @@ final class RtSyncStreamChannel
         array|RtStalenessRead $staleRows = [],
         ?int $announcement = null,
         ?SignalDispatch $origin = null,
-    ): void {
-        if ($this->workerOutgoingRetired) {
-            return;
+    ): ?RtSyncStreamSnapshot {
+        if ($this->closed || $this->workerOutgoingRetired) {
+            return null;
         }
         $this->observeReplicaFreezePreparation();
         // The revision is spent once the snapshot is cut: the receiver waits for every position in turn.
@@ -390,6 +391,8 @@ final class RtSyncStreamChannel
         ++$this->revision;
         $this->unstartedSnapshots[$this->revision] = $snapshot;
         $this->wakeUp($origin);
+
+        return $snapshot;
     }
 
     /** @return int Last position taken in this direction, whether written or still queued */
@@ -1314,6 +1317,9 @@ final class RtSyncStreamChannel
             $this->awaitingNext = false;
             unset($this->kept[$answer->sequence]);
             if ($status !== RtSyncStreamStatus::Next) {
+                if ($this->sending instanceof RtSyncStreamSnapshot) {
+                    $this->sending->lose();
+                }
                 $this->encoder = null;
                 $this->sending = null;
                 Logger::warning("An RT stream operation was answered {$status->value} before its end [sequence={$answer->sequence}]");
@@ -1517,6 +1523,9 @@ final class RtSyncStreamChannel
             try {
                 $bytes = $this->encoder->nextPart($budget);
             } catch (InvalidFormatException $unwritable) {
+                if ($this->sending instanceof RtSyncStreamSnapshot) {
+                    $this->sending->lose();
+                }
                 $this->encoder = null;
                 $this->sending = null;
                 if ($this->sentPart < 0) {

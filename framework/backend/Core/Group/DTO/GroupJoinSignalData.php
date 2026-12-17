@@ -7,6 +7,7 @@ namespace Hilos\Core\Group\DTO;
 use Hilos\BaseDTO;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Group\AbstractGroup;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 
@@ -25,6 +26,8 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
     public const string acceptKey = 'acceptKey';
     public const string params = 'params';
     public const string membershipGeneration = 'membershipGeneration';
+    public const string requestId = 'requestId';
+    public const string family = 'family';
 
     /**
      * Creates a group join announcement.
@@ -33,12 +36,18 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
      * @param string $acceptKey WebSocket accept key of the joined connection
      * @param array<string, string> $params Subscription params carried by the join frame
      * @param ?int $membershipGeneration Generation captured at admission, or null before queue admission
+     * @param ?string $requestId Original IPC attempt, absent for a legacy mirror write
+     * @param ?string $family Family replaced by an addressed join, if it has one
+     * @param ?string $groupJoinAttemptId Browser entry prepared by the socket master, absent for a server join
      */
     public function __construct(
         public readonly string $group,
         public readonly string $acceptKey,
         public readonly array $params = [],
         public readonly ?int $membershipGeneration = null,
+        public readonly ?string $requestId = null,
+        public readonly ?string $family = null,
+        public readonly ?string $groupJoinAttemptId = null,
     ) {
     }
 
@@ -49,12 +58,22 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
      */
     public function toArray(): array
     {
-        return [
+        $data = [
             self::group => $this->group,
             self::acceptKey => $this->acceptKey,
             self::params => $this->params,
             self::membershipGeneration => $this->membershipGeneration,
         ];
+        if ($this->requestId !== null) {
+            $data[self::requestId] = $this->requestId;
+        }
+        if ($this->family !== null) {
+            $data[self::family] = $this->family;
+        }
+        if ($this->groupJoinAttemptId !== null) {
+            $data[SignalDTO::GROUP_JOIN_ATTEMPT_ID] = $this->groupJoinAttemptId;
+        }
+        return $data;
     }
 
     /**
@@ -70,12 +89,22 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
         if ($generation < 0) {
             throw new InvalidFormatException('Group join generation must be non-negative');
         }
+        $requestId = self::optionalString($data, self::requestId);
+        $family = self::optionalString($data, self::family);
+        $groupJoinAttemptId = self::optionalString($data, SignalDTO::GROUP_JOIN_ATTEMPT_ID);
+        if ($requestId === '' || ($family !== null && ($requestId === null || $family === ''))
+            || ($groupJoinAttemptId !== null && ($requestId === null || $groupJoinAttemptId === '' || $family !== null))) {
+            throw new InvalidFormatException('Invalid addressed group join');
+        }
 
         return new static(
             group: self::requireString($data, self::group),
             acceptKey: self::requireString($data, self::acceptKey),
             params: self::optionalArray($data, self::params) ?? [],
             membershipGeneration: $generation,
+            requestId: $requestId,
+            family: $family,
+            groupJoinAttemptId: $groupJoinAttemptId,
         );
     }
 }

@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\Topic;
 use Hilos\BaseDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\DTO\SignalDTO;
 use ValueError;
 
 /** One order addressed to one recipient's process start, numbered by the topic owner. */
@@ -28,6 +29,7 @@ final class ConnectionsOrder extends BaseDTO
      * @param ?string $acceptKey Connection named by a connection-scoped order
      * @param ?int $userId User named by a user-scoped reassessment
      * @param ?int $throughMembershipGeneration Largest generation removed by leaveGroups
+     * @param ?ConnectionsGroupOperation $groupOperation Arguments of a group order with a typed result
      * @throws PeerTransportException When the address or operation arguments are invalid
      */
     public function __construct(
@@ -38,6 +40,7 @@ final class ConnectionsOrder extends BaseDTO
         public readonly ?string $acceptKey = null,
         public readonly ?int $userId = null,
         public readonly ?int $throughMembershipGeneration = null,
+        public readonly ?ConnectionsGroupOperation $groupOperation = null,
     ) {
         if ($id <= 0 || $to === '' || $toStart === '') {
             throw new PeerTransportException('A connections order requires a positive id and a complete recipient address');
@@ -49,7 +52,8 @@ final class ConnectionsOrder extends BaseDTO
         $validGeneration = $kind === ConnectionsOrderKind::LeaveGroups
             ? $throughMembershipGeneration !== null && $throughMembershipGeneration >= 0
             : $throughMembershipGeneration === null;
-        if (!$validTarget || !$validGeneration) {
+        $validGroup = $kind->requiresGroupResult() ? $groupOperation?->kind === $kind : $groupOperation === null;
+        if (!$validTarget || !$validGeneration || !$validGroup) {
             throw new PeerTransportException("Invalid target for connections order {$kind->value}");
         }
     }
@@ -58,7 +62,8 @@ final class ConnectionsOrder extends BaseDTO
     public function usefulBytes(): int
     {
         return strlen((string)$this->id) + strlen($this->to) + strlen($this->toStart) + strlen($this->kind->value)
-            + strlen((string)($this->userId ?? $this->acceptKey)) + strlen((string)$this->throughMembershipGeneration);
+            + strlen((string)($this->userId ?? $this->acceptKey)) + strlen((string)$this->throughMembershipGeneration)
+            + ($this->groupOperation?->usefulBytes() ?? 0);
     }
 
     /**
@@ -69,7 +74,8 @@ final class ConnectionsOrder extends BaseDTO
     {
         return $this === $other || ($this->id === $other->id && $this->to === $other->to && $this->toStart === $other->toStart
             && $this->kind === $other->kind && $this->acceptKey === $other->acceptKey && $this->userId === $other->userId
-            && $this->throughMembershipGeneration === $other->throughMembershipGeneration);
+            && $this->throughMembershipGeneration === $other->throughMembershipGeneration
+            && $this->groupOperation?->toArray() === $other->groupOperation?->toArray());
     }
 
     /** @return array<string, mixed> Order addressed to the recipient */
@@ -84,7 +90,8 @@ final class ConnectionsOrder extends BaseDTO
             ? [self::FIELD_USER_ID => $this->userId]
             : [self::FIELD_ACCEPT_KEY => $this->acceptKey])
             + ($this->kind === ConnectionsOrderKind::LeaveGroups
-                ? [self::FIELD_THROUGH_MEMBERSHIP_GENERATION => $this->throughMembershipGeneration] : []);
+                ? [self::FIELD_THROUGH_MEMBERSHIP_GENERATION => $this->throughMembershipGeneration] : [])
+            + ($this->groupOperation?->toArray() ?? []);
     }
 
     /**
@@ -105,6 +112,7 @@ final class ConnectionsOrder extends BaseDTO
                 userId: $kind === ConnectionsOrderKind::ReassessUser ? self::requireInt($data, self::FIELD_USER_ID) : null,
                 throughMembershipGeneration: $kind === ConnectionsOrderKind::LeaveGroups
                     ? self::requireInt($data, self::FIELD_THROUGH_MEMBERSHIP_GENERATION) : null,
+                groupOperation: $kind->requiresGroupResult() ? self::readGroupOperation($kind, $data) : null,
             );
         } catch (InvalidFormatException | ValueError $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);
@@ -114,6 +122,29 @@ final class ConnectionsOrder extends BaseDTO
         }
 
         return $order;
+    }
+
+    /**
+     * @param ConnectionsOrderKind $kind Kind of the containing order
+     * @param array<string, mixed> $data Flat order fields
+     * @return ConnectionsGroupOperation Checked arguments for the group order
+     * @throws InvalidFormatException When a field is missing or carries the wrong type
+     * @throws PeerTransportException When the kind and its fields disagree
+     */
+    private static function readGroupOperation(ConnectionsOrderKind $kind, array $data): ConnectionsGroupOperation
+    {
+        $writesParams = $kind === ConnectionsOrderKind::JoinGroup || $kind === ConnectionsOrderKind::UpdateGroup;
+        return new ConnectionsGroupOperation(
+            $kind,
+            self::requireInt($data, ConnectionsGroupOperation::FIELD_MEMBERSHIP_GENERATION),
+            group: $writesParams ? self::requireString($data, ConnectionsGroupOperation::FIELD_GROUP)
+                : self::optionalString($data, ConnectionsGroupOperation::FIELD_GROUP),
+            params: $writesParams ? self::requireArray($data, ConnectionsGroupOperation::FIELD_PARAMS) : null,
+            family: self::optionalString($data, ConnectionsGroupOperation::FIELD_FAMILY),
+            groupOperationId: $kind === ConnectionsOrderKind::UpdateGroup
+                ? self::requireString($data, ConnectionsGroupOperation::FIELD_GROUP_OPERATION_ID) : null,
+            groupJoinAttemptId: self::optionalString($data, SignalDTO::GROUP_JOIN_ATTEMPT_ID),
+        );
     }
 
     /**

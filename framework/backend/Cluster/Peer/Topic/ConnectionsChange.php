@@ -83,14 +83,16 @@ final class ConnectionsChange extends ConnectionsPayload implements PeerTopicCha
         $closed = PeerDTO::readAcceptKeys($data, self::FIELD_CLOSED, 'change');
         $orders = self::readRecords($data, self::FIELD_PUT_ORDERS, ConnectionsOrder::class);
         ConnectionsOrder::index($orders);
+        $applied = ConnectionsApplied::index(self::readRecords($data, self::FIELD_PUT_APPLIED, ConnectionsApplied::class));
+        $removed = ConnectionsApplied::index(self::readRecords($data, self::FIELD_REMOVE_APPLIED, ConnectionsApplied::class));
 
         return new static(
             $opened,
             $closed,
             $orders,
             self::readRemovedOrders($data),
-            self::readRecords($data, self::FIELD_PUT_APPLIED, ConnectionsApplied::class),
-            self::readRecords($data, self::FIELD_REMOVE_APPLIED, ConnectionsApplied::class),
+            array_values($applied),
+            array_values($removed),
         );
     }
 

@@ -14,10 +14,10 @@ use Hilos\Auth\Session\DTO\SessionRebindSignalData;
 use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\SessionCookieName;
 use Hilos\Auth\Session\SessionRotationTicket;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
-use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
@@ -27,6 +27,7 @@ use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
 use Hilos\Runtime\View\Item\HilosSessionRotation;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
 
@@ -87,11 +88,13 @@ final class SessionAuthenticationTest extends IntegrationTestCase
         $connection = Hilos::$rt->connections[$acceptKey];
         $this->assertNull($connection->userId);
         $this->assertSame(0, $connection->membershipGeneration);
-        GroupMembership::join($acceptKey, $group, $agent->getAgentSignalSource());
-        $this->assertSame($group, Hilos::$sr->groupSubscriptionName($acceptKey, $group));
-        $this->drainSignals();
-
+        $socket = new GroupSocketFixture();
+        $socket->open($acceptKey);
         try {
+            GroupMembership::join($acceptKey, $group, $agent->getAgentSignalSource());
+            $socket->drain();
+            $this->assertSame($group, $socket->router->groupSubscriptionName($acceptKey, $group));
+
             $this->authenticateSession($agent, $token, $userId, $acceptKey);
 
             $session = $this->rotatedSession($token);
@@ -99,10 +102,8 @@ final class SessionAuthenticationTest extends IntegrationTestCase
             $this->assertSame($userId, $session->userId);
             $this->assertSame($userId, $connection->userId);
             $this->assertSame(1, $connection->membershipGeneration);
-            $this->assertNull(Hilos::$sr->groupSubscriptionName($acceptKey, $group));
-
             $events = [];
-            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            foreach ($socket->drain() as $signal) {
                 $data = $signal->data;
                 if ($data instanceof RtSyncUpdatedSignalData && $data->collectionKey === ChatRtContext::connections
                     && $data->stateId === $acceptKey) {
@@ -126,15 +127,19 @@ final class SessionAuthenticationTest extends IntegrationTestCase
             $this->assertInstanceOf(GroupLeaveAllSignalData::class, $leave);
             $this->assertSame(0, $leave->throughMembershipGeneration);
             $this->assertSame($session->id, $connection->sessionId);
+            $this->assertNull($socket->router->groupSubscriptionName($acceptKey, $group));
 
             GroupMembership::join($acceptKey, $group, $agent->getAgentSignalSource());
-            Hilos::$sr->unsubscribeFromAllGroups($acceptKey, $leave->throughMembershipGeneration);
-            $this->assertSame($group, Hilos::$sr->groupSubscriptionName($acceptKey, $group));
-            $joined = Hilos::$sr->getNextQueuedSignal()?->data;
-            $this->assertInstanceOf(GroupJoinSignalData::class, $joined);
-            $this->assertSame(1, $joined->membershipGeneration);
+            [$joined] = $socket->drain();
+            $this->assertInstanceOf(GroupOperationDispatch::class, $joined);
+            $this->assertSame(1, $joined->operation->membershipGeneration);
+            $socket->cutoff($leave);
+            $this->assertSame($group, $socket->router->groupSubscriptionName($acceptKey, $group));
         } finally {
+            $socket->close();
+            unset($socket);
             $this->reset();
+            gc_collect_cycles();
         }
     }
 

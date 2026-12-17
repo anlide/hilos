@@ -4,14 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Legal;
 
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
-use Hilos\Core\Group\DTO\GroupJoinSignalData;
-use Hilos\Core\Router\SignalName;
+use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Router\SignalSourceInterface;
-use Hilos\Core\Router\SignalType;
-use Hilos\Hilos;
-use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 
 /** Server-joined per-person group for acceptance state updates (HIL-498). */
 final class LegalAgreementsGroup
@@ -47,17 +42,6 @@ final class LegalAgreementsGroup
      */
     public static function join(string $acceptKey, int $userId, SignalSourceInterface $source): void
     {
-        $group = self::forUser($userId);
-        Hilos::$sr?->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO(
-            acceptKey: $acceptKey,
-            group: $group,
-            params: [],
-        ));
-        Hilos::$sr?->queueSignal(
-            signalSource: $source,
-            signalType: new SignalType(SignalTypeConstants::GROUP_JOIN),
-            signalName: new SignalName(SignalTypeConstants::GROUP_JOIN),
-            signalData: new GroupJoinSignalData($group, $acceptKey, []),
-        );
+        GroupMembership::join($acceptKey, self::forUser($userId), $source);
     }
 }

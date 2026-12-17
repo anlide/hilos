@@ -130,6 +130,7 @@ use Hilos\Core\Daemon\Module\DaemonModule;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\Exception\NativeEventUnavailableException;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\DTO\GroupResponseSignalData;
 use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
 use Hilos\Core\Group\GroupErrorCode;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -151,6 +152,7 @@ use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Page\Exception\PageServiceUnavailableException;
 use Hilos\Core\Page\PageErrorCode;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\GroupSubscription;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
 use Hilos\Core\Router\Destination\AgentDestination;
@@ -278,7 +280,6 @@ use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\RtSyncApplicator;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime as StateAdminViewModeRuntime;
 use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
-use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RtState;
@@ -341,6 +342,7 @@ use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncMessageInterface;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonGroupAdmissionCanceledDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
@@ -418,6 +420,7 @@ abstract class DaemonManager extends BaseManager implements
     ClientSignalSink
 {
     use TerminalPageRecoveryTrait;
+    use DaemonGroupOperationsTrait;
     use PolicyPageRecoveryTrait;
 
     /** Explicit opt-in to a project's atomic updateSubscriptions() override during retained dispatch. */
@@ -436,8 +439,6 @@ abstract class DaemonManager extends BaseManager implements
     private const string SUBSCRIPTION_AGENT_UNAVAILABLE_CODE = 'agent_unavailable';
 
     /** @var string Message a browser is answered with when no registered class serves the group it named */
-    private const string SUBSCRIPTION_GROUP_UNSERVED_MESSAGE = 'This channel is not available.';
-
     /** @var string Refusal an operator is answered with when no agent owns the command they named: command */
     private const string COMMAND_UNOWNED_MESSAGE = 'No agent in this installation answers %s';
 
@@ -1276,7 +1277,8 @@ abstract class DaemonManager extends BaseManager implements
     public function canPlaceHeldSignal(ParkedAgentSignal $parked): bool
     {
         $signal = $parked->signal;
-        return $parked->groupOperation?->isCurrent() !== false && Hilos::$sr->isSignalApplicable($signal)
+        return (!$signal->signalSource instanceof PeerGroupRequestSource || !$signal->signalSource->canceled)
+            && $parked->groupOperation?->isCurrent() !== false && Hilos::$sr->isSignalApplicable($signal)
             && (!$signal->signalSource instanceof PageReassessmentSource || $signal->signalSource->context->isCurrent())
             && !$this->isAbandonedPageDelivery(null, $signal, $parked->localOnly)
             && ($parked->localOnly || $this->pageHandoffReleaseSubscription($signal) === null);
@@ -1296,6 +1298,7 @@ abstract class DaemonManager extends BaseManager implements
         $this->findPeerServer()?->resumeConnectionsOrdersOnLocalFact(
             $this->connectionOrderDeliveries !== null && count($this->connectionOrderDeliveries) > 0,
         );
+        $this->wakeWorkerGroupAttempts();
     }
 
     /**
@@ -3976,6 +3979,7 @@ abstract class DaemonManager extends BaseManager implements
         if ($server instanceof WebSocketServer) {
             $server->setConnectionDropper($this);
             $server->setDeliveryCleanup($this->deliveryCleanup());
+            $server->setGroupAddressRelease($this->forgetLocalGroupAttempts(...));
             // And the seam that lets a verifier in: the pass is decided on the 101, but the
             // freeze row it is decided against is the daemon's to write.
             $server->setProtectedModeAdmissionRecorder($this);
@@ -3987,6 +3991,7 @@ abstract class DaemonManager extends BaseManager implements
             $server->setDeliveryCleanup($this->signalDispatcher()->workerDeliveryCleanup());
             $server->setAgentSignalHolds($this->agentSignalHolds());
             $server->setLiveConnectionRoster($this);
+            $server->setGroupAttempts($this);
             $server->setTestOrmForgetDoor($this);
             $server->setCronFireTestDoor($this);
             $server->setAccountOperationProbeTestDoor($this);
@@ -5174,6 +5179,10 @@ abstract class DaemonManager extends BaseManager implements
         ?PeerRequestReply $peerReply = null,
         ?PeerPageAdmission $pageAdmission = null,
     ): void {
+        if ($signal->signalSource instanceof PeerGroupRequestSource) {
+            $this->peerBrowserGroupAdmissions ??= new WeakMap();
+            $this->peerBrowserGroupAdmissions[$signal->signalSource] = true;
+        }
         if ($pageAdmission !== null) {
             $signal = new SignalDTO(new PeerPageRequestSource($signal->signalSource, $pageAdmission),
                 $signal->signalType, $signal->signalName, $signal->data, $signal->meta);
@@ -7130,7 +7139,42 @@ abstract class DaemonManager extends BaseManager implements
             return SignalDispatchPhase::Terminal;
         }
 
+        if (($phase = $this->prepareRemotePolicyPageOpening($dispatch, $signal, $wasParked, $peerServer)) !== null) {
+            return $phase;
+        }
         if (!$wasParked && $this->parkUntilIdentified($signal)) {
+            return SignalDispatchPhase::Terminal;
+        }
+        $groupRequest = $signal->data;
+        $groupTarget = $dispatch->clientTarget;
+        if (($groupRequest instanceof WebSocketGroupSubscribeSignalDTO
+                || $groupRequest instanceof WebSocketGroupUpdateSubscriptionSignalDTO
+                || $groupRequest instanceof WebSocketGroupUnsubscribeSignalDTO)
+            && $groupTarget?->getClient() !== null && $this->currentLocalGroupGeneration($groupTarget) === null) {
+            $requested = $groupRequest->group ?? $signal->signalName->getName();
+            if (!$wasParked) {
+                $observed = Hilos::$sr->observedLocalGroupGeneration($groupTarget);
+                if ($observed !== null) {
+                    $signal = new SignalDTO(
+                        $signal->signalSource, $signal->signalType, $signal->signalName, $groupRequest,
+                        [SignalDTO::GROUP_MEMBERSHIP_GENERATION => $observed] + $signal->meta,
+                    );
+                }
+                $this->signalDispatcher()->parkIdentitySignal($signal, $groupRequest->acceptKey, $requested);
+            } elseif (!$groupRequest instanceof WebSocketGroupUnsubscribeSignalDTO) {
+                Hilos::$sr->queueGuardedSignal(
+                    new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+                    new SignalName(SignalConstants::SUBSCRIPTION_GROUP_ERROR),
+                    new WebSocketSignalData(
+                        new GroupSubscriptionErrorSignalData(
+                            $requested, HttpConstants::HTTP_INTERNAL_ERROR, GroupErrorCode::INTERNAL_ERROR,
+                            'Internal error during group subscription',
+                        ),
+                        targetAcceptKey: $groupRequest->acceptKey,
+                    ),
+                    $this->localGroupOperationGuard($groupTarget, null),
+                );
+            }
             return SignalDispatchPhase::Terminal;
         }
         if ($this->refuseUnreadyWindowSubscribe($dispatch, $signal)) {
@@ -7238,27 +7282,10 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
 
-        // A group leave-all was applied to this master's registry when the worker's frame
-        // arrived (HIL-1284); what is left is the fan-out. Every OTHER worker of the node
-        // clears its mirror - the sender cleared its own before sending, and may have joined
-        // again since - and every other node clears its registry and its workers' mirrors,
-        // because a membership is written on the master of the node whose agent admitted the
-        // join, not the node holding the socket.
-        if ($signal->signalType->getType() === SignalTypeConstants::GROUP_LEAVE_ALL) {
-            if ($signal->data instanceof GroupLeaveAllSignalData) {
-                $data = $signal->data;
-                yield from $this->peerAnnouncementDelivery($peerServer,
-                    fn() => $this->announceGroupLeaveAllToPeers($peerServer, $data->acceptKeys, $data->throughMembershipGeneration));
-                yield from $this->workerFrameDelivery(
-                    $workerServer,
-                    new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(
-                        $data->acceptKeys,
-                        throughMembershipGeneration: $data->throughMembershipGeneration,
-                    )),
-                    exceptWorkerIndex: $data->exceptWorkerIndex,
-                );
-            } else {
-                Logger::error('dispatchSignals - group leave-all carries invalid data: ' . get_class($signal->data));
+        if ($signal->signalType->getType() === SignalTypeConstants::GROUP_LEAVE_ALL && $signal->data instanceof GroupLeaveAllSignalData) {
+            foreach ($signal->data->acceptKeys as $acceptKey) {
+                $this->requestSocketGroupLeave($acceptKey, $signal->data->throughMembershipGeneration);
+                yield;
             }
         }
 
@@ -8541,9 +8568,13 @@ abstract class DaemonManager extends BaseManager implements
             $identityPage = null;
         }
         $identityBefore = $identityPage === null ? null : PageHandoffIdentity::current($identityPage->acceptKey);
-        $identitySocket = $signal->data instanceof RtSyncSignalDataInterface
+        $identityTarget = $signal->data instanceof RtSyncSignalDataInterface
             && $signal->data->collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()
-                ? $this->findWebSocketServer()?->clientTarget($signal->data->stateId)?->getClient() : null;
+                ? $this->findWebSocketServer()?->clientTarget($signal->data->stateId) : null;
+        $identitySocket = $identityTarget?->getClient();
+        if ($identityTarget !== null) {
+            $this->currentLocalGroupGeneration($identityTarget);
+        }
         $identitySocket?->notePageReturnIdentityChanged();
         match ($signalType) {
             SignalTypeConstants::DB_SYNC_CREATED => DbSyncApplicator::applyCreated(
@@ -8578,7 +8609,20 @@ abstract class DaemonManager extends BaseManager implements
             && $signal->data->collectionKey === StateHilosUpload::RT_COLLECTION) {
             $this->uploadMemory?->onUploadsChanged();
         }
+        if ($identityTarget !== null) {
+            $this->currentLocalGroupGeneration($identityTarget);
+        }
         if ($signal->data instanceof RtSyncSignalDataInterface) {
+            if ($signal->data->collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()) {
+                $key = $signal->data->stateId;
+                $generation = $this->readConfirmedGroupGeneration($key);
+                if ($signal->data instanceof RtSyncDeletedSignalData && $generation === ConnectionOrderResult::Absent) {
+                    $this->retireSweptGroupAdmissions($key, $signal->data->rowValues(), $identityTarget);
+                } else {
+                    $this->forgetExpiredGroupAttempts($key, $generation);
+                }
+                $this->resumeConnectionsOrdersOnLocalFact();
+            }
             $this->signalDispatcher?->onIdentitySourceChanged($signal->data->collectionKey, $signal->data->stateId);
             $identitySocket?->notePageReturnIdentityChanged();
         }
@@ -9171,10 +9215,20 @@ abstract class DaemonManager extends BaseManager implements
             maySweep: static fn (string $stateId): bool => $originMap->nodeOfRow($collectionKey, $stateId) === $originNodeId,
             liveChangeCancels: true,
         );
-        if (!$snapshot->scope->isWhole() && $collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()) {
-            // Observe the still-live identity before a later publication can restore an older value.
-            $import->beforeRowReplacement(function (string $id): void {
-                $this->findWebSocketServer()?->clientTarget($id)?->getClient()?->notePageReturnIdentityChanged();
+        $connections = $collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName();
+        $groupTargets = [];
+        if ($connections) {
+            $scoped = !$snapshot->scope->isWhole();
+            // The currently published row can certify a generation before a later copy restores an older value.
+            $import->beforeRowReplacement(function (string $id) use ($scoped, &$groupTargets): void {
+                $target = $this->findWebSocketServer()?->clientTarget($id);
+                if ($target !== null) {
+                    $this->currentLocalGroupGeneration($target);
+                    $groupTargets[$id] = $target;
+                    if ($scoped) {
+                        $target->getClient()?->notePageReturnIdentityChanged();
+                    }
+                }
             });
         }
         $read = $confirmation->readInterest($collectionKey);
@@ -9239,11 +9293,16 @@ abstract class DaemonManager extends BaseManager implements
         ): void {
             $arrivedIds = [];
             $sweptIds = [];
+            $sweptConnections = [];
+            $connections = $collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName();
             foreach ($arrived as $stateId => $_) {
                 $arrivedIds[] = (string)$stateId;
             }
-            foreach ($swept as $stateId => $_) {
+            foreach ($swept as $stateId => $previous) {
                 $sweptIds[] = (string)$stateId;
+                if ($connections) {
+                    $sweptConnections[$stateId] = $previous;
+                }
             }
             $replacedIds = array_values(array_filter($arrivedIds, static fn (string $stateId): bool => isset($wereHeld[$stateId])));
             $originMap->note($originNodeId, $collectionKey, $arrivedIds);
@@ -9260,7 +9319,7 @@ abstract class DaemonManager extends BaseManager implements
             foreach ($thawed as $stateId) {
                 $thaws[$stateId] = $this->rtReplicaHandoverThaws[$collectionKey][$stateId] = new RtReplicaHandoverThaw($collectionKey, $stateId);
             }
-            $published = [$arrivedIds, [...$sweptIds, ...$replacedIds], $thaws];
+            $published = [$arrivedIds, [...$sweptIds, ...$replacedIds], $thaws, $sweptConnections];
         });
         $mayPublish = fn (): bool => $claimsCurrent() && $confirmation->isRead($collectionKey)
             && $confirmation->readInterest($collectionKey) === $read && ($receipt === null || $receipt->isCurrent($originMap, $sourceMap));
@@ -9305,7 +9364,7 @@ abstract class DaemonManager extends BaseManager implements
 
             return;
         }
-        [$arrivedIds, $droppedIds, $thaws] = $published;
+        [$arrivedIds, $droppedIds, $thaws, $sweptConnections] = $published;
         $this->signalDispatcher?->onIdentitySourceChanged($collectionKey);
         if ($collectionKey === StateHilosUpload::RT_COLLECTION) {
             $this->uploadMemory?->onUploadsChanged();
@@ -9316,7 +9375,13 @@ abstract class DaemonManager extends BaseManager implements
             foreach ($droppedIds as $stateId) {
                 yield new RtWork();
                 yield from $this->finishRtReplicaHandoverRegistrations();
-                $this->streamRtSyncToWorkers($workerServer, new RtSyncDeletedSignalData($collectionKey, $stateId), $origin);
+                if (isset($sweptConnections[$stateId])) {
+                    $this->retireSweptGroupAdmissions($stateId, $sweptConnections[$stateId], $groupTargets[$stateId] ?? null);
+                }
+                // The old row marks a final sweep. An empty delete is the first half of a replacement.
+                $this->streamRtSyncToWorkers(
+                    $workerServer, new RtSyncDeletedSignalData($collectionKey, $stateId, $sweptConnections[$stateId] ?? []), $origin,
+                );
                 if (isset($thaws[$stateId]) && !isset($arrived[$stateId])) {
                     yield from $this->finishRtReplicaHandoverThaw($thaws[$stateId], $workerServer, $origin);
                     unset($thaws[$stateId]);
@@ -9343,6 +9408,16 @@ abstract class DaemonManager extends BaseManager implements
         // the link's later operations of them are applied, and their copy here thaws (H4).
         $recover();
         $confirmation->notePublished($collectionKey, $originNodeId);
+        foreach ($groupTargets as $target) {
+            yield new RtWork();
+            $this->currentLocalGroupGeneration($target);
+        }
+        if ($connections) {
+            foreach ($arrivedIds as $acceptKey) {
+                $this->forgetExpiredGroupAttempts($acceptKey, $this->readConfirmedGroupGeneration($acceptKey));
+                yield new RtWork();
+            }
+        }
         $settled(true, $origin);
     }
 
@@ -12523,7 +12598,7 @@ abstract class DaemonManager extends BaseManager implements
 
         if ($collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()) {
             $this->queueSignalEffectInDispatch(
-                fn (SignalDispatch $dispatch): Generator => $this->reassessThawedPageDeliveries($dispatch, $thawed),
+                fn (SignalDispatch $dispatch): Generator => $this->refreshThawedConnectionDeliveries($dispatch, $thawed),
                 null,
             );
         }
@@ -12535,12 +12610,15 @@ abstract class DaemonManager extends BaseManager implements
      * @return Generator<int, void> One exact socket lookup per portion
      * @throws InvalidArgumentException When the addressed reassessment cannot be named
      */
-    private function reassessThawedPageDeliveries(SignalDispatch $dispatch, array $acceptKeys): Generator
+    private function refreshThawedConnectionDeliveries(SignalDispatch $dispatch, array $acceptKeys): Generator
     {
         yield;
         foreach ($acceptKeys as $acceptKey) {
-            $client = $this->deliveryClient($dispatch, $acceptKey);
+            $this->forgetExpiredGroupAttempts($acceptKey, $this->readConfirmedGroupGeneration($acceptKey));
+            $target = $this->deliveryTarget($dispatch, $acceptKey);
+            $client = $target?->getClient();
             if ($client !== null) {
+                $this->currentLocalGroupGeneration($target);
                 $original = $this->identityPageSubscription($acceptKey);
                 $subscription = $original?->subscription;
                 $identity = PageHandoffIdentity::current($acceptKey);
@@ -13800,51 +13878,6 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Answers a join to a group no registered class serves.
-     *
-     * The one refusal the master owns, and it owns it because it is the only process that can
-     * see it: the name resolved to no owner, so no worker was sent the frame and no group class
-     * will ever hear of it. Everything else about a join - admission, the address check, the
-     * answer - is decided in the worker that owns the group, and every one of those paths ends
-     * in a frame of its own. This is what keeps the last of them from being silence.
-     *
-     * A join carrying no accept key is left alone rather than answered: there is no socket to
-     * answer, and queueing a frame addressed at nobody is a delivery that fails later and
-     * further away than the drop it replaced.
-     *
-     * @param SignalDTO $signal Group subscribe signal that resolved to no owner
-     * @param string $signalName Signal name, which carries the group when the payload does not
-     * @throws InvalidArgumentException When the refusal signal cannot be named
-     */
-    private function refuseUnservedGroupSubscription(SignalDTO $signal, string $signalName): void
-    {
-        $data = $signal->data;
-        if (!$data instanceof WebSocketGroupSubscribeSignalDTO || $data->acceptKey === '') {
-            return;
-        }
-
-        $group = $data->group ?? $signalName;
-        Logger::warning(
-            "Group subscription to '{$group}' refused for '{$data->acceptKey}': no group class serves it",
-        );
-
-        Hilos::$sr->queueSignal(
-            signalSource: new SignalSource(SignalSource::DAEMON),
-            signalType: new SignalType(SignalTypeConstants::WS_USER),
-            signalName: new SignalName(SignalConstants::SUBSCRIPTION_GROUP_ERROR),
-            signalData: new WebSocketSignalData(
-                data: new GroupSubscriptionErrorSignalData(
-                    group: $group,
-                    httpCode: HttpConstants::HTTP_NOT_FOUND,
-                    errorCode: GroupErrorCode::NOT_SERVED,
-                    message: self::SUBSCRIPTION_GROUP_UNSERVED_MESSAGE,
-                ),
-                targetAcceptKey: $data->acceptKey,
-            ),
-        );
-    }
-
-    /**
      * Answers a command no agent of this installation owns.
      *
      * The command channel's half of {@see refuseUnservedGroupSubscription()}, and it is here for
@@ -14319,16 +14352,39 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param string $acceptKey Connection whose node is being resolved from a legacy key
+     * @return bool Whether an exact live local socket witnesses the route
+     */
+    public function hasLocalConnection(string $acceptKey): bool
+    {
+        return $this->findWebSocketServer()?->clientTarget($acceptKey) !== null;
+    }
+
+    /**
      * @param ConnectionsOrder $order Local connection effect requested by the publisher
      * @param ConnectionsApplied $identity Exact publisher and number of the order
      * @param Closure(): bool $isCurrent Whether this continuation still owns the requested effect
      * @return Generator<int, ?true, mixed, ConnectionOrderResult> Exact transport outcome, with true marking a budget wait
+     * @throws InvalidFormatException Never: the group order already validated the cancellation fields
      */
     public function applyConnectionOrder(ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent): Generator
     {
         $acceptKey = $order->acceptKey;
+        $operation = $order->groupOperation;
+        if ($order->kind === ConnectionsOrderKind::CancelGroupAdmission && $operation !== null && $acceptKey !== null) {
+            if (!$isCurrent()) {
+                return ConnectionOrderResult::Deferred;
+            }
+            return $this->cancelBrowserGroupAdmission(
+                new DaemonGroupAdmissionCanceledDTO($acceptKey, $operation->membershipGeneration, $operation->groupJoinAttemptId),
+                $identity,
+            );
+        }
+        if ($operation !== null) {
+            return yield from $this->applySocketGroupOrder($order, $identity, $isCurrent);
+        }
         if ($order->kind === ConnectionsOrderKind::LeaveGroups && $acceptKey !== null && $order->throughMembershipGeneration !== null) {
-            return yield from $this->applyConnectionGroupLeave($order, $acceptKey, $order->throughMembershipGeneration, $isCurrent);
+            return yield from $this->applyConnectionGroupLeave($acceptKey, $order->throughMembershipGeneration, $isCurrent);
         }
         if ($order->kind->requiresAfterWrites()) {
             return yield from $this->applyConnectionReassessment($order, $identity, $isCurrent);
@@ -14388,36 +14444,6 @@ abstract class DaemonManager extends BaseManager implements
             unset($this->connectionCloseAttempts[$acceptKey]);
         }
         return $result;
-    }
-
-    /**
-     * @param ConnectionsOrder $order Stable identity of the open order
-     * @param string $acceptKey Connection whose previous memberships must end
-     * @param int $throughMembershipGeneration Largest generation to remove
-     * @param Closure(): bool $isCurrent Authority of the exact publisher copy
-     * @return Generator<int, void, mixed, ConnectionOrderResult> One original worker per portion
-     */
-    private function applyConnectionGroupLeave(
-        ConnectionsOrder $order, string $acceptKey, int $throughMembershipGeneration, Closure $isCurrent,
-    ): Generator {
-        $this->connectionOrderDeliveries ??= new WeakMap();
-        $leave = $this->connectionOrderDeliveries[$order] ?? null;
-        if ($leave === null) {
-            $router = Hilos::$sr;
-            $server = $this->findWorkerServer();
-            if ($router === null || $server === null || !$isCurrent()) {
-                return ConnectionOrderResult::Deferred;
-            }
-
-            $router->unsubscribeFromAllGroups($acceptKey, $throughMembershipGeneration);
-            $leave = new ConnectionOrderWorkerDelivery($server, new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(
-                [$acceptKey],
-                throughMembershipGeneration: $throughMembershipGeneration,
-            )));
-            $this->connectionOrderDeliveries[$order] = $leave;
-        }
-
-        return yield from $leave->deliver($isCurrent);
     }
 
     /**
@@ -14947,6 +14973,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->announceConnectionChanges($mesh);
         } finally {
             $this->reconcileConnectionChangesSources();
+            $this->resumeConnectionsOrdersOnLocalFact();
         }
     }
 
@@ -15007,18 +15034,6 @@ abstract class DaemonManager extends BaseManager implements
     protected function announcePageAccessReassessToPeers(?ClientMesh $mesh, SignalDTO $signal): void
     {
         $mesh?->broadcastPageAccessReassess($signal);
-    }
-
-    /**
-     * Issues group removal to remote nodes with a witnessed start, including slaves.
-     *
-     * @param ?ClientMesh $mesh Peer server of this node, or null off-cluster
-     * @param list<string> $acceptKeys Connections whose memberships changed
-     * @param int $throughMembershipGeneration Largest generation to remove
-     */
-    protected function announceGroupLeaveAllToPeers(?ClientMesh $mesh, array $acceptKeys, int $throughMembershipGeneration): void
-    {
-        $mesh?->broadcastGroupLeaveAll($acceptKeys, $throughMembershipGeneration);
     }
 
     /**
@@ -15361,9 +15376,18 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function deliveryClient(SignalDispatch $dispatch, string $acceptKey): ?WebSocketClient
     {
-        if ($dispatch->clientResolved
-            && $dispatch->clientAcceptKey === $acceptKey) {
-            return $dispatch->clientTarget?->getClient();
+        return $this->deliveryTarget($dispatch, $acceptKey)?->getClient();
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Original delivery lifetime
+     * @param string $acceptKey Connection accepted on this node
+     * @return ?BrowserDeliveryTarget Its original local index address, absent for remote or closed connections
+     */
+    private function deliveryTarget(SignalDispatch $dispatch, string $acceptKey): ?BrowserDeliveryTarget
+    {
+        if ($dispatch->clientResolved && $dispatch->clientAcceptKey === $acceptKey) {
+            return $dispatch->clientTarget;
         }
         $server = $this->findWebSocketServer();
         if ($server === null) {
@@ -15373,7 +15397,7 @@ abstract class DaemonManager extends BaseManager implements
         foreach ($walk as $_) {
         }
 
-        return $walk->getReturn()?->getClient();
+        return $walk->getReturn();
     }
 
     /**
@@ -16524,10 +16548,56 @@ abstract class DaemonManager extends BaseManager implements
         yield;
         $signal = $dispatch?->getSignal();
         $source = $signal?->signalSource;
+        $groupOperationId = $signal?->meta[SignalDTO::GROUP_OPERATION_ID] ?? null;
+        $generation = $signal?->meta[SignalDTO::GROUP_MEMBERSHIP_GENERATION] ?? null;
+        $groupResponseCurrent = null;
+        $groupResponse = $signal?->signalName->getName() === SignalTypeConstants::GROUP_RESPONSE;
+        $groupRefusal = $signal?->signalName->getName() === SignalConstants::SUBSCRIPTION_GROUP_ERROR;
+        $resolvedGroup = $signal?->meta[SignalDTO::RESOLVED_GROUP] ?? null;
+        if ($groupResponse || ($groupRefusal && is_string($resolvedGroup))) {
+            $data = $signal->data;
+            if ($target === null || !$data instanceof WebSocketSignalData || $data->targetAcceptKey !== $target->acceptKey
+                || !is_string($groupOperationId) || !is_int($generation)) {
+                return;
+            }
+            $group = match (true) {
+                $groupResponse && $data->data instanceof GroupResponseSignalData => $data->data->group,
+                $groupRefusal && $data->data instanceof GroupSubscriptionErrorSignalData => $resolvedGroup,
+                default => null,
+            };
+            if ($group === null) {
+                return;
+            }
+            $router = Hilos::$sr;
+            $addressCurrent = $this->localGroupOperationGuard($target, $generation);
+            $groupResponseCurrent = static fn (): bool => Hilos::$sr === $router && $addressCurrent()
+                && $router?->confirmedGroupDestination($target, $group, $generation, $groupOperationId) !== null;
+            $message = $message->withGroupAuthority($groupResponseCurrent);
+        } elseif ($groupRefusal && is_int($generation)) {
+            if ($target === null || $this->currentLocalGroupGeneration($target) !== $generation) {
+                return;
+            }
+            $groupJoinAttemptId = $signal->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID] ?? null;
+            if (is_string($groupJoinAttemptId)) {
+                $data = $signal->data;
+                if (!$data instanceof WebSocketSignalData || $data->targetAcceptKey !== $target->acceptKey
+                    || !$data->data instanceof GroupSubscriptionErrorSignalData
+                    || Hilos::$sr?->consumeLocalGroupJoin($target, $generation, $data->data->group, $groupJoinAttemptId) === null) {
+                    return;
+                }
+            }
+            if (is_string($groupOperationId)) {
+                $this->revokeLocalGroupUpdate($target, $groupOperationId);
+            }
+            $message = $message->withGroupAuthority($this->localGroupOperationGuard($target, $generation));
+        }
         $canRetry = $source instanceof PendingPageRefusalSource || $source instanceof PageRerouteRefusalSource;
         while (true) {
             $client = $target?->getClient();
-            if ($client === null || ($destination !== null && !Hilos::$sr->isCurrentClientDestination($destination))
+            if ($client === null || $groupResponseCurrent?->__invoke() === false
+                || ($destination?->subscription instanceof GroupSubscription
+                    && !$this->isCurrentGroupDelivery($target, $destination->subscription))
+                || ($destination !== null && !Hilos::$sr->isCurrentClientDestination($destination))
                 || ($signal !== null && Hilos::$sr?->isSignalApplicable($signal) === false)
                 || ($source instanceof PendingPageRefusalSource && !$source->isCurrent())) {
                 return;
@@ -16540,6 +16610,13 @@ abstract class DaemonManager extends BaseManager implements
                     return;
                 }
                 $frame = $message->withPageScope($registration->socketDeliveryId, $source);
+            }
+            if ($destination?->subscription instanceof GroupSubscription && $destination->subscription->target !== null) {
+                $router = Hilos::$sr;
+                $owner = WeakReference::create($this);
+                $frame = $message->withGroupAuthority(static fn (): bool => Hilos::$sr === $router
+                    && $owner->get()?->isCurrentGroupDelivery($target, $destination->subscription) === true
+                    && $router->isCurrentClientDestination($destination));
             }
             try {
                 if ($sessionTokenHash !== null) {
@@ -16680,6 +16757,7 @@ abstract class DaemonManager extends BaseManager implements
      * @throws EnvException When a replaced subscription cannot locate its agent
      * @throws InvalidArgumentException When an unsubscribe cannot be named
      * @throws InvalidFormatException When a pending recovery address is malformed
+     * @throws RandomException When a socket group operation cannot be identified
      */
     private function subscriptionPreparation(SignalDispatch $dispatch, SignalDTO $signal): Generator
     {
@@ -16700,6 +16778,7 @@ abstract class DaemonManager extends BaseManager implements
      * @throws EnvException When locating a replaced subscription reads invalid cluster configuration
      * @throws InvalidArgumentException When its unsubscribe cannot be named
      * @throws InvalidFormatException When a pending recovery address is malformed
+     * @throws RandomException When a socket group operation cannot be identified
      */
     private function walkSubscriptionPreparation(SignalDispatch $dispatch, SignalDTO $signal): Generator
     {
@@ -16825,54 +16904,12 @@ abstract class DaemonManager extends BaseManager implements
                 }
                 break;
 
-            // GROUP_SUBSCRIBE is deliberately absent: the master no longer writes a membership off
-            // the client frame. It knows neither who is behind the socket nor the full name that
-            // identity builds, and it may not read a session to find out - so the worker that owns
-            // the group judges the join and tells the master what to record
-            // ({@see WorkerClient::handleGroupJoinMessage()}). Leaving the write here would also
-            // make the default of DENY meaningless: the connection would already be on the
-            // fan-out list while its verdict was still being taken (HIL-721).
+            case SignalTypeConstants::GROUP_SUBSCRIBE:
             case SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION:
             case SignalTypeConstants::GROUP_UNSUBSCRIBE:
                 yield from $this->prepareGroupSubscriptionOperation($dispatch, $signal);
                 break;
         }
-    }
-
-    /**
-     * Only an unchanged absent lookup keeps the requested name for its existing worker refusal.
-     * Capture remaining authority after the operation's own mutation, without an intervening yield.
-     *
-     * @param SignalDispatch $dispatch Original delivery lifetime
-     * @param SignalDTO $signal Original group update or unsubscribe
-     * @return Generator<int, void> Bounded original name lookup and one local preparation
-     */
-    private function prepareGroupSubscriptionOperation(SignalDispatch $dispatch, SignalDTO $signal): Generator
-    {
-        $update = $signal->signalType->getType() === SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION;
-        if (($update && !$signal->data instanceof WebSocketGroupUpdateSubscriptionSignalDTO)
-            || (!$update && !$signal->data instanceof WebSocketGroupUnsubscribeSignalDTO)) {
-            return;
-        }
-        $acceptKey = $signal->data->acceptKey;
-        $requested = $signal->data->group ?? $signal->signalName->getName();
-        $router = Hilos::$sr;
-        $revision = $router->groupSubscriptionRevision($acceptKey);
-        $group = yield from $router->groupSubscriptionNameCandidates($acceptKey, $requested);
-        if (Hilos::$sr !== $router || ($group === null && $router->groupSubscriptionRevision($acceptKey) !== $revision)) {
-            $dispatch->cancel();
-            return;
-        }
-        if ($update) {
-            try {
-                $router->updateGroupSubscription($group ?? $requested, $signal->data);
-            } catch (GroupSubscriptionNotFoundException $e) {
-                Logger::error("Dropped {$signal->signalType->getType()} for group '" . ($group ?? $requested) . "': {$e->getMessage()}");
-            }
-        } else {
-            $router->unsubscribeFromGroup($group ?? $requested, $signal->data);
-        }
-        $dispatch->groupOperation = $router->groupOperationAuthority($acceptKey, $requested, $group);
     }
 
     /**
@@ -17521,14 +17558,7 @@ abstract class DaemonManager extends BaseManager implements
             return false;
         }
         $refusal = new PageServiceUnavailableException();
-        Hilos::$sr->queueSignalEnvelope(new SignalDTO(
-            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
-            new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
-            new WebSocketSignalData(PageSubscriptionErrorSignalData::forStatus(page: $request->page,
-                httpCode: $refusal->httpCode, errorCode: $refusal->errorCode), targetAcceptKey: $request->acceptKey),
-            [WebSocketPageSubscribeSignalDTO::PAGE => $request->page, WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $request->deliveryId],
-        ));
-        $this->completeRefusedDelivery($request->acceptKey, $request->page, $request->deliveryId);
+        $this->queueLocalPageOpeningRefusal($request, $refusal->httpCode, $refusal->errorCode);
 
         return true;
     }
@@ -17723,17 +17753,6 @@ abstract class DaemonManager extends BaseManager implements
         } catch (HilosException | RandomException $e) {
             return CommandReplyDTO::error($request->correlationId, $e->getMessage());
         }
-    }
-
-    /**
-     * The final send door also runs inside nested peer and predecessor continuations.
-     *
-     * @param SignalDispatch $dispatch Exact original delivery being guarded
-     * @throws Throwable When canceling the stale lifetime encounters a disposal failure
-     */
-    private function guardGroupOperation(SignalDispatch $dispatch): void
-    {
-        $this->signalDispatcher()->guardGroupOperation($dispatch);
     }
 
     /**
@@ -17934,6 +17953,12 @@ abstract class DaemonManager extends BaseManager implements
                     $pending, $mesh->pageDeliverySession($destination->nodeId),
                     $outbound->data instanceof WebSocketPageSubscribeSignalDTO, $admission?->placementOrder,
                 ) : null;
+            $groupRecipient = !$relay && $mesh instanceof PeerServer && $outbound->data instanceof WebSocketGroupSubscribeSignalDTO
+                ? $mesh->pageDeliverySession($destination->nodeId) : null;
+            if ($groupRecipient !== null) {
+                $socketCurrent = fn (): bool => $dispatch->groupOperation?->isCurrent() !== false
+                    && $mesh->pageDeliverySession($destination->nodeId) === $groupRecipient;
+            }
             $delivered = $mesh instanceof PeerServer
                 ? $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
                     placementRecoveryRelay: $relay, onOutcome: $onOutcome, mayAdmit: $socketCurrent,
@@ -17950,6 +17975,9 @@ abstract class DaemonManager extends BaseManager implements
                 }
 
                 return AgentDeliveryOutcome::RemoteUnreachable;
+            }
+            if ($groupRecipient !== null) {
+                $this->noteLocalGroupJoinHandoff($outbound, $groupRecipient);
             }
 
             if ($pending !== null && self::usesPolicyPageMirror(AgentId::fromId($pending->agentId))) {
@@ -18058,7 +18086,8 @@ abstract class DaemonManager extends BaseManager implements
     ): AgentDeliveryOutcome {
         $agentType = $destination->agentType;
         $agentIndex = $destination->agentIndex;
-        if ($dispatch->peerReply?->withdrawSignalIfDue()) {
+        if ($dispatch->peerReply?->withdrawSignalIfDue()
+            || ($signal->signalSource instanceof PeerGroupRequestSource && $signal->signalSource->canceled)) {
             return AgentDeliveryOutcome::Delivered;
         }
         // An agent destination names its agent type, so the id is always

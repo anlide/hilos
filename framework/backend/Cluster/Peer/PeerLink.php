@@ -1965,17 +1965,18 @@ final class PeerLink extends AbstractClient
             && ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)) {
             $awaitCapacity = static fn (Closure $wake): bool => $server->awaitConnectionsAcceptance($held, $frame, $wake);
         }
+        $groupSource = $frame instanceof PeerSignalDTO ? $server->witnessPeerGroupRequest($held, $frame) : null;
         $held->acceptIncoming(new PeerAfterHoldFrame(
             $bytes,
             $after,
             $groups,
-            static function (?PeerRequestReply $reply) use ($server, $held, $frame, $signal, $hosted, $bytes): void {
+            static function (?PeerRequestReply $reply) use ($server, $held, $frame, $signal, $hosted, $bytes, $groupSource): void {
                 $picture = $frame instanceof PeerTopicSnapshotDTO ? $frame->picture : null;
                 if ($picture instanceof HostedAgentsPicture && $hosted?->needsStopCover($frame->version)) {
                     $picture->prepareStopCover($hosted->prepareStopCover($bytes));
                 }
                 try {
-                    $server->dispatchSessionControl($held, $frame, $reply, $signal, $bytes);
+                    $server->dispatchSessionControl($held, $frame, $reply, $signal, $bytes, $groupSource);
                 } finally {
                     if ($picture instanceof HostedAgentsPicture) {
                         $picture->discardPreparedStopCover();
@@ -1989,6 +1990,7 @@ final class PeerLink extends AbstractClient
                 : null,
             awaitCapacity: $awaitCapacity,
             hostedAgentGroups: $hostedAgentGroups,
+            groupSource: $groupSource,
         ), $accepted);
     }
 

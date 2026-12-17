@@ -11,6 +11,9 @@ final class IdentitySignalEntry
 {
     public ?int $releaseId = null;
 
+    /** Refusal owed on expiry of a policy opening's wait, cleared on any other release. */
+    public ?PageDeliveryRefusal $identityDeadlineRefusal = null;
+
     /** @var ?Closure(): bool Original verification authority of a code-admitted Maintenance subscribe */
     public ?Closure $windowCurrent = null;
 

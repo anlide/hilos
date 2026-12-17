@@ -94,10 +94,11 @@ final class DeliveryCleanup
      * Only detached private arrays enter here: no other writer can trigger a COW copy.
      * Nested metadata maps are moved onto a stack rather than destroyed in a single unset.
      *
+     * @internal Also shared by a connection order that must await the physical release.
      * @param array<array-key, mixed> $entries Original array, transferred without a roster copy
      * @return Generator<int, void> Effect-free admission, then one slot or stack transition per step
      */
-    private static function release(array $entries): Generator
+    public static function release(array $entries): Generator
     {
         yield;
         $parents = [];

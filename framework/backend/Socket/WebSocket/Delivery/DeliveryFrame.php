@@ -34,6 +34,7 @@ final class DeliveryFrame
      * @param bool $subscriptionIndependentRefusal Whether a master already proved this correlated refusal
      * @param ?Closure(): ?PageSubscription $nodeRecovery NODE registration while its original recovery scope still holds
      * @param bool $nodeUpdateRecovery Whether the guard also requires the exact lost NODE update
+     * @param ?Closure(): bool $groupAuthority Original group membership to check at the socket
      */
     private function __construct(
         public readonly string $json,
@@ -46,6 +47,7 @@ final class DeliveryFrame
         public readonly bool $subscriptionIndependentRefusal = false,
         public readonly ?Closure $nodeRecovery = null,
         public readonly bool $nodeUpdateRecovery = false,
+        public readonly ?Closure $groupAuthority = null,
     ) {
     }
 
@@ -138,6 +140,15 @@ final class DeliveryFrame
         return new self($this->json, $this->envelope, false, $this->urgent, null, subscriptionIndependentRefusal: true);
     }
 
+    /**
+     * @param Closure(): bool $current Whether the original membership still owns this delivery
+     * @return self Prepared text that keeps the original membership through socket packing
+     */
+    public function withGroupAuthority(Closure $current): self
+    {
+        return new self($this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, null, groupAuthority: $current);
+    }
+
     /** @return ?string Signal name, or null for opaque text */
     public function getType(): ?string
     {
@@ -170,7 +181,7 @@ final class DeliveryFrame
             }
         }
 
-        return $this->subscriptionResponse;
+        return $this->subscriptionResponse || $this->groupAuthority !== null;
     }
 
     /** @return bool Whether this response starts a fresh immediate window */

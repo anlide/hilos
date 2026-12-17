@@ -2623,9 +2623,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * Finishes an operator's admin command once the person's agent answered (HIL-1404).
      *
      * A refusal is the command's error, in the words the write raised. A create command binds its
-     * session to the person and answers the four fields it always did; a grant or a revoke tells
-     * the person's open tabs and answers its five. Every branch answers: a CLI parked on the
-     * command socket would otherwise wait until its timeout.
+     * session to the person if it still exists. Once that path succeeds, the person is told of
+     * the rights change across their sessions, just as on a grant or revoke.
      *
      * @param UserAdminCommandDoneSignalData $done The agent's answer, carrying the request back
      * @param ?string $attemptId Master-issued parking identity for this continuation
@@ -2641,10 +2640,10 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             return;
         }
 
-        // The token rides on the create command alone, which binds that session to the person now.
+        // The bind carries the rights change for the named session if it still exists.
         if ($request->sessionToken !== null) {
             try {
-                $this->authenticateSession($request->sessionToken, $request->userId, null);
+                $this->authenticateSession($request->sessionToken, $request->userId, null, reassessUserPages: true);
             } catch (WiringRefusal $refusal) {
                 $this->logAgentError("Admin create could not read the sessions here: {$refusal->getMessage()}");
                 $this->replyToCommand(CommandReplyDTO::error(
@@ -2658,6 +2657,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
 
                 return;
             }
+
+            $this->announceAdminGrant($request->userId, exceptSessionToken: $request->sessionToken);
 
             $this->replyToCommand(CommandReplyDTO::ok($request->correlationId, [
                 AdminCommandConstants::FIELD_USER_ID => $request->userId,
@@ -2713,21 +2714,27 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * frame reaches a socket only the project knows, and the reason stays null.
      *
      * @param int $userId User whose sessions are restated
+     * @param ?string $exceptSessionToken Token handled by the create bind, even if it has since rotated
      * @return AdminGrantAnnouncement Sessions and tabs visible in the connection copy, and any failure reason
      */
-    private function announceAdminGrant(int $userId): AdminGrantAnnouncement
+    private function announceAdminGrant(int $userId, ?string $exceptSessionToken = null): AdminGrantAnnouncement
     {
-        return $this->restateSessionsOf($userId);
+        return $this->restateSessionsOf($userId, reassessUserPages: true, exceptSessionToken: $exceptSessionToken);
     }
 
     /**
-     * Restates known open sessions and all unexpired stored sessions after an identity change.
+     * Restates known open sessions and all unexpired stored sessions after a change to the person.
      *
      * @param int $userId Person whose sessions need fresh state
+     * @param bool $reassessUserPages Whether the person's rights were written and open pages need a fresh verdict
+     * @param ?string $exceptSessionToken Session token already handled by the caller
      * @return AdminGrantAnnouncement Sessions and tabs visible in the connection copy, and any failure reason
      */
-    private function restateSessionsOf(int $userId): AdminGrantAnnouncement
-    {
+    private function restateSessionsOf(
+        int $userId,
+        bool $reassessUserPages = false,
+        ?string $exceptSessionToken = null,
+    ): AdminGrantAnnouncement {
         $connections = Hilos::$rt?->sessionConnectionsSource();
         if ($connections === null) {
             return new AdminGrantAnnouncement(0, null, 0);
@@ -2752,6 +2759,10 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             }
 
             foreach ($keysByToken as $sessionToken => $acceptKeys) {
+                if ($sessionToken === $exceptSessionToken) {
+                    continue;
+                }
+
                 $session = Hilos::$db?->sessions->findByToken((string)$sessionToken);
                 $this->publishSessionState(new SessionStateSignalData(
                     sessionToken: (string)$sessionToken,
@@ -2759,6 +2770,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     userId: $userId,
                     acceptKeys: $acceptKeys,
                     pendingAck: $session === null ? null : $this->sessionPendingAck($session),
+                    reassessUserPages: $reassessUserPages,
                 ));
                 if ($acceptKeys !== []) {
                     $sessions++;
@@ -3137,6 +3149,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * @param bool $recordPersonSignIn Whether this is a sign-in rather than a takeover rebind
      * @param bool $announceSignIn Whether the person is told of the sign-in; false when no person signed in -
      *     a new account an operator minted, a browser let back in after a block was lifted
+     * @param bool $reassessUserPages Whether an admin command changed rights before this bind without rotation
      * @return ?string Token the session answers to now, or null when the token named no session
      * @throws InvalidArgumentException When the state frame cannot be named
      * @throws HilosException On database or runtime failure
@@ -3153,6 +3166,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         ?array $outcome = null,
         bool $recordPersonSignIn = true,
         bool $announceSignIn = true,
+        bool $reassessUserPages = false,
     ): ?string {
         $session = Hilos::$db->sessions->findByToken($sessionToken);
         if ($session === null) {
@@ -3240,6 +3254,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 requestId: $requestId,
                 action: $action,
                 outcome: $outcome,
+                reassessUserPages: $reassessUserPages,
             ));
             if ($recordPersonSignIn) {
                 $this->recordSessionPersonEvent($session, $liveToken, $userId, AnalyticsPersonEvent::SIGN_IN);

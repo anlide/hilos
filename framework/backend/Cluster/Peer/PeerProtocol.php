@@ -76,11 +76,14 @@ namespace Hilos\Cluster\Peer;
  * 52 — peer_request_working extends the sender's wait for a confirmed peer signal (HIL-2509).
  * 53 — peer_hello and peer_welcome carry transport byte limits for admission in both directions (HIL-2550).
  * 54 — a kept resume offer requires a confirmation and a decision on its own connection (HIL-2551).
+ * 55 — browser_connections carries group orders addressed to one socket master and their exact results (HIL-2436).
+ * 56 — browser_connections can revoke an unfinished browser join when its worker IPC closes (HIL-2436).
+ * 57 — the socket master can cancel an unfinished browser admission at its original agent master (HIL-2436).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 54;
+    public const int VERSION = 57;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.
