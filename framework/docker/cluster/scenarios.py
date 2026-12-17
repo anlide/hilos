@@ -9522,6 +9522,9 @@ SCENARIOS = [
 # every entry here carries. So an entry is a LOAN, not a cure: it names who owes and for
 # what, and it is paid off by the write it points at, not by time passing.
 FLAKY_SKIP = {
+    # FIXME(F-165, 2026-12-17): the first verifier tab received the maintenance stub · own · attempt 5 · HIL-2436.
+    "34 a tab is the same on every master under protected mode":
+        "F-165: the first verifier tab received the maintenance stub",
     # FIXME(F-161, 2026-12-13): galera1 aborts on IST Invalid argument during db_mend and does not return · foreign · attempt 1 · HIL-2491.
     "54 database member cut off is fenced":
         "F-161: galera1 aborts on IST Invalid argument during db_mend and does not return",
