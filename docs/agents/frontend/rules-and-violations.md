@@ -229,6 +229,40 @@ Topic documents are referenced by filename; several are still being authored.
   language card (`HilosI18nLanguagePage`, in React and Angular). How the
   modal keeps its row while it is open:
   [A row an open dialog holds in focus](table-subscription.md#a-row-an-open-dialog-holds-in-focus).
+- **A deletion's target goes away while its confirmation is open.** When
+  another tab deletes the target, or another row now stands under its key, the
+  modal stays open: the red button is disabled, a calm notice says that the
+  target is gone, Cancel stays live, no deletion is sent for the row that
+  replaced it, and the modal does not close by itself — the click the person
+  was about to make would fall through to the page under it
+  (not in the code yet — HIL-2641). When the target is edited in place and what
+  the body named it by on open — its name, its text — has changed, the button
+  is disabled the same way, and the notice says that the target changed and
+  asks to close the window and confirm again: the person was confirming the
+  thing the body named (not in the code yet — HIL-2641). That case alone has an
+  exception, a reset — the arrow that drops a saved value: it confirms where
+  the field returns to, not what it erases, so its body follows the live value
+  and an edit does not disable its button. "Gone" outranks "changed" when both
+  happened. A button disabled by either stays disabled until the modal is
+  closed and opened again, even when the target comes back
+  (not in the code yet — HIL-2641). While the modal's own deletion is in
+  flight, it holds the target it opened with: the echo of that deletion arrives
+  before the action's `::success`, and the modal neither reports it as a
+  deletion made elsewhere nor closes on it; only the success closes the modal,
+  and after a refusal it watches the target again
+  (not in the code yet — HIL-2641). The notice is `HilosEditNotice`, of the
+  kind `deleted` when the target is gone and `conflict` when it changed, in
+  room held from the opening as in an edit modal; its words are the window's
+  own, because what is gone differs — a contact no longer exists, a person is
+  off the circle, a key is already reset — and the refusal plate of the
+  previous rule carries only the server's words
+  (not in the code yet — HIL-2641). The rule is about the window: it asks for
+  no new check on the server, and an action that already sends the value it
+  expects — an `expected…` field such as `expectedRule`, `expectedName` or
+  `expectedAfterSource` — keeps sending it. The worked example of this rule is
+  the contact delete: `HilosContactDelete` in all three frameworks, over
+  `createHilosContactDelete` in `@hilos/core`, with its words in
+  `HILOS_CONTACT_DELETE_COPY` (`deleted`, `changed`).
 - **The modal owns a baseline / draft / incoming 3-way merge.** On open, freeze
   a snapshot of the shown values and clone it into an editable draft. This
   applies to edits and to creation in a place already addressed by the opening

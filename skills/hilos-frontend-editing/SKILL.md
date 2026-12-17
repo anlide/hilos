@@ -76,7 +76,12 @@ its own (section E).
    shaped after the moderation rule delete (`HilosModerationRuleDelete`, opened
    from a row of `HilosModerationKindRulesPage`). Deleting without that modal
    is the owner's decision with its trace beside the button, not yours to make
-   (section E).
+   (section E). If the target is deleted or replaced while that modal is open,
+   or edited in what its body named, keep it open with the confirm button
+   disabled and a notice saying why; an edit does not disable a reset, whose
+   body follows the live value. During its own request the modal holds the
+   target through the echo of its own deletion (section E, worked example
+   `HilosContactDelete`).
 7. When porting the edit view — or the dialog of any mutation with a
    parameter, or a deletion's confirmation — to another framework, re-check it
    against section E and `conflict-resolution.md`; do not copy an inline form
@@ -100,6 +105,12 @@ its own (section E).
   approved mockup handed in with the task, never by your choice. Deleting
   without that modal is the owner's decision, not the implementer's
   (`docs/agents/frontend/rules-and-violations.md`, section E).
+- A deletion's target deleted, replaced, or edited elsewhere in what its body
+  named while its confirmation is open: keep the modal open, the confirm button
+  disabled until the modal is reopened, and a notice saying why; delete nothing
+  in its place. An edit does not disable a reset. The echo of the modal's own
+  deletion is none of these: hold the target and close on the server's success
+  only (`docs/agents/frontend/rules-and-violations.md`, section E).
 - Edits and creation in a known live place take the core row-edit session for
   the modal's baseline / draft / incoming merge; a view that assembles the
   merge itself is a gross violation, and the linter refuses the import. New
