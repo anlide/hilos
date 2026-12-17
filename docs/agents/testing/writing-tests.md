@@ -14,15 +14,32 @@ a time-based test may wait on.
   with `#[IntegrationTest]` on a concrete class and follow
   [Rollback-scoped integration tests](integration-tests.md). Existing
   unmarked classes and their bases keep their current lifecycle.
-- For signal-layer DTOs that cross the worker → daemon IPC boundary,
-  always cover the `fromArray(toArray())` roundtrip — a missing or
-  broken `fromArray` silently falls back to generic `SignalData` and
-  drops any `WebSocketEnvelopeAware` metadata. See
-  `framework/tests/Unit/PageActionSuccessSignalDataTest.php::testRoundtripPreservesSuccessMarkerAndRequestId`.
-  A **new field on an existing sync DTO** needs this exactly as much as a new DTO does:
-  left out of `toArray()`, it arrives as `null`, whatever guard reads it takes its
-  safe-default branch from then on, and every suite stays green while the feature the
-  field carries is dead.
+- For a browser ↔ server exchange, follow [Wire contracts](wire-contracts.md)
+  to prove both sending and receipt against one sample.
+- **Cover the `fromArray(toArray())` roundtrip whenever a signal DTO crosses
+  worker → daemon IPC**, whether the destination is another agent or a
+  browser. This includes a new field on an existing DTO. Give it a value
+  distinct from its default and check it after restoration. An omitted
+  field can silently revert to its default. If typed restoration fails,
+  `SignalDTO` can fall back to generic `SignalData` and lose envelope metadata.
+
+  A sample proof covers the roundtrip only if it actually restores the DTO
+  and then checks its type, relevant fields and meaningful metadata. Otherwise
+  add a separate roundtrip test for that crossing. A browser destination
+  alone calls for no second test.
+
+  - [PageSignalRouterActionReplyTest](../../../framework/tests/Unit/PageSignalRouterActionReplyTest.php)
+    passes the queued signal straight to `WireContractServer::frame()`.
+    [parseSignal.test.ts](../../../framework/frontend/core/test/protocol/parseSignal.test.ts)
+    reads the same `'frame/action_success.json'` sample. Neither exercises
+    restoration. Keep the separate check in
+    [PageActionSuccessSignalDataTest](../../../framework/tests/Unit/PageActionSuccessSignalDataTest.php).
+    Its `testRoundtripPreservesSuccessMarkerAndRequestId` checks
+    `WebSocketEnvelopeAware`, `outcome` and `requestId` after restoration.
+  - [HandshakeResponseIntegrationTest](../../../framework/tests/Integration/HandshakeResponseIntegrationTest.php)
+    restores queued signals with `SignalDTO::fromArray($queued->toArray())`
+    in `carryFrames()`. It checks the restored response type and target
+    before comparing the encoded response with the sample.
 - A test that reproduces the defect lands **before** the fix, in its own commit. When the
   fix changes a signature, write that test against the signature as it stands and adapt
   the call in the fix commit — what has to survive is the scenario, not the call. **Never

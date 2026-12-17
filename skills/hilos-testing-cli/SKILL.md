@@ -1,6 +1,6 @@
 ---
 name: hilos-testing-cli
-description: Run or choose Hilos tests, migration, schema, DB reset, monitoring, and CLI commands, or write a PHP integration test. Use when validating Hilos changes, writing or changing PHP integration tests, running framework or demo tests, checking migrations, resetting test databases, running frontend tests, deciding the correct composer script, or considering forgetting loaded ORM state through CLI, direct API, or a helper. Use it too when a test's subject is a protection — a refusal, a validation, an escaping, a limit — or the change closes a vulnerability, before choosing the test's input.
+description: Run or choose Hilos tests, migration, schema, DB reset, monitoring, and CLI commands, or write a PHP integration test. Use when validating Hilos changes, writing or changing PHP integration tests, running framework or demo tests, checking migrations, resetting test databases, running frontend tests, deciding the correct composer script, or considering forgetting loaded ORM state through CLI, direct API, or a helper. Use it too when a test's subject is a protection — a refusal, a validation, an escaping, a limit — or the change closes a vulnerability, before choosing the test's input. Use it to add, change, rename or remove a wire contract, work with samples or diagnose a WIRE-CONTRACT failure.
 ---
 
 # Hilos Testing CLI
@@ -9,6 +9,9 @@ Use this skill whenever validation or CLI commands are needed. Start with `agent
 
 ## Read First
 
+- When adding, changing, renaming or removing a wire contract, working with
+  samples or investigating a `WIRE-CONTRACT` failure, read
+  `docs/agents/testing/wire-contracts.md`.
 - Before considering ORM forget by CLI, API, or helper:
   [Forgetting loaded ORM state](../../docs/agents/testing/orm-forgetting.md#forgetting-loaded-orm-state).
 - Test commands: `docs/agents/testing/backend-suites.md`; test-writing rules: `docs/agents/testing/writing-tests.md`
@@ -30,6 +33,10 @@ Use this skill whenever validation or CLI commands are needed. Start with `agent
 ## Workflow
 
 1. Pick the narrowest validation that covers the changed behavior.
+   For wire contracts and `WIRE-CONTRACT` failures, follow the sample guide
+   above. Check the actual send and what the receiver recognized and read.
+   For worker-to-daemon IPC, check restoration as described in
+   `docs/agents/testing/writing-tests.md#writing-new-tests`.
 2. Run tests through composer scripts only.
 3. For framework tests, run composer scripts from the repo root.
 4. For demo/chat tests, run composer scripts from `demo/chat`.

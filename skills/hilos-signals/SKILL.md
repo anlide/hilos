@@ -1,6 +1,6 @@
 ---
 name: hilos-signals
-description: Work with Hilos signal routing, SignalRouter declarations, page subscription topology, signal payload DTOs, page subscriptions, group subscriptions, sendToUser, sendToGroup, sendToAgent, client-server actions, server-client signals, and signal delivery debugging. Use when adding, changing, or tracing Hilos signal flow, when a page must be served by the agent of one particular entity rather than by an agent of a type, and when a page needs one more piece of data to render and you are deciding which frame carries it. Use it too when writing, carrying or reading the words of a server refusal, when adding or reading an absolute moment in a payload and choosing its wire representation or time zone, or when a migrated moment enters or leaves DB_SYNC in row or previous and crosses from storage to wire. Use it when declaring a signal type's delivery — confirmed or unconfirmed — or handling how a sent signal ended.
+description: Work with Hilos signal routing, SignalRouter declarations, page subscription topology, signal payload DTOs, page subscriptions, group subscriptions, sendToUser, sendToGroup, sendToAgent, client-server actions, server-client signals, and signal delivery debugging. Use when adding, changing or tracing signal flow, routing a page to one entity’s agent, or choosing the frame for extra data a page needs to render. Use it too when writing, carrying or reading the words of a server refusal, when adding or reading an absolute moment in a payload and choosing its wire representation or time zone, or when a migrated moment enters or leaves DB_SYNC in row or previous and crosses from storage to wire. Use it when declaring a signal type's delivery — confirmed or unconfirmed — or handling how a sent signal ended. Use it to add, change, rename or remove a wire contract, work with samples or diagnose a WIRE-CONTRACT failure.
 ---
 
 # Hilos Signals
@@ -9,6 +9,11 @@ Use this skill for every change that affects signal shape, route, subscription, 
 
 ## Read First
 
+- When adding, changing, renaming or removing a wire contract, working with
+  samples or investigating a `WIRE-CONTRACT` failure, read
+  `docs/agents/testing/wire-contracts.md`.
+- For worker-to-daemon IPC roundtrips, read
+  `docs/agents/testing/writing-tests.md#writing-new-tests`.
 - Internal entity references, action targets, external code boundaries and
   delete/recreate review: `docs/agents/orm/entity-references.md`.
 
@@ -79,10 +84,15 @@ Use this skill for every change that affects signal shape, route, subscription, 
 4. Route named signal handlers with `switch ($name)` and explicit cases.
 5. Omit empty `default` branches in partial shared-broadcast handlers; document
    the ignore contract in PHPDoc instead.
-6. Define or update payload DTOs for new wire contracts.
-7. Keep serialization roundtrips explicit with `toArray()` and `fromArray()` where applicable.
-8. If the signal crosses worker-to-daemon IPC, add backend roundtrip coverage.
-9. If the signal reaches frontend code, add or update the TypeScript parser tests.
+6. Follow the contract approval gate in `agents.md` before defining or
+   updating payload DTOs and routes for a wire contract.
+7. For wire contract changes and `WIRE-CONTRACT` failures, follow the sample
+   guide above to check the declaration, shared file and both sides' tests.
+8. Cover worker-to-daemon IPC with `fromArray(toArray())`, including new DTO
+   fields. Add a separate test if the sample proof skips restoration or
+   checks on the restored DTO.
+9. For signals the browser receives, test recognition and the values read
+   by the TypeScript parser or handler against the sample.
 10. When the change writes a fact rather than answering a request, ask who is on
    an open screen the fact devalues. If that screen declared what you changed as
    its own source, the browser fan-out already carries it and you send nothing;
