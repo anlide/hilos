@@ -12,6 +12,31 @@ const sendCommand = createStandCommandChannel({ timeoutMs: REPLY_TIMEOUT_MS })
  */
 
 /**
+ * @typedef {object} I18nExampleInstallation
+ * @property {ReadonlyArray<{code: string, nativeName: string, enabled: boolean}>} languages
+ *   Languages to create.
+ * @property {ReadonlyArray<{code: string, own: boolean, currencySymbol: string, currencyCode: string, enabled: boolean}>} countries
+ *   Countries, of which the command creates the own ones.
+ * @property {ReadonlyArray<{code: string, enabled: boolean, manual?: boolean, reserved?: boolean}>} locales
+ *   Locales: a manual one is created, any other is switched on when enabled,
+ *   and a reserved one is cleared first.
+ */
+
+/**
+ * @typedef {object} InstalledI18nExample
+ * @property {Record<string, CreatedI18nFixture>} languages Created languages by code.
+ * @property {Record<string, CreatedI18nFixture>} countries Created own countries by code.
+ * @property {string[]} locales Codes of the locales created or switched on.
+ */
+
+/**
+ * @typedef {object} I18nExampleCodes
+ * @property {string[]} languages Language codes of the installation.
+ * @property {string[]} countries Country codes of the installation.
+ * @property {string[]} locales Locale codes of the installation.
+ */
+
+/**
  * Create a language precondition without replacing an existing row.
  *
  * @param {object} options
@@ -110,6 +135,31 @@ export async function clearCountry(code) {
 export async function clearLocale(code) {
   return /** @type {Promise<{code: string}>} */ (
     sendCommand('test:i18n:locale:clear', { code })
+  )
+}
+
+/**
+ * Create a whole example installation at once, without replacing an existing
+ * row other than a reserved locale; a refusal leaves nothing behind.
+ *
+ * @param {I18nExampleInstallation} installation Languages, countries and locales.
+ * @returns {Promise<InstalledI18nExample>}
+ */
+export async function installExampleInstallation(installation) {
+  return /** @type {Promise<InstalledI18nExample>} */ (
+    sendCommand('test:i18n:example:install', installation)
+  )
+}
+
+/**
+ * Clear an owned example installation at once; an absent code is already clean.
+ *
+ * @param {I18nExampleCodes} codes Addresses the installation reported.
+ * @returns {Promise<I18nExampleCodes>} The codes as sent.
+ */
+export async function clearExampleInstallation(codes) {
+  return /** @type {Promise<I18nExampleCodes>} */ (
+    sendCommand('test:i18n:example:clear', codes)
   )
 }
 

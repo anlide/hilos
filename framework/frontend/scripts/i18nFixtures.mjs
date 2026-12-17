@@ -242,8 +242,8 @@ export function createI18nFixtureScope() {
     /**
      * Set up the example installation from mockups for one test and arm its teardown.
      *
-     * Roots are created before dependents; teardown runs in reverse order.
-     * Fails with refusal if any address is already occupied.
+     * One command installs the whole example and one command clears it. Fails
+     * with refusal if any address is already occupied, and then arms nothing.
      *
      * @returns {Promise<{
      *   languages: Record<typeof I18N_EXAMPLE_INSTALLATION.languages[number]['code'], import('./i18n.mjs').CreatedI18nFixture>,
@@ -252,63 +252,24 @@ export function createI18nFixtureScope() {
      * }>}
      */
     async exampleInstallation() {
-      /** @type {Record<string, import('./i18n.mjs').CreatedI18nFixture>} */
-      const languages = {}
-      for (const lang of I18N_EXAMPLE_INSTALLATION.languages) {
-        languages[lang.code] = await scope.language({
-          code: lang.code,
-          nativeName: lang.nativeName,
-          enabled: lang.enabled,
-        })
+      const installed = await commands.installExampleInstallation(
+        I18N_EXAMPLE_INSTALLATION,
+      )
+      const codes = {
+        languages: Object.keys(installed.languages),
+        countries: Object.keys(installed.countries),
+        locales: installed.locales,
       }
-
-      /** @type {Record<string, import('./i18n.mjs').CreatedI18nFixture>} */
-      const countries = {}
-      for (const country of I18N_EXAMPLE_INSTALLATION.countries) {
-        if (country.own) {
-          countries[country.code] = await scope.country({
-            code: country.code,
-            currencySymbol: country.currencySymbol,
-            currencyCode: country.currencyCode,
-            enabled: country.enabled,
-          })
-        }
-      }
-
-      for (const loc of I18N_EXAMPLE_INSTALLATION.locales) {
-        if ('manual' in loc && loc.manual) {
-          const [langCode, countryPart] = loc.code.split('-')
-          const languageId = languages[langCode].id
-          const countryId = countryPart
-            ? countries[countryPart.toLowerCase()].id
-            : null
-          await scope.locale({
-            languageId,
-            countryId,
-            enabled: loc.enabled,
-          })
-        } else {
-          const isReserved = 'reserved' in loc && loc.reserved
-          if (isReserved) {
-            await scope.ownLocale(loc.code)
-          }
-          if (loc.enabled) {
-            await commands.switchLocaleOn(loc.code)
-            if (!isReserved) {
-              defer(() => commands.clearLocale(loc.code))
-            }
-          }
-        }
-      }
+      defer(() => commands.clearExampleInstallation(codes))
 
       return {
         languages:
           /** @type {Record<typeof I18N_EXAMPLE_INSTALLATION.languages[number]['code'], import('./i18n.mjs').CreatedI18nFixture>} */ (
-            languages
+            installed.languages
           ),
         countries:
           /** @type {Record<typeof I18N_EXAMPLE_INSTALLATION.countries[number]['code'], import('./i18n.mjs').CreatedI18nFixture>} */ (
-            countries
+            installed.countries
           ),
         locales: I18N_EXAMPLE_INSTALLATION.locales,
       }

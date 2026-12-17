@@ -468,6 +468,12 @@ final class CliCommands
     /** Clear the fixed country names fixture through its owning library (test-only). */
     public const string I18N_TEST_COUNTRY_NAMES_CLEAR = 'test:i18n:country-names:clear';
 
+    /** Channel-only install of the whole i18n example through its owning library; never exposed by a terminal command. */
+    public const string I18N_TEST_EXAMPLE_INSTALL = 'test:i18n:example:install';
+
+    /** Channel-only teardown of the i18n example by the codes its install replied; never exposed by a terminal command. */
+    public const string I18N_TEST_EXAMPLE_CLEAR = 'test:i18n:example:clear';
+
     /** Create a contact block fixture through the live contacts library (test-only). */
     public const string CONTACTS_TEST_BLOCK_CREATE = 'test:contacts:block:create';
 

@@ -877,6 +877,8 @@ final class FrameworkAgentRouteMapTest extends TestCase
                 CliCommands::I18N_TEST_LANGUAGE_NAMES_CLEAR => [],
                 CliCommands::I18N_TEST_COUNTRY_NAMES_SEED => [],
                 CliCommands::I18N_TEST_COUNTRY_NAMES_CLEAR => [],
+                CliCommands::I18N_TEST_EXAMPLE_INSTALL => [],
+                CliCommands::I18N_TEST_EXAMPLE_CLEAR => [],
             ],
         ],
         LogAggregatorAgent::class => [

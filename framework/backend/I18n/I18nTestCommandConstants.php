@@ -37,4 +37,10 @@ final class I18nTestCommandConstants
     public const string FIELD_CURRENCY_CODE = 'currencyCode';
     public const string FIELD_LANGUAGE_ID = 'languageId';
     public const string FIELD_COUNTRY_ID = 'countryId';
+    public const string FIELD_LANGUAGES = 'languages';
+    public const string FIELD_COUNTRIES = 'countries';
+    public const string FIELD_LOCALES = 'locales';
+    public const string FIELD_OWN = 'own';
+    public const string FIELD_MANUAL = 'manual';
+    public const string FIELD_RESERVED = 'reserved';
 }

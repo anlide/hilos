@@ -1182,8 +1182,10 @@ test-scoped `finally` and reports failures with `AggregateError`. Declare roots
 before dependents. Use it directly for i18n; another family follows the ownership
 and teardown contract without copying the whole i18n scope.
 `exampleInstallation()` sets up the mockup installation
-(`I18N_EXAMPLE_INSTALLATION`) for a single test with reverse-order teardown,
-failing with refusal if any required address is already occupied.
+(`I18N_EXAMPLE_INSTALLATION`) for a single test with one
+`test:i18n:example:install` command and clears it in the test's teardown with
+one `test:i18n:example:clear`, failing with refusal if any required address is
+already occupied.
 
 `i18n.countryState()` and `i18n.connectionCountry()` change stand state for one
 test. Cleanup restores the state each call found.

@@ -24,6 +24,8 @@ use Hilos\I18n\Catalog\BuiltInI18nCatalog;
 use Hilos\I18n\DefaultLanguage;
 use Hilos\I18n\DTO\I18nTestLanguageCreateDTO;
 use Hilos\I18n\DTO\I18nTestCountryCreateDTO;
+use Hilos\I18n\DTO\I18nTestExampleClearDTO;
+use Hilos\I18n\DTO\I18nTestExampleInstallDTO;
 use Hilos\I18n\DTO\I18nTestLocaleCreateDTO;
 use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\I18nTestCommandConstants;
@@ -73,10 +75,15 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         CliCommands::I18N_TEST_LANGUAGE_NAMES_CLEAR,
         CliCommands::I18N_TEST_COUNTRY_NAMES_SEED,
         CliCommands::I18N_TEST_COUNTRY_NAMES_CLEAR,
+        CliCommands::I18N_TEST_EXAMPLE_INSTALL,
+        CliCommands::I18N_TEST_EXAMPLE_CLEAR,
     ];
 
     /** Catalog reflow finishes on start; subsequent work arrives in frames. */
     protected const MAX_IDLE_SLEEP_SECONDS = 600;
+
+    /** A locale address: a language code, or a language-COUNTRY pair. */
+    private const string LOCALE_CODE_PATTERN = '/^[a-z]{2}(?:-[A-Z]{2})?$/D';
 
     private const string LANGUAGE_NAMES_TARGET_CODE = 'qv';
     private const string LANGUAGE_NAMES_WRITING_CODE = 'qw';
@@ -160,6 +167,12 @@ final class I18nLibraryAgent extends AbstractHilosAgent
                 return;
             case CliCommands::I18N_TEST_COUNTRY_NAMES_CLEAR:
                 $this->handleCountryNamesClearCommand($data);
+                return;
+            case CliCommands::I18N_TEST_EXAMPLE_INSTALL:
+                $this->handleExampleInstallCommand($data);
+                return;
+            case CliCommands::I18N_TEST_EXAMPLE_CLEAR:
+                $this->handleExampleClearCommand($data);
                 return;
             default:
                 $this->replyToCommand(CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}"));
@@ -513,10 +526,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
             $dto = I18nTestLanguageCreateDTO::fromArray($data->payload);
             Database::transactionStart();
             try {
-                $language = Hilos::$db->languages->actions->createWithCatalogNames($dto->code, $dto->nativeName, $dto->rtl);
-                if ($dto->enabled) {
-                    $language->actions->switchOn();
-                }
+                $language = $this->createLanguageFixture($dto);
                 Database::transactionCommit();
             } catch (Throwable $failure) {
                 Database::transactionRollbackSilent();
@@ -530,11 +540,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
             return;
         }
 
-        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
-            I18nTestCommandConstants::FIELD_ID => $language->id,
-            I18nTestCommandConstants::FIELD_CODE => $language->code,
-            I18nTestCommandConstants::FIELD_ENABLED => $language->enabled,
-        ]));
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $this->fixtureRow($language->id, $language->code, $language->enabled)));
     }
 
     /**
@@ -547,10 +553,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
             $dto = I18nTestCountryCreateDTO::fromArray($data->payload);
             Database::transactionStart();
             try {
-                $country = Hilos::$db->countries->actions->create($dto->code, $dto->currencySymbol, $dto->currencyCode);
-                if ($dto->enabled) {
-                    $country->actions->switchOn();
-                }
+                $country = $this->createCountryFixture($dto);
                 Database::transactionCommit();
             } catch (Throwable $failure) {
                 Database::transactionRollbackSilent();
@@ -564,11 +567,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
             return;
         }
 
-        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
-            I18nTestCommandConstants::FIELD_ID => $country->id,
-            I18nTestCommandConstants::FIELD_CODE => $country->code,
-            I18nTestCommandConstants::FIELD_ENABLED => $country->enabled,
-        ]));
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $this->fixtureRow($country->id, $country->code, $country->enabled)));
     }
 
     /**
@@ -587,19 +586,11 @@ final class I18nLibraryAgent extends AbstractHilosAgent
                 if ($dto->countryId !== null && !isset(Hilos::$db->countries[$dto->countryId])) {
                     throw new ValidationException('Locale country does not exist');
                 }
-                $code = Hilos::$db->languages[$dto->languageId]->code;
-                if ($dto->countryId !== null) {
-                    $code .= '-' . strtoupper(Hilos::$db->countries[$dto->countryId]->code);
-                }
-                $definition = BuiltInI18nCatalog::locale($code);
-                $locale = Hilos::$db->locales->actions->create(
+                $locale = $this->createLocaleFixture(
                     Hilos::$db->languages[$dto->languageId],
-                    Hilos::$db->countries[$dto->countryId] ?? null,
-                    $definition === null ? LocaleTemplates::firsts() : LocaleFormats::ofCatalog($definition),
+                    $dto->countryId === null ? null : Hilos::$db->countries[$dto->countryId],
+                    $dto->enabled,
                 );
-                if ($dto->enabled) {
-                    $locale->actions->switchOn();
-                }
                 Database::transactionCommit();
             } catch (Throwable $failure) {
                 Database::transactionRollbackSilent();
@@ -613,11 +604,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
             return;
         }
 
-        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
-            I18nTestCommandConstants::FIELD_ID => $locale->id,
-            I18nTestCommandConstants::FIELD_CODE => $locale->code,
-            I18nTestCommandConstants::FIELD_ENABLED => $locale->enabled,
-        ]));
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $this->fixtureRow($locale->id, $locale->code, $locale->enabled)));
     }
 
     /**
@@ -628,36 +615,11 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     {
         try {
             $code = $data->payload[I18nTestCommandConstants::FIELD_CODE] ?? null;
-            $pattern = $data->command === CliCommands::I18N_TEST_LOCALE_CLEAR ? '/^[a-z]{2}(?:-[A-Z]{2})?$/D' : '/^[a-z]{2}$/D';
+            $pattern = $data->command === CliCommands::I18N_TEST_LOCALE_CLEAR ? self::LOCALE_CODE_PATTERN : '/^[a-z]{2}$/D';
             if (count($data->payload) !== 1 || !is_string($code) || preg_match($pattern, $code) !== 1) {
                 throw new ValidationException('The fixture clear command requires exactly one valid code string.');
             }
-            switch ($data->command) {
-                case CliCommands::I18N_TEST_LANGUAGE_CLEAR:
-                    if ($code === DefaultLanguage::code()) {
-                        throw new ValidationException('The default language cannot be removed by test cleanup.');
-                    }
-                    if (isset(Hilos::$db->languages[$code])) {
-                        $this->clearLanguageFixture(Hilos::$db->languages[$code]->id);
-                    }
-                    break;
-                case CliCommands::I18N_TEST_COUNTRY_CLEAR:
-                    if (BuiltInI18nCatalog::country($code) !== null) {
-                        throw new ValidationException('A built-in country cannot be removed by test cleanup.');
-                    }
-                    if (isset(Hilos::$db->countries[$code])) {
-                        $this->clearCountryFixture(Hilos::$db->countries[$code]->id);
-                    }
-                    break;
-                case CliCommands::I18N_TEST_LOCALE_CLEAR:
-                    if ($code === DefaultLanguage::code()) {
-                        throw new ValidationException('The default locale cannot be removed by test cleanup.');
-                    }
-                    if (isset(Hilos::$db->locales[$code])) {
-                        $this->clearLocaleFixture(Hilos::$db->locales[$code]->id);
-                    }
-                    break;
-            }
+            $this->clearFixture($data->command, $code);
         } catch (WiringRefusal $refusal) {
             throw $refusal;
         } catch (Throwable $failure) {
@@ -669,6 +631,313 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
             I18nTestCommandConstants::FIELD_CODE => $code,
         ]));
+    }
+
+    /**
+     * Checks the whole example before its first write, then writes it in one transaction: a refusal
+     * at any step leaves the tables as they were before the command.
+     *
+     * @param CommandRequestDTO $data Request carrying the example installation
+     * @throws HilosException When wiring refuses access or the reply cannot be sent
+     */
+    private function handleExampleInstallCommand(CommandRequestDTO $data): void
+    {
+        try {
+            $dto = I18nTestExampleInstallDTO::fromArray($data->payload);
+            $this->checkExampleInstall($dto);
+            Database::transactionStart();
+            try {
+                $installed = $this->installExample($dto);
+                Database::transactionCommit();
+            } catch (Throwable $failure) {
+                Database::transactionRollbackSilent();
+                throw $failure;
+            }
+        } catch (WiringRefusal $refusal) {
+            throw $refusal;
+        } catch (Throwable $failure) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $failure->getMessage()));
+
+            return;
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $installed));
+    }
+
+    /**
+     * Clears locales, then countries, then languages, each through the clear of its single command;
+     * every address is checked before the first removal, and an absent one is skipped.
+     *
+     * @param CommandRequestDTO $data Request carrying the codes the install replied
+     * @throws HilosException When wiring refuses access or the reply cannot be sent
+     */
+    private function handleExampleClearCommand(CommandRequestDTO $data): void
+    {
+        try {
+            $dto = I18nTestExampleClearDTO::fromArray($data->payload);
+            $addresses = [
+                CliCommands::I18N_TEST_LOCALE_CLEAR => $dto->locales,
+                CliCommands::I18N_TEST_COUNTRY_CLEAR => $dto->countries,
+                CliCommands::I18N_TEST_LANGUAGE_CLEAR => $dto->languages,
+            ];
+            foreach ($addresses as $command => $codes) {
+                foreach ($codes as $code) {
+                    $this->refuseProtectedFixtureClear($command, $code);
+                }
+            }
+            foreach ($addresses as $command => $codes) {
+                foreach ($codes as $code) {
+                    $this->clearFixture($command, $code);
+                }
+            }
+        } catch (WiringRefusal $refusal) {
+            throw $refusal;
+        } catch (Throwable $failure) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $failure->getMessage()));
+
+            return;
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $dto->toArray()));
+    }
+
+    /**
+     * Refuses an example the library cannot install whole, before its first write: an occupied
+     * address of a language, an own country or a manual locale; a locale whose language or country
+     * neither exists nor comes with the example; a reserved address test cleanup may not take; a
+     * locale switched on from the built-in catalog that the catalog does not have.
+     *
+     * @param I18nTestExampleInstallDTO $dto Example installation
+     * @throws ValidationException When an address is occupied, missing or protected
+     * @throws HilosException When the environment or a collection cannot be read
+     */
+    private function checkExampleInstall(I18nTestExampleInstallDTO $dto): void
+    {
+        $languages = [];
+        foreach ($dto->languages as $language) {
+            if (isset(Hilos::$db->languages[$language->code])) {
+                throw new ValidationException("Language '{$language->code}' already exists.");
+            }
+            $languages[$language->code] = true;
+        }
+        $countries = [];
+        foreach ($dto->countries as $row) {
+            if (!$row->own) {
+                continue;
+            }
+            if (isset(Hilos::$db->countries[$row->country->code])) {
+                throw new ValidationException("Country '{$row->country->code}' already exists.");
+            }
+            $countries[$row->country->code] = true;
+        }
+        foreach ($dto->locales as $locale) {
+            [$languageCode, $countryCode] = $this->localeAddress($locale->code);
+            if (!isset($languages[$languageCode]) && !isset(Hilos::$db->languages[$languageCode])) {
+                throw new ValidationException("Language '{$languageCode}' does not exist");
+            }
+            if ($countryCode !== null && !isset($countries[$countryCode]) && !isset(Hilos::$db->countries[$countryCode])) {
+                throw new ValidationException("Country '{$countryCode}' does not exist");
+            }
+            if ($locale->manual) {
+                if (isset(Hilos::$db->locales[$locale->code])) {
+                    throw new ValidationException("Locale '{$locale->code}' already exists.");
+                }
+                continue;
+            }
+            if ($locale->reserved) {
+                $this->refuseProtectedFixtureClear(CliCommands::I18N_TEST_LOCALE_CLEAR, $locale->code);
+            }
+            $this->requireCatalogLocale($locale->code, $countryCode);
+        }
+    }
+
+    /**
+     * Writes a checked example within the caller's transaction, in the order of the request:
+     * languages, own countries, then locales - a manual one created as test:i18n:locale:create does,
+     * a reserved one cleared as test:i18n:locale:clear does, and an enabled one switched on as
+     * test:i18n:locale:on does.
+     *
+     * @param I18nTestExampleInstallDTO $dto Checked example installation
+     * @return array<string, mixed> Reply: languages and own countries by code, and the codes of the locales created or switched on
+     * @throws ValidationException When an address or a format template refuses the write
+     * @throws HilosException When the environment, ownership or persistence refuses the write
+     */
+    private function installExample(I18nTestExampleInstallDTO $dto): array
+    {
+        $languages = [];
+        foreach ($dto->languages as $request) {
+            $language = $this->createLanguageFixture($request);
+            $languages[$language->code] = $this->fixtureRow($language->id, $language->code, $language->enabled);
+        }
+        $countries = [];
+        foreach ($dto->countries as $row) {
+            if (!$row->own) {
+                continue;
+            }
+            $country = $this->createCountryFixture($row->country);
+            $countries[$country->code] = $this->fixtureRow($country->id, $country->code, $country->enabled);
+        }
+        $locales = [];
+        foreach ($dto->locales as $request) {
+            if ($request->manual) {
+                [$languageCode, $countryCode] = $this->localeAddress($request->code);
+                $this->createLocaleFixture(
+                    Hilos::$db->languages[$languageCode],
+                    $countryCode === null ? null : Hilos::$db->countries[$countryCode],
+                    $request->enabled,
+                );
+                $locales[] = $request->code;
+                continue;
+            }
+            if ($request->reserved && isset(Hilos::$db->locales[$request->code])) {
+                $this->clearLocaleInTransaction(Hilos::$db->locales[$request->code]->id);
+            }
+            if ($request->enabled) {
+                $this->switchOnCatalogLocale($request->code);
+                $locales[] = $request->code;
+            }
+        }
+
+        return [
+            I18nTestCommandConstants::FIELD_LANGUAGES => $languages,
+            I18nTestCommandConstants::FIELD_COUNTRIES => $countries,
+            I18nTestCommandConstants::FIELD_LOCALES => $locales,
+        ];
+    }
+
+    /**
+     * @param int $id Primary id of the fixture row
+     * @param string $code Its address
+     * @param bool $enabled Its switch
+     * @return array<string, int|string|bool> Reply row of a created fixture
+     */
+    private function fixtureRow(int $id, string $code, bool $enabled): array
+    {
+        return [
+            I18nTestCommandConstants::FIELD_ID => $id,
+            I18nTestCommandConstants::FIELD_CODE => $code,
+            I18nTestCommandConstants::FIELD_ENABLED => $enabled,
+        ];
+    }
+
+    /**
+     * Creates a language fixture within the caller's transaction.
+     *
+     * @param I18nTestLanguageCreateDTO $dto Language to create
+     * @return Language Created language, switched on when the request asks
+     * @throws ValidationException When the code exists or the language or catalog names are invalid
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    private function createLanguageFixture(I18nTestLanguageCreateDTO $dto): Language
+    {
+        $language = Hilos::$db->languages->actions->createWithCatalogNames($dto->code, $dto->nativeName, $dto->rtl);
+        if ($dto->enabled) {
+            $language->actions->switchOn();
+        }
+
+        return $language;
+    }
+
+    /**
+     * Creates a country fixture within the caller's transaction.
+     *
+     * @param I18nTestCountryCreateDTO $dto Country to create
+     * @return Country Created country, switched on when the request asks
+     * @throws ValidationException When the code or currency is malformed, or the code exists
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    private function createCountryFixture(I18nTestCountryCreateDTO $dto): Country
+    {
+        $country = Hilos::$db->countries->actions->create($dto->code, $dto->currencySymbol, $dto->currencyCode);
+        if ($dto->enabled) {
+            $country->actions->switchOn();
+        }
+
+        return $country;
+    }
+
+    /**
+     * Creates a locale fixture within the caller's transaction, with the catalog's formats when the
+     * built-in catalog has its code and the first template of every format otherwise.
+     *
+     * @param Language $language Locale's language
+     * @param ?Country $country Its country, or null for a countryless locale
+     * @param bool $enabled Whether to switch the locale on
+     * @return Locale Created locale
+     * @throws ValidationException When the pair exists or a format is not a known template
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    private function createLocaleFixture(Language $language, ?Country $country, bool $enabled): Locale
+    {
+        $definition = BuiltInI18nCatalog::locale($this->localeCode($language, $country));
+        $locale = Hilos::$db->locales->actions->create(
+            $language,
+            $country,
+            $definition === null ? LocaleTemplates::firsts() : LocaleFormats::ofCatalog($definition),
+        );
+        if ($enabled) {
+            $locale->actions->switchOn();
+        }
+
+        return $locale;
+    }
+
+    /**
+     * Removes the fixture at an address with every row that depends on it; an absent address is
+     * left as it is.
+     *
+     * @param string $command Language, country or locale fixture clear command naming the table
+     * @param string $code Address in that table
+     * @throws ValidationException When the address is the default language or locale or a built-in country
+     * @throws HilosException When the environment, lookup, ownership or a guarded action refuses cleanup
+     */
+    private function clearFixture(string $command, string $code): void
+    {
+        $this->refuseProtectedFixtureClear($command, $code);
+        switch ($command) {
+            case CliCommands::I18N_TEST_LANGUAGE_CLEAR:
+                if (isset(Hilos::$db->languages[$code])) {
+                    $this->clearLanguageFixture(Hilos::$db->languages[$code]->id);
+                }
+                break;
+            case CliCommands::I18N_TEST_COUNTRY_CLEAR:
+                if (isset(Hilos::$db->countries[$code])) {
+                    $this->clearCountryFixture(Hilos::$db->countries[$code]->id);
+                }
+                break;
+            case CliCommands::I18N_TEST_LOCALE_CLEAR:
+                if (isset(Hilos::$db->locales[$code])) {
+                    $this->clearLocaleFixture(Hilos::$db->locales[$code]->id);
+                }
+                break;
+        }
+    }
+
+    /**
+     * @param string $command Language, country or locale fixture clear command naming the table
+     * @param string $code Address in that table
+     * @throws ValidationException When the address is the default language or locale or a built-in country
+     * @throws HilosException When the default language cannot be read from the environment
+     */
+    private function refuseProtectedFixtureClear(string $command, string $code): void
+    {
+        switch ($command) {
+            case CliCommands::I18N_TEST_LANGUAGE_CLEAR:
+                if ($code === DefaultLanguage::code()) {
+                    throw new ValidationException('The default language cannot be removed by test cleanup.');
+                }
+                break;
+            case CliCommands::I18N_TEST_COUNTRY_CLEAR:
+                if (BuiltInI18nCatalog::country($code) !== null) {
+                    throw new ValidationException('A built-in country cannot be removed by test cleanup.');
+                }
+                break;
+            case CliCommands::I18N_TEST_LOCALE_CLEAR:
+                if ($code === DefaultLanguage::code()) {
+                    throw new ValidationException('The default locale cannot be removed by test cleanup.');
+                }
+                break;
+        }
     }
 
     /**
@@ -729,12 +998,31 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     }
 
     /**
-     * Only a matching country default is cleared; the country's switch is restored atomically.
+     * Removes a locale with its name overrides in one transaction of its own.
+     *
+     * @param int $localeId Captured fixture locale primary id
+     * @throws HilosException When lookup, ownership, a guarded action or the transaction refuses cleanup
+     */
+    private function clearLocaleFixture(int $localeId): void
+    {
+        Database::transactionStart();
+        try {
+            $this->clearLocaleInTransaction($localeId);
+            Database::transactionCommit();
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent();
+            throw $failure;
+        }
+    }
+
+    /**
+     * Joins the caller's open transaction. Only a matching country default is cleared, and the
+     * country's switch is restored around it.
      *
      * @param int $localeId Captured fixture locale primary id
      * @throws HilosException When lookup, ownership or a guarded action refuses cleanup
      */
-    private function clearLocaleFixture(int $localeId): void
+    private function clearLocaleInTransaction(int $localeId): void
     {
         foreach (Hilos::$db->languageNames->forLocaleId($localeId) as $name) {
             Hilos::$db->languageNames[$name->id]->actions->delete();
@@ -745,23 +1033,16 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         $countryId = Hilos::$db->locales[$localeId]->countryId;
         if ($countryId !== null && Hilos::$db->countries[$countryId]->defaultLocaleId === $localeId) {
             $enabled = Hilos::$db->countries[$countryId]->enabled;
-            Database::transactionStart();
-            try {
-                if ($enabled) {
-                    Hilos::$db->countries[$countryId]->actions->switchOff();
-                }
-                Hilos::$db->countries[$countryId]->actions->update(
-                    Hilos::$db->countries[$countryId]->currencySymbol,
-                    Hilos::$db->countries[$countryId]->currencyCode,
-                    null,
-                );
-                if ($enabled) {
-                    Hilos::$db->countries[$countryId]->actions->switchOn();
-                }
-                Database::transactionCommit();
-            } catch (Throwable $failure) {
-                Database::transactionRollbackSilent();
-                throw $failure;
+            if ($enabled) {
+                Hilos::$db->countries[$countryId]->actions->switchOff();
+            }
+            Hilos::$db->countries[$countryId]->actions->update(
+                Hilos::$db->countries[$countryId]->currencySymbol,
+                Hilos::$db->countries[$countryId]->currencyCode,
+                null,
+            );
+            if ($enabled) {
+                Hilos::$db->countries[$countryId]->actions->switchOn();
             }
         }
         if (Hilos::$db->locales[$localeId]->enabled) {
@@ -931,7 +1212,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
 
     /**
      * @param CommandRequestDTO $data Request carrying a locale code (language or language-COUNTRY pair)
-     * @throws HilosException When the command reply cannot be sent
+     * @throws HilosException When wiring refuses access or the reply cannot be sent
      */
     private function handleLocaleOnCommand(CommandRequestDTO $data): void
     {
@@ -941,62 +1222,19 @@ final class I18nLibraryAgent extends AbstractHilosAgent
 
             return;
         }
-        if (preg_match('/^[a-z]{2}(?:-[A-Z]{2})?$/D', $code) !== 1) {
-            $this->replyToCommand(CommandReplyDTO::error(
-                $data->correlationId,
-                "Locale code '{$code}' must be a language code or a language-COUNTRY pair",
-            ));
-
-            return;
-        }
-
-        $parts = explode('-', $code, 2);
-        $langCode = $parts[0];
-        $countryCode = isset($parts[1]) ? strtolower($parts[1]) : null;
-
-        try {
-            if (!isset(Hilos::$db->languages[$langCode])) {
-                $this->replyToCommand(CommandReplyDTO::error($data->correlationId, "Language '{$langCode}' does not exist"));
-
-                return;
-            }
-            $language = Hilos::$db->languages[$langCode];
-
-            $country = null;
-            if ($countryCode !== null) {
-                if (!isset(Hilos::$db->countries[$countryCode])) {
-                    $this->replyToCommand(CommandReplyDTO::error($data->correlationId, "Country '{$countryCode}' does not exist"));
-
-                    return;
-                }
-                $country = Hilos::$db->countries[$countryCode];
-            }
-        } catch (WiringRefusal $refusal) {
-            throw $refusal;
-        } catch (Throwable $failure) {
-            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $failure->getMessage()));
-
-            return;
-        }
-
-        if (BuiltInI18nCatalog::locale($code) === null) {
-            $message = $countryCode === null
-                ? "The built-in catalog has no locale without a country for '{$code}'"
-                : "The built-in catalog has no locale '{$code}'";
-            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $message));
-
-            return;
-        }
 
         try {
             Database::transactionStart();
-            $this->switchOnCatalogCountrylessLocale($language, $country);
-            Database::transactionCommit();
+            try {
+                $this->switchOnCatalogLocale($code);
+                Database::transactionCommit();
+            } catch (Throwable $failure) {
+                Database::transactionRollbackSilent();
+                throw $failure;
+            }
         } catch (WiringRefusal $refusal) {
-            Database::transactionRollback();
             throw $refusal;
         } catch (Throwable $failure) {
-            Database::transactionRollbackSilent();
             $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $failure->getMessage()));
 
             return;
@@ -1006,6 +1244,71 @@ final class I18nLibraryAgent extends AbstractHilosAgent
             I18nTestCommandConstants::FIELD_CODE => $code,
             I18nTestCommandConstants::FIELD_ENABLED => true,
         ]));
+    }
+
+    /**
+     * Switches the built-in catalog's locale at a code on within the caller's transaction, creating
+     * it when absent; its language and country must already exist.
+     *
+     * @param string $code Locale code: a language code or a language-COUNTRY pair
+     * @throws ValidationException When the code is malformed, its language or country is absent, or the catalog lacks it
+     * @throws HilosException When ownership, database or collection refuses creation or activation
+     */
+    private function switchOnCatalogLocale(string $code): void
+    {
+        [$languageCode, $countryCode] = $this->localeAddress($code);
+        if (!isset(Hilos::$db->languages[$languageCode])) {
+            throw new ValidationException("Language '{$languageCode}' does not exist");
+        }
+        if ($countryCode !== null && !isset(Hilos::$db->countries[$countryCode])) {
+            throw new ValidationException("Country '{$countryCode}' does not exist");
+        }
+        $this->requireCatalogLocale($code, $countryCode);
+        $this->switchOnCatalogCountrylessLocale(
+            Hilos::$db->languages[$languageCode],
+            $countryCode === null ? null : Hilos::$db->countries[$countryCode],
+        );
+    }
+
+    /**
+     * @param string $code Locale code
+     * @return array{string, ?string} Its language code, and its country code in lower case or null for a countryless locale
+     * @throws ValidationException When the code is neither a language code nor a language-COUNTRY pair
+     */
+    private function localeAddress(string $code): array
+    {
+        if (preg_match(self::LOCALE_CODE_PATTERN, $code) !== 1) {
+            throw new ValidationException("Locale code '{$code}' must be a language code or a language-COUNTRY pair");
+        }
+        $parts = explode('-', $code, 2);
+
+        return [$parts[0], isset($parts[1]) ? strtolower($parts[1]) : null];
+    }
+
+    /**
+     * @param Language $language Locale's language
+     * @param ?Country $country Its country, or null for a countryless locale
+     * @return string The locale's code
+     */
+    private function localeCode(Language $language, ?Country $country): string
+    {
+        return $country === null ? $language->code : $language->code . '-' . strtoupper($country->code);
+    }
+
+    /**
+     * @param string $code Locale code
+     * @param ?string $countryCode Its country code, or null for a countryless locale
+     * @throws ValidationException When the built-in catalog has no locale at the code
+     */
+    private function requireCatalogLocale(string $code, ?string $countryCode): void
+    {
+        if (BuiltInI18nCatalog::locale($code) !== null) {
+            return;
+        }
+
+        throw new ValidationException($countryCode === null
+            ? "The built-in catalog has no locale without a country for '{$code}'"
+            : "The built-in catalog has no locale '{$code}'");
     }
 
     /**
@@ -1176,7 +1479,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
      */
     private function switchOnCatalogCountrylessLocale(Language $language, ?Country $country = null): void
     {
-        $code = $country === null ? $language->code : $language->code . '-' . strtoupper($country->code);
+        $code = $this->localeCode($language, $country);
         $localeDefinition = BuiltInI18nCatalog::locale($code);
         if ($localeDefinition === null) {
             return;

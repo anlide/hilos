@@ -164,7 +164,63 @@ it.each(clears)(
   },
 )
 
-it.each([...creates, ...clears])(
+const installation = {
+  languages: [{ code: 'qx', nativeName: 'Test language', enabled: true }],
+  countries: [
+    {
+      code: 'qx',
+      own: true,
+      currencySymbol: '¤',
+      currencyCode: 'XXX',
+      enabled: false,
+    },
+  ],
+  locales: [
+    { code: 'qx-QX', enabled: false, manual: true },
+    { code: 'en-GB', enabled: true, reserved: true },
+  ],
+}
+
+const exampleCodes = {
+  languages: ['qx'],
+  countries: ['qx'],
+  locales: ['qx-QX', 'en-GB'],
+}
+
+const examples = [
+  {
+    command: 'test:i18n:example:install',
+    run: () => i18n.installExampleInstallation(installation),
+    payload: installation,
+    reply: {
+      languages: { qx: { id: 75, code: 'qx', enabled: true } },
+      countries: { qx: { id: 76, code: 'qx', enabled: false } },
+      locales: ['qx-QX', 'en-GB'],
+    },
+  },
+  {
+    command: 'test:i18n:example:clear',
+    run: () => i18n.clearExampleInstallation(exampleCodes),
+    payload: exampleCodes,
+    reply: exampleCodes,
+  },
+]
+
+it.each(examples)(
+  '$command sends the whole example and returns the reply',
+  async (c) => {
+    const { reply, request } = exchange(c.run, c.reply)
+
+    expect(request).toEqual({
+      correlationId: expect.any(String),
+      command: c.command,
+      payload: c.payload,
+    })
+    await expect(reply).resolves.toEqual(c.reply)
+  },
+)
+
+it.each([...creates, ...clears, ...examples])(
   '$command exposes the owner refusal',
   async (c) => {
     const { reply } = exchange(c.run, { message: 'Protected fixture' }, 'error')

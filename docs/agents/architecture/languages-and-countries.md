@@ -832,8 +832,9 @@ binance-btc-tracker, file-gallery-manager and preferans. Shared browser checks l
 in `framework/frontend/scripts/i18nFixtures.mjs` and
 `framework/frontend/scripts/i18n.mjs`. Setup and cleanup call the `test:i18n:*`
 commands through these shared wrappers (HIL-1824); `exampleInstallation()` sets
-up the mockup installation (`I18N_EXAMPLE_INSTALLATION`) for a single test,
-arms reverse-order teardown, and refuses if any required address is already occupied.
+up the mockup installation (`I18N_EXAMPLE_INSTALLATION`) for a single test with
+one `test:i18n:example:install`, arms one `test:i18n:example:clear` as its
+teardown, and refuses if any required address is already occupied.
 Follow [Feature Declaration](../app-topology.md) and the
 [activation recipe](admin-feature-scaffold.md).
 Eight demos register `hilos_languages`. The browser joins when the current
