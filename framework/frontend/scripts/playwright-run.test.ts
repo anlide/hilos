@@ -51,27 +51,44 @@ async function harness(
   const output: string[] = []
   const errors: string[] = []
   const env: NodeJS.ProcessEnv = {}
+  // The runner's own lists carry --no-deps; the original collection lists all.
+  const selection = async (request: Request) => {
+    if (!request.args.includes('--no-deps')) return tests
+    const list = await readFile(
+      request.args
+        .find((arg) => arg.startsWith('--test-list='))!
+        .slice('--test-list='.length),
+      'utf8',
+    )
+    return tests.filter((test) => list.split('\n').includes(testSelector(test)))
+  }
+  const planned = (selected: typeof tests) =>
+    JSON.stringify({
+      version: 1,
+      tests: selected.map((test) => ({
+        ...test,
+        selector: testSelector(test),
+      })),
+    })
   const executor = async (request: Request) => {
     requests.push(request)
     if (request.args.includes('--list') && request.env.HILOS_E2E_PLAN_FILE) {
       await writeFile(
         request.env.HILOS_E2E_PLAN_FILE!,
-        JSON.stringify({
-          version: 1,
-          tests: tests.map((test) => ({
-            ...test,
-            selector: testSelector(test),
-          })),
-        }),
+        planned(await selection(request)),
+      )
+    } else if (
+      request.env.HILOS_E2E_PHASE === 'main' &&
+      request.env.HILOS_E2E_MAIN_OBSERVED_FILE &&
+      !request.args.some((arg) => arg.startsWith('--reporter'))
+    ) {
+      // A custom --reporter replaces the configured unstable reporter.
+      await writeFile(
+        request.env.HILOS_E2E_MAIN_OBSERVED_FILE,
+        planned(await selection(request)),
       )
     } else if (request.env.HILOS_E2E_PHASE === 'quarantine') {
-      const list = await readFile(
-        request.args
-          .find((arg) => arg.startsWith('--test-list='))!
-          .slice('--test-list='.length),
-        'utf8',
-      )
-      const selected = tests.filter((test) => list.includes(testSelector(test)))
+      const selected = await selection(request)
       await writeFile(
         request.env.HILOS_E2E_RESULT_FILE!,
         JSON.stringify({
@@ -115,6 +132,119 @@ it.each([0, 7])(
     expect(run.options.env.HILOS_E2E_PHASE).toBeUndefined()
   },
 )
+
+const second = { ...main, titlePath: ['second'] }
+
+it('fails a green main that did not collect a planned test, still running quarantine', async () => {
+  const run = await harness([main, second, quarantined], async (request) => {
+    if (request.env.HILOS_E2E_PHASE === 'main')
+      await writeFile(
+        request.env.HILOS_E2E_MAIN_OBSERVED_FILE!,
+        JSON.stringify({
+          version: 1,
+          tests: [{ ...main, selector: testSelector(main) }],
+        }),
+      )
+    return { code: 0 }
+  })
+  expect(await runPlaywright([], run.options)).toBe(1)
+  expect(run.errors).toEqual([
+    `playwright-run: main executed 1 of 2 planned tests; missing: ${testSelector(second)}\n`,
+  ])
+  expect(run.requests.map((request) => request.env.HILOS_E2E_PHASE)).toEqual([
+    undefined,
+    'main',
+    'quarantine',
+  ])
+  expect(
+    run.output.filter((line) => line.startsWith('hilos-quarantine: ')),
+  ).toHaveLength(1)
+})
+
+it('names tests a green main collected beyond its plan', async () => {
+  const run = await harness([main, quarantined], async (request) => {
+    if (request.env.HILOS_E2E_PHASE === 'main')
+      await writeFile(
+        request.env.HILOS_E2E_MAIN_OBSERVED_FILE!,
+        JSON.stringify({
+          version: 1,
+          tests: [main, second].map((test) => ({
+            ...test,
+            selector: testSelector(test),
+          })),
+        }),
+      )
+    return { code: 0 }
+  })
+  expect(await runPlaywright([], run.options)).toBe(1)
+  expect(run.errors).toEqual([
+    `playwright-run: main executed 1 of 1 planned tests; missing: none; unexpected: ${testSelector(second)}\n`,
+  ])
+})
+
+it('keeps a red main rc without checking what it collected', async () => {
+  const run = await harness([main, second, quarantined], async (request) => {
+    if (request.env.HILOS_E2E_PHASE === 'main') {
+      await writeFile(
+        request.env.HILOS_E2E_MAIN_OBSERVED_FILE!,
+        JSON.stringify({ version: 1, tests: [] }),
+      )
+      return { code: 7 }
+    }
+    return { code: 0 }
+  })
+  expect(await runPlaywright([], run.options)).toBe(7)
+  expect(run.errors).toEqual([])
+  expect(run.requests.map((request) => request.env.HILOS_E2E_PHASE)).toEqual([
+    undefined,
+    'main',
+    'quarantine',
+  ])
+})
+
+it('lists main natively when a custom reporter records nothing', async () => {
+  const run = await harness()
+  expect(await runPlaywright(['--reporter=dot'], run.options)).toBe(0)
+  expect(run.requests.map((request) => request.env.HILOS_E2E_PHASE)).toEqual([
+    undefined,
+    'main',
+    undefined,
+    'quarantine',
+  ])
+  const control = run.requests[2]
+  expect(control.stdio).toBe('pipe')
+  expect(control.args).toEqual(
+    expect.arrayContaining([
+      '--list',
+      '--no-deps',
+      run.requests[1].args.find((arg) => arg.startsWith('--test-list='))!,
+    ]),
+  )
+  expect(control.args).not.toContain('--reporter=dot')
+  expect(run.errors).toEqual([])
+})
+
+it('fails a green main whose collection cannot be read or listed', async () => {
+  const unreadable = await harness(undefined, async (request) => {
+    if (request.env.HILOS_E2E_PHASE === 'main')
+      await writeFile(request.env.HILOS_E2E_MAIN_OBSERVED_FILE!, '{}')
+    return { code: 0 }
+  })
+  expect(await runPlaywright([], unreadable.options)).toBe(1)
+  expect(unreadable.errors).toEqual([
+    'playwright-run: main completeness check failed: Invalid quarantine plan version or tests\n',
+  ])
+  const unlisted = await harness(undefined, async (request) => ({
+    code:
+      request.args.includes('--no-deps') && request.args.includes('--list')
+        ? 2
+        : 0,
+  }))
+  expect(await runPlaywright(['--reporter=dot'], unlisted.options)).toBe(1)
+  expect(unlisted.errors).toEqual([
+    'playwright-run: main completeness check failed: main --list exited 2\n',
+  ])
+})
 
 it('retains a main failure after a quarantine launch exception, publishing notRun once', async () => {
   const run = await harness(undefined, async (request) => {
@@ -253,6 +383,36 @@ it('uses intersected fully qualified lists and disjoint artifact roots for each 
     expect(request.env.PLAYWRIGHT_HTML_OPEN).toBe('never')
   }
   expect(run.requests[1].args).toContain('--output=main-output')
+})
+
+it('lists a test declared outside its spec on two lines in the main and quarantine lists', async () => {
+  const source = '../shared/scenarios.ts'
+  const shared = { ...main, titlePath: ['shared'], source }
+  const sharedQuarantined = { ...quarantined, source }
+  const run = await harness([main, shared, sharedQuarantined])
+  const lists: string[] = []
+  const executor = run.options.executor
+  run.options.executor = async (request) => {
+    const list = request.args.find((arg) => arg.startsWith('--test-list='))
+    if (list && !request.args.includes('--list'))
+      lists.push(await readFile(list.slice('--test-list='.length), 'utf8'))
+    return executor(request)
+  }
+  expect(await runPlaywright([], run.options)).toBe(0)
+  expect(lists).toEqual([
+    [
+      testSelector(main),
+      testSelector(shared),
+      '[one] › ../shared/scenarios.ts:12 › shared',
+      '',
+    ].join('\n'),
+    [
+      testSelector(sharedQuarantined),
+      '[one] › ../shared/scenarios.ts:12 › tagged [.*] Юникод',
+      '',
+    ].join('\n'),
+  ])
+  expect(run.errors).toEqual([])
 })
 
 it('shares internal plans, restricts the selected project, defers output and returns quarantine rc', async () => {

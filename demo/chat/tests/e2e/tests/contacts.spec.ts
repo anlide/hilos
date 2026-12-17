@@ -3,7 +3,6 @@ import { registerContactsScenarios } from '../../../../../framework/frontend/e2e
 import {
   PAGE_READY,
   cleanupFixtures,
-  createTestAdmin,
   deliveryObject,
   gotoPage,
   watchDeliveryFrames,
@@ -34,12 +33,12 @@ const test = base.extend<{
 test.describe.configure({ mode: 'default' })
 test.use({ colorScheme: 'light' })
 
-registerContactsScenarios(test, expect)
+const admins = registerContactsScenarios(test, expect)
 
 test('guest delivery includes public contacts and omits drafts in the initial response and live deltas', async ({
   browser,
-  page,
   contacts,
+  cleanup,
   baseURL,
   ignoreHTTPSErrors,
   timezoneId,
@@ -119,14 +118,19 @@ test('guest delivery includes public contacts and omits drafts in the initial re
     }),
   })
 
-  await createTestAdmin(expect, page)
+  const adminContext = await browser.newContext({
+    colorScheme: 'light',
+    storageState: admins.primary(),
+  })
+  cleanup.defer(() => adminContext.close())
+  const admin = await adminContext.newPage()
   await gotoPage(
     expect,
-    page,
+    admin,
     resolveHilosPath(HilosPages.CONTACTS),
     PAGE_READY,
   )
-  const visibility = page.getByTestId(
+  const visibility = admin.getByTestId(
     `contacts-admin-contact-visibility-${target.id}`,
   )
   await expect(visibility).toBeChecked()

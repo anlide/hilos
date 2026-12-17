@@ -14,14 +14,37 @@ import { HilosPages } from '../core/src/routing/hilosPages.js'
 import { HILOS_VIEW_MODE_COPY } from '../core/src/state/viewMode.js'
 import { setAdminViewMode } from '../scripts/adminViewMode.mjs'
 import type { ContactsFixtureScope } from '../scripts/contactsFixtures.mjs'
-import { grantAdminToSelf } from './adminGrant.js'
+import { createAdminStorageState } from './adminGrant.js'
 import type { TestCleanup } from './cleanupFixtures.js'
 import { clickSubmit, typeInto } from './input.js'
 import { watchClientDocument } from './lazyBundles.js'
 import { expectPageReady, gotoPage, PAGE_READY } from './page.js'
 import { dismissToasts } from './toasts.js'
 
-/** Register the Contacts screen journeys with the demo's own runner and fixtures. */
+/** The storage state of one administrator, minted before a file's first test. */
+export type AdminStorageState = Awaited<
+  ReturnType<typeof createAdminStorageState>
+>
+
+/** The two administrators the Contacts tests of one worker sign in as. */
+export interface ContactsAdminStates {
+  /** The administrator who opens the section in every admin scenario. */
+  primary(): AdminStorageState
+  /** A second account, for scenarios where two administrators edit at once. */
+  secondary(): AdminStorageState
+}
+
+/**
+ * Register the Contacts screen journeys with the demo's own runner and fixtures.
+ *
+ * Two administrators are minted once per worker, before the file's first test,
+ * each in a setup context of its own; every test still opens them in its own
+ * browser context, and a guest or a viewer stays in a clean one.
+ *
+ * @param test The demo's Playwright test with the contacts and cleanup fixtures.
+ * @param expect The calling spec's Playwright expect.
+ * @returns The two administrators, for the spec's own tests in the same file.
+ */
 export function registerContactsScenarios<
   TestArgs extends PlaywrightTestArgs &
     PlaywrightTestOptions & {
@@ -29,9 +52,26 @@ export function registerContactsScenarios<
       cleanup: TestCleanup
     },
   WorkerArgs extends PlaywrightWorkerArgs & PlaywrightWorkerOptions,
->(test: TestType<TestArgs, WorkerArgs>, expect: Expect): void {
+>(test: TestType<TestArgs, WorkerArgs>, expect: Expect): ContactsAdminStates {
   const publicPath = resolveHilosPath(HilosPages.PUBLIC_CONTACTS)
   const adminPath = resolveHilosPath(HilosPages.CONTACTS)
+  let primaryState: AdminStorageState
+  let secondaryState: AdminStorageState
+  test.beforeAll(async ({ browser }) => {
+    const { baseURL, ignoreHTTPSErrors } = test.info().project.use
+    primaryState = await createAdminStorageState(expect, browser, {
+      baseURL,
+      ignoreHTTPSErrors,
+    })
+    secondaryState = await createAdminStorageState(expect, browser, {
+      baseURL,
+      ignoreHTTPSErrors,
+    })
+  })
+  const admins: ContactsAdminStates = {
+    primary: () => primaryState,
+    secondary: () => secondaryState,
+  }
 
   test('guest opens Contacts from the site map and follows the ordered public list live', async ({
     page,
@@ -180,10 +220,10 @@ export function registerContactsScenarios<
           timezoneId,
           viewport,
           colorScheme: 'light',
+          storageState: admins.primary(),
         })
         try {
           const admin = await adminContext.newPage()
-          await grantAdminToSelf(expect, admin)
           await gotoPage(expect, admin, adminPath, PAGE_READY)
           const visibility = admin.getByTestId(
             `contacts-admin-contact-visibility-${projectSite.id}`,
@@ -213,12 +253,13 @@ export function registerContactsScenarios<
   })
 
   test('admin opens Contacts from the dashboard, receives both live lists and keeps them after reload', async ({
-    page,
+    browser,
     contacts,
+    cleanup,
   }) => {
     const intro = 'Direct channels for the team.'
     await contacts.introLine('')
-    await grantAdminToSelf(expect, page)
+    const page = await newScopedPage(browser, cleanup, admins.primary())
     await gotoPage(
       expect,
       page,
@@ -318,7 +359,6 @@ export function registerContactsScenarios<
 
   test('admin corrects a refused block title, edits the block and deletes its contacts', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
@@ -331,7 +371,13 @@ export function registerContactsScenarios<
       value: 'general@example.com',
       label: 'General inbox',
     })
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const creationDocument = await watchScopedDocument(page, cleanup)
     const { guest, guestDocument } = await openGuestContacts(
       expect,
@@ -349,11 +395,16 @@ export function registerContactsScenarios<
         'contacts-admin-block-add-description',
       )
       const submit = dialog.getByTestId('contacts-admin-block-add-submit')
-      const overLimitTitle = 'Event inquiries for '.padEnd(256, 'x')
+      const overLimitPrefix = 'Event inquiries for '.padEnd(255, 'x')
+      const overLimitTitle = `${overLimitPrefix}x`
       const add = page.getByTestId('contacts-admin-block-add-open')
       await expect(add).toBeEnabled()
       await add.click()
-      await typeInto(titleInput, overLimitTitle)
+      // The prefix at the limit is set at once; the one key past it is typed.
+      await titleInput.fill(overLimitPrefix)
+      await titleInput.press('End')
+      await titleInput.pressSequentially('x', { delay: 10 })
+      await expect(titleInput).toHaveValue(overLimitTitle)
       await typeInto(descriptionInput, description)
       await clickSubmit(expect, submit)
       await expect(
@@ -486,7 +537,6 @@ export function registerContactsScenarios<
 
   test('admin corrects an invalid email, moves the contact and deletes it from the live list', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
@@ -498,7 +548,13 @@ export function registerContactsScenarios<
     const href = `mailto:${email}`
     const intro = 'For service inquiries, contact our team.'
     await contacts.introLine(intro)
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const adminDocument = await watchScopedDocument(page, cleanup)
     const { guest, guestDocument } = await openGuestContacts(
       expect,
@@ -645,7 +701,6 @@ export function registerContactsScenarios<
 
   test('admin hides and restores the same contact on an open guest page', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
@@ -664,7 +719,13 @@ export function registerContactsScenarios<
       label: 'General desk',
       position: 2,
     })
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const adminDocument = await watchScopedDocument(page, cleanup)
     const { guest, guestDocument } = await openGuestContacts(
       expect,
@@ -709,14 +770,19 @@ export function registerContactsScenarios<
 
   test('admin changes and clears the intro on an open guest page', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
     const original = 'Our team welcomes your questions.'
     const updated = 'For general inquiries, contact the team.'
     await contacts.introLine(original)
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const adminDocument = await watchScopedDocument(page, cleanup)
     const { guest, guestDocument } = await openGuestContacts(
       expect,
@@ -761,7 +827,6 @@ export function registerContactsScenarios<
 
   test('keyboard moves reorder blocks and contacts live and focus the available arrow on the same row', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
@@ -797,7 +862,13 @@ export function registerContactsScenarios<
       value: 'order-sales@example.com',
       label: 'Sales desk',
     })
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const adminDocument = await watchScopedDocument(page, cleanup)
     const { guest, guestDocument } = await openGuestContacts(
       expect,
@@ -929,7 +1000,6 @@ export function registerContactsScenarios<
 
   test('two admins merge a title draft and a cleared block description on the open guest page', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
@@ -942,10 +1012,21 @@ export function registerContactsScenarios<
       value: 'press@example.com',
       label: 'Press desk',
     })
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const adminDocument = await watchScopedDocument(page, cleanup)
-    const other = await newScopedPage(browser, cleanup)
-    await openAdminContacts(expect, other, adminPath)
+    const other = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.secondary(),
+      adminPath,
+    )
     const otherDocument = await watchScopedDocument(other, cleanup)
     const { guest, guestDocument } = await openGuestContacts(
       expect,
@@ -1022,7 +1103,6 @@ export function registerContactsScenarios<
 
   test('two admins merge a contact move draft and a label edit on the open guest page', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
@@ -1041,10 +1121,21 @@ export function registerContactsScenarios<
       label: 'Destination inbox',
     })
     const label = 'Label edited elsewhere'
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const adminDocument = await watchScopedDocument(page, cleanup)
-    const other = await newScopedPage(browser, cleanup)
-    await openAdminContacts(expect, other, adminPath)
+    const other = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.secondary(),
+      adminPath,
+    )
     const otherDocument = await watchScopedDocument(other, cleanup)
     const { guest, guestDocument } = await openGuestContacts(
       expect,
@@ -1124,7 +1215,6 @@ export function registerContactsScenarios<
 
   test('viewer reads Contacts and cannot save an edit through the form', async ({
     browser,
-    page,
     contacts,
     cleanup,
   }) => {
@@ -1140,7 +1230,13 @@ export function registerContactsScenarios<
       value: 'viewer-service@example.com',
       label,
     })
-    await openAdminContacts(expect, page, adminPath)
+    const page = await openAdminContacts(
+      expect,
+      browser,
+      cleanup,
+      admins.primary(),
+      adminPath,
+    )
     const viewer = await newScopedPage(browser, cleanup)
     let restored = false
     cleanup.defer(async () => {
@@ -1201,25 +1297,34 @@ export function registerContactsScenarios<
       ).toHaveText(label)
     })
   })
+
+  return admins
 }
 
 async function newScopedPage(
   browser: Browser,
   cleanup: TestCleanup,
+  storageState?: AdminStorageState,
 ): Promise<Page> {
-  const context = await browser.newContext({ colorScheme: 'light' })
+  const context = await browser.newContext({
+    colorScheme: 'light',
+    ...(storageState ? { storageState } : {}),
+  })
   cleanup.defer(() => context.close())
   return context.newPage()
 }
 
 async function openAdminContacts(
   expect: Expect,
-  page: Page,
+  browser: Browser,
+  cleanup: TestCleanup,
+  storageState: AdminStorageState,
   path: string,
-): Promise<void> {
-  await grantAdminToSelf(expect, page)
-  await gotoPage(expect, page, path, PAGE_READY)
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Contacts')
+): Promise<Page> {
+  const admin = await newScopedPage(browser, cleanup, storageState)
+  await gotoPage(expect, admin, path, PAGE_READY)
+  await expect(admin.getByRole('heading', { level: 1 })).toHaveText('Contacts')
+  return admin
 }
 
 async function openGuestContacts(

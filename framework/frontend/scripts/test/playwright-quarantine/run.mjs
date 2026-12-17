@@ -40,6 +40,7 @@ function run(args, extraEnv = {}) {
     'HILOS_E2E_RESULT_FILE',
     'HILOS_E2E_DEFER_REPORT',
     'HILOS_E2E_PHASE',
+    'HILOS_E2E_MAIN_OBSERVED_FILE',
   ])
     delete env[key]
   const result = spawnSync(
@@ -179,6 +180,37 @@ try {
   )
   assert.ok(diagnostic.events.every((event) => event.phase === 'diagnostic'))
   assert.deepEqual(diagnostic.observations, [])
+
+  // A test declared outside its spec is selected only by the two list lines.
+  const shared = run(['--grep=shared-main-ok|shared-flaky-ok|quarantine-pass'])
+  assert.equal(shared.rc, 0)
+  assert.deepEqual(
+    shared.events
+      .filter((event) => event.name === 'shared-main-ok')
+      .map((event) => event.phase),
+    ['main', 'main'],
+  )
+  assert.deepEqual(
+    shared.events
+      .filter((event) => event.name === 'shared-flaky-ok')
+      .map((event) => event.phase),
+    ['quarantine', 'quarantine'],
+  )
+  const sharedObservations = shared.observations.filter(
+    (observation) => observation.titlePath.at(-1) === 'shared-flaky-ok',
+  )
+  assert.equal(sharedObservations.length, 2)
+  assert.ok(
+    sharedObservations.every(
+      (observation) =>
+        observation.file === 'shared-only.spec.ts' &&
+        observation.status === 'passed',
+    ),
+  )
+  assert.ok(!shared.output.includes('playwright-run: main executed'))
+  const sharedMain = run(['--grep=shared-main-ok|quarantine-pass'])
+  assert.equal(sharedMain.rc, 0)
+  assert.ok(!sharedMain.output.includes('playwright-run: main executed'))
 
   const plain = run(['--grep=normal-pass'])
   assert.equal(plain.rc, 0)

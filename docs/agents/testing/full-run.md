@@ -169,7 +169,10 @@ e2e package `test` scripts use
 Playwright selection, partitions static `@quarantine:F-NNN` tags from main,
 and runs main before one quarantine attempt per selected project, even after a
 main failure. Main keeps its native rc, configured retries and `hilos-unstable`
-evidence; quarantine never emits `hilos-unstable`. An empty main set succeeds
+evidence; quarantine never emits `hilos-unstable`. A green main run from the
+split plan is checked against it: when main collected other tests than planned,
+the entry prints `playwright-run: main executed <M> of <N> planned tests;
+missing: …` to stderr and exits 1. An empty main set succeeds
 without starting a browser or a cluster controller. An empty original selection
 still fails. Editor `test:ui` and raw Playwright remain diagnostic tools.
 The complete composer cycle finishes both sets before its existing teardown.
@@ -180,7 +183,14 @@ Quarantine does not repair the test or close its F record.
 
 Each selected tagged identity emits exactly one `hilos-quarantine: <JSON>` line,
 with `flake`, `status`, `file`, `line`, `project`, `titlePath` and `reason`.
-The file is relative to the config root; the positive line is a reading address.
+The file is the spec that loads the test, relative to the config root and never
+reaching above it, even when a shared registrar outside the test directory
+declares the test. The positive line is a reading address: the line of the
+`test()` call, in the registrar for such a test.
+The plan row of such a test also carries `source`, the registrar's path from the
+same root, and its line belongs to that file; the entry hands the test to
+Playwright's `--test-list` as two lines, the spec's to load the file and the
+source's to select the test.
 History identifies an observation by F record, project, file and title path,
 without the line. A real browser pass counts as `passed` only after its host
 checks succeed. Browser `failed` / `timedOut` count as failed; `skipped`,

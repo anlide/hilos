@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 
 import {
+  diffPlannedTests,
   normalizeResults,
   partitionTests,
   plannedTest,
@@ -8,6 +9,7 @@ import {
   quarantineIdentity,
   quarantineLine,
   readPlan,
+  testListLines,
   testSelector,
 } from './quarantine.mjs'
 
@@ -49,6 +51,87 @@ it('reads static or inherited tags and normalizes repeated flake numbers', () =>
     flake: 'F-023',
     selector: '[desktop] › a.spec.ts:8 › inherited › test',
   })
+})
+
+it('names the spec that loads a test and the source of one declared outside it', () => {
+  const fileSuite = {
+    type: 'file',
+    title: 'contacts.spec.ts',
+    location: { file: '/root/tests/contacts.spec.ts', line: 0 },
+    parent: null,
+    project: () => ({ name: 'desktop' }),
+  }
+  const describe = {
+    type: 'describe',
+    title: 'contacts',
+    parent: fileSuite,
+    project: fileSuite.project,
+  }
+  expect(
+    plannedTest(
+      {
+        title: 'saves a block',
+        parent: describe,
+        tags: [],
+        location: { file: '/root/shared/scenarios.ts', line: 31 },
+      },
+      '/root/tests',
+    ),
+  ).toEqual({
+    project: 'desktop',
+    file: 'contacts.spec.ts',
+    source: '../shared/scenarios.ts',
+    line: 31,
+    titlePath: ['contacts', 'saves a block'],
+    flake: null,
+    selector: '[desktop] › contacts.spec.ts:31 › contacts › saves a block',
+  })
+  const local = plannedTest(
+    {
+      title: 'opens the page',
+      parent: describe,
+      tags: [],
+      location: { file: '/root/tests/contacts.spec.ts', line: 7 },
+    },
+    '/root/tests',
+  )
+  expect(local.file).toBe('contacts.spec.ts')
+  expect(local).not.toHaveProperty('source')
+})
+
+it('lists a test declared outside its spec twice: the spec loads, the source selects', () => {
+  const planned = { ...row, selector: testSelector(row) }
+  expect(testListLines(planned)).toEqual([planned.selector])
+  const shared = { ...row, source: '../shared/scenarios.ts', line: 31 }
+  expect(testListLines({ ...shared, selector: testSelector(shared) })).toEqual([
+    '[desktop] › tests/space name.spec.ts:31 › suite [.*] Юникод › admin (a+b)?',
+    '[desktop] › ../shared/scenarios.ts:31 › suite [.*] Юникод › admin (a+b)?',
+  ])
+  expect(() =>
+    testListLines({ ...planned, source: '../shared/a › b.ts' }),
+  ).toThrow('Test identity cannot be represented by a Playwright test list')
+})
+
+it('finds what a run missed or added, counting a repeated identity each time', () => {
+  const other = { ...row, titlePath: ['other'] }
+  const moved = { ...row, line: 99, flake: null }
+  expect(diffPlannedTests([row, other], [moved])).toEqual({
+    missing: [other],
+    unexpected: [],
+  })
+  expect(diffPlannedTests([row], [row, row])).toEqual({
+    missing: [],
+    unexpected: [row],
+  })
+  expect(
+    diffPlannedTests([row], [{ ...row, file: 'tests/other.spec.ts' }]),
+  ).toEqual({
+    missing: [row],
+    unexpected: [{ ...row, file: 'tests/other.spec.ts' }],
+  })
+  expect(
+    diffPlannedTests([row], [{ ...row, project: 'mobile' }]).missing,
+  ).toEqual([row])
 })
 
 it.each([
@@ -138,4 +221,26 @@ it('validates the sidecar version and canonical selectors before using a plan', 
   expect(() =>
     readPlan({ ...plan, tests: [{ ...row, selector: 'broad' }] }),
   ).toThrow()
+})
+
+it('reads an optional source and refuses one that is empty, unlistable or the file itself', () => {
+  const planned = { ...row, selector: testSelector(row) }
+  const shared = { ...planned, source: '../shared/scenarios.ts' }
+  expect(readPlan({ version: 1, tests: [planned, shared] })).toEqual([
+    planned,
+    shared,
+  ])
+  for (const source of [
+    '',
+    '../shared/a › b.ts',
+    '../shared/a\nb.ts',
+    '../shared/a\rb.ts',
+    ' ../shared/scenarios.ts',
+    row.file,
+    null,
+  ]) {
+    expect(() =>
+      readPlan({ version: 1, tests: [{ ...planned, source }] }),
+    ).toThrow('Invalid quarantine plan test')
+  }
 })

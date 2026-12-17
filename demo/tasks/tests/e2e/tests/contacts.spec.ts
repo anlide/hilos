@@ -5,7 +5,6 @@ import {
   cleanupFixtures,
   countSentFrames,
   gotoPage,
-  grantAdminToSelf,
   holdSocketAction,
   trackedActionReplies,
   watchDeliveryFrames,
@@ -32,20 +31,25 @@ const test = base.extend<{
 test.describe.configure({ mode: 'default' })
 test.use({ colorScheme: 'light' })
 
-registerContactsScenarios(test, expect)
+const admins = registerContactsScenarios(test, expect)
 
 test('a pending block move leaves focus alone when the admin leaves its arrow', async ({
-  page,
+  browser,
   contacts,
   cleanup,
 }) => {
   const sales = await contacts.block({ title: 'Sales order', position: 1 })
   const support = await contacts.block({ title: 'Support order', position: 2 })
+  const pageContext = await browser.newContext({
+    colorScheme: 'light',
+    storageState: admins.primary(),
+  })
+  cleanup.defer(() => pageContext.close())
+  const page = await pageContext.newPage()
   const gate = await holdSocketAction(page)
   const delivery = watchDeliveryFrames(page)
   cleanup.defer(delivery.stop)
   const moveCount = countSentFrames(page, HILOS_CONTACTS_BLOCK_MOVE_ACTION)
-  await grantAdminToSelf(expect, page)
   await gotoPage(
     expect,
     page,
@@ -97,24 +101,30 @@ test('a pending block move leaves focus alone when the admin leaves its arrow', 
 
 test('another admin moving the focused block transfers focus without sending a move from this page', async ({
   browser,
-  page,
   contacts,
   cleanup,
 }) => {
   const support = await contacts.block({ title: 'Support order', position: 1 })
   const sales = await contacts.block({ title: 'Sales order', position: 2 })
   const adminPath = resolveHilosPath(HilosPages.CONTACTS)
+  const pageContext = await browser.newContext({
+    colorScheme: 'light',
+    storageState: admins.primary(),
+  })
+  cleanup.defer(() => pageContext.close())
+  const page = await pageContext.newPage()
   const moveCount = countSentFrames(page, HILOS_CONTACTS_BLOCK_MOVE_ACTION)
-  await grantAdminToSelf(expect, page)
   await gotoPage(expect, page, adminPath, PAGE_READY)
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Contacts')
 
-  const otherContext = await browser.newContext({ colorScheme: 'light' })
+  const otherContext = await browser.newContext({
+    colorScheme: 'light',
+    storageState: admins.secondary(),
+  })
   cleanup.defer(() => otherContext.close())
   const other = await otherContext.newPage()
   const delivery = watchDeliveryFrames(other)
   cleanup.defer(delivery.stop)
-  await grantAdminToSelf(expect, other)
   await gotoPage(expect, other, adminPath, PAGE_READY)
 
   const titles = page.getByRole('heading', {

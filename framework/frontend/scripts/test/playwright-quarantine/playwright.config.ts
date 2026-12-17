@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 // spec-owner: stand — synthetic CLI fixtures without an application or browser.
 export default defineConfig({
   testDir: '.',
-  testMatch: 'cases.spec.ts',
+  testMatch: ['cases.spec.ts', 'shared-only.spec.ts'],
   outputDir: resolve('test-results'),
   workers: 1,
   retries: 1,

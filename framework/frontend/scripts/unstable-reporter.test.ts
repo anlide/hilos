@@ -2,7 +2,7 @@
 // how a name is spelled, and — the whole point of the gate — that a clean run
 // prints nothing at all. No browser and no run are involved, which is exactly why
 // the rule takes the reported tests as an argument.
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -142,6 +142,47 @@ it('writes a quarantine reason without the color codes Playwright adds', () => {
     })
     const [written] = JSON.parse(readFileSync(file, 'utf8')).tests
     expect(written.reason).toBe('Test timeout of 90000ms exceeded.')
+  } finally {
+    vi.unstubAllEnvs()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it('records the tests main collected for the runner, silently and only in main', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hilos-observed-unit-'))
+  const file = join(directory, 'main-observed.json')
+  vi.stubEnv('HILOS_E2E_MAIN_OBSERVED_FILE', file)
+  const collected = {
+    ...EXPECTED,
+    title: 'collected',
+    tags: [],
+    parent: {
+      type: 'file',
+      title: 'chat.spec.ts',
+      location: { file: ROOT_DIR + '/tests/chat.spec.ts', line: 0 },
+      parent: null,
+      project: () => ({ name: 'desktop' }),
+    },
+  }
+  try {
+    vi.stubEnv('HILOS_E2E_PHASE', 'diagnostic')
+    expect(reportedBy([collected])).toEqual([])
+    expect(existsSync(file)).toBe(false)
+    vi.stubEnv('HILOS_E2E_PHASE', 'main')
+    expect(reportedBy([collected])).toEqual([])
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+      version: 1,
+      tests: [
+        {
+          project: 'desktop',
+          file: 'tests/chat.spec.ts',
+          line: 12,
+          titlePath: ['collected'],
+          flake: null,
+          selector: '[desktop] › tests/chat.spec.ts:12 › collected',
+        },
+      ],
+    })
   } finally {
     vi.unstubAllEnvs()
     rmSync(directory, { recursive: true, force: true })

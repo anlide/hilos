@@ -8,10 +8,12 @@ import process from 'node:process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
+  diffPlannedTests,
   normalizeResults,
   partitionTests,
   quarantineLine,
   readPlan,
+  testListLines,
 } from './quarantine.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -238,19 +240,70 @@ export async function runPlaywright(argv, options = {}) {
     )
     const withList = async (selected, name) => {
       const file = join(temporary, `${name}.txt`)
-      await writeFile(
-        file,
-        selected.map((test) => test.selector).join('\n') + '\n',
-      )
+      await writeFile(file, selected.flatMap(testListLines).join('\n') + '\n')
       return [...runArgs, '--no-deps', `--test-list=${file}`]
+    }
+    // What main collected: the unstable reporter's record, or a native --list
+    // of the same arguments when a custom reporter or config writes none.
+    const mainCollection = async (mainArgs, observedFile) => {
+      try {
+        return readPlan(await jsonFile(observedFile))
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
+      const verifyFile = join(temporary, 'main-verify.json')
+      const listed = await execute(
+        [
+          ...withoutOptions(mainArgs, ['--reporter']),
+          '--list',
+          `--reporter=${PLAN_REPORTER}`,
+        ],
+        { HILOS_E2E_PLAN_FILE: verifyFile },
+        'pipe',
+      )
+      if (listed.code !== 0)
+        throw new Error(`main --list exited ${listed.code}`)
+      return readPlan(await jsonFile(verifyFile))
     }
     let mainRc = 0
     if (phase !== 'quarantine' && sets.main.length) {
+      const mainArgs = await withList(sets.main, 'main')
+      const observedFile = join(temporary, 'main-observed.json')
       mainRc = (
-        await execute(await withList(sets.main, 'main'), {
+        await execute(mainArgs, {
           HILOS_E2E_PHASE: 'main',
+          HILOS_E2E_MAIN_OBSERVED_FILE: observedFile,
         })
       ).code
+      // A green main is checked against its plan: a test the list did not
+      // select would otherwise pass unnoticed. A red main keeps its own rc.
+      if (mainRc === 0 && !signal?.aborted) {
+        try {
+          const { missing, unexpected } = diffPlannedTests(
+            sets.main,
+            await mainCollection(mainArgs, observedFile),
+          )
+          if (missing.length || unexpected.length) {
+            const names = (tests) =>
+              tests.map((test) => test.selector).join(', ') || 'none'
+            stderr(
+              `playwright-run: main executed ${sets.main.length - missing.length}` +
+                ` of ${sets.main.length} planned tests; missing: ${names(missing)}` +
+                (unexpected.length
+                  ? `; unexpected: ${names(unexpected)}`
+                  : '') +
+                '\n',
+            )
+            mainRc = 1
+          }
+        } catch (error) {
+          if (error.signal) throw error
+          stderr(
+            `playwright-run: main completeness check failed: ${error.message}\n`,
+          )
+          mainRc = 1
+        }
+      }
     }
     if (signal?.aborted) return cancellationCode(signal)
     if (phase === 'main') return mainRc

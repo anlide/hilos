@@ -27,15 +27,26 @@ export function quarantineFlake(tags) {
   return [...flakes][0] ?? null
 }
 
-/** Convert one public Playwright TestCase into the version-1 plan row. */
+/**
+ * Convert one public Playwright TestCase into the version-1 plan row. The file is
+ * the spec that loads the test, not a shared registrar outside the test
+ * directory that declares it. Only such a test carries a source: the file where
+ * its test() call stands, which its line belongs to.
+ */
 export function plannedTest(test, rootDir) {
   const titlePath = [test.title]
+  let fileSuite = null
   for (let suite = test.parent; suite; suite = suite.parent) {
     if (suite.type === 'describe' && suite.title) titlePath.unshift(suite.title)
+    if (suite.type === 'file') fileSuite ??= suite
   }
+  const fromRoot = (path) => relative(rootDir, path).replaceAll('\\', '/')
+  const file = fromRoot(fileSuite?.location?.file ?? test.location.file)
+  const source = fromRoot(test.location.file)
   const row = {
     project: test.parent.project()?.name ?? '',
-    file: relative(rootDir, test.location.file).replaceAll('\\', '/'),
+    file,
+    ...(source === file ? {} : { source }),
     line: test.location.line,
     titlePath,
     flake: quarantineFlake(test.tags),
@@ -43,11 +54,16 @@ export function plannedTest(test, rootDir) {
   return { ...row, selector: testSelector(row) }
 }
 
+/** A token the native list line would split at a separator or trim. */
+function breaksTestList(token) {
+  return /[\r\n›]/u.test(token) || token.trim() !== token
+}
+
 /** Fully qualified native --test-list entry; no regular expressions involved. */
 export function testSelector(test) {
   const tokens = [test.project, test.file, ...test.titlePath]
   if (
-    tokens.some((token) => /[\r\n›]/u.test(token) || token.trim() !== token) ||
+    tokens.some(breaksTestList) ||
     !test.titlePath.length ||
     test.titlePath.some((title) => !title)
   ) {
@@ -56,6 +72,18 @@ export function testSelector(test) {
     )
   }
   return `[${test.project}] › ${test.file}:${test.line} › ${test.titlePath.join(' › ')}`
+}
+
+/**
+ * The native --test-list lines that select one plan row. Playwright loads a spec
+ * whose path a line names and selects a test whose test() call stands in the
+ * file a line names, so a test with a source takes two lines: the selector loads
+ * the spec, and the same identity with the source in place of the file selects
+ * the test.
+ */
+export function testListLines(test) {
+  if (!Object.hasOwn(test, 'source')) return [test.selector]
+  return [test.selector, testSelector({ ...test, file: test.source })]
 }
 
 /** Split the selected collection, retaining its native report order. */
@@ -69,6 +97,32 @@ export function partitionTests(tests) {
 /** Line numbers locate a declaration; they never identify an observation. */
 export function quarantineIdentity(test) {
   return JSON.stringify([test.flake, test.project, test.file, test.titlePath])
+}
+
+/**
+ * Compare the tests a run collected with its plan rows, counting a repeated
+ * identity as often as it occurs. Line and flake take no part in the match.
+ *
+ * @param {Array<object>} planned Plan rows the run was asked to execute.
+ * @param {Array<object>} observed Plan rows of the tests the run collected.
+ * @returns {{ missing: Array<object>, unexpected: Array<object> }}
+ */
+export function diffPlannedTests(planned, observed) {
+  const identity = (test) =>
+    JSON.stringify([test.project, test.file, test.titlePath])
+  const remaining = new Map()
+  for (const test of observed) {
+    const rows = remaining.get(identity(test)) ?? []
+    rows.push(test)
+    remaining.set(identity(test), rows)
+  }
+  const missing = []
+  for (const test of planned) {
+    const rows = remaining.get(identity(test))
+    if (rows?.length) rows.shift()
+    else missing.push(test)
+  }
+  return { missing, unexpected: [...remaining.values()].flat() }
 }
 
 /**
@@ -135,6 +189,11 @@ export function readPlan(value) {
       typeof test.project !== 'string' ||
       typeof test.file !== 'string' ||
       !test.file ||
+      (Object.hasOwn(test, 'source') &&
+        (typeof test.source !== 'string' ||
+          !test.source ||
+          breaksTestList(test.source) ||
+          test.source === test.file)) ||
       !Number.isInteger(test.line) ||
       test.line < 1 ||
       !Array.isArray(test.titlePath) ||

@@ -83,6 +83,21 @@ export default class UnstableReporter {
     this.#rootDir = config.rootDir
     this.#suite = suite
     if (process.env.HILOS_E2E_PHASE === 'quarantine') this.#writeResults()
+    // The runner checks main's collection against its plan; nothing is printed.
+    if (
+      process.env.HILOS_E2E_PHASE === 'main' &&
+      process.env.HILOS_E2E_MAIN_OBSERVED_FILE
+    ) {
+      writeFileSync(
+        process.env.HILOS_E2E_MAIN_OBSERVED_FILE,
+        JSON.stringify({
+          version: 1,
+          tests: suite
+            .allTests()
+            .map((test) => plannedTest(test, config.rootDir)),
+        }),
+      )
+    }
   }
 
   /** Persist real attempts as they arrive, including a partially finished run. */
