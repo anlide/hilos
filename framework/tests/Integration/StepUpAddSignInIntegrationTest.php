@@ -21,7 +21,6 @@ use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
@@ -33,7 +32,6 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Hilos;
@@ -43,7 +41,6 @@ use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Random\RandomException;
 
 /**
@@ -256,13 +253,7 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
      */
     private function assertLinkStartRequest(WireContractCase $case, HilosPageFactory $factory, WebSocketActionSignalDTO $expected): void
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ACCEPT_KEY;
-        $client->acceptedActions = [$expected->action];
-        $client->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertSame(SignalTypeConstants::ACTION, $signal?->signalType->getType());
+        $signal = WireContractServer::receiveActionSignal($case->json(), self::ACCEPT_KEY, [$expected->action]);
         self::assertSame($expected->action, $signal->signalName->getName());
         $request = $signal->data;
         self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
@@ -270,7 +261,6 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         self::assertSame($expected->action, $request->action);
         self::assertSame($expected->requestId, $request->requestId);
         self::assertSame($expected->data, $request->data);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
         $dto = $factory->createActionPayloadDTO($request->action, $request->data);
         self::assertInstanceOf(LinkOAuthStartActionDTO::class, $dto);
@@ -294,10 +284,8 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
             ),
         ));
         self::assertCount(1, $replies);
-        self::assertInstanceOf(WebSocketSignalData::class, $replies[0]->data);
-        self::assertSame(self::ACCEPT_KEY, $replies[0]->data->targetAcceptKey);
 
-        return WireContractServer::frame($replies[0]);
+        return WireContractServer::addressed($replies[0], self::ACCEPT_KEY);
     }
 
     /**

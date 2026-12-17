@@ -78,7 +78,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use ReflectionProperty;
@@ -532,9 +531,7 @@ final class StatusSubscriberAdminIntegrationTest extends FrameworkIntegrationTes
                 $frames = $this->drain();
                 self::assertCount(1, $frames);
                 self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
-                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
-                $case->assertSent(WireContractServer::frame($frames[0]));
+                $case->assertSent(WireContractServer::addressed($frames[0], 'ak-status'));
             },
         ]);
     }
@@ -715,15 +712,7 @@ final class StatusSubscriberAdminIntegrationTest extends FrameworkIntegrationTes
     {
         $this->drain();
         $action = HilosSignalConstants::HILOS_STATUS_SUBSCRIBER_REMOVE;
-        $socket = WebSocketClientTestProbe::createSocketless();
-        $socket->acceptKey = 'ak-status';
-        $socket->acceptedActions = [$action];
-        $socket->acceptJson($case->json());
-        $frames = $this->drain();
-        self::assertCount(1, $frames);
-        self::assertSame(SignalTypeConstants::ACTION, $frames[0]->signalType->getType());
-        $request = $frames[0]->data;
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+        $request = WireContractServer::receiveAction($case->json(), 'ak-status', [$action]);
         self::assertSame(new WebSocketActionSignalDTO('ak-status', $action, ['subscriberId' => 1], $requestId)->toArray(), $request->toArray());
 
         return $this->acknowledgeRemoval($this->dispatchRemoval($request));

@@ -62,7 +62,6 @@ use Hilos\Tables\Legal\HilosLegalRevisionsTable;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionClass;
 use ReflectionMethod;
@@ -652,23 +651,13 @@ final class LegalAdminPagesTest extends LegalAdminTestCase
 
         WireContract::read('action/legal_setting_set.json')->prove([
             'request' => function (WireContractCase $case) use ($action, $factory): void {
-                $client = WebSocketClientTestProbe::createSocketless();
-                $client->acceptKey = self::SETTINGS_ACCEPT_KEY;
-                $client->acceptedActions = [$action];
-                $client->acceptJson($case->json());
-
-                $signal = Hilos::$sr->getNextQueuedSignal();
-                self::assertNotNull($signal);
-                self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-                self::assertSame(self::SETTINGS_ACCEPT_KEY, $signal->data->acceptKey);
-                self::assertSame($action, $signal->data->action);
-                self::assertSame(self::SETTINGS_REQUEST_ID, $signal->data->requestId);
-                $dto = $factory->createActionPayloadDTO($signal->data->action, $signal->data->data);
+                $request = WireContractServer::receiveAction($case->json(), self::SETTINGS_ACCEPT_KEY, [$action]);
+                self::assertSame($action, $request->action);
+                self::assertSame(self::SETTINGS_REQUEST_ID, $request->requestId);
+                $dto = $factory->createActionPayloadDTO($request->action, $request->data);
                 self::assertInstanceOf(HilosLegalSettingSetActionDTO::class, $dto);
                 self::assertSame('legal.consent_form', $dto->key);
                 self::assertSame('line', $dto->value);
-                self::assertNull(Hilos::$sr->getNextQueuedSignal());
             },
             'saved' => function (WireContractCase $case) use ($action, $router): void {
                 $this->dispatchLegalSettingWrite($router, 'legal.consent_form');
@@ -719,11 +708,9 @@ final class LegalAdminPagesTest extends LegalAdminTestCase
     {
         $signal = Hilos::$sr->getNextQueuedSignal();
         self::assertNotNull($signal);
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame(self::SETTINGS_ACCEPT_KEY, $signal->data->targetAcceptKey);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return WireContractServer::frame($signal);
+        return WireContractServer::addressed($signal, self::SETTINGS_ACCEPT_KEY);
     }
 
     /**

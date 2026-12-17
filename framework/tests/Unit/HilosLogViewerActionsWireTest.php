@@ -198,21 +198,14 @@ final class HilosLogViewerActionsWireTest extends TestCase
      */
     private function receive(WireContractCase $case, string $action, array $expected, ?string $requestId): void
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::READER;
-        $client->acceptedActions = array_keys(LogsWireView::ACTIONS);
-        $client->acceptJson($case->json());
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame($action, $signal->data->action);
-        self::assertSame(self::READER, $signal->data->acceptKey);
-        self::assertSame($requestId, $signal->data->requestId);
-        $actual = $signal->data->data;
+        $request = WireContractServer::receiveAction($case->json(), self::READER, array_keys(LogsWireView::ACTIONS));
+        self::assertSame($action, $request->action);
+        self::assertSame($requestId, $request->requestId);
+        $actual = $request->data;
         ksort($expected);
         ksort($actual);
         self::assertSame($expected, $actual);
-        $this->router->dispatchAction($signal->data, 'websocket');
+        $this->router->dispatchAction($request, 'websocket');
     }
 
     /**

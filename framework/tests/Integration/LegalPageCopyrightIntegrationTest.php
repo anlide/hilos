@@ -44,7 +44,6 @@ use Hilos\Pages\AbstractHilosPrivacyPage;
 use Hilos\Pages\AbstractHilosProfileAgreementsHistoryPage;
 use Hilos\Pages\AbstractHilosTermsHistoryPage;
 use Hilos\Pages\AbstractHilosTermsPage;
-use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
@@ -53,7 +52,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /** Public legal page answers, their copyright and reads of individual revisions. */
@@ -170,15 +168,11 @@ final class LegalPageCopyrightIntegrationTest extends FrameworkRollbackIntegrati
             $factory = $this->pageFactory();
             $router = new PageSignalRouter($factory, new ActionRouteConfig(LegalCopyrightHilos::getPageActionRoutes()));
             $dispatch = static function (WireContractCase $case) use ($action, $factory, $router): void {
-                $client = WebSocketClientTestProbe::createSocketless();
-                $client->acceptKey = self::ACCEPT_KEY;
-                $client->acceptedActions = array_keys(LegalCopyrightHilos::getPageActionRoutes());
-                $client->acceptJson($case->json());
-
-                $signal = Hilos::$sr->getNextQueuedSignal();
-                self::assertSame(SignalTypeConstants::ACTION, $signal?->signalType->getType());
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-                self::assertSame(self::ACCEPT_KEY, $signal->data->acceptKey);
+                $signal = WireContractServer::receiveActionSignal(
+                    $case->json(),
+                    self::ACCEPT_KEY,
+                    array_keys(LegalCopyrightHilos::getPageActionRoutes()),
+                );
                 self::assertSame($action, $signal->data->action);
                 self::assertSame($case->frame[SignalPayloadConstants::FIELD_REQUEST_ID], $signal->data->requestId);
                 $dto = $factory->createActionPayloadDTO($signal->data->action, $signal->data->data);

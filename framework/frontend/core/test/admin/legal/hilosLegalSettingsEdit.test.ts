@@ -8,23 +8,16 @@ import {
   ActionError,
   type ActionHandle,
 } from '../../../src/connection/actionLifecycle.js'
-import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
 import { type HilosLegalContext } from '../../../src/legal/legalAgreements.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
-import { Socket } from '../../status/fixtures.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
+import { openWireSocket } from '../../wireContract/wireSocket.js'
 import { withLegalPageAnswer } from './legalPageWire.js'
 
 function startLegalSettingWrite(key: string) {
-  const socket = new Socket()
-  const { connection, actions } = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
-  connection.connect()
-  socket.emit('open')
+  const { connection, socket, actions } = openWireSocket()
   const handle = createHilosLegalSettingsActions({ actions }).sendSettingSet(
     key,
     'line',

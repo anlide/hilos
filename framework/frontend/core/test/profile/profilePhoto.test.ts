@@ -5,7 +5,6 @@ import {
   type ActionLifecycle,
   type ActionResult,
 } from '../../src/connection/actionLifecycle.js'
-import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import {
   type ConnectionState,
   type HilosConnection,
@@ -46,12 +45,12 @@ import {
   UPLOAD_ACTION_INIT,
   UPLOAD_PHASE_UPLOADING,
 } from '../../src/uploads/uploadProtocol.js'
-import { Socket } from '../status/fixtures.js'
 import {
   sessionActionProof,
   type SessionActionSender,
 } from '../wireContract/sessionActionProof.js'
 import { readWireContract } from '../wireContract/wireContract.js'
+import { openWireSocket } from '../wireContract/wireSocket.js'
 
 const uploadMockState = vi.hoisted(() => ({ useReal: false }))
 
@@ -156,17 +155,11 @@ async function submitPhotoUpload(flow: HilosProfilePhotoFlow): Promise<void> {
 }
 
 function openPhotoWire() {
-  const socket = new Socket()
-  const { connection, actions } = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
+  const { connection, actions, scopes, socket } = openWireSocket()
   const flow = createHilosProfilePhotoFlow(
-    { connection, actions, scopes: new ScopeManager() },
+    { connection, actions, scopes },
     createSignal<string | null>(null),
   )
-  connection.connect()
-  socket.emit('open')
   flow.open()
 
   return { connection, flow, socket }

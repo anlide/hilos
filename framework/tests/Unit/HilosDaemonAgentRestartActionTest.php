@@ -112,12 +112,11 @@ final class HilosDaemonAgentRestartActionTest extends TestCase
         WireContract::read('action/hilos_daemon_agent_restart.json')->prove([
             'request' => function (WireContractCase $case): void {
                 self::assertSame(WireContractSide::Browser, $case->from);
-                $client = WebSocketClientTestProbe::createSocketless();
-                $client->acceptKey = 'accept-1';
-                $client->acceptedActions = array_keys($this->pages->factory->getPage(HilosPageConstants::HILOS_DAEMON_AGENTS)::ACTIONS);
-                $client->acceptJson($case->json());
-                $action = Hilos::$sr->getNextQueuedSignal()?->data;
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $action);
+                $action = WireContractServer::receiveAction(
+                    $case->json(),
+                    'accept-1',
+                    array_keys($this->pages->factory->getPage(HilosPageConstants::HILOS_DAEMON_AGENTS)::ACTIONS),
+                );
                 $this->pages->router->dispatchAction($action, 'websocket');
                 $this->takeRestart();
             },
@@ -260,9 +259,7 @@ final class HilosDaemonAgentRestartActionTest extends TestCase
             $bridge->acceptReply($reply);
             $signal = Hilos::$sr->getNextQueuedSignal();
             self::assertNotNull($signal);
-            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-            self::assertSame('accept-1', $signal->data->targetAcceptKey);
-            $case->assertSent(WireContractServer::frame($signal));
+            $case->assertSent(WireContractServer::addressed($signal, 'accept-1'));
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
         } finally {
             Hilos::$cluster = $cluster;

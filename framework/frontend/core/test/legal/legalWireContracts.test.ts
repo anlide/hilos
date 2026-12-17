@@ -1,7 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createAuthActions } from '../../src/auth/authActions.js'
-import { ActionError } from '../../src/connection/actionLifecycle.js'
-import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import {
   createHilosLegalAgreementsStore,
   PROFILE_LEGAL_AGREEMENT_TEXTS_SECTION,
@@ -37,29 +35,19 @@ import {
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
 import { pageCopyright } from '../../src/routing/pageCopyright.js'
-import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { bindPageScope } from '../../src/subscription/bindPageScope.js'
-import { Socket } from '../status/fixtures.js'
 import {
   readWireContract,
   type WireContract,
   type WireContractCase,
   type WireJsonObject,
 } from '../wireContract/wireContract.js'
+import {
+  expectSettledAsCase,
+  openWireSocket,
+} from '../wireContract/wireSocket.js'
 
-function openLegalWireSocket() {
-  const socket = new Socket()
-  const { connection, actions } = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
-  connection.connect()
-  socket.emit('open')
-
-  return { socket, connection, actions, scopes: new ScopeManager() }
-}
-
-type LegalWireSocket = ReturnType<typeof openLegalWireSocket>
+type LegalWireSocket = ReturnType<typeof openWireSocket>
 type LegalActionAnswer = 'success' | 'refused'
 type PendingLegalAction = {
   finished: Promise<unknown>
@@ -77,7 +65,7 @@ function proveLegalAction(
     kind: 'request' | LegalActionAnswer,
     contractCase: WireContractCase,
   ) {
-    const world = openLegalWireSocket()
+    const world = openWireSocket()
     const dispatch = vi.spyOn(world.actions, 'dispatch')
     let pending: PendingLegalAction | undefined
     try {
@@ -92,25 +80,11 @@ function proveLegalAction(
       const handle = dispatch.mock.results.at(-1)?.value
       expect(handle).toBeDefined()
       world.socket.emit('message', { data: contractCase.text })
-      const settled = Promise.race([handle.done, 'the action remained pending'])
-      const data = contractCase.frame.data as WireJsonObject
-      if (kind === 'success') {
-        await expect(settled).resolves.toStrictEqual({
-          message: data.message,
-          reply: data.reply,
-        })
-      } else {
-        await expect(settled).rejects.toBeInstanceOf(ActionError)
-        await expect(settled).rejects.toMatchObject({
-          action: data.action,
-          outcome: contractCase.frame.outcome,
-          message: data.reason,
-          errorType: data.errorType,
-          errorDetail: data.errorDetail,
-          errorCode: data.errorCode,
-        })
-      }
-      await pending.expectResult(kind, data)
+      await expectSettledAsCase(handle.done, contractCase, kind)
+      await pending.expectResult(
+        kind,
+        contractCase.frame.data as WireJsonObject,
+      )
     } finally {
       world.connection.close()
       await pending?.finished.catch(() => undefined)
@@ -212,7 +186,7 @@ function proveRevisionRead(
     revisionId: string,
     answer?: 'success' | 'refused',
   ) {
-    const world = openLegalWireSocket()
+    const world = openWireSocket()
     const dispatch = vi.spyOn(world.actions, 'dispatch')
     const reader = createHilosLegalRevisionReader(world, { textAction })
     const finished =
@@ -229,24 +203,8 @@ function proveRevisionRead(
       const handle = dispatch.mock.results[0]?.value
       expect(handle).toBeDefined()
       world.socket.emit('message', { data: contractCase.text })
-      const settled = Promise.race([handle.done, 'the read remained pending'])
+      await expectSettledAsCase(handle.done, contractCase, answer)
       const data = contractCase.frame.data as WireJsonObject
-      if (answer === 'success') {
-        await expect(settled).resolves.toStrictEqual({
-          message: data.message,
-          reply: data.reply,
-        })
-      } else {
-        await expect(settled).rejects.toBeInstanceOf(ActionError)
-        await expect(settled).rejects.toMatchObject({
-          action: data.action,
-          outcome: contractCase.frame.outcome,
-          message: data.reason,
-          errorType: data.errorType,
-          errorDetail: data.errorDetail,
-          errorCode: data.errorCode,
-        })
-      }
       await finished
       expect(reader.dialog.get()).toStrictEqual({
         kind,
@@ -276,7 +234,7 @@ function provePublicLegalSubscription(
   document: HilosLegalDocumentKey,
   page: string,
 ) {
-  const world = openLegalWireSocket()
+  const world = openWireSocket()
   const pages = bindPageScope(world.connection, world.scopes)
   const terms = document === 'terms'
   const history =
@@ -335,7 +293,7 @@ function proveAgreementSubscription(
     | typeof HilosPages.PROFILE_AGREEMENTS
     | typeof HilosPages.PROFILE_AGREEMENTS_HISTORY,
 ) {
-  const world = openLegalWireSocket()
+  const world = openWireSocket()
   const pages = bindPageScope(world.connection, world.scopes)
   const agreements = createHilosLegalAgreementsStore(world)
   const history = hilosLegalRevisionHistory(world)
@@ -559,7 +517,7 @@ describe('legal subscription wire contracts', () => {
   it('consumes the state sent after acceptance through the registered schema', async () => {
     await readWireContract('frame/hilos_legal_agreements_state.json').prove({
       accepted: (contractCase) => {
-        const world = openLegalWireSocket()
+        const world = openWireSocket()
         const store = createHilosLegalAgreementsStore(world)
         const stop = store.start()
         const projectSignal = vi.fn()

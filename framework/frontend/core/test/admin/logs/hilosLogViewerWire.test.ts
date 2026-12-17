@@ -9,10 +9,10 @@ import {
   readWireContract,
   type WireContractCase,
 } from '../../wireContract/wireContract.js'
-import { openLogsPage } from './openLogsPage.js'
+import { openWirePage } from '../../wireContract/wireSocket.js'
 
 function openViewer(follow: boolean) {
-  const page = openLogsPage(HilosPages.LOGS_VIEW)
+  const page = openWirePage(HilosPages.LOGS_VIEW)
   const route = createAppPageRouter({}).match(
     '/hilos/logs/view/node-1/live/worker-0.log',
   )

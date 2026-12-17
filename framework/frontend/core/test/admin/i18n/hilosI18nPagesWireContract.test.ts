@@ -25,23 +25,17 @@ import {
   LOCALE_TEMPLATES_DATA,
   type HilosI18nCountryContext,
 } from '../../../src/admin/i18n/index.js'
-import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
-import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { SIGNAL_TYPE_PAGE_SUBSCRIBE } from '../../../src/protocol/constants.js'
 import { createAppPageRouter } from '../../../src/routing/appPageRouter.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
-import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { computedSignal } from '../../../src/state/signal.js'
-import {
-  bindPageScope,
-  PAGE_SIGNAL_SCHEMAS,
-} from '../../../src/subscription/bindPageScope.js'
-import { Socket } from '../../status/fixtures.js'
+import { type Socket } from '../../status/fixtures.js'
 import {
   readWireContract,
   type WireContractCase,
   type WireJsonObject,
 } from '../../wireContract/wireContract.js'
+import { openWirePage } from '../../wireContract/wireSocket.js'
 
 function withPageAnswer(
   example: WireContractCase,
@@ -55,37 +49,29 @@ function withPageAnswer(
   languageTable?: string,
 ): void {
   const route = createAppPageRouter({}).match(path)
-  const socket = new Socket()
-  const connection = new HilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-    projectSchemas: PAGE_SIGNAL_SCHEMAS,
-  })
-  const scopes = new ScopeManager()
-  const pages = bindPageScope(connection, scopes)
   const answer = example.frame.data as WireJsonObject
   const payload = answer.payload as WireJsonObject
   const data = payload.data as WireJsonObject
+  assert(route.page !== null)
+  expect(route.page).toBe(answer.page)
+  const { connection, actions, scopes, pages, scope, socket, deliver, close } =
+    openWirePage(route.page, route.params, {
+      kind: 'page',
+      tableWindows: languageTable
+        ? {
+            [languageTable]: {
+              filter: { language: Number(route.params.languageId) },
+              limit: 100,
+              sort: null,
+              anchor: null,
+              anchorDirection: 'after',
+              pageIndex: null,
+            },
+          }
+        : {},
+    })
 
   try {
-    assert(route.page !== null)
-    expect(route.page).toBe(answer.page)
-    connection.connect()
-    socket.emit('open')
-    pages.releaseOnSession()
-    if (languageTable) {
-      connection.registerTableWindow(languageTable, {
-        descriptor: () => ({
-          filter: { language: Number(route.params.languageId) },
-          limit: 100,
-          sort: null,
-          anchor: null,
-          anchorDirection: 'after',
-          pageIndex: null,
-        }),
-      })
-    }
-    const scope = pages.subscribe(route.page, route.params)
     expect(JSON.parse(socket.send.mock.calls.at(-1)![0])).toMatchObject({
       type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
       page: route.page,
@@ -95,7 +81,7 @@ function withPageAnswer(
       }),
     })
     expect(pages.pageLoading.get()).toBe(true)
-    socket.emit('message', { data: example.text })
+    deliver(example.text)
 
     expect(pages.pageLoading.get()).toBe(false)
     expect(pages.pageError.get()).toBeNull()
@@ -109,15 +95,9 @@ function withPageAnswer(
       pageHeadOwner: { ...(data.pageHeadOwner as WireJsonObject), icon: null },
       pageTabs: data.pageTabs,
     })
-    check?.(
-      { connection, scopes, actions: new ActionLifecycle(connection) },
-      data,
-      payload,
-      socket,
-    )
+    check?.({ connection, scopes, actions }, data, payload, socket)
   } finally {
-    pages.unsubscribe()
-    connection.close()
+    close()
   }
 }
 

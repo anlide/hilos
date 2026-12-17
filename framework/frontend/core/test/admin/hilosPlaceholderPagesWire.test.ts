@@ -1,21 +1,16 @@
 import { describe, expect, it } from 'vitest'
 
-import { HilosConnection } from '../../src/connection/HilosConnection.js'
 import {
   dashboardSections,
   pageIdentity,
 } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
-import { ScopeManager } from '../../src/state/ScopeManager.js'
-import {
-  bindPageScope,
-  PAGE_SIGNAL_SCHEMAS,
-} from '../../src/subscription/bindPageScope.js'
-import { Socket } from '../status/fixtures.js'
+import { type ScopeManager } from '../../src/state/ScopeManager.js'
 import {
   readWireContract,
   type WireContractCase,
 } from '../wireContract/wireContract.js'
+import { openWirePage } from '../wireContract/wireSocket.js'
 
 const billingBreadcrumb = [
   { page: HilosPages.DASHBOARD, label: 'Hilos' },
@@ -50,31 +45,21 @@ function assertPageAnswer(
   params: Record<string, unknown>,
   assertPageData: (scopes: ScopeManager) => void,
 ): void {
-  const socket = new Socket()
-  const connection = new HilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-    projectSchemas: PAGE_SIGNAL_SCHEMAS,
+  const { pages, scopes, deliver, close } = openWirePage(page, params, {
+    kind: 'page',
   })
-  const scopes = new ScopeManager()
-  const pages = bindPageScope(connection, scopes)
 
   try {
-    connection.connect()
-    socket.emit('open')
-    pages.releaseOnSession()
-    pages.subscribe(page, params)
     expect(pages.pageLoading.get()).toBe(true)
 
-    socket.emit('message', { data: text })
+    deliver(text)
 
     expect(pages.pageLoading.get()).toBe(false)
     expect(pages.pageError.get()).toBeNull()
     expect(scopes.page()?.key).toBe(page)
     assertPageData(scopes)
   } finally {
-    pages.unsubscribe()
-    connection.close()
+    close()
   }
 }
 

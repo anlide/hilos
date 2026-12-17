@@ -5,14 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Page\AbstractPage;
-use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Pages\Users\AbstractHilosUserPage;
 use Hilos\Pages\Users\AbstractHilosUsersPage;
@@ -848,18 +845,7 @@ final class HilosUsersTableIntegrationTest extends HilosSessionIntegrationTestCa
             Hilos::$sr->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($acceptKey, $page, $params));
             new $pageClass($agent)->onSubscribe($acceptKey, new PageRouteParams($params));
 
-            $responses = [];
-            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-                if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                    $responses[] = $signal;
-                }
-            }
-            self::assertCount(1, $responses);
-            $response = $responses[0];
-            self::assertInstanceOf(WebSocketSignalData::class, $response->data);
-            self::assertSame($acceptKey, $response->data->targetAcceptKey);
-            self::assertInstanceOf(PageResponseSignalData::class, $response->data->data);
-            self::assertSame($page, $response->data->data->pageKey);
+            $response = WireContractServer::pageResponse($acceptKey, $page);
             self::assertSame([], $response->data->data->payload->refusedWindows);
             $case->assertSent(WireContractServer::frame($response));
         } finally {

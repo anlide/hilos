@@ -20,7 +20,6 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\DaemonSection\ClusterDaemonNodeSlot;
@@ -162,9 +161,7 @@ final class HilosDaemonSubscriptionWireTest extends TestCase
             $signal = Hilos::$sr->getNextQueuedSignal();
             self::assertNotNull($signal);
             self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $signal->signalName->getName());
-            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-            self::assertSame(self::READER, $signal->data->targetAcceptKey);
-            $text = WireContractServer::frame($signal);
+            $text = WireContractServer::addressed($signal, self::READER);
             WireContract::read($file)->prove([
                 'admin' => static function (WireContractCase $case) use ($text): void {
                     self::assertSame(WireContractSide::Server, $case->from);

@@ -1,13 +1,10 @@
 import { expect, vi } from 'vitest'
 
-import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
-import { ScopeManager } from '../../../src/state/ScopeManager.js'
-import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
 import type { TableViewportController } from '../../../src/table/TableViewportController.js'
-import { Socket } from '../../status/fixtures.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
+import { openWirePage } from '../../wireContract/wireSocket.js'
 
 export const nodeId = 'node-a'
 export const daemon = { page: HilosPages.DAEMON, label: 'Daemon' }
@@ -61,16 +58,6 @@ export function openDaemonPage(
   address = nodeId,
   reportedTable?: string,
 ) {
-  const socket = new Socket()
-  const { connection, actions } = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
-  const scopes = new ScopeManager()
-  const pages = bindPageScope(connection, scopes)
-  connection.connect()
-  socket.emit('open')
-  pages.releaseOnSession()
   const params = isNodePage(page) ? { nodeId: address } : {}
   const window = {
     filter: isNodePage(page) ? { node: address } : {},
@@ -79,32 +66,20 @@ export function openDaemonPage(
     anchor: null,
     anchorDirection: 'after' as const,
   }
-  if (reportedTable) {
-    connection.registerTableWindow(reportedTable, {
-      descriptor: () => ({ ...window, pageIndex: null }),
-    })
-  }
-  const scope = pages.subscribe(page, params)
-  expect(JSON.parse(String(socket.send.mock.lastCall?.[0]))).toMatchObject({
+  const opened = openWirePage(page, params, {
+    tableWindows: reportedTable
+      ? { [reportedTable]: { ...window, pageIndex: null } }
+      : {},
+  })
+  expect(
+    JSON.parse(String(opened.socket.send.mock.lastCall?.[0])),
+  ).toMatchObject({
     type: 'page_subscribe',
     page,
     ...(isNodePage(page) ? { params } : {}),
     ...(reportedTable ? { tableWindows: { [reportedTable]: window } } : {}),
   })
-  return {
-    connection,
-    actions,
-    scopes,
-    scope,
-    socket,
-    deliver(text: string) {
-      socket.emit('message', { data: text })
-    },
-    close() {
-      pages.unsubscribe()
-      connection.close()
-    },
-  }
+  return opened
 }
 
 type DaemonPage = ReturnType<typeof openDaemonPage>

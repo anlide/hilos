@@ -8,7 +8,6 @@ use Composer\Autoload\ClassLoader;
 use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Demo\OnlineTesting\Runtime\View\Context\OnlineTestingRtContext;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -23,14 +22,12 @@ use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Hilos;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use stdClass;
 
 /** Wire checks shared by the in-process session action carriers. */
@@ -72,6 +69,7 @@ trait SessionActionWireProof
      * @param ?string $requestId Expected correlation ID, or null for a notification
      * @param array<string, mixed> $expectedData Independent fields expected on the wire
      * @param ?array<string, mixed> $normalizedData Expected DTO fields if it normalizes the wire data
+     * @return WebSocketActionSignalDTO The request the socket reader queued, for the agent's page router
      */
     private function assertWireRequest(
         WireContractCase $case,
@@ -82,7 +80,7 @@ trait SessionActionWireProof
         ?string $requestId,
         array $expectedData,
         ?array $normalizedData = null,
-    ): void {
+    ): WebSocketActionSignalDTO {
         if ($requestId === null) {
             self::assertArrayNotHasKey(SignalPayloadConstants::FIELD_REQUEST_ID, $case->frame);
         } else {
@@ -90,31 +88,26 @@ trait SessionActionWireProof
             self::assertSame($requestId, $case->frame[SignalPayloadConstants::FIELD_REQUEST_ID]);
         }
 
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = $acceptKey;
-        $client->acceptedActions = [$action];
-
-        $client->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
-        self::assertSame($case->frame[SignalPayloadConstants::FIELD_TYPE], $signal?->signalType->getType());
+        $signal = WireContractServer::receiveActionSignal($case->json(), $acceptKey, [$action]);
+        self::assertSame($case->frame[SignalPayloadConstants::FIELD_TYPE], $signal->signalType->getType());
         self::assertSame($action, $signal->signalName->getName());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame($acceptKey, $signal->data->acceptKey);
-        self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $signal->data->action);
-        self::assertSame($requestId, $signal->data->requestId);
-        self::assertSame($case->frame[SignalPayloadConstants::FIELD_DATA], $signal->data->data);
+        $request = $signal->data;
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+        self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $request->action);
+        self::assertSame($requestId, $request->requestId);
+        self::assertSame($case->frame[SignalPayloadConstants::FIELD_DATA], $request->data);
 
         $destinations = Hilos::$sr->getDestinations($signal);
         self::assertCount(1, $destinations);
         self::assertInstanceOf(AgentDestination::class, $destinations[0]);
         self::assertSame($owner->getType(), $destinations[0]->agentType);
 
-        $payload = Hilos::$sr->createAgentActionPayloadDTO($action, $signal->data->data, $destinations[0]->agentType);
+        $payload = Hilos::$sr->createAgentActionPayloadDTO($action, $request->data, $destinations[0]->agentType);
         self::assertInstanceOf($payloadClass, $payload);
         self::assertSame($normalizedData ?? $expectedData, $payload->toArray());
-        self::assertSame($expectedData, $signal->data->data);
+        self::assertSame($expectedData, $request->data);
+
+        return $request;
     }
 
     /**
@@ -153,19 +146,7 @@ trait SessionActionWireProof
                 new ExecutionFrame(agentId: $agentId, acceptKey: $request->acceptKey),
                 static fn () => $router->dispatchAction($request, SignalSource::WEBSOCKET),
             );
-            $replies = array_values(array_filter(
-                $carry(),
-                static fn (SignalDTO $signal): bool => in_array(
-                    $signal->signalName->getName(),
-                    [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR],
-                    true,
-                ),
-            ));
-            self::assertCount(1, $replies);
-            self::assertInstanceOf(WebSocketSignalData::class, $replies[0]->data);
-            self::assertSame($request->acceptKey, $replies[0]->data->targetAcceptKey);
-
-            return WireContractServer::frame($replies[0]);
+            return WireContractServer::actionReply($carry(), $request->acceptKey);
         } finally {
             Hilos::$browser = $previousBrowser;
         }

@@ -1,19 +1,13 @@
 import { expect } from 'vitest'
 
-import { HilosConnection } from '../../src/connection/HilosConnection.js'
 import {
   PROFILE_SECOND_FACTOR_SECTION,
   secondFactorStateSchema,
 } from '../../src/profile/secondFactor.js'
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
-import { ScopeManager } from '../../src/state/ScopeManager.js'
-import {
-  bindPageScope,
-  PAGE_SIGNAL_SCHEMAS,
-} from '../../src/subscription/bindPageScope.js'
-import { Socket } from '../status/fixtures.js'
 import { type WireContractCase } from '../wireContract/wireContract.js'
+import { openWirePage } from '../wireContract/wireSocket.js'
 
 /**
  * Read the shared profile data and page identity through a fresh subscription.
@@ -31,21 +25,10 @@ export function profilePageWireProof(
   hasFactor: boolean,
 ): (contractCase: WireContractCase) => void {
   return ({ text }) => {
-    const socket = new Socket()
-    const connection = new HilosConnection({
-      url: 'ws://test/ws',
-      webSocketFactory: () => socket,
-      projectSchemas: PAGE_SIGNAL_SCHEMAS,
-    })
-    const scopes = new ScopeManager()
-    const pages = bindPageScope(connection, scopes)
+    const { scopes, deliver, close } = openWirePage(page, {}, { kind: 'page' })
 
     try {
-      connection.connect()
-      socket.emit('open')
-      pages.releaseOnSession()
-      pages.subscribe(page)
-      socket.emit('message', { data: text })
+      deliver(text)
 
       expect(scopes.page()?.key).toBe(page)
       expect(scopes.pageDataSignal('profilePhoto').get()).toBe(true)
@@ -96,8 +79,7 @@ export function profilePageWireProof(
         ],
       })
     } finally {
-      pages.unsubscribe()
-      connection.close()
+      close()
     }
   }
 }

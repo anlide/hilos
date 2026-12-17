@@ -507,9 +507,7 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
             }
         }
         self::assertCount(1, $frames);
-        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-        self::assertSame($acceptKey, $frames[0]->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($frames[0]));
+        $case->assertSent(WireContractServer::addressed($frames[0], $acceptKey));
     }
 
     /**

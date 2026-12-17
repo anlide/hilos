@@ -1,9 +1,6 @@
 import { expect } from 'vitest'
-import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
 import { type HilosLegalContext } from '../../../src/legal/legalAgreements.js'
-import { ScopeManager } from '../../../src/state/ScopeManager.js'
-import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
-import { Socket } from '../../status/fixtures.js'
+import { openWirePage } from '../../wireContract/wireSocket.js'
 
 export function withLegalPageAnswer(
   page: string,
@@ -11,28 +8,17 @@ export function withLegalPageAnswer(
   text: string,
   assertPage: (context: HilosLegalContext) => void,
 ): void {
-  const socket = new Socket()
-  const { connection, actions } = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
-  const scopes = new ScopeManager()
-  const pages = bindPageScope(connection, scopes)
+  const opened = openWirePage(page, params)
 
   try {
-    connection.connect()
-    socket.emit('open')
-    pages.releaseOnSession()
-    pages.subscribe(page, params)
-    expect(pages.pageLoading.get()).toBe(true)
+    expect(opened.pages.pageLoading.get()).toBe(true)
 
-    socket.emit('message', { data: text })
+    opened.deliver(text)
 
-    expect(pages.pageLoading.get()).toBe(false)
-    expect(scopes.page()?.key).toBe(page)
-    assertPage({ connection, actions, scopes })
+    expect(opened.pages.pageLoading.get()).toBe(false)
+    expect(opened.scopes.page()?.key).toBe(page)
+    assertPage(opened)
   } finally {
-    pages.unsubscribe()
-    connection.close()
+    opened.close()
   }
 }

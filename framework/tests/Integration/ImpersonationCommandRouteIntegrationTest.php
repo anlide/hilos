@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Auth\Session\DTO\ImpersonateStartActionDTO;
 use Demo\OnlineTesting\Agents\OnlineTestingAgent;
@@ -44,6 +45,7 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Auth\Session\ImpersonationTwoStepTest;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AdminCommandConstants;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -505,13 +507,13 @@ final class ImpersonationCommandRouteIntegrationTest extends FrameworkIntegratio
             $ack = Hilos::$sr->getNextQueuedSignal();
             self::assertNotNull($ack);
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
-            UsersActionWire::assertAnswer($case, $ack, self::ACCEPT_KEY);
+            $case->assertSent(WireContractServer::addressed($ack, self::ACCEPT_KEY));
         };
 
         try {
             WireContract::read('action/hilos_impersonate_start.json')->prove([
-                'request' => fn (WireContractCase $case) => $wire->receive(
-                    $case, self::ACCEPT_KEY, $action, ImpersonateStartActionDTO::class, $payload,
+                'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                    $case, $wire->factory(), self::ACCEPT_KEY, $action, ImpersonateStartActionDTO::class, $payload,
                 ),
                 'refused' => fn (WireContractCase $case) => $dispatch($case, 99),
                 'started' => function (WireContractCase $case) use ($dispatch): void {

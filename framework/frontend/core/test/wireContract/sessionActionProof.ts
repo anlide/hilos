@@ -115,3 +115,29 @@ export function sessionActionProof(
     }
   }
 }
+
+/**
+ * Prove a request, then that the action, left unanswered, fails with an
+ * {@link ActionError} once its socket closes.
+ *
+ * @param send The feature's normal dispatch, in a fresh session.
+ * @param projectSchemas Additional signal schemas needed to prepare the feature.
+ */
+export function unansweredRequestProof(
+  send: SessionActionSender,
+  projectSchemas?: ProjectSignalSchemas,
+): WireContractProof {
+  return async (wireCase) => {
+    let closed: Promise<void> | undefined
+    await sessionActionProof(
+      async (harness) => {
+        const handle = await send(harness)
+        closed = expect(handle.done).rejects.toBeInstanceOf(ActionError)
+        return handle
+      },
+      undefined,
+      projectSchemas,
+    )(wireCase)
+    await closed
+  }
+}

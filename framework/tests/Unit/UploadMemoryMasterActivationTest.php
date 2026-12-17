@@ -614,9 +614,7 @@ final class UploadMemoryMasterActivationTest extends TestCase
                 $worker->receive(new WorkerUploadSettingsDTO(5));
                 $grant = Hilos::$sr->getNextQueuedSignal();
                 self::assertNotNull($grant);
-                self::assertInstanceOf(WebSocketSignalData::class, $grant->data);
-                self::assertSame($acceptKey, $grant->data->targetAcceptKey);
-                $case->assertSent(WireContractServer::frame($grant));
+                $case->assertSent(WireContractServer::addressed($grant, $acceptKey));
                 self::assertNull(Hilos::$sr->getNextQueuedSignal());
             },
         ]);

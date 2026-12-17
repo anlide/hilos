@@ -104,7 +104,6 @@ use Hilos\Tables\Legal\HilosLegalAcceptanceTableRow;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Users\SecondFactorFate;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -350,24 +349,14 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
 
         WireContract::read('action/legal_acceptances_export.json')->prove([
             'request' => static function (WireContractCase $case) use ($action, $factory): void {
-                $client = WebSocketClientTestProbe::createSocketless();
-                $client->acceptKey = self::ADMIN_KEY;
-                $client->acceptedActions = [$action];
-                $client->acceptJson($case->json());
-
-                $signal = Hilos::$sr->getNextQueuedSignal();
-                self::assertNotNull($signal);
-                self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-                self::assertSame(self::ADMIN_KEY, $signal->data->acceptKey);
-                self::assertSame($action, $signal->data->action);
-                self::assertSame(self::WIRE_REQUEST_ID, $signal->data->requestId);
-                $dto = $factory->createActionPayloadDTO($signal->data->action, $signal->data->data);
+                $request = WireContractServer::receiveAction($case->json(), self::ADMIN_KEY, [$action]);
+                self::assertSame($action, $request->action);
+                self::assertSame(self::WIRE_REQUEST_ID, $request->requestId);
+                $dto = $factory->createActionPayloadDTO($request->action, $request->data);
                 self::assertInstanceOf(HilosLegalAcceptancesExportActionDTO::class, $dto);
                 self::assertSame('terms', $dto->document);
                 self::assertSame('old', $dto->revisionId);
                 self::assertSame('alice', $dto->search);
-                self::assertNull(Hilos::$sr->getNextQueuedSignal());
             },
             'refused' => function (WireContractCase $case) use ($router): void {
                 $this->dispatchExportOrder($router);

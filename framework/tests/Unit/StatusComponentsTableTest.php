@@ -299,9 +299,7 @@ final class StatusComponentsTableTest extends StatusReadTestCase
                     $frames = $this->drain();
                     self::assertCount(1, $frames);
                     self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
-                    self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-                    self::assertSame(self::ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
-                    $case->assertSent(WireContractServer::frame($frames[0]));
+                    $case->assertSent(WireContractServer::addressed($frames[0], self::ACCEPT_KEY));
                 },
             ]);
         } finally {

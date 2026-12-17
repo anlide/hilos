@@ -63,7 +63,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Utils\Helpers\TimeHelper;
 use PharData;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -577,17 +576,8 @@ final class DataExportIntegrationTest extends HilosSessionIntegrationTestCase
             $request = null;
             WireContract::read('action/hilos_data_export_order.json')->prove([
                 'request' => function (WireContractCase $case) use ($agent, $acceptKey, &$request): void {
-                    $client = WebSocketClientTestProbe::createSocketless();
-                    $client->acceptKey = $acceptKey;
-                    $client->acceptedActions = array_keys($agent::AGENT_ACTIONS);
-                    $client->acceptJson($case->json());
-
-                    $signal = Hilos::$sr->getNextQueuedSignal();
-                    self::assertNotNull($signal);
-                    self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-                    self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+                    $signal = WireContractServer::receiveActionSignal($case->json(), $acceptKey, array_keys($agent::AGENT_ACTIONS));
                     $request = $signal->data;
-                    self::assertSame($acceptKey, $request->acceptKey);
                     self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $request->action);
                     self::assertSame('1', $request->requestId);
 
@@ -637,9 +627,8 @@ final class DataExportIntegrationTest extends HilosSessionIntegrationTestCase
 
                 $signal = $this->takeWireSignal(SignalTypeConstants::PAGE_RESPONSE);
                 self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertSame(self::WIRE_ACCEPT_KEY, $signal->data->targetAcceptKey);
                 self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $case->assertSent(WireContractServer::frame($signal));
+                $case->assertSent(WireContractServer::addressed($signal, self::WIRE_ACCEPT_KEY));
             },
         ]);
     }
@@ -1106,9 +1095,7 @@ final class DataExportIntegrationTest extends HilosSessionIntegrationTestCase
     private function assertWireOrderReply(WireContractCase $case, string $acceptKey): void
     {
         $signal = $this->takeWireSignal(SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR);
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($signal));
+        $case->assertSent(WireContractServer::addressed($signal, $acceptKey));
     }
 
     /** @param WireContractCase $case State publication expected by the person's tabs */

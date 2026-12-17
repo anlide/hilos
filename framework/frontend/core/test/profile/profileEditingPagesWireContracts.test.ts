@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { ActionLifecycle } from '../../src/connection/actionLifecycle.js'
-import { HilosConnection } from '../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { createHilosAccountDeletionStore } from '../../src/profile/accountDeletion.js'
 import {
   PROFILE_SECOND_FACTOR_SECTION,
@@ -9,17 +9,13 @@ import {
 } from '../../src/profile/secondFactor.js'
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
-import { ScopeManager } from '../../src/state/ScopeManager.js'
-import {
-  bindPageScope,
-  PAGE_SIGNAL_SCHEMAS,
-} from '../../src/subscription/bindPageScope.js'
+import { type ScopeManager } from '../../src/state/ScopeManager.js'
 import { createHilosTimeZonePicker } from '../../src/timeZone/timeZonePicker.js'
-import { Socket } from '../status/fixtures.js'
 import {
   readWireContract,
   type WireContractCase,
 } from '../wireContract/wireContract.js'
+import { openWirePage } from '../wireContract/wireSocket.js'
 
 const profileLead = 'Your account and everything that belongs to it.'
 
@@ -31,21 +27,14 @@ function assertPageAnswer(
   hasAuthenticator: boolean,
   assertRootData?: (connection: HilosConnection, scopes: ScopeManager) => void,
 ): void {
-  const socket = new Socket()
-  const connection = new HilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-    projectSchemas: PAGE_SIGNAL_SCHEMAS,
-  })
-  const scopes = new ScopeManager()
-  const pages = bindPageScope(connection, scopes)
+  const { connection, scopes, deliver, close } = openWirePage(
+    page,
+    {},
+    { kind: 'page' },
+  )
 
   try {
-    connection.connect()
-    socket.emit('open')
-    pages.releaseOnSession()
-    pages.subscribe(page)
-    socket.emit('message', { data: text })
+    deliver(text)
 
     expect(scopes.page()?.key).toBe(page)
     expect(pageIdentity(scopes).get()).toStrictEqual({
@@ -98,8 +87,7 @@ function assertPageAnswer(
 
     assertRootData?.(connection, scopes)
   } finally {
-    pages.unsubscribe()
-    connection.close()
+    close()
   }
 }
 

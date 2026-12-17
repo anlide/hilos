@@ -5,14 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\HilosAgentType;
-use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Browser\Context\BrowserContext;
-use Hilos\Core\Page\PageAgentInterface;
-use Hilos\Core\Page\PageRouteParams;
-use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Core\Router\SignalRouter;
-use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
 use Hilos\Pages\I18n\Details\AbstractHilosI18nActionPage;
 use Hilos\Pages\I18n\Details\AbstractHilosI18nGroupPage;
@@ -29,23 +21,9 @@ use Hilos\Pages\I18n\Translate\AbstractHilosI18nTranslateGroupItemPage;
 use Hilos\Pages\I18n\Translate\AbstractHilosI18nTranslateGroupScreenPage;
 use Hilos\Pages\I18n\Translate\AbstractHilosI18nTranslateUiPageItemPage;
 use Hilos\Pages\I18n\Translate\AbstractHilosI18nTranslateUiPageScreenPage;
-use Hilos\Runtime\View\Context\RtContext;
-use Hilos\Tests\Fixtures\WireContract;
-use Hilos\Tests\Fixtures\WireContractCase;
-use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 
-final class HilosI18nCatalogPagesWireContractTest extends TestCase
+final class HilosI18nCatalogPagesWireContractTest extends PageAnswerWireContractTestCase
 {
-    private ?SignalRouter $previousRouter;
-    private ?BrowserContext $previousBrowser;
-    private ?RtContext $previousRt;
-
-    /** @var class-string<Hilos> Facade bound before the test */
-    private string $previousFacade;
-
     /** @return iterable<string, array{string, string, array<string, string>}> Sample, page key and subscription params */
     public static function pages(): iterable
     {
@@ -106,76 +84,10 @@ final class HilosI18nCatalogPagesWireContractTest extends TestCase
         ];
     }
 
-    /**
-     * @param string $sample Sample address of the page's full response
-     * @param string $page Page registered in the fixture facade
-     * @param array<string, string> $params Route params of the admin subscription
-     */
-    #[DataProvider('pages')]
-    public function testSendsThePageAnswerOfItsWireContractSample(string $sample, string $page, array $params): void
+    /** @return class-string<Hilos> Facade registering the catalog test pages */
+    protected function facade(): string
     {
-        WireContract::read($sample)->prove([
-            'admin' => function (WireContractCase $case) use ($page, $params): void {
-                $case->assertSent(WireContractServer::frame($this->pageAnswerFrame($page, new PageRouteParams($params))));
-            },
-        ]);
-    }
-
-    protected function setUp(): void
-    {
-        parent::setUp();
-
-        $this->previousRouter = Hilos::$sr;
-        $this->previousBrowser = Hilos::$browser;
-        $this->previousRt = Hilos::$rt;
-        $this->previousFacade = Hilos::appClass();
-        Hilos::$sr = new CatalogWirePageRouter();
-        Hilos::$rt = null;
-        CatalogWirePageHilos::initBrowser(new IdentityTestBrowser(1, true));
-    }
-
-    protected function tearDown(): void
-    {
-        Hilos::$sr = $this->previousRouter;
-        Hilos::$rt = $this->previousRt;
-        $this->previousFacade::initBrowser($this->previousBrowser);
-        if ($this->previousBrowser === null) {
-            Hilos::resetBrowser();
-        }
-
-        parent::tearDown();
-    }
-
-    /**
-     * @param string $page Page registered in the fixture facade
-     * @param PageRouteParams $params Route params of the admin subscription
-     * @return SignalDTO The queued response addressed to the subscriber
-     */
-    private function pageAnswerFrame(string $page, PageRouteParams $params): SignalDTO
-    {
-        $acceptKey = 'catalog-page-reader';
-        $pageClass = CatalogWirePageHilos::PAGES[$page];
-        $agent = $this->createStub(PageAgentInterface::class);
-        $agent->method('getId')->willReturn('catalog-page-agent');
-        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, $pageClass::SUBSCRIPTION_AGENT_TYPE));
-
-        new $pageClass($agent)->onSubscribe($acceptKey, $params);
-
-        $answer = null;
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() !== SignalTypeConstants::PAGE_RESPONSE) {
-                continue;
-            }
-
-            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-            self::assertSame($acceptKey, $signal->data->targetAcceptKey);
-            self::assertNull($answer, 'The subscription must answer with a single page response.');
-            $answer = $signal;
-        }
-
-        self::assertNotNull($answer);
-
-        return $answer;
+        return CatalogWirePageHilos::class;
     }
 }
 
@@ -199,15 +111,6 @@ abstract class CatalogWirePageHilos extends Hilos
         CatalogWireTranslateUiPageScreenPage::PAGE => CatalogWireTranslateUiPageScreenPage::class,
         CatalogWireTranslateUiPageItemPage::PAGE => CatalogWireTranslateUiPageItemPage::class,
     ];
-}
-
-final class CatalogWirePageRouter extends SignalRouter
-{
-    /** @return class-string<Hilos> Facade supplying the fixture's served page routes */
-    protected function hilosClass(): string
-    {
-        return CatalogWirePageHilos::class;
-    }
 }
 
 final class CatalogWireActionsListPage extends AbstractHilosI18nActionsListPage

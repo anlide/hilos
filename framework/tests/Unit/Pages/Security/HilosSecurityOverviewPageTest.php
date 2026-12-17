@@ -372,12 +372,11 @@ final class HilosSecurityOverviewPageTest extends TestCase
         self::assertNotNull($frame);
         self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frame->signalName->getName());
         self::assertInstanceOf(WebSocketSignalData::class, $frame->data);
-        self::assertSame('security-reader', $frame->data->targetAcceptKey);
         self::assertInstanceOf(PageResponseSignalData::class, $frame->data->data);
         self::assertSame(HilosPageConstants::HILOS_SECURITY, $frame->data->data->pageKey);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return WireContractServer::frame($frame);
+        return WireContractServer::addressed($frame, 'security-reader');
     }
 
     /** @return SecurityOverviewTestPage Real page served by a minimal agent double */

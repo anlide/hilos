@@ -645,9 +645,7 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
 
                 $filters = Hilos::$sr->getNextQueuedSignal();
                 self::assertNotNull($filters);
-                self::assertInstanceOf(WebSocketSignalData::class, $filters->data);
-                self::assertSame('viewer', $filters->data->targetAcceptKey);
-                $case->assertSent(WireContractServer::frame($filters));
+                $case->assertSent(WireContractServer::addressed($filters, 'viewer'));
                 self::assertSame(SignalTypeConstants::PAGE_RESPONSE, Hilos::$sr->getNextQueuedSignal()?->signalName->getName());
             },
         ]);

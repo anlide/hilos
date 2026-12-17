@@ -8,7 +8,6 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
@@ -23,7 +22,6 @@ use Hilos\Core\Page\SignalRouteConfig;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
@@ -31,7 +29,6 @@ use Hilos\Core\Table\Context\TableContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Object\Item\Setting as ObjectSetting;
-use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -54,9 +51,28 @@ use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
-use Hilos\Users\AccountStandingResolver;
+
+/** Mounts the settings table and the framework account-standing tables used by the admin page gate. */
+abstract class SettingsWireEnvironment extends AdminSettingsWireEnvironment
+{
+    /** @return class-string<Hilos> Test project declaring the settings page and its table binding */
+    protected function app(): string
+    {
+        return SettingsWireApp::class;
+    }
+
+    /** @return class-string<CatalogProviderInterface> Settings catalog of the section */
+    protected function settingsCatalog(): string
+    {
+        return SettingsWireCatalog::class;
+    }
+
+    /** @return TableContext The settings write table */
+    protected function tables(): TableContext
+    {
+        return new SettingsWireTableContext();
+    }
+}
 
 #[IntegrationTest]
 final class HilosSettingsWireContractTest extends SettingsWireEnvironment
@@ -271,21 +287,10 @@ final class HilosSettingsWireContractTest extends SettingsWireEnvironment
      */
     private function readRequest(WireContractCase $case, string $action, string $dtoClass, array $payload): WebSocketActionSignalDTO
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ACCEPT_KEY;
-        $client->acceptedActions = [$action];
-        $client->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        $request = $signal->data;
-        self::assertSame(self::ACCEPT_KEY, $request->acceptKey);
+        $request = WireContractServer::receiveAction($case->json(), self::ACCEPT_KEY, [$action]);
         self::assertSame($action, $request->action);
         self::assertSame(self::REQUEST_ID, $request->requestId);
         self::assertSame($payload, $request->data);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
         $dto = $this->pageFactory()->createActionPayloadDTO($request->action, $request->data);
         self::assertInstanceOf($dtoClass, $dto);
@@ -366,78 +371,6 @@ final class HilosSettingsWireContractTest extends SettingsWireEnvironment
     }
 }
 
-/** Mounts the settings table and the framework account-standing tables used by the admin page gate. */
-abstract class SettingsWireEnvironment extends FrameworkRollbackIntegrationTestCase
-{
-    private const array TABLES = ['hilos_user_merge', 'hilos_account_deletion'];
-
-    /** @var class-string<Hilos> Previous facade */
-    private string $previousApp = Hilos::class;
-    private ?BrowserContext $previousBrowser = null;
-    private ?SettingsAccessor $previousSettings = null;
-    private ?TableContext $previousTables = null;
-
-    /** @var list<string> Tables created before the rollback scope */
-    private array $createdTables = [];
-
-    protected function prepareIntegrationEnvironment(): void
-    {
-        $this->previousApp = Hilos::appClass();
-        $this->previousBrowser = Hilos::$browser;
-        $this->previousSettings = Hilos::$setting;
-        $this->previousTables = Hilos::$table;
-        parent::prepareIntegrationEnvironment();
-
-        foreach (self::TABLES as $table) {
-            self::runStub($table, down: false);
-            $this->createdTables[] = $table;
-        }
-        Schema::reset();
-        Schema::initialize();
-        AccountStandingResolver::forgetAll();
-        SettingsWireApp::initBrowser(new IdentityTestBrowser(1, true));
-        Hilos::$sr = new SettingsWireRouter();
-        Hilos::$setting = new SettingsAccessor(SettingsWireCatalog::class);
-        Hilos::$table = new SettingsWireTableContext();
-        Hilos::$table->configure();
-    }
-
-    protected function releaseIntegrationEnvironment(): void
-    {
-        try {
-            AccountStandingResolver::forgetAll();
-            foreach (array_reverse($this->createdTables) as $table) {
-                self::runStub($table, down: true);
-            }
-        } finally {
-            $this->createdTables = [];
-            try {
-                parent::releaseIntegrationEnvironment();
-            } finally {
-                $this->previousApp::initBrowser($this->previousBrowser);
-                if ($this->previousBrowser === null) {
-                    Hilos::resetBrowser();
-                }
-                Hilos::$setting = $this->previousSettings;
-                Hilos::$table = $this->previousTables;
-            }
-        }
-    }
-
-    /**
-     * @param string $table Name of an existing framework migration stub
-     * @param bool $down Whether to run its drop statement
-     */
-    private static function runStub(string $table, bool $down): void
-    {
-        $name = 'create_' . $table;
-        if ($down) {
-            $name .= '_down';
-        }
-        Database::sqlRun((string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/' . $name . '.sql'));
-    }
-}
-
 abstract class SettingsWireApp extends Hilos
 {
     public const array PAGES = [
@@ -481,14 +414,5 @@ final class SettingsWireTableContext extends TableContext
     public function configure(): void
     {
         $this->register(HilosSettingsTable::TABLE, new HilosSettingsTable());
-    }
-}
-
-final class SettingsWireRouter extends SignalRouter
-{
-    /** @return class-string<Hilos> Test project declaring the settings page and its table binding */
-    protected function hilosClass(): string
-    {
-        return SettingsWireApp::class;
     }
 }

@@ -69,7 +69,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\DTO\AccountDeletionSetSignalData;
@@ -484,18 +483,10 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
         array $payload,
         ?string $requestId,
     ): WebSocketActionSignalDTO {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ADMIN_ACCEPT_KEY;
-        $client->acceptedActions = [$action];
-        $client->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $signal = WireContractServer::receiveActionSignal($case->json(), self::ADMIN_ACCEPT_KEY, [$action]);
         self::assertSame($case->frame[SignalPayloadConstants::FIELD_TYPE], $signal->signalType->getType());
         $request = $signal->data;
         self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
-        self::assertSame(self::ADMIN_ACCEPT_KEY, $request->acceptKey);
         self::assertSame($action, $request->action);
         self::assertSame($payload, $request->data);
         self::assertSame($requestId, $request->requestId);
@@ -1191,17 +1182,8 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
         $request = null;
         $contract->prove([
             'request' => function (WireContractCase $case) use ($router, &$request): void {
-                $client = WebSocketClientTestProbe::createSocketless();
-                $client->acceptKey = self::ACCEPT_KEY;
-                $client->acceptedActions = array_keys($this->library::AGENT_ACTIONS);
-                $client->acceptJson($case->json());
-
-                $signal = Hilos::$sr->getNextQueuedSignal();
-                self::assertNotNull($signal);
-                self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+                $signal = WireContractServer::receiveActionSignal($case->json(), self::ACCEPT_KEY, array_keys($this->library::AGENT_ACTIONS));
                 $request = $signal->data;
-                self::assertSame(self::ACCEPT_KEY, $request->acceptKey);
                 self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $request->action);
                 self::assertSame('1', $request->requestId);
 
@@ -1253,9 +1235,7 @@ final class AccountDeletionIntegrationTest extends ProfileIntegrationTestCase
             }
         }
         self::assertCount(1, $replies);
-        self::assertInstanceOf(WebSocketSignalData::class, $replies[0]->data);
-        self::assertSame(self::ACCEPT_KEY, $replies[0]->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($replies[0]));
+        $case->assertSent(WireContractServer::addressed($replies[0], self::ACCEPT_KEY));
         if ($expectsSessionState) {
             self::assertContains($replies[0], $afterDelivery, 'Deferred deletion success must be queued after session-state delivery');
             self::assertSame($recipient, SignalSource::describe($replies[0]->signalSource));

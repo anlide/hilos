@@ -327,10 +327,8 @@ final class CommunicationsChannelContextPageTest extends TestCase
         $this->page($pageClass)->onSubscribe('channel-client', new PageRouteParams($params));
         $signal = Hilos::$sr->getNextQueuedSignal();
         self::assertNotNull($signal);
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame('channel-client', $signal->data->targetAcceptKey);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
-        $case->assertSent(WireContractServer::frame($signal));
+        $case->assertSent(WireContractServer::addressed($signal, 'channel-client'));
     }
 
     /**

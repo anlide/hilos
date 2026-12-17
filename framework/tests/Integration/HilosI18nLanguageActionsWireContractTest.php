@@ -17,7 +17,6 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
@@ -54,11 +53,79 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\Attributes\DataProvider;
-use RuntimeException;
-use Throwable;
+
+/** Database and browser bindings for a language action on an administrator connection. */
+abstract class LanguageActionsWireEnvironment extends StubTablesRollbackEnvironment
+{
+    /** Agent owning the language fixtures and the page actions. */
+    protected const string LANGUAGE_WRITER = 'language-actions-wire-test';
+
+    /** Tables created from their migration stubs beside the parent's, in creation order. */
+    private const array TABLES = [
+        'hilos_user_merge', 'hilos_account_deletion', 'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_country_name', 'hilos_language_name',
+    ];
+
+    /** @var class-string<Hilos> Facade bound before the case */
+    private string $previousFacade = Hilos::class;
+    private string|false $previousDefaultLanguage;
+    private ?int $writerToken = null;
+    private ?BrowserContext $previousBrowser = null;
+    private ?SettingsAccessor $previousSettings = null;
+
+    /** Mounts the I18n tables, their writer and the admin connection before the rollback scope. */
+    protected function prepareIntegrationEnvironment(): void
+    {
+        $this->previousDefaultLanguage = getenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name);
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        $this->previousFacade = Hilos::appClass();
+        $this->previousBrowser = Hilos::$browser;
+        $this->previousSettings = Hilos::$setting;
+        parent::prepareIntegrationEnvironment();
+        $this->createStubTables(...self::TABLES);
+        Database::sqlRun('ALTER TABLE hilos_language AUTO_INCREMENT = 19');
+        Database::sqlRun('ALTER TABLE hilos_country AUTO_INCREMENT = 101');
+        Database::sqlRun('ALTER TABLE hilos_locale AUTO_INCREMENT = 501');
+        Database::sqlRun('ALTER TABLE hilos_language_name AUTO_INCREMENT = 301');
+        Schema::reset();
+        Schema::initialize();
+        foreach ([HilosDbContext::languages, HilosDbContext::countries, HilosDbContext::locales, HilosDbContext::languageNames] as $collection) {
+            TruthSourceRegistry::register($collection, TruthSourceKeys::all(), self::LANGUAGE_WRITER);
+        }
+        $this->writerToken = ExecutionContext::push(new ExecutionFrame(agentId: self::LANGUAGE_WRITER));
+        Hilos::$sr = new SignalRouter();
+        Hilos::$setting = new SettingsAccessor();
+        AccountStandingResolver::forgetAll();
+        LanguageActionsWireHilos::initBrowser(new IdentityTestBrowser(1, true));
+    }
+
+    /** Releases the test schema and restores settings and browser bindings. */
+    protected function releaseIntegrationEnvironment(): void
+    {
+        try {
+            AccountStandingResolver::forgetAll();
+            if ($this->writerToken !== null) {
+                ExecutionContext::pop($this->writerToken);
+            }
+            TruthSourceRegistry::unregisterAgent(self::LANGUAGE_WRITER);
+        } finally {
+            try {
+                parent::releaseIntegrationEnvironment();
+            } finally {
+                putenv($this->previousDefaultLanguage === false
+                    ? EnvConstants::HILOS_DEFAULT_LANGUAGE->name
+                    : EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=' . $this->previousDefaultLanguage);
+                Hilos::$setting = $this->previousSettings;
+                $this->previousFacade::initBrowser($this->previousBrowser);
+                if ($this->previousBrowser === null) {
+                    Hilos::resetBrowser();
+                }
+            }
+        }
+    }
+
+}
 
 /** Language actions across the socket, page factory, handler and reply encoder. */
 #[IntegrationTest]
@@ -294,17 +361,7 @@ final class HilosI18nLanguageActionsWireContractTest extends LanguageActionsWire
      */
     private function accept(string $json): WebSocketActionSignalDTO
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ACCEPT_KEY;
-        $client->acceptedActions = array_keys(LanguageActionsWireHilos::getPageActionRoutes());
-        $client->acceptJson($json);
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertSame(SignalTypeConstants::ACTION, $signal?->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        $request = $signal->data;
-        self::assertSame(self::ACCEPT_KEY, $request->acceptKey);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $request = WireContractServer::receiveAction($json, self::ACCEPT_KEY, array_keys(LanguageActionsWireHilos::getPageActionRoutes()));
 
         return $request;
     }
@@ -324,11 +381,9 @@ final class HilosI18nLanguageActionsWireContractTest extends LanguageActionsWire
         $router = new PageSignalRouter($this->pageFactory(), new ActionRouteConfig(LanguageActionsWireHilos::getPageActionRoutes()));
         $router->dispatchAction($this->accept($json), SignalSource::WEBSOCKET);
         $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertInstanceOf(WebSocketSignalData::class, $signal?->data);
-        self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return WireContractServer::frame($signal);
+        return WireContractServer::addressed($signal, self::ACCEPT_KEY);
     }
 
     /** @return HilosPageFactory Project registry as served by the I18n library */
@@ -339,108 +394,6 @@ final class HilosI18nLanguageActionsWireContractTest extends LanguageActionsWire
         $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_I18N_LIBRARY));
 
         return new HilosPageFactory($agent, LanguageActionsWireHilos::class);
-    }
-}
-
-/** Database and browser bindings for a language action on an administrator connection. */
-abstract class LanguageActionsWireEnvironment extends FrameworkRollbackIntegrationTestCase
-{
-    /** Agent owning the language fixtures and the page actions. */
-    protected const string LANGUAGE_WRITER = 'language-actions-wire-test';
-
-    /** Tables created from their migration stubs beside the parent's, in creation order. */
-    private const array TABLES = [
-        'hilos_user_merge', 'hilos_account_deletion', 'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_country_name', 'hilos_language_name',
-    ];
-
-    /** @var class-string<Hilos> Facade bound before the case */
-    private string $previousFacade = Hilos::class;
-    private string|false $previousDefaultLanguage;
-    private ?int $writerToken = null;
-    private ?BrowserContext $previousBrowser = null;
-    private ?SettingsAccessor $previousSettings = null;
-    /** @var list<string> Tables this environment created, including a partial setup */
-    private array $createdTables = [];
-
-    /** Mounts the I18n tables, their writer and the admin connection before the rollback scope. */
-    protected function prepareIntegrationEnvironment(): void
-    {
-        $this->previousDefaultLanguage = getenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name);
-        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
-        $this->previousFacade = Hilos::appClass();
-        $this->previousBrowser = Hilos::$browser;
-        $this->previousSettings = Hilos::$setting;
-        parent::prepareIntegrationEnvironment();
-        foreach (self::TABLES as $table) {
-            self::runStub($table, down: false);
-            $this->createdTables[] = $table;
-        }
-        Database::sqlRun('ALTER TABLE hilos_language AUTO_INCREMENT = 19');
-        Database::sqlRun('ALTER TABLE hilos_country AUTO_INCREMENT = 101');
-        Database::sqlRun('ALTER TABLE hilos_locale AUTO_INCREMENT = 501');
-        Database::sqlRun('ALTER TABLE hilos_language_name AUTO_INCREMENT = 301');
-        Schema::reset();
-        Schema::initialize();
-        foreach ([HilosDbContext::languages, HilosDbContext::countries, HilosDbContext::locales, HilosDbContext::languageNames] as $collection) {
-            TruthSourceRegistry::register($collection, TruthSourceKeys::all(), self::LANGUAGE_WRITER);
-        }
-        $this->writerToken = ExecutionContext::push(new ExecutionFrame(agentId: self::LANGUAGE_WRITER));
-        Hilos::$sr = new SignalRouter();
-        Hilos::$setting = new SettingsAccessor();
-        AccountStandingResolver::forgetAll();
-        LanguageActionsWireHilos::initBrowser(new IdentityTestBrowser(1, true));
-    }
-
-    /** Releases the test schema and restores settings and browser bindings. */
-    protected function releaseIntegrationEnvironment(): void
-    {
-        $failures = [];
-        try {
-            AccountStandingResolver::forgetAll();
-            if ($this->writerToken !== null) {
-                ExecutionContext::pop($this->writerToken);
-            }
-            TruthSourceRegistry::unregisterAgent(self::LANGUAGE_WRITER);
-            foreach (array_reverse($this->createdTables) as $table) {
-                try {
-                    self::runStub($table, down: true);
-                } catch (Throwable $failure) {
-                    $failures[] = $table . ': ' . $failure->getMessage();
-                }
-            }
-        } finally {
-            $this->createdTables = [];
-            try {
-                parent::releaseIntegrationEnvironment();
-            } catch (Throwable $failure) {
-                $failures[] = $failure->getMessage();
-            } finally {
-                putenv($this->previousDefaultLanguage === false
-                    ? EnvConstants::HILOS_DEFAULT_LANGUAGE->name
-                    : EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=' . $this->previousDefaultLanguage);
-                Hilos::$setting = $this->previousSettings;
-                $this->previousFacade::initBrowser($this->previousBrowser);
-                if ($this->previousBrowser === null) {
-                    Hilos::resetBrowser();
-                }
-            }
-        }
-        if ($failures !== []) {
-            throw new RuntimeException(implode("\n", $failures));
-        }
-    }
-
-    /**
-     * @param string $table Framework table with a migration stub
-     * @param bool $down Whether to drop the table instead of creating it
-     */
-    private static function runStub(string $table, bool $down): void
-    {
-        $name = 'create_' . $table;
-        if ($down) {
-            $name .= '_down';
-        }
-        Database::sqlRun((string)file_get_contents(dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/{$name}.sql"));
     }
 }
 

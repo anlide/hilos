@@ -54,6 +54,8 @@ use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastSta
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\DTO\UserBrowserTrustRevokeDoneSignalData;
 use Hilos\Users\DTO\UserBrowserTrustRevokeSignalData;
@@ -958,11 +960,13 @@ final class AdminSessionsEndActionsTest extends HilosSessionIntegrationTestCase
                 ),
             ));
             self::assertCount(1, $acks);
-            UsersActionWire::assertAnswer($case, $acks[0], self::ADMIN_ACCEPT_KEY);
+            $case->assertSent(WireContractServer::addressed($acks[0], self::ADMIN_ACCEPT_KEY));
         };
 
         $contract->prove([
-            'request' => fn (WireContractCase $case) => $wire->receive($case, self::ADMIN_ACCEPT_KEY, $action, $dtoClass, $payload),
+            'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case, $wire->factory(), self::ADMIN_ACCEPT_KEY, $action, $dtoClass, $payload,
+            ),
             'ended' => $dispatch,
             'refused' => function (WireContractCase $case) use ($dispatch): void {
                 Database::sqlRun(

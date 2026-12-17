@@ -7,7 +7,6 @@ namespace Hilos\Tests\Integration;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -89,9 +88,7 @@ final class StatusHistoryPageIntegrationTest extends FrameworkIntegrationTestCas
                 $frames = $this->env->drain();
                 self::assertCount(1, $frames);
                 self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
-                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
-                $case->assertSent(WireContractServer::frame($frames[0]));
+                $case->assertSent(WireContractServer::addressed($frames[0], 'ak-status'));
             },
         ]);
     }

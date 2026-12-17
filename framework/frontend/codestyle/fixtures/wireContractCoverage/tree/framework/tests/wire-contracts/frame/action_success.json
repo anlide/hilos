@@ -1,8 +1,0 @@
-{
-  "cases": {
-    "reply": {
-      "from": "server",
-      "frame": { "type": "action_success", "data": { "action": "light_lamp" } }
-    }
-  }
-}

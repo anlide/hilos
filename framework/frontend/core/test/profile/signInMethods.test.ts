@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import {
-  ActionError,
   createHilosConnection,
   createHilosProfileSignInActions,
+  PAGE_SIGNAL_SCHEMAS,
   PROFILE_ADD_PASSWORD_CONFIRM_ACTION,
   PROFILE_ADD_PASSWORD_REQUEST_ACTION,
   PROFILE_ADD_SMS_CONFIRM_ACTION,
@@ -16,10 +16,10 @@ import {
   profilePasswordUpdatedSchema,
   SIGNAL_PROFILE_PASSWORD_UPDATED,
   type ActionHandle,
-  type ActionResult,
   type HilosProfileSignInActions,
 } from '../../src/base/index.js'
 import { Socket } from '../status/fixtures.js'
+import { sessionActionProof } from '../wireContract/sessionActionProof.js'
 import {
   readWireContract,
   type WireContractProof,
@@ -44,63 +44,29 @@ type Submit<T> = (signIn: HilosProfileSignInActions) => ActionHandle<T>
  * Exercise a fresh tracked action through the browser's real socket boundary.
  *
  * @param submit SDK call using values supplied by the test.
- * @param expectReply Expected result of consuming a server sample.
+ * @param reply Expected result of consuming a server sample.
  */
 function signInProof<T>(
   submit: Submit<T>,
-  expectReply?: (result: Promise<ActionResult<T>>) => Promise<void>,
+  reply?: Parameters<typeof sessionActionProof>[1],
 ): WireContractProof {
-  return async (sample) => {
-    const socket = new Socket()
-    const { connection, actions } = createHilosConnection({
-      url: 'ws://test/ws',
-      webSocketFactory: () => socket,
-    })
-    const signIn = createHilosProfileSignInActions({ actions })
-    connection.connect()
-    socket.emit('open')
-    try {
-      const handle = submit(signIn)
-      const settled = vi.fn()
-      void handle.done.then(settled, settled)
-      expect(handle.sent).toBe(true)
-      expect(socket.send).toHaveBeenCalledOnce()
-      if (expectReply === undefined) {
-        sample.expectSent(String(socket.send.mock.lastCall?.[0]))
-        return
-      }
-
-      await Promise.resolve()
-      expect(settled).not.toHaveBeenCalled()
-      socket.emit('message', { data: sample.text })
-      await Promise.resolve()
-      expect(settled).toHaveBeenCalledOnce()
-      await expectReply(handle.done)
-    } finally {
-      connection.close()
-    }
-  }
+  return sessionActionProof(
+    ({ actions }) => submit(createHilosProfileSignInActions({ actions })),
+    reply,
+    PAGE_SIGNAL_SCHEMAS,
+  )
 }
 
 function accepted<T>(submit: Submit<T>, reply?: T): WireContractProof {
-  return signInProof(submit, async (result) => {
-    await expect(result).resolves.toEqual({ message: undefined, reply })
-  })
+  return signInProof(submit, { message: undefined, reply })
 }
 
 function refused<T>(
   submit: Submit<T>,
   action: string,
-  message: string,
+  reason: string,
 ): WireContractProof {
-  return signInProof(submit, async (result) => {
-    await expect(result).rejects.toBeInstanceOf(ActionError)
-    await expect(result).rejects.toMatchObject({
-      action,
-      outcome: 'fail',
-      message,
-    })
-  })
+  return signInProof(submit, { action, reason, errorCode: undefined })
 }
 
 describe('profile sign-in methods', () => {

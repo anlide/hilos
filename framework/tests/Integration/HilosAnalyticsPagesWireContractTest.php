@@ -123,11 +123,10 @@ abstract class AnalyticsPagesWireEnvironment extends BrowserContextAdminViewMode
         self::assertNotNull($signal);
         self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $signal->signalName->getName());
         self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
         self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return WireContractServer::frame($signal);
+        return WireContractServer::addressed($signal, self::ACCEPT_KEY);
     }
 
     /** @param bool $down Whether to release the shipped analytics schema */

@@ -19,7 +19,6 @@ use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -50,7 +49,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\AccountStandingResolver;
 
 /** The admin's real socket actions and their final answers after the page or the corresponding writer finishes. */
@@ -218,23 +216,14 @@ final class HilosCommunicationsActionsWireContractTest extends CommunicationsAct
         WireContractCase $case,
         ActionPayloadDTO $expected,
     ): WebSocketActionSignalDTO {
-        $socket = WebSocketClientTestProbe::createSocketless();
-        $socket->acceptKey = self::ACCEPT_KEY;
-        $socket->acceptedActions = [$expected->getAction()];
-        $socket->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+        $request = WireContractServer::receiveAction($case->json(), self::ACCEPT_KEY, [$expected->getAction()]);
         self::assertSame(
             $this->request($expected)->toArray(),
-            $signal->data->toArray(),
+            $request->toArray(),
             "The {$expected->getAction()} case \"{$case->name}\" must reach the dispatcher with its original values.",
         );
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return $signal->data;
+        return $request;
     }
 
     /**
@@ -337,11 +326,9 @@ final class HilosCommunicationsActionsWireContractTest extends CommunicationsAct
     {
         $answer = Hilos::$sr->getNextQueuedSignal();
         self::assertNotNull($answer);
-        self::assertInstanceOf(WebSocketSignalData::class, $answer->data);
-        self::assertSame(self::ACCEPT_KEY, $answer->data->targetAcceptKey);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return WireContractServer::frame($answer);
+        return WireContractServer::addressed($answer, self::ACCEPT_KEY);
     }
 }
 

@@ -1,7 +1,6 @@
 import {
   ActionError,
   bindPageScope,
-  createHilosConnection,
   type ActionHandle,
   type ActionResult,
   type HilosConnectionBundle,
@@ -10,11 +9,11 @@ import {
 import { expect } from 'vitest'
 
 import { SIGNAL_TYPE_ACTION_SUCCESS } from '../../../../../framework/frontend/core/src/protocol/constants.js'
-import { Socket } from '../../../../../framework/frontend/core/test/status/fixtures.js'
 import {
   readWireContract,
   type WireContractCase,
 } from '../../../../../framework/frontend/core/test/wireContract/wireContract.js'
+import { openWireSocket } from '../../../../../framework/frontend/core/test/wireContract/wireSocket.js'
 import { pageEntityTypes } from '../../src/pages/entityTypes.js'
 
 // Keep the sample home a file URL when Vite runs a case in a DOM environment.
@@ -26,7 +25,8 @@ export function readShopWireContract(path: string) {
   return readWireContract(path, samples)
 }
 
-let activeBundle: HilosConnectionBundle | undefined
+let activeBundle:
+  Pick<HilosConnectionBundle, 'actions' | 'connection'> | undefined
 
 /** Let the shop's own senders and tables use the connection backed by the test socket. */
 export function shopWireConnectionExports(
@@ -45,21 +45,15 @@ export function shopWireConnectionExports(
 
 /** Open a fresh real connection over the fixture socket. */
 export function openShopWireConnection() {
-  const socket = new Socket()
-  const bundle = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
+  const { socket, close, ...bundle } = openWireSocket()
   activeBundle = bundle
-  bundle.connection.connect()
-  socket.emit('open')
 
   return {
     socket,
     bundle,
     close() {
       activeBundle = undefined
-      bundle.connection.close()
+      close()
     },
   }
 }
@@ -147,6 +141,49 @@ export async function assertShopRejectsIncompletePictureReply(
   }
 }
 
+/**
+ * Cover the request and both answers of a tracked shop action.
+ *
+ * @param action Name the refusal must report.
+ * @param send The shop's own sender of the action.
+ * @param accepted Name of the sample's successful case.
+ * @param reason Refusal wording the sender is rejected with.
+ * @param message Success sentence the sender is settled with.
+ * @param reply Domain reply the sender is settled with.
+ */
+function shopActionProofs(
+  action: string,
+  send: () => ActionHandle,
+  accepted: string,
+  reason: string,
+  message?: string,
+  reply?: unknown,
+) {
+  return {
+    request: (contractCase: WireContractCase) =>
+      assertShopActionRequest(contractCase, send),
+    [accepted]: async (contractCase: WireContractCase) => {
+      expect(await settleShopAction(contractCase, send)).toStrictEqual({
+        result: { message, reply },
+      })
+    },
+    refused: async (contractCase: WireContractCase) => {
+      const settled = await settleShopAction(contractCase, send)
+      expect(settled).toHaveProperty('error', expect.any(ActionError))
+      expect(settled).toMatchObject({
+        error: {
+          action,
+          outcome: 'fail',
+          message: reason,
+          errorType: undefined,
+          errorDetail: undefined,
+          errorCode: undefined,
+        },
+      })
+    },
+  }
+}
+
 /** Read both outcomes through the tracked action and compare its full request. */
 export function proveShopAdminAction({
   path,
@@ -163,53 +200,12 @@ export function proveShopAdminAction({
   message?: string
   reply?: unknown
 }) {
-  return readShopWireContract(path).prove({
-    request: (contractCase) => assertShopActionRequest(contractCase, send),
-    success: async (contractCase) => {
-      expect(await settleShopAction(contractCase, send)).toStrictEqual({
-        result: { message, reply },
-      })
-    },
-    refused: async (contractCase) => {
-      const settled = await settleShopAction(contractCase, send)
-      expect(settled).toHaveProperty('error', expect.any(ActionError))
-      expect(settled).toMatchObject({
-        error: {
-          action,
-          outcome: 'fail',
-          message: reason,
-          errorType: undefined,
-          errorDetail: undefined,
-          errorCode: undefined,
-        },
-      })
-    },
-  })
+  return readShopWireContract(path).prove(
+    shopActionProofs(action, send, 'success', reason, message, reply),
+  )
 }
 
 /** Cover the request and both answers of a storefront add-to-cart action. */
 export function addToCartWireProofs(action: string, send: () => ActionHandle) {
-  return {
-    request: (contractCase: WireContractCase) =>
-      assertShopActionRequest(contractCase, send),
-    added: async (contractCase: WireContractCase) => {
-      expect(await settleShopAction(contractCase, send)).toStrictEqual({
-        result: { message: undefined, reply: undefined },
-      })
-    },
-    refused: async (contractCase: WireContractCase) => {
-      const settled = await settleShopAction(contractCase, send)
-      expect(settled).toHaveProperty('error', expect.any(ActionError))
-      expect(settled).toMatchObject({
-        error: {
-          action,
-          outcome: 'fail',
-          message: 'Only 18 in stock',
-          errorType: undefined,
-          errorDetail: undefined,
-          errorCode: undefined,
-        },
-      })
-    },
-  }
+  return shopActionProofs(action, send, 'added', 'Only 18 in stock')
 }

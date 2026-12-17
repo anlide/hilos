@@ -1,17 +1,19 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   ActionError,
-  createHilosConnection,
   type ActionHandle,
   type HilosConnectionBundle,
 } from '@hilos/core/base'
 
-import { Socket } from '../../../../../../framework/frontend/core/test/status/fixtures.js'
 import {
   readWireContract,
   type WireContractCase,
-  type WireJsonObject,
 } from '../../../../../../framework/frontend/core/test/wireContract/wireContract.js'
+import {
+  expectSettledAsCase,
+  openWireSocket,
+  type WireAnswer,
+} from '../../../../../../framework/frontend/core/test/wireContract/wireSocket.js'
 import {
   sendBotCreate,
   sendBotDelete,
@@ -22,7 +24,7 @@ import {
 // The chat's connection singleton, swapped for a fresh real connection per case: a
 // tracked action mints its request id per connection, and every sample answers "1".
 const wire = vi.hoisted(() => ({
-  bundle: undefined as HilosConnectionBundle | undefined,
+  bundle: undefined as Pick<HilosConnectionBundle, 'actions'> | undefined,
 }))
 vi.mock('../../../src/bootstrap/connection.js', () => ({
   get actions() {
@@ -53,17 +55,14 @@ const helperBot: BotInput = {
  *
  * @returns The socket the connection writes to and a way to close it.
  */
-function connect(): { socket: Socket; close: () => void } {
-  const socket = new Socket()
-  const bundle = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
-  wire.bundle = bundle
-  bundle.connection.connect()
-  socket.emit('open')
+function connect(): Pick<
+  ReturnType<typeof openWireSocket>,
+  'socket' | 'close'
+> {
+  const opened = openWireSocket()
+  wire.bundle = opened
 
-  return { socket, close: () => bundle.connection.close() }
+  return opened
 }
 
 /**
@@ -88,76 +87,25 @@ async function sends(
 }
 
 /**
- * Send one action, answer it with the case's frame, and take how it settled.
+ * Send one action, answer it with the case's frame, and check how it settled.
  *
- * @param contractCase Server case of the sample.
+ * @param contractCase Answer case of the sample.
+ * @param answer The answer the case stands for.
  * @param send The chat's own sender of the action.
- * @returns The settled result, or the error it was rejected with.
  */
-async function answer(
+async function settles(
   contractCase: WireContractCase,
+  answer: WireAnswer,
   send: () => ActionHandle,
-): Promise<{ result?: unknown; error?: unknown }> {
+): Promise<void> {
   const { socket, close } = connect()
   try {
     const handle = send()
     socket.emit('message', { data: contractCase.text })
-
-    return await handle.done.then(
-      (result) => ({ result }),
-      (error: unknown) => ({ error }),
-    )
+    await expectSettledAsCase(handle.done, contractCase, answer)
   } finally {
     close()
   }
-}
-
-/**
- * Check that an answer settles the action with the case's success sentence.
- *
- * @param contractCase Success case of the sample.
- * @param send The chat's own sender of the action.
- */
-async function succeeds(
-  contractCase: WireContractCase,
-  send: () => ActionHandle,
-): Promise<void> {
-  const data = contractCase.frame.data as WireJsonObject
-  expect(await answer(contractCase, send)).toEqual({
-    result: { message: data.message, reply: data.reply },
-  })
-}
-
-/**
- * Check that an answer rejects the action with the case's reason.
- *
- * @param contractCase Refusal case of the sample.
- * @param send The chat's own sender of the action.
- */
-async function isRefused(
-  contractCase: WireContractCase,
-  send: () => ActionHandle,
-): Promise<void> {
-  const data = contractCase.frame.data as WireJsonObject
-  const { error } = await answer(contractCase, send)
-  expect(error).toBeInstanceOf(ActionError)
-  const { action, outcome, message, errorType, errorDetail, errorCode } =
-    error as ActionError
-  expect({
-    action,
-    outcome,
-    message,
-    errorType,
-    errorDetail,
-    errorCode,
-  }).toEqual({
-    action: data.action,
-    outcome: contractCase.frame.outcome,
-    message: data.reason,
-    errorType: data.errorType,
-    errorDetail: data.errorDetail,
-    errorCode: data.errorCode,
-  })
 }
 
 describe('bots admin actions', () => {
@@ -166,8 +114,8 @@ describe('bots admin actions', () => {
 
     await readWireContract('action/bot_create.json', SAMPLES).prove({
       request: (contractCase) => sends(contractCase, create),
-      created: (contractCase) => succeeds(contractCase, create),
-      refused: (contractCase) => isRefused(contractCase, create),
+      created: (contractCase) => settles(contractCase, 'success', create),
+      refused: (contractCase) => settles(contractCase, 'refused', create),
     })
   })
 
@@ -177,8 +125,8 @@ describe('bots admin actions', () => {
 
     await readWireContract('action/bot_update.json', SAMPLES).prove({
       request: (contractCase) => sends(contractCase, update),
-      saved: (contractCase) => succeeds(contractCase, update),
-      refused: (contractCase) => isRefused(contractCase, update),
+      saved: (contractCase) => settles(contractCase, 'success', update),
+      refused: (contractCase) => settles(contractCase, 'refused', update),
     })
   })
 
@@ -187,8 +135,8 @@ describe('bots admin actions', () => {
 
     await readWireContract('action/bot_delete.json', SAMPLES).prove({
       request: (contractCase) => sends(contractCase, remove),
-      deleted: (contractCase) => succeeds(contractCase, remove),
-      refused: (contractCase) => isRefused(contractCase, remove),
+      deleted: (contractCase) => settles(contractCase, 'success', remove),
+      refused: (contractCase) => settles(contractCase, 'refused', remove),
     })
   })
 })

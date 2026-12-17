@@ -8,7 +8,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
@@ -22,14 +22,11 @@ use Hilos\Core\Page\SignalRouteConfig;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Database\Database;
-use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
-use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos;
 use Hilos\Pages\Appearance\AbstractHilosAppearancePage;
 use Hilos\Pages\Appearance\DTO\HilosAppearanceDefaultThemeSetActionDTO;
@@ -43,10 +40,36 @@ use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Theme\ThemeSettingsCatalog;
-use Hilos\Users\AccountStandingResolver;
+
+/** Mounts the theme settings and account-standing tables before the rollback scope opens. */
+abstract class AppearanceWireEnvironment extends AdminSettingsWireEnvironment
+{
+    /** @return class-string<Hilos> Project mounting Appearance and its table */
+    protected function app(): string
+    {
+        return AppearanceWireApp::class;
+    }
+
+    /** @return class-string<CatalogProviderInterface> Settings catalog of the section */
+    protected function settingsCatalog(): string
+    {
+        return ThemeSettingsCatalog::class;
+    }
+
+    /** @return TableContext The settings write table and the Appearance read table */
+    protected function tables(): TableContext
+    {
+        return new class extends TableContext {
+            /** Registers the settings write table and the Appearance read table. */
+            public function configure(): void
+            {
+                $this->register(HilosSettingsTable::TABLE, new HilosSettingsTable());
+                $this->register(HilosAppearanceSettingsTable::TABLE, new HilosAppearanceSettingsTable());
+            }
+        };
+    }
+}
 
 #[IntegrationTest]
 final class HilosAppearanceWireContractTest extends AppearanceWireEnvironment
@@ -156,20 +179,9 @@ final class HilosAppearanceWireContractTest extends AppearanceWireEnvironment
      */
     private function readRequest(WireContractCase $case, string $action): WebSocketActionSignalDTO
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ACCEPT_KEY;
-        $client->acceptedActions = [$action];
-        $client->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        $request = $signal->data;
-        self::assertSame(self::ACCEPT_KEY, $request->acceptKey);
+        $request = WireContractServer::receiveAction($case->json(), self::ACCEPT_KEY, [$action]);
         self::assertSame($action, $request->action);
         self::assertSame(self::REQUEST_ID, $request->requestId);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
         return $request;
     }
@@ -227,93 +239,6 @@ final class HilosAppearanceWireContractTest extends AppearanceWireEnvironment
         $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
 
         return new HilosPageFactory($agent, AppearanceWireApp::class);
-    }
-}
-
-/** Mounts the theme settings and account-standing tables before the rollback scope opens. */
-abstract class AppearanceWireEnvironment extends FrameworkRollbackIntegrationTestCase
-{
-    private const array TABLES = ['hilos_user_merge', 'hilos_account_deletion'];
-
-    /** @var class-string<Hilos> Previous facade */
-    private string $previousApp = Hilos::class;
-    private ?BrowserContext $previousBrowser = null;
-    private ?SettingsAccessor $previousSettings = null;
-    private ?TableContext $previousTables = null;
-
-    /** @var list<string> Tables created during setup */
-    private array $createdTables = [];
-
-    /** Mounts the catalog, administrator connection, and read and write tables. */
-    protected function prepareIntegrationEnvironment(): void
-    {
-        $this->previousApp = Hilos::appClass();
-        $this->previousBrowser = Hilos::$browser;
-        $this->previousSettings = Hilos::$setting;
-        $this->previousTables = Hilos::$table;
-        parent::prepareIntegrationEnvironment();
-
-        foreach (self::TABLES as $table) {
-            self::runStub($table, down: false);
-            $this->createdTables[] = $table;
-        }
-        Schema::reset();
-        Schema::initialize();
-        AccountStandingResolver::forgetAll();
-        AppearanceWireApp::initBrowser(new IdentityTestBrowser(1, true));
-        Hilos::$setting = new SettingsAccessor(ThemeSettingsCatalog::class);
-        Hilos::$sr = new class extends SignalRouter {
-            /** @return class-string<Hilos> Project mounting Appearance and its table */
-            protected function hilosClass(): string
-            {
-                return AppearanceWireApp::class;
-            }
-        };
-        Hilos::$table = new class extends TableContext {
-            /** Registers the settings write table and the Appearance read table. */
-            public function configure(): void
-            {
-                $this->register(HilosSettingsTable::TABLE, new HilosSettingsTable());
-                $this->register(HilosAppearanceSettingsTable::TABLE, new HilosAppearanceSettingsTable());
-            }
-        };
-        Hilos::$table->configure();
-    }
-
-    /** Drops additional schema after rollback and restores the original facade. */
-    protected function releaseIntegrationEnvironment(): void
-    {
-        try {
-            AccountStandingResolver::forgetAll();
-            foreach (array_reverse($this->createdTables) as $table) {
-                self::runStub($table, down: true);
-            }
-        } finally {
-            $this->createdTables = [];
-            try {
-                parent::releaseIntegrationEnvironment();
-            } finally {
-                $this->previousApp::initBrowser($this->previousBrowser);
-                if ($this->previousBrowser === null) {
-                    Hilos::resetBrowser();
-                }
-                Hilos::$setting = $this->previousSettings;
-                Hilos::$table = $this->previousTables;
-            }
-        }
-    }
-
-    /**
-     * @param string $table Name of an existing framework migration stub
-     * @param bool $down Whether to execute its drop statement
-     */
-    private static function runStub(string $table, bool $down): void
-    {
-        $name = 'create_' . $table;
-        if ($down) {
-            $name .= '_down';
-        }
-        Database::sqlRun((string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/' . $name . '.sql'));
     }
 }
 

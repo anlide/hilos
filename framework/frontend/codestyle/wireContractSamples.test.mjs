@@ -1,13 +1,6 @@
-import {
-  copyFileSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { URL } from 'node:url'
 import { expect, it } from 'vitest'
 import { checkSampleAddresses } from '../../../scripts/check-wire-contract-samples.mjs'
 
@@ -15,14 +8,6 @@ const PING = 'framework/tests/wire-contracts/frame/ping.json'
 const BINARY = 'framework/tests/wire-contracts/frame/frame_binary.json'
 const ACKNOWLEDGEMENT =
   'framework/tests/wire-contracts/frame/action_success.json'
-const PHP_FIXTURE = new URL(
-  '../../tests/CodeStyle/Fixtures/WireContractTree/',
-  import.meta.url,
-)
-const BROWSER_FIXTURE = new URL(
-  'fixtures/wireContractCoverage/tree/',
-  import.meta.url,
-)
 
 it('keeps a mixed-direction sample with a declaration from either reader', () => {
   withSampleTree((root) => {
@@ -49,28 +34,15 @@ it('keeps a mixed-direction sample with a declaration from either reader', () =>
 
 it('matches owner and kind at product addresses, including owners with no declarations', () => {
   withSampleTree((root) => {
-    const fixtures = [
-      [PHP_FIXTURE, 'demo/empty/tests/wire-contracts/action/alpha_post.json'],
-      [
-        BROWSER_FIXTURE,
-        'demo/empty/tests/wire-contracts/frame/garden_watered.json',
-      ],
-      [PHP_FIXTURE, 'framework/tests/wire-contracts/action/orphan.json'],
-      [PHP_FIXTURE, 'framework/tests/wire-contracts/frame/covered.json'],
-      [
-        BROWSER_FIXTURE,
-        'framework/tests/wire-contracts/frame/garden_weeded.json',
-      ],
-      [
-        BROWSER_FIXTURE,
-        'framework/tests/wire-contracts/frame/lamp_retired.json',
-      ],
+    const orphans = [
+      'demo/empty/tests/wire-contracts/action/alpha_post.json',
+      'demo/empty/tests/wire-contracts/frame/garden_watered.json',
+      'framework/tests/wire-contracts/action/orphan.json',
+      'framework/tests/wire-contracts/frame/covered.json',
+      'framework/tests/wire-contracts/frame/garden_weeded.json',
+      'framework/tests/wire-contracts/frame/lamp_retired.json',
     ]
-    for (const [fixture, address] of fixtures) {
-      const file = join(root, address)
-      mkdirSync(dirname(file), { recursive: true })
-      copyFileSync(new URL(address, fixture), file)
-    }
+    for (const address of orphans) writeSample(root, address)
     writeSample(
       root,
       'demo/garden/tests/wire-contracts/frame/garden_weeded.json',
@@ -94,7 +66,7 @@ it('matches owner and kind at product addresses, including owners with no declar
           'demo/orchard/tests/wire-contracts/frame/garden_weeded.json',
         ],
       ),
-    ).toEqual(fixtures.map(([, address]) => orphan(address)))
+    ).toEqual(orphans.map(orphan))
   })
 })
 

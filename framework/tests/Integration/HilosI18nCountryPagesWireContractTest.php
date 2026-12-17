@@ -16,7 +16,6 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Table\Context\TableContext;
@@ -82,10 +81,8 @@ final class HilosI18nCountryPagesWireContractTest extends CountryActionsWireEnvi
 
             $signal = Hilos::$sr->getNextQueuedSignal();
             self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $signal?->signalName->getName());
-            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-            self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
             WireContract::read($address)->prove([
-                'admin' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($signal)),
+                'admin' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::addressed($signal, self::ACCEPT_KEY)),
             ]);
         } finally {
             SourceInterestRegistry::releaseConsumer(SourceConsumer::page(self::ACCEPT_KEY));

@@ -877,9 +877,7 @@ final class LogStoreAgentFollowTest extends TestCase
         $change($agent);
         $signal = Hilos::$sr->getNextQueuedSignal();
         self::assertNotNull($signal);
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($signal));
+        $case->assertSent(WireContractServer::addressed($signal, self::ACCEPT_KEY));
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 

@@ -55,7 +55,7 @@ import {
   readWireContract,
   type WireContractCase,
 } from '../../wireContract/wireContract.js'
-import { openLogsPage } from './openLogsPage.js'
+import { openWirePage } from '../../wireContract/wireSocket.js'
 
 function row(
   overrides: Partial<HilosLogRotationRow> = {},
@@ -594,7 +594,7 @@ describe('rotation takeout wire contracts', () => {
     },
   ] as const)('settles $action from the batch owner', async (proof) => {
     function dispatch() {
-      const page = openLogsPage(HilosPages.LOGS_ROTATIONS)
+      const page = openWirePage(HilosPages.LOGS_ROTATIONS)
       const actions = createHilosLogRotationsActions(page)
       const handle = actions[proof.send](row())
       return {

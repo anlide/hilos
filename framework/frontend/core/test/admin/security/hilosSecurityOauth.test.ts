@@ -15,13 +15,12 @@ import {
 } from '../../../src/admin/security/hilosSecurityOauth.js'
 import { createHilosOAuthProviderHead } from '../../../src/admin/security/index.js'
 import {
-  ActionError,
-  ActionLifecycle,
   type ActionHandle,
+  type ActionLifecycle,
   type ActionResult,
 } from '../../../src/connection/actionLifecycle.js'
 import {
-  HilosConnection,
+  type HilosConnection,
   type TableViewportDescriptor,
 } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
@@ -33,8 +32,13 @@ import {
   bindPageScope,
   PAGE_SIGNAL_SCHEMAS,
 } from '../../../src/subscription/bindPageScope.js'
-import { Socket } from '../../status/fixtures.js'
+import {
+  sessionActionProof,
+  unansweredRequestProof,
+  type SessionActionSender,
+} from '../../wireContract/sessionActionProof.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
+import { openWireSocket } from '../../wireContract/wireSocket.js'
 
 it.each([
   ['oauth:oauth:github', 'oauth:github'],
@@ -533,22 +537,11 @@ const clientId = 'wire-client'
 
 /** Opens the OAuth SDK on a fresh socket so the first action has request id 1. */
 function oauthWireConnection() {
-  const socket = new Socket()
-  const connection = new HilosConnection({
-    url: 'ws://oauth.example/ws',
-    webSocketFactory: () => socket,
-    projectSchemas: PAGE_SIGNAL_SCHEMAS,
+  const { socket, connection, scopes, actions } = openWireSocket({
+    kind: 'page',
   })
-  const scopes = new ScopeManager()
-  const context = {
-    connection,
-    scopes,
-    actions: new ActionLifecycle(connection),
-  }
-  connection.connect()
-  socket.emit('open')
 
-  return { context, socket }
+  return { context: { connection, scopes, actions }, socket }
 }
 
 /**
@@ -571,43 +564,16 @@ async function proveOAuthAction(
   success: ActionResult,
   reason: string,
 ): Promise<void> {
+  const send: SessionActionSender = (context) =>
+    submit(createHilosSecurityOauthActions(context))
   await contract.prove({
-    request: async (contractCase) => {
-      const { context, socket } = oauthWireConnection()
-      const { done } = submit(createHilosSecurityOauthActions(context))
-      const closed = expect(done).rejects.toBeInstanceOf(ActionError)
-      try {
-        contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
-      } finally {
-        context.connection.close()
-        await closed
-      }
-    },
-    [accepted]: async (contractCase) => {
-      const { context, socket } = oauthWireConnection()
-      try {
-        const { done } = submit(createHilosSecurityOauthActions(context))
-        socket.emit('message', { data: contractCase.text })
-        await expect(done).resolves.toEqual(success)
-      } finally {
-        context.connection.close()
-      }
-    },
-    refused: async (contractCase) => {
-      const { context, socket } = oauthWireConnection()
-      try {
-        const { done } = submit(createHilosSecurityOauthActions(context))
-        const refusal = expect(done).rejects.toMatchObject({
-          action,
-          outcome: 'fail',
-          message: reason,
-        })
-        socket.emit('message', { data: contractCase.text })
-        await refusal
-      } finally {
-        context.connection.close()
-      }
-    },
+    request: unansweredRequestProof(send, PAGE_SIGNAL_SCHEMAS),
+    [accepted]: sessionActionProof(send, success, PAGE_SIGNAL_SCHEMAS),
+    refused: sessionActionProof(
+      send,
+      { action, reason, errorCode: undefined },
+      PAGE_SIGNAL_SCHEMAS,
+    ),
   })
 }
 

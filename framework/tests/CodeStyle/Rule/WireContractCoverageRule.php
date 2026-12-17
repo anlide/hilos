@@ -304,28 +304,32 @@ final class WireContractCoverageRule implements CrossFileRule
      */
     public function readDeclarations(SourceIndex $index): array
     {
-        $read = [
-            ...$this->readAnchors($index),
-            ...$this->readFrames($index),
-            ...$this->readTextFrames($index),
-            ...$this->readBinaryFrames($index),
-        ];
+        $read = [...$this->readAnchors($index), ...$this->readFrameReader($index)];
         $pageAddresses = [];
+        $pageNames = [];
         foreach ($index->classes() as $class) {
-            $owner = $this->ownerOf($class->path);
-            if ($owner !== null && isset($class->qualifiedConstants[self::PAGE]) && $this->reaches($index, $class, $this->pageBase)) {
-                $name = $this->literal($index, $class, $class->qualifiedConstants[self::PAGE], []);
-                if ($name !== null) {
-                    $pageAddresses[$this->samplePath(['owner' => $owner, 'kind' => self::KIND_PAGE, 'name' => $name])] = true;
-                } elseif (strcasecmp($class->name, $this->pageBase) !== 0) {
-                    $read[] = $this->unresolved($class->path, $class->line, $class->shortName() . '::' . self::PAGE);
-                }
+            if (!isset($class->qualifiedConstants[self::PAGE])) {
+                continue;
             }
+            $name = $this->literal($index, $class, $class->qualifiedConstants[self::PAGE], []);
+            $owner = $this->ownerOf($class->path);
+            $page = $owner !== null && $this->reaches($index, $class, $this->pageBase);
+            if ($name !== null) {
+                $pageNames[$class->name] = $name;
+                if ($page) {
+                    $pageAddresses[$this->samplePath(['owner' => $owner, 'kind' => self::KIND_PAGE, 'name' => $name])] = true;
+                }
+            } elseif ($page && strcasecmp($class->name, $this->pageBase) !== 0) {
+                $pageNames[$class->name] = null;
+                $read[] = $this->unresolved($class->path, $class->line, $class->shortName() . '::' . self::PAGE);
+            }
+        }
+        foreach ($index->classes() as $class) {
             $read = [
                 ...$read,
                 ...$this->readActions($index, $class, self::ACTIONS, $this->pageBase),
                 ...$this->readActions($index, $class, self::AGENT_ACTIONS, $this->agentBase),
-                ...$this->readPageReply($index, $class),
+                ...$this->readPageReply($index, $class, $pageNames),
                 ...$this->readReaderOverride($index, $class),
             ];
         }
@@ -494,9 +498,11 @@ final class WireContractCoverageRule implements CrossFileRule
     /**
      * @param SourceIndex $index Indexed source tree
      * @param ClassRecord $class Class whose own BROWSER is read
+     * @param array<string, ?string> $pageNames Name of every PAGE that could be read, by declaring class; null for a page's own
+     *     PAGE that cannot be read and is already reported at its declaration
      * @return list<array<string, int|string>|Violation> The page reply it declares, a line when it cannot be read, or nothing
      */
-    private function readPageReply(SourceIndex $index, ClassRecord $class): array
+    private function readPageReply(SourceIndex $index, ClassRecord $class, array $pageNames): array
     {
         if (!isset($class->qualifiedConstants[self::BROWSER]) || !$this->reaches($index, $class, $this->pageBase)) {
             return [];
@@ -521,18 +527,14 @@ final class WireContractCoverageRule implements CrossFileRule
         }
 
         $declarer = $this->declaringClass($index, $class, self::PAGE);
-        $name = $declarer === null ? null : $this->literal($index, $declarer, $declarer->qualifiedConstants[self::PAGE], []);
-        if ($declarer === null || $name === null) {
-            if ($declarer !== null
-                && strcasecmp($declarer->name, $this->pageBase) !== 0
-                && $this->ownerOf($declarer->path) !== null
-                && $this->reaches($index, $declarer, $this->pageBase)
-            ) {
-                // The declaration itself is reported once, even when several pages use it.
-                return [];
-            }
+        if ($declarer === null || !array_key_exists($declarer->name, $pageNames)) {
             return [$this->unresolved($class->path, $class->line, $class->shortName()
                 . ' answers a page subscription through BROWSER, and its PAGE')];
+        }
+        $name = $pageNames[$declarer->name];
+        if ($name === null) {
+            // The declaration itself is reported once, even when several pages use it.
+            return [];
         }
         $by = $declarer->shortName() . '::' . self::PAGE;
         $owner = $this->ownerOf($declarer->path);
@@ -573,22 +575,46 @@ final class WireContractCoverageRule implements CrossFileRule
     }
 
     /**
+     * The frame reader is found once for its three readings: a reader the index does not hold, one
+     * outside the owners and a handleFrame that is gone are each a single line, given here.
+     *
      * @param SourceIndex $index Indexed source tree
-     * @return list<array<string, int|string>|Violation> A contract per `case` label of the reader's onFrame, a line per unreadable one
+     * @return list<array<string, int|string>|Violation> The frame contracts the reader declares and a line per unreadable one
      */
-    private function readFrames(SourceIndex $index): array
+    private function readFrameReader(SourceIndex $index): array
     {
         $reader = $index->find($this->frameReader);
         if ($reader === null) {
             return [$this->missingAnchor("frame reader {$this->frameReader}", 'no frame a browser sends is read')];
         }
-
-        $by = $reader->shortName() . '::' . self::ON_FRAME;
         $owner = $this->ownerOf($reader->path);
         if ($owner === null) {
-            return [$this->outsideOwners($reader, $by)];
+            return [$this->outsideOwners($reader, $reader->shortName() . '::' . self::ON_FRAME)];
         }
 
+        $read = $this->readFrames($index, $reader, $owner);
+        $dispatch = $reader->methods[strtolower(self::HANDLE_FRAME)] ?? null;
+        if ($dispatch === null) {
+            return [...$read, $this->missingAnchor("text frame reader {$this->frameReader}::" . self::HANDLE_FRAME,
+                'no text frame a browser sends is read')];
+        }
+
+        return [
+            ...$read,
+            ...$this->readTextFrames($index, $reader, $owner, $dispatch),
+            ...$this->readBinaryFrames($index, $reader, $owner, $dispatch),
+        ];
+    }
+
+    /**
+     * @param SourceIndex $index Indexed source tree
+     * @param ClassRecord $reader The frame reader
+     * @param string $owner Directory of the reader's owner
+     * @return list<array<string, int|string>|Violation> A contract per `case` label of the reader's onFrame, a line per unreadable one
+     */
+    private function readFrames(SourceIndex $index, ClassRecord $reader, string $owner): array
+    {
+        $by = $reader->shortName() . '::' . self::ON_FRAME;
         $method = $reader->methods[strtolower(self::ON_FRAME)] ?? null;
         $labels = $method === null ? [] : $this->caseLabels($method);
         if ($labels === []) {
@@ -615,26 +641,17 @@ final class WireContractCoverageRule implements CrossFileRule
     /**
      * A text frame that is not JSON never reaches onFrame: handleFrame tells it apart by comparing
      * the frame's whole payload with a constant, and each such comparison is a frame contract named
-     * by the constant's value. A reader the index does not hold, or one outside the owners, is a line
-     * readFrames already gives.
+     * by the constant's value.
      *
      * @param SourceIndex $index Indexed source tree
+     * @param ClassRecord $reader The frame reader
+     * @param string $owner Directory of the reader's owner
+     * @param MethodRecord $method The reader's handleFrame
      * @return list<array<string, int|string>|Violation> A contract per payload comparison of the reader's handleFrame, a line per
-     *     unreadable one, or the line of a handleFrame that is gone
+     *     unreadable one
      */
-    private function readTextFrames(SourceIndex $index): array
+    private function readTextFrames(SourceIndex $index, ClassRecord $reader, string $owner, MethodRecord $method): array
     {
-        $reader = $index->find($this->frameReader);
-        $owner = $reader === null ? null : $this->ownerOf($reader->path);
-        if ($reader === null || $owner === null) {
-            return [];
-        }
-
-        $method = $reader->methods[strtolower(self::HANDLE_FRAME)] ?? null;
-        if ($method === null) {
-            return [$this->missingAnchor("text frame reader {$this->frameReader}::" . self::HANDLE_FRAME, 'no text frame a browser sends is read')];
-        }
-
         $by = $reader->shortName() . '::' . self::HANDLE_FRAME;
         try {
             $comparisons = $this->payloadComparisons($method);
@@ -665,20 +682,16 @@ final class WireContractCoverageRule implements CrossFileRule
 
     /**
      * The binary payload reaches the queue through handleFrame, so its address comes from the
-     * signal type queued by onFrameBinary. The reader and handleFrame themselves are checked above.
+     * signal type queued by onFrameBinary.
      *
      * @param SourceIndex $index Indexed source tree
+     * @param ClassRecord $reader The frame reader
+     * @param string $owner Directory of the reader's owner
+     * @param MethodRecord $dispatch The reader's handleFrame
      * @return list<array<string, int|string>|Violation> The binary frame contract or a line at its unreadable declaration
      */
-    private function readBinaryFrames(SourceIndex $index): array
+    private function readBinaryFrames(SourceIndex $index, ClassRecord $reader, string $owner, MethodRecord $dispatch): array
     {
-        $reader = $index->find($this->frameReader);
-        $owner = $reader === null ? null : $this->ownerOf($reader->path);
-        $dispatch = $reader->methods[strtolower(self::HANDLE_FRAME)] ?? null;
-        if ($reader === null || $owner === null || $dispatch === null) {
-            return [];
-        }
-
         $by = $reader->shortName() . '::' . self::ON_FRAME_BINARY;
         $dispatchLine = $this->binaryDispatchLine($dispatch);
         if ($dispatchLine === null) {

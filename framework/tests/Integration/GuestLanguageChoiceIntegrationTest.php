@@ -62,7 +62,6 @@ use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -289,8 +288,8 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
         $request = null;
         WireContract::read('action/hilos_browser_erase.json')->prove([
             'request' => function (WireContractCase $case) use (&$request): void {
-                $request = $case->json();
-                $this->dispatchBrowserErase($request);
+                $request = $case;
+                $this->dispatchBrowserErase($case);
             },
             'success' => fn (WireContractCase $case) => $this->assertBrowserEraseSuccess($case),
             'refused' => function (WireContractCase $case) use (&$request): void {
@@ -572,34 +571,22 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
         $this->dispatch($acceptKey, $action->action, $dto, $requestId);
     }
 
-    /** @param string $json Browser request from the shared sample */
-    private function dispatchBrowserErase(string $json): void
+    /** @param WireContractCase $case Browser request from the shared sample */
+    private function dispatchBrowserErase(WireContractCase $case): void
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::TAB_A;
-        $client->acceptedActions = array_keys($this->sessions::AGENT_ACTIONS);
-        $client->acceptJson($json);
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        $request = $signal->data;
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
-        self::assertSame(self::TAB_A, $request->acceptKey);
-        self::assertSame(HilosSignalConstants::HILOS_BROWSER_ERASE, $request->action);
-        self::assertSame('1', $request->requestId);
-        self::assertSame([], $request->data);
-
-        $destination = $this->agentDestination($signal);
-        self::assertSame($this->sessions::AGENT_TYPE, $destination->agentType);
-        self::assertInstanceOf(
+        $request = $this->assertWireRequest(
+            $case,
+            $this->sessions,
+            self::TAB_A,
+            HilosSignalConstants::HILOS_BROWSER_ERASE,
             BrowserEraseActionDTO::class,
-            Hilos::$sr->createAgentActionPayloadDTO($request->action, $request->data, $destination->agentType),
+            '1',
+            [],
         );
         $router = new PageSignalRouter(new HilosPageFactory($this->sessions, GuestLanguageChoiceTestHilos::class), new ActionRouteConfig());
         ExecutionContext::run(
             new ExecutionFrame(agentId: $this->sessions->getId()),
-            static fn () => $router->dispatchAction($request, SignalSource::describe($signal->signalSource)),
+            static fn () => $router->dispatchAction($request, SignalSource::WEBSOCKET),
         );
     }
 
@@ -680,9 +667,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
         ));
         self::assertCount(1, $answers);
         self::assertSame($name, $answers[0]->signalName->getName());
-        self::assertInstanceOf(WebSocketSignalData::class, $answers[0]->data);
-        self::assertSame(self::TAB_A, $answers[0]->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($answers[0]));
+        $case->assertSent(WireContractServer::addressed($answers[0], self::TAB_A));
 
         return $answers[0];
     }

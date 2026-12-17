@@ -5,14 +5,13 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\SignalPayloadConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\PageSubscriptionProof;
-use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\TestCase;
 
 /** Covers the browser action frames at the server's inbound WebSocket handler. */
@@ -25,23 +24,12 @@ final class WebSocketClientActionFrameTest extends TestCase
     public function testAcceptsTheActionFramesOfItsWireContractSample(): void
     {
         $accept = function (WireContractCase $case): void {
-            $client = WebSocketClientTestProbe::createSocketless();
-            $client->acceptKey = 'action-client';
-            $client->acceptedActions = ['probe_action'];
-
-            $client->acceptJson($case->json());
-
-            $signal = Hilos::$sr->getNextQueuedSignal();
-            $this->assertNotNull($signal, $case->name);
-            $this->assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+            $signal = WireContractServer::receiveActionSignal($case->json(), 'action-client', ['probe_action']);
             $this->assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $signal->signalName->getName());
-            $this->assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-            $this->assertSame('action-client', $signal->data->acceptKey);
             $this->assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $signal->data->action);
             $this->assertSame($case->frame[SignalPayloadConstants::FIELD_DATA], $signal->data->data);
             $this->assertSame($case->frame[SignalPayloadConstants::FIELD_REQUEST_ID] ?? null, $signal->data->requestId);
             $this->assertSame($case->frame[PageSubscriptionProof::pageSubscriptionProof] ?? null, $signal->data->pageSubscriptionProof);
-            $this->assertNull(Hilos::$sr->getNextQueuedSignal());
         };
 
         WireContract::read('frame/action.json')->prove([

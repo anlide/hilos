@@ -29,7 +29,6 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
@@ -162,11 +161,7 @@ abstract class ChangeLogSectionPagesEnvironment extends BrowserContextAdminViewM
             $router->dispatchPageSubscribe($request, '', $pageClass::PAGE);
         });
 
-        $signal = $this->takePageResponseSignal();
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
-
-        return WireContractServer::frame($signal);
+        return WireContractServer::frame(WireContractServer::pageResponse($acceptKey, $pageClass::PAGE));
     }
 
     /** @return SignalDTO The single page response in the router queue */

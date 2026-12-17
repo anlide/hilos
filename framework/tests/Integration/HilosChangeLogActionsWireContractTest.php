@@ -6,7 +6,6 @@ namespace Hilos\Tests\Integration;
 
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
 use Hilos\Core\Execution\ExecutionContext;
@@ -50,7 +49,6 @@ use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 
 require_once __DIR__ . '/ChangeLogSectionPagesIntegrationTest.php';
 
@@ -191,19 +189,10 @@ final class HilosChangeLogActionsWireContractTest extends ChangeLogSectionPagesE
         string $requestId = self::REQUEST_ID,
     ): WebSocketActionSignalDTO {
         Hilos::$sr = new SignalRouter();
-        $socket = WebSocketClientTestProbe::createSocketless();
-        $socket->acceptKey = self::ACCEPT_KEY;
-        $socket->acceptedActions = [$expected->getAction()];
-        $socket->acceptJson($case->json());
+        $request = WireContractServer::receiveAction($case->json(), self::ACCEPT_KEY, [$expected->getAction()]);
+        self::assertSame($this->request($expected, $requestId)->toArray(), $request->toArray(), $case->name);
 
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame($this->request($expected, $requestId)->toArray(), $signal->data->toArray(), $case->name);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
-
-        return $signal->data;
+        return $request;
     }
 
     private function dispatch(WebSocketActionSignalDTO $request): string

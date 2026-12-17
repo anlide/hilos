@@ -6,8 +6,10 @@ namespace Hilos\Tests\Integration;
 
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use Hilos\Users\DTO\AccountMergeActionDTO;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Auth\AccountOperation\AccountMergeCoordinator;
@@ -208,14 +210,16 @@ final class AccountMergeBrowserStartIntegrationTest extends HilosSessionIntegrat
             $ack = Hilos::$sr->getNextQueuedSignal();
             self::assertNotNull($ack);
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
-            UsersActionWire::assertAnswer($case, $ack, $acceptKey);
+            $case->assertSent(WireContractServer::addressed($ack, $acceptKey));
 
             return $ack;
         };
 
         try {
             WireContract::read('action/hilos_user_merge.json')->prove([
-                'request' => fn (WireContractCase $case) => $wire->receive($case, $acceptKey, $action, AccountMergeActionDTO::class, $payload),
+                'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                    $case, $wire->factory(), $acceptKey, $action, AccountMergeActionDTO::class, $payload,
+                ),
                 'refused' => function (WireContractCase $case) use ($dispatch): void {
                     Database::sqlRun('DELETE FROM `hilos_step_up`');
                     $dispatch($case);

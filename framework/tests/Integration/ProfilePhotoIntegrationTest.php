@@ -202,13 +202,11 @@ final class ProfilePhotoIntegrationTest extends ProfileIntegrationTestCase
         );
         $errors = $this->signalsNamed(SignalConstants::ACTION_ERROR);
         self::assertCount(1, $errors);
-        self::assertInstanceOf(WebSocketSignalData::class, $errors[0]->data);
-        self::assertSame(self::ACCEPT_KEY, $errors[0]->data->targetAcceptKey);
 
         $this->proveProfileWireAction(WireContract::read('action/hilos_profile_photo_set.json'), $action, $dto, [
             'accepted' => $accepted,
             'upload-missing' => $missing,
-            'check-unavailable' => WireContractServer::frame($errors[0]),
+            'check-unavailable' => WireContractServer::addressed($errors[0], self::ACCEPT_KEY),
         ]);
     }
 
@@ -823,9 +821,7 @@ final class ProfilePhotoIntegrationTest extends ProfileIntegrationTestCase
     private static function assertCheckingWireFrame(WireContractCase $case, array $frames): void
     {
         self::assertCount(1, $frames);
-        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-        self::assertSame(self::ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($frames[0]));
+        $case->assertSent(WireContractServer::addressed($frames[0], self::ACCEPT_KEY));
     }
 
     /**

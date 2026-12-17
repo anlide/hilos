@@ -40,7 +40,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
@@ -144,9 +143,7 @@ final class StatusWorksActionsIntegrationTest extends FrameworkIntegrationTestCa
                 $frames = $this->env->drain();
                 self::assertCount(1, $frames);
                 self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
-                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
-                $case->assertSent(WireContractServer::frame($frames[0]));
+                $case->assertSent(WireContractServer::addressed($frames[0], 'ak-status'));
             },
         ]);
     }
@@ -584,15 +581,7 @@ final class StatusWorksActionsIntegrationTest extends FrameworkIntegrationTestCa
         return [
             $requestCase => function (WireContractCase $case) use ($action, $requestId, $payload, &$ack): void {
                 self::assertSame([], $this->env->drain());
-                $socket = WebSocketClientTestProbe::createSocketless();
-                $socket->acceptKey = 'ak-status';
-                $socket->acceptedActions = [$action];
-                $socket->acceptJson($case->json());
-                $frames = $this->env->drain();
-                self::assertCount(1, $frames);
-                self::assertSame(SignalTypeConstants::ACTION, $frames[0]->signalType->getType());
-                $request = $frames[0]->data;
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+                $request = WireContractServer::receiveAction($case->json(), 'ak-status', [$action]);
                 self::assertSame(new WebSocketActionSignalDTO('ak-status', $action, $payload, $requestId)->toArray(), $request->toArray());
 
                 $this->env->gatekeeper->dispatchAction($request, SignalSource::WEBSOCKET);

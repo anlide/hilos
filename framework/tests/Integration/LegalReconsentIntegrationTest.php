@@ -48,13 +48,11 @@ use Hilos\Legal\LegalSettingsCatalog;
 use Hilos\Legal\LegalSignificance;
 use Hilos\Pages\AbstractHilosProfileAgreementsHistoryPage;
 use Hilos\Pages\AbstractHilosProfileAgreementsPage;
-use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\AccountStandingChangeSubscriber;
 use Hilos\Users\AccountStandingResolver;
 
@@ -490,16 +488,7 @@ final class LegalReconsentIntegrationTest extends ProfileIntegrationTestCase
      */
     private function routeLegalWireAction(PageSignalRouter $router, WireContractCase $case, string $acceptKey): void
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = $acceptKey;
-        $client->acceptedActions = array_keys($this->library::AGENT_ACTIONS);
-        $client->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame($acceptKey, $signal->data->acceptKey);
+        $signal = WireContractServer::receiveActionSignal($case->json(), $acceptKey, array_keys($this->library::AGENT_ACTIONS));
         self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $signal->data->action);
         self::assertSame($case->frame[SignalPayloadConstants::FIELD_REQUEST_ID], $signal->data->requestId);
 
@@ -522,9 +511,7 @@ final class LegalReconsentIntegrationTest extends ProfileIntegrationTestCase
     {
         $signal = $this->takeLegalWireSignal(SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR);
         self::assertSame($name, $signal->signalName->getName());
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($signal));
+        $case->assertSent(WireContractServer::addressed($signal, $acceptKey));
     }
 
     private function prepareAgreementSubscriptions(): void
@@ -549,9 +536,8 @@ final class LegalReconsentIntegrationTest extends ProfileIntegrationTestCase
 
         $signal = $this->takeLegalWireSignal(SignalTypeConstants::PAGE_RESPONSE);
         self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
         self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-        $case->assertSent(WireContractServer::frame($signal));
+        $case->assertSent(WireContractServer::addressed($signal, self::ACCEPT_KEY));
     }
 
     /**

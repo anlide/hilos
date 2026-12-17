@@ -17,7 +17,6 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Log\DTO\LogsTakeoutConfirmSignalData;
@@ -131,12 +130,7 @@ final class HilosLogRotationsActionsWireTest extends TestCase
     ): void {
         WireContract::read($file)->prove([
             'request' => function (WireContractCase $case) use ($forward, $expected): void {
-                $client = WebSocketClientTestProbe::createSocketless();
-                $client->acceptKey = self::READER;
-                $client->acceptedActions = array_keys(LogsWireRotations::ACTIONS);
-                $client->acceptJson($case->json());
-                $request = Hilos::$sr->getNextQueuedSignal()?->data;
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $request);
+                $request = WireContractServer::receiveAction($case->json(), self::READER, array_keys(LogsWireRotations::ACTIONS));
                 $handover = $this->dispatch($request, $forward);
                 self::assertEquals($expected, $handover->data);
             },
@@ -192,9 +186,7 @@ final class HilosLogRotationsActionsWireTest extends TestCase
             $signal = Hilos::$sr->getNextQueuedSignal();
         } while ($signal?->signalName->getName() === HilosSignalConstants::LOGS_NODE_INDEX_REPORT);
         self::assertSame($reply, $signal?->signalName->getName());
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame(self::READER, $signal->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($signal));
+        $case->assertSent(WireContractServer::addressed($signal, self::READER));
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 }

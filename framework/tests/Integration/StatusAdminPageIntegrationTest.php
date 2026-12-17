@@ -31,7 +31,6 @@ use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
@@ -77,7 +76,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -461,9 +459,7 @@ final class StatusAdminPageIntegrationTest extends FrameworkIntegrationTestCase
                 $frames = $this->drain();
                 self::assertCount(1, $frames);
                 self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frames[0]->signalName->getName());
-                self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-                self::assertSame('ak-status', $frames[0]->data->targetAcceptKey);
-                $case->assertSent(WireContractServer::frame($frames[0]));
+                $case->assertSent(WireContractServer::addressed($frames[0], 'ak-status'));
             },
         ]);
     }
@@ -503,18 +499,9 @@ final class StatusAdminPageIntegrationTest extends FrameworkIntegrationTestCase
     private function receiveIncidentAction(WireContractCase $case, WebSocketActionSignalDTO $expected): WebSocketActionSignalDTO
     {
         $this->drain();
-        $socket = WebSocketClientTestProbe::createSocketless();
-        $socket->acceptKey = $expected->acceptKey;
-        $socket->acceptedActions = [$expected->action];
-        $socket->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame($expected->toArray(), $signal->data->toArray(), "Status request in case {$case->name}");
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
-        return $signal->data;
+        $request = WireContractServer::receiveAction($case->json(), $expected->acceptKey, [$expected->action]);
+        self::assertSame($expected->toArray(), $request->toArray(), "Status request in case {$case->name}");
+        return $request;
     }
 
     /**

@@ -110,8 +110,22 @@ const PHP_TEST_ENDINGS = ['Test.php']
 /** File name endings that make a browser file a test — twin of WireContractCoverageRule::TEST_ENDINGS. */
 const BROWSER_TEST_ENDINGS = ['.test.ts', '.test.tsx']
 
-/** Sources a browser declaration may stand in; a browser test among them declares nothing. */
-const SOURCE_ENDINGS = ['.ts', '.tsx', '.vue']
+/** Sources a browser declaration or a send may stand in. */
+const SOURCE_ENDINGS = ['.ts', '.tsx', '.js', '.jsx', '.vue']
+
+/** A file name among the sources that is none: a test of any runner or a type declaration. */
+const NOT_SOURCE_NAME = /\.(?:test|spec|e2e)\.|\.d\.ts$/
+
+/** Directories among the sources that hold tests and their data, not sources. */
+const NOT_SOURCE_DIRECTORIES = [
+  '.git',
+  'vendor',
+  '__tests__',
+  'e2e',
+  'fixtures',
+  'test',
+  'tests',
+]
 
 /**
  * Paths that read samples and are no tests of a contract, from the repository
@@ -185,7 +199,7 @@ interface ConstDeclaration {
  * @returns Finished report lines in path, line and message order.
  */
 export function checkTree(root: string): string[] {
-  const { reading, contracts } = readDeclarations(root)
+  const { reading, contracts, sources } = readDeclarations(root)
   const requiringProof = contracts.filter(
     ({ first }) => !OTHER_KINDS.includes(first.type),
   )
@@ -202,8 +216,11 @@ export function checkTree(root: string): string[] {
     judge(reading, contract, proofsFor(contract.owner))
   }
   reading.findings.push(
-    ...checkBrowserSurface(root, (owner) =>
-      proofsFor(owner).browser.get(ANY_BROWSER)!,
+    ...checkBrowserSurface(
+      root,
+      sources,
+      (owner) => proofsFor(owner).browser.get(ANY_BROWSER)!,
+      { framework: FRAMEWORK, home: HOME },
     ),
   )
   return describeFindings(reading.findings)
@@ -228,6 +245,7 @@ export function readDeclaredSamples(root: string): {
 function readDeclarations(root: string): {
   reading: Reading
   contracts: Contract[]
+  sources: string[]
 } {
   const reading: Reading = {
     root,
@@ -249,7 +267,7 @@ function readDeclarations(root: string): {
   for (const path of sources) {
     if (texts.get(path)?.includes(UNKNOWN_SIGNAL)) readListeners(reading, path)
   }
-  return { reading, contracts: readContracts(reading) }
+  return { reading, contracts: readContracts(reading), sources }
 }
 
 function describeFindings(findings: Finding[]): string[] {
@@ -741,22 +759,32 @@ function demoOwners(root: string): string[] {
     : []
 }
 
-/** Every non-test source of the SDK packages and the demo frontends, sorted. */
+/**
+ * Every browser source of the SDK packages and the demo frontends, sorted:
+ * what this half reads declarations in and the browser surface reads sends in.
+ */
 function declaringSources(root: string): string[] {
   return [
     ...PACKAGES.map((name) => `${FRAMEWORK}/frontend/${name}/src`),
     ...demoOwners(root).map((owner) => `${owner}/${DEMO_SOURCES}`),
   ]
     .flatMap((directory) =>
-      filesUnder(
-        root,
-        directory,
-        (path) =>
-          SOURCE_ENDINGS.some((ending) => path.endsWith(ending)) &&
-          !BROWSER_TEST_ENDINGS.some((ending) => path.endsWith(ending)),
+      filesUnder(root, directory, (path) =>
+        isBrowserSource(path.slice(directory.length + 1)),
       ),
     )
     .sort(compareText)
+}
+
+/** A file by its path inside a source directory: no test, no test data, no type declaration. */
+function isBrowserSource(path: string): boolean {
+  const directories = path.split('/')
+  const name = directories.pop()!
+  return (
+    SOURCE_ENDINGS.some((ending) => name.endsWith(ending)) &&
+    !NOT_SOURCE_NAME.test(name) &&
+    !directories.some((directory) => NOT_SOURCE_DIRECTORIES.includes(directory))
+  )
 }
 
 /**

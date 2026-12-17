@@ -6,6 +6,7 @@ namespace Hilos\Tests\Integration;
 
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
@@ -47,6 +48,7 @@ use Hilos\Pages\Users\AbstractHilosUserPage;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\State\Item\HilosSessionRotation;
 use Hilos\Runtime\State\Item\HilosSessionToastStack;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountMergeProgress;
 use Hilos\Users\AccountMergeProgressResolver;
@@ -254,12 +256,14 @@ final class AccountMergeCancelActionIntegrationTest extends HilosSessionIntegrat
             $ack = Hilos::$sr->getNextQueuedSignal();
             self::assertNotNull($ack);
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
-            UsersActionWire::assertAnswer($case, $ack, $acceptKey);
+            $case->assertSent(WireContractServer::addressed($ack, $acceptKey));
         };
 
         try {
             WireContract::read('action/hilos_user_merge_cancel.json')->prove([
-                'request' => fn (WireContractCase $case) => $wire->receive($case, $acceptKey, $action, AccountMergeCancelActionDTO::class, $payload),
+                'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                    $case, $wire->factory(), $acceptKey, $action, AccountMergeCancelActionDTO::class, $payload,
+                ),
                 'refused' => $dispatch,
                 'accepted' => function (WireContractCase $case) use ($dispatch, $payload): void {
                     $operation = $this->open();

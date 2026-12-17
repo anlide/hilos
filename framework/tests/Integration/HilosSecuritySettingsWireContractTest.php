@@ -21,10 +21,8 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Page\ActionRouteConfig;
-use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageRouteParams;
@@ -32,14 +30,9 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Page\SignalRouteConfig;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
-use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
-use Hilos\Database\Database;
-use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
-use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos;
 use Hilos\Pages\Security\AbstractHilosSecurityImpersonationPage;
 use Hilos\Pages\Security\AbstractHilosSecuritySignInMethodsPage;
@@ -63,9 +56,28 @@ use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
-use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
-use Hilos\Users\AccountStandingResolver;
+
+/** Mounts the schema and settings browser tables before the rollback scope opens. */
+abstract class SecuritySettingsWireEnvironment extends AdminSettingsWireEnvironment
+{
+    /** @return class-string<Hilos> Test project mounting the Security section */
+    protected function app(): string
+    {
+        return SecuritySettingsWireApp::class;
+    }
+
+    /** @return class-string<CatalogProviderInterface> Settings catalog of the section */
+    protected function settingsCatalog(): string
+    {
+        return SecuritySettingsWireCatalog::class;
+    }
+
+    /** @return TableContext The four standard browser tables */
+    protected function tables(): TableContext
+    {
+        return new SecuritySettingsWireTables();
+    }
+}
 
 #[IntegrationTest]
 final class HilosSecuritySettingsWireContractTest extends SecuritySettingsWireEnvironment
@@ -216,22 +228,12 @@ final class HilosSecuritySettingsWireContractTest extends SecuritySettingsWireEn
      */
     private function assertRequest(WireContractCase $case, string $action, string $dtoClass, array $payload): void
     {
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ACCEPT_KEY;
-        $client->acceptedActions = [$action];
-        $client->acceptJson($case->json());
+        $request = WireContractServer::receiveAction($case->json(), self::ACCEPT_KEY, [$action]);
+        self::assertSame($action, $request->action);
+        self::assertSame($payload, $request->data);
+        self::assertSame(self::REQUEST_ID, $request->requestId);
 
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame(self::ACCEPT_KEY, $signal->data->acceptKey);
-        self::assertSame($action, $signal->data->action);
-        self::assertSame($payload, $signal->data->data);
-        self::assertSame(self::REQUEST_ID, $signal->data->requestId);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
-
-        $dto = $this->pageFactory()->createActionPayloadDTO($signal->data->action, $signal->data->data);
+        $dto = $this->pageFactory()->createActionPayloadDTO($request->action, $request->data);
         self::assertInstanceOf($dtoClass, $dto);
         self::assertSame($payload, $dto->toArray());
     }
@@ -270,10 +272,8 @@ final class HilosSecuritySettingsWireContractTest extends SecuritySettingsWireEn
                 $libraryAnswered = true;
             } elseif ($name === SignalConstants::ACTION_SUCCESS || $name === SignalConstants::ACTION_ERROR) {
                 self::assertSame($deferred, $libraryAnswered);
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
 
-                return WireContractServer::frame($signal);
+                return WireContractServer::addressed($signal, self::ACCEPT_KEY);
             }
         }
 
@@ -288,18 +288,7 @@ final class HilosSecuritySettingsWireContractTest extends SecuritySettingsWireEn
     {
         Hilos::$sr->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, $page, []));
         $this->pageFactory()->getPage($page)->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
-        $responses = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                $responses[] = $signal;
-            }
-        }
-        self::assertCount(1, $responses);
-        $response = $responses[0];
-        self::assertInstanceOf(WebSocketSignalData::class, $response->data);
-        self::assertSame(self::ACCEPT_KEY, $response->data->targetAcceptKey);
-        self::assertInstanceOf(PageResponseSignalData::class, $response->data->data);
-        self::assertSame($page, $response->data->data->pageKey);
+        $response = WireContractServer::pageResponse(self::ACCEPT_KEY, $page);
         self::assertSame([], $response->data->data->payload->refusedWindows);
 
         return WireContractServer::frame($response);
@@ -313,80 +302,6 @@ final class HilosSecuritySettingsWireContractTest extends SecuritySettingsWireEn
         $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
 
         return new HilosPageFactory($agent, SecuritySettingsWireApp::class);
-    }
-}
-
-/** Mounts the schema and settings browser tables before the rollback scope opens. */
-abstract class SecuritySettingsWireEnvironment extends FrameworkRollbackIntegrationTestCase
-{
-    private const array TABLES = ['hilos_user_merge', 'hilos_account_deletion'];
-
-    /** @var class-string<Hilos> Previous facade */
-    private string $previousApp = Hilos::class;
-
-    private ?BrowserContext $previousBrowser = null;
-    private ?SettingsAccessor $previousSettings = null;
-    private ?TableContext $previousTables = null;
-
-    /** @var list<string> Tables created during setup */
-    private array $createdTables = [];
-
-    /** Mounts the real settings catalog and the four standard browser tables. */
-    protected function prepareIntegrationEnvironment(): void
-    {
-        $this->previousApp = Hilos::appClass();
-        $this->previousBrowser = Hilos::$browser;
-        $this->previousSettings = Hilos::$setting;
-        $this->previousTables = Hilos::$table;
-        parent::prepareIntegrationEnvironment();
-
-        foreach (self::TABLES as $table) {
-            self::runStub($table, down: false);
-            $this->createdTables[] = $table;
-        }
-        Schema::reset();
-        Schema::initialize();
-        AccountStandingResolver::forgetAll();
-        SecuritySettingsWireApp::initBrowser(new IdentityTestBrowser(1, true));
-        Hilos::$sr = new SecuritySettingsWireRouter();
-        Hilos::$setting = new SettingsAccessor(SecuritySettingsWireCatalog::class);
-        Hilos::$table = new SecuritySettingsWireTables();
-        Hilos::$table->configure();
-    }
-
-    /** Drops additional schema after rollback and restores the original facade. */
-    protected function releaseIntegrationEnvironment(): void
-    {
-        try {
-            AccountStandingResolver::forgetAll();
-            foreach (array_reverse($this->createdTables) as $table) {
-                self::runStub($table, down: true);
-            }
-        } finally {
-            try {
-                parent::releaseIntegrationEnvironment();
-            } finally {
-                $this->previousApp::initBrowser($this->previousBrowser);
-                if ($this->previousBrowser === null) {
-                    Hilos::resetBrowser();
-                }
-                Hilos::$setting = $this->previousSettings;
-                Hilos::$table = $this->previousTables;
-            }
-        }
-    }
-
-    /**
-     * @param string $table Name of an existing framework migration stub
-     * @param bool $down Whether to run its drop statement
-     */
-    private static function runStub(string $table, bool $down): void
-    {
-        $name = 'create_' . $table;
-        if ($down) {
-            $name .= '_down';
-        }
-        Database::sqlRun((string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/' . $name . '.sql'));
     }
 }
 
@@ -492,14 +407,5 @@ final class SecuritySettingsWireTables extends TableContext
         foreach (SecuritySettingsWireApp::BROWSER_TABLES as $name => $table) {
             $this->register($name, new $table());
         }
-    }
-}
-
-final class SecuritySettingsWireRouter extends SignalRouter
-{
-    /** @return class-string<Hilos> Project mounting the security settings pages */
-    protected function hilosClass(): string
-    {
-        return SecuritySettingsWireApp::class;
     }
 }

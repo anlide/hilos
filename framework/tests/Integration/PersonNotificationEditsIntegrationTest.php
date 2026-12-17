@@ -29,7 +29,6 @@ use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestMailRegistry;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
@@ -131,6 +130,7 @@ use Hilos\Users\DTO\UserPushUnsubscribeSignalData;
 final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     /** Accept key standing in for the person's browser. */
     private const string ACCEPT_KEY = 'accept-notification-edits';
@@ -1499,24 +1499,16 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
     private function readWireAction(WireContractCase $case, ActionPayloadDTO $expected, ?string $requestId = null): WebSocketActionSignalDTO
     {
         $this->drainSignals();
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ACCEPT_KEY;
-        $client->acceptedActions = [$expected->getAction()];
-        $client->acceptJson($case->text());
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal, $case->name);
-        self::assertNull(Hilos::$sr->getNextQueuedSignal());
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame(self::ACCEPT_KEY, $signal->data->acceptKey);
-        self::assertSame($expected->getAction(), $signal->data->action);
-        self::assertSame($requestId, $signal->data->requestId, $case->name);
-        self::assertSame($expected->toArray(), $signal->data->data, $case->name);
-        $dto = Hilos::$sr->createAgentActionPayloadDTO($signal->data->action, $signal->data->data, $this->library->getType());
-        self::assertInstanceOf($expected::class, $dto);
-        self::assertSame($expected->toArray(), $dto->toArray(), $case->name);
 
-        return $signal->data;
+        return $this->assertWireRequest(
+            $case,
+            $this->library,
+            self::ACCEPT_KEY,
+            $expected->getAction(),
+            $expected::class,
+            $requestId,
+            $expected->toArray(),
+        );
     }
 
     /** @param WebSocketActionSignalDTO $request Action to deliver to its declared worker host */
@@ -1576,9 +1568,7 @@ final class PersonNotificationEditsIntegrationTest extends HilosSessionIntegrati
     private function assertWireActionReply(WireContractCase $case, array $frames): void
     {
         self::assertCount(1, $frames, $case->name);
-        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-        self::assertSame(self::ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($frames[0]));
+        $case->assertSent(WireContractServer::addressed($frames[0], self::ACCEPT_KEY));
     }
 
     /**

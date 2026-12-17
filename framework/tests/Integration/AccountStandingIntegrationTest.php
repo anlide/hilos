@@ -1618,10 +1618,8 @@ final class AccountStandingIntegrationTest extends ProfileIntegrationTestCase
             }
         }
         self::assertCount(1, $frames);
-        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-        self::assertSame(self::ADMIN_ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
 
-        return WireContractServer::frame($frames[0]);
+        return WireContractServer::addressed($frames[0], self::ADMIN_ACCEPT_KEY);
     }
 
     /**

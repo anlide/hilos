@@ -25,7 +25,6 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Action\ActionMessages;
@@ -870,18 +869,10 @@ final class UploadsAgentIntegrationTest extends TestCase
      */
     private function receiveUploadAction(WireContractCase $case, WebSocketActionSignalDTO $expected): WebSocketActionSignalDTO
     {
-        $socket = WebSocketClientTestProbe::createSocketless();
-        $socket->acceptKey = $expected->acceptKey;
-        $socket->acceptedActions = array_keys(UploadsAgent::AGENT_ACTIONS);
-        $socket->acceptJson($case->json());
+        $request = WireContractServer::receiveAction($case->json(), $expected->acceptKey, array_keys(UploadsAgent::AGENT_ACTIONS));
+        self::assertSame($expected->toArray(), $request->toArray());
 
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        self::assertSame($expected->toArray(), $signal->data->toArray());
-
-        return $signal->data;
+        return $request;
     }
 
     /**
@@ -899,11 +890,9 @@ final class UploadsAgentIntegrationTest extends TestCase
         }
         self::assertNotNull($answer);
         self::assertSame($answerName, $answer->signalName->getName());
-        self::assertInstanceOf(WebSocketSignalData::class, $answer->data);
-        self::assertSame($request->acceptKey, $answer->data->targetAcceptKey);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return WireContractServer::frame($answer);
+        return WireContractServer::addressed($answer, $request->acceptKey);
     }
 
     /**
@@ -916,9 +905,7 @@ final class UploadsAgentIntegrationTest extends TestCase
             $signal = Hilos::$sr->getNextQueuedSignal();
         } while ($signal !== null && $signal->signalName->getName() !== HilosSignalConstants::HILOS_UPLOAD_STATE);
         self::assertNotNull($signal);
-        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        self::assertSame($acceptKey, $signal->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($signal));
+        $case->assertSent(WireContractServer::addressed($signal, $acceptKey));
     }
 
     /**

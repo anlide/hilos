@@ -1359,10 +1359,8 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     {
         $matches = array_values(array_filter($frames, static fn (SignalDTO $signal): bool => $signal->signalName->getName() === $name));
         self::assertCount(1, $matches);
-        self::assertInstanceOf(WebSocketSignalData::class, $matches[0]->data);
-        self::assertSame(self::ACCEPT_KEY, $matches[0]->data->targetAcceptKey);
 
-        return WireContractServer::frame($matches[0]);
+        return WireContractServer::addressed($matches[0], self::ACCEPT_KEY);
     }
 
     /**

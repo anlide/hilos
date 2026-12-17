@@ -1,44 +1,43 @@
-import { expect } from 'vitest'
-
 import { type HilosUsersContext } from '../../../src/admin/users/index.js'
 import {
-  ActionError,
-  ActionLifecycle,
   type ActionHandle,
   type ActionResult,
 } from '../../../src/connection/actionLifecycle.js'
-import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { entityCollection } from '../../../src/state/EntityCollection.js'
 import { USER_ENTITY_TYPE, userFromFields } from '../../../src/state/entity.js'
-import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { PAGE_SIGNAL_SCHEMAS } from '../../../src/subscription/bindPageScope.js'
 import {
-  bindPageScope,
-  PAGE_SIGNAL_SCHEMAS,
-} from '../../../src/subscription/bindPageScope.js'
-import { Socket } from '../../status/fixtures.js'
+  sessionActionProof,
+  unansweredRequestProof,
+  type SessionActionSender,
+} from '../../wireContract/sessionActionProof.js'
 import { type readWireContract } from '../../wireContract/wireContract.js'
+import { openWirePage, openWireSocket } from '../../wireContract/wireSocket.js'
 
-/** Opens the Users SDK over a recording socket and a real action lifecycle. */
-export function usersWireSocket() {
-  const socket = new Socket()
-  const connection = new HilosConnection({
-    url: 'ws://users-card.test/ws',
-    webSocketFactory: () => socket,
-    projectSchemas: PAGE_SIGNAL_SCHEMAS,
-  })
-  const scopes = new ScopeManager()
-  scopes.openPage(HilosPages.USER)
-  const context: HilosUsersContext = {
+/**
+ * Lends the Users SDK the connection, lifecycle and scopes of an opened socket.
+ *
+ * @param wire The opened connection.
+ */
+function usersContext(
+  wire: Pick<HilosUsersContext, 'connection' | 'actions' | 'scopes'>,
+): HilosUsersContext {
+  const { connection, actions, scopes } = wire
+  return {
     scopes,
     users: entityCollection(scopes, USER_ENTITY_TYPE, userFromFields),
     connection,
-    actions: new ActionLifecycle(connection),
+    actions,
   }
-  connection.connect()
-  socket.emit('open')
+}
 
-  return { context, socket, close: () => connection.close() }
+/** Opens the Users SDK over a recording socket and a real action lifecycle. */
+export function usersWireSocket() {
+  const { socket, close, ...wire } = openWireSocket({ kind: 'page' })
+  wire.scopes.openPage(HilosPages.USER)
+
+  return { context: usersContext(wire), socket, close }
 }
 
 /**
@@ -51,22 +50,12 @@ export function openUsersWirePage(
   page: string,
   params: Record<string, unknown> = {},
 ) {
-  const { context, socket, close } = usersWireSocket()
-  const pages = bindPageScope(context.connection, context.scopes, {
+  const { scope, socket, close, ...wire } = openWirePage(page, params, {
+    kind: 'page',
     entityTypes: { users: USER_ENTITY_TYPE },
   })
-  pages.releaseOnSession()
-  const scope = pages.subscribe(page, params)
 
-  return {
-    context,
-    scope,
-    socket,
-    close() {
-      pages.unsubscribe()
-      close()
-    },
-  }
+  return { context: usersContext(wire), scope, socket, close }
 }
 
 /**
@@ -88,42 +77,17 @@ export async function proveUsersAction(
   accepted: string,
   result: ActionResult,
 ): Promise<void> {
+  const send: SessionActionSender = (harness) => {
+    harness.scopes.openPage(HilosPages.USER)
+    return submit(usersContext(harness))
+  }
   await contract.prove({
-    request: async (contractCase) => {
-      const { context, socket, close } = usersWireSocket()
-      const { done } = submit(context)
-      const closed = expect(done).rejects.toBeInstanceOf(ActionError)
-      try {
-        contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
-      } finally {
-        close()
-        await closed
-      }
-    },
-    refused: async (contractCase) => {
-      const { context, socket, close } = usersWireSocket()
-      try {
-        const { done } = submit(context)
-        const refusal = expect(done).rejects.toMatchObject({
-          action,
-          outcome: 'fail',
-          message: reason,
-        })
-        socket.emit('message', { data: contractCase.text })
-        await refusal
-      } finally {
-        close()
-      }
-    },
-    [accepted]: async (contractCase) => {
-      const { context, socket, close } = usersWireSocket()
-      try {
-        const { done } = submit(context)
-        socket.emit('message', { data: contractCase.text })
-        await expect(done).resolves.toEqual(result)
-      } finally {
-        close()
-      }
-    },
+    request: unansweredRequestProof(send, PAGE_SIGNAL_SCHEMAS),
+    refused: sessionActionProof(
+      send,
+      { action, reason, errorCode: undefined },
+      PAGE_SIGNAL_SCHEMAS,
+    ),
+    [accepted]: sessionActionProof(send, result, PAGE_SIGNAL_SCHEMAS),
   })
 }

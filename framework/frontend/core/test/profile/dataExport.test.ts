@@ -5,7 +5,6 @@ import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../../src/connection/actionLifecycle.js'
-import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import {
   bindStepUpConfirmed,
@@ -31,29 +30,22 @@ import {
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
 import { bindPageScope } from '../../src/subscription/bindPageScope.js'
-import { Socket } from '../status/fixtures.js'
+import { type Socket } from '../status/fixtures.js'
 import {
   readWireContract,
   type WireContractCase,
   type WireJsonObject,
 } from '../wireContract/wireContract.js'
-
-function openExportWireSocket() {
-  const socket = new Socket()
-  const { connection, actions } = createHilosConnection({
-    url: 'ws://test/ws',
-    webSocketFactory: () => socket,
-  })
-  connection.connect()
-  socket.emit('open')
-
-  return { socket, connection, actions }
-}
+import {
+  expectSettledAsCase,
+  openWireSocket,
+  type WireAnswer,
+} from '../wireContract/wireSocket.js'
 
 async function proveOrderCase(
   proof: (handle: ActionHandle, socket: Socket) => void | Promise<void>,
 ) {
-  const { socket, connection, actions } = openExportWireSocket()
+  const { socket, connection, actions } = openWireSocket()
   const store = createHilosDataExportStore(connection, createSignal(null))
   const flow = createHilosDataExportFlow(actions, store)
   // The confirmation belongs to another contract. The order is action 1 on this socket.
@@ -75,13 +67,11 @@ async function proveOrderCase(
   }
 }
 
-function receiveOrderReply(
-  handle: ActionHandle,
-  socket: Socket,
-  contractCase: WireContractCase,
-) {
-  socket.emit('message', { data: contractCase.text })
-  return Promise.race([handle.done, 'the order remained pending'])
+function receiveOrderReply(contractCase: WireContractCase, answer: WireAnswer) {
+  return proveOrderCase(async (handle, socket) => {
+    socket.emit('message', { data: contractCase.text })
+    await expectSettledAsCase(handle.done, contractCase, answer)
+  })
 }
 
 function world(answers: Record<string, unknown> = {}) {
@@ -164,34 +154,15 @@ describe('data export wire contracts', () => {
         proveOrderCase((_, socket) => {
           contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
         }),
-      success: (contractCase) =>
-        proveOrderCase(async (handle, socket) => {
-          const data = contractCase.frame.data as WireJsonObject
-          await expect(
-            receiveOrderReply(handle, socket, contractCase),
-          ).resolves.toStrictEqual({ message: data.message, reply: data.reply })
-        }),
-      refused: (contractCase) =>
-        proveOrderCase(async (handle, socket) => {
-          const data = contractCase.frame.data as WireJsonObject
-          const result = receiveOrderReply(handle, socket, contractCase)
-          await expect(result).rejects.toBeInstanceOf(ActionError)
-          await expect(result).rejects.toMatchObject({
-            action: data.action,
-            outcome: contractCase.frame.outcome,
-            message: data.reason,
-            errorType: data.errorType,
-            errorDetail: data.errorDetail,
-            errorCode: data.errorCode,
-          })
-        }),
+      success: (contractCase) => receiveOrderReply(contractCase, 'success'),
+      refused: (contractCase) => receiveOrderReply(contractCase, 'refused'),
     })
   })
 
   it('applies the Profile Data subscription to the copy and page head', async () => {
     await readWireContract('page/hilos_profile_data.json').prove({
       ready: (contractCase) => {
-        const { socket, connection, actions } = openExportWireSocket()
+        const { socket, connection, actions } = openWireSocket()
         const scopes = new ScopeManager()
         const pages = bindPageScope(connection, scopes)
         const { flow, store } = createHilosProfileDataExport({
@@ -233,7 +204,7 @@ describe('data export wire contracts', () => {
   })
 
   it('reads the group state frames through the registered schema', async () => {
-    const { socket, connection } = openExportWireSocket()
+    const { socket, connection } = openWireSocket()
     const store = createHilosDataExportStore(connection, createSignal(null))
     function receive(contractCase: WireContractCase) {
       socket.emit('message', { data: contractCase.text })

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { basename, join, relative, sep } from 'node:path'
 import {
   NodeTypes,
@@ -9,7 +9,6 @@ import {
 import ts from 'typescript'
 import { LAYERS, unwrap } from './adminPages.js'
 
-const FRAMEWORK = 'framework'
 const CHAT = 'demo/chat'
 const FRONTEND = 'framework/frontend'
 const CORE = `${FRONTEND}/core/src`
@@ -19,25 +18,28 @@ const SDK_ACTIONS = `${CORE}/connection/actionLifecycle.ts`
 const PAGE_SUBSCRIPTION = `${CORE}/subscription/PageSubscription.ts`
 const UNBUILT_REGISTRY = `${CORE}/routing/hilosUnbuiltPages.ts`
 const SUPERFAN_PAGES = ['hilos_superfan', 'hilos_superfans']
-const EXCLUDED_SOURCE_DIRECTORIES = [
-  '.git',
-  'node_modules',
-  'vendor',
-  '__tests__',
-  'e2e',
-  'fixtures',
-  'test',
-  'tests',
-]
 
+/**
+ * The four outgoing contracts whose browser proof is conditional. A contract
+ * without an owner here belongs to the framework, whose directory the caller
+ * names.
+ */
 const CONDITIONS = {
-  page_update_subscription: { owner: FRAMEWORK, kind: 'frame' },
-  group_update_subscription: { owner: FRAMEWORK, kind: 'frame' },
-  superfan_agent_run_start: { owner: CHAT, kind: 'action' },
-  superfan_agent_run_stop: { owner: CHAT, kind: 'action' },
+  page_update_subscription: { kind: 'frame' },
+  group_update_subscription: { kind: 'frame' },
+  superfan_agent_run_start: { kind: 'action', owner: CHAT },
+  superfan_agent_run_stop: { kind: 'action', owner: CHAT },
 } as const
 
 type WireName = keyof typeof CONDITIONS
+
+/** Where the caller's tree keeps the owners' samples. */
+export interface SampleLayout {
+  /** Directory of the framework, the owner of the two update frames. */
+  framework: string
+  /** Where an owner keeps its samples, under its own directory. */
+  home: string
+}
 
 interface Finding {
   path: string
@@ -64,14 +66,18 @@ interface VueSource {
  * Check the four outgoing contracts whose browser proof is conditional.
  *
  * @param root Repository or fixture root.
+ * @param sources Browser sources from the root, tests and type declarations left out.
  * @param browserProofs Sample addresses named by the owner's browser tests.
+ * @param layout Where the tree keeps the owners' samples.
  * @returns Findings for unconfirmed uses, missing browser proofs and unreadable sources.
  */
 export function checkBrowserSurface(
   root: string,
+  sources: readonly string[],
   browserProofs: (owner: string) => ReadonlySet<string>,
+  layout: SampleLayout,
 ): Finding[] {
-  return new BrowserSurface(root).check(browserProofs)
+  return new BrowserSurface(root, sources, layout).check(browserProofs)
 }
 
 class BrowserSurface {
@@ -84,8 +90,12 @@ class BrowserSurface {
   private readonly constants = new Map<ts.Node, WireName>()
   private chatViewBuilt = false
 
-  constructor(private readonly root: string) {
-    const sources = new Set(sourcePaths(root))
+  constructor(
+    private readonly root: string,
+    paths: readonly string[],
+    private readonly layout: SampleLayout,
+  ) {
+    const sources = new Set(paths.map((path) => join(root, path)))
     const options: ts.CompilerOptions = {
       allowJs: true,
       allowNonTsExtensions: true,
@@ -176,12 +186,12 @@ class BrowserSurface {
       existsSync(join(this.root, CHAT)) &&
       (this.chatViewBuilt || this.sdkViewBuilt())
     for (const name of Object.keys(CONDITIONS) as WireName[]) {
-      const { owner, kind } = CONDITIONS[name]
+      const owner = this.owner(name)
       if (!this.sent.has(name) && !(owner === CHAT && superfanOpen)) continue
-      const address = `${kind}/${name}.json`
+      const address = `${CONDITIONS[name].kind}/${name}.json`
       if (!browserProofs(owner).has(address)) {
         this.findings.push({
-          path: samplePath(name),
+          path: this.samplePath(name),
           line: 1,
           message: `no browser test names '${address}'`,
         })
@@ -606,9 +616,18 @@ class BrowserSurface {
 
   private applies(name: WireName, file: ts.SourceFile): boolean {
     return (
-      CONDITIONS[name].owner === FRAMEWORK ||
+      this.owner(name) !== CHAT ||
       this.path(file.fileName).startsWith(`${CHAT_SOURCE}/`)
     )
+  }
+
+  private owner(name: WireName): string {
+    const condition = CONDITIONS[name]
+    return 'owner' in condition ? condition.owner : this.layout.framework
+  }
+
+  private samplePath(name: WireName): string {
+    return `${this.owner(name)}/${this.layout.home}/${CONDITIONS[name].kind}/${name}.json`
   }
 
   private path(file: string): string {
@@ -637,7 +656,7 @@ class BrowserSurface {
   private unconfirmed(node: ts.Node, name: WireName): void {
     this.findings.push({
       ...this.site(node.getSourceFile(), node.getStart()),
-      message: `cannot tie the name for '${samplePath(name)}' to an SDK send: put the static name in the send argument or a local string constant in the same module`,
+      message: `cannot tie the name for '${this.samplePath(name)}' to an SDK send: put the static name in the send argument or a local string constant in the same module`,
     })
   }
 
@@ -648,11 +667,6 @@ class BrowserSurface {
       message: `cannot parse browser source: ${message}`,
     })
   }
-}
-
-function samplePath(name: WireName): string {
-  const { owner, kind } = CONDITIONS[name]
-  return `${owner}/tests/wire-contracts/${kind}/${name}.json`
 }
 
 function propertyName(node: ts.PropertyName): string | undefined {
@@ -796,35 +810,6 @@ function coreSourcePaths(
     paths[name] = [source]
   }
   return paths
-}
-
-function sourcePaths(root: string): string[] {
-  const roots = ['core', ...LAYERS].map((layer) =>
-    join(root, FRONTEND, layer, 'src'),
-  )
-  const demos = join(root, 'demo')
-  if (existsSync(demos)) {
-    for (const entry of readdirSync(demos, { withFileTypes: true }))
-      if (entry.isDirectory())
-        roots.push(join(demos, entry.name, 'frontend/src'))
-  }
-  return roots.filter(existsSync).flatMap(walkSources)
-}
-
-function walkSources(directory: string): string[] {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(directory, entry.name)
-    if (entry.isDirectory()) {
-      return EXCLUDED_SOURCE_DIRECTORIES.includes(entry.name)
-        ? []
-        : walkSources(path)
-    }
-    return entry.isFile() &&
-      /\.(?:ts|tsx|js|jsx|vue)$/.test(entry.name) &&
-      !/\.(?:test|spec|e2e)\.|\.d\.ts$/.test(entry.name)
-      ? [path]
-      : []
-  })
 }
 
 function readVue(

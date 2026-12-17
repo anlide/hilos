@@ -6,7 +6,6 @@ namespace Demo\EcommerceShop\Tests\Integration;
 
 use Demo\EcommerceShop\Core\Socket\Client\EcommerceShopWebSocketClient;
 use Demo\EcommerceShop\Hilos;
-use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\DTO\PageMovedSignalData;
@@ -86,15 +85,10 @@ trait ShopWireContract
      */
     private function assertShopActionAnswer(WireContractCase $case, string $acceptKey): void
     {
-        $frames = [];
+        $queued = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if (in_array($signal->signalName->getName(), [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR], true)) {
-                $frames[] = $signal;
-            }
+            $queued[] = $signal;
         }
-        self::assertCount(1, $frames);
-        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-        self::assertSame($acceptKey, $frames[0]->data->targetAcceptKey);
-        $case->assertSent(WireContractServer::frame($frames[0]));
+        $case->assertSent(WireContractServer::actionReply($queued, $acceptKey));
     }
 }

@@ -13,13 +13,12 @@ import { formatMoment } from '../../../src/format/moment.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { createSignal } from '../../../src/state/signal.js'
-import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
 import { type HilosTableFooter } from '../../../src/table/tableFrame.js'
 import {
   readWireContract,
   type WireContractCase,
 } from '../../wireContract/wireContract.js'
-import { openCommunicationsWireSocket } from './communicationsWireSocket.js'
+import { openWirePage } from '../../wireContract/wireSocket.js'
 
 const emailChannel = {
   channel: 'email',
@@ -68,18 +67,15 @@ function readPage(
   page: string,
   check: (context: HilosCommunicationsContext, receive: () => void) => void,
 ): void {
-  const { context, socket } = openCommunicationsWireSocket()
-  const pages = bindPageScope(context.connection, context.scopes)
+  const opened = openWirePage(
+    page,
+    page === HilosPages.COMMUNICATIONS ? {} : { channelId: 'email' },
+    { kind: 'page' },
+  )
   try {
-    pages.releaseOnSession()
-    pages.subscribe(
-      page,
-      page === HilosPages.COMMUNICATIONS ? {} : { channelId: 'email' },
-    )
-    check(context, () => socket.emit('message', { data: wire.text }))
+    check(opened, () => opened.deliver(wire.text))
   } finally {
-    pages.unsubscribe()
-    context.connection.close()
+    opened.close()
   }
 }
 

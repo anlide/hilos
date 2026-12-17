@@ -23,9 +23,15 @@ import type {
   TableViewportController,
 } from '../../../src/table/TableViewportController.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
-import { openLogsPage, type LogsReader } from './openLogsPage.js'
+import { openWirePage } from '../../wireContract/wireSocket.js'
 
-type LogsPage = ReturnType<typeof openLogsPage>
+/** A reader whose listeners live as long as the test page. */
+interface LogsReader {
+  start(): void
+  dispose(): void
+}
+
+type LogsPage = ReturnType<typeof openWirePage>
 
 function prove(
   file: string,
@@ -35,10 +41,18 @@ function prove(
   return readWireContract(file).prove({
     admin: (sample) => {
       expect(sample.from).toBe('server')
-      const context = openLogsPage(page)
+      const context = openWirePage(page)
+      const readers: LogsReader[] = []
       try {
-        read(context, (reader) => context.deliver(sample.text, reader))
+        read(context, (reader) => {
+          if (reader) {
+            readers.push(reader)
+            reader.start()
+          }
+          context.deliver(sample.text)
+        })
       } finally {
+        for (const reader of readers) reader.dispose()
         context.close()
       }
     },

@@ -19,13 +19,9 @@ import {
   PASSKEY_METHOD_KEY,
   PASSWORD_METHOD_KEY,
 } from '../../../src/auth/authFlow.js'
+import { type ActionHandle } from '../../../src/connection/actionLifecycle.js'
 import {
-  ActionError,
-  ActionLifecycle,
-  type ActionHandle,
-} from '../../../src/connection/actionLifecycle.js'
-import {
-  HilosConnection,
+  type HilosConnection,
   type TableViewportDescriptor,
 } from '../../../src/connection/HilosConnection.js'
 import {
@@ -33,38 +29,23 @@ import {
   type HilosPageKey,
 } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
-import { ScopeManager } from '../../../src/state/ScopeManager.js'
-import {
-  bindPageScope,
-  PAGE_SIGNAL_SCHEMAS,
-} from '../../../src/subscription/bindPageScope.js'
+import { PAGE_SIGNAL_SCHEMAS } from '../../../src/subscription/bindPageScope.js'
 import { type TableViewportController } from '../../../src/table/TableViewportController.js'
-import { Socket } from '../../status/fixtures.js'
+import {
+  sessionActionProof,
+  unansweredRequestProof,
+} from '../../wireContract/sessionActionProof.js'
 import {
   readWireContract,
   type WireContract,
   type WireContractCase,
 } from '../../wireContract/wireContract.js'
+import { openWirePage, openWireSocket } from '../../wireContract/wireSocket.js'
 
-function securityWireConnection() {
-  const socket = new Socket()
-  const connection = new HilosConnection({
-    url: 'ws://security.example/ws',
-    webSocketFactory: () => socket,
-    projectSchemas: PAGE_SIGNAL_SCHEMAS,
-  })
-  const context = {
-    connection,
-    scopes: new ScopeManager(),
-    actions: new ActionLifecycle(connection),
-  }
-  connection.connect()
-  socket.emit('open')
-
-  return { context, socket }
-}
-
-type SecurityWireContext = ReturnType<typeof securityWireConnection>['context']
+type SecurityWireContext = Pick<
+  ReturnType<typeof openWireSocket>,
+  'connection' | 'scopes' | 'actions'
+>
 
 async function proveAction(
   contract: WireContract,
@@ -75,46 +56,17 @@ async function proveAction(
   submitRefused = submit,
 ): Promise<void> {
   await contract.prove({
-    request: async (sample) => {
-      const { context, socket } = securityWireConnection()
-      const { done } = submit(context)
-      const closed = expect(done).rejects.toBeInstanceOf(ActionError)
-      try {
-        sample.expectSent(String(socket.send.mock.lastCall?.[0]))
-      } finally {
-        context.connection.close()
-        await closed
-      }
-    },
-    saved: async (sample) => {
-      const { context, socket } = securityWireConnection()
-      try {
-        const { done } = submit(context)
-        const settled = expect(done).resolves.toEqual({
-          message,
-          reply: undefined,
-        })
-        socket.emit('message', { data: sample.text })
-        await settled
-      } finally {
-        context.connection.close()
-      }
-    },
-    refused: async (sample) => {
-      const { context, socket } = securityWireConnection()
-      try {
-        const { done } = submitRefused(context)
-        const refused = expect(done).rejects.toMatchObject({
-          action,
-          outcome: 'fail',
-          message: reason,
-        })
-        socket.emit('message', { data: sample.text })
-        await refused
-      } finally {
-        context.connection.close()
-      }
-    },
+    request: unansweredRequestProof(submit, PAGE_SIGNAL_SCHEMAS),
+    saved: sessionActionProof(
+      submit,
+      { message, reply: undefined },
+      PAGE_SIGNAL_SCHEMAS,
+    ),
+    refused: sessionActionProof(
+      submitRefused,
+      { action, reason, errorCode: undefined },
+      PAGE_SIGNAL_SCHEMAS,
+    ),
   })
 }
 
@@ -124,19 +76,14 @@ function provePage(
   label: string,
   verify: (context: SecurityWireContext) => void,
 ): void {
-  const { context, socket } = securityWireConnection()
-  const { connection, scopes } = context
-  const pages = bindPageScope(connection, scopes)
+  const wire = openWirePage(page, {}, { kind: 'page' })
   try {
-    pages.releaseOnSession()
-    const scope = pages.subscribe(page)
-    socket.emit('message', { data: sample.text })
-    expect(scopes.page()).toBe(scope)
-    expect(pages.pageIdentity.get()?.label).toBe(label)
-    verify(context)
+    wire.deliver(sample.text)
+    expect(wire.scopes.page()).toBe(wire.scope)
+    expect(wire.pages.pageIdentity.get()?.label).toBe(label)
+    verify(wire)
   } finally {
-    pages.unsubscribe()
-    connection.close()
+    wire.close()
   }
 }
 

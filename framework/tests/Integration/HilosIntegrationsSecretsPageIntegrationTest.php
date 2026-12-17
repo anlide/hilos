@@ -20,7 +20,6 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
@@ -39,8 +38,62 @@ use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
-use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\Users\AccountStandingResolver;
+
+/**
+ * Adds the provider table and the two tables an admin's standing is read from to the parent's schema, and binds an
+ * admin connection to a project with two providers.
+ */
+abstract class HilosIntegrationsSecretsPageEnvironment extends StubTablesRollbackEnvironment
+{
+    /** Agent the case's provider rows are written as. */
+    protected const string PROVIDER_WRITER = 'service-key-reset-preview-test';
+
+    /** Tables created from their migration stubs beside the parent's, in creation order. */
+    private const array TABLES = ['hilos_oauth_provider', 'hilos_user_merge', 'hilos_account_deletion'];
+
+    /** @var class-string<Hilos> Facade bound before the case */
+    private string $previousFacade = Hilos::class;
+    private ?BrowserContext $previousBrowser = null;
+    private ?SettingsAccessor $previousSettings = null;
+
+    /** Mounts the test providers and the default settings catalog for the action handler. */
+    protected function prepareIntegrationEnvironment(): void
+    {
+        $this->previousFacade = Hilos::appClass();
+        $this->previousBrowser = Hilos::$browser;
+        $this->previousSettings = Hilos::$setting;
+        parent::prepareIntegrationEnvironment();
+        $this->createStubTables(...self::TABLES);
+        Schema::reset();
+        Schema::initialize();
+        TruthSourceRegistry::register(HilosDbContext::oauthProviders, TruthSourceKeys::all(), self::PROVIDER_WRITER);
+        Hilos::$sr = new SignalRouter();
+        Hilos::$setting = new SettingsAccessor();
+        AccountStandingResolver::forgetAll();
+        ServiceKeyResetPreviewHilos::initBrowser(new IdentityTestBrowser(1, true));
+    }
+
+    /** Releases the provider schema and restores settings and browser bindings. */
+    protected function releaseIntegrationEnvironment(): void
+    {
+        try {
+            AccountStandingResolver::forgetAll();
+            TruthSourceRegistry::unregister(HilosDbContext::oauthProviders, self::PROVIDER_WRITER);
+        } finally {
+            try {
+                parent::releaseIntegrationEnvironment();
+            } finally {
+                Hilos::$setting = $this->previousSettings;
+                $this->previousFacade::initBrowser($this->previousBrowser);
+                if ($this->previousBrowser === null) {
+                    Hilos::resetBrowser();
+                }
+            }
+        }
+    }
+
+}
 
 /**
  * The Service keys actions against their wire contract samples. The OAuth key source reads and writes the
@@ -60,20 +113,15 @@ final class HilosIntegrationsSecretsPageIntegrationTest extends HilosIntegration
     {
         WireContract::read('action/integrations_service_key_reset_info.json')->prove([
             'request' => function (WireContractCase $case): void {
-                $client = WebSocketClientTestProbe::createSocketless();
-                $client->acceptKey = self::ACCEPT_KEY;
-                $client->acceptedActions = [HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO];
-
-                $client->acceptJson($case->json());
-
-                $signal = Hilos::$sr->getNextQueuedSignal();
-                self::assertNull(Hilos::$sr->getNextQueuedSignal());
-                self::assertSame($case->frame[SignalPayloadConstants::FIELD_TYPE], $signal?->signalType->getType());
-                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-                self::assertSame(self::ACCEPT_KEY, $signal->data->acceptKey);
-                self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $signal->data->action);
-                self::assertSame($case->frame[SignalPayloadConstants::FIELD_REQUEST_ID], $signal->data->requestId);
-                $request = $this->pageFactory()->createActionPayloadDTO($signal->data->action, $signal->data->data);
+                $wire = WireContractServer::receiveAction(
+                    $case->json(),
+                    self::ACCEPT_KEY,
+                    [HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO],
+                );
+                self::assertSame(SignalTypeConstants::ACTION, $case->frame[SignalPayloadConstants::FIELD_TYPE]);
+                self::assertSame($case->frame[SignalPayloadConstants::FIELD_ACTION], $wire->action);
+                self::assertSame($case->frame[SignalPayloadConstants::FIELD_REQUEST_ID], $wire->requestId);
+                $request = $this->pageFactory()->createActionPayloadDTO($wire->action, $wire->data);
                 self::assertInstanceOf(HilosIntegrationsServiceKeyResetInfoActionDTO::class, $request);
                 self::assertSame($case->frame[SignalPayloadConstants::FIELD_DATA], $request->toArray());
             },
@@ -151,17 +199,7 @@ final class HilosIntegrationsSecretsPageIntegrationTest extends HilosIntegration
         ?string $stored,
     ): string {
         $action = $expected->getAction();
-        $client = WebSocketClientTestProbe::createSocketless();
-        $client->acceptKey = self::ACCEPT_KEY;
-        $client->acceptedActions = [$action];
-        $client->acceptJson($case->json());
-
-        $signal = Hilos::$sr->getNextQueuedSignal();
-        self::assertNotNull($signal);
-        self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
-        self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
-        $request = $signal->data;
-        self::assertSame(self::ACCEPT_KEY, $request->acceptKey);
+        $request = WireContractServer::receiveAction($case->json(), self::ACCEPT_KEY, [$action]);
         self::assertSame($action, $request->action);
         self::assertSame('1', $request->requestId);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
@@ -182,11 +220,9 @@ final class HilosIntegrationsSecretsPageIntegrationTest extends HilosIntegration
 
         $reply = Hilos::$sr->getNextQueuedSignal();
         self::assertNotNull($reply);
-        self::assertInstanceOf(WebSocketSignalData::class, $reply->data);
-        self::assertSame(self::ACCEPT_KEY, $reply->data->targetAcceptKey);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
-        return WireContractServer::frame($reply);
+        return WireContractServer::addressed($reply, self::ACCEPT_KEY);
     }
 
     /**
@@ -220,82 +256,6 @@ final class HilosIntegrationsSecretsPageIntegrationTest extends HilosIntegration
         $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
 
         return new HilosPageFactory($agent, ServiceKeyResetPreviewHilos::class);
-    }
-}
-
-/**
- * Adds the provider table and the two tables an admin's standing is read from to the parent's schema, and binds an
- * admin connection to a project with two providers.
- */
-abstract class HilosIntegrationsSecretsPageEnvironment extends FrameworkRollbackIntegrationTestCase
-{
-    /** Agent the case's provider rows are written as. */
-    protected const string PROVIDER_WRITER = 'service-key-reset-preview-test';
-
-    /** Tables created from their migration stubs beside the parent's, in creation order. */
-    private const array TABLES = ['hilos_oauth_provider', 'hilos_user_merge', 'hilos_account_deletion'];
-
-    /** @var class-string<Hilos> Facade bound before the case */
-    private string $previousFacade = Hilos::class;
-    private ?BrowserContext $previousBrowser = null;
-    private ?SettingsAccessor $previousSettings = null;
-    /** @var list<string> Tables this environment created, including a partial setup */
-    private array $createdTables = [];
-
-    /** Mounts the test providers and the default settings catalog for the action handler. */
-    protected function prepareIntegrationEnvironment(): void
-    {
-        $this->previousFacade = Hilos::appClass();
-        $this->previousBrowser = Hilos::$browser;
-        $this->previousSettings = Hilos::$setting;
-        parent::prepareIntegrationEnvironment();
-        foreach (self::TABLES as $table) {
-            self::runStub($table, down: false);
-            $this->createdTables[] = $table;
-        }
-        Schema::reset();
-        Schema::initialize();
-        TruthSourceRegistry::register(HilosDbContext::oauthProviders, TruthSourceKeys::all(), self::PROVIDER_WRITER);
-        Hilos::$sr = new SignalRouter();
-        Hilos::$setting = new SettingsAccessor();
-        AccountStandingResolver::forgetAll();
-        ServiceKeyResetPreviewHilos::initBrowser(new IdentityTestBrowser(1, true));
-    }
-
-    /** Releases the provider schema and restores settings and browser bindings. */
-    protected function releaseIntegrationEnvironment(): void
-    {
-        try {
-            AccountStandingResolver::forgetAll();
-            TruthSourceRegistry::unregister(HilosDbContext::oauthProviders, self::PROVIDER_WRITER);
-            foreach (array_reverse($this->createdTables) as $table) {
-                self::runStub($table, down: true);
-            }
-        } finally {
-            $this->createdTables = [];
-            try {
-                parent::releaseIntegrationEnvironment();
-            } finally {
-                Hilos::$setting = $this->previousSettings;
-                $this->previousFacade::initBrowser($this->previousBrowser);
-                if ($this->previousBrowser === null) {
-                    Hilos::resetBrowser();
-                }
-            }
-        }
-    }
-
-    /**
-     * @param string $table Framework table with a migration stub
-     * @param bool $down Whether to drop the table instead of creating it
-     */
-    private static function runStub(string $table, bool $down): void
-    {
-        $name = 'create_' . $table;
-        if ($down) {
-            $name .= '_down';
-        }
-        Database::sqlRun((string)file_get_contents(dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/{$name}.sql"));
     }
 }
 

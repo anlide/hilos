@@ -715,9 +715,7 @@ final class ProfileNameIntegrationTest extends ProfileIntegrationTestCase
                 $this->verdict(false, ModerationReason::SERVICE_UNAVAILABLE);
                 $errors = $this->take(SignalConstants::ACTION_ERROR);
                 self::assertCount(1, $errors);
-                self::assertInstanceOf(WebSocketSignalData::class, $errors[0]->data);
-                self::assertSame(self::ACCEPT_KEY, $errors[0]->data->targetAcceptKey);
-                $case->assertSent(WireContractServer::frame($errors[0]));
+                $case->assertSent(WireContractServer::addressed($errors[0], self::ACCEPT_KEY));
                 $this->assertUnchanged();
             },
         ]);
