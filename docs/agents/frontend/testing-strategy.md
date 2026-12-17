@@ -702,6 +702,7 @@ polls (Angular) → online-testing (Angular).
 | Second factor | polls: second-factor | polls | HIL-1325 |
 | Legal | polls: legal-admin, legal-reconsent, legal-terms, legal-consent | polls | HIL-1325 |
 | Data and privacy | polls: data-export, privacy-erase, impersonation-settings | polls | HIL-1325 |
+| Contacts | [Chat Contacts spec](../../../demo/chat/tests/e2e/tests/contacts.spec.ts), [Tasks Contacts spec](../../../demo/tasks/tests/e2e/tests/contacts.spec.ts), [Polls Contacts spec](../../../demo/polls/tests/e2e/tests/contacts.spec.ts) | chat (Vue), tasks (React), polls (Angular) | HIL-2506 ([coverage map](../architecture/contacts.md#contacts-e2e-coverage)) |
 | Languages and countries — each kit | the i18n-* areas across binance-btc-tracker, file-gallery-manager and preferans; Preferans and File Gallery Manager carry the six transferred lifecycle specs | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular) | HIL-1504 |
 | Language choice — the guest's header menu and window on each kit; the profile row, the tab's language across tabs, sessions, sign-in, sign-up and a language address once | binance-btc-tracker: i18n-language-menu, i18n-language-choice, i18n-language-off; file-gallery-manager: i18n-language-menu; preferans: i18n-language-menu; online-testing: i18n-connection-country | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular), online-testing (Angular) | HIL-2319 |
 

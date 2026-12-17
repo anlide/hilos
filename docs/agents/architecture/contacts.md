@@ -479,8 +479,45 @@ Prepare end-to-end test preconditions through the four test-only CLI commands
 the shared Playwright fixture in `framework/frontend/scripts/contactsFixtures.mjs`
 over `framework/frontend/scripts/contacts.mjs`, which cleans up only the rows it
 created or explicitly reserved and restores `contacts.intro_line` to its
-captured snapshot; distributing end-to-end scenarios across the carrier demos of
-the three view layers belongs to HIL-2506.
+captured snapshot.
+
+<a id="contacts-e2e-coverage"></a>
+
+**End-to-end coverage.** [Chat (Vue)](../../../demo/chat/tests/e2e/tests/contacts.spec.ts),
+[Tasks (React)](../../../demo/tasks/tests/e2e/tests/contacts.spec.ts), and
+[Polls (Angular)](../../../demo/polls/tests/e2e/tests/contacts.spec.ts) each call
+[`registerContactsScenarios`](../../../framework/frontend/e2e/contactsScenarios.ts)
+with their local Playwright `test` and `expect`. Cases A–G exercise each SDK's
+mounted pages, forms, and live updates. The carrier specs also own the local
+cases listed below.
+
+| Scenario | Carriers | What the case catches |
+|---|---|---|
+| A. Public entry and list | Chat, Tasks, Polls | The footer opens the Site map, which leads to empty Contacts. A direct visit reads the populated page. The guest sees labelled links and value-derived names for unlabelled links and reads the fixture blocks and contacts in order. On the open guest page, hiding the last visible row removes its block. Restoring the row returns the block to its original position among the other blocks. This catches broken navigation, cold loading, live rendering failures, and incorrect block order after restoration. The footer has no direct Contacts link. |
+| B. Admin entry and list | Chat, Tasks, Polls | Opening Contacts from the dashboard shows the empty section. Fixture writes deliver the intro line, blocks, and contacts, including a hidden contact. Reload reads the saved values again. This catches broken mounting, delivery of either admin list, and stale initial data. |
+| C. Block lifecycle | Chat, Tasks, Polls | An overlong title is refused with the draft intact. The admin corrects it, creates and edits the block with its optional description, then cancels and confirms deletion. Its contacts disappear from both open pages, neighbouring data survives, and focus has an accessible destination. This catches unavailable actions, lost drafts, and incomplete or overbroad deletion. |
+| D. Contact lifecycle | Chat, Tasks, Polls | An invalid email receives a clear refusal. The admin corrects it, creates the contact, edits its label and moves it. The open guest sees creation and the move, and a fresh guest reads the moved contact. Cancelling leaves the contact in place. Confirming removes it and its now-empty guest block, keeps the admin block, and restores focus to an accessible destination. This catches stale live or initial lists and incorrect deletion. |
+| E. Visibility switch | Chat, Tasks, Polls | Hiding a contact removes its link from the open guest page while a neighbouring contact stays visible in the same block. Showing it again restores the original link order. Both actions update the switch and hidden indicator on the same admin row. This catches stale switch state, missing live visibility updates, and incorrect link order after restoration in any SDK. |
+| E. Intro line | Chat, Tasks, Polls | Changing and clearing the intro line updates the open guest page. This catches a stale intro or an empty line that stays visible after clearing. |
+| E. Keyboard ordering | Chat, Tasks, Polls | Keyboard moves reorder blocks and contacts on both pages. The next valid direction is available and receives focus on the same row. This catches divergent order, stale arrow availability, and lost focus after the admin's move. |
+| E. Pending block move | Tasks | `holdSocketAction` holds one outgoing move while the arrow shows its busy state. When the admin moves focus away, completing the move leaves focus where the admin put it. This catches focus being pulled back and duplicate dispatch. |
+| E. Incoming block move | Tasks | A second admin moves the focused block. The first page focuses the available arrow on the same row without sending a move of its own. This catches lost focus or an unintended write when applying a live reorder. |
+| F. Concurrent block drafts | Chat, Tasks, Polls | One admin drafts a title while the other clears the description. The open draft takes the cleared description and holds the title. Saving publishes both changes to the open guest page. This catches a draft reset or the save bringing back the old description. |
+| F. Concurrent contact drafts | Chat, Tasks, Polls | One admin drafts a move while the other edits the label. The open draft takes the new label and holds the destination. Saving moves the same contact with that label on the open guest page. This catches a lost destination or a stale label overwriting the other admin's edit. |
+| G. Viewer | Chat, Tasks, Polls | The viewer can read the section and see why Save is disabled. A normal Enter press cannot save an edit. The test exits view mode and reads the original values again with scoped fixture cleanup. This catches unusable read access and accidental writes through the viewer form. |
+| H. Public delivery | Chat | A normal guest receives visible rows in the initial response. A hide produces a removal delta and a restore returns the visible row. The observed frames omit hidden fields, a hidden-only block, and an empty block. This catches data sent to the browser even when the page would omit it from the screen. |
+
+Chat covers the shared server-side guest filtering via the initial response
+and live deltas. This case takes over the duplicate frame inspection from
+Tasks. Guest screen visibility stays in the shared suite because each SDK
+must render those responses and deltas correctly.
+
+The unit tests cover the [contact type matrix](../../../framework/tests/Unit/Contacts/ContactTypeTest.php)
+for normalization and link targets and the [public list's label fallback](../../../framework/frontend/core/test/public/publicContacts.test.ts).
+Decorative type icons and text-only link names are covered by the public page
+component tests for [Vue](../../../framework/frontend/vue/src/public/HilosContactsPage.test.ts),
+[React](../../../framework/frontend/react/test/HilosPublicContactsPage.test.tsx),
+and [Angular](../../../framework/frontend/angular/test/HilosPublicContactsPage.test.ts).
 
 All four Vue demos (`demo/chat`, `demo/binance-btc-tracker`, `demo/pmd`, and
 `demo/roblox-game-server`) activate `HilosFeature::CONTACTS`, mount public
