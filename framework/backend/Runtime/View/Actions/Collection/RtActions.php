@@ -244,7 +244,9 @@ abstract class RtActions
      * operation whose changed values and previous values the frame carries as they are, admitted
      * on the source's ordinary FIFO, and the draft is published in one swap. A diff that changes
      * nothing reserves, publishes and sends nothing - a caller republishing a whole snapshot pays
-     * for the fields that moved alone. A legacy-only row keeps writing field by field, admitted
+     * for the fields that moved alone. One whose every value the row already holds
+     * ({@see RtState::holdsDiff()}) ends right after the right is judged, before the draft, so
+     * the arena gets no draft to retire. A legacy-only row keeps writing field by field, admitted
      * the same way.
      *
      * Under an open transaction the frame leaves at the commit, and the write leaves a step for the
@@ -266,6 +268,9 @@ abstract class RtActions
         if (!$state->hasRowBinding()) {
             $this->applyDiffToLegacyState($state, $diff);
 
+            return;
+        }
+        if ($state->holdsDiff($diff)) {
             return;
         }
         $draft = $state->draftRow();

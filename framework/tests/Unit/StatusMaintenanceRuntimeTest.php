@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Error;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Feature\Definition\StatusFeature;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChangeBus;
@@ -15,7 +17,9 @@ use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Hilos;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\RtStaleness;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\HilosStatusMaintenance;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Status\StatusAgent;
@@ -133,6 +137,55 @@ final class StatusMaintenanceRuntimeTest extends TestCase
             ExecutionContext::setCurrentAgentId(null);
             SourceChangeBus::reset();
             Hilos::$rt = $previous;
+        }
+    }
+
+    /**
+     * The Status agent publishes the whole observation on every tick, most of them the same one. Such a
+     * tick leaves the process arena nothing to clean up and sends nothing; the next tick that differs in
+     * one field is written and sent.
+     */
+    public function testARepeatedObservationLeavesNothingToCleanUpAndSendsNothing(): void
+    {
+        $previousRuntime = Hilos::$rt;
+        $previousRouter = Hilos::$sr;
+        Hilos::$rt = new StatusMaintenanceTestRuntime();
+        Hilos::$rt->mountFeatureRuntime([new StatusFeature()]);
+        Hilos::$rt->configure();
+        Hilos::$rt->bindStateCollectionNames();
+        RtTruthSourceRegistry::registerDaemon(HilosStatusMaintenance::RT_COLLECTION);
+        $arena = RtRowArena::process();
+        try {
+            Hilos::$rt->hilosStatusMaintenance->actions->ensure();
+            $actions = Hilos::$rt->hilosStatusMaintenance['current']->actions;
+            $observe = static fn (int $lastObservedAt) => $actions->update(
+                available: true, active: true, announcementKnown: true, periodId: str_repeat('a', 32),
+                title: 'Planned work', componentKeys: ['api', 'site'], startedAt: 1000, lastObservedAt: $lastObservedAt,
+            );
+            $observe(2000);
+            while ($arena->hasPendingRetirement()) {
+                $arena->advanceRetirement(new RtWorkBudget());
+            }
+            Hilos::$sr = new SignalRouter();
+            $before = $arena->retention();
+
+            $observe(2000);
+
+            $after = $arena->retention();
+            self::assertSame(
+                [$before->pages, $before->pendingReleases, $before->queuedBytes, $before->retiredBytes],
+                [$after->pages, $after->pendingReleases, $after->queuedBytes, $after->retiredBytes],
+            );
+            self::assertFalse(Hilos::$sr->hasQueuedSignals());
+
+            $observe(3000);
+
+            self::assertSame(3000, Hilos::$rt->hilosStatusMaintenance['current']->lastObservedAt);
+            self::assertSame(SignalTypeConstants::RT_SYNC_UPDATED, Hilos::$sr->getNextQueuedSignal()?->signalType->getType());
+        } finally {
+            RtTruthSourceRegistry::unregisterDaemon(HilosStatusMaintenance::RT_COLLECTION);
+            Hilos::$sr = $previousRouter;
+            Hilos::$rt = $previousRuntime;
         }
     }
 }

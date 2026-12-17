@@ -389,10 +389,11 @@ final class WorkerManagerIdleWaitSchedulerTest extends TestCase
      * RT pass of each iteration. That is work for the next pass, not a debt of the last one: the worker
      * waits on its socket, no longer than the maintenance cap, and the next iteration's pass retires it.
      * Taken for a debt, it kept the worker of the Status agent on its 10 ms branch for good, its agents
-     * ticking ten times as often (HIL-2056). A pass that runs out of time with retirement left still
-     * owes the next one at once.
+     * ticking ten times as often (HIL-2056). A pass that runs out of time with retirement left within
+     * the arena's bounds owes nothing either: on a slow core such a pass followed every tick, and the
+     * ticks it hurried released more (HIL-2627).
      */
-    public function testRetirementReleasedAfterThePassCapsTheSocketWaitAndOnlyAnUnfinishedPassKeepsTheTenMillisecondBranch(): void
+    public function testRetirementWithinTheBoundsCapsTheSocketWaitWhetherThePassRanOutOfTimeOrItCameLater(): void
     {
         $manager = $this->manager();
         $manager->add(new IdleSchedulerAgent());
@@ -408,12 +409,53 @@ final class WorkerManagerIdleWaitSchedulerTest extends TestCase
             new ReflectionProperty(WorkerManager::class, 'rtWork')->setValue($manager, new RtWorkScheduler(0, 0));
             $manager->runOneRtPass();
             self::assertTrue($arena->hasPendingRetirement(), 'A pass without a share leaves the retirement');
-            self::assertNull($manager->waitAfterPass(1000.0));
-            self::assertSame([10000], $manager->pauses);
+            self::assertSame(1000.1, $manager->waitAfterPass(1000.0));
+            self::assertSame([], $manager->pauses);
 
             new ReflectionProperty(WorkerManager::class, 'rtWork')->setValue($manager, new RtWorkScheduler());
             self::assertSame(1600.0, $manager->finishPass(1000.0));
             self::assertFalse($arena->hasPendingRetirement());
+        } finally {
+            while ($arena->hasPendingRetirement()) {
+                $arena->advanceRetirement(new RtWorkBudget());
+            }
+        }
+    }
+
+    /**
+     * Agents back from a freeze release past the arena's bounds. While a pass leaves the queue beyond them the
+     * next one comes after the 10 ms pause; the pass that brings it within them hands the rest to the ordinary
+     * wake. The share is held to nothing, so the excess retirement alone moves the queue.
+     */
+    public function testABacklogBeyondTheBoundsKeepsTheTenMillisecondBranchUntilAPassBringsItWithinThem(): void
+    {
+        $manager = $this->manager();
+        $manager->add(new IdleSchedulerAgent());
+        $arena = RtRowArena::process();
+        try {
+            self::assertSame(1600.0, $manager->finishPass(1000.0));
+            new ReflectionProperty(WorkerManager::class, 'rtWork')->setValue($manager, new RtWorkScheduler(0, 0));
+            $burst = [];
+            for ($agent = 0; $agent < RtRowArena::SHARED_BACKLOG_RELEASES + 4096; $agent++) {
+                $burst[] = RtRowValues::fromNative(['agent' => $agent, 'state' => 'frozen']);
+            }
+            foreach ($burst as $values) {
+                $values->release();
+            }
+
+            $manager->runOneRtPass();
+            self::assertTrue($arena->exceedsSharedBacklog(), 'One pass does not bring the burst within the bounds');
+            $passes = 0;
+            while ($arena->exceedsSharedBacklog()) {
+                self::assertNull($manager->waitAfterPass(1000.0));
+                self::assertLessThan(64, ++$passes, 'The passes bring the backlog within its bounds');
+                $manager->runOneRtPass();
+            }
+            self::assertSame(array_fill(0, $passes, 10000), $manager->pauses);
+
+            self::assertTrue($arena->hasPendingRetirement(), 'The rest within the bounds is still there');
+            self::assertSame(1000.1, $manager->waitAfterPass(1000.0));
+            self::assertCount($passes, $manager->pauses);
         } finally {
             while ($arena->hasPendingRetirement()) {
                 $arena->advanceRetirement(new RtWorkBudget());

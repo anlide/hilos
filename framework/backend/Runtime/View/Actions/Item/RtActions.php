@@ -206,9 +206,13 @@ abstract class RtActions
      * field has changed. A diff that changes nothing reserves, publishes and syncs nothing - not
      * even the hooks a concrete action hangs on its sync().
      *
+     * A native diff whose every value the row already holds ({@see RtState::holdsDiff()}) ends right
+     * after the first judgment of the right, before the draft, so the arena gets no draft to retire.
+     *
      * A segmented diff is taken by the row's own resumable patch, in portions: a long list it
-     * carries ({@see RtState::appendedListDiff()}) is neither materialized nor spread. A
-     * native diff carries the action's own bounded values and is read by the row's applyDiff().
+     * carries ({@see RtState::appendedListDiff()}) is neither materialized nor spread, and it is
+     * not compared before the draft. A native diff carries the action's own bounded values and is
+     * read by the row's applyDiff().
      * A legacy-only row takes a native diff alone and keeps writing field by field, admitted the
      * same way.
      *
@@ -232,6 +236,9 @@ abstract class RtActions
             }
             $this->applyDiffToLegacyState($diff);
 
+            return;
+        }
+        if (is_array($diff) && $state->holdsDiff($diff)) {
             return;
         }
         $draft = $state->draftRow();

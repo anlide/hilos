@@ -219,22 +219,25 @@ catches a burst of small values,
 whose cost is the releases and pages themselves; the volume catches a few large
 values, which stay far under the count while the share takes them 8 KiB a round.
 The excess grows with the burst and a round must not, so one call spends at most
-`EXCESS_RETIREMENT_STEPS` steps and `EXCESS_RETIREMENT_BYTES` bytes; what it
-leaves keeps the queue pending, and the pending queue keeps the next pass cued -
-the master's dispatch through `DaemonManager::wakeRetirementRemainder()`, a
-worker's loop through `WorkerManager::rtPassOwes()`: a pass that ran out of time
-with the queue pending keeps the loop off its socket wait, and the next pass comes
-after the loop's short active sleep (`ACTIVE_PASS_MICROSECONDS`), whether a frame
-came or not - so the passes bring the queue back to its bounds without waiting for
-traffic. The bound and the limit are the same in both
-processes: a worker back from a freeze takes its agents' releases by the hundred
-thousand.
+`EXCESS_RETIREMENT_STEPS` steps and `EXCESS_RETIREMENT_BYTES` bytes, and what it
+leaves keeps the next pass cued. The master's dispatch is cued by any pending
+retirement, through `DaemonManager::wakeRetirementRemainder()`. A worker's loop is
+hurried by a queue still beyond a bound when the pass ends
+(`RtRowArena::exceedsSharedBacklog()`, read by `WorkerManager::rtPassOwes()`): it
+keeps off its socket wait, and the next pass comes after the loop's short active
+sleep (`ACTIVE_PASS_MICROSECONDS`), whether a frame came or not - so the passes
+bring the queue back to its bounds without waiting for traffic. The bound and the
+limit are the same in both processes: a worker back from a freeze takes its
+agents' releases by the hundred thousand.
 
-What a worker's agents release after its pass - on the ticks behind it - is no
-debt of that pass: it caps the socket wait at 100 ms, as the other maintenance
-guards do, and the next iteration's pass retires it. Taken for a debt, an agent
-that released rows on every tick held its worker on the short sleep for good, and
-every agent of that worker ticked ten times as often (HIL-2056).
+Retirement within the bounds is no debt of a worker's pass, whether the pass ran
+out of time with it or the agents released it on the ticks behind the pass: it
+caps the socket wait at 100 ms, as the other maintenance guards do, and the next
+iteration's pass goes on with it. Taken for a debt, what an agent released on
+every tick held its worker on the short sleep for good, and every agent of that
+worker ticked ten times as often (HIL-2056). A remainder the pass had no time for
+did the same on a slow core: each hurried tick released more before the pass was
+through with the last one's (HIL-2627).
 
 ## Writing to state
 
@@ -287,10 +290,16 @@ the whole diff on a draft of the row, so a refused field publishes no field,
 prepares the update as one immutable operation and admits it on the source's
 ordinary FIFO; only then is the draft published in one swap and synced. A full
 FIFO refuses with `RtWriteBackpressureException` while nothing has changed, and a
-diff that changes nothing reserves, publishes and sends nothing. A write that
+diff that changes nothing reserves, publishes and sends nothing. When the row
+already holds every value of a native diff (`RtState::holdsDiff()`), the door
+returns right after judging the right: no draft is made, so a caller that
+republishes the same values on every tick gives the arena no draft to retire. The
+comparison is strict and covers the diff's keys alone; a value of another type
+goes through the draft and meets the row's own validation there. A write that
 grows a list hands a segmented diff (`RtState::appendedListDiff()`): the list the
-row holds is neither materialized nor spread. Collection actions write a known
-row the same way through `applyDiffToState()`.
+row holds is neither materialized nor spread, and the diff is not compared before
+the draft. Collection actions write a known row the same way through
+`applyDiffToState()`, which takes a native diff alone.
 
 Synced, the operation travels to its readers on the link's ordinary RT stream, in
 parts. What the link carries after it is read on the other end behind the whole

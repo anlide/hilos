@@ -34,6 +34,7 @@ use Hilos\Runtime\Snapshot\RtWorkDriver;
 use Hilos\Runtime\State\Collection\HilosCodeSendAttempts as StateHilosCodeSendAttempts;
 use Hilos\Runtime\State\Collection\HilosProbeFleetStatuses;
 use Hilos\Runtime\State\Collection\HilosProbeNotes;
+use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\State\Item\HilosCodeSendAttempt as StateHilosCodeSendAttempt;
 use Hilos\Runtime\State\Item\HilosProbeFleetStatus;
 use Hilos\Runtime\State\Item\HilosProbeNote;
@@ -82,6 +83,7 @@ final class RtOrdinaryDeliveryTest extends TestCase
         RtTruthSourceRegistry::registerDaemon(self::SECOND_COLLECTION);
         RtTruthSourceRegistry::registerDaemon(HilosProbeFleetStatus::RT_COLLECTION);
         RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
         RtOrdinaryAdmission::reset();
     }
 
@@ -93,6 +95,7 @@ final class RtOrdinaryDeliveryTest extends TestCase
         RtTruthSourceRegistry::unregisterDaemon(self::SECOND_COLLECTION);
         RtTruthSourceRegistry::unregisterDaemon(HilosProbeFleetStatus::RT_COLLECTION);
         RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+        RtTruthSourceRegistry::unregisterDaemon(HilosClusterNode::RT_COLLECTION);
         RtOrdinaryAdmission::reset();
         RtStaleness::reset();
         Hilos::$rt = null;
@@ -405,6 +408,61 @@ final class RtOrdinaryDeliveryTest extends TestCase
         $this->assertSame([ProtectedModeRuntime::passHashes => ['first', 'second']], $appended->previous()->toNative());
         $this->retire($queue);
         $this->assertSame(0, $queue->pendingOperations(), 'The repeated diagnostics changed nothing and reserved nothing');
+    }
+
+    /**
+     * An item write of the values the row already holds, one it never set included, makes no draft and takes no
+     * cell. The right is judged first all the same, and the same number as text is another value: it goes through
+     * the draft to its refusal.
+     */
+    public function testAnItemWriteOfTheHeldValuesLeavesTheArenaAndTheFifoUntouched(): void
+    {
+        $queue = new RtOrdinaryQueue(RtRowArena::process());
+        RtOrdinaryAdmission::bindSourceQueue($queue);
+        $this->mountedDoors()->put('w1', 2);
+        $actions = $this->fleetItem('w1')->actions;
+
+        $this->assertLeavesNothing($queue, static fn () => $actions->patchWithSync([
+            HilosProbeFleetStatus::jobsDone => 2,
+            HilosProbeFleetStatus::rowsSeen => 0,
+        ]));
+        try {
+            $actions->patchWithSync([HilosProbeFleetStatus::jobsDone => '2']);
+            $this->fail('A number held as text is not the held value');
+        } catch (InvalidFormatException) {
+            $this->assertSame(2, $this->fleet()->get('w1')?->jobsDone);
+        }
+        $this->assertFalse($this->fleet()->get('w1')?->holdsDiff(['undeclared' => null]), 'A key the row does not declare is not held');
+
+        $actions->patchWithSync([HilosProbeFleetStatus::jobsDone => 2, HilosProbeFleetStatus::rowsSeen => 3]);
+        $this->assertSame(3, $this->fleet()->get('w1')?->rowsSeen);
+    }
+
+    /** The collection door keeps the same contract, on a framework row holding text, a list, a null and a float. */
+    public function testACollectionWriteOfTheHeldValuesLeavesTheArenaAndTheFifoUntouched(): void
+    {
+        $queue = new RtOrdinaryQueue(RtRowArena::process());
+        RtOrdinaryAdmission::bindSourceQueue($queue);
+        $doors = $this->mountedDoors();
+        $doors->put('w1', 2);
+        try {
+            $doors->patch('w1', [HilosProbeFleetStatus::jobsDone => '2']);
+            $this->fail('A number held as text is not the held value');
+        } catch (InvalidFormatException) {
+            $this->assertSame(2, $this->fleet()->get('w1')?->jobsDone);
+        }
+
+        // The framework's own mount takes the place of the probe doors above.
+        Hilos::$rt?->mountFeatureRuntime([]);
+        $nodes = Hilos::$rt?->hilosClusterNodes;
+        $this->assertNotNull($nodes);
+        $publish = static fn (bool $online) => $nodes->actions->publish('node-a', 'Node A', 'master', ['mail', 'gpu'], null, $online, 42.5);
+        $publish(true);
+
+        $this->assertLeavesNothing($queue, static fn () => $publish(true));
+
+        $publish(false);
+        $this->assertFalse($nodes['node-a']->online);
     }
 
     /** Mandatory cleanup is never refused: past its bounded reserve it is owed once per row and retried, by identity, as the FIFO frees. */
@@ -1105,6 +1163,34 @@ final class RtOrdinaryDeliveryTest extends TestCase
     private function answers(array $frames): array
     {
         return array_map(static fn (RtSyncStreamFrame $frame) => [$frame->sequence, $frame->part, $frame->status], $frames);
+    }
+
+    /**
+     * Makes a write of unchanged values twice: as the owner, after which the process arena and the FIFO stand as
+     * they did, and as an agent that owns nothing, which is refused.
+     *
+     * @param RtOrdinaryQueue $queue FIFO bound to the owner, in the process arena
+     * @param Closure(): void $write Write of the values the row already holds
+     */
+    private function assertLeavesNothing(RtOrdinaryQueue $queue, Closure $write): void
+    {
+        $this->retire($queue);
+        $retention = $queue->arena->retention();
+        $operations = $queue->pendingOperations();
+
+        $write();
+
+        $this->assertEquals($retention, $queue->arena->retention());
+        $this->assertSame($operations, $queue->pendingOperations());
+        ExecutionContext::setCurrentAgentId('foreign');
+        try {
+            $write();
+            $this->fail('A write that changes nothing still needs the right');
+        } catch (RtTruthSourceWriteNotAllowedException) {
+            $this->assertEquals($retention, $queue->arena->retention());
+        } finally {
+            ExecutionContext::setCurrentAgentId(null);
+        }
     }
 
     /**

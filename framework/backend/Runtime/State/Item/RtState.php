@@ -258,6 +258,43 @@ abstract class RtState
     }
 
     /**
+     * Whether this row already holds every value of a native diff, asked by the write doors before they
+     * draft the row: a write that changes nothing then leaves the arena no draft to retire.
+     *
+     * Each value is compared strictly with the one the row holds under that key, or with the key's
+     * default when the descriptor holds none. A segmented value is read without taking a lease, and
+     * only the diff's own keys are read, never the whole row. An undeclared key, a value of another
+     * type and a field kept in a form of its own answer false: the door then drafts the row and finds
+     * out there, so a wrong answer costs a draft and never a write.
+     *
+     * @param array<string, mixed> $diff Changed fields and their native values
+     * @return bool Whether the diff would leave the row as it is
+     * @throws FrameworkLogicException When a backing lease closed - a broken Runtime invariant
+     */
+    final public function holdsDiff(array $diff): bool
+    {
+        $defaults = $this->rowFieldDefaults();
+        $fields = $this->rowValues();
+        foreach ($diff as $key => $value) {
+            if (!array_key_exists($key, $defaults)) {
+                return false;
+            }
+            // A field set to null stays null; only a field the descriptor does not hold takes its default.
+            $held = array_key_exists($key, $fields) ? $fields[$key] : $defaults[$key];
+            try {
+                $native = $held instanceof RtRowValues ? $held->toNative() : $held;
+            } catch (LogicException $broken) {
+                throw new FrameworkLogicException($broken->getMessage(), previous: $broken);
+            }
+            if ($native !== $value) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * @internal Captures the bases of a resumable comparison before it yields.
      * @return Closure(): bool Whether both immutable descriptors are still current
      */

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Runtime\Row;
 
 use Closure;
+use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use SplQueue;
@@ -413,6 +414,19 @@ final class RtRowArena
     }
 
     /**
+     * Whether the shared queue holds more than is left to the retirement share, by count or by volume. A
+     * worker's loop hurries its next RT pass for such a backlog alone ({@see WorkerManager::rtPassOwes()}).
+     * Asked outside any door: inside one the count is of the door's own queue.
+     *
+     * @return bool Whether the shared queue is beyond either bound
+     */
+    public function exceedsSharedBacklog(): bool
+    {
+        return $this->releases->count() > self::SHARED_BACKLOG_RELEASES
+            || $this->queuedBytes + $this->retiredBytes > self::SHARED_BACKLOG_BYTES;
+    }
+
+    /**
      * Retires the queue in use now to its end, one fresh allowance at a time.
      *
      * @throws InvalidArgumentException Never: a fresh allowance is valid
@@ -422,13 +436,6 @@ final class RtRowArena
         while ($this->activeRelease !== null || !$this->releases->isEmpty() || !$this->copyStacks->isEmpty()) {
             $this->advanceRetirement(new RtWorkBudget());
         }
-    }
-
-    /** @return bool Whether the shared queue holds more than is left to the retirement share, by count or by volume */
-    private function exceedsSharedBacklog(): bool
-    {
-        return $this->releases->count() > self::SHARED_BACKLOG_RELEASES
-            || $this->queuedBytes + $this->retiredBytes > self::SHARED_BACKLOG_BYTES;
     }
 
     /** Wakes the RT pass when the shared queue, outside any door, is about to stop being empty. */

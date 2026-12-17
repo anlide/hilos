@@ -53,22 +53,18 @@ final class HilosStatusMaintenanceActions extends RtActions
     ): void
     {
         $this->ensureCanWrite();
-        $next = StateHilosStatusMaintenance::create(
-            $available, $active, $announcementKnown, $periodId, $workPublicId, $title,
-            $componentKeys, $startsAt, $endsAt, $startedAt, $lastObservedAt,
-        );
         $this->applyDiffWithSync([
-            StateHilosStatusMaintenance::available => $next->available,
-            StateHilosStatusMaintenance::active => $next->active,
-            StateHilosStatusMaintenance::announcementKnown => $next->announcementKnown,
-            StateHilosStatusMaintenance::periodId => $next->periodId,
-            StateHilosStatusMaintenance::workPublicId => $next->workPublicId,
-            StateHilosStatusMaintenance::title => $next->title,
-            StateHilosStatusMaintenance::componentKeys => $next->componentKeys,
-            StateHilosStatusMaintenance::startsAt => $next->startsAt,
-            StateHilosStatusMaintenance::endsAt => $next->endsAt,
-            StateHilosStatusMaintenance::startedAt => $next->startedAt,
-            StateHilosStatusMaintenance::lastObservedAt => $next->lastObservedAt,
+            StateHilosStatusMaintenance::available => $available,
+            StateHilosStatusMaintenance::active => $active,
+            StateHilosStatusMaintenance::announcementKnown => $announcementKnown,
+            StateHilosStatusMaintenance::periodId => $periodId,
+            StateHilosStatusMaintenance::workPublicId => $workPublicId,
+            StateHilosStatusMaintenance::title => $title,
+            StateHilosStatusMaintenance::componentKeys => $componentKeys,
+            StateHilosStatusMaintenance::startsAt => $startsAt,
+            StateHilosStatusMaintenance::endsAt => $endsAt,
+            StateHilosStatusMaintenance::startedAt => $startedAt,
+            StateHilosStatusMaintenance::lastObservedAt => $lastObservedAt,
         ]);
     }
 }

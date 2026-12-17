@@ -325,7 +325,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private bool $rtPassAgain = false;
     /** Whether the stream still had work when its last round's share ran out */
     private bool $rtStreamOwed = false;
-    /** Whether the arena's shared retirement was left when the last RT pass ran out of time */
+    /** Whether the last RT pass left the arena's shared queue beyond its bounds ({@see RtRowArena::exceedsSharedBacklog()}) */
     private bool $rtRetireOwed = false;
     /**
      * @var array<string, RtSnapshotImport> Copies of RT collections nobody here reads any more, each emptied by a
@@ -2575,13 +2575,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * The pass first retires a bounded portion of what the arena's shared queue holds beyond its
      * bounds, as the master's dispatch does ({@see RtRowArena::retireExcess()}): agents coming back
      * from a freeze by the dozen release far more between two passes than the share retires, and
-     * the backlog took monopolistic workers past their memory limit (HIL-2056). What the call leaves
-     * keeps the retirement pending, so the loop does not wait on its socket for a frame: it runs the
+     * the backlog took monopolistic workers past their memory limit (HIL-2056). While the queue stays
+     * beyond a bound when the pass ends, the loop does not wait on its socket for a frame: it runs the
      * next pass after its short active sleep, with or without one ({@see self::rtPassOwes()}).
-     * Retirement released after the pass, by the ticks behind it, is not owed: it waits for the
-     * next iteration, whose socket wait it caps at {@see self::IDLE_WAIT_SECONDS}. Owed, it kept a
-     * worker whose agent released rows on every tick on its short sleep for good, and the agents of
-     * that worker ticking ten times as often (HIL-2056).
+     * Retirement within the bounds is not owed, whether the pass ran out of time with it or the ticks
+     * behind the pass released it: it waits for the next iteration, whose socket wait it caps at
+     * {@see self::IDLE_WAIT_SECONDS}. Owed, it kept a worker whose agent released rows on every tick on
+     * its short sleep for good, and the agents of that worker ticking ten times as often (HIL-2056); a
+     * remainder the pass had no time for did the same on a slow core (HIL-2627).
      *
      * @throws Throwable Whatever a round raises past the stream's own answers
      */
@@ -2604,7 +2605,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 $this->advanceRtCopyDrops($this->rtWork->budget(RtWorkLane::Snapshot));
                 RtNativeRetirement::advanceProcessShare($this->rtWork->budget(RtWorkLane::Retire));
             } while (($this->rtPassAgain || $this->hasRtPassWork()) && hrtime(true) < $deadline);
-            $this->rtRetireOwed = RtNativeRetirement::processHasPending();
+            $this->rtRetireOwed = RtRowArena::process()->exceedsSharedBacklog();
         } finally {
             $this->rtPassRunning = false;
         }
@@ -2620,9 +2621,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * @return bool Whether the last RT pass ran out of time with work left: a wake that came while it ran, a stream
-     *     portion its share left, a copy nobody reads still to drop, or the arena's shared retirement. Retirement
-     *     released after it is work for the next pass ({@see self::hasRtPassWork()}), not a debt of this one.
+     * @return bool Whether the last RT pass left work the loop hurries for: a wake that came while it ran, a stream
+     *     portion its share left, a copy nobody reads still to drop, or an arena queue beyond its bounds. Retirement
+     *     within them is work for the next pass ({@see self::hasRtPassWork()}), not a debt of this one.
      */
     private function rtPassOwes(): bool
     {
