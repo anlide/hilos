@@ -29,7 +29,9 @@ import {
   HILOS_I18N_LANGUAGE_WINDOW_COPY,
   createHilosI18nLanguageCard,
   createHilosI18nLanguageCardWindow,
+  createHilosI18nLanguageDeleteWindow,
   hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromCard,
 } from '@hilos/core/admin/i18n'
 import {
   HilosPages,
@@ -50,7 +52,6 @@ import {
   mirrorHilosSignal,
 } from '@hilos/angular/base'
 import { HilosI18nLanguageDelete } from './HilosI18nLanguageDelete.js'
-import type { HilosI18nLanguageDeleteSource } from './HilosI18nLanguageDelete.js'
 import { HilosI18nLanguageSwitchOff } from './HilosI18nLanguageSwitchOff.js'
 import { HilosI18nLanguageSwitchOn } from './HilosI18nLanguageSwitchOn.js'
 import { HilosI18nLanguageWindow } from './HilosI18nLanguageWindow.js'
@@ -382,7 +383,7 @@ import { HilosI18nLanguageWindow } from './HilosI18nLanguageWindow.js'
                       : null
                   "
                   data-id="language-card-delete"
-                  (click)="deleteOpen.set(true)"
+                  (click)="subject.remove.open()"
                 >
                   <i class="bi bi-trash" aria-hidden="true"></i>
                 </button>
@@ -409,12 +410,9 @@ import { HilosI18nLanguageWindow } from './HilosI18nLanguageWindow.js'
         }
         <hilos-i18n-language-window [window]="subject.window" />
         <hilos-i18n-language-delete
-          [open]="deleteOpen()"
+          [remove]="subject.remove"
           [context]="subject.context"
-          [source]="deleteSource()"
           [actionName]="deleteAction"
-          (closed)="deleteOpen.set(false)"
-          (deleted)="returnToList()"
         />
       }
     </hilos-admin-page>
@@ -461,6 +459,12 @@ export class HilosI18nLanguagePage {
       languageId: this.languageId(),
       card,
       window: createHilosI18nLanguageCardWindow(card, context),
+      // The card goes back to its list after this window's own deletion.
+      remove: createHilosI18nLanguageDeleteWindow(
+        context,
+        hilosI18nLanguageDeleteSourceFromCard(card),
+        () => this.returnToList(),
+      ),
     }
   })
   protected readonly card = signal<HilosI18nLanguageCard | null>(null)
@@ -498,28 +502,15 @@ export class HilosI18nLanguagePage {
   protected readonly deleteVerdict = computed(() =>
     hilosI18nLanguageDelete(this.card()?.summary ?? null),
   )
-  protected readonly deleteSource = computed(
-    (): HilosI18nLanguageDeleteSource | null => {
-      const card = this.card()
-
-      return card === null
-        ? null
-        : {
-            languageId: card.languageId,
-            code: card.code,
-            nativeName: card.nativeName,
-            canDelete: card.summary.canDelete,
-            deleteReason: card.summary.deleteReason,
-          }
-    },
-  )
-
   constructor() {
     // Mirror the bound card and name it in the shared head from that same core
-    // card while a language tab stands. A new binding starts with delete closed.
+    // card while a language tab stands. A new binding closes the old delete
+    // window, even while its deletion is in flight, and starts its own.
     effect((onCleanup) => {
-      const { context, card } = this.binding()
+      const { context, card, remove } = this.binding()
       const stop = mirrorHilosSignal(card, this.card)
+      const stopDelete = mirrorHilosSignal(remove.openState, this.deleteOpen)
+      remove.start()
       const unbindName = bindPageInstanceName(
         context.scopes,
         HilosPages.I18N_LANGUAGE,
@@ -538,6 +529,8 @@ export class HilosI18nLanguagePage {
       onCleanup(() => {
         unbindName()
         stop()
+        stopDelete()
+        remove.dispose()
         this.deleteOpen.set(false)
       })
     })

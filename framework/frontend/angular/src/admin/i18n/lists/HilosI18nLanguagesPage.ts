@@ -1,17 +1,18 @@
-// HilosI18nLanguagesPage — the Languages admin page (HilosPages.I18N_LANGUAGES):
-// every language of the system in one table. The code links to the language
-// card; default and custom are icon marks with their words beside them for a
-// screen reader; rtl and enabled are read-only ticks; a switched-off language is
-// drawn in the secondary text color. The table, its frame and main action, the
-// row view-model, the creation flow, the row window and the catalog the page
-// answer carries are the core's (createHilosI18nLanguagesTable and its
-// neighbors); this view owns only the markup and the opening of the delete
-// confirmation over the row it takes into focus — one row in focus at a time,
-// let go when that confirmation closes. Everything is bound to one project
-// context: a new context replaces the binding whole — the table, the windows and
-// their tracked actions — so an answer to the former context reaches nothing;
-// the single-pass @for over the binding, tracked by the session it made, is
-// what React writes as a key. The list keeps its address after a deletion: the
+// HilosI18nLanguagesPage — the Languages admin page
+// (HilosPages.I18N_LANGUAGES): every language of the system in one table. The
+// code links to the language card; default and custom are icon marks with their
+// words beside them for a screen reader; rtl and enabled are read-only ticks; a
+// switched-off language is drawn in the secondary text color. The table, its
+// frame and main action, the row view-model, the creation flow, the row window
+// and the catalog the page answer carries are the core's
+// (createHilosI18nLanguagesTable and its neighbors); this view owns only the
+// markup; the delete confirmation is the core window over the row it takes into
+// focus (createHilosI18nLanguageDeleteWindow) — one row in focus at a time, let
+// go when that confirmation closes. Everything is bound to one project context:
+// a new context replaces the binding whole — the table, the windows and their
+// tracked actions — so an answer to the former context reaches nothing; the
+// single-pass @for over the binding, tracked by the session it made, is what
+// React writes as a key. The list keeps its address after a deletion: the
 // removed row waits for Apply like any other. Bootstrap classes only
 // (styling-rules.md).
 import {
@@ -30,9 +31,10 @@ import {
   createHilosI18nBuiltInCatalog,
   createHilosI18nBuiltInLanguages,
   createHilosI18nLanguageAdd,
+  createHilosI18nLanguageDeleteWindow,
   createHilosI18nLanguageRowWindow,
   createHilosI18nLanguagesTable,
-  hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromTable,
 } from '@hilos/core/admin/i18n'
 import { HilosPages } from '@hilos/core/base'
 import type {
@@ -181,11 +183,9 @@ import { HilosI18nMarksLegend } from './HilosI18nMarksLegend.js'
         />
         <hilos-i18n-language-window [window]="subject.window" />
         <hilos-i18n-language-delete
-          [open]="deleteKey() !== null"
+          [remove]="subject.remove"
           [context]="subject.context"
-          [source]="deleteSource()"
           [actionName]="deleteAction"
-          (closed)="closeDelete()"
         />
       }
     </hilos-admin-page>
@@ -218,6 +218,10 @@ export class HilosI18nLanguagesPage {
       add,
       languages,
       window: createHilosI18nLanguageRowWindow(languages.controller, context),
+      remove: createHilosI18nLanguageDeleteWindow(
+        context,
+        hilosI18nLanguageDeleteSourceFromTable(languages.controller),
+      ),
     }
   })
   protected readonly builtInCatalog = signal<HilosI18nBuiltInCatalog | null>(
@@ -226,18 +230,6 @@ export class HilosI18nLanguagesPage {
   protected readonly builtInLanguages = signal<
     readonly HilosI18nBuiltInLanguage[] | null
   >(null)
-  // The row the delete confirmation is about, as the table holds it in focus:
-  // the server follows it wherever it goes, undefined once nothing is held.
-  private readonly focusedRow = signal<HilosI18nLanguageRow | undefined>(
-    undefined,
-  )
-  protected readonly deleteKey = signal<string | null>(null)
-  protected readonly deleteSource = computed(() => {
-    const row = this.focusedRow()
-
-    return row !== undefined && row.rowKey === this.deleteKey() ? row : null
-  })
-
   constructor() {
     // Bind the table to the connection and mirror what the page answer carries;
     // a new binding, or the end of this page, unbinds it and lets its row go.
@@ -246,15 +238,12 @@ export class HilosI18nLanguagesPage {
       const stops = [
         mirrorHilosSignal(binding.builtInCatalog, this.builtInCatalog),
         mirrorHilosSignal(binding.builtInLanguages, this.builtInLanguages),
-        mirrorHilosSignal(
-          binding.languages.controller.focusedRow,
-          this.focusedRow,
-        ),
       ]
       binding.languages.start()
+      binding.remove.start()
       onCleanup(() => {
         for (const stop of stops) stop()
-        this.deleteKey.set(null)
+        binding.remove.dispose()
         binding.languages.controller.releaseFocus()
         binding.languages.dispose()
         binding.add.dispose()
@@ -273,21 +262,9 @@ export class HilosI18nLanguagesPage {
     })
   }
 
-  // Take the row into focus — applying what waits on it first — and open the
-  // confirmation only over a live row the server still lets go.
+  // The core window takes the row into focus — applying what waits on it
+  // first — and opens only over a live row the server still lets go.
   protected openDelete(code: string): void {
-    const controller = this.binding().languages.controller
-    const fresh = controller.focusRow(code)
-    if (fresh?.rowKey !== code || hilosI18nLanguageDelete(fresh).disabled) {
-      controller.releaseFocus()
-      return
-    }
-    this.deleteKey.set(fresh.rowKey)
-  }
-
-  // Closing lets the row go at once, so a window opened next keeps its own.
-  protected closeDelete(): void {
-    this.deleteKey.set(null)
-    this.binding().languages.controller.releaseFocus()
+    this.binding().remove.open(code)
   }
 }

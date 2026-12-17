@@ -37,8 +37,8 @@ import {
   createHilosI18nLanguageCard,
   createHilosI18nLanguageLocalesTable,
   createHilosI18nLocaleDelete,
+  createHilosI18nLocaleDeleteWindow,
   createHilosI18nLocaleTemplates,
-  hilosI18nLocaleCountryLabel,
   hilosI18nLocaleWindowMode,
 } from '@hilos/core/admin/i18n'
 import {
@@ -50,7 +50,6 @@ import {
 import type {
   HilosI18nLanguageCard,
   HilosI18nLanguageContext,
-  HilosI18nLocaleDeleteTarget,
   HilosI18nLocaleRow,
   HilosI18nLocaleTemplates,
 } from '@hilos/core/admin/i18n'
@@ -262,11 +261,8 @@ const PLATE = 'badge bg-body-tertiary text-body-secondary border fw-normal'
             (closed)="opened.set(null)"
           />
           <hilos-i18n-locale-delete
-            [open]="deleteTarget() !== null"
-            [target]="deleteTarget()"
-            [source]="deleteSource()"
+            [remove]="address.remove"
             [deleteLocale]="address.deletion.deleteLocale"
-            (closed)="closeDelete()"
           />
         }
       }
@@ -322,59 +318,33 @@ export class HilosI18nLanguageLocalesPage {
       ),
     }
   })
-  /** The windows' deletion dispatch, bound to that context and to one language. */
+  /**
+   * The windows' deletion dispatch and the delete window over the table's focus
+   * and the card, bound to that context and to one language.
+   */
   protected readonly windows = computed(() => {
-    const { context, locales } = this.binding()
+    const { context, locales, card } = this.binding()
 
     return {
       languageId: this.languageId(),
       locales,
       deletion: createHilosI18nLocaleDelete(context),
+      remove: createHilosI18nLocaleDeleteWindow(
+        context,
+        locales.controller,
+        card,
+      ),
     }
   })
   protected readonly card = signal<HilosI18nLanguageCard | null>(null)
   protected readonly templates = signal<HilosI18nLocaleTemplates | null>(null)
-  // The row the table holds in focus for whichever window is open.
-  private readonly focusedRow = signal<HilosI18nLocaleRow | undefined>(
-    undefined,
-  )
   protected readonly opened = signal<HilosI18nLocaleWindowOpening | null>(null)
-  protected readonly deleteTarget = signal<HilosI18nLocaleDeleteTarget | null>(
-    null,
-  )
-  /** The live pair the confirmation follows, while it still has its locale. */
-  protected readonly deleteSource = computed(
-    (): HilosI18nLocaleDeleteTarget | null => {
-      const target = this.deleteTarget()
-      const card = this.card()
-      const row = this.focusedRow()
-      if (
-        target === null ||
-        card?.languageId !== target.languageId ||
-        row?.localeId !== target.localeId ||
-        row.localeCode === null ||
-        row.formats === null
-      ) {
-        return null
-      }
-
-      return {
-        languageId: row.languageId,
-        countryId: row.countryId,
-        localeId: row.localeId!,
-        languageCode: card.code,
-        countryCode: row.countryCode,
-        localeCode: row.localeCode,
-        nativeName: card.nativeName,
-        countryLabel: hilosI18nLocaleCountryLabel(row),
-      }
-    },
-  )
+  protected readonly deleteOpen = signal(false)
 
   constructor() {
-    // Bind the table to the connection and mirror the card, the format lists
-    // and the focused row; a new binding, or the end of this page, unbinds it
-    // and lets its row go.
+    // Bind the table to the connection and mirror the card and the format
+    // lists; a new binding, or the end of this page, unbinds it and lets its
+    // row go.
     effect((onCleanup) => {
       const binding = this.binding()
       const unbindName = bindPageInstanceName(
@@ -395,10 +365,6 @@ export class HilosI18nLanguageLocalesPage {
       const stops = [
         mirrorHilosSignal(binding.card, this.card),
         mirrorHilosSignal(binding.templates, this.templates),
-        mirrorHilosSignal(
-          binding.locales.controller.focusedRow,
-          this.focusedRow,
-        ),
       ]
       binding.locales.start()
       onCleanup(() => {
@@ -410,11 +376,15 @@ export class HilosI18nLanguageLocalesPage {
     })
     // Another language, another context, or the end of this page closes the
     // windows opened over the former subject and lets their row go.
+    // The delete window closes even while its deletion is in flight.
     effect((onCleanup) => {
-      const { locales } = this.windows()
+      const { locales, remove } = this.windows()
+      const stop = mirrorHilosSignal(remove.openState, this.deleteOpen)
+      remove.start()
       onCleanup(() => {
+        stop()
+        remove.dispose()
         this.opened.set(null)
-        this.deleteTarget.set(null)
         locales.controller.releaseFocus()
       })
     })
@@ -432,7 +402,7 @@ export class HilosI18nLanguageLocalesPage {
   protected openWindow(row: HilosI18nLocaleRow): void {
     if (
       this.opened() !== null ||
-      this.deleteTarget() !== null ||
+      this.deleteOpen() ||
       String(this.card()?.languageId) !== this.language.get()
     )
       return
@@ -442,39 +412,11 @@ export class HilosI18nLanguageLocalesPage {
     })
   }
 
-  // Take the row into focus — applying what waits on it first — and open the
-  // confirmation only over a live stored locale of the language the address
-  // still names, fixing its codes and labels from that row.
+  // The core window takes the row into focus — applying what waits on it
+  // first — and opens only over a live stored locale of the language the
+  // address still names, fixing its codes and labels from that row.
   protected openDelete(row: HilosI18nLocaleRow): void {
-    if (this.opened() !== null || this.deleteTarget() !== null) return
-    const { locales, card } = this.binding()
-    const fresh = locales.controller.focusRow(row.rowKey)
-    const subject = card.get()
-    if (
-      fresh === null ||
-      fresh.localeCode === null ||
-      fresh.formats === null ||
-      subject === null ||
-      String(subject.languageId) !== this.language.get()
-    ) {
-      locales.controller.releaseFocus()
-      return
-    }
-    this.deleteTarget.set({
-      languageId: fresh.languageId,
-      countryId: fresh.countryId,
-      localeId: fresh.localeId!,
-      languageCode: subject.code,
-      countryCode: fresh.countryCode,
-      localeCode: fresh.localeCode,
-      nativeName: subject.nativeName,
-      countryLabel: hilosI18nLocaleCountryLabel(fresh),
-    })
-  }
-
-  // Closing lets the row go at once, so a window opened next keeps its own.
-  protected closeDelete(): void {
-    this.deleteTarget.set(null)
-    this.binding().locales.controller.releaseFocus()
+    if (this.opened() !== null || this.deleteOpen()) return
+    this.windows().remove.open(row.rowKey)
   }
 }

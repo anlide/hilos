@@ -3,10 +3,11 @@ import {
   createHilosI18nBuiltInCatalog,
   createHilosI18nBuiltInLanguages,
   createHilosI18nLanguageAdd,
+  createHilosI18nLanguageDeleteWindow,
   createHilosI18nLanguageRowWindow,
   createHilosI18nLanguagesTable,
   HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
-  hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromTable,
   HILOS_I18N_LANGUAGE_MARKS,
   HILOS_I18N_LANGUAGES_LEGEND,
   HilosI18nLanguageRowKey,
@@ -75,33 +76,24 @@ function LanguagesList({ context }: HilosI18nLanguagesPageProps) {
     () => createHilosI18nLanguageRowWindow(languages.controller, context),
     [languages, context],
   )
-  const [deleteKey, setDeleteKey] = useState<string | null>(null)
-  const focused = useSignal(languages.controller.focusedRow)
-  const deleteSource = focused?.rowKey === deleteKey ? focused : null
+  const remove = useMemo(
+    () =>
+      createHilosI18nLanguageDeleteWindow(
+        context,
+        hilosI18nLanguageDeleteSourceFromTable(languages.controller),
+      ),
+    [context, languages],
+  )
   useEffect(() => {
     languages.start()
+    remove.start()
     return () => {
+      remove.dispose()
       languages.controller.releaseFocus()
       languages.dispose()
       add.dispose()
     }
-  }, [languages, add])
-  function closeDelete(): void {
-    setDeleteKey(null)
-    languages.controller.releaseFocus()
-  }
-  function openDelete(code: string): void {
-    const fresh = languages.controller.focusRow(code)
-    if (
-      !fresh ||
-      fresh.rowKey !== code ||
-      hilosI18nLanguageDelete(fresh).disabled
-    ) {
-      languages.controller.releaseFocus()
-      return
-    }
-    setDeleteKey(fresh.rowKey)
-  }
+  }, [languages, add, remove])
   return (
     <>
       {builtInCatalog && (
@@ -203,7 +195,7 @@ function LanguagesList({ context }: HilosI18nLanguagesPageProps) {
             <HilosI18nLanguageRowActions
               row={row}
               onEdit={() => languageWindow.open(row.rowKey)}
-              onDelete={() => openDelete(row.rowKey)}
+              onDelete={() => remove.open(row.rowKey)}
             />
           ),
         }}
@@ -216,10 +208,8 @@ function LanguagesList({ context }: HilosI18nLanguagesPageProps) {
       <HilosI18nLanguageAdd add={add} context={context} />
       <HilosI18nLanguageWindow window={languageWindow} />
       <HilosI18nLanguageDelete
-        open={deleteKey !== null}
-        onClose={closeDelete}
+        remove={remove}
         context={context}
-        source={deleteSource}
         actionName={HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION}
       />
     </>

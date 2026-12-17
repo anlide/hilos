@@ -180,7 +180,7 @@ describe('React language locales page', () => {
     click('i18n-locales-add-uk-GB')
     expect(el('i18n-locale-title').textContent).toContain('Add locale')
   })
-  it('holds a fresh target despite late labels and leaves enabled/default dependency checks to the server', async () => {
+  it('holds a fresh target, leaves enabled/default dependency checks to the server, and disables on a label change', async () => {
     const h = setup()
     act(() => {
       h.card()
@@ -190,7 +190,7 @@ describe('React language locales page', () => {
     act(() =>
       h.delta({
         ...localeRow,
-        countryName: 'Another country',
+        countryName: 'Fresh country',
         enabled: true,
         isCountryDefault: true,
       }),
@@ -205,6 +205,23 @@ describe('React language locales page', () => {
     await settle(() => h.refuse(0, 'A name correction blocks deletion'))
     expect(el('i18n-locale-delete-error').textContent).toContain(
       'name correction',
+    )
+    act(() =>
+      h.delta({
+        ...localeRow,
+        countryName: 'Another country',
+        enabled: true,
+        isCountryDefault: true,
+      }),
+    )
+    expect(
+      document.querySelector('[role="dialog"]')?.getAttribute('aria-label'),
+    ).toContain('Fresh country')
+    expect(el('i18n-locale-delete-notice').textContent).toContain(
+      'This locale changed. Close this window and confirm again.',
+    )
+    expect(el<HTMLButtonElement>('i18n-locale-delete-confirm').disabled).toBe(
+      true,
     )
   })
   it.each(['locale', 'formats', 'language'] as const)(

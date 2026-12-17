@@ -57,12 +57,25 @@ function setup(viewer = false) {
 }
 
 /** The target the delete confirmation was handed, as its inputs. */
+/**
+ * The core delete window the page hands its confirmation, read as the page
+ * opened it: whether it is open and what it fixed.
+ *
+ * @param h The mounted page.
+ */
 function deleteInputs(h: ReturnType<typeof setup>) {
-  return h.fixture.debugElement.query(
+  const { remove } = h.fixture.debugElement.query(
     (node) => node.name === 'hilos-i18n-country-name-delete',
   ).componentInstance as {
-    open: () => boolean
-    target: () => { expectedName: string; kind: string } | null
+    remove: () => {
+      openState: { get(): boolean }
+      target: { get(): { expectedName: string; kind: string } | null }
+    }
+  }
+
+  return {
+    open: () => remove().openState.get(),
+    target: () => remove().target.get(),
   }
 }
 
@@ -216,6 +229,12 @@ describe('HilosI18nCountryNamesPage', () => {
     )
     h.act(() => h.delta({ ...usInEnglish, name: 'Newer' }))
     expect(deleteInputs(h).target()?.expectedName).toBe('Fresh')
+    expect(h.el('i18n-country-name-delete-notice')?.textContent).toContain(
+      'The name changed. Close this window and confirm again.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-country-name-delete-confirm')?.disabled,
+    ).toBe(true)
     h.click('i18n-country-name-delete-cancel')
     expect(h.focuses.at(-1)).toBe('')
     expect(h.el('modal')).toBeNull()

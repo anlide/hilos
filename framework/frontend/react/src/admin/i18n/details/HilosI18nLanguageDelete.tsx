@@ -1,114 +1,86 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_DELETE_COPY,
   createHilosI18nLanguageDelete,
   type HilosI18nLanguageContext,
-  type HilosI18nLanguageRow,
+  type HilosI18nLanguageDeleteTarget,
 } from '@hilos/core/admin/i18n'
+import { type HilosRowDelete } from '@hilos/core/base'
 import { HilosActionError } from '../../../HilosActionError.js'
 import { HilosEditNotice } from '../../../HilosEditNotice.js'
 import { HilosModal } from '../../../HilosModal.js'
 import { LoadingButton } from '../../../LoadingButton.js'
 import { useLookOnly } from '../../../hilosLookOnly.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
-/** The common confirmation for a language row and its card, held through its own echo. */
-export function HilosI18nLanguageDelete({
-  open,
-  onClose,
-  onDeleted,
-  context,
-  source,
-  actionName,
-}: {
-  open: boolean
-  onClose: () => void
-  onDeleted?: () => void
+/** What a language row or its card hands its confirmation. */
+interface LanguageDeleteProps {
+  remove: HilosRowDelete<HilosI18nLanguageDeleteTarget>
   context: HilosI18nLanguageContext
-  source: Pick<
-    HilosI18nLanguageRow,
-    'languageId' | 'code' | 'nativeName' | 'canDelete' | 'deleteReason'
-  > | null
   actionName:
     | typeof HILOS_I18N_LANGUAGE_DELETE_ACTION
     | typeof HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION
-}) {
+}
+
+/** The common confirmation for a language row and its card, over the core window its opener creates. */
+export function HilosI18nLanguageDelete(props: LanguageDeleteProps) {
+  const target = useSignal(props.remove.target)
+  const [opening, setOpening] = useState({ target, key: 0 })
+  if (opening.target !== target) {
+    setOpening({ target, key: opening.key + 1 })
+  }
+  // A replacement confirmation must not inherit an old runner or its late refusal.
+  return target ? (
+    <LanguageDelete key={opening.key} {...props} target={target} />
+  ) : null
+}
+
+/**
+ * Draw the snapshot taken on open while the core window follows the language.
+ *
+ * @param props The window, its opener's action and the snapshot.
+ */
+function LanguageDelete({
+  remove,
+  context,
+  actionName,
+  target,
+}: LanguageDeleteProps & { target: HilosI18nLanguageDeleteTarget }) {
   const copy = HILOS_I18N_LANGUAGE_DELETE_COPY
+  const open = useSignal(remove.openState)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
   const action = useTrackedAction()
   const { locked } = useLookOnly()
-  const [target, setTarget] = useState({
-    languageId: null as number | null,
-    name: '',
-    action: actionName,
-  })
-  const wasOpen = useRef(false),
-    mounted = useRef(false),
-    sending = useRef(false)
-  const { clearError } = action
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  useEffect(() => {
-    if (open && !wasOpen.current && source) {
-      setTarget({
-        languageId: source.languageId,
-        name: source.nativeName,
-        action: actionName,
-      })
-      clearError()
-    }
-    wasOpen.current = open
-  }, [open, source, actionName, clearError])
-  const elsewhere =
-    open && !action.busy && source?.languageId !== target.languageId
-  function close(): void {
-    if (!sending.current) onClose()
-  }
   async function confirm(): Promise<void> {
-    if (
-      !open ||
-      sending.current ||
-      locked ||
-      elsewhere ||
-      target.languageId === null
-    )
-      return
+    if (locked || !remove.canSubmit.get()) return
     // A dependency appearing after opening is judged by the server's live write door.
-    sending.current = true
     const { deleteLanguage } = createHilosI18nLanguageDelete(
       context,
-      target.action,
+      actionName,
     )
-    try {
-      if (
-        (await action.run(deleteLanguage(target.languageId))) &&
-        mounted.current
-      ) {
-        onClose()
-        onDeleted?.()
-      }
-    } finally {
-      sending.current = false
-    }
+    await remove.submit(
+      (opened) => deleteLanguage(opened.languageId),
+      (handle) => action.run(handle),
+    )
   }
   return (
     <HilosModal
       open={open}
-      title={copy.title(target.name)}
-      onClose={close}
-      busy={action.busy}
+      title={copy.title(target.nativeName)}
+      onClose={remove.close}
+      busy={saving}
       initialFocus="dialog"
       actions={({ requestClose }) => (
         <>
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={action.busy}
+            disabled={saving}
             data-id="i18n-language-delete-cancel"
             onClick={requestClose}
           >
@@ -116,8 +88,8 @@ export function HilosI18nLanguageDelete({
           </button>
           <LoadingButton
             className="btn-danger"
-            loading={action.busy}
-            disabled={elsewhere}
+            loading={saving}
+            disabled={!submitAvailable}
             data-id="i18n-language-delete-confirm"
             onClick={() => void confirm()}
           >
@@ -133,8 +105,8 @@ export function HilosI18nLanguageDelete({
         <p>{copy.body}</p>
         <div className="alert alert-secondary small py-2 mb-0">{copy.note}</div>
         <HilosEditNotice
-          kind={elsewhere ? 'deleted' : null}
-          text={copy.elsewhere}
+          kind={notice?.kind ?? null}
+          text={notice?.text ?? ''}
           dataId="i18n-language-delete-notice"
         />
       </div>

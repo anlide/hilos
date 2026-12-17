@@ -4,14 +4,13 @@ import {
   createHilosI18nLanguageCard,
   createHilosI18nLanguageLocalesTable,
   createHilosI18nLocaleDelete,
+  createHilosI18nLocaleDeleteWindow,
   createHilosI18nLocaleTemplates,
-  hilosI18nLocaleCountryLabel,
   hilosI18nLocaleWindowMode,
   HILOS_I18N_LOCALE_COPY,
   HILOS_I18N_LANGUAGE_MARKS,
   HilosI18nLocaleRowKey,
   type HilosI18nLanguageContext,
-  type HilosI18nLocaleDeleteTarget,
   type HilosI18nLocaleRow,
   type HilosI18nLocaleWindowMode,
 } from '@hilos/core/admin/i18n'
@@ -121,38 +120,22 @@ function LanguageLocales({
     rowKey: string
     mode: HilosI18nLocaleWindowMode
   } | null>(null)
-  const [deleteTarget, setDeleteTarget] =
-    useState<HilosI18nLocaleDeleteTarget | null>(null)
-  const focused = useSignal(locales.controller.focusedRow)
+  const remove = useMemo(
+    () =>
+      createHilosI18nLocaleDeleteWindow(context, locales.controller, liveCard),
+    [context, locales, liveCard],
+  )
+  const deleteOpen = useSignal(remove.openState)
   useEffect(() => {
     locales.start()
+    remove.start()
     return () => {
+      remove.dispose()
       locales.controller.releaseFocus()
       locales.dispose()
     }
-  }, [locales])
+  }, [locales, remove])
   const closeWindow = useCallback(() => setOpened(null), [])
-  const closeDelete = useCallback(() => {
-    setDeleteTarget(null)
-    locales.controller.releaseFocus()
-  }, [locales])
-  const deleteSource: HilosI18nLocaleDeleteTarget | null =
-    deleteTarget &&
-    card?.languageId === deleteTarget.languageId &&
-    focused?.localeId === deleteTarget.localeId &&
-    focused.localeCode !== null &&
-    focused.formats !== null
-      ? {
-          languageId: focused.languageId,
-          countryId: focused.countryId,
-          localeId: focused.localeId!,
-          languageCode: card.code,
-          countryCode: focused.countryCode,
-          localeCode: focused.localeCode,
-          nativeName: card.nativeName,
-          countryLabel: hilosI18nLocaleCountryLabel(focused),
-        }
-      : null
   function pairCode(row: HilosI18nLocaleRow): string {
     return (
       row.localeCode ??
@@ -163,7 +146,7 @@ function LanguageLocales({
   function openWindow(row: HilosI18nLocaleRow): void {
     if (
       opened ||
-      deleteTarget ||
+      deleteOpen ||
       String(liveCard.get()?.languageId) !== languageId
     )
       return
@@ -175,29 +158,8 @@ function LanguageLocales({
     setOpened({ rowKey: fresh.rowKey, mode: hilosI18nLocaleWindowMode(fresh) })
   }
   function openDelete(row: HilosI18nLocaleRow): void {
-    if (opened || deleteTarget) return
-    const fresh = locales.controller.focusRow(row.rowKey),
-      subject = liveCard.get()
-    if (
-      !fresh ||
-      fresh.localeCode === null ||
-      fresh.formats === null ||
-      subject === null ||
-      String(subject.languageId) !== languageId
-    ) {
-      locales.controller.releaseFocus()
-      return
-    }
-    setDeleteTarget({
-      languageId: fresh.languageId,
-      countryId: fresh.countryId,
-      localeId: fresh.localeId!,
-      languageCode: subject.code,
-      countryCode: fresh.countryCode,
-      localeCode: fresh.localeCode,
-      nativeName: subject.nativeName,
-      countryLabel: hilosI18nLocaleCountryLabel(fresh),
-    })
+    if (opened || deleteOpen) return
+    remove.open(row.rowKey)
   }
   return (
     <HilosAdminPage
@@ -401,13 +363,7 @@ function LanguageLocales({
         opened={opened}
         onClose={closeWindow}
       />
-      <HilosI18nLocaleDelete
-        open={deleteTarget !== null}
-        onClose={closeDelete}
-        target={deleteTarget}
-        source={deleteSource}
-        deleteLocale={deleteLocale}
-      />
+      <HilosI18nLocaleDelete remove={remove} deleteLocale={deleteLocale} />
     </HilosAdminPage>
   )
 }

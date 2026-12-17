@@ -1471,6 +1471,12 @@ export {
   type HilosTrackedRowEdit,
 } from '../conflict/rowEditSession.js'
 export {
+  createHilosRowDelete,
+  type HilosRowDelete,
+  type HilosRowDeleteNotice,
+  type HilosRowDeleteOptions,
+} from '../conflict/rowDelete.js'
+export {
   SIGNAL_ACCOUNT_STANDING_STATE,
   ACCOUNT_STANDING_SIGNAL_SCHEMAS,
   accountStandingStateSchema,

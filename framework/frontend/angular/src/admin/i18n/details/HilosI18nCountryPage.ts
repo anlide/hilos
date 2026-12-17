@@ -40,8 +40,10 @@ import {
   createHilosI18nCountryCard,
   createHilosI18nCountryCardWindow,
   createHilosI18nCountryDelete,
+  createHilosI18nCountryDeleteWindow,
   hilosI18nCountryDeleteFromCard,
   hilosI18nCountryDeleteReason,
+  hilosI18nCountryDeleteSourceFromCard,
   hilosI18nCountryDisplayName,
 } from '@hilos/core/admin/i18n'
 import {
@@ -52,7 +54,6 @@ import {
 import type {
   HilosI18nCountryCard,
   HilosI18nCountryContext,
-  HilosI18nCountryDeleteTarget,
 } from '@hilos/core/admin/i18n'
 
 import {
@@ -343,7 +344,7 @@ import { HilosI18nCountryWindow } from './HilosI18nCountryWindow.js'
                     "
                     aria-describedby="country-card-delete-reason"
                     data-id="country-card-delete"
-                    (click)="openDelete()"
+                    (click)="subject.remove.open()"
                   >
                     <i class="bi bi-trash" aria-hidden="true"></i>
                   </button>
@@ -369,12 +370,8 @@ import { HilosI18nCountryWindow } from './HilosI18nCountryWindow.js'
             </p>
           }
           <hilos-i18n-country-delete
-            [open]="deleteTarget() !== null"
-            [target]="deleteTarget()"
-            [source]="deleteSource()"
+            [remove]="subject.remove"
             [deleteCountry]="subject.deleteCountry"
-            (closed)="deleteTarget.set(null)"
-            (deleted)="returnToList()"
           />
         }
       </ng-template>
@@ -425,6 +422,12 @@ export class HilosI18nCountryPage {
       card,
       window: createHilosI18nCountryCardWindow(card, context),
       deleteCountry: createHilosI18nCountryDelete(context).deleteCountry,
+      // The card goes back to its list after this window's own deletion.
+      remove: createHilosI18nCountryDeleteWindow(
+        context,
+        hilosI18nCountryDeleteSourceFromCard(card),
+        () => this.returnToList(),
+      ),
     }
   })
   protected readonly card = signal<HilosI18nCountryCard | null>(null)
@@ -447,25 +450,20 @@ export class HilosI18nCountryPage {
       this.card()?.summary.locales.filter((locale) => locale.enabled).length ??
       0,
   )
-  /** The card's own deletion verdict, the same projection the window follows. */
-  protected readonly deleteSource = computed(() =>
-    hilosI18nCountryDeleteFromCard(this.card()),
-  )
+  /** Why the card's own deletion hint lets the country go or not. */
   protected readonly deleteReason = computed(() =>
-    hilosI18nCountryDeleteReason(this.deleteSource()),
-  )
-  /** The country the confirmation opened on; null while it is closed. */
-  protected readonly deleteTarget = signal<HilosI18nCountryDeleteTarget | null>(
-    null,
+    hilosI18nCountryDeleteReason(hilosI18nCountryDeleteFromCard(this.card())),
   )
 
   constructor() {
     // Mirror the bound card and name the country in the head from that same
     // core card, never from the mirror, while a country tab stands; a new
-    // binding starts with its delete closed and lets the former name go.
+    // binding closes the old delete window, even while its deletion is in
+    // flight, starts its own and lets the former name go.
     effect((onCleanup) => {
-      const { context, card } = this.binding()
+      const { context, card, remove } = this.binding()
       const stop = mirrorHilosSignal(card, this.card)
+      remove.start()
       const unbindName = bindPageInstanceName(
         context.scopes,
         HilosPages.I18N_COUNTRY,
@@ -486,17 +484,9 @@ export class HilosI18nCountryPage {
       onCleanup(() => {
         unbindName()
         stop()
-        this.deleteTarget.set(null)
+        remove.dispose()
       })
     })
-  }
-
-  // Open the confirmation only while the card's hint lets the country go.
-  protected openDelete(): void {
-    const source = this.deleteSource()
-    if (source?.canDelete === true) {
-      this.deleteTarget.set(source)
-    }
   }
 
   protected returnToList(): void {

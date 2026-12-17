@@ -2,7 +2,10 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import {
   ActionError,
   createSignal,
+  HilosPages,
+  hilosSignalRowEditSource,
   hilosToasts,
+  ScopeManager,
   type ActionHandle,
   type ActionLifecycle,
   type ActionResult,
@@ -14,6 +17,7 @@ import {
   type HilosI18nCountryContext,
   type HilosI18nCountryDeleteTarget,
   createHilosI18nCountryDelete,
+  createHilosI18nCountryDeleteWindow,
   createHilosI18nCountryRowDelete,
 } from '@hilos/core/admin/i18n'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -39,15 +43,17 @@ interface Dispatch {
 }
 
 const mounted: VueWrapper[] = []
+const disposers: Array<() => void> = []
 afterEach(() => {
   for (const view of mounted) view.unmount()
   mounted.length = 0
+  for (const dispose of disposers.splice(0)) dispose()
   hilosToasts.clear()
 })
 
+/** The real core window over a scripted source; only the dispatcher is scripted. */
 function harness(action = HILOS_I18N_COUNTRY_DELETE_ACTION, viewMode = false) {
-  const source = ref<HilosI18nCountryDeleteTarget | null>(country)
-  const open = ref(true)
+  const source = createSignal<HilosI18nCountryDeleteTarget | undefined>(country)
   const viewer = ref(viewMode)
   const dispatched: Dispatch[] = []
   let deleted = 0
@@ -64,24 +70,28 @@ function harness(action = HILOS_I18N_COUNTRY_DELETE_ACTION, viewMode = false) {
       return { requestId: String(dispatched.length), loading, done }
     },
   } as ActionLifecycle
-  const context = { actions } as HilosI18nCountryContext
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.I18N_COUNTRY)
+  const context = { actions, scopes } as HilosI18nCountryContext
+  const remove = createHilosI18nCountryDeleteWindow(
+    context,
+    hilosSignalRowEditSource(source),
+    () => {
+      deleted++
+    },
+  )
+  remove.start()
+  disposers.push(() => remove.dispose())
+  remove.open()
   const view = mount(
     defineComponent({
       setup: () => () =>
         h(HilosI18nCountryDelete, {
-          modelValue: open.value,
-          target: country,
-          source: source.value,
+          remove,
           deleteCountry: (action === HILOS_I18N_COUNTRY_DELETE_ACTION
             ? createHilosI18nCountryDelete(context)
             : createHilosI18nCountryRowDelete(context)
           ).deleteCountry,
-          'onUpdate:modelValue': (next: boolean) => {
-            open.value = next
-          },
-          onDeleted: () => {
-            deleted++
-          },
         }),
     }),
     {
@@ -90,7 +100,14 @@ function harness(action = HILOS_I18N_COUNTRY_DELETE_ACTION, viewMode = false) {
     },
   )
   mounted.push(view)
-  return { view, source, open, viewer, dispatched, deleted: () => deleted }
+  return {
+    view,
+    source,
+    open: () => remove.openState.get(),
+    viewer,
+    dispatched,
+    deleted: () => deleted,
+  }
 }
 
 function control(id: string): HTMLButtonElement {
@@ -108,7 +125,7 @@ describe('HilosI18nCountryDelete', () => {
     HILOS_I18N_COUNTRY_DELETE_ACTION,
     HILOS_I18N_COUNTRY_ROW_DELETE_ACTION,
   ])(
-    'freezes code/name and waits for %s success even when the source disappears',
+    'holds its own target through the echo and waits for %s success even when the source disappears',
     async (action) => {
       const s = harness(action)
       await settled()
@@ -122,11 +139,6 @@ describe('HilosI18nCountryDelete', () => {
         HILOS_I18N_COUNTRY_DELETE_COPY.note,
       )
       expect(control('error')).not.toBeNull()
-      s.source.value = { ...country, name: 'Changed elsewhere' }
-      await settled()
-      expect(document.body.textContent).toContain(
-        'Delete country · Custom country',
-      )
       control('confirm').click()
       await settled()
       expect(s.dispatched).toHaveLength(1)
@@ -147,17 +159,18 @@ describe('HilosI18nCountryDelete', () => {
           new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
         )
       document.querySelector<HTMLElement>('[data-id="modal"]')!.click()
-      s.source.value = null
+      s.source.set(undefined)
       s.dispatched[0]!.loading.set(true)
       await settled()
       expect(control('confirm').getAttribute('aria-busy')).toBe('true')
-      expect(s.open.value).toBe(true)
+      expect(control('confirm').disabled).toBe(false)
+      expect(s.open()).toBe(true)
       expect(s.deleted()).toBe(0)
       expect(s.dispatched).toHaveLength(1)
       expect(document.body.textContent).not.toContain('Deleted elsewhere.')
       s.dispatched[0]!.settle({ message: 'Country deleted.' })
       await settled()
-      expect(s.open.value).toBe(false)
+      expect(s.open()).toBe(false)
       expect(s.deleted()).toBe(1)
       expect(
         document.querySelector('[data-id="i18n-country-delete-confirm"]'),
@@ -170,11 +183,40 @@ describe('HilosI18nCountryDelete', () => {
     },
   )
 
+  it('disables the button with a conflict when the name changes in place, and a returned name does not revive it', async () => {
+    const s = harness()
+    await settled()
+    s.source.set({ ...country, name: 'Changed elsewhere' })
+    await settled()
+    expect(document.body.textContent).toContain(
+      'Delete country · Custom country',
+    )
+    const notice = document.querySelector(
+      '[data-id="i18n-country-delete-notice"]',
+    )!
+    expect(notice.textContent).toContain(HILOS_I18N_COUNTRY_DELETE_COPY.changed)
+    expect(control('confirm').disabled).toBe(true)
+    expect(control('confirm').textContent).toContain(
+      HILOS_I18N_COUNTRY_DELETE_COPY.confirm,
+    )
+    control('confirm').click()
+    expect(s.dispatched).toHaveLength(0)
+    s.source.set(country)
+    await settled()
+    expect(notice.textContent).toContain(HILOS_I18N_COUNTRY_DELETE_COPY.changed)
+    expect(control('confirm').disabled).toBe(true)
+    s.source.set(undefined)
+    await settled()
+    expect(notice.textContent).toContain('Deleted elsewhere.')
+    expect(control('cancel').disabled).toBe(false)
+    expect(s.open()).toBe(true)
+  })
+
   it('lets the server refuse a dependency created after opening and keeps the reserved error row', async () => {
     const s = harness()
     await settled()
     const room = control('error')
-    s.source.value = { ...country, canDelete: false, deleteReason: 'locales' }
+    s.source.set({ ...country, canDelete: false, deleteReason: 'locales' })
     await settled()
     expect(control('confirm').disabled).toBe(false)
     control('confirm').click()
@@ -188,7 +230,7 @@ describe('HilosI18nCountryDelete', () => {
       ),
     )
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(control('error')).toBe(room)
     expect(control('error').textContent).toContain(
       'The country now has locales.',
@@ -210,23 +252,27 @@ describe('HilosI18nCountryDelete', () => {
   it('keeps an idle window open on another deletion and never sends another confirmation', async () => {
     const s = harness()
     await settled()
-    s.source.value = null
+    s.source.set(undefined)
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(document.body.textContent).toContain('Deleted elsewhere.')
     expect(control('confirm').disabled).toBe(true)
     control('confirm').click()
     expect(s.dispatched).toHaveLength(0)
+    s.source.set(country)
+    await settled()
+    expect(document.body.textContent).toContain('Deleted elsewhere.')
+    expect(control('confirm').disabled).toBe(true)
     control('cancel').click()
     await settled()
-    expect(s.open.value).toBe(false)
+    expect(s.open()).toBe(false)
   })
 
   it('retains a server refusal when the vanished source failed its request', async () => {
     const s = harness()
     await settled()
     control('confirm').click()
-    s.source.value = null
+    s.source.set(undefined)
     s.dispatched[0]!.refuse(
       new ActionError(
         HILOS_I18N_COUNTRY_DELETE_ACTION,
@@ -235,7 +281,7 @@ describe('HilosI18nCountryDelete', () => {
       ),
     )
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(control('error').textContent).toContain('Country no longer exists.')
     expect(control('confirm').disabled).toBe(true)
     expect(control('cancel').disabled).toBe(false)

@@ -28,6 +28,9 @@ its own (section E).
   factories beside the framework modules: `framework/frontend/core/src/conflict/rowEditSession.ts`
   (`conflict-resolution.md`, "The row-edit session"); the merge under it,
   `rowEdit.ts`, is never assembled by a view
+- The delete window's machine, over the same source of the live row:
+  `framework/frontend/core/src/conflict/rowDelete.ts`
+  (`conflict-resolution.md`, "The delete window")
 - The `HilosModal` primitive and per-framework view adapters: `docs/agents/frontend/multiframework-core.md` (component: `framework/frontend/{vue,react,angular}/src/HilosModal.*`)
 - Where the edit view and its files live: `docs/agents/frontend/page-module-structure.md`
 - Row-payload key ownership — the constant a field is read and rendered by:
@@ -72,16 +75,20 @@ its own (section E).
    extractable. Removing a value under an open edit does not return it to
    creation; an initially empty known place is not a deleted row.
 6. Keep deletion out of the edit modal. Put the delete button on the row of the
-   table or on the entity's overview, and have it open a confirmation modal
-   shaped after the moderation rule delete (`HilosModerationRuleDelete`, opened
-   from a row of `HilosModerationKindRulesPage`). Deleting without that modal
-   is the owner's decision with its trace beside the button, not yours to make
-   (section E). If the target is deleted or replaced while that modal is open,
-   or edited in what its body named, keep it open with the confirm button
-   disabled and a notice saying why; an edit does not disable a reset, whose
-   body follows the live value. During its own request the modal holds the
-   target through the echo of its own deletion (section E, worked example
-   `HilosContactDelete`).
+   table or on the entity's overview, and have it open a confirmation modal.
+   Deleting without that modal is the owner's decision with its trace beside
+   the button, not yours to make (section E). Build the window on
+   `createHilosRowDelete` from `@hilos/core/base`: a framework window through
+   its own factory beside its module, a project window on it directly. Give it
+   the source of the live row, the snapshot of what the body names, the checks
+   and the words; leave `unchanged` out for a reset, whose body follows the live
+   value. The machine keeps the window open with the button disabled and a
+   notice when the target is deleted or replaced, or edited in what the body
+   named, and holds the target through the echo of the window's own deletion —
+   do not write that watch by hand. There is no common component: each view
+   builds the markup from `HilosModal`, `HilosEditNotice`, `LoadingButton` and
+   `HilosActionError` (`conflict-resolution.md`, "The delete window"; worked
+   example `HilosContactDelete` over `createHilosContactDelete`).
 7. When porting the edit view — or the dialog of any mutation with a
    parameter, or a deletion's confirmation — to another framework, re-check it
    against section E and `conflict-resolution.md`; do not copy an inline form
@@ -110,7 +117,8 @@ its own (section E).
   disabled until the modal is reopened, and a notice saying why; delete nothing
   in its place. An edit does not disable a reset. The echo of the modal's own
   deletion is none of these: hold the target and close on the server's success
-  only (`docs/agents/frontend/rules-and-violations.md`, section E).
+  only. Take all of it from `createHilosRowDelete`, never from a watch of the
+  window's own (`docs/agents/frontend/rules-and-violations.md`, section E).
 - Edits and creation in a known live place take the core row-edit session for
   the modal's baseline / draft / incoming merge; a view that assembles the
   merge itself is a gross violation, and the linter refuses the import. New

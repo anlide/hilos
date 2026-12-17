@@ -1,17 +1,27 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import { countryActionProofs as actionProofs } from './countryActionWireContract.js'
+
+import { deleteContext, focusTable } from './deleteWindowHarness.js'
 
 import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_DELETE_COPY,
   createHilosI18nLanguageDelete,
+  createHilosI18nLanguageDeleteWindow,
   hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromCard,
+  hilosI18nLanguageDeleteSourceFromTable,
   hilosI18nLanguageRowDelete,
 } from '../../../src/admin/i18n/hilosI18nLanguageDelete.js'
-import { type HilosI18nLanguageContext } from '../../../src/admin/i18n/hilosI18nLanguage.js'
+import {
+  type HilosI18nLanguageCard,
+  type HilosI18nLanguageContext,
+} from '../../../src/admin/i18n/hilosI18nLanguage.js'
+import { type HilosI18nLanguageRow } from '../../../src/admin/i18n/hilosI18nLanguages.js'
 import { type ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
+import { createSignal } from '../../../src/state/signal.js'
 
 describe('language deletion', () => {
   it('reads the same server hint for a row and a card summary', () => {
@@ -98,4 +108,211 @@ it.each([
       },
     ),
   )
+})
+
+const ukrainian: HilosI18nLanguageRow = {
+  rowKey: '19',
+  languageId: 19,
+  code: 'uk',
+  nativeName: 'Українська',
+  rtl: false,
+  enabled: false,
+  isDefault: false,
+  isOwn: true,
+  canDelete: true,
+  deleteReason: null,
+  deleteDisabledReason: null,
+}
+const ukrainianCard: HilosI18nLanguageCard = {
+  languageId: 19,
+  code: 'uk',
+  nativeName: 'Українська',
+  rtl: false,
+  enabled: false,
+  summary: {
+    isDefault: false,
+    isOwn: true,
+    localeCount: 0,
+    enabledLocaleCount: 0,
+    nameCount: 0,
+    countrylessLocale: 'missing',
+    canDelete: true,
+    deleteReason: null,
+  },
+}
+const gone = { kind: 'deleted', text: 'Deleted elsewhere.' }
+const changed = {
+  kind: 'conflict',
+  text: 'This language changed. Close this window and confirm again.',
+}
+
+/** The languages list's window over a table holding Ukrainian. */
+function listWindow() {
+  const h = deleteContext()
+  const table = focusTable([ukrainian])
+  const window = createHilosI18nLanguageDeleteWindow(
+    h.context,
+    hilosI18nLanguageDeleteSourceFromTable(table.controller),
+  )
+  window.start()
+  const send = (target: { languageId: number }) =>
+    createHilosI18nLanguageDelete(
+      h.context,
+      HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
+    ).deleteLanguage(target.languageId)
+
+  return { ...h, ...table, window, send }
+}
+
+describe('language delete window', () => {
+  it('opens on a row the server offers for deletion and captures its id and native name', () => {
+    const h = listWindow()
+    expect(h.window.open('missing')).toBe(false)
+    expect(h.window.open('19')).toBe(true)
+    expect(h.window.target.get()).toEqual({
+      languageId: 19,
+      nativeName: 'Українська',
+    })
+    expect(h.window.canSubmit.get()).toBe(true)
+
+    h.window.close()
+    h.put('19', { ...ukrainian, canDelete: false })
+    expect(h.window.open('19')).toBe(false)
+    expect(h.releaseFocus).toHaveBeenCalledTimes(2)
+  })
+
+  it('reads deleted, without a send, when the language is gone or another one stands under its key', async () => {
+    for (const next of [undefined, { ...ukrainian, languageId: 20 }]) {
+      const h = listWindow()
+      h.window.open('19')
+      h.put('19', next)
+      expect(h.window.notice.get()).toEqual(gone)
+      expect(h.window.submitAvailable.get()).toBe(false)
+      await h.window.submit(h.send, h.run)
+      expect(h.sent).toEqual([])
+      expect(h.window.openState.get()).toBe(true)
+    }
+  })
+
+  it('reads changed on a new native name and keeps it after the name returns, until gone outranks it', () => {
+    const h = listWindow()
+    h.window.open('19')
+    h.put('19', { ...ukrainian, nativeName: 'Украинский' })
+    expect(h.window.notice.get()).toEqual(changed)
+    expect(h.window.submitAvailable.get()).toBe(false)
+
+    h.put('19', ukrainian)
+    expect(h.window.notice.get()).toEqual(changed)
+    expect(h.window.submitAvailable.get()).toBe(false)
+
+    h.put('19', undefined)
+    expect(h.window.notice.get()).toEqual(gone)
+    h.put('19', ukrainian)
+    expect(h.window.notice.get()).toEqual(gone)
+    expect(h.window.submitAvailable.get()).toBe(false)
+
+    h.window.close()
+    expect(h.window.open('19')).toBe(true)
+    expect(h.window.notice.get()).toBeNull()
+  })
+
+  it("leaves the red button live when the server's hint closes after the window opened", () => {
+    const h = listWindow()
+    h.window.open('19')
+    h.put('19', { ...ukrainian, canDelete: false, deleteReason: 'chosen' })
+    expect(h.window.notice.get()).toBeNull()
+    expect(h.window.canSubmit.get()).toBe(true)
+  })
+
+  it('holds the language through the echo of its own deletion and closes on the success', async () => {
+    const h = listWindow()
+    h.window.open('19')
+    const submitting = h.window.submit(h.send, h.run)
+    expect(h.sent).toEqual([
+      {
+        action: HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
+        payload: { languageId: 19 },
+      },
+    ])
+    h.put('19', undefined)
+    expect(h.window.saving.get()).toBe(true)
+    expect(h.window.notice.get()).toBeNull()
+    expect(h.window.submitAvailable.get()).toBe(true)
+    expect(h.window.target.get()).toEqual({
+      languageId: 19,
+      nativeName: 'Українська',
+    })
+
+    h.replies[0].succeed()
+    await submitting
+    expect(h.window.openState.get()).toBe(false)
+  })
+
+  it('watches the language again after a refusal', async () => {
+    const h = listWindow()
+    h.window.open('19')
+    const submitting = h.window.submit(h.send, h.run)
+    h.put('19', undefined)
+    h.replies[0].refuse()
+    await submitting
+    expect(h.window.openState.get()).toBe(true)
+    expect(h.window.notice.get()).toEqual(gone)
+  })
+
+  it("tells the card's opener about its own success once, and not about a reply that came after the page changed", async () => {
+    const h = deleteContext()
+    const card = createSignal<HilosI18nLanguageCard | null>(ukrainianCard)
+    const deleted = vi.fn()
+    const window = createHilosI18nLanguageDeleteWindow(
+      h.context,
+      hilosI18nLanguageDeleteSourceFromCard(card),
+      deleted,
+    )
+    window.start()
+    const send = (target: { languageId: number }) =>
+      createHilosI18nLanguageDelete(
+        h.context,
+        HILOS_I18N_LANGUAGE_DELETE_ACTION,
+      ).deleteLanguage(target.languageId)
+
+    expect(window.open()).toBe(true)
+    const late = window.submit(send, h.run)
+    h.nextPage()
+    expect(window.openState.get()).toBe(false)
+    h.replies[0].succeed()
+    await late
+    expect(deleted).not.toHaveBeenCalled()
+
+    expect(window.open()).toBe(true)
+    const own = window.submit(send, h.run)
+    card.set(null)
+    expect(window.notice.get()).toBeNull()
+    h.replies[1].succeed()
+    await own
+    expect(window.openState.get()).toBe(false)
+    expect(deleted).toHaveBeenCalledOnce()
+    expect(h.sent.map((sent) => sent.action)).toEqual([
+      HILOS_I18N_LANGUAGE_DELETE_ACTION,
+      HILOS_I18N_LANGUAGE_DELETE_ACTION,
+    ])
+  })
+
+  it('opens from the card only while it offers deletion and reads a renamed card as changed', () => {
+    const h = deleteContext()
+    const card = createSignal<HilosI18nLanguageCard | null>({
+      ...ukrainianCard,
+      summary: { ...ukrainianCard.summary, canDelete: false },
+    })
+    const window = createHilosI18nLanguageDeleteWindow(
+      h.context,
+      hilosI18nLanguageDeleteSourceFromCard(card),
+    )
+    window.start()
+    expect(window.open()).toBe(false)
+
+    card.set(ukrainianCard)
+    expect(window.open()).toBe(true)
+    card.set({ ...ukrainianCard, nativeName: 'Украинский' })
+    expect(window.notice.get()).toEqual(changed)
+  })
 })

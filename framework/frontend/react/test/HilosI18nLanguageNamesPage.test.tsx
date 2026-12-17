@@ -178,19 +178,30 @@ describe('React language names page', () => {
     expect(el('i18n-language-name-window')).not.toBeNull()
     expect(h.focuses.at(-1)).toBe('15')
   })
-  it('freezes the fresh focused text after await and keeps newer values for the server refusal', async () => {
+  it('opens on the focused text at once, disables on an in-place edit, and sends the fresh text after reopening', async () => {
     const h = setup()
     act(() => h.card())
-    await settle(() => {
-      click('i18n-names-delete-en')
-      h.delta({ ...nameRow, name: 'Fresh' })
-    })
+    click('i18n-names-delete-en')
     expect(el('i18n-language-name-delete-window').textContent).toContain(
-      'Fresh',
+      'Ukrainian',
     )
     act(() => h.delta({ ...nameRow, name: 'Newer' }))
+    expect(el('i18n-language-name-delete-notice').textContent).toContain(
+      'The name changed. Close this window and confirm again.',
+    )
+    expect(
+      el<HTMLButtonElement>('i18n-language-name-delete-confirm').disabled,
+    ).toBe(true)
     click('i18n-language-name-delete-confirm')
-    expect(h.calls[0]?.payload).toMatchObject({ expectedName: 'Fresh' })
+    expect(h.calls).toEqual([])
+    click('i18n-language-name-delete-cancel')
+    expect(h.focuses.at(-1)).toBe('')
+    click('i18n-names-delete-en')
+    expect(el('i18n-language-name-delete-window').textContent).toContain(
+      'Newer',
+    )
+    click('i18n-language-name-delete-confirm')
+    expect(h.calls[0]?.payload).toMatchObject({ expectedName: 'Newer' })
     await settle(() => h.refuse(0, 'The name changed'))
     expect(el('i18n-language-name-delete-error').textContent).toContain(
       'The name changed',

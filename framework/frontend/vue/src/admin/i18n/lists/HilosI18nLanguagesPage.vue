@@ -11,17 +11,18 @@ import {
   createHilosI18nBuiltInCatalog,
   createHilosI18nBuiltInLanguages,
   createHilosI18nLanguageAdd,
+  createHilosI18nLanguageDeleteWindow,
   createHilosI18nLanguageRowWindow,
   createHilosI18nLanguagesTable,
   HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
-  hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromTable,
   HILOS_I18N_LANGUAGE_MARKS,
   HILOS_I18N_LANGUAGES_LEGEND,
   type HilosI18nLanguageContext,
   type HilosI18nLanguageRow,
 } from '@hilos/core/admin/i18n'
 import { HilosPages } from '@hilos/core/base'
-import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import { inject, onMounted, onUnmounted } from 'vue'
 
 import HilosAdminPage from '../../../HilosAdminPage.vue'
 import HilosLink from '../../../HilosLink.vue'
@@ -56,30 +57,17 @@ const languageWindow = createHilosI18nLanguageRowWindow(
   languages.controller,
   props.context,
 )
-const deleteOpen = ref(false)
-const deleteKey = ref('')
-const focusedRow = useSignal(languages.controller.focusedRow)
-const deleteSource = computed(() =>
-  focusedRow.value?.rowKey === deleteKey.value ? focusedRow.value : null,
+const remove = createHilosI18nLanguageDeleteWindow(
+  props.context,
+  hilosI18nLanguageDeleteSourceFromTable(languages.controller),
 )
 
-async function openDelete(code: string): Promise<void> {
-  await languages.controller.focusRow(code)
-  const fresh = languages.controller.focusedRow.get()
-  if (fresh?.rowKey !== code || hilosI18nLanguageDelete(fresh).disabled) {
-    languages.controller.releaseFocus()
-    return
-  }
-  deleteKey.value = fresh.rowKey
-  deleteOpen.value = true
-}
-
-watch(deleteOpen, (open) => {
-  if (!open) languages.controller.releaseFocus()
+onMounted(() => {
+  languages.start()
+  remove.start()
 })
-
-onMounted(() => languages.start())
 onUnmounted(() => {
+  remove.dispose()
   languages.dispose()
   add.dispose()
 })
@@ -193,7 +181,7 @@ const languagePath = (row: HilosI18nLanguageRow): string | undefined =>
         <HilosI18nLanguageRowActions
           :row="row"
           @edit="languageWindow.open(row.rowKey)"
-          @delete="openDelete(row.rowKey)"
+          @delete="remove.open(row.rowKey)"
         />
       </template>
     </HilosViewportTable>
@@ -205,9 +193,8 @@ const languagePath = (row: HilosI18nLanguageRow): string | undefined =>
     <HilosI18nLanguageAdd :add="add" :context="context" />
     <HilosI18nLanguageWindow :window="languageWindow" />
     <HilosI18nLanguageDelete
-      v-model="deleteOpen"
+      :remove="remove"
       :context="context"
-      :source="deleteSource"
       :action-name="HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION"
     />
   </HilosAdminPage>

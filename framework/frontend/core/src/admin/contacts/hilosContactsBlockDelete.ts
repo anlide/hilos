@@ -1,12 +1,12 @@
-import { type HilosActionRun } from '../../conflict/rowEditSession.js'
-import { HilosPages } from '../../routing/hilosPages.js'
-import { type Scope } from '../../state/ScopeManager.js'
+import { createHilosRowDelete } from '../../conflict/rowDelete.js'
+import {
+  type HilosActionRun,
+  type HilosRowEditSource,
+} from '../../conflict/rowEditSession.js'
 import {
   computedSignal,
   createSignal,
-  subscribeSignal,
   type ReadonlySignal,
-  type Unsubscribe,
 } from '../../state/signal.js'
 import {
   type HilosAdminContactBlock,
@@ -80,6 +80,40 @@ function findLiveBlock(
 }
 
 /**
+ * The block the confirmation opened on, read from the admin Contacts state by
+ * its id. A block without a title is not opened on: its body would name nothing.
+ *
+ * @param state Reactive admin `/hilos/contacts` state holding live blocks and contacts.
+ */
+function liveBlockSource(
+  state: ReadonlySignal<HilosAdminContactsState>,
+): HilosRowEditSource<HilosAdminContactBlock> {
+  const held = createSignal<number | null>(null)
+
+  return {
+    open(key) {
+      const blockId = Number(key)
+      if (!Number.isInteger(blockId) || blockId <= 0) return null
+      const live = findLiveBlock(state.get().blocks, blockId)
+      if (live === undefined || live.title.trim() === '') return null
+      held.set(blockId)
+
+      return live
+    },
+    live: computedSignal(() => {
+      const blockId = held.get()
+
+      return blockId === null
+        ? undefined
+        : findLiveBlock(state.get().blocks, blockId)
+    }),
+    close() {
+      held.set(null)
+    },
+  }
+}
+
+/**
  * Drive contact block deletion confirmation over the live admin Contacts state.
  *
  * @param context The project's page scopes and action lifecycle.
@@ -89,133 +123,50 @@ export function createHilosContactsBlockDelete(
   context: HilosContactsAdminContext,
   state: ReadonlySignal<HilosAdminContactsState>,
 ): HilosContactsBlockDelete {
-  const openState = createSignal(false)
-  const target = createSignal<HilosContactsBlockDeleteTarget | null>(null)
-  const saving = createSignal(false)
-  const notice =
-    createSignal<ReturnType<HilosContactsBlockDelete['notice']['get']>>(null)
-  let openedScope: Scope | undefined
-  let generation = 0
-  let teardown: Unsubscribe[] = []
-
-  const submitAvailable = computedSignal(() => {
-    const captured = target.get()
-    const current = state.get()
-    if (
-      !openState.get() ||
-      captured === null ||
-      openedScope !== context.scopes.page() ||
-      openedScope?.key !== HilosPages.CONTACTS ||
-      current.loading ||
-      notice.get() !== null
-    ) {
-      return false
-    }
-    const live = findLiveBlock(current.blocks, captured.id)
-    return (
-      live !== undefined &&
+  const remove = createHilosRowDelete<
+    HilosAdminContactBlock,
+    HilosContactsBlockDeleteTarget
+  >({
+    source: liveBlockSource(state),
+    capture: (live) => ({
+      id: live.id,
+      expectedTitle: live.title,
+      expectedContactCount: live.contacts.length,
+    }),
+    unchanged: (captured, live) =>
       live.title === captured.expectedTitle &&
-      live.contacts.length === captured.expectedContactCount
-    )
+      live.contacts.length === captured.expectedContactCount,
+    // Away from `/hilos/contacts` the state reads as loading too.
+    ready: computedSignal(() => !state.get().loading),
+    page: { get: () => context.scopes.page() },
+    words: {
+      deleted: HILOS_CONTACTS_BLOCK_DELETE_COPY.deleted,
+      changed: HILOS_CONTACTS_BLOCK_DELETE_COPY.changed,
+    },
   })
-  const canSubmit = computedSignal(() => submitAvailable.get() && !saving.get())
-
-  function reset(): void {
-    generation++
-    openedScope = undefined
-    openState.set(false)
-    target.set(null)
-    saving.set(false)
-    notice.set(null)
-  }
-
-  function observe(): void {
-    const captured = target.get()
-    if (!openState.get() || captured === null) return
-    const current = state.get()
-    if (current.loading) return
-    const live = findLiveBlock(current.blocks, captured.id)
-    if (live === undefined) {
-      notice.set({
-        kind: 'deleted',
-        text: HILOS_CONTACTS_BLOCK_DELETE_COPY.deleted,
-      })
-    } else if (
-      (live.title !== captured.expectedTitle ||
-        live.contacts.length !== captured.expectedContactCount) &&
-      notice.get()?.kind !== 'deleted'
-    ) {
-      notice.set({
-        kind: 'conflict',
-        text: HILOS_CONTACTS_BLOCK_DELETE_COPY.changed,
-      })
-    }
-  }
 
   return {
-    openState,
-    target,
-    saving,
-    submitAvailable,
-    canSubmit,
-    notice,
-    start() {
-      if (teardown.length > 0) return
-      if (openState.get() && openedScope !== context.scopes.page()) reset()
-      observe()
-      teardown = [
-        subscribeSignal({ get: () => context.scopes.page() }, reset),
-        subscribeSignal(state, observe),
-      ]
-    },
+    openState: remove.openState,
+    target: remove.target,
+    saving: remove.saving,
+    submitAvailable: remove.submitAvailable,
+    canSubmit: remove.canSubmit,
+    notice: remove.notice,
+    start: () => remove.start(),
     open(blockId) {
-      if (saving.get()) return
-      reset()
-      const scope = context.scopes.page()
-      const current = state.get()
-      if (
-        scope?.key !== HilosPages.CONTACTS ||
-        current.loading ||
-        !Number.isInteger(blockId) ||
-        blockId <= 0
-      ) {
-        return
-      }
-      const live = findLiveBlock(current.blocks, blockId)
-      if (live === undefined || live.title.trim() === '') return
-      openedScope = scope
-      target.set({
-        id: live.id,
-        expectedTitle: live.title,
-        expectedContactCount: live.contacts.length,
-      })
-      openState.set(true)
+      remove.open(String(blockId))
     },
-    async submit(run) {
-      if (!canSubmit.get()) return
-      const captured = target.get()!
-      const attempt = generation
-      saving.set(true)
-      try {
-        const success = await run(
+    submit: (run) =>
+      remove.submit(
+        (captured) =>
           context.actions.dispatch(HILOS_CONTACTS_BLOCK_DELETE_ACTION, {
             id: captured.id,
             expectedTitle: captured.expectedTitle,
             expectedContactCount: captured.expectedContactCount,
           }),
-        )
-        if (generation === attempt && success) reset()
-      } finally {
-        // A late reply must not release or close a replacement window.
-        if (generation === attempt) saving.set(false)
-      }
-    },
-    close() {
-      if (!saving.get()) reset()
-    },
-    dispose() {
-      for (const off of teardown.splice(0)) off()
-      reset()
-    },
+        run,
+      ),
+    close: () => remove.close(),
+    dispose: () => remove.dispose(),
   }
 }

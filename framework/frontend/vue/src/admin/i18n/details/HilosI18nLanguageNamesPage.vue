@@ -14,24 +14,16 @@ import {
 import {
   createHilosI18nLanguageCard,
   HILOS_I18N_LANGUAGE_MARKS,
+  createHilosI18nLanguageNameDeleteWindow,
   createHilosI18nLanguageNameWindow,
   createHilosI18nNamesTable,
   HILOS_I18N_LANGUAGE_NAMES,
   HILOS_I18N_LANGUAGE_NAME_COPY,
   HILOS_I18N_LANGUAGE_NAME_DELETE_COPY,
   type HilosI18nLanguageContext,
-  type HilosI18nLanguageNameDeleteTarget,
   type HilosI18nNameRow,
 } from '@hilos/core/admin/i18n'
-import {
-  computed,
-  inject,
-  onMounted,
-  onUnmounted,
-  ref,
-  shallowRef,
-  watch,
-} from 'vue'
+import { inject, onMounted, onUnmounted, watch } from 'vue'
 
 import HilosAdminPage from '../../../HilosAdminPage.vue'
 import LoadingButton from '../../../LoadingButton.vue'
@@ -103,105 +95,42 @@ const nameWindow = createHilosI18nLanguageNameWindow(
 )
 const nameCopy = HILOS_I18N_LANGUAGE_NAME_COPY
 const copy = HILOS_I18N_LANGUAGE_NAME_DELETE_COPY
-const deleteOpen = ref(false)
-const target = shallowRef<HilosI18nLanguageNameDeleteTarget | null>(null)
-const focused = useSignal(names.controller.focusedRow)
-const currentLanguage = useSignal(routeId)
-const source = computed(() =>
-  card.value?.languageId === target.value?.languageId &&
-  currentLanguage.value === String(target.value?.languageId) &&
-  focused.value?.inLanguageId === target.value?.inLanguageId
-    ? (focused.value ?? null)
-    : null,
+const remove = createHilosI18nLanguageNameDeleteWindow(
+  props.context,
+  names.controller,
+  liveCard,
 )
-let opening = 0
-
-function closeDelete(): void {
-  opening++
-  deleteOpen.value = false
-  names.controller.releaseFocus()
-}
+const currentLanguage = useSignal(routeId)
 
 function openName(row: HilosI18nNameRow, localeId: number | null = null): void {
-  if (nameWindow.saving.get()) return
-  closeDelete()
+  if (nameWindow.saving.get() || remove.saving.get()) return
+  remove.close()
   nameWindow.open(row.rowKey, localeId)
 }
 
-async function openDelete(
-  row: HilosI18nNameRow,
-  localeId?: number,
-): Promise<void> {
-  if (deleteOpen.value || nameWindow.saving.get()) return
+function openDelete(row: HilosI18nNameRow, localeId?: number): void {
+  if (remove.openState.get() || nameWindow.saving.get()) return
   nameWindow.close()
-  const attempt = ++opening
-  const languageId = routeId.get()
-  const resolved = await names.controller.focusRow(row.rowKey)
-  if (attempt !== opening) return
-  const fresh = names.controller.focusedRow.get()
-  const subject = card.value
-  if (
-    resolved === null ||
-    routeId.get() !== languageId ||
-    subject === null ||
-    String(subject.languageId) !== languageId ||
-    fresh?.inLanguageId !== row.inLanguageId ||
-    fresh.name === null
-  ) {
-    closeDelete()
-    return
-  }
-  const correction =
-    localeId === undefined
-      ? null
-      : fresh.corrections.find((item) => item.localeId === localeId)
-  const expectedName = localeId === undefined ? fresh.name : correction?.name
-  const nameId = localeId === undefined ? fresh.nameId : correction?.nameId
-  if (expectedName == null || nameId == null) {
-    closeDelete()
-    return
-  }
-  const coordinates = {
-    languageId: subject.languageId,
-    inLanguageId: fresh.inLanguageId,
-    nameId,
-    languageCode: subject.code,
-    languageNativeName: subject.nativeName,
-    inLanguageCode: fresh.code,
-    inLanguageNativeName: fresh.nativeName,
-    expectedName,
-  }
-  target.value =
-    localeId === undefined
-      ? { ...coordinates, kind: 'base' }
-      : {
-          ...coordinates,
-          kind: 'override',
-          localeId,
-          localeCode: correction!.localeCode,
-        }
-  deleteOpen.value = true
+  remove.open(row.rowKey, localeId)
 }
 
 watch(
   currentLanguage,
   () => {
     nameWindow.close()
-    closeDelete()
-    target.value = null
+    // Another address closes the window even while its deletion is in
+    // flight, which close() leaves alone: the late reply is the old one's.
+    remove.dispose()
+    remove.start()
   },
   { flush: 'sync' },
 )
-watch(
-  deleteOpen,
-  (open) => {
-    if (!open) names.controller.releaseFocus()
-  },
-  { flush: 'sync' },
-)
-onMounted(() => names.start())
+onMounted(() => {
+  names.start()
+  remove.start()
+})
 onUnmounted(() => {
-  closeDelete()
+  remove.dispose()
   names.dispose()
 })
 </script>
@@ -340,13 +269,7 @@ onUnmounted(() => {
     >
       Language details are no longer available.
     </p>
-    <HilosI18nLanguageNameDelete
-      :key="currentLanguage"
-      v-model="deleteOpen"
-      :context="context"
-      :target="target"
-      :source="source"
-    />
+    <HilosI18nLanguageNameDelete :remove="remove" :context="context" />
     <HilosI18nLanguageNameWindow :window="nameWindow" />
   </HilosAdminPage>
 </template>

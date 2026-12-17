@@ -476,6 +476,48 @@ describe('createHilosContactsBlockDelete', () => {
     expect(h.remove.target.get()).toBeNull()
   })
 
+  it('holds the block through the echo of its own deletion and closes on success', async () => {
+    const h = setup()
+    h.remove.open(1)
+    const captured = h.remove.target.get()
+
+    const pending = h.remove.submit(h.run)
+    // Own DB_SYNC delete delta arrives before action_success.
+    ingest(h.page, {
+      lists: { [HILOS_ADMIN_CONTACT_BLOCKS_LIST]: { deleted: [1] } },
+    })
+    expect(h.remove.notice.get()).toBeNull()
+    expect(h.remove.submitAvailable.get()).toBe(true)
+    expect(h.remove.openState.get()).toBe(true)
+    expect(h.remove.target.get()).toBe(captured)
+
+    h.reply()
+    await pending
+    expect(h.remove.openState.get()).toBe(false)
+    expect(h.remove.notice.get()).toBeNull()
+  })
+
+  it('watches the block again after a refusal: gone during the request reads deleted', async () => {
+    const h = setup()
+    h.remove.open(1)
+
+    const pending = h.remove.submit(h.run)
+    ingest(h.page, {
+      lists: { [HILOS_ADMIN_CONTACT_BLOCKS_LIST]: { deleted: [1] } },
+    })
+    expect(h.remove.notice.get()).toBeNull()
+    h.reply(undefined, false)
+    await pending
+
+    expect(h.remove.openState.get()).toBe(true)
+    expect(h.remove.saving.get()).toBe(false)
+    expect(h.remove.notice.get()).toEqual({
+      kind: 'deleted',
+      text: HILOS_CONTACTS_BLOCK_DELETE_COPY.deleted,
+    })
+    expect(h.remove.submitAvailable.get()).toBe(false)
+  })
+
   it('retains a refusal without closing and retries only on explicit submit', async () => {
     const h = setup()
     h.remove.open(1)

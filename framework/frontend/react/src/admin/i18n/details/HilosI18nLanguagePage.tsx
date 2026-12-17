@@ -1,4 +1,4 @@
-import { useContext, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   HILOS_I18N_LANGUAGE_CARD_COPY,
   createHilosI18nLanguageCard,
@@ -7,7 +7,9 @@ import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_DELETE_COPY,
   HILOS_I18N_LANGUAGE_MARKS,
+  createHilosI18nLanguageDeleteWindow,
   hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromCard,
   type HilosI18nLanguageContext,
 } from '@hilos/core/admin/i18n'
 import { computedSignal, HilosPages, hilosTabLinks } from '@hilos/core/base'
@@ -102,18 +104,24 @@ function LanguageCard({ context }: HilosI18nLanguagePageProps) {
   )
   const copy = HILOS_I18N_LANGUAGE_WINDOW_COPY,
     deleteCopy = HILOS_I18N_LANGUAGE_DELETE_COPY
-  const [deleteOpen, setDeleteOpen] = useState(false)
   const verdict = hilosI18nLanguageDelete(card?.summary ?? null)
-  const source =
-    card === null
-      ? null
-      : {
-          languageId: card.languageId,
-          code: card.code,
-          nativeName: card.nativeName,
-          canDelete: card.summary.canDelete,
-          deleteReason: card.summary.deleteReason,
-        }
+  const remove = useMemo(
+    () =>
+      createHilosI18nLanguageDeleteWindow(
+        context,
+        hilosI18nLanguageDeleteSourceFromCard(cardSignal),
+        () => {
+          const path = router.resolvePath(HilosPages.I18N_LANGUAGES, {})
+          if (path) router.navigate(path)
+        },
+      ),
+    [context, cardSignal, router],
+  )
+  useEffect(() => {
+    remove.start()
+    return () => remove.dispose()
+  }, [remove])
+  const deleteOpen = useSignal(remove.openState)
   const loading = useSignal(router.pageLoading)
   return (
     <HilosAdminPage
@@ -396,7 +404,7 @@ function LanguageCard({ context }: HilosI18nLanguagePageProps) {
                       verdict.reason ? 'language-card-delete-reason' : undefined
                     }
                     data-id="language-card-delete"
-                    onClick={() => setDeleteOpen(true)}
+                    onClick={() => remove.open()}
                   >
                     <i className="bi bi-trash" aria-hidden="true" />
                   </button>
@@ -436,15 +444,9 @@ function LanguageCard({ context }: HilosI18nLanguagePageProps) {
       )}
       <HilosI18nLanguageWindow window={languageWindow} />
       <HilosI18nLanguageDelete
-        open={deleteOpen}
-        onClose={() => setDeleteOpen(false)}
+        remove={remove}
         context={context}
-        source={source}
         actionName={HILOS_I18N_LANGUAGE_DELETE_ACTION}
-        onDeleted={() => {
-          const path = router.resolvePath(HilosPages.I18N_LANGUAGES, {})
-          if (path) router.navigate(path)
-        }}
       />
     </HilosAdminPage>
   )

@@ -12,21 +12,22 @@ import {
   createHilosI18nCountryCard,
   createHilosI18nCountryCardWindow,
   createHilosI18nCountryDelete,
+  createHilosI18nCountryDeleteWindow,
   HILOS_I18N_COUNTRY_WINDOW_COPY,
   HILOS_I18N_COUNTRY_DELETE_COPY,
   HILOS_I18N_COUNTRY_MARKS,
   hilosI18nCountryDeleteFromCard,
   hilosI18nCountryDeleteReason,
+  hilosI18nCountryDeleteSourceFromCard,
   hilosI18nCountryDisplayName,
   type HilosI18nCountryContext,
-  type HilosI18nCountryDeleteTarget,
 } from '@hilos/core/admin/i18n'
 import {
   bindPageInstanceName,
   computedSignal,
   HilosPages,
 } from '@hilos/core/base'
-import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, watch } from 'vue'
 
 import HilosAdminPage from '../../../HilosAdminPage.vue'
 import HilosLink from '../../../HilosLink.vue'
@@ -80,8 +81,10 @@ watch(
   useSignal(routeId),
   () => {
     window.close()
-    deleteOpen.value = false
-    deleteTarget.value = null
+    // Another address closes the window even while its deletion is in
+    // flight, which close() leaves alone: the late reply is the old one's.
+    remove.dispose()
+    remove.start()
   },
   { flush: 'sync' },
 )
@@ -97,20 +100,17 @@ const enabledLocaleCount = computed(
     card.value?.summary.locales.filter((locale) => locale.enabled).length ?? 0,
 )
 const { deleteCountry } = createHilosI18nCountryDelete(props.context)
-const deleteOpen = ref(false)
-const deleteTarget = ref<HilosI18nCountryDeleteTarget | null>(null)
-const deleteSource = computed(() => hilosI18nCountryDeleteFromCard(card.value))
-
-function openDelete(): void {
-  if (deleteSource.value?.canDelete !== true) return
-  deleteTarget.value = deleteSource.value
-  deleteOpen.value = true
-}
-
-const deleted = (): void => {
-  const path = router.resolvePath(HilosPages.I18N_COUNTRIES)
-  if (path !== undefined) router.navigate(path)
-}
+const deleteHint = computed(() => hilosI18nCountryDeleteFromCard(card.value))
+const remove = createHilosI18nCountryDeleteWindow(
+  props.context,
+  hilosI18nCountryDeleteSourceFromCard(cardSignal),
+  () => {
+    const path = router.resolvePath(HilosPages.I18N_COUNTRIES)
+    if (path !== undefined) router.navigate(path)
+  },
+)
+onMounted(remove.start)
+onUnmounted(remove.dispose)
 </script>
 
 <template>
@@ -336,7 +336,7 @@ const deleted = (): void => {
                 id="country-card-delete-reason"
                 class="small text-body-secondary mb-0"
               >
-                {{ hilosI18nCountryDeleteReason(deleteSource) }}
+                {{ hilosI18nCountryDeleteReason(deleteHint) }}
               </p>
             </div>
             <button
@@ -351,7 +351,7 @@ const deleted = (): void => {
               :aria-disabled="!card.summary.canDelete || undefined"
               aria-describedby="country-card-delete-reason"
               data-id="country-card-delete"
-              @click="openDelete"
+              @click="remove.open()"
             >
               <i class="bi bi-trash" aria-hidden="true"></i>
             </button>
@@ -376,14 +376,7 @@ const deleted = (): void => {
     >
       Country details are no longer available.
     </p>
-    <HilosI18nCountryDelete
-      :key="currentId"
-      v-model="deleteOpen"
-      :target="deleteTarget"
-      :source="deleteSource"
-      :delete-country="deleteCountry"
-      @deleted="deleted"
-    />
+    <HilosI18nCountryDelete :remove="remove" :delete-country="deleteCountry" />
     <template #modals>
       <HilosI18nCountryWindow :window="window" />
     </template>

@@ -351,6 +351,9 @@ describe('HilosI18nLanguagesPage', () => {
     h.act(() => h.delta(own, 'row_removed'))
     expect(h.el('modal')).not.toBeNull()
     expect(h.el('i18n-language-delete-notice')).toBeNull()
+    expect(
+      h.el<HTMLButtonElement>('i18n-language-delete-confirm')?.disabled,
+    ).toBe(false)
     expect(h.el('hilos-table-row-46')).not.toBeNull()
     await h.settle(() => h.succeed())
     expect(h.el('modal')).toBeNull()
@@ -379,6 +382,37 @@ describe('HilosI18nLanguagesPage', () => {
     expect(
       h.el<HTMLButtonElement>('i18n-language-delete-confirm')?.disabled,
     ).toBe(true)
+    h.click('i18n-language-delete-cancel')
+    expect(h.el('modal')).toBeNull()
+    expect(h.focuses.at(-1)).toBe('')
+  })
+
+  it('blocks the confirm with a conflict on an in-place rename, and a returned name does not revive it', () => {
+    const h = setup([own])
+    h.click('i18n-languages-delete-qx')
+    h.act(() => h.delta({ ...own, nativeName: 'Renamed elsewhere' }))
+    expect(h.el('i18n-language-delete-notice')?.textContent).toContain(
+      'This language changed. Close this window and confirm again.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-language-delete-confirm')?.disabled,
+    ).toBe(true)
+    expect(h.el('i18n-language-delete-confirm')?.textContent?.trim()).toBe(
+      'Delete',
+    )
+    h.click('i18n-language-delete-confirm')
+    expect(h.calls).toHaveLength(0)
+    h.act(() => h.delta(own))
+    expect(h.el('i18n-language-delete-notice')?.textContent).toContain(
+      'This language changed.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-language-delete-confirm')?.disabled,
+    ).toBe(true)
+    h.act(() => h.delta(own, 'row_removed'))
+    expect(h.el('i18n-language-delete-notice')?.textContent).toContain(
+      'Deleted elsewhere.',
+    )
     h.click('i18n-language-delete-cancel')
     expect(h.el('modal')).toBeNull()
     expect(h.focuses.at(-1)).toBe('')

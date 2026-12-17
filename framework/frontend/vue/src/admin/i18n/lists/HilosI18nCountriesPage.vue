@@ -15,18 +15,18 @@ import {
   createHilosI18nBuiltInCountryCodes,
   createHilosI18nCountryAdd,
   createHilosI18nCountriesTable,
+  createHilosI18nCountryDeleteWindow,
   createHilosI18nCountryRowDelete,
   createHilosI18nCountryRowWindow,
   HILOS_I18N_COUNTRY_WINDOW_COPY,
   HILOS_I18N_COUNTRIES_LEGEND,
   HILOS_I18N_COUNTRY_MARKS,
-  hilosI18nCountryDeleteFromRow,
+  hilosI18nCountryDeleteSourceFromTable,
   type HilosI18nCountryContext,
-  type HilosI18nCountryDeleteTarget,
   type HilosI18nCountryRow,
 } from '@hilos/core/admin/i18n'
 import { HilosPages } from '@hilos/core/base'
-import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import { inject, onMounted, onUnmounted } from 'vue'
 
 import HilosAdminPage from '../../../HilosAdminPage.vue'
 import HilosLink from '../../../HilosLink.vue'
@@ -62,37 +62,18 @@ const window = createHilosI18nCountryRowWindow(
 )
 const copy = HILOS_I18N_COUNTRY_WINDOW_COPY
 const { deleteCountry } = createHilosI18nCountryRowDelete(props.context)
-const deleteOpen = ref(false)
-const deleteTarget = ref<HilosI18nCountryDeleteTarget | null>(null)
-const focusedRow = useSignal(countries.controller.focusedRow)
-const deleteSource = computed(() =>
-  focusedRow.value?.countryId === deleteTarget.value?.countryId
-    ? hilosI18nCountryDeleteFromRow(focusedRow.value)
-    : null,
+const remove = createHilosI18nCountryDeleteWindow(
+  props.context,
+  hilosI18nCountryDeleteSourceFromTable(countries.controller),
 )
-
-function openDelete(code: string): void {
-  const fresh = countries.controller.focusRow(code)
-  if (fresh?.canDelete !== true) {
-    countries.controller.releaseFocus()
-    return
-  }
-  deleteTarget.value = hilosI18nCountryDeleteFromRow(fresh)
-  deleteOpen.value = true
-}
-
-watch(deleteOpen, (open) => {
-  if (!open) {
-    countries.controller.releaseFocus()
-    deleteTarget.value = null
-  }
-})
 
 onMounted(() => {
   countries.start()
   window.start()
+  remove.start()
 })
 onUnmounted(() => {
+  remove.dispose()
   window.dispose()
   countries.dispose()
   add.dispose()
@@ -224,7 +205,7 @@ const countryPath = (row: HilosI18nCountryRow): string | undefined =>
           </button>
           <HilosI18nCountryRowActions
             :row="row"
-            @delete="openDelete(row.rowKey)"
+            @delete="remove.open(row.rowKey)"
           />
         </span>
       </template>
@@ -236,11 +217,6 @@ const countryPath = (row: HilosI18nCountryRow): string | undefined =>
     />
     <HilosI18nCountryAdd :add="add" />
     <HilosI18nCountryWindow :window="window" />
-    <HilosI18nCountryDelete
-      v-model="deleteOpen"
-      :target="deleteTarget"
-      :source="deleteSource"
-      :delete-country="deleteCountry"
-    />
+    <HilosI18nCountryDelete :remove="remove" :delete-country="deleteCountry" />
   </HilosAdminPage>
 </template>

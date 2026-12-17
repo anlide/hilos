@@ -1,7 +1,8 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import { computedSignal, HilosPages } from '@hilos/core/base'
 import {
   createHilosI18nCountryCard,
+  createHilosI18nCountryNameDeleteWindow,
   createHilosI18nCountryNameWindow,
   createHilosI18nNamesTable,
   HILOS_I18N_COUNTRY_NAMES,
@@ -10,7 +11,6 @@ import {
   HILOS_I18N_COUNTRY_MARKS,
   hilosI18nCountryDisplayName,
   type HilosI18nCountryContext,
-  type HilosI18nCountryNameDeleteTarget,
   type HilosI18nNameRow,
 } from '@hilos/core/admin/i18n'
 import { HilosAdminPage } from '../../../HilosAdminPage.js'
@@ -42,18 +42,11 @@ export function HilosI18nCountryNamesPage({
     setBinding({ context, revision: binding.revision + 1 })
   const countryId = (route.params.countryId as string | undefined) ?? ''
   return (
-    <CountryNames
-      key={`${binding.revision}:${countryId}`}
-      context={context}
-      countryId={countryId}
-    />
+    <CountryNames key={`${binding.revision}:${countryId}`} context={context} />
   )
 }
 
-function CountryNames({
-  context,
-  countryId,
-}: HilosI18nCountryNamesPageProps & { countryId: string }) {
+function CountryNames({ context }: HilosI18nCountryNamesPageProps) {
   const router = useContext(HilosRouterContext)!
   const country = useMemo(
     () =>
@@ -129,97 +122,39 @@ function CountryNames({
       ),
     [names, liveCard, country, context],
   )
-  const focused = useSignal(names.controller.focusedRow)
-  const [target, setTarget] = useState<HilosI18nCountryNameDeleteTarget | null>(
-    null,
+  const remove = useMemo(
+    () =>
+      createHilosI18nCountryNameDeleteWindow(
+        context,
+        names.controller,
+        liveCard,
+      ),
+    [context, names, liveCard],
   )
-  const opening = useRef(0),
-    mounted = useRef(false)
   useEffect(() => {
-    mounted.current = true
     names.start()
+    remove.start()
     return () => {
-      mounted.current = false
-      opening.current++
+      remove.dispose()
       names.controller.releaseFocus()
       names.dispose()
     }
-  }, [names])
-  const source =
-    card?.countryId === target?.countryId &&
-    focused?.inLanguageId === target?.inLanguageId
-      ? (focused ?? null)
-      : null
+  }, [names, remove])
   const nameCopy = HILOS_I18N_COUNTRY_NAME_COPY,
     copy = HILOS_I18N_COUNTRY_NAME_DELETE_COPY
-  function closeDelete(): void {
-    opening.current++
-    setTarget(null)
-    names.controller.releaseFocus()
-  }
   function openName(
     row: HilosI18nNameRow,
     localeId: number | null = null,
   ): void {
-    if (nameWindow.saving.get()) return
-    closeDelete()
+    if (nameWindow.saving.get() || remove.saving.get()) return
+    remove.close()
     nameWindow.open(row.rowKey, localeId)
   }
-  async function openDelete(
-    row: HilosI18nNameRow,
-    localeId?: number,
-  ): Promise<void> {
-    if (target || nameWindow.saving.get()) return
+  function openDelete(row: HilosI18nNameRow, localeId?: number): void {
+    if (remove.openState.get() || nameWindow.saving.get()) return
     nameWindow.close()
-    const attempt = ++opening.current
-    const resolved = await names.controller.focusRow(row.rowKey)
-    if (!mounted.current || attempt !== opening.current) return
-    const fresh = names.controller.focusedRow.get(),
-      subject = liveCard.get()
-    if (
-      resolved === null ||
-      subject === null ||
-      String(subject.countryId) !== countryId ||
-      fresh?.inLanguageId !== row.inLanguageId ||
-      fresh.name === null
-    ) {
-      closeDelete()
-      return
-    }
-    const correction =
-      localeId === undefined
-        ? null
-        : fresh.corrections.find((item) => item.localeId === localeId)
-    const expectedName = localeId === undefined ? fresh.name : correction?.name
-    const nameId = localeId === undefined ? fresh.nameId : correction?.nameId
-    if (expectedName == null || nameId == null) {
-      closeDelete()
-      return
-    }
-    const coordinates = {
-      countryId: subject.countryId,
-      inLanguageId: fresh.inLanguageId,
-      nameId,
-      countryCode: subject.code,
-      countryName: subject.summary.name ?? subject.code.toUpperCase(),
-      inLanguageCode: fresh.code,
-      inLanguageNativeName: fresh.nativeName,
-      expectedName,
-    }
-    setTarget(
-      localeId === undefined
-        ? { ...coordinates, kind: 'base' }
-        : {
-            ...coordinates,
-            kind: 'override',
-            localeId,
-            localeCode: correction!.localeCode,
-          },
-    )
+    remove.open(row.rowKey, localeId)
   }
-  // A country deleted elsewhere under the open page turns it into the shell's
-  // 404 (HIL-1603): head and table go, and the name window stays in modals with
-  // its draft, its live source now empty, so it says Deleted.
   return (
     <HilosAdminPage
       page={HilosPages.I18N_COUNTRY_NAMES}
@@ -306,7 +241,7 @@ function CountryNames({
                       className="btn-sm btn-outline-danger"
                       aria-label={copy.baseLabel(row.nativeName)}
                       data-id={`i18n-names-delete-${row.code}`}
-                      onClick={() => void openDelete(row)}
+                      onClick={() => openDelete(row)}
                     >
                       <i className="bi bi-trash" aria-hidden="true" />
                     </LoadingButton>
@@ -339,7 +274,7 @@ function CountryNames({
                       className="btn-sm btn-outline-danger"
                       aria-label={copy.overrideLabel(correction.localeCode)}
                       data-id={`i18n-names-delete-${correction.localeCode}`}
-                      onClick={() => void openDelete(row, correction.localeId)}
+                      onClick={() => openDelete(row, correction.localeId)}
                     >
                       <i className="bi bi-trash" aria-hidden="true" />
                     </LoadingButton>
@@ -367,13 +302,7 @@ function CountryNames({
           Country details are no longer available.
         </p>
       )}
-      <HilosI18nCountryNameDelete
-        open={target !== null}
-        onClose={closeDelete}
-        context={context}
-        target={target}
-        source={source}
-      />
+      <HilosI18nCountryNameDelete remove={remove} context={context} />
     </HilosAdminPage>
   )
 }

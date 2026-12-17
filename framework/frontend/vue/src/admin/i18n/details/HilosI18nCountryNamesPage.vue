@@ -17,6 +17,7 @@ import {
 } from '@hilos/core/base'
 import {
   createHilosI18nCountryCard,
+  createHilosI18nCountryNameDeleteWindow,
   createHilosI18nCountryNameWindow,
   createHilosI18nNamesTable,
   HILOS_I18N_COUNTRY_NAMES,
@@ -25,18 +26,9 @@ import {
   HILOS_I18N_COUNTRY_MARKS,
   hilosI18nCountryDisplayName,
   type HilosI18nCountryContext,
-  type HilosI18nCountryNameDeleteTarget,
   type HilosI18nNameRow,
 } from '@hilos/core/admin/i18n'
-import {
-  computed,
-  inject,
-  onMounted,
-  onUnmounted,
-  ref,
-  shallowRef,
-  watch,
-} from 'vue'
+import { inject, onMounted, onUnmounted, watch } from 'vue'
 
 import HilosAdminPage from '../../../HilosAdminPage.vue'
 import LoadingButton from '../../../LoadingButton.vue'
@@ -108,108 +100,42 @@ const nameWindow = createHilosI18nCountryNameWindow(
 )
 const nameCopy = HILOS_I18N_COUNTRY_NAME_COPY
 const copy = HILOS_I18N_COUNTRY_NAME_DELETE_COPY
-const deleteOpen = ref(false)
-const deleteWindow = ref<InstanceType<
-  typeof HilosI18nCountryNameDelete
-> | null>(null)
-const target = shallowRef<HilosI18nCountryNameDeleteTarget | null>(null)
-const focused = useSignal(names.controller.focusedRow)
-const currentCountry = useSignal(routeId)
-const source = computed(() =>
-  card.value?.countryId === target.value?.countryId &&
-  currentCountry.value === String(target.value?.countryId) &&
-  focused.value?.inLanguageId === target.value?.inLanguageId
-    ? (focused.value ?? null)
-    : null,
+const remove = createHilosI18nCountryNameDeleteWindow(
+  props.context,
+  names.controller,
+  liveCard,
 )
-let opening = 0
-
-function closeDelete(): void {
-  opening++
-  deleteOpen.value = false
-  names.controller.releaseFocus()
-}
+const currentCountry = useSignal(routeId)
 
 function openName(row: HilosI18nNameRow, localeId: number | null = null): void {
-  if (nameWindow.saving.get() || deleteWindow.value?.busy) return
-  closeDelete()
+  if (nameWindow.saving.get() || remove.saving.get()) return
+  remove.close()
   nameWindow.open(row.rowKey, localeId)
 }
 
-async function openDelete(
-  row: HilosI18nNameRow,
-  localeId?: number,
-): Promise<void> {
-  if (deleteOpen.value || nameWindow.saving.get()) return
+function openDelete(row: HilosI18nNameRow, localeId?: number): void {
+  if (remove.openState.get() || nameWindow.saving.get()) return
   nameWindow.close()
-  const attempt = ++opening
-  const countryId = routeId.get()
-  const resolved = await names.controller.focusRow(row.rowKey)
-  if (attempt !== opening) return
-  const fresh = names.controller.focusedRow.get()
-  const subject = card.value
-  if (
-    resolved === null ||
-    routeId.get() !== countryId ||
-    subject === null ||
-    String(subject.countryId) !== countryId ||
-    fresh?.inLanguageId !== row.inLanguageId ||
-    fresh.name === null
-  ) {
-    closeDelete()
-    return
-  }
-  const correction =
-    localeId === undefined
-      ? null
-      : fresh.corrections.find((item) => item.localeId === localeId)
-  const expectedName = localeId === undefined ? fresh.name : correction?.name
-  const nameId = localeId === undefined ? fresh.nameId : correction?.nameId
-  if (expectedName == null || nameId == null) {
-    closeDelete()
-    return
-  }
-  const coordinates = {
-    countryId: subject.countryId,
-    inLanguageId: fresh.inLanguageId,
-    nameId,
-    countryCode: subject.code,
-    countryName: subject.summary.name || subject.code.toUpperCase(),
-    inLanguageCode: fresh.code,
-    inLanguageNativeName: fresh.nativeName,
-    expectedName,
-  }
-  target.value =
-    localeId === undefined
-      ? { ...coordinates, kind: 'base' }
-      : {
-          ...coordinates,
-          kind: 'override',
-          localeId,
-          localeCode: correction!.localeCode,
-        }
-  deleteOpen.value = true
+  remove.open(row.rowKey, localeId)
 }
 
 watch(
   currentCountry,
   () => {
     nameWindow.close()
-    closeDelete()
-    target.value = null
+    // Another address closes the window even while its deletion is in
+    // flight, which close() leaves alone: the late reply is the old one's.
+    remove.dispose()
+    remove.start()
   },
   { flush: 'sync' },
 )
-watch(
-  deleteOpen,
-  (open) => {
-    if (!open) names.controller.releaseFocus()
-  },
-  { flush: 'sync' },
-)
-onMounted(() => names.start())
+onMounted(() => {
+  names.start()
+  remove.start()
+})
 onUnmounted(() => {
-  closeDelete()
+  remove.dispose()
   names.dispose()
 })
 </script>
@@ -347,14 +273,7 @@ onUnmounted(() => {
     >
       Country details are no longer available.
     </p>
-    <HilosI18nCountryNameDelete
-      :key="currentCountry"
-      ref="deleteWindow"
-      v-model="deleteOpen"
-      :context="context"
-      :target="target"
-      :source="source"
-    />
+    <HilosI18nCountryNameDelete :remove="remove" :context="context" />
     <template #modals>
       <HilosI18nCountryNameWindow :window="nameWindow" />
     </template>

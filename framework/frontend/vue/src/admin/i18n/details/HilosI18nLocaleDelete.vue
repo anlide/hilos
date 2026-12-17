@@ -1,80 +1,57 @@
-<!-- The target and tracked action outlive the locale's own deletion echo. -->
+<!-- The locale delete confirmation, a thin view over the core window
+(createHilosI18nLocaleDeleteWindow) the locales page creates over its table and
+the language card. -->
 <script setup lang="ts">
 import {
   HILOS_I18N_LOCALE_DELETE_COPY,
   type HilosI18nLocaleDeleteTarget,
 } from '@hilos/core/admin/i18n'
-import { type ActionHandle } from '@hilos/core/base'
-import { computed, watch } from 'vue'
+import { type ActionHandle, type HilosRowDelete } from '@hilos/core/base'
+import { computed, shallowRef, watch } from 'vue'
 
 import HilosActionError from '../../../HilosActionError.vue'
 import HilosEditNotice from '../../../HilosEditNotice.vue'
 import HilosModal from '../../../HilosModal.vue'
 import LoadingButton from '../../../LoadingButton.vue'
 import { useLookOnly } from '../../../hilosAdminViewMode.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
 const props = defineProps<{
-  modelValue: boolean
-  /** Frozen identity and labels chosen on open. */
-  target: HilosI18nLocaleDeleteTarget | null
-  /** Current locale and language, or null when either disappeared. */
-  source: HilosI18nLocaleDeleteTarget | null
+  remove: HilosRowDelete<HilosI18nLocaleDeleteTarget>
   deleteLocale: (
     languageId: number,
     countryId: number | null,
     localeId: number,
   ) => ActionHandle
 }>()
-const emit = defineEmits<{ 'update:modelValue': [open: boolean] }>()
 
 const copy = HILOS_I18N_LOCALE_DELETE_COPY
-const action = useTrackedAction()
+const target = useSignal(props.remove.target)
+const saving = useSignal(props.remove.saving)
+const submitAvailable = useSignal(props.remove.submitAvailable)
+const notice = useSignal(props.remove.notice)
+const openState = useSignal(props.remove.openState)
 const { locked } = useLookOnly()
 const modalOpen = computed({
-  get: () => props.modelValue,
+  get: () => openState.value,
   set: (next: boolean) => {
-    if (!action.busy.value) emit('update:modelValue', next)
+    if (!next) props.remove.close()
   },
 })
-const elsewhere = computed(
-  () =>
-    props.modelValue &&
-    !action.busy.value &&
-    (props.source === null ||
-      props.source.languageId !== props.target?.languageId ||
-      props.source.countryId !== props.target?.countryId ||
-      props.source.localeId !== props.target?.localeId),
-)
 
-watch(
-  () => props.modelValue,
-  (open) => {
-    if (open) action.clearError()
-  },
-)
+const action = shallowRef(useTrackedAction())
+// A replacement confirmation must not inherit an old runner or its late refusal.
+watch(target, () => (action.value = useTrackedAction()), { flush: 'sync' })
 
 async function confirm(): Promise<void> {
-  if (
-    !props.modelValue ||
-    props.target === null ||
-    action.busy.value ||
-    locked.value ||
-    elsewhere.value
-  ) {
-    return
-  }
-  if (
-    await action.run(
-      props.deleteLocale(
-        props.target.languageId,
-        props.target.countryId,
-        props.target.localeId,
-      ),
-    )
-  ) {
-    emit('update:modelValue', false)
-  }
+  if (locked.value || !props.remove.canSubmit.get()) return
+  const attempt = action.value
+  await props.remove.submit(
+    (opened) =>
+      props.deleteLocale(opened.languageId, opened.countryId, opened.localeId),
+    (handle) => attempt.run(handle),
+  )
 }
 </script>
 
@@ -82,7 +59,7 @@ async function confirm(): Promise<void> {
   <HilosModal
     v-model="modalOpen"
     :title="copy.title(target?.nativeName ?? '', target?.countryLabel ?? null)"
-    :busy="action.busy.value"
+    :busy="saving"
     initial-focus="dialog"
   >
     <div data-id="i18n-locale-delete-window">
@@ -94,8 +71,8 @@ async function confirm(): Promise<void> {
       </p>
       <div class="alert alert-warning small py-2 mb-0">{{ copy.note }}</div>
       <HilosEditNotice
-        :kind="elsewhere ? 'deleted' : null"
-        :text="copy.elsewhere"
+        :kind="notice?.kind ?? null"
+        :text="notice?.text ?? ''"
         data-id="i18n-locale-delete-notice"
       />
     </div>
@@ -103,7 +80,7 @@ async function confirm(): Promise<void> {
       <button
         type="button"
         class="btn btn-secondary"
-        :disabled="action.busy.value"
+        :disabled="saving"
         data-id="i18n-locale-delete-cancel"
         @click="requestClose"
       >
@@ -111,8 +88,8 @@ async function confirm(): Promise<void> {
       </button>
       <LoadingButton
         class="btn-danger"
-        :loading="action.busy.value"
-        :disabled="elsewhere"
+        :loading="saving"
+        :disabled="!submitAvailable"
         data-id="i18n-locale-delete-confirm"
         @click="confirm"
       >

@@ -2,17 +2,24 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import {
   ActionError,
   createSignal,
+  HilosPages,
   hilosToasts,
+  ScopeManager,
   type ActionHandle,
   type ActionLifecycle,
   type ActionResult,
+  type TableViewportController,
 } from '@hilos/core/base'
 import {
   HILOS_I18N_LOCALE_DELETE_ACTION,
   HILOS_I18N_LOCALE_DELETE_COPY,
+  type HilosI18nLanguageCard,
   type HilosI18nLanguageContext,
   type HilosI18nLocaleDeleteTarget,
+  type HilosI18nLocaleFormats,
+  type HilosI18nLocaleRow,
   createHilosI18nLocaleDelete,
+  createHilosI18nLocaleDeleteWindow,
 } from '@hilos/core/admin/i18n'
 import { afterEach, describe, expect, it } from 'vitest'
 import { defineComponent, h, nextTick, ref } from 'vue'
@@ -41,15 +48,72 @@ interface Dispatch {
 }
 
 const mounted: VueWrapper[] = []
+const disposers: Array<() => void> = []
 afterEach(() => {
   for (const view of mounted) view.unmount()
   mounted.length = 0
+  for (const dispose of disposers.splice(0)) dispose()
   hilosToasts.clear()
 })
 
+/**
+ * The language card and the locales-table row a target stands for.
+ *
+ * @param target What the body names.
+ */
+function liveOf(target: HilosI18nLocaleDeleteTarget): {
+  card: HilosI18nLanguageCard
+  row: HilosI18nLocaleRow
+} {
+  return {
+    card: {
+      languageId: target.languageId,
+      code: target.languageCode,
+      nativeName: target.nativeName,
+    } as HilosI18nLanguageCard,
+    row: {
+      localeId: target.localeId,
+      countryId: target.countryId,
+      languageId: target.languageId,
+      rowKey: `${target.languageId}:${target.countryId}`,
+      countryCode: target.countryCode,
+      countryName: target.countryLabel,
+      localeCode: target.localeCode,
+      enabled: false,
+      isCountryDefault: false,
+      formats: {} as HilosI18nLocaleFormats,
+      catalogFormats: null,
+    },
+  }
+}
+
+/** The real core window over a scripted table focus and card; only the dispatcher is scripted. */
 function harness(viewMode = false) {
-  const source = ref<HilosI18nLocaleDeleteTarget | null>(locale)
-  const open = ref(true)
+  const card = createSignal<HilosI18nLanguageCard | null>(liveOf(locale).card)
+  const focusedRow = createSignal<HilosI18nLocaleRow | undefined>(undefined)
+  const controller = {
+    focusedRow,
+    focusRow(): HilosI18nLocaleRow {
+      focusedRow.set(liveOf(locale).row)
+      return liveOf(locale).row
+    },
+    releaseFocus: () => focusedRow.set(undefined),
+  } as unknown as TableViewportController<HilosI18nLocaleRow>
+  const source = {
+    /**
+     * Stand the card and the focused row for a target, or drop the row.
+     *
+     * @param next The target as it stands now, null when the locale is gone.
+     */
+    set(next: HilosI18nLocaleDeleteTarget | null): void {
+      if (next === null) {
+        focusedRow.set(undefined)
+        return
+      }
+      card.set(liveOf(next).card)
+      focusedRow.set(liveOf(next).row)
+    },
+  }
   const viewer = ref(viewMode)
   const dispatched: Dispatch[] = []
   const actions = {
@@ -66,17 +130,22 @@ function harness(viewMode = false) {
     },
   } as ActionLifecycle
   const context = { actions } as HilosI18nLanguageContext
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.I18N_LANGUAGE_LOCALES)
+  const remove = createHilosI18nLocaleDeleteWindow(
+    { ...context, scopes },
+    controller,
+    card,
+  )
+  remove.start()
+  disposers.push(() => remove.dispose())
+  remove.open(liveOf(locale).row.rowKey)
   const view = mount(
     defineComponent({
       setup: () => () =>
         h(HilosI18nLocaleDelete, {
-          modelValue: open.value,
-          target: locale,
-          source: source.value,
+          remove,
           deleteLocale: createHilosI18nLocaleDelete(context).deleteLocale,
-          'onUpdate:modelValue': (next: boolean) => {
-            open.value = next
-          },
         }),
     }),
     {
@@ -85,7 +154,13 @@ function harness(viewMode = false) {
     },
   )
   mounted.push(view)
-  return { view, source, open, viewer, dispatched }
+  return {
+    view,
+    source,
+    open: () => remove.openState.get(),
+    viewer,
+    dispatched,
+  }
 }
 
 function control(id: string): HTMLButtonElement {
@@ -99,7 +174,7 @@ async function settled(): Promise<void> {
 }
 
 describe('HilosI18nLocaleDelete', () => {
-  it('freezes its labels and waits for success even when the source disappears', async () => {
+  it('holds its own target through the echo and waits for success even when the source disappears', async () => {
     const s = harness()
     await settled()
     expect(document.body.textContent).toContain(
@@ -112,15 +187,6 @@ describe('HilosI18nLocaleDelete', () => {
       HILOS_I18N_LOCALE_DELETE_COPY.note,
     )
     expect(control('error')).not.toBeNull()
-    s.source.value = {
-      ...locale,
-      nativeName: 'Changed elsewhere',
-      countryLabel: 'Changed country',
-    }
-    await settled()
-    expect(document.body.textContent).toContain(
-      'Delete locale · Русский in Украина',
-    )
     control('confirm').click()
     await settled()
     expect(s.dispatched).toHaveLength(1)
@@ -142,16 +208,17 @@ describe('HilosI18nLocaleDelete', () => {
         new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
       )
     document.querySelector<HTMLElement>('[data-id="modal"]')!.click()
-    s.source.value = null
+    s.source.set(null)
     s.dispatched[0]!.loading.set(true)
     await settled()
     expect(control('confirm').getAttribute('aria-busy')).toBe('true')
-    expect(s.open.value).toBe(true)
+    expect(control('confirm').disabled).toBe(false)
+    expect(s.open()).toBe(true)
     expect(s.dispatched).toHaveLength(1)
     expect(document.body.textContent).not.toContain('Deleted elsewhere.')
     s.dispatched[0]!.settle({ message: 'Locale deleted.' })
     await settled()
-    expect(s.open.value).toBe(false)
+    expect(s.open()).toBe(false)
     expect(
       document.querySelector('[data-id="i18n-locale-delete-confirm"]'),
     ).toBeNull()
@@ -161,6 +228,45 @@ describe('HilosI18nLocaleDelete', () => {
         .some((toast) => toast.message === 'Locale deleted.'),
     ).toBe(true)
   })
+
+  it.each([
+    { ...locale, nativeName: 'Changed elsewhere' },
+    { ...locale, countryLabel: 'Changed country' },
+  ])(
+    'disables the button with a conflict when a label the body names changes in place, and a returned label does not revive it',
+    async (changed) => {
+      const s = harness()
+      await settled()
+      s.source.set(changed)
+      await settled()
+      expect(document.body.textContent).toContain(
+        'Delete locale · Русский in Украина',
+      )
+      const notice = document.querySelector(
+        '[data-id="i18n-locale-delete-notice"]',
+      )!
+      expect(notice.textContent).toContain(
+        HILOS_I18N_LOCALE_DELETE_COPY.changed,
+      )
+      expect(control('confirm').disabled).toBe(true)
+      expect(control('confirm').textContent).toContain(
+        HILOS_I18N_LOCALE_DELETE_COPY.confirm,
+      )
+      s.view.findComponent(LoadingButton).vm.$emit('click')
+      expect(s.dispatched).toHaveLength(0)
+      s.source.set(locale)
+      await settled()
+      expect(notice.textContent).toContain(
+        HILOS_I18N_LOCALE_DELETE_COPY.changed,
+      )
+      expect(control('confirm').disabled).toBe(true)
+      s.source.set(null)
+      await settled()
+      expect(notice.textContent).toContain('Deleted elsewhere.')
+      expect(control('cancel').disabled).toBe(false)
+      expect(s.open()).toBe(true)
+    },
+  )
 
   it('lets the server refuse a dependency created after opening and keeps the reserved error row', async () => {
     const s = harness()
@@ -179,7 +285,7 @@ describe('HilosI18nLocaleDelete', () => {
       ),
     )
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(control('error')).toBe(room)
     expect(control('error').textContent).toContain(
       "Locale 'ru-UA' is switched on: switch it off before deleting it.",
@@ -200,23 +306,27 @@ describe('HilosI18nLocaleDelete', () => {
   it('keeps an idle window open on another deletion and never sends another confirmation', async () => {
     const s = harness()
     await settled()
-    s.source.value = null
+    s.source.set(null)
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(document.body.textContent).toContain('Deleted elsewhere.')
     expect(control('confirm').disabled).toBe(true)
     control('confirm').click()
     expect(s.dispatched).toHaveLength(0)
+    s.source.set(locale)
+    await settled()
+    expect(document.body.textContent).toContain('Deleted elsewhere.')
+    expect(control('confirm').disabled).toBe(true)
     control('cancel').click()
     await settled()
-    expect(s.open.value).toBe(false)
+    expect(s.open()).toBe(false)
   })
 
   it('retains a server refusal when the vanished source failed its request', async () => {
     const s = harness()
     await settled()
     control('confirm').click()
-    s.source.value = null
+    s.source.set(null)
     s.dispatched[0]!.refuse(
       new ActionError(
         HILOS_I18N_LOCALE_DELETE_ACTION,
@@ -225,7 +335,7 @@ describe('HilosI18nLocaleDelete', () => {
       ),
     )
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(control('error').textContent).toContain('Locale no longer exists.')
     expect(control('confirm').disabled).toBe(true)
     expect(control('cancel').disabled).toBe(false)
@@ -263,14 +373,14 @@ describe('HilosI18nLocaleDelete', () => {
         new ActionError(HILOS_I18N_LOCALE_DELETE_ACTION, outcome, message),
       )
       await settled()
-      expect(s.open.value).toBe(true)
+      expect(s.open()).toBe(true)
       expect(control('error').textContent).toContain(message)
       expect(control('confirm').disabled).toBe(false)
       control('confirm').click()
       expect(s.dispatched).toHaveLength(2)
       s.dispatched[1]!.settle({ message: 'Locale deleted.' })
       await settled()
-      expect(s.open.value).toBe(false)
+      expect(s.open()).toBe(false)
     },
   )
 
@@ -283,7 +393,7 @@ describe('HilosI18nLocaleDelete', () => {
     async (source) => {
       const s = harness()
       await settled()
-      s.source.value = source
+      s.source.set(source)
       await settled()
       expect(document.body.textContent).toContain('Deleted elsewhere.')
       expect(control('confirm').disabled).toBe(true)

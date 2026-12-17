@@ -6,12 +6,22 @@
 // the admin view mode who opens and reads it but cannot confirm. The dispatch is
 // the core's and is tested there.
 import { signal } from '@angular/core'
-import { HilosPages } from '@hilos/core/base'
+import {
+  HilosPages,
+  createSignal,
+  subscribeSignal,
+  type TableViewportController,
+} from '@hilos/core/base'
+import {
+  HILOS_I18N_LANGUAGE_NAME_DELETE_COPY,
+  createHilosI18nLanguageNameDeleteWindow,
+} from '@hilos/core/admin/i18n'
 import type {
+  HilosI18nLanguageCard,
   HilosI18nLanguageNameDeleteTarget,
   HilosI18nNameRow,
 } from '@hilos/core/admin/i18n'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { HilosI18nLanguageNameDelete } from '../src/admin/i18n/details/HilosI18nLanguageNameDelete.js'
 import { HILOS_ADMIN_VIEW_MODE } from '../src/hilosLookOnly.js'
@@ -45,21 +55,58 @@ function setup(
   viewer = false,
 ) {
   const bench = i18nBench(HilosPages.I18N_LANGUAGE_NAMES, [])
+  // The names page's window over a scripted table focus and card.
+  const focusedRow = createSignal<HilosI18nNameRow | undefined>(undefined)
+  const controller = {
+    focusedRow,
+    focusRow(): HilosI18nNameRow {
+      focusedRow.set(englishName)
+      return englishName
+    },
+    releaseFocus: () => focusedRow.set(undefined),
+  } as unknown as TableViewportController<HilosI18nNameRow>
+  const remove = createHilosI18nLanguageNameDeleteWindow(
+    bench.context,
+    controller,
+    createSignal<HilosI18nLanguageCard | null>({
+      languageId: 19,
+      code: 'uk',
+      nativeName: 'Українська',
+    } as HilosI18nLanguageCard),
+  )
+  remove.start()
+  onTestFinished(() => remove.dispose())
+  let closed = 0
+  onTestFinished(
+    subscribeSignal(remove.openState, () => {
+      if (!remove.openState.get()) closed++
+    }),
+  )
   const view = mountOver(
     HilosI18nLanguageNameDelete,
     bench,
-    { open: false, context: bench.context, target, source: englishName },
+    { remove, context: bench.context },
     [{ provide: HILOS_ADMIN_VIEW_MODE, useValue: signal(viewer).asReadonly() }],
   )
-  let closed = 0
-  view.fixture.componentInstance.closed.subscribe(() => closed++)
-  const set = (name: string, value: unknown): void =>
-    view.act(() => view.fixture.componentRef.setInput(name, value))
-  set('open', true)
+  const localeId = target.kind === 'override' ? target.localeId : undefined
+  // Open once the window is in the document, as a click on the row does.
+  view.act(() => remove.open(englishName.rowKey, localeId))
+  const source = (next: HilosI18nNameRow | null): void =>
+    view.act(() => focusedRow.set(next ?? undefined))
+  const reopen = (): void =>
+    view.act(() => remove.open(englishName.rowKey, localeId))
   const confirm = () =>
     view.el<HTMLButtonElement>('i18n-language-name-delete-confirm')!
 
-  return { ...bench, ...view, set, confirm, closed: () => closed }
+  return {
+    ...bench,
+    ...view,
+    remove,
+    source,
+    reopen,
+    confirm,
+    closed: () => closed,
+  }
 }
 
 describe('HilosI18nLanguageNameDelete', () => {
@@ -90,13 +137,14 @@ describe('HilosI18nLanguageNameDelete', () => {
     ).toBe(true)
     expect(h.el<HTMLButtonElement>('modal-close')?.disabled).toBe(true)
     h.escape()
-    h.set('source', {
+    h.source({
       ...englishName,
       nameId: null,
       name: null,
       corrections: [],
     })
     expect(h.el('modal')).not.toBeNull()
+    expect(h.confirm().disabled).toBe(false)
     expect(h.el('i18n-language-name-delete-window')?.textContent).not.toContain(
       'The name no longer exists.',
     )
@@ -135,15 +183,31 @@ describe('HilosI18nLanguageNameDelete', () => {
     expect(h.closed()).toBe(0)
   })
 
-  it('keeps the value fixed at opening while it follows the live row', () => {
+  it('keeps the value fixed at opening and blocks the confirm with a conflict when the live row changes it', () => {
     const h = setup()
-    h.set('target', { ...base, expectedName: 'Newer' })
-    h.set('source', { ...englishName, name: 'Newer' })
+    h.source({ ...englishName, name: 'Newer' })
     expect(h.el('i18n-language-name-delete-window')?.textContent).toContain(
       'Ukrainian',
     )
-    h.click('i18n-language-name-delete-confirm')
-    expect(h.calls[0]?.payload).toMatchObject({ expectedName: 'Ukrainian' })
+    expect(h.el('i18n-language-name-delete-notice')?.textContent).toContain(
+      HILOS_I18N_LANGUAGE_NAME_DELETE_COPY.changed,
+    )
+    expect(h.confirm().disabled).toBe(true)
+    expect(h.confirm().textContent?.trim()).toBe('Delete')
+    h.confirm().click()
+    expect(h.calls).toHaveLength(0)
+    h.source(englishName)
+    expect(h.el('i18n-language-name-delete-notice')?.textContent).toContain(
+      HILOS_I18N_LANGUAGE_NAME_DELETE_COPY.changed,
+    )
+    expect(h.confirm().disabled).toBe(true)
+    h.source(null)
+    expect(h.el('i18n-language-name-delete-notice')?.textContent).toContain(
+      'The name no longer exists.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-language-name-delete-cancel')?.disabled,
+    ).toBe(false)
   })
 
   it.each([
@@ -169,7 +233,7 @@ describe('HilosI18nLanguageNameDelete', () => {
     'stays open over a %s gone elsewhere, saying so and blocking the confirm',
     (_, target, source: HilosI18nNameRow | null) => {
       const h = setup(target)
-      h.set('source', source)
+      h.source(source)
       expect(h.el('modal')).not.toBeNull()
       expect(h.el('i18n-language-name-delete-notice')?.textContent).toContain(
         'The name no longer exists.',
@@ -177,6 +241,11 @@ describe('HilosI18nLanguageNameDelete', () => {
       expect(h.confirm().disabled).toBe(true)
       h.confirm().click()
       expect(h.calls).toHaveLength(0)
+      h.source(englishName)
+      expect(h.el('i18n-language-name-delete-notice')?.textContent).toContain(
+        'The name no longer exists.',
+      )
+      expect(h.confirm().disabled).toBe(true)
       h.click('i18n-language-name-delete-cancel')
       expect(h.closed()).toBe(1)
     },
@@ -193,12 +262,16 @@ describe('HilosI18nLanguageNameDelete', () => {
     expect(h.closed()).toBe(1)
   })
 
-  it('says nothing to the page when its ack lands after the view is gone', async () => {
+  it('leaves a new opening alone when the ack of an earlier one lands', async () => {
     const h = setup()
     h.click('i18n-language-name-delete-confirm')
-    h.fixture.destroy()
-    h.succeed()
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(h.closed()).toBe(0)
+    // A new page closes the window, even while its deletion is in flight.
+    h.act(() => h.context.scopes.openPage(HilosPages.I18N_LANGUAGE_NAMES))
+    expect(h.closed()).toBe(1)
+    h.reopen()
+    await h.settle(() => h.succeed())
+    expect(h.closed()).toBe(1)
+    expect(h.el('modal')).not.toBeNull()
+    expect(h.confirm().disabled).toBe(false)
   })
 })

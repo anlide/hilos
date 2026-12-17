@@ -2,7 +2,10 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import {
   ActionError,
   createSignal,
+  HilosPages,
+  hilosSignalRowEditSource,
   hilosToasts,
+  ScopeManager,
   type ActionHandle,
   type ActionLifecycle,
   type ActionResult,
@@ -11,8 +14,9 @@ import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_DELETE_COPY,
+  createHilosI18nLanguageDeleteWindow,
   type HilosI18nLanguageContext,
-  type HilosI18nLanguageRow,
+  type HilosI18nLanguageDeleteRow,
 } from '@hilos/core/admin/i18n'
 import { afterEach, describe, expect, it } from 'vitest'
 import { defineComponent, h, nextTick, ref } from 'vue'
@@ -20,18 +24,10 @@ import { defineComponent, h, nextTick, ref } from 'vue'
 import { hilosAdminViewModeKey } from '../../../hilosAdminViewMode.js'
 import HilosI18nLanguageDelete from './HilosI18nLanguageDelete.vue'
 
-const language: HilosI18nLanguageRow = {
+const language: HilosI18nLanguageDeleteRow = {
   languageId: 13,
-  rowKey: '13',
-  code: 'fr',
   nativeName: 'Français',
-  rtl: false,
-  enabled: true,
-  isDefault: false,
-  isOwn: false,
   canDelete: true,
-  deleteReason: null,
-  deleteDisabledReason: null,
 }
 
 interface Dispatch {
@@ -43,15 +39,17 @@ interface Dispatch {
 }
 
 const mounted: VueWrapper[] = []
+const disposers: Array<() => void> = []
 afterEach(() => {
   for (const view of mounted) view.unmount()
   mounted.length = 0
+  for (const dispose of disposers.splice(0)) dispose()
   hilosToasts.clear()
 })
 
+/** The real core window over a scripted source; only the dispatcher is scripted. */
 function harness(action = HILOS_I18N_LANGUAGE_DELETE_ACTION, viewMode = false) {
-  const source = ref<HilosI18nLanguageRow | null>(language)
-  const open = ref(true)
+  const source = createSignal<HilosI18nLanguageDeleteRow | undefined>(language)
   const viewer = ref(viewMode)
   const dispatched: Dispatch[] = []
   let deleted = 0
@@ -68,23 +66,28 @@ function harness(action = HILOS_I18N_LANGUAGE_DELETE_ACTION, viewMode = false) {
       return { requestId: String(dispatched.length), loading, done }
     },
   } as ActionLifecycle
-  const context = { actions } as HilosI18nLanguageContext
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.I18N_LANGUAGE)
+  const context = { actions, scopes } as HilosI18nLanguageContext
+  const remove = createHilosI18nLanguageDeleteWindow(
+    context,
+    hilosSignalRowEditSource(source),
+    () => {
+      deleted++
+    },
+  )
+  remove.start()
+  disposers.push(() => remove.dispose())
+  remove.open()
   const view = mount(
     defineComponent({
       setup: () => () =>
         h(HilosI18nLanguageDelete, {
-          modelValue: open.value,
+          remove,
           context,
-          source: source.value,
           actionName: action as
             | typeof HILOS_I18N_LANGUAGE_DELETE_ACTION
             | typeof HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
-          'onUpdate:modelValue': (next: boolean) => {
-            open.value = next
-          },
-          onDeleted: () => {
-            deleted++
-          },
         }),
     }),
     {
@@ -93,7 +96,15 @@ function harness(action = HILOS_I18N_LANGUAGE_DELETE_ACTION, viewMode = false) {
     },
   )
   mounted.push(view)
-  return { view, source, open, viewer, dispatched, deleted: () => deleted }
+  return {
+    view,
+    source,
+    remove,
+    open: () => remove.openState.get(),
+    viewer,
+    dispatched,
+    deleted: () => deleted,
+  }
 }
 
 function control(id: string): HTMLButtonElement {
@@ -111,7 +122,7 @@ describe('HilosI18nLanguageDelete', () => {
     HILOS_I18N_LANGUAGE_DELETE_ACTION,
     HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
   ])(
-    'freezes code/name and waits for %s success even when the source disappears',
+    'holds its own target through the echo and waits for %s success even when the source disappears',
     async (action) => {
       const s = harness(action)
       await settled()
@@ -123,9 +134,6 @@ describe('HilosI18nLanguageDelete', () => {
         HILOS_I18N_LANGUAGE_DELETE_COPY.note,
       )
       expect(control('error')).not.toBeNull()
-      s.source.value = { ...language, nativeName: 'Changed elsewhere' }
-      await settled()
-      expect(document.body.textContent).toContain('Delete language · Français')
       control('confirm').click()
       await settled()
       expect(s.dispatched).toHaveLength(1)
@@ -146,17 +154,18 @@ describe('HilosI18nLanguageDelete', () => {
           new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
         )
       document.querySelector<HTMLElement>('[data-id="modal"]')!.click()
-      s.source.value = null
+      s.source.set(undefined)
       s.dispatched[0]!.loading.set(true)
       await settled()
       expect(control('confirm').getAttribute('aria-busy')).toBe('true')
-      expect(s.open.value).toBe(true)
+      expect(control('confirm').disabled).toBe(false)
+      expect(s.open()).toBe(true)
       expect(s.deleted()).toBe(0)
       expect(s.dispatched).toHaveLength(1)
       expect(document.body.textContent).not.toContain('Deleted elsewhere.')
       s.dispatched[0]!.settle({ message: 'Language deleted.' })
       await settled()
-      expect(s.open.value).toBe(false)
+      expect(s.open()).toBe(false)
       expect(s.deleted()).toBe(1)
       expect(
         document.querySelector('[data-id="i18n-language-delete-confirm"]'),
@@ -169,11 +178,42 @@ describe('HilosI18nLanguageDelete', () => {
     },
   )
 
+  it('disables the button with a conflict when the native name changes in place, and a returned name does not revive it', async () => {
+    const s = harness()
+    await settled()
+    s.source.set({ ...language, nativeName: 'Changed elsewhere' })
+    await settled()
+    expect(document.body.textContent).toContain('Delete language · Français')
+    const notice = document.querySelector(
+      '[data-id="i18n-language-delete-notice"]',
+    )!
+    expect(notice.textContent).toContain(
+      HILOS_I18N_LANGUAGE_DELETE_COPY.changed,
+    )
+    expect(control('confirm').disabled).toBe(true)
+    expect(control('confirm').textContent).toContain(
+      HILOS_I18N_LANGUAGE_DELETE_COPY.confirm,
+    )
+    control('confirm').click()
+    expect(s.dispatched).toHaveLength(0)
+    s.source.set(language)
+    await settled()
+    expect(notice.textContent).toContain(
+      HILOS_I18N_LANGUAGE_DELETE_COPY.changed,
+    )
+    expect(control('confirm').disabled).toBe(true)
+    s.source.set(undefined)
+    await settled()
+    expect(notice.textContent).toContain('Deleted elsewhere.')
+    expect(control('cancel').disabled).toBe(false)
+    expect(s.open()).toBe(true)
+  })
+
   it('lets the server refuse a dependency created after opening and keeps the reserved error row', async () => {
     const s = harness()
     await settled()
     const room = control('error')
-    s.source.value = { ...language, canDelete: false, deleteReason: 'locales' }
+    s.source.set({ ...language, canDelete: false })
     await settled()
     expect(control('confirm').disabled).toBe(false)
     control('confirm').click()
@@ -187,7 +227,7 @@ describe('HilosI18nLanguageDelete', () => {
       ),
     )
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(control('error')).toBe(room)
     expect(control('error').textContent).toContain(
       'The language now has locales.',
@@ -209,23 +249,27 @@ describe('HilosI18nLanguageDelete', () => {
   it('keeps an idle window open on another deletion and never sends another confirmation', async () => {
     const s = harness()
     await settled()
-    s.source.value = null
+    s.source.set(undefined)
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(document.body.textContent).toContain('Deleted elsewhere.')
     expect(control('confirm').disabled).toBe(true)
     control('confirm').click()
     expect(s.dispatched).toHaveLength(0)
+    s.source.set(language)
+    await settled()
+    expect(document.body.textContent).toContain('Deleted elsewhere.')
+    expect(control('confirm').disabled).toBe(true)
     control('cancel').click()
     await settled()
-    expect(s.open.value).toBe(false)
+    expect(s.open()).toBe(false)
   })
 
   it('retains a server refusal when the vanished source failed its request', async () => {
     const s = harness()
     await settled()
     control('confirm').click()
-    s.source.value = null
+    s.source.set(undefined)
     s.dispatched[0]!.refuse(
       new ActionError(
         HILOS_I18N_LANGUAGE_DELETE_ACTION,
@@ -234,7 +278,7 @@ describe('HilosI18nLanguageDelete', () => {
       ),
     )
     await settled()
-    expect(s.open.value).toBe(true)
+    expect(s.open()).toBe(true)
     expect(control('error').textContent).toContain('Language no longer exists.')
     expect(control('confirm').disabled).toBe(true)
     expect(control('cancel').disabled).toBe(false)

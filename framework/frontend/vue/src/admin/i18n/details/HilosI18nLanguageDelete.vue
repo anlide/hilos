@@ -1,3 +1,6 @@
+<!-- The language delete confirmation, a thin view over the core window
+(createHilosI18nLanguageDeleteWindow) its opener creates over the languages
+table or the language card. -->
 <script setup lang="ts">
 import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
@@ -5,92 +8,65 @@ import {
   HILOS_I18N_LANGUAGE_DELETE_COPY,
   createHilosI18nLanguageDelete,
   type HilosI18nLanguageContext,
-  type HilosI18nLanguageRow,
+  type HilosI18nLanguageDeleteTarget,
 } from '@hilos/core/admin/i18n'
-import { computed, ref, watch } from 'vue'
+import { type HilosRowDelete } from '@hilos/core/base'
+import { computed, shallowRef, watch } from 'vue'
 
 import HilosActionError from '../../../HilosActionError.vue'
 import HilosEditNotice from '../../../HilosEditNotice.vue'
 import HilosModal from '../../../HilosModal.vue'
 import LoadingButton from '../../../LoadingButton.vue'
 import { useLookOnly } from '../../../hilosAdminViewMode.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
 const props = defineProps<{
-  modelValue: boolean
+  remove: HilosRowDelete<HilosI18nLanguageDeleteTarget>
   context: HilosI18nLanguageContext
-  source: Pick<
-    HilosI18nLanguageRow,
-    'languageId' | 'code' | 'nativeName' | 'canDelete' | 'deleteReason'
-  > | null
   actionName:
     | typeof HILOS_I18N_LANGUAGE_DELETE_ACTION
     | typeof HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION
 }>()
-const emit = defineEmits<{
-  'update:modelValue': [open: boolean]
-  deleted: []
-}>()
 
 const copy = HILOS_I18N_LANGUAGE_DELETE_COPY
-const action = useTrackedAction()
+const target = useSignal(props.remove.target)
+const saving = useSignal(props.remove.saving)
+const submitAvailable = useSignal(props.remove.submitAvailable)
+const notice = useSignal(props.remove.notice)
+const openState = useSignal(props.remove.openState)
 const { locked } = useLookOnly()
-const openedId = ref<number | null>(null)
-const openedName = ref('')
-const openedAction = ref(props.actionName)
-const modalOpen = computed({
-  get: () => props.modelValue,
+const open = computed({
+  get: () => openState.value,
   set: (next: boolean) => {
-    if (!action.busy.value) emit('update:modelValue', next)
+    if (!next) props.remove.close()
   },
 })
-const elsewhere = computed(
-  () =>
-    props.modelValue &&
-    !action.busy.value &&
-    props.source?.languageId !== openedId.value,
-)
 
-watch(
-  () => props.modelValue,
-  (open) => {
-    if (open && props.source !== null) {
-      openedId.value = props.source.languageId
-      openedName.value = props.source.nativeName
-      openedAction.value = props.actionName
-      action.clearError()
-    }
-  },
-  { immediate: true },
-)
+const action = shallowRef(useTrackedAction())
+// A replacement confirmation must not inherit an old runner or its late refusal.
+watch(target, () => (action.value = useTrackedAction()), { flush: 'sync' })
 
 async function confirm(): Promise<void> {
-  if (
-    !props.modelValue ||
-    openedId.value === null ||
-    action.busy.value ||
-    locked.value ||
-    elsewhere.value
-  ) {
-    return
-  }
+  if (locked.value || !props.remove.canSubmit.get()) return
   // The opening hint may have changed. Let the server explain its live verdict.
   const { deleteLanguage } = createHilosI18nLanguageDelete(
     props.context,
-    openedAction.value,
+    props.actionName,
   )
-  if (await action.run(deleteLanguage(openedId.value))) {
-    emit('update:modelValue', false)
-    emit('deleted')
-  }
+  const attempt = action.value
+  await props.remove.submit(
+    (opened) => deleteLanguage(opened.languageId),
+    (handle) => attempt.run(handle),
+  )
 }
 </script>
 
 <template>
   <HilosModal
-    v-model="modalOpen"
-    :title="copy.title(openedName)"
-    :busy="action.busy.value"
+    v-model="open"
+    :title="copy.title(target?.nativeName ?? '')"
+    :busy="saving"
     initial-focus="dialog"
   >
     <div data-id="i18n-language-delete-window">
@@ -100,8 +76,8 @@ async function confirm(): Promise<void> {
       <p>{{ copy.body }}</p>
       <div class="alert alert-secondary small py-2 mb-0">{{ copy.note }}</div>
       <HilosEditNotice
-        :kind="elsewhere ? 'deleted' : null"
-        :text="copy.elsewhere"
+        :kind="notice?.kind ?? null"
+        :text="notice?.text ?? ''"
         data-id="i18n-language-delete-notice"
       />
     </div>
@@ -109,7 +85,7 @@ async function confirm(): Promise<void> {
       <button
         type="button"
         class="btn btn-secondary"
-        :disabled="action.busy.value"
+        :disabled="saving"
         data-id="i18n-language-delete-cancel"
         @click="requestClose"
       >
@@ -117,8 +93,8 @@ async function confirm(): Promise<void> {
       </button>
       <LoadingButton
         class="btn-danger"
-        :loading="action.busy.value"
-        :disabled="elsewhere"
+        :loading="saving"
+        :disabled="!submitAvailable"
         data-id="i18n-language-delete-confirm"
         @click="confirm"
       >

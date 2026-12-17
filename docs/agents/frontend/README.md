@@ -33,7 +33,7 @@ document.
 | which sort orders a table may declare, what it refuses when asked for another, and what it answers — the index under every order, the primary key at its end, computed fields, mixed directions, stale sources, in-memory sets | [table-sort-orders.md](table-sort-orders.md) |
 | editing or creating in a known live place in a modal, the baseline / draft / incoming 3-way merge, surfacing conflicts, entity-deleted-while-open | [conflict-resolution.md](conflict-resolution.md) |
 | a window, dialog or menu that sends an action and may be closed or reopened before the reply | [rules-and-violations.md](rules-and-violations.md), section E |
-| deleting — where the delete button stands, the confirmation modal it opens, and when it may not ask | [rules-and-violations.md](rules-and-violations.md), section E |
+| deleting — where the delete button stands, the confirmation modal it opens, and when it may not ask | [rules-and-violations.md](rules-and-violations.md), section E; the core machine under that modal — [conflict-resolution.md](conflict-resolution.md#the-delete-window) |
 | SDK packaging, the monorepo workspace, the two-tier component model and slots, Composer / tarball distribution | [sdk-packaging.md](sdk-packaging.md) |
 | adding or upgrading a frontend dependency — how every npm root that carries Angular declares its Angular versions, which ranges are deliberate, how a version moves, and what to do instead of deleting a lockfile on `ERESOLVE` | [sdk-packaging.md](sdk-packaging.md) |
 | the framework-agnostic core, the signal primitive, Vue / React / Angular adapters, the conformance demos | [multiframework-core.md](multiframework-core.md) |

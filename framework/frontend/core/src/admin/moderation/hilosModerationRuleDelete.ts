@@ -1,19 +1,17 @@
+import { createHilosRowDelete } from '../../conflict/rowDelete.js'
 import {
   hilosTableRowEditSource,
   type HilosActionRun,
+  type HilosRowEditSource,
 } from '../../conflict/rowEditSession.js'
 import { HilosPages } from '../../routing/hilosPages.js'
-import { type Scope } from '../../state/ScopeManager.js'
-import {
-  computedSignal,
-  createSignal,
-  subscribeSignal,
-  type ReadonlySignal,
-  type Unsubscribe,
-} from '../../state/signal.js'
+import { computedSignal, type ReadonlySignal } from '../../state/signal.js'
 import { type HilosModerationKindRow } from './hilosModeration.js'
 import { type HilosModerationRulesContext } from './hilosModerationRuleAdd.js'
-import { type HilosModerationRules } from './hilosModerationRules.js'
+import {
+  type HilosModerationRuleRow,
+  type HilosModerationRules,
+} from './hilosModerationRules.js'
 
 /** Tracked page action for deleting the exact rule shown for confirmation. */
 export const HILOS_MODERATION_RULE_DELETE_ACTION =
@@ -71,146 +69,100 @@ export function createHilosModerationRuleDelete(
   kind: ReadonlySignal<HilosModerationKindRow | null>,
   rules: HilosModerationRules,
 ): HilosModerationRuleDelete {
-  const source = hilosTableRowEditSource(rules.controller, (row) =>
+  const focus = hilosTableRowEditSource(rules.controller, (row) =>
     String(row.id),
   )
-  const openState = createSignal(false)
-  const target = createSignal<HilosModerationRuleDeleteTarget | null>(null)
-  const saving = createSignal(false)
-  const notice =
-    createSignal<ReturnType<HilosModerationRuleDelete['notice']['get']>>(null)
-  let openedScope: Scope | undefined
-  let generation = 0
-  let teardown: Unsubscribe[] = []
-
-  const submitAvailable = computedSignal(() => {
-    const captured = target.get()
-    const live = source.live.get()
-    return (
-      openState.get() &&
-      captured !== null &&
-      openedScope === context.scopes.page() &&
-      openedScope?.key === HilosPages.MODERATION_KIND_RULES &&
-      captured.kind === kind.get()?.kind &&
-      rules.current.get() &&
-      live?.id === captured.id &&
-      live.kind === captured.kind &&
-      live.rule === captured.expectedRule &&
-      notice.get() === null
-    )
-  })
-  const canSubmit = computedSignal(() => submitAvailable.get() && !saving.get())
-
-  function reset(): void {
-    generation++
-    openedScope = undefined
-    const held = openState.get()
-    openState.set(false)
-    target.set(null)
-    saving.set(false)
-    notice.set(null)
-    if (held) source.close()
-  }
-
-  function observe(): void {
-    const captured = target.get()
-    if (!openState.get() || captured === null) return
-    const live = source.live.get()
-    if (live?.id !== captured.id || live.kind !== captured.kind) {
-      notice.set({
-        kind: 'deleted',
-        text: HILOS_MODERATION_RULE_DELETE_COPY.deleted,
-      })
-    } else if (
-      live.rule !== captured.expectedRule &&
-      notice.get()?.kind !== 'deleted'
-    ) {
-      notice.set({
-        kind: 'conflict',
-        text: HILOS_MODERATION_RULE_DELETE_COPY.changed,
-      })
-    }
-  }
-
-  return {
-    openState,
-    target,
-    saving,
-    submitAvailable,
-    canSubmit,
-    notice,
-    start() {
-      if (teardown.length > 0) return
-      if (
-        openState.get() &&
-        (openedScope !== context.scopes.page() ||
-          target.get()?.kind !== kind.get()?.kind)
-      )
-        reset()
-      observe()
-      teardown = [
-        subscribeSignal({ get: () => context.scopes.page() }, reset),
-        subscribeSignal({ get: () => kind.get()?.kind }, reset),
-        subscribeSignal(source.live, observe),
-      ]
-    },
+  // A rule opens only on the rules page, under a delivered kind, from a window
+  // delivered for that kind — and only a rule of that kind.
+  const source: HilosRowEditSource<HilosModerationRuleRow> = {
     open(rowKey) {
-      if (saving.get()) return
-      reset()
-      const scope = context.scopes.page()
       const currentKind = kind.get()
       if (
-        scope?.key !== HilosPages.MODERATION_KIND_RULES ||
+        context.scopes.page()?.key !== HilosPages.MODERATION_KIND_RULES ||
         currentKind === null ||
         currentKind.kind === '' ||
         !rules.current.get()
       )
-        return
-      const fresh = source.open(rowKey)
+        return null
+      const fresh = focus.open(rowKey)
+      if (fresh === null) return null
       if (
-        fresh === null ||
         !Number.isInteger(fresh.id) ||
         fresh.id <= 0 ||
         fresh.kind !== currentKind.kind ||
         !rules.current.get()
       ) {
-        source.close()
-        return
+        focus.close()
+        return null
       }
-      openedScope = scope
-      target.set({
-        id: fresh.id,
-        kind: fresh.kind,
-        title: currentKind.title,
-        expectedRule: fresh.rule,
-      })
-      openState.set(true)
+
+      return fresh
+    },
+    live: focus.live,
+    close: () => focus.close(),
+  }
+  const kindKey = computedSignal(() => kind.get()?.kind)
+  const remove = createHilosRowDelete<
+    HilosModerationRuleRow,
+    HilosModerationRuleDeleteTarget
+  >({
+    source,
+    capture: (fresh) => ({
+      id: fresh.id,
+      kind: fresh.kind,
+      // The source opens only under a delivered kind.
+      title: kind.get()!.title,
+      expectedRule: fresh.rule,
+    }),
+    sameTarget: (captured, live) =>
+      live.id === captured.id && live.kind === captured.kind,
+    unchanged: (captured, live) => live.rule === captured.expectedRule,
+    // A new page scope or another kind closes the window; a renamed kind does not.
+    page: computedSignal(() => ({
+      scope: context.scopes.page(),
+      kind: kindKey.get(),
+    })),
+    words: {
+      deleted: HILOS_MODERATION_RULE_DELETE_COPY.deleted,
+      changed: HILOS_MODERATION_RULE_DELETE_COPY.changed,
+    },
+  })
+  // A rules window no longer delivered for this page and kind keeps the red
+  // button off without a notice; the window still judges its rule meanwhile,
+  // and its own deletion in flight holds the button as the machine does.
+  const submitAvailable = computedSignal(
+    () =>
+      remove.submitAvailable.get() &&
+      (remove.saving.get() || rules.current.get()),
+  )
+  const canSubmit = computedSignal(
+    () => submitAvailable.get() && !remove.saving.get(),
+  )
+
+  return {
+    openState: remove.openState,
+    target: remove.target,
+    saving: remove.saving,
+    submitAvailable,
+    canSubmit,
+    notice: remove.notice,
+    start: () => remove.start(),
+    open(rowKey) {
+      remove.open(rowKey)
     },
     async submit(run) {
       if (!canSubmit.get()) return
-      const captured = target.get()!
-      const attempt = generation
-      saving.set(true)
-      try {
-        const success = await run(
+      await remove.submit(
+        (captured) =>
           context.actions.dispatch(HILOS_MODERATION_RULE_DELETE_ACTION, {
             id: captured.id,
             kind: captured.kind,
             expectedRule: captured.expectedRule,
           }),
-        )
-        if (generation === attempt && success) reset()
-      } finally {
-        // A late reply must not release the focus or close a replacement window.
-        if (generation === attempt) saving.set(false)
-      }
+        run,
+      )
     },
-    close() {
-      if (!saving.get()) reset()
-    },
-    dispose() {
-      for (const off of teardown.splice(0)) off()
-      reset()
-    },
+    close: () => remove.close(),
+    dispose: () => remove.dispose(),
   }
 }

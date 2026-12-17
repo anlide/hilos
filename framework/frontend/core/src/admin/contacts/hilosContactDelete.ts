@@ -1,12 +1,12 @@
-import { type HilosActionRun } from '../../conflict/rowEditSession.js'
-import { HilosPages } from '../../routing/hilosPages.js'
-import { type Scope } from '../../state/ScopeManager.js'
+import { createHilosRowDelete } from '../../conflict/rowDelete.js'
+import {
+  type HilosActionRun,
+  type HilosRowEditSource,
+} from '../../conflict/rowEditSession.js'
 import {
   computedSignal,
   createSignal,
-  subscribeSignal,
   type ReadonlySignal,
-  type Unsubscribe,
 } from '../../state/signal.js'
 import {
   type HilosAdminContactBlock,
@@ -65,6 +65,12 @@ export interface HilosContactDelete {
   dispose(): void
 }
 
+/** A live contact with the block that owns it. */
+interface HilosLiveContact {
+  readonly block: HilosAdminContactBlock
+  readonly contact: HilosAdminContactItem
+}
+
 /**
  * Find a live contact and its owning block by contact id.
  *
@@ -74,12 +80,7 @@ export interface HilosContactDelete {
 function findLiveContact(
   state: HilosAdminContactsState,
   contactId: number,
-):
-  | {
-      readonly block: HilosAdminContactBlock
-      readonly contact: HilosAdminContactItem
-    }
-  | undefined {
+): HilosLiveContact | undefined {
   for (const block of state.blocks) {
     for (const contact of block.contacts) {
       if (contact.id === contactId) {
@@ -113,6 +114,40 @@ function matchesCaptured(
 }
 
 /**
+ * The contact the confirmation opened on, read from the admin Contacts state
+ * by its id: nothing to take into focus, only the id to hold.
+ *
+ * @param state Reactive admin `/hilos/contacts` page state.
+ */
+function liveContactSource(
+  state: ReadonlySignal<HilosAdminContactsState>,
+): HilosRowEditSource<HilosLiveContact> {
+  const held = createSignal<number | null>(null)
+
+  return {
+    open(key) {
+      const contactId = Number(key)
+      if (!Number.isInteger(contactId) || contactId < 1) return null
+      const found = findLiveContact(state.get(), contactId)
+      if (found === undefined) return null
+      held.set(contactId)
+
+      return found
+    },
+    live: computedSignal(() => {
+      const contactId = held.get()
+
+      return contactId === null
+        ? undefined
+        : findLiveContact(state.get(), contactId)
+    }),
+    close() {
+      held.set(null)
+    },
+  }
+}
+
+/**
  * Observe a live contact from the admin Contacts state while a delete confirmation is open.
  *
  * @param context The project's page scopes and action lifecycle.
@@ -122,135 +157,51 @@ export function createHilosContactDelete(
   context: HilosContactsAdminContext,
   state: ReadonlySignal<HilosAdminContactsState>,
 ): HilosContactDelete {
-  const openState = createSignal(false)
-  const target = createSignal<HilosContactDeleteTarget | null>(null)
-  const saving = createSignal(false)
-  const notice =
-    createSignal<ReturnType<HilosContactDelete['notice']['get']>>(null)
-  let openedScope: Scope | undefined
-  let generation = 0
-  let teardown: Unsubscribe[] = []
-
-  const submitAvailable = computedSignal(() => {
-    const captured = target.get()
-    if (
-      !openState.get() ||
-      captured === null ||
-      openedScope !== context.scopes.page() ||
-      openedScope?.key !== HilosPages.CONTACTS ||
-      notice.get() !== null
-    ) {
-      return false
-    }
-    if (saving.get()) return true
-    const current = state.get()
-    if (current.loading) return false
-    const found = findLiveContact(current, captured.id)
-
-    return found !== undefined && matchesCaptured(captured, found.contact)
+  const remove = createHilosRowDelete<
+    HilosLiveContact,
+    HilosContactDeleteTarget
+  >({
+    source: liveContactSource(state),
+    capture: ({ block, contact }) => ({
+      id: contact.id,
+      blockId: contact.blockId,
+      blockTitle: block.title,
+      type: contact.type,
+      typeLabel: contact.typeLabel,
+      label: contact.label,
+      value: contact.value,
+      displayText: contact.displayText,
+    }),
+    unchanged: (captured, live) => matchesCaptured(captured, live.contact),
+    // Away from `/hilos/contacts` the state reads as loading too.
+    ready: computedSignal(() => !state.get().loading),
+    page: { get: () => context.scopes.page() },
+    words: {
+      deleted: HILOS_CONTACT_DELETE_COPY.deleted,
+      changed: HILOS_CONTACT_DELETE_COPY.changed,
+    },
   })
-  const canSubmit = computedSignal(() => submitAvailable.get() && !saving.get())
-
-  function reset(): void {
-    generation++
-    openedScope = undefined
-    openState.set(false)
-    target.set(null)
-    saving.set(false)
-    notice.set(null)
-  }
-
-  function observe(): void {
-    const captured = target.get()
-    if (!openState.get() || captured === null || saving.get()) return
-    const current = state.get()
-    if (current.loading) return
-    const found = findLiveContact(current, captured.id)
-    if (found === undefined) {
-      notice.set({
-        kind: 'deleted',
-        text: HILOS_CONTACT_DELETE_COPY.deleted,
-      })
-    } else if (
-      !matchesCaptured(captured, found.contact) &&
-      notice.get()?.kind !== 'deleted'
-    ) {
-      notice.set({
-        kind: 'conflict',
-        text: HILOS_CONTACT_DELETE_COPY.changed,
-      })
-    }
-  }
 
   return {
-    openState,
-    target,
-    saving,
-    submitAvailable,
-    canSubmit,
-    notice,
-    start() {
-      if (teardown.length > 0) return
-      if (openState.get() && openedScope !== context.scopes.page()) reset()
-      observe()
-      teardown = [
-        subscribeSignal({ get: () => context.scopes.page() }, reset),
-        subscribeSignal(state, observe),
-      ]
-    },
+    openState: remove.openState,
+    target: remove.target,
+    saving: remove.saving,
+    submitAvailable: remove.submitAvailable,
+    canSubmit: remove.canSubmit,
+    notice: remove.notice,
+    start: () => remove.start(),
     open(contactId) {
-      if (saving.get()) return
-      reset()
-      const scope = context.scopes.page()
-      const current = state.get()
-      if (
-        scope?.key !== HilosPages.CONTACTS ||
-        current.loading ||
-        !Number.isInteger(contactId) ||
-        contactId < 1
-      )
-        return
-      const found = findLiveContact(current, contactId)
-      if (found === undefined) return
-      openedScope = scope
-      target.set({
-        id: found.contact.id,
-        blockId: found.contact.blockId,
-        blockTitle: found.block.title,
-        type: found.contact.type,
-        typeLabel: found.contact.typeLabel,
-        label: found.contact.label,
-        value: found.contact.value,
-        displayText: found.contact.displayText,
-      })
-      openState.set(true)
+      remove.open(String(contactId))
     },
-    async submit(run) {
-      if (!canSubmit.get()) return
-      const captured = target.get()!
-      const attempt = generation
-      saving.set(true)
-      try {
-        const success = await run(
+    submit: (run) =>
+      remove.submit(
+        (captured) =>
           context.actions.dispatch(HILOS_CONTACTS_CONTACT_DELETE_ACTION, {
             id: captured.id,
           }),
-        )
-        if (generation === attempt && success) reset()
-      } finally {
-        // A late reply must not close or mutate a replacement window.
-        if (generation === attempt) {
-          saving.set(false)
-          observe()
-        }
-      }
-    },
-    close() {
-      if (!saving.get()) reset()
-    },
-    dispose() {
-      for (const off of teardown.splice(0)) off()
-      reset()
-    },
+        run,
+      ),
+    close: () => remove.close(),
+    dispose: () => remove.dispose(),
   }
 }

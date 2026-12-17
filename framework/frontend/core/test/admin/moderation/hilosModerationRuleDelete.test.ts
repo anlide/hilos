@@ -344,6 +344,52 @@ describe('createHilosModerationRuleDelete', () => {
     expect(h.rules.controller.rows.get()[0].row?.id).toBe(1)
   })
 
+  it('holds the rule through the echo of its own deletion and closes on success', async () => {
+    const h = setup()
+    h.remove.open('1')
+    const captured = h.remove.target.get()
+
+    const pending = h.remove.submit(h.run)
+    // Own delete delta arrives before action_success.
+    h.rules.controller.ingestDelta({
+      kind: 'row_removed',
+      rowKey: '1',
+      reason: 'deleted',
+    })
+    expect(h.remove.notice.get()).toBeNull()
+    expect(h.remove.submitAvailable.get()).toBe(true)
+    expect(h.remove.openState.get()).toBe(true)
+    expect(h.remove.target.get()).toBe(captured)
+
+    h.reply()
+    await pending
+    expect(h.remove.openState.get()).toBe(false)
+    expect(h.remove.notice.get()).toBeNull()
+  })
+
+  it('watches the rule again after a refusal: gone during the request reads deleted', async () => {
+    const h = setup()
+    h.remove.open('1')
+
+    const pending = h.remove.submit(h.run)
+    h.rules.controller.ingestDelta({
+      kind: 'row_removed',
+      rowKey: '1',
+      reason: 'deleted',
+    })
+    expect(h.remove.notice.get()).toBeNull()
+    h.reply(undefined, false)
+    await pending
+
+    expect(h.remove.openState.get()).toBe(true)
+    expect(h.remove.saving.get()).toBe(false)
+    expect(h.remove.notice.get()).toEqual({
+      kind: 'deleted',
+      text: HILOS_MODERATION_RULE_DELETE_COPY.deleted,
+    })
+    expect(h.remove.submitAvailable.get()).toBe(false)
+  })
+
   it('retains a refusal and retries only on an explicit submit', async () => {
     const h = setup()
     h.remove.open('1')
@@ -377,6 +423,30 @@ describe('createHilosModerationRuleDelete', () => {
     await h.remove.submit(h.run)
     expect(h.run).not.toHaveBeenCalled()
     expect(h.remove.openState.get()).toBe(true)
+  })
+
+  it('keeps the button off without a notice while the rules window is not current', async () => {
+    const h = setup()
+    h.window([wireRule(), wireRule(2)])
+    h.remove.open('1')
+    h.rules.controller.ingestDelta({
+      kind: 'row_updated',
+      rowKey: '2',
+      row: wireRule(2, 'second'),
+    })
+    expect(h.current.get()).toBe(false)
+    expect(h.remove.notice.get()).toBeNull()
+    expect(h.remove.submitAvailable.get()).toBe(false)
+    await h.remove.submit(h.run)
+    expect(h.run).not.toHaveBeenCalled()
+
+    h.rules.controller.ingestDelta({
+      kind: 'row_updated',
+      rowKey: '2',
+      row: wireRule(2),
+    })
+    expect(h.current.get()).toBe(true)
+    expect(h.remove.canSubmit.get()).toBe(true)
   })
 
   it.each(['kind', 'scope', 'departure', 'missing kind', 'dispose'])(

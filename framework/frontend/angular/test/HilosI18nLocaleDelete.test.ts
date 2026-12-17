@@ -1,15 +1,30 @@
-// The Angular delete confirmation of a locale: the pair's codes and labels the
-// page fixed, the countryless pair sent with a null country, its own echo held
+// The Angular delete confirmation of a locale over its core window: the pair's
+// codes and labels the window fixed, an in-place label change that disables
+// the confirm until the window opens again, the countryless pair sent with a null country, its own echo held
 // until the ack, an external disappearance said and blocking the confirm, the
 // server's three refusals — an enabled locale, a country's default, any name
 // override, empty ones included — each kept in the reserved row with a retry, a
 // busy action that holds every close, and a viewer of the admin view mode. The
 // dispatch is the core's and is tested there.
 import { signal } from '@angular/core'
-import { HilosPages } from '@hilos/core/base'
-import { createHilosI18nLocaleDelete } from '@hilos/core/admin/i18n'
-import type { HilosI18nLocaleDeleteTarget } from '@hilos/core/admin/i18n'
-import { describe, expect, it } from 'vitest'
+import {
+  HilosPages,
+  createSignal,
+  subscribeSignal,
+  type TableViewportController,
+} from '@hilos/core/base'
+import {
+  HILOS_I18N_LOCALE_DELETE_COPY,
+  createHilosI18nLocaleDelete,
+  createHilosI18nLocaleDeleteWindow,
+} from '@hilos/core/admin/i18n'
+import type {
+  HilosI18nLanguageCard,
+  HilosI18nLocaleDeleteTarget,
+  HilosI18nLocaleFormats,
+  HilosI18nLocaleRow,
+} from '@hilos/core/admin/i18n'
+import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { HilosI18nLocaleDelete } from '../src/admin/i18n/details/HilosI18nLocaleDelete.js'
 import { HILOS_ADMIN_VIEW_MODE } from '../src/hilosLookOnly.js'
@@ -34,28 +49,92 @@ const countryless: HilosI18nLocaleDeleteTarget = {
   countryLabel: null,
 }
 
+/**
+ * The language card and the locales-table row a target stands for.
+ *
+ * @param target What the body names.
+ */
+function liveOf(target: HilosI18nLocaleDeleteTarget): {
+  card: HilosI18nLanguageCard
+  row: HilosI18nLocaleRow
+} {
+  return {
+    card: {
+      languageId: target.languageId,
+      code: target.languageCode,
+      nativeName: target.nativeName,
+    } as HilosI18nLanguageCard,
+    row: {
+      localeId: target.localeId,
+      countryId: target.countryId,
+      languageId: target.languageId,
+      rowKey: `${target.languageId}:${target.countryId}`,
+      countryCode: target.countryCode,
+      countryName: target.countryLabel,
+      localeCode: target.localeCode,
+      enabled: false,
+      isCountryDefault: false,
+      formats: {} as HilosI18nLocaleFormats,
+      catalogFormats: null,
+    },
+  }
+}
+
 function setup(target = ukraine, viewer = false) {
   const bench = i18nBench(HilosPages.I18N_LANGUAGE_LOCALES, [])
+  // The locales page's window over a scripted table focus and card.
+  const card = createSignal<HilosI18nLanguageCard | null>(liveOf(target).card)
+  const focusedRow = createSignal<HilosI18nLocaleRow | undefined>(undefined)
+  const controller = {
+    focusedRow,
+    focusRow(): HilosI18nLocaleRow {
+      focusedRow.set(liveOf(target).row)
+      return liveOf(target).row
+    },
+    releaseFocus: () => focusedRow.set(undefined),
+  } as unknown as TableViewportController<HilosI18nLocaleRow>
+  const remove = createHilosI18nLocaleDeleteWindow(
+    bench.context,
+    controller,
+    card,
+  )
+  remove.start()
+  onTestFinished(() => remove.dispose())
+  let closed = 0
+  onTestFinished(
+    subscribeSignal(remove.openState, () => {
+      if (!remove.openState.get()) closed++
+    }),
+  )
   const view = mountOver(
     HilosI18nLocaleDelete,
     bench,
     {
-      open: false,
-      target,
-      source: target,
+      remove,
       deleteLocale: createHilosI18nLocaleDelete(bench.context).deleteLocale,
     },
     [{ provide: HILOS_ADMIN_VIEW_MODE, useValue: signal(viewer).asReadonly() }],
   )
-  let closed = 0
-  view.fixture.componentInstance.closed.subscribe(() => closed++)
-  const set = (name: string, value: unknown): void =>
-    view.act(() => view.fixture.componentRef.setInput(name, value))
-  set('open', true)
+  // Open once the window is in the document, as a click on the row does.
+  view.act(() => remove.open(liveOf(target).row.rowKey))
+  const source = (next: HilosI18nLocaleDeleteTarget | null): void =>
+    view.act(() => {
+      if (next === null) {
+        focusedRow.set(undefined)
+        return
+      }
+      card.set(liveOf(next).card)
+      focusedRow.set(liveOf(next).row)
+    })
+  const reopen = (): void =>
+    view.act(() => {
+      remove.close()
+      remove.open(liveOf(target).row.rowKey)
+    })
   const confirm = () =>
     view.el<HTMLButtonElement>('i18n-locale-delete-confirm')!
 
-  return { ...bench, ...view, set, confirm, closed: () => closed }
+  return { ...bench, ...view, source, reopen, confirm, closed: () => closed }
 }
 
 describe('HilosI18nLocaleDelete', () => {
@@ -80,8 +159,9 @@ describe('HilosI18nLocaleDelete', () => {
     )
     expect(h.el<HTMLButtonElement>('modal-close')?.disabled).toBe(true)
     h.escape()
-    h.set('source', null)
+    h.source(null)
     expect(h.el('modal')).not.toBeNull()
+    expect(h.confirm().disabled).toBe(false)
     expect(h.el('i18n-locale-delete-window')?.textContent).not.toContain(
       'Deleted elsewhere.',
     )
@@ -131,15 +211,52 @@ describe('HilosI18nLocaleDelete', () => {
     'stays open over a locale %s elsewhere, saying so and blocking the confirm',
     (_, source) => {
       const h = setup()
-      h.set('source', source)
+      h.source(source)
       expect(h.el('i18n-locale-delete-notice')?.textContent).toContain(
         'Deleted elsewhere.',
       )
       expect(h.confirm().disabled).toBe(true)
       h.confirm().click()
       expect(h.calls).toHaveLength(0)
+      h.source(ukraine)
+      expect(h.el('i18n-locale-delete-notice')?.textContent).toContain(
+        'Deleted elsewhere.',
+      )
+      expect(h.confirm().disabled).toBe(true)
       h.click('i18n-locale-delete-cancel')
       expect(h.closed()).toBe(1)
+    },
+  )
+
+  it.each([{ nativeName: 'Нова назва' }, { countryLabel: 'Нова країна' }])(
+    'blocks the confirm with a conflict when a label it names changes in place, and a returned label does not revive it (%o)',
+    (changed) => {
+      const h = setup()
+      h.source({ ...ukraine, ...changed })
+      expect(
+        document.querySelector('[role="dialog"]')?.getAttribute('aria-label'),
+      ).toBe('Delete locale · Українська in Україна')
+      expect(h.el('i18n-locale-delete-notice')?.textContent).toContain(
+        HILOS_I18N_LOCALE_DELETE_COPY.changed,
+      )
+      expect(h.confirm().disabled).toBe(true)
+      expect(h.confirm().textContent).toContain(
+        HILOS_I18N_LOCALE_DELETE_COPY.confirm,
+      )
+      h.confirm().click()
+      expect(h.calls).toHaveLength(0)
+      h.source(ukraine)
+      expect(h.el('i18n-locale-delete-notice')?.textContent).toContain(
+        HILOS_I18N_LOCALE_DELETE_COPY.changed,
+      )
+      expect(h.confirm().disabled).toBe(true)
+      h.source(null)
+      expect(h.el('i18n-locale-delete-notice')?.textContent).toContain(
+        'Deleted elsewhere.',
+      )
+      expect(
+        h.el<HTMLButtonElement>('i18n-locale-delete-cancel')?.disabled,
+      ).toBe(false)
     },
   )
 
@@ -159,8 +276,7 @@ describe('HilosI18nLocaleDelete', () => {
     await h.settle(() =>
       h.refuse(0, 'Switch the locale off before deleting it.'),
     )
-    h.set('open', false)
-    h.set('open', true)
+    h.reopen()
     expect(h.el('i18n-locale-delete-error')?.textContent).not.toContain(
       'Switch the locale off',
     )

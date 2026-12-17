@@ -1,11 +1,18 @@
 import { useState } from 'react'
 import { act, fireEvent } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+  HILOS_I18N_LANGUAGE_NAME_DELETE_COPY,
+  createHilosI18nLanguageNameDeleteWindow,
+  type HilosI18nLanguageCard,
   type HilosI18nLanguageNameDeleteTarget,
   type HilosI18nNameRow,
 } from '@hilos/core/admin/i18n'
-import { hilosToasts } from '@hilos/core/base'
+import {
+  createSignal,
+  hilosToasts,
+  type TableViewportController,
+} from '@hilos/core/base'
 import { HilosI18nLanguageNameDelete } from '../src/admin/i18n/details/HilosI18nLanguageNameDelete.js'
 import { HilosAdminViewModeContext } from '../src/hilosLookOnly.js'
 import { harness, el, click, settle } from './hilosI18nHarness.js'
@@ -39,28 +46,39 @@ function setup(
           localeCode: empty ? 'en-US' : 'en-GB',
           expectedName: empty ? '' : 'Correction',
         }
-  let setSource: (row: HilosI18nNameRow | null) => void = () => {},
-    setViewer: (viewer: boolean) => void = () => {},
-    setTarget: (target: HilosI18nLanguageNameDeleteTarget) => void = () => {}
+  // The names page's window over a scripted table focus and card.
+  const opened = empty ? { ...nameRow, name: '' } : nameRow
+  const focusedRow = createSignal<HilosI18nNameRow | undefined>(undefined)
+  const controller = {
+    focusedRow,
+    focusRow(): HilosI18nNameRow {
+      focusedRow.set(opened)
+      return opened
+    },
+    releaseFocus: () => focusedRow.set(undefined),
+  } as unknown as TableViewportController<HilosI18nNameRow>
+  const remove = createHilosI18nLanguageNameDeleteWindow(
+    h.context,
+    controller,
+    createSignal<HilosI18nLanguageCard | null>({
+      languageId: 19,
+      code: 'uk',
+      nativeName: 'Українська',
+    } as HilosI18nLanguageCard),
+  )
+  remove.start()
+  onTestFinished(() => remove.dispose())
+  remove.open(
+    opened.rowKey,
+    initial.kind === 'override' ? initial.localeId : undefined,
+  )
+  let setViewer: (viewer: boolean) => void = () => {}
   function Test() {
-    const [open, setOpen] = useState(true),
-      [source, update] = useState<HilosI18nNameRow | null>(
-        empty ? { ...nameRow, name: '' } : nameRow,
-      ),
-      [mode, updateViewer] = useState(viewer),
-      [target, updateTarget] = useState(initial)
-    setSource = update
+    const [mode, updateViewer] = useState(viewer)
     setViewer = updateViewer
-    setTarget = updateTarget
     return (
       <HilosAdminViewModeContext.Provider value={mode}>
-        <HilosI18nLanguageNameDelete
-          open={open}
-          onClose={() => setOpen(false)}
-          context={h.context}
-          source={source}
-          target={target}
-        />
+        <HilosI18nLanguageNameDelete remove={remove} context={h.context} />
       </HilosAdminViewModeContext.Provider>
     )
   }
@@ -68,10 +86,10 @@ function setup(
   return {
     ...h,
     view,
-    source: (row: HilosI18nNameRow | null) => act(() => setSource(row)),
+    remove,
+    source: (row: HilosI18nNameRow | null) =>
+      act(() => focusedRow.set(row ?? undefined)),
     viewer: (value: boolean) => act(() => setViewer(value)),
-    target: (value: HilosI18nLanguageNameDeleteTarget) =>
-      act(() => setTarget(value)),
     initial,
   }
 }
@@ -87,8 +105,14 @@ describe('React language name deletion', () => {
           ? 'All locale corrections'
           : 'Only this locale correction',
       )
-      h.source({ ...nameRow, name: 'New base' })
-      h.target({ ...h.initial, expectedName: 'Wrong new target' })
+      // A correction falls back to the live base name; an edit of it is not
+      // what this window confirms.
+      if (kind === 'override') {
+        h.source({ ...nameRow, name: 'New base' })
+        expect(el('i18n-language-name-delete-window').textContent).toContain(
+          'New base',
+        )
+      }
       click('i18n-language-name-delete-confirm')
       click('i18n-language-name-delete-confirm')
       expect(h.calls).toHaveLength(1)
@@ -113,6 +137,10 @@ describe('React language name deletion', () => {
         el<HTMLButtonElement>('i18n-language-name-delete-cancel').disabled,
       ).toBe(true)
       expect(el('i18n-language-name-delete-window')).not.toBeNull()
+      expect(
+        el<HTMLButtonElement>('i18n-language-name-delete-confirm').disabled,
+      ).toBe(false)
+      expect(el('i18n-language-name-delete-notice')).toBeNull()
       await settle(() => h.succeed(0, 'Server named this deletion'))
       expect(el('modal')).toBeNull()
       expect(
@@ -155,8 +183,60 @@ describe('React language name deletion', () => {
       ).toBe(true)
       click('i18n-language-name-delete-confirm')
       expect(h.calls).toEqual([])
+      h.source(nameRow)
+      expect(el('i18n-language-name-delete-notice').textContent).toContain(
+        'no longer exists',
+      )
+      expect(
+        el<HTMLButtonElement>('i18n-language-name-delete-confirm').disabled,
+      ).toBe(true)
       click('i18n-language-name-delete-cancel')
       expect(el('modal')).toBeNull()
+    },
+  )
+  it.each(['base', 'override'] as const)(
+    'disables the button with a conflict when the %s text changes in place, and a returned text does not revive it',
+    (kind) => {
+      const h = setup(kind)
+      h.source(
+        kind === 'base'
+          ? { ...nameRow, name: 'Edited elsewhere' }
+          : {
+              ...nameRow,
+              corrections: nameRow.corrections.map((item) =>
+                item.localeId === 501
+                  ? { ...item, name: 'Edited elsewhere' }
+                  : item,
+              ),
+            },
+      )
+      expect(el('i18n-language-name-delete-notice').textContent).toContain(
+        HILOS_I18N_LANGUAGE_NAME_DELETE_COPY.changed,
+      )
+      expect(
+        el<HTMLButtonElement>('i18n-language-name-delete-confirm').disabled,
+      ).toBe(true)
+      expect(el('i18n-language-name-delete-confirm').textContent).toContain(
+        kind === 'base'
+          ? HILOS_I18N_LANGUAGE_NAME_DELETE_COPY.delete
+          : HILOS_I18N_LANGUAGE_NAME_DELETE_COPY.remove,
+      )
+      click('i18n-language-name-delete-confirm')
+      expect(h.calls).toEqual([])
+      h.source(nameRow)
+      expect(el('i18n-language-name-delete-notice').textContent).toContain(
+        HILOS_I18N_LANGUAGE_NAME_DELETE_COPY.changed,
+      )
+      expect(
+        el<HTMLButtonElement>('i18n-language-name-delete-confirm').disabled,
+      ).toBe(true)
+      h.source(null)
+      expect(el('i18n-language-name-delete-notice').textContent).toContain(
+        'no longer exists',
+      )
+      expect(
+        el<HTMLButtonElement>('i18n-language-name-delete-cancel').disabled,
+      ).toBe(false)
     },
   )
   it('keeps a changed-name refusal and details in the same reserved row', async () => {
@@ -170,13 +250,15 @@ describe('React language name deletion', () => {
     expect(document.body.textContent).toContain('The dependency appeared')
     expect(el('i18n-language-name-delete-window')).not.toBeNull()
   })
-  it('responds to live viewer mode and ignores success after unmount', async () => {
+  it('responds to live viewer mode and ignores success after its opener unmounts', async () => {
     const h = setup('base', false, true)
     click('i18n-language-name-delete-confirm')
     expect(h.calls).toEqual([])
     h.viewer(false)
     click('i18n-language-name-delete-confirm')
+    // The opener's unmount disposes its window along with the view.
     h.view.unmount()
+    h.remove.dispose()
     const next = setup()
     await settle(() => h.succeed())
     expect(el('i18n-language-name-delete-window')).not.toBeNull()

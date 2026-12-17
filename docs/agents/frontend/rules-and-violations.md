@@ -235,34 +235,43 @@ Topic documents are referenced by filename; several are still being authored.
   target is gone, Cancel stays live, no deletion is sent for the row that
   replaced it, and the modal does not close by itself — the click the person
   was about to make would fall through to the page under it
-  (not in the code yet — HIL-2641). When the target is edited in place and what
+  (not in the code yet — HIL-2653). When the target is edited in place and what
   the body named it by on open — its name, its text — has changed, the button
   is disabled the same way, and the notice says that the target changed and
   asks to close the window and confirm again: the person was confirming the
-  thing the body named (not in the code yet — HIL-2641). That case alone has an
+  thing the body named (not in the code yet — HIL-2653). That case alone has an
   exception, a reset — the arrow that drops a saved value: it confirms where
   the field returns to, not what it erases, so its body follows the live value
   and an edit does not disable its button. "Gone" outranks "changed" when both
   happened. A button disabled by either stays disabled until the modal is
   closed and opened again, even when the target comes back
-  (not in the code yet — HIL-2641). While the modal's own deletion is in
+  (not in the code yet — HIL-2653). While the modal's own deletion is in
   flight, it holds the target it opened with: the echo of that deletion arrives
   before the action's `::success`, and the modal neither reports it as a
   deletion made elsewhere nor closes on it; only the success closes the modal,
   and after a refusal it watches the target again
-  (not in the code yet — HIL-2641). The notice is `HilosEditNotice`, of the
+  (not in the code yet — HIL-2653). The notice is `HilosEditNotice`, of the
   kind `deleted` when the target is gone and `conflict` when it changed, in
   room held from the opening as in an edit modal; its words are the window's
   own, because what is gone differs — a contact no longer exists, a person is
   off the circle, a key is already reset — and the refusal plate of the
   previous rule carries only the server's words
-  (not in the code yet — HIL-2641). The rule is about the window: it asks for
+  (not in the code yet — HIL-2653). The rule is about the window: it asks for
   no new check on the server, and an action that already sends the value it
   expects — an `expected…` field such as `expectedRule`, `expectedName` or
-  `expectedAfterSource` — keeps sending it. The worked example of this rule is
-  the contact delete: `HilosContactDelete` in all three frameworks, over
-  `createHilosContactDelete` in `@hilos/core`, with its words in
-  `HILOS_CONTACT_DELETE_COPY` (`deleted`, `changed`).
+  `expectedAfterSource` — keeps sending it. One core machine holds this
+  behavior, `createHilosRowDelete` (`@hilos/core/base`), and every delete
+  window is built on it and writes no watch over its target by hand: a
+  framework window through a factory of its own beside its module, a project
+  window by taking the machine directly (not in the code yet — HIL-2653). The
+  markers in this rule stand for the windows that are not on the machine yet;
+  a window that is on it keeps the rule today. The machine is shared, the look
+  is not: there is no common component of a delete window. What the machine
+  takes and what stays with the view:
+  [The delete window](conflict-resolution.md#the-delete-window). The worked
+  example of this rule is the contact delete: `HilosContactDelete` in all three
+  frameworks, over `createHilosContactDelete` in `@hilos/core`, with its words
+  in `HILOS_CONTACT_DELETE_COPY` (`deleted`, `changed`).
 - **The modal owns a baseline / draft / incoming 3-way merge.** On open, freeze
   a snapshot of the shown values and clone it into an editable draft. This
   applies to edits and to creation in a place already addressed by the opening
@@ -303,7 +312,8 @@ Topic documents are referenced by filename; several are still being authored.
   still current when the reply is **shown**, not only when it arrives. The refusal
   itself is not swallowed: it still reaches the person who acted as a toast
   ([toasts.md](toasts.md)), and turning it into an empty success is a
-  **violation**. The row-edit session already holds this for an edit
+  **violation**. The row-edit session already holds this for an edit, and
+  `createHilosRowDelete` for a deletion
   ([conflict-resolution.md](conflict-resolution.md)); for any other window the
   worked example is `chooseInLanguageWindow()` in
   `framework/frontend/core/src/language/languageWindow.ts`. Prove it with two

@@ -473,6 +473,37 @@ describe('HilosI18nCountriesPage', () => {
     expect(h.focuses.at(-1)).toBe('')
   })
 
+  it('blocks the confirm with a conflict on an in-place rename, and a returned name does not revive it', () => {
+    const h = setup([own])
+    h.click('i18n-countries-delete-zz')
+    h.act(() => h.delta({ ...own, name: 'Renamed elsewhere' }))
+    expect(h.el('i18n-country-delete-notice')?.textContent).toContain(
+      'This country changed. Close this window and confirm again.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-country-delete-confirm')?.disabled,
+    ).toBe(true)
+    expect(h.el('i18n-country-delete-confirm')?.textContent?.trim()).toBe(
+      'Delete',
+    )
+    h.click('i18n-country-delete-confirm')
+    expect(h.calls).toHaveLength(0)
+    h.act(() => h.delta(own))
+    expect(h.el('i18n-country-delete-notice')?.textContent).toContain(
+      'This country changed.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-country-delete-confirm')?.disabled,
+    ).toBe(true)
+    h.act(() => h.delta(own, 'row_removed'))
+    expect(h.el('i18n-country-delete-notice')?.textContent).toContain(
+      'Deleted elsewhere.',
+    )
+    h.click('i18n-country-delete-cancel')
+    expect(h.el('modal')).toBeNull()
+    expect(h.focuses.at(-1)).toBe('')
+  })
+
   it('declines a delete click on a row the server no longer lets go and holds no focus', () => {
     const h = setup([own])
     h.act(() =>

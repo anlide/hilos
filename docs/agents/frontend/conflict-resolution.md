@@ -307,6 +307,62 @@ Angular's
 [`HilosSettingsPage`](../../../framework/frontend/angular/src/admin/settings/HilosSettingsPage.ts)
 mirrors `editor.saving` into `editSaving` for the modal and footer Cancel.
 
+### The delete window
+
+A delete confirmation is not an edit session: it has no draft and merges
+nothing. It takes a machine of its own, `createHilosRowDelete` in
+`framework/frontend/core/src/conflict/rowDelete.ts`, over the same source of
+the live row as the row-edit session — `hilosTableRowEditSource`,
+`hilosSignalRowEditSource`, or a source the window's module writes to the same
+contract, `HilosRowEditSource`. What a deletion asks, what its window does when
+the target goes away and who builds the window is
+[rules-and-violations.md](rules-and-violations.md), section E; this is what the
+machine holds.
+
+- **The snapshot.** `open(key)` takes the fresh row from the source and keeps
+  what `capture` makes of it as `target`: what the body names and what the
+  action sends. The snapshot does not follow the live row. Nothing opens on a
+  target the source does not give or that does not offer deletion (`offered`),
+  while the source cannot be read (`ready`), or while the window's own deletion
+  is in flight.
+- **The watch.** From `start()` to `dispose()` the machine compares the live
+  row with the snapshot. The target is gone when the source has no row, when
+  another row stands under its key (`sameTarget`), or when it stopped offering
+  deletion (`offered`). It changed when what the body named it by no longer
+  stands (`unchanged`). Either verdict sets `notice` — the kind `deleted` or
+  `conflict`, in the window's own `words` — and turns the red button off until
+  the window closes; `deleted` replaces `conflict`, never the other way round.
+  Without `unchanged` an edit of the target disables nothing, which is what a
+  reset needs. While `ready` is false the machine judges nothing, and the red
+  button is off without a notice unless the window's own deletion is in flight.
+- **The send.** `submit(send, run)` sends the action for the snapshot, and only
+  when `canSubmit` allows it. Until the outcome the window is `saving`: it holds
+  its target through the echo of its own deletion, the red button keeps its look
+  (`submitAvailable` stays true) and `close()` does nothing. The success closes
+  the window; after a refusal it watches the target again. A reply of an earlier
+  opening closes and changes nothing.
+- **The page.** A new value of `page` closes the window, its own deletion in
+  flight included. The page scope is such a value, but it stays the same when
+  the server moves the page to another address of its own (`page_moved`,
+  [`PageSubscription.followMove`](../../../framework/frontend/core/src/subscription/PageSubscription.ts)),
+  so the scope alone does not close the window there. The moderation rule delete
+  puts the kind beside the scope in `page`; the language card disposes the
+  window when its route's language changes — `dispose()` closes it even while
+  its deletion is in flight.
+
+**What stays with the window.** Its source, snapshot, checks, words and action;
+and the whole markup, built by each view from `HilosModal`, `HilosEditNotice`,
+`LoadingButton` and `HilosActionError`. The view takes the look of the red
+button from `submitAvailable`, and the modal's `busy` and the footer Cancel from
+`saving`; on an admin page it checks the lock of the view mode itself. It gives
+each opening a tracked action of its own, so that a late refusal leaves no plate
+in the next one. The example is `HilosContactDelete`
+([Vue](../../../framework/frontend/vue/src/admin/contacts/HilosContactDelete.vue),
+[React](../../../framework/frontend/react/src/admin/contacts/HilosContactDelete.tsx),
+[Angular](../../../framework/frontend/angular/src/admin/contacts/HilosContactDelete.ts))
+over
+[`createHilosContactDelete`](../../../framework/frontend/core/src/admin/contacts/hilosContactDelete.ts).
+
 ### Explicit Merge before Save
 
 **Merge is opt-in per field.** A window supplies

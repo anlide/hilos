@@ -763,11 +763,12 @@ wrapper. The Rules view receives the extended context through Chat's lazy
 Delete is available from the Rules row action and opens one confirmation dialog
 for the selected rule. The dialog keeps the displayed rule text as its
 confirmation snapshot and enables submission only while the focused row still
-has the same id, kind and exact text. If the row disappears or changes, the
-dialog stays readable, reports the condition and refuses submission. The Rules
-page hands the typed request to the rules library, whose writer checks the
-published kind, id, matching kind and exact expected text before deleting that
-item. The existing write-done reply carries the correlated success or refusal;
+has the same id, kind and exact text. If the rule disappears or changes
+elsewhere, the dialog stays readable, reports the condition and refuses
+submission until it is opened again; the echo of its own deletion is not
+reported. The Rules page hands the typed request to the rules library, whose
+writer checks the published kind, id, matching kind and exact expected text
+before deleting that item. The existing write-done reply carries the correlated success or refusal;
 the page reports success only after deletion completes. In view mode the dialog
 can be inspected and canceled, while both the browser submission guard and the
 server `ADMIN` gate refuse mutation. Existing source-change fan-out updates the

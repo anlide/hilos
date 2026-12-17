@@ -1,23 +1,24 @@
-// HilosI18nCountriesPage — the Countries admin page (HilosPages.I18N_COUNTRIES):
-// every country of the system in one table. The code links to the country card;
-// a missing name shows the code, a missing default locale shows "Not chosen",
-// a custom country carries an icon mark with its word beside it for a screen
-// reader, and a switched-off country is drawn in the secondary text color. A
-// custom country is created through the "Add country" main action and its
-// confirmation; a known one is already in the list and the server refuses it as
-// a duplicate. Each row opens the shared edit/view window — the pencil of a
-// switched-off country, the eye of a switched-on one — beside its delete
-// control. The table, its frame and main action, the row view-model, the
-// creation flow, the row window and the catalog the page answer carries are the
-// core's (createHilosI18nCountriesTable and its neighbors); this view owns only
-// the markup and the opening of the delete confirmation over the row it takes
-// into focus — one row in focus at a time, let go when that confirmation
-// closes. Everything is bound to one project context: a new context replaces
-// the binding whole — the table, the windows and their tracked actions — so an
-// answer to the former context reaches nothing; the single-pass @for over the
-// binding, tracked by the session it made, is what React writes as a key. The
-// list keeps its address after a deletion: the removed row waits for Apply like
-// any other. Bootstrap classes only (styling-rules.md).
+// HilosI18nCountriesPage — the Countries admin page
+// (HilosPages.I18N_COUNTRIES): every country of the system in one table. The
+// code links to the country card; a missing name shows the code, a missing
+// default locale shows "Not chosen", a custom country carries an icon mark with
+// its word beside it for a screen reader, and a switched-off country is drawn
+// in the secondary text color. A custom country is created through the "Add
+// country" main action and its confirmation; a known one is already in the list
+// and the server refuses it as a duplicate. Each row opens the shared edit/view
+// window — the pencil of a switched-off country, the eye of a switched-on one —
+// beside its delete control. The table, its frame and main action, the row
+// view-model, the creation flow, the row window and the catalog the page answer
+// carries are the core's (createHilosI18nCountriesTable and its neighbors);
+// this view owns only the markup; the delete confirmation is the core window
+// over the row it takes into focus (createHilosI18nCountryDeleteWindow) — one
+// row in focus at a time, let go when that confirmation closes. Everything is
+// bound to one project context: a new context replaces the binding whole — the
+// table, the windows and their tracked actions — so an answer to the former
+// context reaches nothing; the single-pass @for over the binding, tracked by
+// the session it made, is what React writes as a key. The list keeps its
+// address after a deletion: the removed row waits for Apply like any other.
+// Bootstrap classes only (styling-rules.md).
 import {
   ChangeDetectionStrategy,
   Component,
@@ -35,15 +36,15 @@ import {
   createHilosI18nBuiltInCountryCodes,
   createHilosI18nCountriesTable,
   createHilosI18nCountryAdd,
+  createHilosI18nCountryDeleteWindow,
   createHilosI18nCountryRowDelete,
   createHilosI18nCountryRowWindow,
-  hilosI18nCountryDeleteFromRow,
+  hilosI18nCountryDeleteSourceFromTable,
 } from '@hilos/core/admin/i18n'
 import { HilosPages } from '@hilos/core/base'
 import type {
   HilosI18nBuiltInCatalog,
   HilosI18nCountryContext,
-  HilosI18nCountryDeleteTarget,
   HilosI18nCountryRow,
 } from '@hilos/core/admin/i18n'
 
@@ -213,11 +214,8 @@ import { HilosI18nMarksLegend } from './HilosI18nMarksLegend.js'
         <hilos-i18n-country-add [add]="subject.add" />
         <hilos-i18n-country-window [window]="subject.window" />
         <hilos-i18n-country-delete
-          [open]="deleteTarget() !== null"
-          [target]="deleteTarget()"
-          [source]="deleteSource()"
+          [remove]="subject.remove"
           [deleteCountry]="subject.deleteCountry"
-          (closed)="closeDelete()"
         />
       }
     </hilos-admin-page>
@@ -252,28 +250,15 @@ export class HilosI18nCountriesPage {
       countries,
       window: createHilosI18nCountryRowWindow(countries.controller, context),
       deleteCountry: createHilosI18nCountryRowDelete(context).deleteCountry,
+      remove: createHilosI18nCountryDeleteWindow(
+        context,
+        hilosI18nCountryDeleteSourceFromTable(countries.controller),
+      ),
     }
   })
   protected readonly builtInCatalog = signal<HilosI18nBuiltInCatalog | null>(
     null,
   )
-  // The row the delete confirmation is about, as the table holds it in focus:
-  // the server follows it wherever it goes, undefined once nothing is held.
-  private readonly focusedRow = signal<HilosI18nCountryRow | undefined>(
-    undefined,
-  )
-  /** The country the confirmation opened on; null while it is closed. */
-  protected readonly deleteTarget = signal<HilosI18nCountryDeleteTarget | null>(
-    null,
-  )
-  protected readonly deleteSource = computed(() => {
-    const row = this.focusedRow()
-
-    return row !== undefined && row.countryId === this.deleteTarget()?.countryId
-      ? hilosI18nCountryDeleteFromRow(row)
-      : null
-  })
-
   constructor() {
     // Bind the table to the connection and mirror what the page answer carries;
     // a new binding, or the end of this page, unbinds it and lets its row go.
@@ -281,15 +266,12 @@ export class HilosI18nCountriesPage {
       const binding = this.binding()
       const stops = [
         mirrorHilosSignal(binding.builtInCatalog, this.builtInCatalog),
-        mirrorHilosSignal(
-          binding.countries.controller.focusedRow,
-          this.focusedRow,
-        ),
       ]
       binding.countries.start()
+      binding.remove.start()
       onCleanup(() => {
         for (const stop of stops) stop()
-        this.deleteTarget.set(null)
+        binding.remove.dispose()
         binding.countries.controller.releaseFocus()
         binding.countries.dispose()
         binding.add.dispose()
@@ -308,21 +290,9 @@ export class HilosI18nCountriesPage {
     })
   }
 
-  // Take the row into focus — applying what waits on it first — and open the
-  // confirmation only over a live row the server still lets go.
+  // The core window takes the row into focus — applying what waits on it
+  // first — and opens only over a live row the server still lets go.
   protected openDelete(code: string): void {
-    const controller = this.binding().countries.controller
-    const fresh = controller.focusRow(code)
-    if (fresh?.rowKey !== code || !fresh.canDelete) {
-      controller.releaseFocus()
-      return
-    }
-    this.deleteTarget.set(hilosI18nCountryDeleteFromRow(fresh))
-  }
-
-  // Closing lets the row go at once, so a window opened next keeps its own.
-  protected closeDelete(): void {
-    this.deleteTarget.set(null)
-    this.binding().countries.controller.releaseFocus()
+    this.binding().remove.open(code)
   }
 }

@@ -1,70 +1,60 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import {
   HILOS_I18N_COUNTRY_NAME_DELETE_COPY,
   createHilosI18nCountryNameDelete,
   type HilosI18nCountryContext,
   type HilosI18nCountryNameDeleteTarget,
-  type HilosI18nNameRow,
+  type HilosI18nNameDeleteWindow,
 } from '@hilos/core/admin/i18n'
 import { HilosActionError } from '../../../HilosActionError.js'
 import { HilosEditNotice } from '../../../HilosEditNotice.js'
 import { HilosModal } from '../../../HilosModal.js'
 import { LoadingButton } from '../../../LoadingButton.js'
 import { useLookOnly } from '../../../hilosLookOnly.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
+/** What the names page hands its confirmation. */
 interface NameDeleteProps {
-  open: boolean
-  onClose: () => void
+  remove: HilosI18nNameDeleteWindow<HilosI18nCountryNameDeleteTarget>
   context: HilosI18nCountryContext
-  target: HilosI18nCountryNameDeleteTarget | null
-  source: HilosI18nNameRow | null
 }
 
-/** The frozen expected text and action survive their own deletion echo. */
+/** The frozen expected text and action survive their own deletion echo in the core window. */
 export function HilosI18nCountryNameDelete(props: NameDeleteProps) {
-  return props.open && props.target ? (
-    <NameDelete {...props} target={props.target} />
+  const target = useSignal(props.remove.target)
+  const [opening, setOpening] = useState({ target, key: 0 })
+  if (opening.target !== target) {
+    setOpening({ target, key: opening.key + 1 })
+  }
+  // A replacement confirmation must not inherit an old runner or its late refusal.
+  return target ? (
+    <NameDelete key={opening.key} {...props} target={target} />
   ) : null
 }
 
+/**
+ * Draw the name frozen on open while the core window follows the names row.
+ *
+ * @param props The window, the context and the snapshot.
+ */
 function NameDelete({
+  remove,
   context,
-  target: selected,
-  source,
-  onClose,
+  target,
 }: NameDeleteProps & { target: HilosI18nCountryNameDeleteTarget }) {
-  const [target] = useState(() => ({ ...selected }))
-  const copy = HILOS_I18N_COUNTRY_NAME_DELETE_COPY,
-    action = useTrackedAction(),
-    { locked } = useLookOnly()
-  const mounted = useRef(false),
-    sending = useRef(false)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  const missing =
-    source?.inLanguageId !== target.inLanguageId ||
-    source.name === null ||
-    (target.kind === 'base' && source.nameId !== target.nameId) ||
-    (target.kind === 'override' &&
-      source.corrections.find((item) => item.localeId === target.localeId)
-        ?.nameId !== target.nameId)
-  function close(): void {
-    if (!sending.current) onClose()
-  }
+  const copy = HILOS_I18N_COUNTRY_NAME_DELETE_COPY
+  const open = useSignal(remove.openState)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
+  const live = useSignal(remove.live)
+  const action = useTrackedAction()
+  const { locked } = useLookOnly()
   async function confirm(): Promise<void> {
-    if (sending.current || locked || missing) return
-    sending.current = true
-    try {
-      const { deleteName } = createHilosI18nCountryNameDelete(context)
-      if ((await action.run(deleteName(target))) && mounted.current) onClose()
-    } finally {
-      sending.current = false
-    }
+    if (locked || !remove.canSubmit.get()) return
+    const { deleteName } = createHilosI18nCountryNameDelete(context)
+    await remove.submit(deleteName, (handle) => action.run(handle))
   }
   function value(name: string): ReactNode {
     return name === '' ? (
@@ -78,17 +68,17 @@ function NameDelete({
   }
   return (
     <HilosModal
-      open
+      open={open}
       title={copy.title(target)}
-      onClose={close}
-      busy={action.busy}
+      onClose={remove.close}
+      busy={saving}
       initialFocus="dialog"
       actions={({ requestClose }) => (
         <>
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={action.busy}
+            disabled={saving}
             data-id="i18n-country-name-delete-cancel"
             onClick={requestClose}
           >
@@ -96,8 +86,8 @@ function NameDelete({
           </button>
           <LoadingButton
             className="btn-danger"
-            loading={action.busy}
-            disabled={missing}
+            loading={saving}
+            disabled={!submitAvailable}
             data-id="i18n-country-name-delete-confirm"
             onClick={() => void confirm()}
           >
@@ -125,7 +115,7 @@ function NameDelete({
             <div>
               <span className="text-body-secondary me-1">{copy.inherited}</span>
               <span className="fw-semibold">
-                {value(source?.name ?? copy.missing)}
+                {value(live?.name ?? copy.missing)}
               </span>
             </div>
           )}
@@ -143,8 +133,8 @@ function NameDelete({
           )}
         </div>
         <HilosEditNotice
-          kind={missing && !action.busy ? 'deleted' : null}
-          text={copy.missing}
+          kind={notice?.kind ?? null}
+          text={notice?.text ?? ''}
           dataId="i18n-country-name-delete-notice"
         />
       </div>

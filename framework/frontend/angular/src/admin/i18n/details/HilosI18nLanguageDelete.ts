@@ -1,27 +1,24 @@
 // HilosI18nLanguageDelete — the one delete confirmation of a language, opened
 // from a languages-table row (the row in focus) or from the main card (its page
-// datum). It fixes the code, the name and the action at the moment it opens, and
-// follows the live source after that: a language gone while the window stands
-// idle is said in the notice row and blocks the confirm, and the window stays
-// open until it is closed by hand. Its own deletion is different: the echo that
-// takes the source away while the action is in flight says nothing, the window
-// keeps its target and its action, and only `::success` closes it and tells the
-// page — a card returns to the list from there. The dependency verdict that
-// opened it is a hint; the server checks again when the action runs, and its
-// refusal stays in the reserved row. A viewer of the admin view mode opens and
-// reads the window, while the confirm stands disabled. Bootstrap classes only
-// (styling-rules.md).
+// datum). Its core window, which the opener creates
+// (createHilosI18nLanguageDeleteWindow), fixes the language and its name at the
+// moment it opens, and follows the live source after that: a language gone
+// while the window stands idle is said in the notice row and blocks the confirm
+// — and so does a change to what it names, as a conflict — until the window is
+// opened again, and the window stays open until it is closed by hand. Its own
+// deletion is different: the echo that takes the source away while the action
+// is in flight says nothing, the window keeps its target and its action, and
+// only `::success` closes it and tells the page — a card returns to the list
+// from there. The dependency verdict that opened it is a hint; the server
+// checks again when the action runs, and its refusal stays in the reserved row.
+// A viewer of the admin view mode opens and reads the window, while the confirm
+// stands disabled. Bootstrap classes only (styling-rules.md).
 import {
   ChangeDetectionStrategy,
   Component,
-  DestroyRef,
-  computed,
   effect,
-  inject,
   input,
-  output,
   signal,
-  untracked,
 } from '@angular/core'
 import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
@@ -31,23 +28,23 @@ import {
 } from '@hilos/core/admin/i18n'
 import type {
   HilosI18nLanguageContext,
-  HilosI18nLanguageRow,
+  HilosI18nLanguageDeleteTarget,
 } from '@hilos/core/admin/i18n'
+import {
+  subscribeSignal,
+  type HilosRowDelete,
+  type HilosRowDeleteNotice,
+} from '@hilos/core/base'
 
 import {
   HilosActionError,
   HilosEditNotice,
   HilosModal,
   LoadingButton,
-  injectLookOnly,
   createHilosTrackedAction,
+  injectLookOnly,
+  mirrorHilosSignal,
 } from '@hilos/angular/base'
-
-/** What the confirmation reads of the language it deletes. */
-export type HilosI18nLanguageDeleteSource = Pick<
-  HilosI18nLanguageRow,
-  'languageId' | 'code' | 'nativeName' | 'canDelete' | 'deleteReason'
->
 
 /** The delete action of the page that opens the confirmation. */
 type LanguageDeleteAction =
@@ -62,15 +59,15 @@ type LanguageDeleteAction =
   template: `
     <hilos-modal
       [open]="open()"
-      (openChange)="$event || closeWindow()"
-      [title]="copy.title(target().name)"
-      [busy]="action.busy()"
+      (openChange)="$event || remove().close()"
+      [title]="copy.title(target()?.nativeName ?? '')"
+      [busy]="saving()"
       initialFocus="dialog"
     >
       <div data-id="i18n-language-delete-window">
         <div data-id="i18n-language-delete-error">
           <hilos-action-error
-            [action]="action"
+            [action]="action()"
             [detailsTitle]="copy.refusalTitle"
           />
         </div>
@@ -79,8 +76,8 @@ type LanguageDeleteAction =
           {{ copy.note }}
         </div>
         <hilos-edit-notice
-          [kind]="elsewhere() ? 'deleted' : null"
-          [text]="copy.elsewhere"
+          [kind]="notice()?.kind ?? null"
+          [text]="notice()?.text ?? ''"
           dataId="i18n-language-delete-notice"
         />
       </div>
@@ -88,7 +85,7 @@ type LanguageDeleteAction =
         <button
           type="button"
           class="btn btn-secondary"
-          [disabled]="action.busy()"
+          [disabled]="saving()"
           data-id="i18n-language-delete-cancel"
           (click)="requestClose()"
         >
@@ -97,8 +94,8 @@ type LanguageDeleteAction =
         <button
           hilosLoadingButton
           class="btn-danger"
-          [loading]="action.busy()"
-          [disabled]="elsewhere()"
+          [loading]="saving()"
+          [disabled]="!submitAvailable()"
           data-id="i18n-language-delete-confirm"
           (click)="confirm()"
         >
@@ -109,89 +106,56 @@ type LanguageDeleteAction =
   `,
 })
 export class HilosI18nLanguageDelete {
-  /** Whether the page has the confirmation open. */
-  readonly open = input.required<boolean>()
+  /** The window its opener creates over the languages table or the card. */
+  readonly remove =
+    input.required<HilosRowDelete<HilosI18nLanguageDeleteTarget>>()
   /** The project context whose action lifecycle the deletion runs on. */
   readonly context = input.required<HilosI18nLanguageContext>()
-  /** The live language the window follows, or null once it is gone. */
-  readonly source = input.required<HilosI18nLanguageDeleteSource | null>()
   /** The delete action of the page that opens the window. */
   readonly actionName = input.required<LanguageDeleteAction>()
-  /** The window asks to close: Cancel, Esc, the backdrop, or its own success. */
-  readonly closed = output<void>()
-  /** The language was deleted by this window's action. */
-  readonly deleted = output<void>()
 
   protected readonly copy = HILOS_I18N_LANGUAGE_DELETE_COPY
-  protected readonly action = createHilosTrackedAction()
-  /** The ID, name and action fixed when the window opened. */
-  protected readonly target = signal<{
-    languageId: number | null
-    name: string
-    action: LanguageDeleteAction
-  }>({
-    languageId: null,
-    name: '',
-    action: HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
-  })
-  protected readonly elsewhere = computed(
-    () =>
-      this.open() &&
-      !this.action.busy() &&
-      this.source()?.languageId !== this.target().languageId,
-  )
+  protected readonly open = signal(false)
+  protected readonly target = signal<HilosI18nLanguageDeleteTarget | null>(null)
+  protected readonly saving = signal(false)
+  protected readonly submitAvailable = signal(false)
+  protected readonly notice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly action = signal(createHilosTrackedAction())
   private readonly lookOnly = injectLookOnly()
-  private readonly destroyRef = inject(DestroyRef)
 
   constructor() {
-    // Fix what the window is about at the moment it opens; the live source is
-    // read from there only to tell that the language left.
-    let wasOpen = false
-    effect(() => {
-      const open = this.open()
-      untracked(() => {
-        const source = this.source()
-        if (open && !wasOpen && source !== null) {
-          this.target.set({
-            languageId: source.languageId,
-            name: source.nativeName,
-            action: this.actionName(),
-          })
-          this.action.clearError()
-        }
+    effect((onCleanup) => {
+      const window = this.remove()
+      const off = [
+        mirrorHilosSignal(window.openState, this.open),
+        mirrorHilosSignal(window.target, this.target),
+        mirrorHilosSignal(window.saving, this.saving),
+        mirrorHilosSignal(window.submitAvailable, this.submitAvailable),
+        mirrorHilosSignal(window.notice, this.notice),
+        // A replacement confirmation must not inherit an old runner or its
+        // late refusal.
+        subscribeSignal(window.target, () =>
+          this.action.set(createHilosTrackedAction()),
+        ),
+      ]
+      onCleanup(() => {
+        for (const stop of off) stop()
       })
-      wasOpen = open
     })
   }
 
-  protected closeWindow(): void {
-    if (!this.action.busy()) {
-      this.closed.emit()
-    }
-  }
-
   protected async confirm(): Promise<void> {
-    if (
-      !this.open() ||
-      this.action.busy() ||
-      this.lookOnly.locked() ||
-      this.elsewhere()
-    ) {
-      return
-    }
+    const window = this.remove()
+    if (this.lookOnly.locked() || !window.canSubmit.get()) return
     // The opening hint may have changed; the server's live verdict decides.
-    const target = this.target()
-    if (target.languageId === null) return
+    const action = this.action()
     const { deleteLanguage } = createHilosI18nLanguageDelete(
       this.context(),
-      target.action,
+      this.actionName(),
     )
-    if (
-      (await this.action.run(deleteLanguage(target.languageId))) &&
-      !this.destroyRef.destroyed
-    ) {
-      this.closed.emit()
-      this.deleted.emit()
-    }
+    await window.submit(
+      (opened) => deleteLanguage(opened.languageId),
+      (handle) => action.run(handle),
+    )
   }
 }

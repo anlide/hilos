@@ -23,15 +23,14 @@ import {
   HILOS_I18N_LANGUAGE_MARKS,
   createHilosI18nLanguageLocalesTable,
   createHilosI18nLocaleDelete,
+  createHilosI18nLocaleDeleteWindow,
   createHilosI18nLocaleTemplates,
-  hilosI18nLocaleCountryLabel,
   HILOS_I18N_LOCALE_COPY,
   type HilosI18nLanguageContext,
-  type HilosI18nLocaleDeleteTarget,
   type HilosI18nLocaleRow,
   type HilosI18nLocaleWindowMode,
 } from '@hilos/core/admin/i18n'
-import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import { inject, onMounted, onUnmounted, ref, watch } from 'vue'
 
 import HilosAdminPage from '../../../HilosAdminPage.vue'
 import HilosViewportTable from '../../../HilosViewportTable.vue'
@@ -78,7 +77,6 @@ const templates = useSignal(createHilosI18nLocaleTemplates(props.context))
 const opened = ref<{ rowKey: string; mode: HilosI18nLocaleWindowMode } | null>(
   null,
 )
-const deleteTarget = ref<HilosI18nLocaleDeleteTarget | null>(null)
 const { deleteLocale } = createHilosI18nLocaleDelete(props.context)
 
 const loading = useSignal(router.pageLoading)
@@ -91,40 +89,30 @@ const locales = createHilosI18nLanguageLocalesTable(
       : null,
   ),
 )
-const focusedRow = useSignal(locales.controller.focusedRow)
-const deleteSource = computed<HilosI18nLocaleDeleteTarget | null>(() => {
-  const row = focusedRow.value
-  if (
-    deleteTarget.value === null ||
-    card.value?.languageId !== deleteTarget.value.languageId ||
-    row?.localeId !== deleteTarget.value.localeId ||
-    row.localeCode === null ||
-    row.formats === null
-  ) {
-    return null
-  }
-  return {
-    languageId: row.languageId,
-    countryId: row.countryId,
-    localeId: row.localeId!,
-    languageCode: card.value.code,
-    countryCode: row.countryCode,
-    localeCode: row.localeCode,
-    nativeName: card.value.nativeName,
-    countryLabel: hilosI18nLocaleCountryLabel(row),
-  }
-})
+const remove = createHilosI18nLocaleDeleteWindow(
+  props.context,
+  locales.controller,
+  liveCard,
+)
+const deleteOpen = useSignal(remove.openState)
 watch(
   useSignal(routeId),
   () => {
     opened.value = null
-    deleteTarget.value = null
+    // Another address closes the window even while its deletion is in
+    // flight, which close() leaves alone: the late reply is the old one's.
+    remove.dispose()
+    remove.start()
     locales.controller.releaseFocus()
   },
   { flush: 'sync' },
 )
-onMounted(() => locales.start())
+onMounted(() => {
+  locales.start()
+  remove.start()
+})
 onUnmounted(() => {
+  remove.dispose()
   locales.controller.releaseFocus()
   locales.dispose()
 })
@@ -148,48 +136,13 @@ function openWindow(
   row: HilosI18nLocaleRow,
   mode: HilosI18nLocaleWindowMode,
 ): void {
-  if (
-    opened.value !== null ||
-    deleteTarget.value !== null ||
-    card.value === null
-  )
-    return
+  if (opened.value !== null || deleteOpen.value || card.value === null) return
   opened.value = { rowKey: row.rowKey, mode }
 }
 
 function openDelete(row: HilosI18nLocaleRow): void {
-  if (
-    opened.value !== null ||
-    deleteTarget.value !== null ||
-    card.value === null
-  )
-    return
-  const fresh = locales.controller.focusRow(row.rowKey)
-  if (
-    !fresh ||
-    fresh.localeCode === null ||
-    fresh.formats === null ||
-    String(card.value?.languageId) !== routeId.get()
-  ) {
-    locales.controller.releaseFocus()
-    return
-  }
-  deleteTarget.value = {
-    languageId: fresh.languageId,
-    countryId: fresh.countryId,
-    localeId: fresh.localeId!,
-    languageCode: card.value.code,
-    countryCode: fresh.countryCode,
-    localeCode: fresh.localeCode,
-    nativeName: card.value.nativeName,
-    countryLabel: hilosI18nLocaleCountryLabel(fresh),
-  }
-}
-
-function closeDelete(open: boolean): void {
-  if (open) return
-  deleteTarget.value = null
-  locales.controller.releaseFocus()
+  if (opened.value !== null || deleteOpen.value || card.value === null) return
+  remove.open(row.rowKey)
 }
 </script>
 
@@ -366,12 +319,6 @@ function closeDelete(open: boolean): void {
       :opened="opened"
       @close="opened = null"
     />
-    <HilosI18nLocaleDelete
-      :model-value="deleteTarget !== null"
-      :target="deleteTarget"
-      :source="deleteSource"
-      :delete-locale="deleteLocale"
-      @update:model-value="closeDelete"
-    />
+    <HilosI18nLocaleDelete :remove="remove" :delete-locale="deleteLocale" />
   </HilosAdminPage>
 </template>

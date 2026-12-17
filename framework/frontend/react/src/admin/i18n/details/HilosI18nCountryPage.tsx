@@ -1,16 +1,17 @@
-import { useContext, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   createHilosI18nCountryCard,
   createHilosI18nCountryCardWindow,
   createHilosI18nCountryDelete,
+  createHilosI18nCountryDeleteWindow,
   HILOS_I18N_COUNTRY_WINDOW_COPY,
   HILOS_I18N_COUNTRY_DELETE_COPY,
   HILOS_I18N_COUNTRY_MARKS,
   hilosI18nCountryDeleteFromCard,
   hilosI18nCountryDeleteReason,
+  hilosI18nCountryDeleteSourceFromCard,
   hilosI18nCountryDisplayName,
   type HilosI18nCountryContext,
-  type HilosI18nCountryDeleteTarget,
 } from '@hilos/core/admin/i18n'
 import { computedSignal, HilosPages } from '@hilos/core/base'
 import { HilosAdminPage } from '../../../HilosAdminPage.js'
@@ -89,10 +90,24 @@ function CountryCard({ context }: HilosI18nCountryPageProps) {
     () => createHilosI18nCountryDelete(context),
     [context],
   )
-  const [target, setTarget] = useState<HilosI18nCountryDeleteTarget | null>(
-    null,
+  const remove = useMemo(
+    () =>
+      createHilosI18nCountryDeleteWindow(
+        context,
+        hilosI18nCountryDeleteSourceFromCard(cardSignal),
+        () => {
+          const path = router.resolvePath(HilosPages.I18N_COUNTRIES, {})
+          if (path) router.navigate(path)
+        },
+      ),
+    [context, cardSignal, router],
   )
-  const source = hilosI18nCountryDeleteFromCard(card),
+  useEffect(() => {
+    remove.start()
+    return () => remove.dispose()
+  }, [remove])
+  const deleteOpen = useSignal(remove.openState)
+  const deleteHint = hilosI18nCountryDeleteFromCard(card),
     copy = HILOS_I18N_COUNTRY_WINDOW_COPY
   const namesPath =
     card === null
@@ -342,7 +357,7 @@ function CountryCard({ context }: HilosI18nCountryPageProps) {
                     className="small text-body-secondary mb-0"
                     data-id="country-card-delete-reason"
                   >
-                    {hilosI18nCountryDeleteReason(source)}
+                    {hilosI18nCountryDeleteReason(deleteHint)}
                   </p>
                 </div>
                 <button
@@ -352,9 +367,7 @@ function CountryCard({ context }: HilosI18nCountryPageProps) {
                   aria-disabled={!card.summary.canDelete || undefined}
                   aria-describedby="country-card-delete-reason"
                   data-id="country-card-delete"
-                  onClick={() => {
-                    if (source?.canDelete) setTarget(source)
-                  }}
+                  onClick={() => remove.open()}
                 >
                   <i className="bi bi-trash" aria-hidden="true" />
                 </button>
@@ -372,7 +385,7 @@ function CountryCard({ context }: HilosI18nCountryPageProps) {
           <span className="placeholder col-4 d-block rounded" />
         </div>
       ) : (
-        !target && (
+        !deleteOpen && (
           <p
             className="alert alert-secondary"
             role="status"
@@ -382,17 +395,7 @@ function CountryCard({ context }: HilosI18nCountryPageProps) {
           </p>
         )
       )}
-      <HilosI18nCountryDelete
-        open={target !== null}
-        target={target}
-        source={source}
-        deleteCountry={deleteCountry}
-        onClose={() => setTarget(null)}
-        onDeleted={() => {
-          const path = router.resolvePath(HilosPages.I18N_COUNTRIES, {})
-          if (path) router.navigate(path)
-        }}
-      />
+      <HilosI18nCountryDelete remove={remove} deleteCountry={deleteCountry} />
     </HilosAdminPage>
   )
 }

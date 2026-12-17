@@ -1,21 +1,20 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import {
   HILOS_I18N_LOCALE_DELETE_COPY,
   type HilosI18nLocaleDeleteTarget,
 } from '@hilos/core/admin/i18n'
-import { type ActionHandle } from '@hilos/core/base'
+import { type ActionHandle, type HilosRowDelete } from '@hilos/core/base'
 import { HilosActionError } from '../../../HilosActionError.js'
 import { HilosEditNotice } from '../../../HilosEditNotice.js'
 import { HilosModal } from '../../../HilosModal.js'
 import { LoadingButton } from '../../../LoadingButton.js'
 import { useLookOnly } from '../../../hilosLookOnly.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
+/** What the locales page hands its confirmation: the window and the locale sender. */
 interface LocaleDeleteProps {
-  open: boolean
-  onClose: () => void
-  target: HilosI18nLocaleDeleteTarget | null
-  source: HilosI18nLocaleDeleteTarget | null
+  remove: HilosRowDelete<HilosI18nLocaleDeleteTarget>
   deleteLocale: (
     languageId: number,
     countryId: number | null,
@@ -23,68 +22,57 @@ interface LocaleDeleteProps {
   ) => ActionHandle
 }
 
-/** The confirmation and its action outlive the locale's own deletion echo. */
+/** The target and tracked action outlive the locale's own deletion echo in the core window. */
 export function HilosI18nLocaleDelete(props: LocaleDeleteProps) {
-  return props.open && props.target ? (
-    <LocaleDelete {...props} target={props.target} />
+  const target = useSignal(props.remove.target)
+  const [opening, setOpening] = useState({ target, key: 0 })
+  if (opening.target !== target) {
+    setOpening({ target, key: opening.key + 1 })
+  }
+  // A replacement confirmation must not inherit an old runner or its late refusal.
+  return target ? (
+    <LocaleDelete key={opening.key} {...props} target={target} />
   ) : null
 }
 
+/**
+ * Draw the labels frozen on open while the core window follows the locale.
+ *
+ * @param props The window, the sender and the snapshot.
+ */
 function LocaleDelete({
-  target: selected,
-  source,
-  onClose,
+  remove,
   deleteLocale,
+  target,
 }: LocaleDeleteProps & { target: HilosI18nLocaleDeleteTarget }) {
-  const [target] = useState(() => ({ ...selected }))
-  const copy = HILOS_I18N_LOCALE_DELETE_COPY,
-    action = useTrackedAction(),
-    { locked } = useLookOnly()
-  const sending = useRef(false),
-    mounted = useRef(false)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  const elsewhere =
-    !action.busy &&
-    (source === null ||
-      source.languageId !== target.languageId ||
-      source.countryId !== target.countryId ||
-      source.localeId !== target.localeId)
-  function close(): void {
-    if (!sending.current) onClose()
-  }
+  const copy = HILOS_I18N_LOCALE_DELETE_COPY
+  const open = useSignal(remove.openState)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
+  const action = useTrackedAction()
+  const { locked } = useLookOnly()
   async function confirm(): Promise<void> {
-    if (sending.current || locked || elsewhere) return
-    sending.current = true
-    try {
-      if (
-        (await action.run(
-          deleteLocale(target.languageId, target.countryId, target.localeId),
-        )) &&
-        mounted.current
-      )
-        onClose()
-    } finally {
-      sending.current = false
-    }
+    if (locked || !remove.canSubmit.get()) return
+    await remove.submit(
+      (opened) =>
+        deleteLocale(opened.languageId, opened.countryId, opened.localeId),
+      (handle) => action.run(handle),
+    )
   }
   return (
     <HilosModal
-      open
+      open={open}
       title={copy.title(target.nativeName, target.countryLabel)}
-      onClose={close}
-      busy={action.busy}
+      onClose={remove.close}
+      busy={saving}
       initialFocus="dialog"
       actions={({ requestClose }) => (
         <>
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={action.busy}
+            disabled={saving}
             data-id="i18n-locale-delete-cancel"
             onClick={requestClose}
           >
@@ -92,8 +80,8 @@ function LocaleDelete({
           </button>
           <LoadingButton
             className="btn-danger"
-            loading={action.busy}
-            disabled={elsewhere}
+            loading={saving}
+            disabled={!submitAvailable}
             data-id="i18n-locale-delete-confirm"
             onClick={() => void confirm()}
           >
@@ -109,8 +97,8 @@ function LocaleDelete({
         <p>{copy.body(target.languageCode, target.countryCode)}</p>
         <div className="alert alert-warning small py-2 mb-0">{copy.note}</div>
         <HilosEditNotice
-          kind={elsewhere ? 'deleted' : null}
-          text={copy.elsewhere}
+          kind={notice?.kind ?? null}
+          text={notice?.text ?? ''}
           dataId="i18n-locale-delete-notice"
         />
       </div>

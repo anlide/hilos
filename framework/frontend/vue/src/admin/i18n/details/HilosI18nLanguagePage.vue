@@ -9,7 +9,9 @@ import {
   HILOS_I18N_LANGUAGE_WINDOW_COPY,
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_DELETE_COPY,
+  createHilosI18nLanguageDeleteWindow,
   hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromCard,
   type HilosI18nLanguageContext,
 } from '@hilos/core/admin/i18n'
 import {
@@ -18,7 +20,7 @@ import {
   HilosPages,
   hilosTabLinks,
 } from '@hilos/core/base'
-import { computed, inject, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, watch } from 'vue'
 
 import HilosAdminPage from '../../../HilosAdminPage.vue'
 import HilosLink from '../../../HilosLink.vue'
@@ -68,28 +70,27 @@ const languageWindow = createHilosI18nLanguageCardWindow(
 )
 const copy = HILOS_I18N_LANGUAGE_WINDOW_COPY
 const deleteCopy = HILOS_I18N_LANGUAGE_DELETE_COPY
-const deleteOpen = ref(false)
 const deleteVerdict = computed(() =>
   hilosI18nLanguageDelete(card.value?.summary ?? null),
 )
-const deleteSource = computed(() =>
-  card.value === null
-    ? null
-    : {
-        languageId: card.value.languageId,
-        code: card.value.code,
-        nativeName: card.value.nativeName,
-        canDelete: card.value.summary.canDelete,
-        deleteReason: card.value.summary.deleteReason,
-      },
+const remove = createHilosI18nLanguageDeleteWindow(
+  props.context,
+  hilosI18nLanguageDeleteSourceFromCard(cardSignal),
+  () => router.navigate(router.resolvePath(HilosPages.I18N_LANGUAGES, {})!),
 )
+const deleteOpen = useSignal(remove.openState)
+onMounted(remove.start)
+onUnmounted(remove.dispose)
 
 const loading = useSignal(router.pageLoading)
 watch(
   useSignal(routeId),
   () => {
     languageWindow.close()
-    deleteOpen.value = false
+    // Another address closes the window even while its deletion is in
+    // flight, which close() leaves alone: the late reply is the old one's.
+    remove.dispose()
+    remove.start()
   },
   { flush: 'sync' },
 )
@@ -122,10 +123,6 @@ const countrylessState = computed(() => {
       return 'Not created'
   }
 })
-
-const deleted = (): void => {
-  router.navigate(router.resolvePath(HilosPages.I18N_LANGUAGES, {})!)
-}
 </script>
 
 <template>
@@ -387,15 +384,17 @@ const deleted = (): void => {
                 type="button"
                 class="btn btn-sm btn-outline-danger"
                 :disabled="deleteVerdict.disabled"
+                :title="deleteCopy.open"
+                :aria-label="deleteCopy.open"
                 :aria-describedby="
                   deleteVerdict.reason
                     ? 'language-card-delete-reason'
                     : undefined
                 "
                 data-id="language-card-delete"
-                @click="deleteOpen = true"
+                @click="remove.open()"
               >
-                {{ deleteCopy.open }}
+                <i class="bi bi-trash" aria-hidden="true"></i>
               </button>
               <p
                 v-if="deleteVerdict.reason"
@@ -429,12 +428,9 @@ const deleted = (): void => {
     </p>
     <HilosI18nLanguageWindow :window="languageWindow" />
     <HilosI18nLanguageDelete
-      :key="currentId"
-      v-model="deleteOpen"
+      :remove="remove"
       :context="context"
-      :source="deleteSource"
       :action-name="HILOS_I18N_LANGUAGE_DELETE_ACTION"
-      @deleted="deleted"
     />
   </HilosAdminPage>
 </template>

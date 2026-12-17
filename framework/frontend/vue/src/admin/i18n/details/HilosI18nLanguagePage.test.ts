@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import {
   createSignal,
   bindAdminAccess,
@@ -226,9 +226,7 @@ describe('HilosI18nLanguagePage', () => {
     )
     expect(navigate).not.toHaveBeenCalled()
     settle({ message: 'Language deleted.' })
-    await nextTick()
-    await nextTick()
-    await nextTick()
+    await flushPromises()
     expect(navigate).toHaveBeenCalledExactlyOnceWith('/hilos/i18n/languages')
     expect(
       document.querySelector('[data-id="i18n-language-delete-confirm"]'),
@@ -351,8 +349,11 @@ describe('HilosI18nLanguagePage', () => {
     expect(h.view.find('[data-id="language-head-own"]').text()).toBe(
       'Custom language',
     )
+    const trash = h.view.get('[data-id="language-card-delete"]')
+    expect(trash.attributes('aria-label')).toBe('Delete language')
+    expect(trash.find('i.bi.bi-trash[aria-hidden="true"]').exists()).toBe(true)
     expect(h.view.find('[data-id="language-card-delete-verdict"]').text()).toBe(
-      'Delete language',
+      '',
     )
     expect(h.view.find('[data-id="language-card-switch-off"]').exists()).toBe(
       false,

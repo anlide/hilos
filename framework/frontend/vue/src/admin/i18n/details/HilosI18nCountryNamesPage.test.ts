@@ -20,6 +20,7 @@ import {
 } from '@hilos/core/base'
 import {
   COUNTRY_CARD_DATA,
+  HILOS_I18N_COUNTRY_NAME_DELETE_COPY,
   HILOS_I18N_COUNTRY_NAMES_FILTER,
   HILOS_I18N_COUNTRY_NAMES_TABLE,
   type HilosI18nCountryCard,
@@ -722,31 +723,25 @@ describe('country name deletion from the page', () => {
     ).toBe('Remove locale correction qk-US')
   })
 
-  it('awaits focus, freezes fresh values, follows source updates and releases on close', async () => {
+  it('opens on the fresh focused row at once, holds it against a live edit, and releases on close', async () => {
     const s = deletionPage()
     await settlePage()
     const focus = vi.spyOn(s.controller, 'focusRow')
     const button = s.wrapper.get('tr [data-id="i18n-names-delete-qk"]')
     ;(button.element as HTMLButtonElement).click()
     expect(focus).toHaveBeenCalledWith('51')
-    expect(s.modal().props('modelValue')).toBe(false)
-    // The fresh focus can change between the click and the awaited continuation.
-    s.controller.ingestDelta({
-      kind: 'row_updated',
-      rowKey: '51',
-      row: { rowKey: '51', slots: { language: { ...s.slot, name: 'Fresh' } } },
-    })
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     await settlePage()
     expect(
       document.querySelectorAll('[data-id="i18n-country-name-delete-window"]'),
     ).toHaveLength(1)
-    expect(s.modal().props('target')).toMatchObject({
+    expect(s.modal().props('remove').target.get()).toMatchObject({
       inLanguageId: 51,
       nameId: 301,
       countryId: 102,
       countryCode: 'us',
       inLanguageCode: 'qk',
-      expectedName: 'Fresh',
+      expectedName: 'Original',
       kind: 'base',
     })
     s.controller.ingestDelta({
@@ -755,8 +750,19 @@ describe('country name deletion from the page', () => {
       row: { rowKey: '51', slots: { language: { ...s.slot, name: 'Newer' } } },
     })
     await settlePage()
-    expect(s.modal().props('target')?.expectedName).toBe('Fresh')
-    expect(s.modal().props('source')?.name).toBe('Newer')
+    expect(s.modal().props('remove').target.get()?.expectedName).toBe(
+      'Original',
+    )
+    expect(s.modal().props('remove').live.get()?.name).toBe('Newer')
+    expect(
+      document.querySelector('[data-id="i18n-country-name-delete-notice"]')
+        ?.textContent,
+    ).toContain(HILOS_I18N_COUNTRY_NAME_DELETE_COPY.changed)
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '[data-id="i18n-country-name-delete-confirm"]',
+      )?.disabled,
+    ).toBe(true)
     document
       .querySelector<HTMLButtonElement>(
         '[data-id="i18n-country-name-delete-cancel"]',
@@ -771,7 +777,12 @@ describe('country name deletion from the page', () => {
     )
     await button.trigger('click')
     await settlePage()
-    expect(s.modal().props('target')?.expectedName).toBe('Newer')
+    expect(s.modal().props('remove').target.get()?.expectedName).toBe('Newer')
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '[data-id="i18n-country-name-delete-confirm"]',
+      )?.disabled,
+    ).toBe(false)
     s.wrapper.unmount()
     mounted.splice(mounted.indexOf(s.wrapper), 1)
     expect(s.controller.focusedRow.get()).toBeUndefined()
@@ -785,7 +796,7 @@ describe('country name deletion from the page', () => {
       .get('tr [data-id="i18n-names-delete-qk-US"]')
       .trigger('click')
     await settlePage()
-    expect(s.modal().props('target')).toMatchObject({
+    expect(s.modal().props('remove').target.get()).toMatchObject({
       kind: 'override',
       localeId: 502,
       nameId: 402,
@@ -805,7 +816,7 @@ describe('country name deletion from the page', () => {
       ).click()
       if (!pending) {
         await settlePage()
-        expect(s.modal().props('modelValue')).toBe(true)
+        expect(s.modal().props('remove').openState.get()).toBe(true)
       }
       s.route.set({
         page: HilosPages.I18N_COUNTRY_NAMES,
@@ -813,7 +824,7 @@ describe('country name deletion from the page', () => {
         admin: true,
       })
       await settlePage()
-      expect(s.modal().props('modelValue')).toBe(false)
+      expect(s.modal().props('remove').openState.get()).toBe(false)
       expect(s.controller.focusedRow.get()).toBeUndefined()
     },
   )
@@ -826,7 +837,7 @@ describe('country name deletion from the page', () => {
     s.scope.data.set(COUNTRY_CARD_DATA, [])
     await settlePage()
     expect(s.wrapper.findComponent(HilosI18nNamesTable).exists()).toBe(false)
-    expect(s.modal().props('modelValue')).toBe(true)
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     expect(
       document.querySelector('[data-id="i18n-country-name-delete-notice"]')
         ?.textContent,
@@ -846,7 +857,7 @@ describe('country name deletion from the page', () => {
       expect((button.element as HTMLButtonElement).disabled).toBe(true)
       expect(button.attributes('aria-describedby')).toBeTruthy()
     }
-    expect(s.modal().props('modelValue')).toBe(false)
+    expect(s.modal().props('remove').openState.get()).toBe(false)
   })
 })
 
@@ -926,19 +937,19 @@ describe('country name add/edit from the page', () => {
     const deletion = s.modal().vm.$
     await s.wrapper.get('tr [data-id="i18n-names-delete-qk"]').trigger('click')
     await settlePage()
-    expect(s.modal().props('modelValue')).toBe(true)
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     await s.wrapper
       .get('tr [data-id="i18n-country-name-edit-es"]')
       .trigger('click')
     await settlePage()
-    expect(s.modal().props('modelValue')).toBe(false)
+    expect(s.modal().props('remove').openState.get()).toBe(false)
     expect(window.opened.get()).toBe(true)
     expect(s.controller.focusedRow.get()?.code).toBe('es')
     expect(s.modal().vm.$).toBe(deletion)
     await s.wrapper.get('tr [data-id="i18n-names-delete-qk"]').trigger('click')
     await settlePage()
     expect(window.opened.get()).toBe(false)
-    expect(s.modal().props('modelValue')).toBe(true)
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     expect(s.controller.focusedRow.get()?.code).toBe('qk')
     expect(s.wrapper.getComponent(HilosI18nCountryNameWindow).vm.$).toBe(
       component.vm.$,
@@ -957,7 +968,7 @@ describe('country name add/edit from the page', () => {
         .element as HTMLButtonElement
     ).click()
     await settlePage()
-    expect(s.modal().props('modelValue')).toBe(false)
+    expect(s.modal().props('remove').openState.get()).toBe(false)
     expect(
       s.wrapper
         .getComponent(HilosI18nCountryNameWindow)
@@ -1083,7 +1094,7 @@ describe('country name windows sharing focus during tracked writes', () => {
       ).click()
       await settlePage()
       expect(window.opened.get()).toBe(kind === 'edit')
-      expect(s.modal().props('modelValue')).toBe(kind === 'delete')
+      expect(s.modal().props('remove').openState.get()).toBe(kind === 'delete')
       expect(s.controller.focusedRow.get()?.code).toBe('qk')
       write.refuse(new ActionError('write', 'fail', 'Try again.'))
       await settlePage()
@@ -1091,7 +1102,7 @@ describe('country name windows sharing focus during tracked writes', () => {
         .get('tr [data-id="i18n-country-name-edit-es"]')
         .trigger('click')
       await settlePage()
-      expect(s.modal().props('modelValue')).toBe(false)
+      expect(s.modal().props('remove').openState.get()).toBe(false)
       expect(window.target.get()?.inLanguageCode).toBe('es')
       expect(s.controller.focusedRow.get()?.code).toBe('es')
     },

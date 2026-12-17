@@ -1,81 +1,52 @@
+<!-- The country name delete confirmation, a thin view over the core window
+(createHilosI18nCountryNameDeleteWindow) the names page creates over its table
+and the country card. -->
 <script setup lang="ts">
 import {
   HILOS_I18N_COUNTRY_NAME_DELETE_COPY,
   createHilosI18nCountryNameDelete,
   type HilosI18nCountryContext,
   type HilosI18nCountryNameDeleteTarget,
-  type HilosI18nNameRow,
+  type HilosI18nNameDeleteWindow,
 } from '@hilos/core/admin/i18n'
-import { computed, onUnmounted, shallowRef, watch } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
 
 import HilosActionError from '../../../HilosActionError.vue'
 import HilosEditNotice from '../../../HilosEditNotice.vue'
 import HilosModal from '../../../HilosModal.vue'
 import LoadingButton from '../../../LoadingButton.vue'
 import { useLookOnly } from '../../../hilosAdminViewMode.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
 const props = defineProps<{
-  modelValue: boolean
+  remove: HilosI18nNameDeleteWindow<HilosI18nCountryNameDeleteTarget>
   context: HilosI18nCountryContext
-  target: HilosI18nCountryNameDeleteTarget | null
-  source: HilosI18nNameRow | null
 }>()
-const emit = defineEmits<{ 'update:modelValue': [open: boolean] }>()
 const copy = HILOS_I18N_COUNTRY_NAME_DELETE_COPY
-const action = useTrackedAction()
+const opened = useSignal(props.remove.target)
+const live = useSignal(props.remove.live)
+const saving = useSignal(props.remove.saving)
+const submitAvailable = useSignal(props.remove.submitAvailable)
+const notice = useSignal(props.remove.notice)
+const openState = useSignal(props.remove.openState)
 const { locked } = useLookOnly()
-// The sibling edit window may take focus only after this write has settled.
-defineExpose({ busy: action.busy })
-let disposed = false
-onUnmounted(() => {
-  disposed = true
-})
-const opened = shallowRef<HilosI18nCountryNameDeleteTarget | null>(null)
 const modalOpen = computed({
-  get: () => props.modelValue,
+  get: () => openState.value,
   set: (next: boolean) => {
-    if (!action.busy.value) emit('update:modelValue', next)
+    if (!next) props.remove.close()
   },
 })
-const missing = computed(() => {
-  const target = opened.value
-  const row = props.source
-  if (!target || row?.inLanguageId !== target.inLanguageId || row.name === null)
-    return true
-  return (
-    (target.kind === 'base' && row.nameId !== target.nameId) ||
-    (target.kind === 'override' &&
-      row.corrections.find((item) => item.localeId === target.localeId)
-        ?.nameId !== target.nameId)
-  )
-})
-watch(
-  () => props.modelValue,
-  (open) => {
-    if (open && props.target) {
-      opened.value = { ...props.target }
-      action.clearError()
-    }
-  },
-  { immediate: true },
-)
+
+const action = shallowRef(useTrackedAction())
+// A replacement confirmation must not inherit an old runner or its late refusal.
+watch(opened, () => (action.value = useTrackedAction()), { flush: 'sync' })
 
 async function confirm(): Promise<void> {
-  if (
-    !props.modelValue ||
-    !opened.value ||
-    action.busy.value ||
-    locked.value ||
-    missing.value
-  )
-    return
-  const target = opened.value
+  if (locked.value || !props.remove.canSubmit.get()) return
   const { deleteName } = createHilosI18nCountryNameDelete(props.context)
-  if (await action.run(deleteName(target))) {
-    // A route change may have closed this confirmation while its reply was in flight.
-    if (!disposed && opened.value === target) emit('update:modelValue', false)
-  }
+  const attempt = action.value
+  await props.remove.submit(deleteName, (handle) => attempt.run(handle))
 }
 </script>
 
@@ -83,7 +54,7 @@ async function confirm(): Promise<void> {
   <HilosModal
     v-model="modalOpen"
     :title="opened ? copy.title(opened) : ''"
-    :busy="action.busy.value"
+    :busy="saving"
     initial-focus="dialog"
   >
     <div v-if="opened" data-id="i18n-country-name-delete-window">
@@ -115,14 +86,14 @@ async function confirm(): Promise<void> {
         </div>
         <div v-if="opened.kind === 'override'">
           <span class="text-body-secondary me-1">{{ copy.inherited }}</span>
-          <span v-if="source?.name === ''" class="fw-semibold"
+          <span v-if="live?.name === ''" class="fw-semibold"
             >{{ copy.empty
             }}<span class="visually-hidden"
               >. {{ copy.emptyDescription }}</span
             ></span
           >
           <span v-else class="fw-semibold">{{
-            source?.name ?? copy.missing
+            live?.name ?? copy.missing
           }}</span>
         </div>
       </div>
@@ -137,8 +108,8 @@ async function confirm(): Promise<void> {
         <template v-else>{{ copy.overrideNote }}</template>
       </div>
       <HilosEditNotice
-        :kind="missing && !action.busy.value ? 'deleted' : null"
-        :text="copy.missing"
+        :kind="notice?.kind ?? null"
+        :text="notice?.text ?? ''"
         data-id="i18n-country-name-delete-notice"
       />
     </div>
@@ -146,7 +117,7 @@ async function confirm(): Promise<void> {
       <button
         type="button"
         class="btn btn-secondary"
-        :disabled="action.busy.value"
+        :disabled="saving"
         data-id="i18n-country-name-delete-cancel"
         @click="requestClose"
       >
@@ -154,8 +125,8 @@ async function confirm(): Promise<void> {
       </button>
       <LoadingButton
         class="btn-danger"
-        :loading="action.busy.value"
-        :disabled="missing"
+        :loading="saving"
+        :disabled="!submitAvailable"
         data-id="i18n-country-name-delete-confirm"
         @click="confirm"
       >

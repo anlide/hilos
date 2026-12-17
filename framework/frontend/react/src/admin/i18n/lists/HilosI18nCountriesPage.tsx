@@ -5,10 +5,10 @@ import {
   createHilosI18nCountryAdd,
   createHilosI18nCountryRowWindow,
   createHilosI18nCountriesTable,
+  createHilosI18nCountryDeleteWindow,
   createHilosI18nCountryRowDelete,
-  hilosI18nCountryDeleteFromRow,
+  hilosI18nCountryDeleteSourceFromTable,
   HILOS_I18N_COUNTRY_WINDOW_COPY,
-  type HilosI18nCountryDeleteTarget,
   HILOS_I18N_COUNTRY_MARKS,
   HILOS_I18N_COUNTRIES_LEGEND,
   HilosI18nCountryRowKey,
@@ -76,39 +76,29 @@ function CountriesList({ context }: HilosI18nCountriesPageProps) {
     () => createHilosI18nCountryRowWindow(countries.controller, context),
     [countries, context],
   )
-  const [target, setTarget] = useState<HilosI18nCountryDeleteTarget | null>(
-    null,
-  )
   const { deleteCountry } = useMemo(
     () => createHilosI18nCountryRowDelete(context),
     [context],
   )
   const copy = HILOS_I18N_COUNTRY_WINDOW_COPY
-  const focused = useSignal(countries.controller.focusedRow)
-  const deleteSource =
-    focused?.countryId === target?.countryId
-      ? hilosI18nCountryDeleteFromRow(focused)
-      : null
+  const remove = useMemo(
+    () =>
+      createHilosI18nCountryDeleteWindow(
+        context,
+        hilosI18nCountryDeleteSourceFromTable(countries.controller),
+      ),
+    [context, countries],
+  )
   useEffect(() => {
     countries.start()
+    remove.start()
     return () => {
+      remove.dispose()
       countries.controller.releaseFocus()
       countries.dispose()
       add.dispose()
     }
-  }, [countries, add])
-  function closeDelete(): void {
-    setTarget(null)
-    countries.controller.releaseFocus()
-  }
-  function openDelete(code: string): void {
-    const fresh = countries.controller.focusRow(code)
-    if (!fresh || fresh.rowKey !== code || !fresh.canDelete) {
-      countries.controller.releaseFocus()
-      return
-    }
-    setTarget(hilosI18nCountryDeleteFromRow(fresh))
-  }
+  }, [countries, add, remove])
   return (
     <>
       {builtInCatalog && (
@@ -229,7 +219,7 @@ function CountriesList({ context }: HilosI18nCountriesPageProps) {
               </button>
               <HilosI18nCountryRowActions
                 row={row}
-                onDelete={() => openDelete(row.rowKey)}
+                onDelete={() => remove.open(row.rowKey)}
               />
             </span>
           ),
@@ -242,13 +232,7 @@ function CountriesList({ context }: HilosI18nCountriesPageProps) {
       />
       <HilosI18nCountryAdd add={add} />
       <HilosI18nCountryWindow window={countryWindow} />
-      <HilosI18nCountryDelete
-        open={target !== null}
-        target={target}
-        onClose={closeDelete}
-        source={deleteSource}
-        deleteCountry={deleteCountry}
-      />
+      <HilosI18nCountryDelete remove={remove} deleteCountry={deleteCountry} />
     </>
   )
 }

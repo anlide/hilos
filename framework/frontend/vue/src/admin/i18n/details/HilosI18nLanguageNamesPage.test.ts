@@ -11,6 +11,7 @@ import {
   type PageRouteMatch,
 } from '@hilos/core/base'
 import {
+  HILOS_I18N_LANGUAGE_NAME_DELETE_COPY,
   LANGUAGE_CARD_DATA,
   type HilosI18nLanguageCard,
   type HilosI18nLanguageContext,
@@ -407,28 +408,22 @@ describe('language name deletion from the page', () => {
     ).toBe('Remove locale correction qw-US')
   })
 
-  it('awaits focus, freezes fresh values, follows source updates and releases on close', async () => {
+  it('opens on the fresh focused row at once, holds it against a live edit, and releases on close', async () => {
     const s = deletionPage()
     await settlePage()
     const focus = vi.spyOn(s.controller, 'focusRow')
     const button = s.wrapper.get('tr [data-id="i18n-names-delete-qw"]')
     ;(button.element as HTMLButtonElement).click()
     expect(focus).toHaveBeenCalledWith('47')
-    expect(s.modal().props('modelValue')).toBe(false)
-    // The fresh focus can change between the click and the awaited continuation.
-    s.controller.ingestDelta({
-      kind: 'row_updated',
-      rowKey: '47',
-      row: { rowKey: '47', slots: { language: { ...s.slot, name: 'Fresh' } } },
-    })
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     await settlePage()
-    expect(s.modal().props('target')).toMatchObject({
+    expect(s.modal().props('remove').target.get()).toMatchObject({
       inLanguageId: 47,
       nameId: 301,
       languageId: 46,
       languageCode: 'qx',
       inLanguageCode: 'qw',
-      expectedName: 'Fresh',
+      expectedName: 'Original',
       kind: 'base',
     })
     s.controller.ingestDelta({
@@ -437,8 +432,19 @@ describe('language name deletion from the page', () => {
       row: { rowKey: '47', slots: { language: { ...s.slot, name: 'Newer' } } },
     })
     await settlePage()
-    expect(s.modal().props('target')?.expectedName).toBe('Fresh')
-    expect(s.modal().props('source')?.name).toBe('Newer')
+    expect(s.modal().props('remove').target.get()?.expectedName).toBe(
+      'Original',
+    )
+    expect(s.modal().props('remove').live.get()?.name).toBe('Newer')
+    expect(
+      document.querySelector('[data-id="i18n-language-name-delete-notice"]')
+        ?.textContent,
+    ).toContain(HILOS_I18N_LANGUAGE_NAME_DELETE_COPY.changed)
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '[data-id="i18n-language-name-delete-confirm"]',
+      )?.disabled,
+    ).toBe(true)
     document
       .querySelector<HTMLButtonElement>(
         '[data-id="i18n-language-name-delete-cancel"]',
@@ -453,7 +459,12 @@ describe('language name deletion from the page', () => {
     )
     await button.trigger('click')
     await settlePage()
-    expect(s.modal().props('target')?.expectedName).toBe('Newer')
+    expect(s.modal().props('remove').target.get()?.expectedName).toBe('Newer')
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '[data-id="i18n-language-name-delete-confirm"]',
+      )?.disabled,
+    ).toBe(false)
     s.wrapper.unmount()
     mounted.splice(mounted.indexOf(s.wrapper), 1)
     expect(s.controller.focusedRow.get()).toBeUndefined()
@@ -467,7 +478,7 @@ describe('language name deletion from the page', () => {
       .get('tr [data-id="i18n-names-delete-qw-US"]')
       .trigger('click')
     await settlePage()
-    expect(s.modal().props('target')).toMatchObject({
+    expect(s.modal().props('remove').target.get()).toMatchObject({
       kind: 'override',
       localeId: 502,
       nameId: 402,
@@ -487,7 +498,7 @@ describe('language name deletion from the page', () => {
       ).click()
       if (!pending) {
         await settlePage()
-        expect(s.modal().props('modelValue')).toBe(true)
+        expect(s.modal().props('remove').openState.get()).toBe(true)
       }
       s.route.set({
         page: HilosPages.I18N_LANGUAGE_NAMES,
@@ -495,7 +506,7 @@ describe('language name deletion from the page', () => {
         admin: true,
       })
       await settlePage()
-      expect(s.modal().props('modelValue')).toBe(false)
+      expect(s.modal().props('remove').openState.get()).toBe(false)
       expect(s.controller.focusedRow.get()).toBeUndefined()
     },
   )
@@ -508,7 +519,7 @@ describe('language name deletion from the page', () => {
     s.scope.data.set(LANGUAGE_CARD_DATA, [])
     await settlePage()
     expect(s.wrapper.findComponent(HilosI18nNamesTable).exists()).toBe(false)
-    expect(s.modal().props('modelValue')).toBe(true)
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     expect(
       document.querySelector('[data-id="i18n-language-name-delete-notice"]')
         ?.textContent,
@@ -528,7 +539,7 @@ describe('language name deletion from the page', () => {
       expect((button.element as HTMLButtonElement).disabled).toBe(true)
       expect(button.attributes('aria-describedby')).toBeTruthy()
     }
-    expect(s.modal().props('modelValue')).toBe(false)
+    expect(s.modal().props('remove').openState.get()).toBe(false)
   })
 })
 
@@ -666,19 +677,19 @@ describe('language name add/edit from the page', () => {
     const deletion = s.modal().vm.$
     await s.wrapper.get('tr [data-id="i18n-names-delete-qw"]').trigger('click')
     await settlePage()
-    expect(s.modal().props('modelValue')).toBe(true)
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     await s.wrapper
       .get('tr [data-id="i18n-language-name-edit-es"]')
       .trigger('click')
     await settlePage()
-    expect(s.modal().props('modelValue')).toBe(false)
+    expect(s.modal().props('remove').openState.get()).toBe(false)
     expect(window.opened.get()).toBe(true)
     expect(s.controller.focusedRow.get()?.code).toBe('es')
     expect(s.modal().vm.$).toBe(deletion)
     await s.wrapper.get('tr [data-id="i18n-names-delete-qw"]').trigger('click')
     await settlePage()
     expect(window.opened.get()).toBe(false)
-    expect(s.modal().props('modelValue')).toBe(true)
+    expect(s.modal().props('remove').openState.get()).toBe(true)
     expect(s.controller.focusedRow.get()?.code).toBe('qw')
     expect(s.wrapper.getComponent(HilosI18nLanguageNameWindow).vm.$).toBe(
       component.vm.$,
@@ -697,7 +708,7 @@ describe('language name add/edit from the page', () => {
         .element as HTMLButtonElement
     ).click()
     await settlePage()
-    expect(s.modal().props('modelValue')).toBe(false)
+    expect(s.modal().props('remove').openState.get()).toBe(false)
     expect(
       s.wrapper
         .getComponent(HilosI18nLanguageNameWindow)

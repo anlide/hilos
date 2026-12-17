@@ -595,10 +595,41 @@ describe('HilosI18nLanguagePage', () => {
     })
     h.act(() => h.card([]))
     expect(h.el('modal')).not.toBeNull()
+    expect(h.el('i18n-language-delete-notice')).toBeNull()
+    expect(
+      h.el<HTMLButtonElement>('i18n-language-delete-confirm')?.disabled,
+    ).toBe(false)
     expect(h.el('language-card-unavailable')).toBeNull()
     expect(h.navigate).not.toHaveBeenCalled()
     await h.settle(() => h.succeed())
     expect(h.navigate).toHaveBeenCalledWith('/hilos/i18n/languages')
+  })
+
+  it('blocks the card confirm with a conflict on an in-place rename, and a returned name does not revive it', () => {
+    const h = setup()
+    h.act(() => h.card())
+    h.click('language-card-delete')
+    h.act(() => h.card({ ...languageCard, nativeName: 'Renamed elsewhere' }))
+    expect(h.el('i18n-language-delete-notice')?.textContent).toContain(
+      'This language changed. Close this window and confirm again.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-language-delete-confirm')?.disabled,
+    ).toBe(true)
+    h.click('i18n-language-delete-confirm')
+    expect(h.calls).toHaveLength(0)
+    h.act(() => h.card())
+    expect(h.el('i18n-language-delete-notice')?.textContent).toContain(
+      'This language changed.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-language-delete-confirm')?.disabled,
+    ).toBe(true)
+    h.act(() => h.card([]))
+    expect(h.el('i18n-language-delete-notice')?.textContent).toContain(
+      'Deleted elsewhere.',
+    )
+    expect(h.navigate).not.toHaveBeenCalled()
   })
 
   it('lets a viewer read every window, keeps an externally deleted one open and sends nothing', () => {

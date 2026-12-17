@@ -710,10 +710,42 @@ describe('HilosI18nCountryPage', () => {
     expect(h.el('country-card-unavailable')).not.toBeNull()
     expect(h.el('i18n-country-delete-window')).not.toBeNull()
     expect(document.body.textContent).not.toContain('Deleted elsewhere.')
+    expect(
+      h.el<HTMLButtonElement>('i18n-country-delete-confirm')?.disabled,
+    ).toBe(false)
     expect(h.navigate).not.toHaveBeenCalled()
     await h.settle(() => h.succeed(0, 'Country deleted.'))
     expect(h.el('i18n-country-delete-window')).toBeNull()
     expect(h.navigate).toHaveBeenCalledExactlyOnceWith('/hilos/i18n/countries')
+  })
+
+  it('blocks the card confirm with a conflict on an in-place rename, and a returned name does not revive it', () => {
+    const h = setup()
+    h.act(() => h.route.set({ ...h.route.get(), params: { countryId: '147' } }))
+    h.act(() => h.countryCard(ownCard))
+    h.click('country-card-delete')
+    h.act(() =>
+      h.countryCard({
+        ...ownCard,
+        summary: { ...ownCard.summary, name: 'Renamed elsewhere' },
+      }),
+    )
+    expect(h.el('i18n-country-delete-notice')?.textContent).toContain(
+      'This country changed. Close this window and confirm again.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-country-delete-confirm')?.disabled,
+    ).toBe(true)
+    h.click('i18n-country-delete-confirm')
+    expect(h.calls).toHaveLength(0)
+    h.act(() => h.countryCard(ownCard))
+    expect(h.el('i18n-country-delete-notice')?.textContent).toContain(
+      'This country changed.',
+    )
+    expect(
+      h.el<HTMLButtonElement>('i18n-country-delete-confirm')?.disabled,
+    ).toBe(true)
+    expect(h.navigate).not.toHaveBeenCalled()
   })
 
   it('keeps a refused card deletion open without navigating, even after a late hint', async () => {

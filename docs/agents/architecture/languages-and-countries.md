@@ -369,8 +369,9 @@ The ADMIN country names page offers `hilos_i18n_country_name_delete` and
 `hilos_i18n_country_name_override_delete`, with `countryId`, `inLanguageId`,
 `nameId`, the literal `expectedName`, and `localeId` for the override. Its confirmation
 freezes the fresh focused value, while the live source blocks confirmation if
-the country, base name or correction disappears. A changed name is refused by
-the library; an equal-text replacement with another ID is refused too. The base confirmation warns
+the country, base name or correction disappears, another name takes its place or
+its text changes. A changed name is refused by the library; an equal-text
+replacement with another ID is refused too. The base confirmation warns
 that all current corrections go, including those added after it opened.
 
 `CountryNameActions::deleteAndRestoreCatalog()` deletes the base and its
@@ -595,9 +596,10 @@ will give those refusals their user-facing text.
   never replaces the server's write-time check.
 - A late blocked hint leaves an open confirmation available for the server's
   refusal. An idle dialog whose source disappears stays open with
-  `Deleted elsewhere.` and Cancel. During its own request, the dialog keeps
-  its chosen target and tracked handle through the deletion echo, closes only
-  on success, and only then navigates from the card to the list. Any failure
+  `Deleted elsewhere.` and Cancel; a language or country renamed under it turns
+  Delete off the same way and asks to confirm again. During its own request, the
+  dialog keeps its chosen target and tracked handle through the deletion echo,
+  closes only on success, and only then navigates from the card to the list. Any failure
   remains in the dialog. A viewer can open it, but cannot confirm deletion.
 
 For names, see *The Lock On An Edited Name*; for a chosen language,
@@ -758,12 +760,14 @@ carries the frozen mark (HIL-1485). A row of the languages table carries the
 same edit or view control (HIL-1485), with a trash button beside it. The card
 summary and live table fields `canDelete` / `deleteReason` are hints: the
 server judges again after the window opens.
-Both Vue entries open the same delete modal, fixing the primary ID, code and native name
+Both Vue entries open the same delete modal, fixing the primary ID and native name
 on open; the list first takes the fresh row into focus and follows it live.
 A dependency appearing under the open window leaves confirmation available
 for a server refusal, drawn in the modal's reserved error row. Busy blocks
-closing and another submit. A vanished idle source says `Deleted elsewhere.`;
-an own deletion keeps its action alive until acknowledgement. Success closes
+closing and another submit. A vanished idle source says `Deleted elsewhere.`,
+a renamed one that the language changed, and either turns Delete off until the
+window is opened again; an own deletion keeps its action alive until
+acknowledgement. Success closes
 the modal; the card then navigates to the languages list, and the list keeps
 its address and the table's normal removal/Apply model. An admin-view reader
 may open a free language's modal, with confirmation disabled.
@@ -775,8 +779,10 @@ including a switched-on or country-default locale. Its separate confirmation
 focuses the fresh row, freezes the parent IDs, locale ID, codes and labels, and releases focus on close
 or unmount. A late switch or default selection leaves Delete available for the
 server's refusal. An idle missing locale, country or language says
-`Deleted elsewhere.`; the window stays open with Delete disabled. During its own request it retains
-the target and tracked action through the deletion echo, closing only on success.
+`Deleted elsewhere.`, and a changed language name or country label says that the
+locale changed; the window stays open with Delete disabled. During its own
+request it retains the target and tracked action through the deletion echo,
+closing only on success.
 Failures stay in the reserved error row; pending blocks closing and repeat sends.
 A viewer can read the window with Delete disabled. The table keeps the same pair
 in place, immediately shows `No locale` and the plus instead of its tick and

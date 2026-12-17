@@ -1,9 +1,15 @@
 import { act, fireEvent } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
-import { createSignal } from '@hilos/core/base'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import {
+  computedSignal,
+  createSignal,
+  hilosSignalRowEditSource,
+} from '@hilos/core/base'
 import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
+  HILOS_I18N_LANGUAGE_DELETE_COPY,
+  createHilosI18nLanguageDeleteWindow,
   type HilosI18nLanguageRow,
 } from '@hilos/core/admin/i18n'
 import { HilosI18nLanguageDelete } from '../src/admin/i18n/details/HilosI18nLanguageDelete.js'
@@ -20,28 +26,31 @@ function setup(
 ) {
   const h = harness()
   const source = createSignal<HilosI18nLanguageRow | null>(language),
-    open = createSignal(true),
     locked = createSignal(viewer)
   const deleted = vi.fn()
+  // The opener's window over the row as it stands; the view only draws it.
+  const remove = createHilosI18nLanguageDeleteWindow(
+    h.context,
+    hilosSignalRowEditSource(computedSignal(() => source.get() ?? undefined)),
+    deleted,
+  )
+  remove.start()
+  onTestFinished(() => remove.dispose())
+  remove.open()
   function Surface() {
-    const value = useSignal(source),
-      opened = useSignal(open),
-      viewOnly = useSignal(locked)
+    const viewOnly = useSignal(locked)
     return (
       <HilosAdminViewModeContext.Provider value={viewOnly}>
         <HilosI18nLanguageDelete
-          open={opened}
-          onClose={() => open.set(false)}
-          onDeleted={deleted}
+          remove={remove}
           context={h.context}
-          source={value}
           actionName={actionName}
         />
       </HilosAdminViewModeContext.Provider>
     )
   }
   const view = h.mount(<Surface />)
-  return { ...h, source, open, locked, deleted, view }
+  return { ...h, source, remove, locked, deleted, view }
 }
 
 describe('React language deletion', () => {
@@ -53,7 +62,6 @@ describe('React language deletion', () => {
     async (actionName) => {
       const h = setup(actionName)
       expect(document.activeElement?.getAttribute('role')).toBe('dialog')
-      act(() => h.source.set({ ...language, nativeName: 'Changed elsewhere' }))
       expect(el('modal').textContent).toContain('Delete language · Українська')
       click('i18n-language-delete-confirm')
       click('i18n-language-delete-confirm')
@@ -69,6 +77,9 @@ describe('React language deletion', () => {
       fireEvent.keyDown(el('modal'), { key: 'Escape' })
       act(() => h.source.set(null))
       expect(el('modal')).not.toBeNull()
+      expect(
+        el<HTMLButtonElement>('i18n-language-delete-confirm').disabled,
+      ).toBe(false)
       expect(
         el('i18n-language-delete-notice')?.textContent ?? '',
       ).not.toContain('Deleted elsewhere')
@@ -105,8 +116,44 @@ describe('React language deletion', () => {
     )
     click('i18n-language-delete-confirm')
     expect(h.calls).toEqual([])
+    act(() => h.source.set(language))
+    expect(el('i18n-language-delete-notice').textContent).toContain(
+      'Deleted elsewhere.',
+    )
+    expect(el<HTMLButtonElement>('i18n-language-delete-confirm').disabled).toBe(
+      true,
+    )
     click('i18n-language-delete-cancel')
     expect(el('modal')).toBeNull()
+  })
+  it('disables the button with a conflict on an in-place rename, and a returned name does not revive it', () => {
+    const h = setup()
+    act(() => h.source.set({ ...language, nativeName: 'Changed elsewhere' }))
+    expect(el('i18n-language-delete-notice').textContent).toContain(
+      HILOS_I18N_LANGUAGE_DELETE_COPY.changed,
+    )
+    expect(el<HTMLButtonElement>('i18n-language-delete-confirm').disabled).toBe(
+      true,
+    )
+    expect(el('i18n-language-delete-confirm').textContent).toContain(
+      HILOS_I18N_LANGUAGE_DELETE_COPY.confirm,
+    )
+    click('i18n-language-delete-confirm')
+    expect(h.calls).toEqual([])
+    act(() => h.source.set(language))
+    expect(el('i18n-language-delete-notice').textContent).toContain(
+      HILOS_I18N_LANGUAGE_DELETE_COPY.changed,
+    )
+    expect(el<HTMLButtonElement>('i18n-language-delete-confirm').disabled).toBe(
+      true,
+    )
+    act(() => h.source.set(null))
+    expect(el('i18n-language-delete-notice').textContent).toContain(
+      'Deleted elsewhere.',
+    )
+    expect(el<HTMLButtonElement>('i18n-language-delete-cancel').disabled).toBe(
+      false,
+    )
   })
   it('keeps a refusal after the pending source vanished', async () => {
     const h = setup()
@@ -138,10 +185,12 @@ describe('React language deletion', () => {
     click('i18n-language-delete-cancel')
     expect(el('modal')).toBeNull()
   })
-  it('ignores late success after unmount', async () => {
+  it('ignores late success after its opener unmounts', async () => {
     const h = setup()
     click('i18n-language-delete-confirm')
+    // The opener's unmount disposes its window along with the view.
     h.view.unmount()
+    h.remove.dispose()
     await settle(() => h.succeed())
     expect(h.deleted).not.toHaveBeenCalled()
   })

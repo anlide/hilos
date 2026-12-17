@@ -34,6 +34,7 @@ import {
   HILOS_I18N_LANGUAGE_NAME_DELETE_COPY,
   HILOS_I18N_LANGUAGE_MARKS,
   createHilosI18nLanguageCard,
+  createHilosI18nLanguageNameDeleteWindow,
   createHilosI18nLanguageNameWindow,
   createHilosI18nNamesTable,
 } from '@hilos/core/admin/i18n'
@@ -45,7 +46,6 @@ import {
 import type {
   HilosI18nLanguageCard,
   HilosI18nLanguageContext,
-  HilosI18nLanguageNameDeleteTarget,
   HilosI18nNameRow,
 } from '@hilos/core/admin/i18n'
 
@@ -235,11 +235,8 @@ import { HilosI18nNamesTable } from './HilosI18nNamesTable.js'
         }
         @for (address of [windows()]; track address.window) {
           <hilos-i18n-language-name-delete
-            [open]="deleteOpen()"
+            [remove]="address.remove"
             [context]="subject.context"
-            [target]="target()"
-            [source]="source()"
-            (closed)="closeDelete()"
           />
           <hilos-i18n-language-name-window [window]="address.window" />
         }
@@ -316,33 +313,16 @@ export class HilosI18nLanguageNamesPage {
       languageId: this.languageId(),
       names,
       window,
+      remove: createHilosI18nLanguageNameDeleteWindow(
+        context,
+        names.controller,
+        card,
+      ),
     }
   })
   protected readonly card = signal<HilosI18nLanguageCard | null>(null)
-  // The row the table holds in focus for whichever window is open.
-  private readonly focusedRow = signal<HilosI18nNameRow | undefined>(undefined)
-  protected readonly deleteOpen = signal(false)
-  protected readonly target = signal<HilosI18nLanguageNameDeleteTarget | null>(
-    null,
-  )
-  /** The live row the confirmation follows, while it is still the one it opened over. */
-  protected readonly source = computed(() => {
-    const target = this.target()
-    const row = this.focusedRow()
-
-    return target !== null &&
-      this.card()?.languageId === target.languageId &&
-      this.languageId() === String(target.languageId) &&
-      row?.inLanguageId === target.inLanguageId
-      ? row
-      : null
-  })
-  // Every opening of the confirmation and every closing of it counts once, so
-  // an opening that a close overtook never shows a target.
-  private opening = 0
-
   constructor() {
-    // Bind the table to the connection and mirror the card and the focused row;
+    // Bind the table to the connection and mirror the card;
     // a new binding, or the end of this page, unbinds it and lets its row go.
     effect((onCleanup) => {
       const binding = this.binding()
@@ -361,10 +341,7 @@ export class HilosI18nLanguageNamesPage {
           return binding.card.get()?.nativeName
         }),
       )
-      const stops = [
-        mirrorHilosSignal(binding.card, this.card),
-        mirrorHilosSignal(binding.names.controller.focusedRow, this.focusedRow),
-      ]
+      const stops = [mirrorHilosSignal(binding.card, this.card)]
       binding.names.start()
       onCleanup(() => {
         unbindName()
@@ -374,14 +351,14 @@ export class HilosI18nLanguageNamesPage {
       })
     })
     // Another language, another context, or the end of this page drops the
-    // confirmation opened over the former subject — and an opening still under
-    // way — and lets its row go.
+    // confirmation opened over the former subject and lets its row go.
     effect((onCleanup) => {
-      const { names } = this.windows()
+      const { names, remove } = this.windows()
+      remove.start()
       onCleanup(() => {
-        this.opening++
-        this.deleteOpen.set(false)
-        this.target.set(null)
+        // Closes even while its deletion is in flight: the late reply is the
+        // former subject's.
+        remove.dispose()
         names.controller.releaseFocus()
       })
     })
@@ -393,74 +370,19 @@ export class HilosI18nLanguageNamesPage {
     row: HilosI18nNameRow,
     localeId: number | null = null,
   ): void {
-    const { window } = this.windows()
-    if (window.saving.get()) return
-    this.closeDelete()
+    const { window, remove } = this.windows()
+    if (window.saving.get() || remove.saving.get()) return
+    remove.close()
     window.open(row.rowKey, localeId)
   }
 
-  // Take the row into focus — applying what waits on it first — and open the
-  // confirmation only over a fresh row of the language the address still
+  // The core window takes the row into focus — applying what waits on it
+  // first — and opens only over a fresh row of the language the address still
   // names, fixing the value it removes from that row.
   protected openDelete(row: HilosI18nNameRow, localeId?: number): void {
-    const binding = this.binding()
-    const { window } = this.windows()
-    if (this.deleteOpen() || window.saving.get()) return
+    const { window, remove } = this.windows()
+    if (remove.openState.get() || window.saving.get()) return
     window.close()
-    const attempt = ++this.opening
-    const languageId = this.language.get()
-    const resolved = binding.names.controller.focusRow(row.rowKey)
-    if (attempt !== this.opening) return
-    const fresh = binding.names.controller.focusedRow.get()
-    const subject = binding.card.get()
-    if (
-      resolved === null ||
-      this.language.get() !== languageId ||
-      subject === null ||
-      String(subject.languageId) !== languageId ||
-      fresh?.inLanguageId !== row.inLanguageId ||
-      fresh.name === null
-    ) {
-      this.closeDelete()
-      return
-    }
-    const correction =
-      localeId === undefined
-        ? null
-        : fresh.corrections.find((item) => item.localeId === localeId)
-    const expectedName = localeId === undefined ? fresh.name : correction?.name
-    const nameId = localeId === undefined ? fresh.nameId : correction?.nameId
-    if (expectedName == null || nameId == null) {
-      this.closeDelete()
-      return
-    }
-    const coordinates = {
-      languageId: subject.languageId,
-      inLanguageId: fresh.inLanguageId,
-      nameId,
-      languageCode: subject.code,
-      languageNativeName: subject.nativeName,
-      inLanguageCode: fresh.code,
-      inLanguageNativeName: fresh.nativeName,
-      expectedName,
-    }
-    this.target.set(
-      localeId === undefined
-        ? { ...coordinates, kind: 'base' }
-        : {
-            ...coordinates,
-            kind: 'override',
-            localeId,
-            localeCode: correction!.localeCode,
-          },
-    )
-    this.deleteOpen.set(true)
-  }
-
-  // Closing lets the row go at once, before any window opened next takes its own.
-  protected closeDelete(): void {
-    this.opening++
-    this.deleteOpen.set(false)
-    this.binding().names.controller.releaseFocus()
+    remove.open(row.rowKey, localeId)
   }
 }

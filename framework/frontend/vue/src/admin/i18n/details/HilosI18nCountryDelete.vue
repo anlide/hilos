@@ -1,74 +1,57 @@
-<!-- Both page doors keep this dialog mounted independently of their live source. -->
+<!-- The country delete confirmation, a thin view over the core window
+(createHilosI18nCountryDeleteWindow) its opener creates over the countries table
+or the country card; the opener hands in the sender of its own page. -->
 <script setup lang="ts">
 import {
   HILOS_I18N_COUNTRY_DELETE_COPY,
   hilosI18nCountryDeleteLabel,
   type HilosI18nCountryDeleteTarget,
 } from '@hilos/core/admin/i18n'
-import { type ActionHandle } from '@hilos/core/base'
-import { computed, watch } from 'vue'
+import { type ActionHandle, type HilosRowDelete } from '@hilos/core/base'
+import { computed, shallowRef, watch } from 'vue'
 
 import HilosActionError from '../../../HilosActionError.vue'
 import HilosEditNotice from '../../../HilosEditNotice.vue'
 import HilosModal from '../../../HilosModal.vue'
 import LoadingButton from '../../../LoadingButton.vue'
 import { useLookOnly } from '../../../hilosAdminViewMode.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
 const props = defineProps<{
-  modelValue: boolean
-  /** The target chosen on open; it outlives the server's deletion echo. */
-  target: HilosI18nCountryDeleteTarget | null
-  /** The current source, separate from the chosen target and window lifetime. */
-  source: HilosI18nCountryDeleteTarget | null
+  remove: HilosRowDelete<HilosI18nCountryDeleteTarget>
   deleteCountry: (countryId: number) => ActionHandle
-}>()
-const emit = defineEmits<{
-  'update:modelValue': [open: boolean]
-  deleted: []
 }>()
 
 const copy = HILOS_I18N_COUNTRY_DELETE_COPY
-const action = useTrackedAction()
+const target = useSignal(props.remove.target)
+const saving = useSignal(props.remove.saving)
+const submitAvailable = useSignal(props.remove.submitAvailable)
+const notice = useSignal(props.remove.notice)
+const openState = useSignal(props.remove.openState)
 const { locked } = useLookOnly()
 const label = computed(() =>
-  props.target === null ? '' : hilosI18nCountryDeleteLabel(props.target),
+  target.value === null ? '' : hilosI18nCountryDeleteLabel(target.value),
 )
 const modalOpen = computed({
-  get: () => props.modelValue,
+  get: () => openState.value,
   set: (next: boolean) => {
-    if (!action.busy.value) emit('update:modelValue', next)
+    if (!next) props.remove.close()
   },
 })
-const elsewhere = computed(
-  () =>
-    props.modelValue &&
-    !action.busy.value &&
-    props.source?.countryId !== props.target?.countryId,
-)
 
-watch(
-  () => props.modelValue,
-  (open) => {
-    if (open) action.clearError()
-  },
-)
+const action = shallowRef(useTrackedAction())
+// A replacement confirmation must not inherit an old runner or its late refusal.
+watch(target, () => (action.value = useTrackedAction()), { flush: 'sync' })
 
 async function confirm(): Promise<void> {
-  if (
-    !props.modelValue ||
-    props.target === null ||
-    action.busy.value ||
-    locked.value ||
-    elsewhere.value
-  ) {
-    return
-  }
+  if (locked.value || !props.remove.canSubmit.get()) return
   // A later dependency hint leaves this door open for the server's verdict.
-  if (await action.run(props.deleteCountry(props.target.countryId))) {
-    emit('update:modelValue', false)
-    emit('deleted')
-  }
+  const attempt = action.value
+  await props.remove.submit(
+    (opened) => props.deleteCountry(opened.countryId),
+    (handle) => attempt.run(handle),
+  )
 }
 </script>
 
@@ -76,7 +59,7 @@ async function confirm(): Promise<void> {
   <HilosModal
     v-model="modalOpen"
     :title="copy.title(label)"
-    :busy="action.busy.value"
+    :busy="saving"
     initial-focus="dialog"
   >
     <div data-id="i18n-country-delete-window">
@@ -86,8 +69,8 @@ async function confirm(): Promise<void> {
       <p>{{ copy.body }}</p>
       <div class="alert alert-warning small py-2 mb-0">{{ copy.note }}</div>
       <HilosEditNotice
-        :kind="elsewhere ? 'deleted' : null"
-        :text="copy.elsewhere"
+        :kind="notice?.kind ?? null"
+        :text="notice?.text ?? ''"
         data-id="i18n-country-delete-notice"
       />
     </div>
@@ -95,7 +78,7 @@ async function confirm(): Promise<void> {
       <button
         type="button"
         class="btn btn-secondary"
-        :disabled="action.busy.value"
+        :disabled="saving"
         data-id="i18n-country-delete-cancel"
         @click="requestClose"
       >
@@ -103,8 +86,8 @@ async function confirm(): Promise<void> {
       </button>
       <LoadingButton
         class="btn-danger"
-        :loading="action.busy.value"
-        :disabled="elsewhere"
+        :loading="saving"
+        :disabled="!submitAvailable"
         data-id="i18n-country-delete-confirm"
         @click="confirm"
       >

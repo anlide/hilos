@@ -1,5 +1,15 @@
 import { type ActionHandle } from '../../connection/actionLifecycle.js'
-import { type HilosI18nCountryContext } from './hilosI18nCountry.js'
+import { type ReadonlySignal } from '../../state/signal.js'
+import { type TableViewportController } from '../../table/TableViewportController.js'
+import {
+  type HilosI18nCountryCard,
+  type HilosI18nCountryContext,
+} from './hilosI18nCountry.js'
+import {
+  createHilosI18nNameDeleteWindow,
+  type HilosI18nNameDeleteWindow,
+} from './hilosI18nDeleteWindow.js'
+import { type HilosI18nNameRow } from './hilosI18nNames.js'
 
 /** Tracked actions of the country names page. */
 export const HILOS_I18N_COUNTRY_NAME_DELETE_ACTION =
@@ -53,6 +63,7 @@ export const HILOS_I18N_COUNTRY_NAME_DELETE_COPY = {
   empty: 'Empty value',
   emptyDescription: 'A saved empty string, not an absent name.',
   missing: 'The name no longer exists.',
+  changed: 'The name changed. Close this window and confirm again.',
   cancel: 'Cancel',
   delete: 'Delete',
   remove: 'Remove',
@@ -85,4 +96,43 @@ export function createHilosI18nCountryNameDelete(
           )
     },
   }
+}
+
+/**
+ * Create the confirmation of a country name's deletion on the country's names
+ * page: the names row is taken into the table's focus by its key and read
+ * with the country card the names belong to. The name is gone when the row
+ * has no base name any more, another name stands at its place (another
+ * nameId) or the card is another country, and changed when its text — what
+ * the window confirms and sends as `expectedName` — is not the same. The view
+ * sends through `submit` with {@link createHilosI18nCountryNameDelete}.
+ *
+ * @param context The project's page scopes.
+ * @param controller The names table holding the row live.
+ * @param card The page's country card, null while there is none.
+ */
+export function createHilosI18nCountryNameDeleteWindow(
+  context: HilosI18nCountryContext,
+  controller: TableViewportController<HilosI18nNameRow>,
+  card: ReadonlySignal<HilosI18nCountryCard | null>,
+): HilosI18nNameDeleteWindow<HilosI18nCountryNameDeleteTarget> {
+  return createHilosI18nNameDeleteWindow<
+    HilosI18nCountryCard,
+    HilosI18nCountryNameDeleteTarget
+  >(context, controller, card, {
+    sameSubject: (subject, opened) => subject.countryId === opened.countryId,
+    capture: (subject, row, name) => ({
+      countryId: subject.countryId,
+      inLanguageId: row.inLanguageId,
+      countryCode: subject.code,
+      countryName: subject.summary.name || subject.code.toUpperCase(),
+      inLanguageCode: row.code,
+      inLanguageNativeName: row.nativeName,
+      ...name,
+    }),
+    words: {
+      missing: HILOS_I18N_COUNTRY_NAME_DELETE_COPY.missing,
+      changed: HILOS_I18N_COUNTRY_NAME_DELETE_COPY.changed,
+    },
+  })
 }

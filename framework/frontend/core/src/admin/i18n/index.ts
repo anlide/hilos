@@ -108,14 +108,21 @@ export {
   HILOS_I18N_LANGUAGE_ROW_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_DELETE_COPY,
   createHilosI18nLanguageDelete,
+  createHilosI18nLanguageDeleteWindow,
   hilosI18nLanguageDelete,
+  hilosI18nLanguageDeleteSourceFromCard,
+  hilosI18nLanguageDeleteSourceFromTable,
   hilosI18nLanguageRowDelete,
+  type HilosI18nLanguageDeleteRow,
+  type HilosI18nLanguageDeleteTarget,
 } from './hilosI18nLanguageDelete.js'
+export { type HilosI18nNameDeleteWindow } from './hilosI18nDeleteWindow.js'
 export {
   HILOS_I18N_LANGUAGE_NAME_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_NAME_OVERRIDE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_NAME_DELETE_COPY,
   createHilosI18nLanguageNameDelete,
+  createHilosI18nLanguageNameDeleteWindow,
   type HilosI18nLanguageNameDeleteTarget,
 } from './hilosI18nLanguageNameDelete.js'
 export {
@@ -155,11 +162,14 @@ export {
   HILOS_I18N_COUNTRY_DELETE_COPY,
   createHilosI18nCountryDelete,
   createHilosI18nCountryRowDelete,
+  createHilosI18nCountryDeleteWindow,
   hilosI18nCountryDeleteLabel,
   hilosI18nCountryDeleteReason,
   hilosI18nCountryRowDeleteReason,
   hilosI18nCountryDeleteFromRow,
   hilosI18nCountryDeleteFromCard,
+  hilosI18nCountryDeleteSourceFromCard,
+  hilosI18nCountryDeleteSourceFromTable,
   type HilosI18nCountryDeleteTarget,
 } from './hilosI18nCountryDelete.js'
 export {
@@ -167,6 +177,7 @@ export {
   HILOS_I18N_COUNTRY_NAME_OVERRIDE_DELETE_ACTION,
   HILOS_I18N_COUNTRY_NAME_DELETE_COPY,
   createHilosI18nCountryNameDelete,
+  createHilosI18nCountryNameDeleteWindow,
   type HilosI18nCountryNameDeleteTarget,
 } from './hilosI18nCountryNameDelete.js'
 export {
@@ -213,6 +224,7 @@ export {
   HILOS_I18N_LOCALE_DELETE_ACTION,
   HILOS_I18N_LOCALE_DELETE_COPY,
   createHilosI18nLocaleDelete,
+  createHilosI18nLocaleDeleteWindow,
   type HilosI18nLocaleDeleteTarget,
 } from './hilosI18nLocaleDelete.js'
 export {

@@ -1,81 +1,75 @@
-import { useEffect, useRef } from 'react'
+import { useState } from 'react'
 import {
   HILOS_I18N_COUNTRY_DELETE_COPY,
   hilosI18nCountryDeleteLabel,
   type HilosI18nCountryDeleteTarget,
 } from '@hilos/core/admin/i18n'
-import { type ActionHandle } from '@hilos/core/base'
+import { type ActionHandle, type HilosRowDelete } from '@hilos/core/base'
 import { HilosActionError } from '../../../HilosActionError.js'
 import { HilosEditNotice } from '../../../HilosEditNotice.js'
 import { HilosModal } from '../../../HilosModal.js'
 import { LoadingButton } from '../../../LoadingButton.js'
 import { useLookOnly } from '../../../hilosLookOnly.js'
+import { useSignal } from '../../../useSignal.js'
 import { useTrackedAction } from '../../../useTrackedAction.js'
 
-/** Both entry points keep their chosen target independently of the live source. */
-export function HilosI18nCountryDelete({
-  open,
-  onClose,
-  onDeleted,
-  target,
-  source,
-  deleteCountry,
-}: {
-  open: boolean
-  onClose: () => void
-  onDeleted?: () => void
-  target: HilosI18nCountryDeleteTarget | null
-  source: HilosI18nCountryDeleteTarget | null
+/** What a country row or its card hands its confirmation: the window and its page's sender. */
+interface CountryDeleteProps {
+  remove: HilosRowDelete<HilosI18nCountryDeleteTarget>
   deleteCountry: (countryId: number) => ActionHandle
-}) {
-  const copy = HILOS_I18N_COUNTRY_DELETE_COPY,
-    action = useTrackedAction(),
-    { locked } = useLookOnly()
-  const mounted = useRef(false),
-    sending = useRef(false)
-  const { clearError } = action
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  useEffect(() => {
-    if (open) clearError()
-  }, [open, clearError])
-  const elsewhere =
-    open && !action.busy && source?.countryId !== target?.countryId
-  function close(): void {
-    if (!sending.current) onClose()
+}
+
+/** Both entry points keep their target in the core window their opener creates. */
+export function HilosI18nCountryDelete(props: CountryDeleteProps) {
+  const target = useSignal(props.remove.target)
+  const [opening, setOpening] = useState({ target, key: 0 })
+  if (opening.target !== target) {
+    setOpening({ target, key: opening.key + 1 })
   }
+  // A replacement confirmation must not inherit an old runner or its late refusal.
+  return target ? (
+    <CountryDelete key={opening.key} {...props} target={target} />
+  ) : null
+}
+
+/**
+ * Draw the snapshot taken on open while the core window follows the country.
+ *
+ * @param props The window, its opener's sender and the snapshot.
+ */
+function CountryDelete({
+  remove,
+  deleteCountry,
+  target,
+}: CountryDeleteProps & { target: HilosI18nCountryDeleteTarget }) {
+  const copy = HILOS_I18N_COUNTRY_DELETE_COPY
+  const open = useSignal(remove.openState)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
+  const action = useTrackedAction()
+  const { locked } = useLookOnly()
   async function confirm(): Promise<void> {
-    if (!open || !target || sending.current || locked || elsewhere) return
-    sending.current = true
-    try {
-      if (
-        (await action.run(deleteCountry(target.countryId))) &&
-        mounted.current
-      ) {
-        onClose()
-        onDeleted?.()
-      }
-    } finally {
-      sending.current = false
-    }
+    if (locked || !remove.canSubmit.get()) return
+    // A later dependency hint leaves this door open for the server's verdict.
+    await remove.submit(
+      (opened) => deleteCountry(opened.countryId),
+      (handle) => action.run(handle),
+    )
   }
   return (
     <HilosModal
       open={open}
-      title={copy.title(target ? hilosI18nCountryDeleteLabel(target) : '')}
-      onClose={close}
-      busy={action.busy}
+      title={copy.title(hilosI18nCountryDeleteLabel(target))}
+      onClose={remove.close}
+      busy={saving}
       initialFocus="dialog"
       actions={({ requestClose }) => (
         <>
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={action.busy}
+            disabled={saving}
             data-id="i18n-country-delete-cancel"
             onClick={requestClose}
           >
@@ -83,8 +77,8 @@ export function HilosI18nCountryDelete({
           </button>
           <LoadingButton
             className="btn-danger"
-            loading={action.busy}
-            disabled={elsewhere}
+            loading={saving}
+            disabled={!submitAvailable}
             data-id="i18n-country-delete-confirm"
             onClick={() => void confirm()}
           >
@@ -100,8 +94,8 @@ export function HilosI18nCountryDelete({
         <p>{copy.body}</p>
         <div className="alert alert-warning small py-2 mb-0">{copy.note}</div>
         <HilosEditNotice
-          kind={elsewhere ? 'deleted' : null}
-          text={copy.elsewhere}
+          kind={notice?.kind ?? null}
+          text={notice?.text ?? ''}
           dataId="i18n-country-delete-notice"
         />
       </div>

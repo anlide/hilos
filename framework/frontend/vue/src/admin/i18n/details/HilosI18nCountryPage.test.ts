@@ -1,4 +1,9 @@
-import { enableAutoUnmount, mount, type VueWrapper } from '@vue/test-utils'
+import {
+  enableAutoUnmount,
+  flushPromises,
+  mount,
+  type VueWrapper,
+} from '@vue/test-utils'
 import {
   COUNTRY_CARD_DATA,
   type HilosI18nCountryCard,
@@ -823,9 +828,7 @@ describe('HilosI18nCountryPage', () => {
     expect(document.body.textContent).not.toContain('Deleted elsewhere.')
     expect(navigate).not.toHaveBeenCalled()
     settle({ message: 'Country deleted.' })
-    await nextTick()
-    await nextTick()
-    await nextTick()
+    await flushPromises()
     expect(
       document.querySelector('[data-id="i18n-country-delete-window"]'),
     ).toBeNull()
