@@ -362,7 +362,7 @@ class Database
      * A level whose BEGIN reached the server owns the connection while it stands on the stack,
      * its rollback included, so a connect under it is refused before any handle opens: the new
      * session would know nothing of the transaction. A level that already failed holds it no more.
-     * The root of an active test rollback scope holds its connection the same way.
+     * The root of an active test rollback scope holds it once it reached the server, and still after it failed.
      *
      * @param ?int $index Connection index (defaults to current)
      * @param bool $retryOnConnectionError Whether to retry temporary connection errors
