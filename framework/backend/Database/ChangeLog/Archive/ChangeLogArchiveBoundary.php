@@ -14,8 +14,9 @@ use Hilos\Hilos;
 /**
  * The one cross-process boundary that every change of an archive batch's state passes.
  *
- * The archive owner holds it for a transfer, for accepting a return, for each return attempt and
- * for a protection change, from the first state read to the last state write. A full backup holds
+ * The archive owner holds it for a transfer, for accepting a return, for each return attempt, for
+ * a protection change and for the test-only forget, from the first state read to the last state
+ * write. A full backup holds
  * it while it reads the batch list and dumps the journal's SQL. An exclusive holder may see a
  * persisted `returning` request awaiting work or a transitional state left by an interrupted
  * attempt.

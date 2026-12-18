@@ -56,9 +56,58 @@ it('reads archive state, ages receipts and forgets a month through the selected 
     ['test:change-log:age', { receiptIds: [receipt.id], ...age }],
     ['test:change-log:forget', { month }],
   ])
-  expect(channel.mock.calls).toEqual(
-    Array.from({ length: 3 }, () => [{ timeoutMs: 10_000, ...options }]),
-  )
+  expect(channel.mock.calls).toEqual([
+    [{ timeoutMs: 10_000, ...options }],
+    [{ timeoutMs: 10_000, ...options }],
+    [{ timeoutMs: 10_000, ...options, refuse: expect.any(Function) }],
+  ])
+})
+
+const held =
+  'test:change-log:forget failed: Change log archive boundary is held; try again'
+
+/** The refusal the forget's own channel builds for a held boundary. */
+function heldRefusal(): Error {
+  const [{ refuse }] = channel.mock.lastCall as unknown as [
+    { refuse: (message: string) => Error },
+  ]
+  return refuse(held)
+}
+
+it('asks for the forget again while another process holds the archive boundary', async () => {
+  vi.useFakeTimers()
+  try {
+    send
+      .mockImplementationOnce(() => Promise.reject(heldRefusal()))
+      .mockImplementationOnce(() => Promise.reject(heldRefusal()))
+      .mockResolvedValueOnce(forgotten)
+
+    const forgetting = forgetArchiveMonth(month)
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    await expect(forgetting).resolves.toEqual(forgotten)
+    expect(send.mock.calls).toEqual(
+      Array.from({ length: 3 }, () => ['test:change-log:forget', { month }]),
+    )
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('gives up on a boundary that stays held past the wait', async () => {
+  vi.useFakeTimers()
+  try {
+    send.mockImplementation(() => Promise.reject(heldRefusal()))
+
+    const forgetting = forgetArchiveMonth(month)
+    const refused = expect(forgetting).rejects.toThrow(held)
+    await vi.advanceTimersByTimeAsync(11_000)
+
+    await refused
+    expect(send.mock.calls.length).toBeGreaterThan(1)
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it.each([

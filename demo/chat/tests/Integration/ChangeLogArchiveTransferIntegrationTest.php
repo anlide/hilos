@@ -32,6 +32,7 @@ use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceOperations;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBoundary;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchForget;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
@@ -798,6 +799,32 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
             self::assertFileExists($neighborFile);
             self::assertFileExists($unrelated);
             self::assertArrayNotHasKey(self::MONTH, Hilos::$db->changeLogBatches);
+        });
+    }
+
+    public function testForgettingWhileAnotherProcessHoldsTheArchiveBoundaryRemovesNothing(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $receipt = $this->receipt($month->startMs(), openHandovers: 1);
+            $this->entry($month->endMs(), $receipt, withValue: true);
+            $this->transfer(self::MONTH, new ChangeLogBatchTransfer());
+            $late = $this->entry($month->startMs(), $receipt, withValue: true);
+            $forget = static fn (): array => (new ChangeLogBatchForget())->forget($month);
+
+            ChangeLogArchiveBoundary::tryHold(function () use ($forget): void {
+                try {
+                    $this->underOwner($forget);
+                    self::fail('A forget behind a held archive boundary must be refused');
+                } catch (ValidationException $failure) {
+                    self::assertSame(ChangeLogBatchForget::BOUNDARY_HELD_REFUSAL, $failure->getMessage());
+                }
+            });
+
+            self::assertTrue($this->exists(ChangeLogEntry::_table, $late));
+            self::assertFileExists($this->path(self::MONTH));
+            self::assertArrayHasKey(self::MONTH, Hilos::$db->changeLogBatches);
+            self::assertSame(['entries' => 1, 'files' => 1, 'batch' => true], $this->underOwner($forget));
         });
     }
 

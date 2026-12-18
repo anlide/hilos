@@ -340,8 +340,8 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
      * @param ChangeLogMonth $month UTC month to forget
      * @return array{entries: int, files: int, batch: bool} Cleanup counts
      * @throws InvalidFormatException When the current month cannot be represented
-     * @throws ValidationException When forgetting is disabled or the month is not in the past
-     * @throws HilosException When authorization, persistence or file handling fails
+     * @throws ValidationException When forgetting is disabled, the month is not in the past, or another process holds the archive boundary
+     * @throws HilosException When authorization, persistence, file handling or the archive boundary fails
      * @throws Throwable Any other failure while executing a forget portion
      */
     protected function forgetMonth(ChangeLogMonth $month): array

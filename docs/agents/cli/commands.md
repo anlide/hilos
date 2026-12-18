@@ -748,6 +748,11 @@ reply carries `"batch":false` and the output ends with `batch absent`.
 
 After validating the environment and month, the owner checks the `Remove` claim
 on `changeLogBatches` before reading the batch or changing rows or files.
+It reads and removes inside the
+[archive boundary](../architecture/change-log.md#the-owner-and-its-directory). When
+another process holds it — a full backup taking the journal's SQL — the
+command is refused with `Change log archive boundary is held; try again`,
+nothing is removed, and the request can be repeated.
 It deletes the month's journal rows in bounded portions using
 the [archive's month membership](../architecture/change-log.md#a-batch-is-the-month-of-its-receipts).
 The open receipt map covers every batch, including receipts archived under a different month.

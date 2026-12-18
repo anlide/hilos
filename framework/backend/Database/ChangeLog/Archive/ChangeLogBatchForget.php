@@ -34,6 +34,9 @@ use Throwable;
  */
 final class ChangeLogBatchForget
 {
+    /** Refusal of a forget that did not start because another process holds the archive boundary. */
+    public const string BOUNDARY_HELD_REFUSAL = 'Change log archive boundary is held; try again';
+
     /** @param ?Closure(string, int, Closure): mixed $longOperation Synchronous watchdog executor, or null for direct calls */
     public function __construct(private readonly ?Closure $longOperation = null)
     {
@@ -42,11 +45,16 @@ final class ChangeLogBatchForget
     /**
      * Keeps the batch until the journal rows and files are gone, so a retry still has the open receipt ids.
      *
+     * The rows, files and batch go inside the archive boundary, from the first batch read to the
+     * last removal, like every other change of a batch's state. A boundary held by another process
+     * - a full backup taking the journal's SQL - refuses the call before anything is read or
+     * removed, and the caller asks again.
+     *
      * @param ChangeLogMonth $month UTC month to forget
      * @return array{entries: int, files: int, batch: bool} Rows and files removed by this call, and whether a batch was removed
-     * @throws ValidationException When forgetting is disabled or the month is not in the past
+     * @throws ValidationException When forgetting is disabled, the month is not in the past, or another process holds the archive boundary
      * @throws InvalidFormatException When the current month cannot be represented
-     * @throws HilosException When authorization, persistence or file handling fails
+     * @throws HilosException When authorization, persistence, file handling or the archive boundary fails
      * @throws Throwable Any other failure while executing a portion
      */
     public function forget(ChangeLogMonth $month): array
@@ -55,13 +63,29 @@ final class ChangeLogBatchForget
             throw new ValidationException('Change log forgetting is test-only');
         }
 
-        $key = $month->toString();
         if (!$month->isBefore(ChangeLogMonth::current(TimeHelper::nowMs()))) {
-            throw new ValidationException("Only a past month can be forgotten: {$key}");
+            throw new ValidationException("Only a past month can be forgotten: {$month->toString()}");
         }
 
         DbWriteGuard::guardCollectionWrite(HilosDbContext::changeLogBatches, TruthSourceOperation::Remove);
 
+        $forgotten = ChangeLogArchiveBoundary::tryHold(fn (): array => $this->forgetHeld($month));
+        if ($forgotten === ChangeLogArchiveBusy::BoundaryHeld) {
+            throw new ValidationException(self::BOUNDARY_HELD_REFUSAL);
+        }
+
+        return $forgotten;
+    }
+
+    /**
+     * @param ChangeLogMonth $month Past UTC month to forget, inside the archive boundary
+     * @return array{entries: int, files: int, batch: bool} Rows and files removed by this call, and whether a batch was removed
+     * @throws HilosException When persistence or file handling fails
+     * @throws Throwable Any other failure while executing a portion
+     */
+    private function forgetHeld(ChangeLogMonth $month): array
+    {
+        $key = $month->toString();
         $within = $this->executor("forget change log {$key}: read batch");
         [$batch, $archivedOpenReceipts] = $within(static fn (): array => [
             Hilos::$db->changeLogBatches->readForTransfer($key),

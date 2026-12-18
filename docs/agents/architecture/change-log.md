@@ -743,16 +743,19 @@ bytes per row. When its row estimate is zero, use the selected values' bytes.
 - The section agent reads the batches. It serves the Archive tab. The archive
   owner is their only writer.
   Its `OWNS_DB` claim grants `Add`, `Update`, and `Remove` and provides its reader interest.
-- Every change of a batch's state passes one cross-process boundary: a transfer,
-  accepting a return, attempting a return, recovery, and changing night
-  protection. The owner holds it from the first state read to the last write
-  of each operation. A full backup holds it while it reads the batch list and
-  takes the journal's SQL. An exclusive holder can find a persisted
-  `returning` request awaiting work or a transitional state left by an
-  interrupted attempt.
+- Every change of a batch's state passes one cross-process boundary: a
+  transfer, accepting a return, attempting a return, recovery, changing night
+  protection, and the test-only forget. The owner holds it from the first
+  state read to the last write of each operation. A full backup holds it while
+  it reads the batch list and takes the journal's SQL. An exclusive holder can
+  find a persisted `returning` request awaiting work or a transitional state
+  left by an interrupted attempt.
   The boundary is never waited for inside an agent. When another process holds
-  it, the change does not start, the month keeps its state, and the caller tries
-  again later; this is not a failure of the month.
+  it, the change does not start, the month keeps its state, and the caller
+  tries again later; this is not a failure of the month. The test-only forget
+  answers such a request with the refusal
+  `Change log archive boundary is held; try again`, and the e2e cleanup asks
+  again.
   The boundary is an advisory lock on a service file in the cluster archive
   directory, released with its descriptor on every outcome and when the process
   dies, so the shared volume must carry `flock` between nodes

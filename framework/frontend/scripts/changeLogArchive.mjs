@@ -5,6 +5,15 @@ const REPLY_TIMEOUT_MS = 10_000
 const BATCHES_COMMAND = 'test:change-log:batches'
 const AGE_COMMAND = 'test:change-log:age'
 const FORGET_COMMAND = 'test:change-log:forget'
+/** The archive owner's refusal of a forget while another process holds the archive boundary. */
+const BOUNDARY_HELD_REFUSAL = 'Change log archive boundary is held; try again'
+/** How long a forget keeps asking while the archive boundary is held. */
+const BOUNDARY_HELD_WAIT_MS = 10_000
+/** Pause between two forget requests behind a held boundary. */
+const BOUNDARY_HELD_PAUSE_MS = 250
+
+/** A forget refused because another process holds the archive boundary: nothing was removed. */
+class ArchiveBoundaryHeldError extends Error {}
 
 export const CHANGE_LOG_TRANSFER_RULE =
   'hilos_change_log_archiver/hilos_change_log_transfer'
@@ -83,16 +92,24 @@ export async function ageReceipts(
 /**
  * Forget the journal rows, archive files and batch for one test-owned past UTC month.
  *
+ * A full backup may hold the archive boundary while it takes the journal's SQL; the owner then
+ * refuses the forget before removing anything, and it is asked again for a few seconds.
+ *
  * @param {string} month UTC receipt month to forget.
  * @param {object} [options] Where to send the command.
  * @param {string} [options.host] Explicit cluster host instead of COMMAND_HOST.
  * @returns {Promise<{month: string, entries: number, files: number, batch: boolean}>} What the owner removed.
  */
 export async function forgetArchiveMonth(month, { host } = {}) {
-  const reply = await createStandCommandChannel({
+  const send = createStandCommandChannel({
     timeoutMs: REPLY_TIMEOUT_MS,
     host,
-  })(FORGET_COMMAND, { month })
+    refuse: (message) =>
+      message.endsWith(BOUNDARY_HELD_REFUSAL)
+        ? new ArchiveBoundaryHeldError(message)
+        : new Error(message),
+  })
+  const reply = await forgetBehindBoundary(send, month)
   if (
     !isRecord(reply) ||
     !isMonth(reply.month) ||
@@ -105,6 +122,33 @@ export async function forgetArchiveMonth(month, { host } = {}) {
   }
   const { entries, files, batch } = reply
   return { month, entries, files, batch }
+}
+
+/**
+ * Asks for the forget again while the archive boundary is held, until the wait runs out.
+ *
+ * @param {(command: string, payload: Record<string, unknown>) => Promise<Record<string, unknown>>} send Stand command request.
+ * @param {string} month UTC receipt month to forget.
+ * @returns {Promise<Record<string, unknown>>} The owner's reply.
+ * @throws {ArchiveBoundaryHeldError} When the boundary is still held after the wait.
+ */
+async function forgetBehindBoundary(send, month) {
+  const deadline = Date.now() + BOUNDARY_HELD_WAIT_MS
+  for (;;) {
+    try {
+      return await send(FORGET_COMMAND, { month })
+    } catch (error) {
+      if (
+        !(error instanceof ArchiveBoundaryHeldError) ||
+        Date.now() >= deadline
+      ) {
+        throw error
+      }
+    }
+    await new Promise((resolve) =>
+      globalThis.setTimeout(resolve, BOUNDARY_HELD_PAUSE_MS),
+    )
+  }
 }
 
 /**
