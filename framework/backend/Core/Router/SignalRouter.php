@@ -2348,9 +2348,9 @@ class SignalRouter
      * Resolves which group a connection holds under a name the client wrote.
      *
      * The client names a group of "my" entity without the entity, so an update or a leave
-     * arrives naming the head of the membership the server recorded. Both sides of the
-     * subscription - the master's registry and each worker's mirror - answer this the same
-     * way, which is what keeps the two from drifting apart on the same frame.
+     * arrives naming the head of the membership the server recorded. The socket master that
+     * holds the connection answers it from its registry; a worker keeps no copy of the
+     * membership to answer from.
      *
      * @param string $acceptKey Client accept key
      * @param string $group Group name as the client wrote it

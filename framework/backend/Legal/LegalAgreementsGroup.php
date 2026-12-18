@@ -31,9 +31,8 @@ final class LegalAgreementsGroup
     /**
      * Puts one connection on the person's group.
      *
-     * The same two writes a group's own join makes: the membership in this worker's mirror, and
-     * the word to the master, which keeps the fan-out list every process sends through. Asked by
-     * the authenticated profile pages after their subscriptions are answered.
+     * The authenticated profile pages ask the socket master to record the membership after their
+     * answers.
      *
      * @param string $acceptKey WebSocket accept key of the subscribing connection
      * @param int $userId Person the connection is signed in as

@@ -38,9 +38,8 @@ final class AccountDeletionGroup
     /**
      * Puts one connection on the person's group.
      *
-     * The same two writes a group's own join makes: the membership in this worker's mirror, and
-     * the word to the master, which keeps the fan-out list every process sends through. Asked by
-     * every profile page that draws the zone, once its subscription is answered.
+     * The profile page that draws the zone asks the socket master to record the membership after
+     * its answer.
      *
      * @param string $acceptKey WebSocket accept key of the subscribing connection
      * @param int $userId Person the connection is signed in as

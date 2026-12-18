@@ -6,7 +6,6 @@ namespace Hilos\Core\Daemon;
 
 use Closure;
 use Generator;
-use Hilos\Cluster\ClientMesh;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
@@ -829,18 +828,6 @@ trait DaemonGroupOperationsTrait
             return ConnectionOrderResult::Deferred;
         }
         return $target->getClient() === null ? ConnectionOrderResult::Absent : ConnectionOrderResult::Applied;
-    }
-
-    /**
-     * Issues group removal to remote nodes with a witnessed start, including slaves.
-     *
-     * @param ?ClientMesh $mesh Peer server of this node, or null off-cluster
-     * @param list<string> $acceptKeys Connections whose memberships changed
-     * @param int $throughMembershipGeneration Largest generation to remove
-     */
-    protected function announceGroupLeaveAllToPeers(?ClientMesh $mesh, array $acceptKeys, int $throughMembershipGeneration): void
-    {
-        $mesh?->broadcastGroupLeaveAll($acceptKeys, $throughMembershipGeneration);
     }
 
     /**
