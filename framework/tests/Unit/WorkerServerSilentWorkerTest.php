@@ -401,7 +401,28 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $log = ob_get_clean();
         }
         $suffix = $answered ? '' : "; silent since the master's order {$type}";
-        self::assertStringContainsString("(no declaration); hosting: ; starts unanswered: {$suffix}; SIGTERM, SIGKILL in 5s", $log);
+        self::assertStringContainsString("(no declaration); hosting: none; starts unanswered: none{$suffix}; SIGTERM, SIGKILL in 5s", $log);
+        self::assertSame(['TERM'], $this->process->signals);
+    }
+
+    /** @return iterable<string, array{float, string}> */
+    public static function silenceMoments(): iterable
+    {
+        yield 'a hair past a whole second' => [160.000547215001, 'silent for 60s past its allowance'];
+        yield 'a fraction of a second' => [160.36, 'silent for 60.4s past its allowance'];
+    }
+
+    #[DataProvider('silenceMoments')]
+    public function testIncidentWritesTheSilenceToATenthOfASecond(float $now, string $silence): void
+    {
+        $this->tickAt(110);
+        ob_start();
+        try {
+            $this->tickAt($now);
+        } finally {
+            $log = ob_get_clean();
+        }
+        self::assertStringContainsString($silence, $log);
         self::assertSame(['TERM'], $this->process->signals);
     }
 

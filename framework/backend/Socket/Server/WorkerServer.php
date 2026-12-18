@@ -214,6 +214,12 @@ abstract class WorkerServer extends AbstractServer implements
     /** Failure address when a channel cannot describe its delivery owners. */
     private const string DELIVERY_CHANNEL_FAILURE_ADDRESS = 'delivery channel ';
 
+    /** Decimals the silent-worker incident line keeps of the silence it reports. */
+    private const int INCIDENT_SILENCE_DECIMALS = 1;
+
+    /** Word the silent-worker incident line writes for a list with nothing in it. */
+    private const string INCIDENT_EMPTY_LIST = 'none';
+
     /**
      * @var array<string, array<string, Process|string|int>> Workers indexed by key (format:
      *     "type:index"), values: WorkerConstants::FIELD_WORKER_*
@@ -1535,13 +1541,15 @@ abstract class WorkerServer extends AbstractServer implements
             }
         }
         $type = $this->workerTypeName($client->isMonopolistic());
-        $seconds = $now - $staleAt + MasterHeartbeat::STALE_SECONDS;
+        $seconds = round($now - $staleAt + MasterHeartbeat::STALE_SECONDS, self::INCIDENT_SILENCE_DECIMALS);
         $busy = $client->busy();
         $declaration = $busy === null ? 'no declaration' : "declared: {$busy->agentId} — {$busy->what}, until "
             . date('H:i:s', intdiv($busy->untilEpochMs, TimeConstants::MS_PER_SECOND));
         $lastOrder = $watch->lastOrder();
+        $unanswered = $client->unansweredStarts();
         $incident = "Worker #{$index} [type={$type}] silent for {$seconds}s past its allowance ({$declaration}); hosting: "
-            . implode(', ', $hosted) . '; starts unanswered: ' . implode(', ', $client->unansweredStarts())
+            . ($hosted === [] ? self::INCIDENT_EMPTY_LIST : implode(', ', $hosted))
+            . '; starts unanswered: ' . ($unanswered === [] ? self::INCIDENT_EMPTY_LIST : implode(', ', $unanswered))
             . ($lastOrder === null ? '' : "; silent since the master's order {$lastOrder}")
             . '; SIGTERM, SIGKILL in 5s';
         Logger::error(strtr($incident, ["\r" => '\r', "\n" => '\n']));
