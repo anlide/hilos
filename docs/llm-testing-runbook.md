@@ -146,8 +146,9 @@ inheritance with `test:settings:restore <snapshot-json>`.
    `agent-hilos_moderator.log`. Leave **Any level** selected and apply the search
    `LLM call`.
 2. Set `moderation.text.provider` to `external`, choose a distinctive test
-   model in `moderation.text.model`, and set `moderation.text.url` to the same
-   external base. From the stand network, use the
+   model in `moderation.text.model`, and set `moderation.text.external_url` to
+   the same external base, or leave it empty to use `LLM_EXTERNAL_URL`. From the
+   stand network, use the
    [external model resident](agents/stand-services.md#the-external-model-resident)
    to dictate an allow verdict with `POST /external-model/test/answer` and
    `{key, response, inputTokens: 41, outputTokens: 7}`. Pass
