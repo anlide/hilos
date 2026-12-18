@@ -161,7 +161,12 @@ export async function submitRegistration(
   page: Page,
   email: string,
 ): Promise<void> {
-  await typeInto(page.getByTestId('auth-identifier'), email)
+  const identifierField = page.getByTestId('auth-identifier')
+  // Clearing a typed address can make this tab follow another tab's code step.
+  if ((await identifierField.inputValue()) !== email) {
+    await typeInto(identifierField, email)
+  }
+  await expect(identifierField).toHaveValue(email)
   // Nothing was chosen: the lookup found no account for the address, so the one
   // screen turned itself into a registration.
   await expect(page.getByTestId('auth-heading')).toHaveText(
