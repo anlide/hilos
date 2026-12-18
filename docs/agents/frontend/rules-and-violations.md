@@ -226,8 +226,8 @@ Topic documents are referenced by filename; several are still being authored.
   `HilosModerationKindRulesPage` opens `HilosModerationRuleDelete`, in all
   three frameworks, with its words in `@hilos/core`
   (`HILOS_MODERATION_RULE_DELETE_COPY`); on an overview, the trash on the
-  language card (`HilosI18nLanguagePage`, in React and Angular). How the
-  modal keeps its row while it is open:
+  language card (`HilosI18nLanguagePage`, in all three frameworks). How
+  the modal keeps its row while it is open:
   [A row an open dialog holds in focus](table-subscription.md#a-row-an-open-dialog-holds-in-focus).
 - **A deletion's target goes away while its confirmation is open.** When
   another tab deletes the target, or another row now stands under its key, the
