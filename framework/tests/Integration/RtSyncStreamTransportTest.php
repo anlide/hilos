@@ -2965,6 +2965,97 @@ final class RtSyncStreamTransportTest extends TestCase
 
 
 
+    /** A place accepted on a busy master hands the agent to its worker only after the preceding peer write applies. */
+    public function testPeerPlacementStartsTheWorkerOnlyAfterTheBusyMasterAppliesThePrecedingWrite(): void
+    {
+        $loop = new EventLoop();
+        $previousAppClass = Hilos::appClass();
+        $agentType = RtSyncStreamTransportTestAgent::AGENT_TYPE;
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $row = ['id' => 'row-1', 'name' => 'from the leader'];
+        $clusterSettings = [
+            'CLUSTER_ENABLED' => 'true',
+            'CLUSTER_NODE_ID' => 'node-b',
+            'CLUSTER_NODE_NAME' => 'Node B',
+            'CLUSTER_NODE_ROLE' => 'master',
+            'CLUSTER_NODE_CAPABILITIES' => 'slots=10',
+        ];
+        $previousSettings = [];
+        $busy = true;
+        try {
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+            $leader = $this->replacementServer('node-a');
+            $follower = $this->replacementServer('node-b');
+            $this->master->registerServer($follower);
+            [$there, $here] = $this->replacementPair($leader, $follower, false);
+
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, RtSyncStreamTransportPlacementHilos::class);
+            foreach ($clusterSettings as $key => $value) {
+                $previousSettings[$key] = getenv($key);
+                putenv($key . '=' . $value);
+            }
+            $runtime = new DaemonManagerRtSyncPeerTestRtContext();
+            $runtime->configure();
+            Hilos::$rt = $runtime;
+            Hilos::$cluster = new ClusterContext();
+            Hilos::$cluster->registerRtSyncSink($this->master);
+            $placement = $this->mountPeerPlacement($follower, 'node-b');
+            $this->recognizePlacementLeader($placement, 'node-a', 7);
+            $this->assertTrue($placement->acceptsLeaderCommand('node-a', 7));
+
+            SignalDispatcherFixture::queue($this->master, static function () use (&$busy): Generator {
+                while ($busy) {
+                    yield;
+                }
+            });
+            $outgoing = $there[0]->rtSyncStream();
+            $incoming = $here[0]->rtSyncStream();
+            $outgoing->send(new RtSyncCreatedSignalData($collection, 'row-1', $row), 'node-a');
+            $this->relayReplacement($there, $here, scheduledStream: $outgoing);
+            $this->assertTrue($incoming->isReading(), 'The peer read queued its RT pump on the master');
+
+            $order = new PlacementId('node-a', 7, 1);
+            $before = $here[0]->nodeSession()->session->receivedThrough();
+            $leader->request('node-b', new PeerPlaceAgentDTO($agentType, null, $order), static function (): void {
+            });
+            $this->relayReplacement($there, $here);
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget');
+            $dispatch->invoke($this->master);
+            $follower->onTick();
+            $this->deliverToReader();
+            $this->assertSame($before + 1, $here[0]->nodeSession()->session->receivedThrough());
+            $this->assertSame(0, $incoming->incomingCompletedThrough());
+            $this->assertNull(RtSnapshot::row($collection, 'row-1'));
+            $this->assertSame([], $this->reader->started, 'The worker has its socket but the master still owes the write');
+
+            $busy = false;
+            for ($pass = 0; $pass < 64 && $this->reader->started === []; ++$pass) {
+                $dispatch->invoke($this->master);
+                $follower->onTick();
+                $this->deliverToReader();
+            }
+            $this->assertSame([$agentType], $this->reader->started);
+            $this->assertSame($row, RtSnapshot::row($collection, 'row-1'), 'The row is published at the first worker start');
+            $this->assertSame(1, $incoming->incomingCompletedThrough());
+            $this->assertEquals($order, $placement->localPlacementId($agentType));
+            $this->relayReplacement($here, $there);
+            $this->relayReplacement($there, $here);
+            $dispatch->invoke($this->master);
+            $follower->onTick();
+            $this->deliverToReader();
+            $this->assertSame([$agentType], $this->reader->started);
+        } finally {
+            $busy = false;
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $previousAppClass);
+            foreach ($previousSettings as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
+            $loop->close();
+        }
+    }
+
     /**
      * A node's write too long for one part confirms a row this node's copy holds frozen: the master lifts
      * its own mark, and tells the worker that reads the row only behind the write's last part, so the
@@ -4874,6 +4965,8 @@ final class RtSyncStreamTransportTestWorker
     public array $staleness = [];
     /** @var list<array{string, string, ?float}> Applied writes and freshness notices by row, in socket order */
     public array $replicaEvents = [];
+    /** @var list<string> Agents whose start this end read, in order */
+    public array $started = [];
     /** @var list<string> Agents whose stop this end read, in order */
     public array $stopped = [];
     private string $buffer = '';
@@ -4961,6 +5054,9 @@ final class RtSyncStreamTransportTestWorker
                 foreach ($message->stateIds as $stateId) {
                     $this->replicaEvents[] = ['staleness', $stateId, $message->since];
                 }
+            }
+            if ($message instanceof AgentStartDTO) {
+                $this->started[] = $message->agentId;
             }
             if ($message instanceof AgentStopDTO) {
                 $this->stopped[] = $message->agentId;
