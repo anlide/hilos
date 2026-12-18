@@ -5,6 +5,14 @@
 // it was opened for one way (HIL-1166), straight at that way's first step.
 // A sent phone or email code and its destination live in the session's profile
 // flow (HIL-1184); the last submit carries no destination.
+// A provider trip outlives the dialog it started from: closing the dialog — a
+// page change among the ways — takes nothing back, and a refusal that arrives
+// after it reaches the person as a toast; a completed link shows in the list.
+// A device key being added after its dialog closed tells the same way: what the
+// dialog would have shown as its refusal — the person's own cancel included —
+// comes as a toast, and an added key shows in the list. A phone or email send,
+// its code and the cancel of the session flow do the same: refused after the
+// dialog that sent them closed or opened again, they come as a toast.
 import { type HilosAuthContext } from '../auth/authContext.js'
 import {
   codeSendReplySchema,
@@ -189,8 +197,6 @@ export function createHilosProfileAddSignInFlow(
   let pending = 0
   let following: Unsubscribe | null = null
   let stopPassword: (() => void) | null = null
-  let stopTrip: (() => void) | null = null
-  let tripAbort: AbortController | null = null
   let pendingWay: HilosProfileAddableWay | null = null
 
   const asksBeforeClosing = computedSignal(
@@ -205,10 +211,6 @@ export function createHilosProfileAddSignInFlow(
     pendingWay = null
     stopPassword?.()
     stopPassword = null
-    stopTrip?.()
-    stopTrip = null
-    tripAbort?.abort()
-    tripAbort = null
     step.set('closed')
     busy.set(false)
     refusal.set(null)
@@ -324,13 +326,17 @@ export function createHilosProfileAddSignInFlow(
         accepted()
       }
     } catch (error) {
+      const message =
+        error instanceof ActionError
+          ? error.message
+          : HILOS_PROFILE_SIGN_IN_COPY.failed
       if (round === started) {
         if (onReply !== undefined) hiddenTicket.set(null)
-        refusal.set(
-          error instanceof ActionError
-            ? error.message
-            : HILOS_PROFILE_SIGN_IN_COPY.failed,
-        )
+        refusal.set(message)
+      } else {
+        // The dialog that sent it closed or opened again: its refusal still
+        // reaches the person, and the current opening stays clean.
+        hilosToasts.push(message, { severity: 'error' })
       }
     } finally {
       pending -= 1
@@ -403,12 +409,16 @@ export function createHilosProfileAddSignInFlow(
       busy.set(true)
       refusal.set(null)
       provider.set(key)
-      tripAbort = new AbortController()
-      stopTrip = oauth.subscribeOAuthOutcome((outcome) => {
-        if (round !== started) return
-        stopTrip?.()
-        stopTrip = null
-        tripAbort = null
+      // Listened to only once started: a trip still running from a closed
+      // dialog ends inside this start, and that ending is not this trip's.
+      const starting = oauth.startOAuthLink(key)
+      const stopTrip = oauth.subscribeOAuthOutcome((outcome) => {
+        stopTrip()
+        if (round !== started) {
+          if (outcome.kind === 'error')
+            hilosToasts.push(outcome.message, { severity: 'error' })
+          return
+        }
         busy.set(false)
         provider.set(null)
         if (outcome.kind === 'error') refusal.set(outcome.message)
@@ -416,12 +426,13 @@ export function createHilosProfileAddSignInFlow(
           finish()
       })
       try {
-        await oauth.startOAuthLink(key, tripAbort.signal)
+        await starting
       } catch (error) {
-        if (round !== started) return
-        stopTrip?.()
-        stopTrip = null
-        tripAbort = null
+        stopTrip()
+        if (round !== started) {
+          hilosToasts.push(describeOAuthError(error), { severity: 'error' })
+          return
+        }
         busy.set(false)
         provider.set(null)
         refusal.set(describeOAuthError(error))
@@ -432,22 +443,28 @@ export function createHilosProfileAddSignInFlow(
       const started = round
       busy.set(true)
       refusal.set(null)
+      // The dialog that started the ceremony may have closed meanwhile: what it
+      // would have shown in its plate then reaches the person as a toast.
+      const refuse = (message: string): void => {
+        if (round === started) refusal.set(message)
+        else hilosToasts.push(message, { severity: 'error' })
+      }
       try {
         const outcome = await passkeys.runPasskeyRegister()
-        if (round !== started) return
-        if (outcome.ok) {
+        if (!outcome.ok) {
+          refuse(outcome.message ?? HILOS_PROFILE_SIGN_IN_COPY.failed)
+        } else if (round === started) {
           finish()
           hilosToasts.push(HILOS_PROFILE_SIGN_IN_COPY.passkeyAdded, {
             severity: 'success',
           })
-        } else refusal.set(outcome.message ?? HILOS_PROFILE_SIGN_IN_COPY.failed)
+        }
       } catch (error) {
-        if (round === started)
-          refusal.set(
-            error instanceof ActionError
-              ? error.message
-              : HILOS_PROFILE_SIGN_IN_COPY.failed,
-          )
+        refuse(
+          error instanceof ActionError
+            ? error.message
+            : HILOS_PROFILE_SIGN_IN_COPY.failed,
+        )
       } finally {
         if (round === started) busy.set(false)
       }

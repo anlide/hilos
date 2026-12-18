@@ -787,10 +787,10 @@ export class HilosMaintenancePage {
     this.enableOpen.set(true)
   }
 
+  // An action in flight does not hold a window of this page: a page change
+  // closes it, and its opener waits for the reply before it opens again.
   protected closeEnable(): void {
-    if (!this.enableAction.busy()) {
-      this.enableOpen.set(false)
-    }
+    this.enableOpen.set(false)
   }
 
   protected async submitEnable(): Promise<void> {
@@ -811,9 +811,7 @@ export class HilosMaintenancePage {
   }
 
   protected closeDisable(): void {
-    if (!this.disableAction.busy()) {
-      this.disableOpen.set(false)
-    }
+    this.disableOpen.set(false)
   }
 
   protected async submitDisable(): Promise<void> {
@@ -840,9 +838,6 @@ export class HilosMaintenancePage {
   }
 
   protected closePass(): void {
-    if (this.passAction.busy()) {
-      return
-    }
     this.passOpen.set(false)
     this.pass.set(null)
     this.passStep.set('confirm')
@@ -888,9 +883,6 @@ export class HilosMaintenancePage {
   }
 
   protected closeRestorePass(): void {
-    if (this.restorePassAction.busy()) {
-      return
-    }
     this.restorePassOpen.set(false)
     this.restorePass.set(null)
     this.restorePassStep.set('confirm')
@@ -930,9 +922,7 @@ export class HilosMaintenancePage {
   }
 
   protected closeRestoreOpen(): void {
-    if (!this.restoreOpenAction.busy()) {
-      this.restoreOpenOpen.set(false)
-    }
+    this.restoreOpenOpen.set(false)
   }
 
   protected async submitRestoreOpen(): Promise<void> {
@@ -960,9 +950,7 @@ export class HilosMaintenancePage {
   }
 
   protected closeRestoreClose(): void {
-    if (!this.restoreCloseAction.busy()) {
-      this.restoreCloseOpen.set(false)
-    }
+    this.restoreCloseOpen.set(false)
   }
 
   protected async submitRestoreClose(): Promise<void> {

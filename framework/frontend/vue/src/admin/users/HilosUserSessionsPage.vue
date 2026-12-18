@@ -307,8 +307,10 @@ async function confirmEndStep(): Promise<void> {
   }
 }
 
+// An action in flight does not hold the window: a page change closes it, and
+// the opener waits for the reply before the window opens again.
 function closeEnd(): void {
-  if (!endAction.busy.value) endTarget.value = null
+  endTarget.value = null
 }
 
 // The list follows the server: a success only closes the window.
@@ -401,8 +403,10 @@ async function confirmAllStep(): Promise<void> {
   }
 }
 
+// An action in flight does not hold the window: a page change closes it, and
+// the opener waits for the reply before the window opens again.
 function closeAll(): void {
-  if (!allAction.busy.value) allTarget.value = null
+  allTarget.value = null
 }
 
 // The server ends every session current when it carries this out and says how
@@ -430,8 +434,8 @@ async function submitAll(): Promise<void> {
 // end on the account. A window whose action is in flight stays for its answer.
 watch(merged, (isMerged) => {
   if (isMerged) {
-    closeEnd()
-    closeAll()
+    if (!endAction.busy.value) closeEnd()
+    if (!allAction.busy.value) closeAll()
   }
 })
 </script>

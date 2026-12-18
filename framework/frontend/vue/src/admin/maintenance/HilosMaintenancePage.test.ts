@@ -42,6 +42,7 @@ import type { HilosMaintenanceContext } from '@hilos/core/admin/maintenance'
 
 import HilosMaintenancePage from './HilosMaintenancePage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
+import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
 
 function router(): HilosRouter {
   return {
@@ -1218,6 +1219,41 @@ describe('HilosMaintenancePage pass confirmation', () => {
     ).toContain(HILOS_MAINTENANCE_PASS_COPY.refusalTitle)
     expect(passButton('cancel').disabled).toBe(false)
   })
+})
+
+describe('HilosMaintenancePage on a page turn', () => {
+  it.each([
+    ['enable', openEnable, enableModal, enableButton],
+    ['disable', openDisable, disableModal, disableButton],
+    ['pass', openPass, passModal, passButton],
+  ] as const)(
+    'closes the %s window with its request in flight, and opens it again only after the reply',
+    async (_, open, modal, button) => {
+      const { dispatched, opener } = await open()
+      button('confirm').click()
+      await settled()
+      expect(dispatched).toHaveLength(1)
+      turnThePage()
+      await settled()
+      expect(modal()).toBeNull()
+      opener.element.click()
+      await settled()
+      expect(modal()).toBeNull()
+      dispatched[0]?.refuse(
+        new ActionError(dispatched[0].action, 'fail', 'Refused late.'),
+      )
+      await settled()
+      expect(modal()).toBeNull()
+      expect(hilosToasts.toasts.get()).toMatchObject([
+        { message: 'Refused late.', severity: 'error' },
+      ])
+      opener.element.click()
+      await settled()
+      expect(modal()).not.toBeNull()
+      expect(modal()?.textContent).not.toContain('Refused late.')
+      expect(dispatched).toHaveLength(1)
+    },
+  )
 })
 
 describe('HilosMaintenancePage and the admin view mode', () => {

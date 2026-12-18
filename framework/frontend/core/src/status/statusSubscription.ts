@@ -10,6 +10,7 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 
 export const STATUS_SUBSCRIBE_ACTION = 'status_subscribe'
 export const STATUS_SUBSCRIPTION_CONFIRM_ACTION = 'status_subscription_confirm'
@@ -166,17 +167,21 @@ export function createStatusSubscription(
       accept(result.reply!)
       return true
     } catch (caught) {
-      if (disposed || started !== round) return false
       const failure = caught instanceof ActionError ? caught : null
       const uncertain = failure !== null && failure.outcome !== 'fail'
-      unconfirmed.set(uncertain)
-      error.set(
+      const message =
         failure?.outcome === 'fail'
           ? failure.message
           : uncertain
             ? STATUS_SUBSCRIPTION_COPY.unconfirmed
-            : STATUS_SUBSCRIPTION_COPY.localFailure,
-      )
+            : STATUS_SUBSCRIPTION_COPY.localFailure
+      if (disposed || started !== round) {
+        // The opening that sent it is gone: its refusal still reaches the person.
+        hilosToasts.push(message, { severity: 'error' })
+        return false
+      }
+      unconfirmed.set(uncertain)
+      error.set(message)
       step.set('error')
       return false
     } finally {
@@ -329,7 +334,9 @@ export function createStatusSubscription(
         draft.set({ email: value.email })
     },
     close() {
-      if (disposed || busy.get()) return
+      // A request in flight does not hold the window: a page change closes it,
+      // and its reply belongs to this opening only.
+      if (disposed) return
       // Hiding the waiting screen must not discard an unspent link.
       if (token !== null && !tokenDispatched) dialog.set(false)
       else reset()

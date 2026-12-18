@@ -29,6 +29,15 @@ export interface HilosTrackedActionOptions {
    * sign-in form). `error` is still set on failure either way (toasts.md).
    */
   toast?: boolean
+  /**
+   * Whether the opening this runner serves is still the one on screen, asked
+   * when a failure settles; always current by default. A failure of an opening
+   * that is gone — its window closed by a page change, or closed and opened
+   * again — is toasted even with `toast: false` and leaves `error` and
+   * `failure` clear: no plate of that opening is left to carry it
+   * (rules-and-violations.md, "A reply belongs to the opening that sent it").
+   */
+  isCurrent?: () => boolean
 }
 
 /** The reactive state and runner {@link createHilosTrackedAction} exposes. */
@@ -92,9 +101,12 @@ export function createHilosTrackedAction(
       return true
     } catch (caught) {
       const message = describeError(caught)
-      error.set(message)
-      failure.set(caught instanceof ActionError ? caught : null)
-      if (options.toast !== false) {
+      const current = options.isCurrent?.() ?? true
+      if (current) {
+        error.set(message)
+        failure.set(caught instanceof ActionError ? caught : null)
+      }
+      if (options.toast !== false || !current) {
         hilosToasts.push(message, { severity: 'error' })
       }
 

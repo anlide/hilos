@@ -10,6 +10,7 @@ import {
   CODE_SEND_STATE_SENDING,
   CODE_SEND_STATE_SENT,
   createSignal,
+  hilosToasts,
   HILOS_PROFILE_IDENTITIES_LIST,
   profileFlowsSchema,
   SIGNAL_CODE_SEND_PROGRESS,
@@ -25,6 +26,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { profileSectionFixture } from '../../../core/test/profile/profileSectionFixture.js'
+import { turnThePage } from '../../../test-support/pageTurnFixtures.js'
 import { hilosRouterKey } from '../hilosRouterKey.js'
 import HilosProfileSignInPage from './HilosProfileSignInPage.vue'
 
@@ -730,6 +732,42 @@ describe('profile sign-in page dialogs', () => {
     expect(
       document.querySelector('[data-id="profile-unlink-modal"]'),
     ).toBeNull()
+  })
+  it('closes the unlink window on a page turn with its unlink in flight, and opens it again only after the reply', async () => {
+    const world = setup()
+    let reject!: (reason: unknown) => void
+    world.dispatch.mockImplementationOnce(() => ({
+      loading: createSignal(false),
+      done: new Promise((_, no) => {
+        reject = no
+      }),
+    }))
+    hilosToasts.clear()
+    await world.wrapper.find('[data-id="identity-unlink"]').trigger('click')
+    byId('identity-unlink-yes').click()
+    await flushPromises()
+    turnThePage()
+    await flushPromises()
+    expect(
+      document.querySelector('[data-id="profile-unlink-modal"]'),
+    ).toBeNull()
+    await world.wrapper.find('[data-id="identity-unlink"]').trigger('click')
+    expect(
+      document.querySelector('[data-id="profile-unlink-modal"]'),
+    ).toBeNull()
+    reject(new ActionError('unlink', 'fail', 'Refused late.'))
+    await flushPromises()
+    expect(
+      document.querySelector('[data-id="profile-unlink-modal"]'),
+    ).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Refused late.', severity: 'error' },
+    ])
+    hilosToasts.clear()
+    await world.wrapper.find('[data-id="identity-unlink"]').trigger('click')
+    expect(byId('profile-unlink-modal').textContent).not.toContain(
+      'Refused late.',
+    )
   })
   it('opens the confirmed password flow and leaves it open on another tab’s update', async () => {
     const world = setup()

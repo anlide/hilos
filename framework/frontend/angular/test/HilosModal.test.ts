@@ -9,13 +9,17 @@ import { By } from '@angular/platform-browser'
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  bindPageTurn,
   CONNECTION_INTERACTION_COPY,
   FocusTrap,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   PROTECTED_MODE_INACTIVE,
   RT_STALENESS_FRESH,
+  ScopeManager,
   type ConnectionState,
   type HilosConnection,
+  type HilosPageTurnReason,
+  type HilosRouter,
   type ModalController,
 } from '@hilos/core/base'
 
@@ -1755,5 +1759,135 @@ describe('HilosModal connection interaction (HIL-1651)', () => {
       expect(
         node.closest('[aria-modal]')?.getAttribute('aria-describedby'),
       ).toBe(node.id)
+  })
+})
+
+/**
+ * Turn the page of the tab once, as the shell's binding does.
+ *
+ * @param reason `'leave'` for a leave of the navigator, `'session'` for a rotated key.
+ */
+function turnThePage(
+  reason: Exclude<HilosPageTurnReason, 'person'> = 'leave',
+): void {
+  const leaves: Array<() => void> = []
+  const rotations: Array<() => void> = []
+  const router = {
+    onLeave(listener: () => void): () => void {
+      leaves.push(listener)
+      return () => {}
+    },
+  }
+  const connection = {
+    on(event: string, listener: () => void): () => void {
+      if (event === 'sessionRotate') rotations.push(listener)
+      return () => {}
+    },
+  }
+  const release = bindPageTurn(
+    router as unknown as HilosRouter,
+    new ScopeManager(),
+    connection as unknown as HilosConnection,
+  )
+  for (const turn of reason === 'leave' ? leaves : rotations) turn()
+  release()
+}
+
+/** A guarded dialog whose host holds the open state two-way. */
+@Component({
+  selector: 'test-modal-page-turn-host',
+  imports: [HilosModal],
+  template: `
+    @if (present()) {
+      <hilos-modal
+        [(open)]="open"
+        [busy]="busy()"
+        [confirmOnClose]="true"
+        [closeOnPageTurn]="closeOnPageTurn()"
+        title="Edit"
+        (cancel)="cancels.set(cancels() + 1)"
+      />
+    }
+  `,
+})
+class PageTurnHost {
+  readonly present = signal(true)
+  readonly open = signal(true)
+  readonly busy = signal(false)
+  readonly closeOnPageTurn = signal<
+    ((reason: HilosPageTurnReason) => boolean) | undefined
+  >(undefined)
+  readonly cancels = signal(0)
+}
+
+describe('HilosModal and the page turn', () => {
+  /**
+   * Mount the host and render its open dialog.
+   *
+   * @returns The rendered fixture and its host.
+   */
+  function mountTurnHost(): {
+    fixture: ComponentFixture<PageTurnHost>
+    host: PageTurnHost
+  } {
+    const fixture = TestBed.createComponent(PageTurnHost)
+    fixture.detectChanges()
+
+    return { fixture, host: fixture.componentInstance }
+  }
+
+  it('closes the open dialog past busy and the confirm step, and the host hears it', () => {
+    const { fixture, host } = mountTurnHost()
+    closeButton()?.click()
+    fixture.detectChanges()
+    expect(byId('modal-confirm')).not.toBeNull()
+    host.busy.set(true)
+    fixture.detectChanges()
+
+    turnThePage()
+    fixture.detectChanges()
+
+    expect(host.open()).toBe(false)
+    expect(host.cancels()).toBe(1)
+    expect(byId('modal')).toBeNull()
+    expect(byId('modal-confirm')).toBeNull()
+  })
+
+  it('keeps the dialog for a reason closeOnPageTurn refuses and closes on one it accepts', () => {
+    const { fixture, host } = mountTurnHost()
+    host.closeOnPageTurn.set((reason) => reason !== 'leave')
+    fixture.detectChanges()
+
+    turnThePage('leave')
+    fixture.detectChanges()
+    expect(host.open()).toBe(true)
+    expect(byId('modal')).not.toBeNull()
+
+    turnThePage('session')
+    fixture.detectChanges()
+    expect(host.open()).toBe(false)
+  })
+
+  it('follows no turn once closed or destroyed, and follows again when reopened', () => {
+    const { fixture, host } = mountTurnHost()
+    host.open.set(false)
+    fixture.detectChanges()
+    turnThePage()
+    fixture.detectChanges()
+    expect(host.cancels()).toBe(0)
+
+    host.open.set(true)
+    fixture.detectChanges()
+    turnThePage()
+    fixture.detectChanges()
+    expect(host.open()).toBe(false)
+    expect(host.cancels()).toBe(1)
+
+    host.open.set(true)
+    fixture.detectChanges()
+    host.present.set(false)
+    fixture.detectChanges()
+    turnThePage()
+    expect(host.cancels()).toBe(1)
   })
 })

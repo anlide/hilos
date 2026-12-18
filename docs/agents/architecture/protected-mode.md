@@ -1426,8 +1426,10 @@ The core owns `MAINTENANCE_ENABLE_ACTION`, `sendMaintenanceEnable()` and
 binds its tracked-action driver (`useTrackedAction` in Vue and React,
 `createHilosTrackedAction` in Angular), `LoadingButton` and `HilosActionError`.
 Before submission, Cancel, the cross, Esc and backdrop close without sending.
-While waiting, every close and repeat submit is blocked. The dialog is mounted outside the open-state
-banner: a manual push replaces the banner without unmounting the pending submit.
+While waiting, the person can neither close the dialog nor submit again; a page
+change still closes it, and its opener stays shut until the answer. The dialog
+is mounted outside the open-state banner: a manual push replaces the banner
+without unmounting the pending submit.
 A changed position blocks an unsent confirmation; an already sent action waits
 for its own answer. Success closes and the ordinary tracked lifecycle shows the
 server's one success sentence. A refusal stays readable in the reserved error
@@ -1488,8 +1490,9 @@ The core owns `MAINTENANCE_PASS_ACTION`, `maintenancePassReplySchema`,
 `HilosMaintenancePassReply`, `sendMaintenancePass()` and
 `HILOS_MAINTENANCE_PASS_COPY`. A missing or empty reply code is `invalid-reply`.
 Each SDK uses its existing tracked runner, loading button and reserved refusal
-plate. Pending blocks every close and repeat submit; a changed state blocks
-an unsent confirmation, and the modal stands outside the conditional card.
+plate. Pending blocks the person's every close and repeat submit, while a page
+change still closes the modal; a changed state blocks an unsent confirmation,
+and the modal stands outside the conditional card.
 A confirmed reply replaces the confirmation with **Verification code**, focuses
 the code, and offers the modal's standard Copy/Copied alongside Close. The raw
 value is text and remains selectable when clipboard access is unavailable.

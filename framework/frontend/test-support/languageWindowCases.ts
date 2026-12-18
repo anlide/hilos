@@ -744,15 +744,16 @@ export function registerLanguageWindowCases(
       })
     })
 
-    it('W15 closes the open window on sign-in, sign-out, and the start and the end of impersonation', async () => {
+    it('W15 closes the open window on sign-in, sign-out, the start and the end of impersonation, and leaving the page', async () => {
       await withLanguageWindow({}, async (view) => {
         const { server } = view
         const changes: (() => void)[] = [
           () => server.handshake(DEFAULT_TAB_LANGUAGE, 2),
           () => server.handshake(DEFAULT_TAB_LANGUAGE, null),
           () => server.handshake(DEFAULT_TAB_LANGUAGE, 1),
-          () => server.impersonate(),
-          () => server.stopImpersonation(),
+          () => server.handshake(DEFAULT_TAB_LANGUAGE, 2, undefined, 1),
+          () => server.handshake(DEFAULT_TAB_LANGUAGE, 1),
+          () => server.leave(),
         ]
         for (const change of changes) {
           await open(view)

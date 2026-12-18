@@ -9,7 +9,7 @@
 // the invisible twins out of forms, controls, locators and the accessibility
 // tree, and a viewer of the admin view mode. The verdicts are the core's.
 import { signal } from '@angular/core'
-import { HilosPages, computedSignal } from '@hilos/core/base'
+import { HilosPages, computedSignal, hilosToasts } from '@hilos/core/base'
 import { createHilosI18nLanguageLocalesTable } from '@hilos/core/admin/i18n'
 import type {
   HilosI18nLanguageCard,
@@ -17,6 +17,7 @@ import type {
   HilosI18nLocaleWindowMode,
 } from '@hilos/core/admin/i18n'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 import { HilosI18nLocaleWindow } from '../src/admin/i18n/details/HilosI18nLocaleWindow.js'
 import { HILOS_ADMIN_VIEW_MODE } from '../src/hilosLookOnly.js'
@@ -516,6 +517,32 @@ describe('HilosI18nLocaleWindow — edit and switch on', () => {
 })
 
 describe('HilosI18nLocaleWindow — view and switch off', () => {
+  it('closes on a page turn with its switch-off in flight; the late refusal reaches only a toast', async () => {
+    const h = setup({ card: { ...languageCard, enabled: false } })
+    hilosToasts.clear()
+    h.open('19:null', 'view')
+    h.click('i18n-locale-switch-off')
+    h.click('i18n-locale-switch-off-confirm')
+    expect(h.calls).toHaveLength(1)
+    h.act(() => turnThePage())
+    expect(h.el('modal')).toBeNull()
+    expect(h.closed()).toBeGreaterThan(0)
+    const closes = h.closed()
+    h.open('19:null', 'view')
+    h.click('i18n-locale-switch-off')
+    expect(h.button('i18n-locale-switch-off-confirm').disabled).toBe(false)
+    await h.settle(() => h.refuse(0, 'Refused late.'))
+    expect(h.el('i18n-locale-switch-off-body')).not.toBeNull()
+    expect(
+      h.el('i18n-locale-switch-off-error')?.textContent ?? '',
+    ).not.toContain('Refused late.')
+    expect(h.button('i18n-locale-switch-off-confirm').disabled).toBe(false)
+    expect(h.closed()).toBe(closes)
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Refused late.', severity: 'error' },
+    ])
+  })
+
   it('reads a switched-on locale and switches it off through its own step and ack', async () => {
     const h = setup({ card: { ...languageCard, enabled: false } })
     h.open('19:null', 'view')

@@ -408,7 +408,6 @@ describe('HilosStatusWorkModal with real creation and row-edit controllers', () 
     fireEvent.click(get('modal'))
     fireEvent.click(get('modal-close'))
     fireEvent.click(field('close'))
-    act(() => w.create.close())
     act(() => {
       w.create.open()
     })
@@ -656,6 +655,9 @@ describe('HilosStatusWorkModal with real creation and row-edit controllers', () 
     expect(h.sent.map((sent) => sent.action)).toEqual([
       'hilos_status_work_change',
     ])
+    // Answer it: a change left in flight would toast its refusal after the test.
+    act(() => h.reply(true))
+    await settled()
   })
 
   it.each(['timeout', 'disconnect'] as const)(

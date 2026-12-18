@@ -202,8 +202,13 @@ when another tab of the session confirms the same operation (HIL-1330): the
 `hilos_step_up_confirmed` frame moves it on through the continuation it handed
 the step (`createHilosStepUpStep(actions, onPassed)`), silently and once. The
 step listens only while it asks - from an opening answered "required" until its
-own Confirm succeeds, the frame or Send again passes it, or the next opening -
-and ignores a frame while its own request is in flight. Send again answered
+own Confirm succeeds, the frame or Send again passes it, the page changes
+([rules-and-violations.md](../frontend/rules-and-violations.md), section E), or
+the next opening - and ignores a frame while its own request is in flight. A
+page change ends the opening as the next one does: the request in flight no
+longer marks the step busy, and a refusal of an opening that has ended - by a
+page change, the next opening or the step's disposal - reaches the person as a
+toast in the words the step would have shown. Send again answered
 "already confirmed" stays, and is now only the cover for the moment the frame
 is still on its way. A profile or account-card window shows its form or next
 step, as after its own Confirm; the two export windows - the data copy and the

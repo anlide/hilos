@@ -118,6 +118,25 @@ export function registerLayoutReconsentLoadingCases(
       })
     })
 
+    it('UR14 keeps the window its sign-in raised and closes it as Later when the tab leaves the page', async () => {
+      await withCase(async (view, session) => {
+        const document = view.root.ownerDocument
+        await view.flush(() =>
+          session.handshake(layoutReconsentHandshake(windowFacts)),
+        )
+        await view.flush()
+        expect(part(document, 'legal-reconsent-modal')).not.toBeNull()
+
+        await view.flush(() => session.leave())
+
+        expect(part(document, 'legal-reconsent-modal')).toBeNull()
+        expect(part(view.root, 'legal-reconsent-icon')).not.toBeNull()
+        expect(session.sent.map(({ action }) => action)).toEqual([
+          'hilos_legal_reconsent',
+        ])
+      })
+    })
+
     it.each(['header', 'escape', 'backdrop', 'later'] as const)(
       'UR04 allows the %s gesture to close while re-consent content is loading',
       async (gesture) => {

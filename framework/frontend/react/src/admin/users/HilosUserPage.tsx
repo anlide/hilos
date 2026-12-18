@@ -166,7 +166,18 @@ function focusWindow(body: HTMLElement | null): void {
 // still settle; its late refusal cannot enter the next observation.
 const MergeCancelRefusal = forwardRef<TrackedAction>(
   function MergeCancelRefusal(_props, ref) {
-    const cancelAction = useTrackedAction({ toast: false })
+    const mounted = useRef(false)
+    useLayoutEffect(() => {
+      mounted.current = true
+      return () => {
+        mounted.current = false
+      }
+    }, [])
+    // A refusal of an observation that closed is toasted instead of drawn.
+    const cancelAction = useTrackedAction({
+      toast: false,
+      isCurrent: () => mounted.current,
+    })
     useImperativeHandle(ref, () => cancelAction, [cancelAction])
 
     return (
@@ -448,8 +459,10 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
     )
   }
 
+  // An action in flight does not hold the window: a page change closes it, and
+  // the opener waits for the reply before the window opens again.
   function closeLifecycle(): void {
-    if (!lifecycleAction.busy) setLifecyclePrompt(null)
+    setLifecyclePrompt(null)
   }
 
   async function submitLifecycle(): Promise<void> {
@@ -563,8 +576,10 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
     }
   }
 
+  // An action in flight does not hold the window: a page change closes it, and
+  // the opener waits for the reply before the window opens again.
   function closeImpersonate(): void {
-    if (!impersonateAction.busy) showImpersonateTarget(null)
+    showImpersonateTarget(null)
   }
 
   useEffect(() => {
@@ -982,8 +997,8 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
       showMerge(false)
       mergeCandidates.dispose()
     }
-    closeLifecycle()
-    closeImpersonate()
+    if (!lifecycleAction.busy) closeLifecycle()
+    if (!impersonateAction.busy) closeImpersonate()
     // Only the merge landing closes the windows; the flags it reads are the
     // ones the windows themselves move, so they are not what this effect follows.
   }, [closed])

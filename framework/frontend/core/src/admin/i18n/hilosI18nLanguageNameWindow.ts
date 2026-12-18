@@ -194,8 +194,9 @@ export function createHilosI18nLanguageNameWindow(
   )
   const canSubmit = computedSignal(() => mode.get() === 'add' && canSave.get())
 
-  // Route teardown is allowed during a write. User close goes through the busy
-  // guard below. An idle window never releases another dialog's parent focus.
+  // A write in flight does not hold the window: a page change closes it, and the
+  // reply belongs to this opening only. The modal stops the gestures while busy.
+  // An idle window never releases another dialog's parent focus.
   function close(): void {
     round++
     creating.set(false)
@@ -307,9 +308,7 @@ export function createHilosI18nLanguageNameWindow(
       return edit.open()
     },
     save,
-    close() {
-      if (!saving.get()) close()
-    },
+    close,
     start() {
       for (const stop of stops.splice(0)) stop()
       stops.push(

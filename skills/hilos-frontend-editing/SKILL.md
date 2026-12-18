@@ -1,6 +1,6 @@
 ---
 name: hilos-frontend-editing
-description: Implement or change a frontend edit form, a modal for a mutation with a parameter, or a delete button and its confirmation modal. Use when adding, porting, or reviewing edit/rename/update forms, known-place creation observed through a live carrier row, new-entity creation, or run-with-an-option dialogs in Vue/React/Angular, deciding inline vs modal, or wiring the draft, merge, and save lifecycle. Use it too when a window, dialog or menu sends an action and may be closed or reopened before the reply, or when adding or reviewing a delete or remove button — where it stands and the confirmation modal it opens.
+description: Implement or change a frontend edit form, a modal for a mutation with a parameter, or a delete button and its confirmation modal. Use when adding, porting, or reviewing edit/rename/update forms, known-place creation observed through a live carrier row, new-entity creation, or run-with-an-option dialogs in Vue/React/Angular, deciding inline vs modal, or wiring the draft, merge, and save lifecycle. Use it too when a window, dialog or menu sends an action and may be closed or reopened before the reply, when building any window, even one that only shows something, or deciding what closes it as the page under it changes — a leave, a sign-in, a sign-out, a replaced session — or when adding or reviewing a delete or remove button — where it stands and the confirmation modal it opens.
 ---
 
 # Hilos Frontend Data Editing
@@ -31,6 +31,12 @@ its own (section E).
 - The delete window's machine, over the same source of the live row:
   `framework/frontend/core/src/conflict/rowDelete.ts`
   (`conflict-resolution.md`, "The delete window")
+- What closes an open window when the page under it changes, and the windows that
+  depart from it (rule catalog, section E, "A page change closes any open
+  window"): `docs/agents/frontend/rules-and-violations.md`; the code that holds
+  it is the counter `hilosPageTurn`
+  (`framework/frontend/core/src/routing/pageTurn.ts`) and `HilosModal`, whose
+  `closeOnPageTurn` refuses a reason
 - The `HilosModal` primitive and per-framework view adapters: `docs/agents/frontend/multiframework-core.md` (component: `framework/frontend/{vue,react,angular}/src/HilosModal.*`)
 - Where the edit view and its files live: `docs/agents/frontend/page-module-structure.md`
 - Row-payload key ownership — the constant a field is read and rendered by:
@@ -129,6 +135,13 @@ its own (section E).
   empty values, prefills and concurrent creation.
 - Save commits only on the backend echo — never optimistic, never the tables'
   Apply path.
+- A page change closes any open window — the tab leaves the page, another person
+  or another session stands behind it, what the page shows passes to another
+  owner — without "Discard changes?" and with its own action in flight.
+  `HilosModal` and the two core sessions hold it through `hilosPageTurn`: write
+  no subscription of your own to the router, the person or the session; only a
+  change of the content's owner is the page's to watch
+  (`docs/agents/frontend/rules-and-violations.md`, section E).
 - A reply belongs to the opening that sent it: a late success or refusal of an
   earlier opening closes nothing, navigates nowhere and leaves no plate or busy
   mark in the current one, while the refusal still reaches the person as a toast

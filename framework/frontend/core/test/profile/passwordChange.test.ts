@@ -7,6 +7,7 @@ import {
   type WireContractProof,
 } from '../wireContract/wireContract.js'
 import { SIGNAL_TYPE_ACTION_SUCCESS } from '../../src/protocol/constants.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   PROFILE_FLOW_STEP_CODE_SENT,
@@ -448,6 +449,34 @@ describe('password change', () => {
       expect(flow.refusal.get()).toBeNull()
     },
   )
+  it('toasts the late refusal of a save whose window closed (HIL-2657)', async () => {
+    const { flow, dispatch } = setup()
+    await flow.open()
+    await flow.sendCode()
+    flow.code.set('123456')
+    await flow.confirmCode()
+    flow.newPassword.set('secret')
+    let refuse!: (error: ActionError) => void
+    dispatch.mockImplementationOnce(() => ({
+      done: new Promise((_done, fail) => {
+        refuse = fail
+      }),
+    }))
+    const pending = flow.save()
+    flow.close()
+    refuse(
+      new ActionError('profile_change_password', 'fail', 'Password refused.'),
+    )
+    await pending
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.refusal.get()).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'Password refused.', severity: 'error' }])
+    hilosToasts.clear()
+  })
 })
 
 afterEach(() => showLine({ state: null, message: null }))

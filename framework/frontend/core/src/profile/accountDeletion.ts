@@ -47,6 +47,7 @@ import {
   type Unsubscribe,
   type WritableSignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 import {
   hilosProfileFlowFor,
   PROFILE_FLOW_CANCEL_ACTION,
@@ -499,6 +500,9 @@ export function createHilosAccountDeletionFlow(
       if (round === started) {
         if (sendingCode) hiddenTicket.set(null)
         refusal.set(actionMessage(error))
+      } else {
+        // The opening that sent it is gone: its refusal still reaches the person.
+        hilosToasts.push(actionMessage(error), { severity: 'error' })
       }
       return false
     } finally {

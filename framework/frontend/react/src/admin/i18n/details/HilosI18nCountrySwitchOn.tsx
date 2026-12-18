@@ -48,12 +48,14 @@ export function HilosI18nCountrySwitchOn({
   }, [card, target])
   const elsewhere = target !== null && !action.busy && card?.enabled === true
   function open(): void {
-    if (!card) return
+    // The reply of a closed opening comes back before another opening starts.
+    if (!card || sending.current) return
     action.clearError()
     setTarget({ countryId: card.countryId, name: hilosI18nCountryLabel(card) })
   }
+  // A switch in flight does not hold the window: a page change closes it.
   function close(): void {
-    if (!sending.current) setTarget(null)
+    setTarget(null)
   }
   async function confirm(): Promise<void> {
     if (sending.current || locked || elsewhere || !card || !target) return

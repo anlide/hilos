@@ -35,6 +35,10 @@
 // callback that finds no opener (the main window was closed while the person was at
 // the provider) finishes the exchange in its own document, and the callback URL
 // carries only `code` + `state`.
+//
+// A page change does not end a trip. The link's waiting modal hides on it until
+// the trip ends ({@link oauthLinkWait}); the trip goes on, its provider window
+// stays open, and its ending reaches whoever subscribed to it.
 import { z } from 'zod'
 import { browserValue } from '../browser/browserValue.js'
 import { ActionError } from '../connection/actionLifecycle.js'
@@ -43,11 +47,13 @@ import {
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '../protocol/constants.js'
 import { type ProjectSignal } from '../protocol/parseSignal.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
 import {
   sessionEnabledAuthMethods,
   sessionUserId,
 } from '../session/sessionScope.js'
 import {
+  computedSignal,
   createSignal,
   subscribeSignal,
   type ReadonlySignal,
@@ -377,6 +383,27 @@ const tripSignal = createSignal<OAuthTrip | null>(null)
  */
 export const oauthTrip: ReadonlySignal<OAuthTrip | null> = tripSignal
 
+/** The count of the page-turn counter the live trip began on. */
+const tripTurn = createSignal(0)
+
+/**
+ * The link trip the waiting modal shows, or null when it shows none: no trip, a
+ * sign-in trip — the auth surface's waiting screen says that one — or a page
+ * that has turned since the trip began. A turn hides the modal until the trip
+ * ends and takes nothing back: the trip goes on, its provider window stays open,
+ * and its ending reaches the outcome subscribers as before.
+ */
+export const oauthLinkWait: ReadonlySignal<OAuthTrip | null> = computedSignal(
+  () => {
+    const trip = tripSignal.get()
+
+    return trip?.intent === 'link' &&
+      hilosPageTurn.get().count === tripTurn.get()
+      ? trip
+      : null
+  },
+)
+
 /** Everyone listening for how trips end. */
 const outcomeHandlers = new Set<(outcome: OAuthTripOutcome) => void>()
 
@@ -501,6 +528,7 @@ function beginTrip(
     // coming that anybody would have to match.
     tripId: String(++tripSequence),
   }
+  tripTurn.set(hilosPageTurn.get().count)
   attempt = started
   publishTrip()
   signal?.addEventListener(

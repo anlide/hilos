@@ -54,11 +54,18 @@ export function HilosProfileTimeZone({
   const signedIn = useSignal(hilosSignedIn)
   const impersonation = useSignal(hilosImpersonation)
   const allowed = signedIn && impersonation === null
-  const action = useTrackedAction({ toast: false })
-  const { busy, loading, clearError } = action
   const [submitted, setSubmitted] = useState<string | null>(null)
   const sending = useRef(false)
   const opening = useRef(0)
+  const sentFrom = useRef(0)
+  // Refusals belong beside the list; a closed opening's refusal is toasted
+  // instead.
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () =>
+      opening.current === sentFrom.current && current.current.open,
+  })
+  const { busy, loading, clearError } = action
   const close = useRef(onClose)
   close.current = onClose
   const current = useRef({ open, picker })
@@ -93,7 +100,7 @@ export function HilosProfileTimeZone({
     ) {
       return
     }
-    const sentFrom = opening.current
+    sentFrom.current = opening.current
     // React state lags a render: lock dispatch before a second click this tick.
     sending.current = true
     setSubmitted(row.timeZone)
@@ -105,7 +112,7 @@ export function HilosProfileTimeZone({
     }
     if (
       success &&
-      opening.current === sentFrom &&
+      opening.current === sentFrom.current &&
       current.current.open &&
       available()
     ) {

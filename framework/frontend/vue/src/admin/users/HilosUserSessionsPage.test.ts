@@ -43,6 +43,7 @@ import {
 
 import { HilosUserSessionsPage } from './index.js'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
+import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
 
 /** What the server says when an operation's confirmation ran out under a window. */
 const EXPIRED =
@@ -776,6 +777,35 @@ describe('HilosUserSessionsPage ending one session', () => {
     world.take(11)
     await nextTick()
     expect(wrapper.findAll('[data-id="user-session-row"]')).toHaveLength(0)
+  })
+
+  it('closes on a page turn with its ending in flight, and opens again only after the reply', async () => {
+    const world = sessionsWorld()
+    world.give({ id: 11, lastSeenAt: CREATED_AT, tabs: ['ak-a'] })
+    await mountTab(world.context)
+
+    await click(endButton(11))
+    await click(el('user-session-end-confirm'))
+    expect(world.endings()).toHaveLength(1)
+    turnThePage()
+    await settle()
+    expect(dialog()).toBeNull()
+    await click(endButton(11))
+    expect(dialog()).toBeNull()
+
+    world.answer({ reason: 'Refused late.' })
+    await settle()
+    expect(dialog()).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .filter((toast) => toast.severity === 'error')
+        .map((toast) => toast.message),
+    ).toEqual(['Refused late.'])
+    await click(endButton(11))
+    expect(dialog()).not.toBeNull()
+    expect(dialog()?.textContent).not.toContain('Refused late.')
+    expect(world.endings()).toHaveLength(1)
   })
 
   it('says nothing of a session gone while its own ending waits, closes on the answer and gives the focus to End all', async () => {

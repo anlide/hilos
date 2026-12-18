@@ -12,6 +12,7 @@ import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../connection/actionLifecycle.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
 import { toLocal } from '../session/serverClock.js'
 import { getPasskey, type PasskeyRequestOptions } from './passkey.js'
 import { hilosStepUpConfirmed } from './stepUpConfirmed.js'
@@ -23,6 +24,7 @@ import {
   type Unsubscribe,
   type WritableSignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 
 export const HILOS_STEP_UP_START_ACTION = 'hilos_step_up_start'
 export const HILOS_STEP_UP_CONFIRM_ACTION = 'hilos_step_up_confirm'
@@ -142,6 +144,13 @@ function actionMessage(error: unknown): string {
  * the step's own request is in flight — the opening, Send again, Confirm — a
  * frame is ignored and the request's answer decides.
  *
+ * The step follows the page its window stands on (HIL-2657): from an open until
+ * the page turns or the step is disposed, a turn ends the opening as the next
+ * open does — the request in flight no longer marks the step busy and the step
+ * stops listening. The answer of an opening that has ended — by a turn, the
+ * next open or disposal — writes nothing into the step; its refusal reaches the
+ * person as a toast with the words the step would have shown.
+ *
  * @param actions The step-up actions of the application's connection.
  * @param onPassed The window's continuation when the operation turns out
  *   confirmed without its own Confirm — by Send again finding it confirmed, or
@@ -171,8 +180,9 @@ export function createHilosStepUpStep(
     () => sendProgress.get()?.resendAt ?? replyResendAt.get(),
   )
   let operation: string | null = null
-  // Bumped by every open: a repeated send whose answer comes back after the
-  // step was opened again for another operation must not write over it.
+  // Bumped by every open, by a page turn and by disposal: a repeated send whose
+  // answer comes back after the step was opened again for another operation
+  // must not write over it.
   let round = 0
   // The session's confirmation frame, heard only while the step asks. A frame
   // already held when listening starts is not one: it may have expired since.
@@ -195,6 +205,28 @@ export function createHilosStepUpStep(
       void onPassed?.()
     })
   }
+  // The page turn, heard from an open until it turns once or the step is
+  // disposed: the window the step stands in has closed with the page.
+  let turns: Unsubscribe | null = null
+  const stopTurns = (): void => {
+    turns?.()
+    turns = null
+  }
+  const turnAway = (): void => {
+    stopTurns()
+    round += 1
+    stopListening()
+    busy.set(false)
+  }
+  /**
+   * Tell the person the refusal of an opening that has ended: the window it was
+   * sent from shows nothing any more.
+   *
+   * @param message The words the step would have shown.
+   */
+  const refuseLate = (message: string): void => {
+    hilosToasts.push(message, { severity: 'error' })
+  }
 
   return {
     opening,
@@ -208,6 +240,7 @@ export function createHilosStepUpStep(
     async open(nextOperation) {
       stopListening()
       const started = ++round
+      turns ??= subscribeSignal(hilosPageTurn, turnAway)
       operation = nextOperation
       code.set('')
       password.set('')
@@ -229,7 +262,10 @@ export function createHilosStepUpStep(
 
         return next.required ? 'ask' : 'skip'
       } catch (error) {
-        if (round !== started) return 'refused'
+        if (round !== started) {
+          refuseLate(actionMessage(error))
+          return 'refused'
+        }
         hiddenTicket.set(null)
         opening.set(null)
         refusal.set(actionMessage(error))
@@ -262,7 +298,10 @@ export function createHilosStepUpStep(
           replyResendAt.set(toLocal(next.send.resendAt))
         passed = !next.required
       } catch (error) {
-        if (round !== started) return
+        if (round !== started) {
+          refuseLate(actionMessage(error))
+          return
+        }
         hiddenTicket.set(null)
         refusal.set(actionMessage(error))
       } finally {
@@ -307,7 +346,10 @@ export function createHilosStepUpStep(
               ...(await getPasskey(current.publicKeyOptions)),
             }
           } catch {
-            if (round !== started) return false
+            if (round !== started) {
+              refuseLate(HILOS_STEP_UP_COPY.passkeyNotConfirmed)
+              return false
+            }
             refusal.set(HILOS_STEP_UP_COPY.passkeyNotConfirmed)
             return false
           }
@@ -326,7 +368,10 @@ export function createHilosStepUpStep(
 
         return true
       } catch (error) {
-        if (round !== started) return false
+        if (round !== started) {
+          refuseLate(actionMessage(error))
+          return false
+        }
         refusal.set(actionMessage(error))
         return false
       } finally {
@@ -336,6 +381,7 @@ export function createHilosStepUpStep(
     dispose() {
       round += 1
       stopListening()
+      stopTurns()
       operation = null
       code.set('')
       password.set('')

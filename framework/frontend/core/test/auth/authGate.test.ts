@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { createAuthGate } from '../../src/auth/authGate.js'
+import {
+  authGateClosesOnPageTurn,
+  createAuthGate,
+} from '../../src/auth/authGate.js'
+import { createModalController } from '../../src/primitives/modal.js'
 import { createSignal, type WritableSignal } from '../../src/state/signal.js'
 import { type PageSubscriptionError } from '../../src/protocol/pageError.js'
 import {
@@ -11,6 +15,7 @@ import {
   SESSION_ACK_REGISTERED,
   SESSION_ACK_SIGNED_IN,
 } from '../../src/session/sessionScope.js'
+import { turnThePage } from '../routing/turnThePage.js'
 
 /** A router double: a writable page-error signal plus a clear() that records. */
 function fakeRouter(pageError: PageError | null = null) {
@@ -280,5 +285,92 @@ describe('createAuthGate with a pending ack', () => {
 
     expect(router.clearedCount()).toBe(0)
     expect(router.pageError.get()?.httpCode).toBe(401)
+  })
+})
+
+describe('the sign-in modal on a page turn', () => {
+  /**
+   * The gate behind a modal wired the way the three views wire it: the gate's
+   * predicate decides which turns close it, and its close path is dismiss.
+   *
+   * @param pageError The page's error when the gate is made.
+   */
+  function setupModal(pageError: PageError | null = null) {
+    const router = fakeRouter(pageError)
+    const currentUserId = createSignal<number | null>(null)
+    const pendingAck = createSignal<string | null>(null)
+    const gate = createAuthGate({ router, currentUserId, pendingAck })
+    const modal = createModalController({
+      closeOnPageTurn: authGateClosesOnPageTurn,
+      onClose: () => gate.dismiss(),
+    })
+    /** Open the surface the way a view does: the gate opens, then the modal follows. */
+    const open = (raise: () => void): void => {
+      raise()
+      modal.reset()
+    }
+
+    return { router, currentUserId, pendingAck, gate, modal, open }
+  }
+
+  it('closes on leaving the page as a dismiss', () => {
+    const { gate, modal, open } = setupModal()
+    open(() => gate.requireAuth())
+
+    turnThePage('leave')
+
+    expect(gate.modalOpen.get()).toBe(false)
+    modal.release()
+  })
+
+  it('plays a held resume out when the page is left over an ack', () => {
+    const { gate, modal, open, router, currentUserId, pendingAck } =
+      setupModal(UNAUTHORIZED)
+    open(() => gate.requireAuth())
+    pendingAck.set(SESSION_ACK_SIGNED_IN)
+    currentUserId.set(42)
+
+    turnThePage('leave')
+
+    expect(gate.modalOpen.get()).toBe(false)
+    expect(router.clearedCount()).toBe(1)
+    modal.release()
+  })
+
+  it('keeps the ack panel through the sign-in that owes it', () => {
+    const { gate, modal, open, currentUserId, pendingAck } = setupModal()
+    open(() => gate.requireAuth())
+
+    pendingAck.set(SESSION_ACK_REGISTERED)
+    currentUserId.set(42)
+    turnThePage('person')
+
+    expect(gate.modalOpen.get()).toBe(true)
+    modal.release()
+  })
+
+  it('stays open through a sign-out and a new session key', () => {
+    const { gate, modal, open, currentUserId } = setupModal()
+    open(() => gate.requireAuth())
+
+    turnThePage('session')
+    currentUserId.set(null)
+    turnThePage('person')
+
+    expect(gate.modalOpen.get()).toBe(true)
+    modal.release()
+  })
+
+  it('keeps the ack panel another tab of the session raised through its turns', () => {
+    const { gate, modal, open, currentUserId, pendingAck } = setupModal()
+    open(() => pendingAck.set(SESSION_ACK_SIGNED_IN))
+    expect(gate.modalOpen.get()).toBe(true)
+
+    turnThePage('session')
+    currentUserId.set(42)
+    turnThePage('person')
+
+    expect(gate.modalOpen.get()).toBe(true)
+    modal.release()
   })
 })

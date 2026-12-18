@@ -435,9 +435,9 @@ export function HilosProfileSignInPage({
       </LoadingButton>
       <HilosModal
         open={unlinkKey !== null}
-        onClose={() => {
-          if (!removing.current) setUnlinkKey(null)
-        }}
+        // An unlink in flight does not hold the window: a page change closes
+        // it, and askUnlink waits for the reply before it opens again.
+        onClose={() => setUnlinkKey(null)}
         title={`Remove ${unlinkMethod ? title(unlinkMethod) : 'sign-in method'}?`}
         initialFocus="dialog"
         busy={unlinkAction.busy}

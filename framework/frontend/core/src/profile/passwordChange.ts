@@ -34,6 +34,7 @@ import {
   type Unsubscribe,
   type WritableSignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 import {
   hilosProfileFlowFor,
   PROFILE_FLOW_CANCEL_ACTION,
@@ -217,11 +218,14 @@ export function createHilosProfilePasswordChangeFlow(context: {
       await submit()
       return round === started
     } catch (error) {
+      const message =
+        error instanceof ActionError ? error.message : 'The action failed.'
       if (round === started) {
         if (sendingCode) hiddenTicket.set(null)
-        refusal.set(
-          error instanceof ActionError ? error.message : 'The action failed.',
-        )
+        refusal.set(message)
+      } else {
+        // The opening that sent it is gone: its refusal still reaches the person.
+        hilosToasts.push(message, { severity: 'error' })
       }
       return false
     } finally {

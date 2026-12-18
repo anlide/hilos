@@ -11,7 +11,9 @@ import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../../../src/connection/actionLifecycle.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import {
   countryActionProofs,
@@ -149,7 +151,7 @@ describe('createHilosI18nCountryAdd', () => {
     expect(add.step.get()).toBe('form')
   })
 
-  it('keeps confirmation on refusal, locks closing during a send, and resets on open', async () => {
+  it('keeps confirmation on refusal, locks reopening during a send, and resets on open', async () => {
     const { add } = harness()
     add.open()
     fill(add)
@@ -163,7 +165,7 @@ describe('createHilosI18nCountryAdd', () => {
     )
     expect(add.saving.get()).toBe(true)
     expect(add.canSubmit.get()).toBe(false)
-    add.close()
+    add.open()
     expect(add.step.get()).toBe('confirm')
     settle?.(false)
     await pending
@@ -176,6 +178,38 @@ describe('createHilosI18nCountryAdd', () => {
       currencySymbol: '',
       currencyCode: '',
     })
+  })
+
+  it('closes on a page turn with its save in flight and opens again only after the reply', async () => {
+    const { add, calls } = harness()
+    const modal = createModalController({
+      busy: () => add.saving.get(),
+      onClose: () => add.close(),
+    })
+    add.open()
+    modal.reset()
+    fill(add)
+    await add.submit(async () => true)
+    let settle: ((value: boolean) => void) | undefined
+    const pending = add.confirm(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settle = resolve
+        }),
+    )
+    expect(add.saving.get()).toBe(true)
+    turnThePage('leave')
+    expect(add.step.get()).toBe('closed')
+    add.open()
+    expect(add.step.get()).toBe('closed')
+    settle?.(false)
+    await pending
+    expect(add.step.get()).toBe('closed')
+    expect(add.saving.get()).toBe(false)
+    add.open()
+    expect(add.step.get()).toBe('form')
+    expect(calls).toHaveLength(1)
+    modal.release()
   })
 })
 

@@ -196,7 +196,6 @@ describe('public Status subscription with real modal, form error and LoadingButt
     fireEvent.submit(form)
     fireEvent.keyDown(get('modal'), { key: 'Escape' })
     fireEvent.click(get('modal'))
-    act(() => h.controller.close())
     expect(find('modal')).not.toBeNull()
     expect(h.sent).toHaveLength(1)
     await advance(31)

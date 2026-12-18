@@ -16,7 +16,15 @@ import {
   type HilosI18nLocaleWindowMode,
 } from '@hilos/core/admin/i18n'
 import { focusInitial, type TableViewportController } from '@hilos/core/base'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import ConflictActions from '../../../ConflictActions.vue'
 import ConflictHeader from '../../../ConflictHeader.vue'
@@ -60,10 +68,19 @@ const addSaving = useSignal(creator.saving)
 const { locked } = useLookOnly()
 const addGone = useSignal(creator.gone)
 const focusedRow = useSignal(props.controller.focusedRow)
-const addAction = useTrackedAction()
-const editAction = useTrackedAction()
-const switchAction = useTrackedAction()
-const offAction = useTrackedAction()
+// Each opening has runners of its own: a page change closes the window with
+// its action in flight, and that reply must not mark the next opening.
+const openingRunners = () => ({
+  add: useTrackedAction(),
+  edit: useTrackedAction(),
+  switchOn: useTrackedAction(),
+  switchOff: useTrackedAction(),
+})
+const runners = shallowRef(openingRunners())
+const addAction = computed(() => runners.value.add)
+const editAction = computed(() => runners.value.edit)
+const switchAction = computed(() => runners.value.switchOn)
+const offAction = computed(() => runners.value.switchOff)
 const body = ref<HTMLElement>()
 const step = ref<'form' | 'switchOn' | 'switchOff'>('form')
 const ownSwitching = ref(false)
@@ -118,10 +135,10 @@ const form = computed(() =>
 const busy = computed(
   () =>
     addSaving.value ||
-    addAction.busy.value ||
-    editAction.busy.value ||
-    switchAction.busy.value ||
-    offAction.busy.value,
+    addAction.value.busy.value ||
+    editAction.value.busy.value ||
+    switchAction.value.busy.value ||
+    offAction.value.busy.value,
 )
 const viewGone = computed(
   () =>
@@ -181,12 +198,12 @@ const plate = computed(() => {
 })
 const activeAction = computed(() =>
   step.value === 'switchOn'
-    ? switchAction
+    ? switchAction.value
     : step.value === 'switchOff'
-      ? offAction
+      ? offAction.value
       : mode.value === 'add'
-        ? addAction
-        : editAction,
+        ? addAction.value
+        : editAction.value,
 )
 const modalOpen = computed({
   get: () => props.opened !== null,
@@ -218,10 +235,7 @@ watch(
       return
     }
     openedName.value = props.card?.nativeName ?? ''
-    addAction.clearError()
-    editAction.clearError()
-    switchAction.clearError()
-    offAction.clearError()
+    runners.value = openingRunners()
     if (opening.mode === 'add' && !creator.open(opening.rowKey)) emit('close')
     if (opening.mode === 'edit' && !editor.open(opening.rowKey)) emit('close')
     if (opening.mode === 'view') {
@@ -240,8 +254,9 @@ watch(step, () => {
   })
 })
 
+// An action in flight does not hold the window: a page change closes it, and
+// the reply stays with the runners of this opening.
 function closeWindow(): void {
-  if (busy.value) return
   step.value = 'form'
   unsavedAtStep.value = false
   editor.close()
@@ -253,7 +268,7 @@ function closeWindow(): void {
 function openSwitchOn(): void {
   if (busy.value || lockedOn.value || editState.value.gone || !row.value) return
   unsavedAtStep.value = editState.value.dirty || editState.value.conflict
-  switchAction.clearError()
+  switchAction.value.clearError()
   step.value = 'switchOn'
 }
 
@@ -265,7 +280,7 @@ function openSwitchOff(): void {
     liveRow.value?.enabled !== true
   )
     return
-  offAction.clearError()
+  offAction.value.clearError()
   step.value = 'switchOff'
 }
 
@@ -286,7 +301,7 @@ async function confirmSwitchOff(): Promise<void> {
   try {
     ownSwitching.value = true
     if (
-      (await offAction.run(
+      (await offAction.value.run(
         offSwitcher.switchOff(
           row.value!.languageId,
           row.value!.countryId,
@@ -317,7 +332,7 @@ async function confirm(): Promise<void> {
   try {
     ownSwitching.value = true
     if (
-      (await switchAction.run(
+      (await switchAction.value.run(
         switcher.switchOn(
           row.value.languageId,
           row.value.countryId,
@@ -343,12 +358,13 @@ function changeField(field: (typeof fields)[number], event: Event): void {
 
 async function submit(): Promise<void> {
   if (locked.value || busy.value || step.value !== 'form') return
+  const opening = props.opened
   if (mode.value === 'add') {
-    await creator.add(addAction.run)
-    if (!creator.opened.get()) emit('close')
+    await creator.add(addAction.value.run)
+    if (props.opened === opening && !creator.opened.get()) emit('close')
   } else if (mode.value === 'edit') {
-    await editor.save(editAction.run)
-    if (!editOpened.value) emit('close')
+    await editor.save(editAction.value.run)
+    if (props.opened === opening && !editOpened.value) emit('close')
   }
 }
 </script>

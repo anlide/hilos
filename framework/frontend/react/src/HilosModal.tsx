@@ -15,6 +15,10 @@
 // initial-focus fallback from dialog/body; an unavailable surviving field or
 // another focus choice forbids that return. The trap, layers and scroll lock
 // stay live.
+// A page change closes an open dialog — the tab left the page, another person
+// stands behind the session, or the session was replaced — past busy and the
+// confirm step, through `onClose`; `closeOnPageTurn` keeps it for a reason it
+// refuses, and the core modal controller decides.
 // The shell connection lock is independent of busy: permanent fieldsets cover
 // the whole dialog and its confirm layer, including custom content. Core binds
 // the real roots without restarting the focus trap or scroll lock.
@@ -69,6 +73,7 @@ import {
   leaveModalLayer,
   lockBodyScroll,
   type FocusPlacement,
+  type HilosPageTurnReason,
   type ModalLayerOwner,
   type ScrollLockOwner,
   unlockBodyScroll,
@@ -130,6 +135,16 @@ export interface HilosModalProps {
   closeOnEsc?: boolean
   /** Close on a backdrop click (through the confirm guard). Defaults to true. */
   closeOnBackdrop?: boolean
+  /**
+   * Whether a page change of this reason closes the open dialog — the tab left
+   * the page, another person stands behind the session, or the session was
+   * replaced. Not given, every page change closes it. The close goes past
+   * `busy` and the confirm step, and the parent hears it as any other: through
+   * `onClose`.
+   *
+   * @param reason Why the page turned.
+   */
+  closeOnPageTurn?: (reason: HilosPageTurnReason) => boolean
   /**
    * The dialog's request is in flight: the header close button turns natively
    * disabled, as do Copy and the default body's fields through a permanent
@@ -195,6 +210,7 @@ export function HilosModal({
   size = '',
   closeOnEsc = true,
   closeOnBackdrop = true,
+  closeOnPageTurn,
   busy = false,
   confirmOnClose = false,
   confirmTitle = 'Discard changes?',
@@ -234,6 +250,7 @@ export function HilosModal({
     confirmOnClose,
     closeOnEsc,
     closeOnBackdrop,
+    closeOnPageTurn,
     busy,
     interaction,
     onClose,
@@ -242,6 +259,7 @@ export function HilosModal({
     confirmOnClose,
     closeOnEsc,
     closeOnBackdrop,
+    closeOnPageTurn,
     busy,
     interaction,
     onClose,
@@ -255,6 +273,8 @@ export function HilosModal({
         closeOnBackdrop: () => cfg.current.closeOnBackdrop,
         busy: () => cfg.current.busy,
         interactionBlocked: () => cfg.current.interaction.blocked.get(),
+        closeOnPageTurn: (reason) =>
+          cfg.current.closeOnPageTurn?.(reason) ?? true,
         onClose: () => cfg.current.onClose?.(),
       }),
     [],
@@ -312,6 +332,7 @@ export function HilosModal({
     }
 
     return () => {
+      modal.release()
       unlockBodyScroll(scrollLockOwner)
       leaveModalLayer(modalLayerOwner)
       trap.release()

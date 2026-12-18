@@ -43,7 +43,6 @@ function RuleEditWindow({
   const saving = useSignal(edit.saving)
   const saveAvailable = useSignal(edit.saveAvailable)
   const saveLabel = useSignal(edit.saveLabel)
-  const action = useTrackedAction({ toast: false })
   const { locked } = useLookOnly()
   const mounted = useRef(false)
   useEffect(() => {
@@ -52,6 +51,13 @@ function RuleEditWindow({
       mounted.current = false
     }
   }, [])
+  // Refusals belong beside the draft; a closed opening's refusal is toasted
+  // instead.
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () =>
+      mounted.current && edit.target.get() === target && edit.opened.get(),
+  })
 
   async function submit(): Promise<void> {
     if (locked || !edit.canSave.get()) return

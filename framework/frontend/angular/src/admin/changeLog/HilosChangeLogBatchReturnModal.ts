@@ -125,10 +125,18 @@ export function batchConfirmationView<T>(
   const saving = signal(false)
   const submitAvailable = signal(false)
   const notice = signal<ReturnType<BatchConfirmation<T>['notice']['get']>>(null)
+  // Refusals belong beside the confirmation; a closed opening's refusal is
+  // toasted instead.
   const createAction = (): HilosTrackedAction => {
-    const tracked = createHilosTrackedAction({ toast: false })
-    if (errorMessage === undefined) return tracked
-    return { ...tracked, error: computed(() => errorMessage(tracked)) }
+    const tracked = createHilosTrackedAction({
+      toast: false,
+      isCurrent: () => action() === attempt && confirmation().openState.get(),
+    })
+    const attempt: HilosTrackedAction =
+      errorMessage === undefined
+        ? tracked
+        : { ...tracked, error: computed(() => errorMessage(tracked)) }
+    return attempt
   }
   const action = signal(createAction())
   const confirmAvailable = computed(

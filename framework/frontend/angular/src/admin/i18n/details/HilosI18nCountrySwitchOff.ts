@@ -160,7 +160,8 @@ export class HilosI18nCountrySwitchOff {
 
   protected openWindow(): void {
     const card = this.card()
-    if (card === null) {
+    // The reply of a closed opening comes back before another opening starts.
+    if (card === null || this.action.busy()) {
       return
     }
     this.action.clearError()
@@ -170,10 +171,9 @@ export class HilosI18nCountrySwitchOff {
     })
   }
 
+  // A switch in flight does not hold the window: a page change closes it.
   protected closeWindow(): void {
-    if (!this.action.busy()) {
-      this.target.set(null)
-    }
+    this.target.set(null)
   }
 
   protected async confirm(): Promise<void> {

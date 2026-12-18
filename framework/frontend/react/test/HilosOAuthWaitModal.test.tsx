@@ -25,6 +25,7 @@ import {
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import { HilosOAuthWaitModal } from '../src/auth/HilosOAuthWaitModal.js'
 
 /**
@@ -258,6 +259,19 @@ describe('HilosOAuthWaitModal', () => {
       expect(closeButton()?.disabled).toBe(true)
     },
   )
+
+  it('hides on a page turn and leaves the trip and its provider window alone', async () => {
+    const world = await linkWaiting()
+    expect(byId('modal')).not.toBeNull()
+
+    act(() => {
+      turnThePage()
+    })
+
+    expect(byId('modal')).toBeNull()
+    expect(world.window.closed).toBe(false)
+    expect(world.oauth.trip.get()?.phase).toBe('authorizing')
+  })
 
   it('closes the window when the exchange outcome lands', async () => {
     const world = await linkWaiting()

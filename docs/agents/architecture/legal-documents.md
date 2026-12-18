@@ -213,7 +213,12 @@ takeover; lapsed and not frozen is the `remind` setting at work.
   card and before the content.
 
 **The three buttons.** Accept records the revisions in force of every document
-shown. Later closes the window and records nothing — the icon stays. "I do not
+shown; an acceptance refused after the window closed reaches the person as a
+toast in the words of its plate, and the next opening starts clean. Later
+closes the window and records nothing — the icon stays. A page change
+([rules-and-violations.md](../frontend/rules-and-violations.md), section E),
+the tab leaving the page among them, closes it as Later does; the window a
+sign-in raises is a new opening and stands. "I do not
 accept" records nothing either: it opens a step saying what follows (under
 `freeze` the day the product closes, under `remind` that nothing changes) with
 the ways to the data copy and to account deletion. A refusal is recorded

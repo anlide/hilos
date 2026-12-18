@@ -17,12 +17,14 @@ function Probe({
   make,
   onResult,
   toast,
+  isCurrent,
 }: {
   make: () => Promise<ActionResult>
   onResult: (ok: boolean) => void
   toast?: boolean
+  isCurrent?: () => boolean
 }) {
-  const tracked = useTrackedAction({ toast })
+  const tracked = useTrackedAction({ toast, isCurrent })
   return (
     <div>
       <span data-testid="busy">{String(tracked.busy)}</span>
@@ -94,6 +96,60 @@ describe('useTrackedAction', () => {
         make={() => Promise.resolve({ message: 'Saved.' })}
         onResult={() => {}}
         toast={false}
+      />,
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('go'))
+    })
+    expect(toastStack()).toEqual([])
+  })
+
+  it('keeps the refusal of the current opening beside the control, without a toast', async () => {
+    render(
+      <Probe
+        make={() =>
+          Promise.reject(new ActionError('rule_add', 'fail', 'Refused.'))
+        }
+        onResult={() => {}}
+        toast={false}
+        isCurrent={() => true}
+      />,
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('go'))
+    })
+    expect(screen.getByTestId('error').textContent).toBe('Refused.')
+    expect(toastStack()).toEqual([])
+  })
+
+  it('toasts the refusal of an opening that is gone and draws no plate for it (HIL-2657)', async () => {
+    let result: boolean | undefined
+    render(
+      <Probe
+        make={() =>
+          Promise.reject(new ActionError('rule_add', 'fail', 'Refused.'))
+        }
+        onResult={(ok) => (result = ok)}
+        toast={false}
+        isCurrent={() => false}
+      />,
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('go'))
+    })
+    expect(result).toBe(false)
+    expect(screen.getByTestId('error').textContent).toBe('')
+    expect(screen.getByTestId('busy').textContent).toBe('false')
+    expect(toastStack()).toEqual([{ severity: 'error', message: 'Refused.' }])
+  })
+
+  it('leaves the success of an opening that is gone to the caller', async () => {
+    render(
+      <Probe
+        make={() => Promise.resolve({ message: 'Saved.' })}
+        onResult={() => {}}
+        toast={false}
+        isCurrent={() => false}
       />,
     )
     await act(async () => {

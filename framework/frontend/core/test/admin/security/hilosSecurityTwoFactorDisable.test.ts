@@ -26,6 +26,7 @@ import { type ProjectSignal } from '../../../src/protocol/parseSignal.js'
 import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { bindSessionScope } from '../../../src/session/sessionScope.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { hilosToasts } from '../../../src/state/toasts.js'
 
 let releaseAccess: (() => void) | null = null
 
@@ -38,11 +39,12 @@ afterEach(() => {
  * The tab's table, its frames and its actions; the step-up answers by `stepUp`.
  *
  * @param stepUp How the server answers the opening of the step.
- * @param switchReply What the write itself answers: success, or a refusal.
+ * @param switchReply What the write itself answers: success, a refusal, or a
+ *   reply the test settles later.
  */
 function world(
   stepUp: 'skip' | 'ask' | 'refused' = 'skip',
-  switchReply: Error | null = null,
+  switchReply: Error | Promise<unknown> | null = null,
 ) {
   const listeners = new Set<(frame: ProjectSignal) => void>()
   const sent: Array<{ name: string; data: unknown }> = []
@@ -79,7 +81,9 @@ function world(
         done:
           reply instanceof Error
             ? Promise.reject(reply)
-            : Promise.resolve({ reply }),
+            : reply instanceof Promise
+              ? reply.then((value) => ({ reply: value }))
+              : Promise.resolve({ reply }),
       }
     },
   } as unknown as ActionLifecycle
@@ -249,6 +253,37 @@ describe('createHilosTwoFactorDisable', () => {
     expect(w.window.step.get()).toBe('consequences')
     expect(w.window.refusal.get()).toBe('The confirmation has expired')
     expect(w.window.busy.get()).toBe(false)
+    w.window.dispose()
+  })
+
+  it('toasts the late refusal of the write when its window closed (HIL-2657)', async () => {
+    let refuse!: (error: ActionError) => void
+    const w = world(
+      'skip',
+      new Promise((_resolve, fail) => {
+        refuse = fail
+      }),
+    )
+
+    await w.window.open()
+    const confirming = w.window.confirm()
+    w.window.close()
+    refuse(
+      new ActionError(
+        'security_2fa_switch_set',
+        'fail',
+        'The confirmation has expired',
+      ),
+    )
+    await confirming
+
+    expect(w.window.refusal.get()).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'The confirmation has expired', severity: 'error' }])
+    hilosToasts.clear()
     w.window.dispose()
   })
 

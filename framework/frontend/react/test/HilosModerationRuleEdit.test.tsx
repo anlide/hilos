@@ -2,6 +2,7 @@ import { act, fireEvent, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SPINNER_DELAY_MS, hilosToasts } from '@hilos/core/base'
 
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import {
   deliver,
   el,
@@ -186,6 +187,27 @@ describe('HilosModerationRuleEdit', () => {
     expect(hilosToasts.toasts.get()).toHaveLength(1)
   })
 
+  it('closes on a page turn with its save in flight and toasts the late refusal (HIL-2657)', async () => {
+    const h = formHarness('edit')
+    h.open()
+    input('Late draft')
+    submit()
+    const sentFrom = String(h.writes().at(-1)!.requestId)
+    act(() => turnThePage())
+    expect(h.edit.opened.get()).toBe(false)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    await settle(() => h.reply(sentFrom, false))
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([
+      { message: 'The saved rule no longer matches.', severity: 'error' },
+    ])
+    h.open()
+    expect(el('hilos-action-error')).toBeNull()
+  })
+
   it('keeps a deleted row draft extractable, blocks forged submit and asks before discard', () => {
     const h = formHarness('edit')
     h.open()
@@ -270,12 +292,26 @@ describe('HilosModerationRuleEdit', () => {
       expect(field().value).toBe('New draft')
       expect(save().getAttribute('aria-busy')).toBe('true')
       expect(el('hilos-action-error')).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The old refusal still reaches the person, as a toast (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        success
+          ? []
+          : [
+              {
+                message: 'The saved rule no longer matches.',
+                severity: 'error',
+              },
+            ],
+      )
       await settle(() => h.reply())
       expect(h.edit.opened.get()).toBe(false)
-      expect(hilosToasts.toasts.get().map(({ repeats }) => repeats)).toEqual([
-        1,
-      ])
+      expect(hilosToasts.toasts.get().map(({ repeats }) => repeats)).toEqual(
+        success ? [1] : [1, 1],
+      )
       h.open()
       expect(field().value).toBe(savedRule)
       expect(save().getAttribute('aria-busy')).toBeNull()

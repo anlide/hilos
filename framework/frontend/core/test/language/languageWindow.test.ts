@@ -33,6 +33,8 @@ import {
   type HilosTabLanguage,
 } from '../../src/language/tabLanguageState.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
+import { type HilosRouter } from '../../src/routing/HilosRouter.js'
+import { bindPageTurn } from '../../src/routing/pageTurn.js'
 import { type ProjectSignal } from '../../src/base/index.js'
 import { bindImpersonation } from '../../src/session/impersonation.js'
 import { bindSessionScope } from '../../src/session/sessionScope.js'
@@ -210,6 +212,14 @@ describe('languageWindow', () => {
       const stopSignOut = bindSignOut(scopes, actions)
       const stopImpersonation = bindImpersonation(scopes, actions)
       bindSessionScope(connection, scopes)
+      const leaves: Array<() => void> = []
+      const router = {
+        onLeave(listener: () => void) {
+          leaves.push(listener)
+          return () => {}
+        },
+      } as unknown as HilosRouter
+      const stopTurns = bindPageTurn(router, scopes, connection)
       const stopChoice = bindLanguageChoiceState(connection, actions)
       const stopWindow = bindLanguageWindowSession()
       const stopTab = bindTabLanguageState(connection)
@@ -221,6 +231,7 @@ describe('languageWindow', () => {
         stopTab()
         stopWindow()
         stopChoice()
+        stopTurns()
         stopImpersonation()
         stopSignOut()
         hilosAvailableLanguages.clear()
@@ -229,16 +240,35 @@ describe('languageWindow', () => {
       function session(
         currentUser: { id: number; name: string } | null,
         impersonatedBy: { id: number; name: string } | null = null,
+        shown: 'none' | 'frozen' = 'none',
       ) {
         for (const listener of listeners) {
           listener({
             type: SIGNAL_HANDSHAKE_RESPONSE,
             data: {
               entities: { currentUser, impersonatedBy },
-              data: { accessLossReason: null },
+              data: {
+                accessLossReason: null,
+                accountStanding:
+                  currentUser === null
+                    ? null
+                    : {
+                        shown,
+                        blocked: false,
+                        frozen: shown === 'frozen',
+                        deletionEffectiveAt: null,
+                        lapsed: [],
+                        window: [],
+                        mergedInto: null,
+                        mergedIntoName: null,
+                      },
+              },
             },
           } as ProjectSignal)
         }
+      }
+      function leave(): void {
+        for (const listener of leaves) listener()
       }
       function onGermanAddress(): void {
         vi.stubGlobal('location', { href: 'https://de.example.org/tasks/12' })
@@ -262,7 +292,15 @@ describe('languageWindow', () => {
           } as ProjectSignal)
         }
       }
-      return { dispatch, resolve, reject, session, navigate, onGermanAddress }
+      return {
+        dispatch,
+        resolve,
+        reject,
+        session,
+        leave,
+        navigate,
+        onGermanAddress,
+      }
     }
 
     afterEach(() => {
@@ -371,10 +409,11 @@ describe('languageWindow', () => {
       },
     )
 
-    it('closes on sign-in, sign-out, and the start and end of impersonation', () => {
-      const { session } = bindWindow()
+    it('closes on sign-in, sign-out, the start and end of impersonation, and leaving the page', () => {
+      const { session, leave } = bindWindow()
       const ada = { id: 1, name: 'Ada' }
       const bob = { id: 2, name: 'Bob' }
+      session(null)
 
       openLanguageWindow()
       session(ada)
@@ -391,6 +430,22 @@ describe('languageWindow', () => {
       openLanguageWindow()
       session(null)
       expect(hilosLanguageWindowView.get()).toBeNull()
+
+      openLanguageWindow()
+      leave()
+      expect(hilosLanguageWindowView.get()).toBeNull()
+    })
+
+    it('stays open while the takeover strip changes its tone for the same person', () => {
+      const { session } = bindWindow()
+      const ada = { id: 1, name: 'Ada' }
+      const bob = { id: 2, name: 'Bob' }
+      session(bob, ada)
+
+      openLanguageWindow()
+      session(bob, ada, 'frozen')
+
+      expect(hilosLanguageWindowView.get()).toBe('simple')
     })
   })
 

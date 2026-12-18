@@ -510,7 +510,7 @@ describe('HilosModerationKindRulesPage', () => {
   })
 
   it.each([true, false])(
-    'disposes an in-flight Edit on unmount and ignores its late result (%s)',
+    'disposes an in-flight Edit on unmount and toasts only its late refusal (%s)',
     async (success) => {
       const { view, sent, reply } = await harness()
       await view
@@ -537,7 +537,21 @@ describe('HilosModerationKindRulesPage', () => {
       ).toMatchObject({ rowKey: '' })
       reply(String(request.requestId), success, 'hilos_moderation_rule_update')
       await flushPromises()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The refusal of the unmounted window still reaches the person (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        success
+          ? []
+          : [
+              {
+                message: 'The rule changed. Confirm again.',
+                severity: 'error',
+              },
+            ],
+      )
     },
   )
 

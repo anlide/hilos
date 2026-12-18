@@ -7,6 +7,7 @@ import {
   ScopeManager,
   pageIdentity,
   createSignal,
+  hilosToasts,
   type ActionHandle,
   type ActionLifecycle,
   type ActionResult,
@@ -24,6 +25,7 @@ import { markRaw, nextTick } from 'vue'
 
 import HilosDaemonAgentsPage from './HilosDaemonAgentsPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
+import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
 
 const views: VueWrapper[] = []
 const releases: Array<() => void> = []
@@ -505,6 +507,30 @@ describe('HilosDaemonAgentsPage restart', () => {
     h.success()
     await flushPromises()
     expect(document.querySelector('[data-id="modal"]')).toBeNull()
+  })
+
+  it('closes on a page turn with its restart in flight, and opens again only after the reply', async () => {
+    const h = restartHarness()
+    hilosToasts.clear()
+    await open(h)
+    modal('hilos-daemon-restart-confirm').click()
+    await nextTick()
+    turnThePage()
+    await flushPromises()
+    expect(document.querySelector('[data-id="modal"]')).toBeNull()
+    await open(h)
+    expect(document.querySelector('[data-id="modal"]')).toBeNull()
+    h.fail()
+    await flushPromises()
+    expect(document.querySelector('[data-id="modal"]')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Restart refused', severity: 'error' },
+    ])
+    hilosToasts.clear()
+    await open(h)
+    expect(document.querySelector('[data-id="modal"]')).not.toBeNull()
+    expect(document.body.textContent).not.toContain('Restart refused')
+    expect(h.dispatch).toHaveBeenCalledTimes(1)
   })
 
   it('keeps a refused confirmation open with the standard action error', async () => {

@@ -48,12 +48,14 @@ import {
 import {
   createOAuthLogin,
   dropOAuthAccount,
+  oauthLinkWait,
   OAUTH_POPUP_BLOCKED_MESSAGE,
   OAUTH_RETURN_MESSAGE_TYPE,
   OAUTH_WINDOW_POLL_MS,
   type HilosOAuthLogin,
   type OAuthTripOutcome,
 } from '../../src/auth/oauthLogin.js'
+import { turnThePage } from '../routing/turnThePage.js'
 import {
   OAUTH_AUTHORIZE_SIGNAL,
   OAUTH_REASON_LINK_DUPLICATE,
@@ -489,6 +491,38 @@ afterEach(() => {
   sessionStorage.clear()
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+describe('the link wait on a page turn', () => {
+  it.each(['leave', 'person', 'session'] as const)(
+    'hides on a %s turn until the trip ends and takes nothing back',
+    async (reason) => {
+      const world = tripWorld()
+      await reachProvider(world, 'link')
+      const provider = world.opened
+      expect(oauthLinkWait.get()?.intent).toBe('link')
+
+      turnThePage(reason)
+
+      expect(oauthLinkWait.get()).toBeNull()
+      expect(world.oauth.trip.get()?.phase).toBe('authorizing')
+      expect(provider?.closed).toBe(false)
+      expect(world.outcomes).toEqual([])
+
+      world.oauth.cancelOAuthTrip()
+      world.opened = providerWindow()
+      await world.oauth.startOAuthLink(GITHUB)
+      expect(oauthLinkWait.get()?.provider).toBe(GITHUB)
+    },
+  )
+
+  it('shows no wait for a sign-in trip', async () => {
+    const world = tripWorld()
+    await world.oauth.startOAuthLogin(GITHUB)
+
+    expect(world.oauth.trip.get()?.intent).toBe('login')
+    expect(oauthLinkWait.get()).toBeNull()
+  })
 })
 
 describe('the OAuth trip machine', () => {

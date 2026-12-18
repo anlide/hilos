@@ -12,13 +12,17 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { h, nextTick, ref } from 'vue'
 import {
+  bindPageTurn,
   CONNECTION_INTERACTION_COPY,
   FocusTrap,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   PROTECTED_MODE_INACTIVE,
   RT_STALENESS_FRESH,
+  ScopeManager,
   type ConnectionState,
   type HilosConnection,
+  type HilosPageTurnReason,
+  type HilosRouter,
 } from '@hilos/core/base'
 
 import {
@@ -1719,4 +1723,128 @@ describe('HilosModal (Vue) modalBusyFocusCases', () => {
   }
 
   registerModalBusyFocusCases({ it, expect }, mountVue)
+})
+
+/**
+ * Turn the page of the tab once, as the shell's binding does.
+ *
+ * @param reason `'leave'` for a leave of the navigator, `'session'` for a rotated key.
+ */
+function turnThePage(
+  reason: Exclude<HilosPageTurnReason, 'person'> = 'leave',
+): void {
+  const leaves: Array<() => void> = []
+  const rotations: Array<() => void> = []
+  const router = {
+    onLeave(listener: () => void): () => void {
+      leaves.push(listener)
+      return () => {}
+    },
+  }
+  const connection = {
+    on(event: string, listener: () => void): () => void {
+      if (event === 'sessionRotate') rotations.push(listener)
+      return () => {}
+    },
+  }
+  const release = bindPageTurn(
+    router as unknown as HilosRouter,
+    new ScopeManager(),
+    connection as unknown as HilosConnection,
+  )
+  for (const turn of reason === 'leave' ? leaves : rotations) turn()
+  release()
+}
+
+describe('HilosModal and the page turn', () => {
+  /**
+   * An open dialog under a parent that holds its open state, as v-model does.
+   *
+   * @param closeOnPageTurn The modal's prop, or nothing for its default.
+   */
+  function mountOpen(
+    closeOnPageTurn?: (reason: HilosPageTurnReason) => boolean,
+  ) {
+    const open = ref(true)
+    const busy = ref(false)
+    const canceled = vi.fn()
+    const wrapper = mount({
+      render: () =>
+        h(
+          HilosModal,
+          {
+            modelValue: open.value,
+            busy: busy.value,
+            confirmOnClose: true,
+            title: 'Edit',
+            closeOnPageTurn,
+            onCancel: canceled,
+            'onUpdate:modelValue': (value: boolean) => {
+              open.value = value
+            },
+          },
+          {
+            default: () =>
+              h('input', { 'data-autofocus': '', 'data-id': 'field' }),
+          },
+        ),
+    })
+
+    return { wrapper, open, busy, canceled }
+  }
+
+  it('closes the open dialog past busy and the confirm step, and the parent hears it', async () => {
+    const { open, busy, canceled } = mountOpen()
+    await flushPromises()
+    closeButton()?.click()
+    await flushPromises()
+    expect(document.querySelector('[data-id="modal-confirm"]')).not.toBeNull()
+    busy.value = true
+    await flushPromises()
+
+    turnThePage()
+    await flushPromises()
+
+    expect(open.value).toBe(false)
+    expect(canceled).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('[data-id="modal"]')).toBeNull()
+    expect(document.querySelector('[data-id="modal-confirm"]')).toBeNull()
+  })
+
+  it('keeps the dialog for a reason closeOnPageTurn refuses and closes on one it accepts', async () => {
+    const { open } = mountOpen((reason) => reason !== 'leave')
+    await flushPromises()
+
+    turnThePage('leave')
+    await flushPromises()
+    expect(open.value).toBe(true)
+    expect(document.querySelector('[data-id="modal"]')).not.toBeNull()
+
+    turnThePage('session')
+    await flushPromises()
+    expect(open.value).toBe(false)
+  })
+
+  it('follows no turn once closed or unmounted, and follows again when reopened', async () => {
+    const { wrapper, open, canceled } = mountOpen()
+    await flushPromises()
+    open.value = false
+    await flushPromises()
+    turnThePage()
+    await flushPromises()
+    expect(canceled).not.toHaveBeenCalled()
+
+    open.value = true
+    await flushPromises()
+    turnThePage()
+    await flushPromises()
+    expect(open.value).toBe(false)
+    expect(canceled).toHaveBeenCalledTimes(1)
+
+    open.value = true
+    await flushPromises()
+    wrapper.unmount()
+    turnThePage()
+    expect(canceled).toHaveBeenCalledTimes(1)
+  })
 })

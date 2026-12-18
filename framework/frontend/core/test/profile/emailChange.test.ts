@@ -22,6 +22,7 @@ import {
   bindProfileFlows,
   createHilosProfileEmailChangeActions,
   createHilosProfileEmailChangeFlow,
+  hilosToasts,
   profileFlowsSchema,
   SIGNAL_PROFILE_FLOWS,
   type ActionHandle,
@@ -443,6 +444,36 @@ describe('profile email change window', () => {
     expect(flow.refusal.get()).toBe('That code is not right')
     expect(flow.currentCode.get()).toBe('000000')
     expect(flow.busy.get()).toBe(false)
+  })
+
+  it('toasts the late refusal of a step whose window closed (HIL-2657)', async () => {
+    let refuse!: (error: ActionError) => void
+    const { flow } = setup({
+      profile_change_email_current_confirm: new Promise((_resolve, fail) => {
+        refuse = fail
+      }),
+    })
+    await flow.open('old@example.com')
+    await flow.submit()
+    flow.currentCode.set('000000')
+    const submitting = flow.submit()
+    flow.close()
+    refuse(
+      new ActionError(
+        'profile_change_email_current_confirm',
+        'fail',
+        'That code is not right',
+      ),
+    )
+    await submitting
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.refusal.get()).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'That code is not right', severity: 'error' }])
+    hilosToasts.clear()
   })
 
   it('says the server was not reached when a step got no verdict', async () => {

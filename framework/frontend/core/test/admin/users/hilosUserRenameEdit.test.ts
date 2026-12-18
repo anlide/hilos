@@ -1,8 +1,9 @@
 // Covers what is the person card's name window's own over the row-edit
 // session (HIL-1279): the bounds of a name, the success by the live name
 // reaching the one sent, the refusal, a late landing after the window closed,
-// and the refusal forgotten on open and close.
-import { describe, expect, it } from 'vitest'
+// and the refusal forgotten on open and close; a refusal that arrives after
+// its opening ended comes as a toast (HIL-2657).
+import { afterEach, describe, expect, it } from 'vitest'
 import {
   createHilosUserRenameEdit,
   HILOS_USER_NAME_MAX,
@@ -14,6 +15,7 @@ import {
 } from '../../../src/admin/users/hilosUsers.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { hilosToasts } from '../../../src/state/toasts.js'
 
 function harness(name: HilosUserDetailRow['name'] = 'Ann') {
   const detail = createSignal<HilosUserDetailRow | undefined>({
@@ -124,5 +126,90 @@ describe('person card name window', () => {
     edit.save()
     expect(sent).toEqual([])
     expect(edit.opened.get()).toBe(true)
+  })
+})
+
+describe('a rename whose window closed before the answer (HIL-2657)', () => {
+  afterEach(() => hilosToasts.clear())
+
+  /** The toasts shown so far, by their words, severity and repeats. */
+  function toasts(): { message: string; severity: string; repeats: number }[] {
+    return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+      message,
+      severity,
+      repeats,
+    }))
+  }
+
+  /** Open the window, send a new name and leave the answer out. */
+  function sentBob() {
+    const world = harness()
+    world.edit.open()
+    world.edit.setForm({ name: 'Bob' })
+    world.edit.save()
+
+    return world
+  }
+
+  it('toasts the refusal and leaves the reopened window clean', () => {
+    const { edit, renameError } = sentBob()
+    edit.close()
+    edit.open()
+
+    renameError.set('That name is taken')
+
+    expect(edit.opened.get()).toBe(true)
+    expect(edit.saving.get()).toBe(false)
+    expect(renameError.get()).toBeNull()
+    expect(toasts()).toEqual([
+      { message: 'That name is taken', severity: 'error', repeats: 1 },
+    ])
+  })
+
+  it('toasts the refusal of a window its page released', () => {
+    const { edit, renameError } = sentBob()
+    edit.dispose()
+
+    renameError.set('That name is taken')
+
+    expect(renameError.get()).toBeNull()
+    expect(toasts()).toEqual([
+      { message: 'That name is taken', severity: 'error', repeats: 1 },
+    ])
+  })
+
+  it('stops listening once the name lands', () => {
+    const { edit, renameError, renameTo } = sentBob()
+    edit.close()
+    renameTo('Bob')
+
+    renameError.set('A refusal of nothing sent from here')
+
+    expect(toasts()).toEqual([])
+  })
+
+  it('keeps the refusal of the open window in its plate, with no toast', () => {
+    const { edit, renameError } = sentBob()
+
+    renameError.set('That name is taken')
+
+    expect(edit.opened.get()).toBe(true)
+    expect(edit.saving.get()).toBe(false)
+    expect(renameError.get()).toBe('That name is taken')
+    expect(toasts()).toEqual([])
+  })
+
+  it('leaves the refusal to the opening that sent last', () => {
+    const { edit, renameError } = sentBob()
+    edit.close()
+    edit.open()
+    edit.setForm({ name: 'Carl' })
+    edit.save()
+
+    renameError.set('That name is taken')
+
+    expect(edit.saving.get()).toBe(false)
+    expect(renameError.get()).toBe('That name is taken')
+    expect(toasts()).toEqual([])
   })
 })

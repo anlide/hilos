@@ -134,9 +134,10 @@ function openEnable(): void {
   enableOpen.value = true
 }
 
+// An action in flight does not hold a window of this page: a page change closes
+// it, and its opener waits for the reply before the window opens again.
 function closeEnable(): void {
-  // The controlled model guards the header's close button as well as Cancel.
-  if (!enableBusy.value) enableOpen.value = false
+  enableOpen.value = false
 }
 
 async function submitEnable(): Promise<void> {
@@ -161,7 +162,7 @@ function openDisable(): void {
 }
 
 function closeDisable(): void {
-  if (!disableBusy.value) disableOpen.value = false
+  disableOpen.value = false
 }
 
 async function submitDisable(): Promise<void> {
@@ -192,7 +193,6 @@ function openPass(): void {
 }
 
 function closePass(): void {
-  if (passBusy.value) return
   passOpen.value = false
   pass.value = null
   passStep.value = 'confirm'
@@ -246,7 +246,6 @@ function openRestorePass(): void {
 }
 
 function closeRestorePass(): void {
-  if (restorePassBusy.value) return
   restorePassOpen.value = false
   restorePass.value = null
   restorePassStep.value = 'confirm'
@@ -288,7 +287,7 @@ function openRestoreOpen(): void {
 }
 
 function closeRestoreOpen(): void {
-  if (!restoreOpenBusy.value) restoreOpenOpen.value = false
+  restoreOpenOpen.value = false
 }
 
 async function submitRestoreOpen(): Promise<void> {
@@ -313,7 +312,7 @@ function openRestoreClose(): void {
 }
 
 function closeRestoreClose(): void {
-  if (!restoreCloseBusy.value) restoreCloseOpen.value = false
+  restoreCloseOpen.value = false
 }
 
 async function submitRestoreClose(): Promise<void> {

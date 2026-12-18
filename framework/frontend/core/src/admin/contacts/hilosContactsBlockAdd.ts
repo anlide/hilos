@@ -132,7 +132,9 @@ export function createHilosContactsBlockAdd(
       }
     },
     close() {
-      if (!saving.get()) reset()
+      // A save in flight does not hold the window: a page change closes it,
+      // and its reply belongs to this opening only.
+      reset()
     },
     dispose() {
       for (const off of teardown.splice(0)) off()

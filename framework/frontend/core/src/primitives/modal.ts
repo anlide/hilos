@@ -9,8 +9,18 @@
 // close-decision logic (busy guard included), identical across the view layers
 // (multiframework-core.md). Config arrives as getters so a view keeps it
 // reactive; closing is a callback the view wires to its own close event.
+// A page change closes the open dialog: from its opening to its closing the
+// controller follows the page-turn counter, and a turn closes it through that
+// same callback, past busy, the interaction block and the confirm step — the
+// draft leaves with the page it was written for.
 
-import { createSignal, type ReadonlySignal } from '../state/signal.js'
+import { hilosPageTurn, type HilosPageTurnReason } from '../routing/pageTurn.js'
+import {
+  createSignal,
+  subscribeSignal,
+  type ReadonlySignal,
+  type Unsubscribe,
+} from '../state/signal.js'
 
 /** Options for {@link createModalController}. */
 export interface ModalControllerOptions {
@@ -31,6 +41,14 @@ export interface ModalControllerOptions {
    * Defaults to false. This blocks user gestures without starting loading.
    */
   interactionBlocked?: () => boolean
+  /**
+   * Whether a page turn of this reason closes the open dialog; read on each
+   * turn. Defaults to true for every reason. A turn it refuses leaves the
+   * dialog open and watching, and the next turn is asked again.
+   *
+   * @param reason Why the page turned.
+   */
+  closeOnPageTurn?: (reason: HilosPageTurnReason) => boolean
   /** Actually close the dialog — the view wires its own close event here. */
   onClose: () => void
 }
@@ -61,8 +79,16 @@ export interface ModalController {
   discard(): void
   /** Keep editing: leave the confirm step unless busy or interaction is blocked. */
   keepEditing(): void
-  /** Clear the confirm step; call it when the dialog (re)opens. */
+  /**
+   * Clear the confirm step and start following the page turns: one after this
+   * call closes the dialog. Call it when the dialog (re)opens.
+   */
   reset(): void
+  /**
+   * Clear the confirm step and stop following the page turns. Call it when the
+   * dialog closes or its view goes away.
+   */
+  release(): void
 }
 
 /**
@@ -79,6 +105,14 @@ export function createModalController(
   const closeOnBackdrop = options.closeOnBackdrop ?? (() => true)
   const busy = options.busy ?? (() => false)
   const interactionBlocked = options.interactionBlocked ?? (() => false)
+  const closeOnPageTurn = options.closeOnPageTurn ?? (() => true)
+  let stopTurns: Unsubscribe | null = null
+
+  function release(): void {
+    stopTurns?.()
+    stopTurns = null
+    confirmVisible.set(false)
+  }
 
   function requestClose(): void {
     if (busy() || interactionBlocked()) {
@@ -133,7 +167,15 @@ export function createModalController(
       confirmVisible.set(false)
     },
     reset(): void {
-      confirmVisible.set(false)
+      release()
+      stopTurns = subscribeSignal(hilosPageTurn, (turn) => {
+        // A turn moved the counter, so it carries its reason.
+        if (closeOnPageTurn(turn.reason!)) {
+          release()
+          options.onClose()
+        }
+      })
     },
+    release,
   }
 }

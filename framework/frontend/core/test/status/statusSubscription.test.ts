@@ -5,9 +5,11 @@ import {
   STATUS_SUBSCRIPTION_COPY,
   STATUS_UNSUBSCRIBE_PREVIEW_ACTION,
 } from '../../src/status/index.js'
+import { createModalController } from '../../src/primitives/modal.js'
 import { hilosToasts } from '../../src/state/toasts.js'
 import { subscribeSignal } from '../../src/state/signal.js'
 import { harness, openStatusWireSocket } from '../admin/status/fixtures.js'
+import { turnThePage } from '../routing/turnThePage.js'
 import {
   readWireContract,
   type WireContractCase,
@@ -365,7 +367,6 @@ describe('public Status subscription', () => {
     expect(h.controller.requestId.get()).toBe('2')
     const submit = h.controller.submit()
     h.navigate(fragment('confirm'))
-    h.controller.close()
     expect(await h.controller.submit()).toBe(false)
     expect(h.controller.requestId.get()).toBe('3')
     expect(h.sent).toHaveLength(3)
@@ -710,8 +711,6 @@ describe('public Status subscription', () => {
       },
     ])
     h.controller.setDraft({ email: 'other@example.net' })
-    h.controller.close()
-    h.controller.open()
     expect(await h.controller.submit()).toBe(false)
     expect(h.controller.draft.get()).toEqual({ email: ' Reader@Example.NET ' })
     expect(h.controller.busy.get()).toBe(true)
@@ -731,6 +730,56 @@ describe('public Status subscription', () => {
     expect(h.controller.loading.get()).toBe(false)
     expect(h.controller.draft.get()).toEqual({ email: '' })
     expect(toast).not.toHaveBeenCalled()
+    h.dispose()
+  })
+
+  it('closes on a page turn with its request in flight; the late replies touch only a toast', async () => {
+    const h = setup()
+    const toast = vi.spyOn(hilosToasts, 'push')
+    h.controller.start()
+    const modal = createModalController({
+      busy: () => h.controller.busy.get(),
+      onClose: () => h.controller.close(),
+    })
+    const send = (email: string) => {
+      h.controller.open()
+      modal.reset()
+      h.controller.setDraft({ email })
+      return h.controller.submit()
+    }
+
+    const first = send('first@example.net')
+    turnThePage('session')
+    expect(h.controller.dialog.get()).toBe(false)
+    expect(h.controller.busy.get()).toBe(false)
+    h.controller.open()
+    modal.reset()
+    h.controller.setDraft({ email: 'next@example.net' })
+    h.answer({ status: 'check_inbox' }, 0)
+    expect(await first).toBe(false)
+    expect(h.controller.dialog.get()).toBe(true)
+    expect(h.controller.success.get()).toBeNull()
+    expect(h.controller.draft.get()).toEqual({ email: 'next@example.net' })
+    expect(toast).not.toHaveBeenCalled()
+
+    const second = h.controller.submit()
+    turnThePage('session')
+    expect(h.controller.dialog.get()).toBe(false)
+    h.controller.open()
+    modal.reset()
+    h.emit('actionError', {
+      action: 'status_subscribe',
+      requestId: h.sent[1]!.requestId,
+      reason: 'This address cannot subscribe.',
+    })
+    expect(await second).toBe(false)
+    expect(h.controller.dialog.get()).toBe(true)
+    expect(h.controller.error.get()).toBeNull()
+    expect(h.controller.busy.get()).toBe(false)
+    expect(toast).toHaveBeenCalledWith('This address cannot subscribe.', {
+      severity: 'error',
+    })
+    modal.release()
     h.dispose()
   })
 

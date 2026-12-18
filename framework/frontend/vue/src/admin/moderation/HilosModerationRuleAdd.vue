@@ -11,7 +11,7 @@ import HilosModal from '../../HilosModal.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { useLookOnly } from '../../hilosAdminViewMode.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 
 const props = defineProps<{ add: HilosModerationRuleAdd }>()
 const copy = HILOS_MODERATION_RULE_ADD_COPY
@@ -32,9 +32,14 @@ const title = computed(() =>
   target.value ? copy.title(target.value.title) : copy.open,
 )
 
-function createAction() {
-  // A rule refusal validates this field; keep it beside the draft, without a toast.
-  return useTrackedAction({ toast: false })
+function createAction(): TrackedAction {
+  // A rule refusal validates this field; keep it beside the draft, without a toast;
+  // a closed opening's refusal is toasted instead.
+  const runner: TrackedAction = useTrackedAction({
+    toast: false,
+    isCurrent: () => action.value === runner && props.add.openState.get(),
+  })
+  return runner
 }
 
 const action = shallowRef(createAction())

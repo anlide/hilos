@@ -38,6 +38,7 @@ import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { applyServerTime } from '../../../src/session/serverClock.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { hilosToasts } from '../../../src/state/toasts.js'
 import { deferred, Socket } from '../../status/fixtures.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import { withLegalPageAnswer } from './legalPageWire.js'
@@ -153,11 +154,12 @@ async function withAcceptanceOrder(
  * A page, its frames and its actions; the step-up answers by `stepUp`.
  *
  * @param stepUp How the server answers the opening of the step.
- * @param exportReply What the order itself answers: success, or a refusal.
+ * @param exportReply What the order itself answers: success, a refusal, or a
+ *   reply the test settles later.
  */
 function world(
   stepUp: 'skip' | 'ask' | 'refused' = 'skip',
-  exportReply: Error | null = null,
+  exportReply: Error | Promise<unknown> | null = null,
 ) {
   const listeners = new Set<(frame: ProjectSignal) => void>()
   const scopes = new ScopeManager()
@@ -194,7 +196,9 @@ function world(
           done:
             reply instanceof Error
               ? Promise.reject(reply)
-              : Promise.resolve({ reply }),
+              : reply instanceof Promise
+                ? reply.then((value) => ({ reply: value }))
+                : Promise.resolve({ reply }),
         }
       },
     },
@@ -554,6 +558,39 @@ describe('createHilosLegalAcceptancesExport', () => {
     await pending
 
     expect(w.names()).toEqual(['hilos_step_up_start'])
+    exporter.dispose()
+  })
+
+  it('toasts the late refusal of an order whose window closed (HIL-2657)', async () => {
+    let refuse!: (error: ActionError) => void
+    const w = world(
+      'ask',
+      new Promise((_resolve, fail) => {
+        refuse = fail
+      }),
+    )
+    const exporter = createHilosLegalAcceptancesExport(w.context, w.table)
+    exporter.start()
+    await exporter.export()
+    exporter.stepUp.password.set('a proof')
+    const confirming = exporter.confirm()
+    await vi.waitFor(() =>
+      expect(w.names()).toContain('legal_acceptances_export'),
+    )
+    exporter.close()
+    refuse(
+      new ActionError('legal_acceptances_export', 'fail', 'Export refused.'),
+    )
+    await confirming
+
+    expect(exporter.open.get()).toBe(false)
+    expect(exporter.refusal.get()).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'Export refused.', severity: 'error' }])
+    hilosToasts.clear()
     exporter.dispose()
   })
 

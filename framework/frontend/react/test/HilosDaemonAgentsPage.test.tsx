@@ -19,6 +19,7 @@ import {
   type ActionResult,
   createSignal,
   HilosPages,
+  hilosToasts,
   type HilosConnection,
   type HilosRouter,
   type PageRouteMatch,
@@ -26,6 +27,7 @@ import {
 import { type HilosDaemonNodeHeading } from '@hilos/core/admin/daemon'
 import { HilosDaemonAgentsPage } from '../src/admin/daemon/HilosDaemonAgentsPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 const releases: Array<() => void> = []
 const UNAVAILABLE_REASON =
@@ -435,6 +437,27 @@ describe('HilosDaemonAgentsPage', () => {
     expect(button(h).disabled).toBe(true)
     expect(button(h).getAttribute('aria-disabled')).toBe('true')
     await h.success()
+  })
+  it('closes on a page turn with its restart in flight, and opens again only after the reply', async () => {
+    const h = ready()
+    hilosToasts.clear()
+    open(h)
+    fireEvent.click(button(h))
+    expect(h.dispatch).toHaveBeenCalledTimes(1)
+    act(() => turnThePage())
+    expect(h.find('modal')).toBeNull()
+    open(h)
+    expect(h.find('modal')).toBeNull()
+    await h.fail()
+    expect(h.find('modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Restart refused', severity: 'error' },
+    ])
+    hilosToasts.clear()
+    open(h)
+    expect(h.find('modal')).not.toBeNull()
+    expect(h.find('modal')?.textContent).not.toContain('Restart refused')
+    expect(h.dispatch).toHaveBeenCalledTimes(1)
   })
   it('keeps a refusal in the modal and clears it on a new confirmation', async () => {
     const h = ready()

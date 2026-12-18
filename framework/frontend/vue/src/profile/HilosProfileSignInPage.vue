@@ -110,10 +110,12 @@ const remaining = computed(() =>
     .join(', '),
 )
 const unlinkAction = useTrackedAction()
+// An unlink in flight does not hold the window: a page change closes it, and
+// askUnlink waits for the reply before the window opens again.
 const unlinkOpen = computed({
   get: () => unlinkKey.value !== null,
   set: (open) => {
-    if (!open && !unlinkAction.busy.value) unlinkKey.value = null
+    if (!open) unlinkKey.value = null
   },
 })
 function askUnlink(method: HilosProfileSignInMethod): void {

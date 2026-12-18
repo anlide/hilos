@@ -1453,7 +1453,15 @@ export class HilosUserPage {
   protected readonly cancelAvailable = signal(false)
   protected readonly cancelPending = signal(false)
   protected readonly mergeSelectable = signal<ReadonlySet<number>>(new Set())
-  protected readonly cancelAction = createHilosTrackedAction({ toast: false })
+  // One runner serves every opening of the merge window, so a cancel remembers
+  // the opening it left; a refusal of a closed opening is toasted, not drawn.
+  protected readonly cancelAction = createHilosTrackedAction({
+    toast: false,
+    isCurrent: () =>
+      this.mergeWindowOpen() && this.cancelSentFrom === this.mergeViewOpening,
+  })
+  private mergeViewOpening = 0
+  private cancelSentFrom = 0
   protected readonly mergeCopy = HILOS_USER_MERGE_COPY
   protected readonly mergeWindowCopy = HILOS_ACCOUNT_MERGE_WINDOW_COPY
   protected readonly cancelCopy = HILOS_ACCOUNT_MERGE_CANCEL_COPY
@@ -1984,8 +1992,10 @@ export class HilosUserPage {
     }
   }
 
+  // A takeover in flight does not hold the window: a page change closes it, and
+  // the opener waits for the reply before the window opens again.
   protected onImpersonateOpenChange(open: boolean): void {
-    if (!open && !this.impersonateAction.busy()) {
+    if (!open) {
       this.impersonateTarget.set(null)
     }
   }
@@ -2047,6 +2057,7 @@ export class HilosUserPage {
   }
 
   protected openMergeView(): void {
+    this.mergeViewOpening += 1
     this.mergeAction.clearError()
     this.cancelAction.clearError()
     this.mergeWindow?.open()
@@ -2055,6 +2066,7 @@ export class HilosUserPage {
   protected cancelMerge(): void {
     const handle = this.mergeCancel?.cancel()
     if (handle) {
+      this.cancelSentFrom = this.mergeViewOpening
       void this.cancelAction.run(handle)
     }
   }
@@ -2106,6 +2118,7 @@ export class HilosUserPage {
   protected onMergeOpenChange(open: boolean): void {
     this.mergeOpen.set(open)
     if (!open) {
+      this.mergeViewOpening += 1
       this.mergeCandidates?.dispose()
       this.mergeWindow?.close()
       this.cancelAction.clearError()

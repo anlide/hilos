@@ -14,8 +14,10 @@ import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../../../src/connection/actionLifecycle.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { TableViewportController } from '../../../src/table/TableViewportController.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import {
   countryActionProofs,
@@ -588,7 +590,6 @@ describe('country name window', () => {
           expect(h.window.saving.get()).toBe(true)
           expect(h.window.saveAvailable.get()).toBe(true)
           expect(h.window.canSave.get()).toBe(false)
-          h.window.close()
           expect(h.window.opened.get()).toBe(true)
           expect(h.window.open('47', h.localeId)).toBe(false)
           await h.window.save(run)
@@ -925,7 +926,7 @@ describe('country name window', () => {
   )
 
   it.each([null, 'Original'])(
-    'guards busy close/reentry and ignores an old route ack (%s)',
+    'guards busy reentry and ignores an old route ack (%s)',
     async (name) => {
       const h = harness({
         ...original,
@@ -937,7 +938,6 @@ describe('country name window', () => {
       const p = pending()
       const saved = h.window.save(p.run)
       expect(h.window.saving.get()).toBe(true)
-      h.window.close()
       expect(h.window.opened.get()).toBe(true)
       expect(h.window.open('47')).toBe(false)
       await h.window.save(vi.fn())
@@ -1024,6 +1024,54 @@ describe('country name window', () => {
       expect(h.window.opened.get()).toBe(false)
       expect(h.controller.focusedRow.get()?.code).toBe('qw')
       h.controller.releaseFocus()
+    },
+  )
+
+  it.each([null, 'Original'])(
+    'closes on a page turn with its save in flight; the late replies leave the next opening alone (%s)',
+    async (name) => {
+      const h = harness({
+        ...original,
+        nameId: name === null ? null : 301,
+        name,
+      })
+      const modal = createModalController({
+        busy: () => h.window.saving.get(),
+        onClose: () => h.window.close(),
+      })
+      const reopen = (draft: string) => {
+        expect(h.window.open('47')).toBe(true)
+        modal.reset()
+        h.window.patchForm({ name: draft })
+      }
+
+      reopen('First')
+      const first = pending()
+      const firstSave = h.window.save(first.run)
+      expect(h.window.saving.get()).toBe(true)
+      turnThePage('session')
+      expect(h.window.opened.get()).toBe(false)
+      expect(h.window.saving.get()).toBe(false)
+      reopen('Next')
+      first.finish(true)
+      await firstSave
+      expect(h.window.opened.get()).toBe(true)
+      expect(h.window.form.get().name).toBe('Next')
+      expect(h.window.saving.get()).toBe(false)
+      expect(h.controller.focusedRow.get()?.rowKey).toBe('47')
+
+      const second = pending()
+      const secondSave = h.window.save(second.run)
+      turnThePage('leave')
+      expect(h.window.opened.get()).toBe(false)
+      reopen('Third')
+      second.finish(false)
+      await secondSave
+      expect(h.window.opened.get()).toBe(true)
+      expect(h.window.form.get().name).toBe('Third')
+      expect(h.window.saving.get()).toBe(false)
+      modal.release()
+      h.window.dispose()
     },
   )
 

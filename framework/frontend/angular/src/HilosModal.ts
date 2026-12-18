@@ -32,7 +32,11 @@
 // footer, because a long technical text almost always has to be carried
 // somewhere else, and the rule for showing such a text belongs here rather than
 // to every page that has one (rules-and-violations.md, section E). Open
-// state is two-way (`[(open)]`); it traps Tab focus and returns focus to the
+// state is two-way (`[(open)]`). A page change closes an open dialog — the tab
+// left the page, another person stands behind the session, or the session was
+// replaced — past busy and the confirm step, through the same `open` model and
+// `cancel`; `closeOnPageTurn` keeps it for a reason it refuses, and the core
+// modal controller decides. It traps Tab focus and returns focus to the
 // opener on close, and is keyboard- and ARIA-labelled (a11y ships in v1). With
 // confirmOnClose, an Esc/backdrop/close attempt raises a confirm step standing
 // as a second layer over the modal — its own backdrop and one step narrower
@@ -84,6 +88,7 @@ import {
   leaveModalLayer,
   lockBodyScroll,
   type FocusPlacement,
+  type HilosPageTurnReason,
   type ModalLayerOwner,
   type ScrollLockOwner,
   unlockBodyScroll,
@@ -340,6 +345,16 @@ export class HilosModal {
   /** Close on a backdrop click (through the confirm guard). */
   readonly closeOnBackdrop = input(true)
   /**
+   * Whether a page change of this reason closes the open dialog — the tab left
+   * the page, another person stands behind the session, or the session was
+   * replaced. Not given, every page change closes it. The close goes past
+   * `busy` and the confirm step, and the parent hears it as any other: `open`
+   * turns false, then `cancel`.
+   */
+  readonly closeOnPageTurn = input<
+    ((reason: HilosPageTurnReason) => boolean) | undefined
+  >(undefined)
+  /**
    * The dialog's request is in flight: the header close button turns natively
    * disabled, and neither Escape, a backdrop click, nor the `requestClose` the
    * `modalActions` template receives closes the dialog or raises the confirm
@@ -400,6 +415,7 @@ export class HilosModal {
     closeOnBackdrop: () => this.closeOnBackdrop(),
     busy: () => this.busy(),
     interactionBlocked: () => this.interaction.blocked.get(),
+    closeOnPageTurn: (reason) => this.closeOnPageTurn()?.(reason) ?? true,
     onClose: () => {
       this.open.set(false)
       this.cancel.emit()
@@ -479,6 +495,7 @@ export class HilosModal {
         if (body) this.trap.setBusy(root, body, this.busy(), placement)
       })
       onCleanup(() => {
+        this.modal.release()
         unlockBodyScroll(this.scrollLockOwner)
         leaveModalLayer(this.modalLayerOwner)
         this.trap.release()

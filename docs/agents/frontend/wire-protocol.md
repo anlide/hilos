@@ -810,6 +810,24 @@ gives the ticket to the arriving connection. A presented cookie naming no sessio
 is replaced there too, except when a ticket cookie accompanied it: a lost ticket
 must not create an endless replacement-ticket/reconnect loop.
 
+**The tab with the ticket tells the other tabs of its browser.** On receiving
+`hilos_session_rotate` the client posts an empty message on the browser's
+`BroadcastChannel` named `hilos.session-turn` (`HILOS_SESSION_TURN_CHANNEL`,
+`framework/frontend/core/src/routing/pageTurn.ts`). The other tabs of the same
+browser, which share the session through its cookie, count it as a page change
+by a new session ([rules-and-violations.md](rules-and-violations.md), section E,
+"A page change closes any open window") — unless the last answer they heard
+already named another person, and no message came between that answer and the
+one before it: a sign-out tells them so before its ticket leaves, and they count
+that exit once, as the tab with the ticket does. A sign-in reaches them only on
+their reconnect, after the message, so a window its answer raises there stays;
+that answer is the same exchange as the message, and the next message — a
+guest's lapsed session replaced by another guest's — counts again. The same
+holds for an exit a tab hears only on its reconnect, after the message, when its
+socket was down as the ticket left. The message carries nothing — the ticket
+never leaves the tab that received it — nothing is written to browser storage,
+and the wire gains no frame and no field.
+
 **The reconnect waits for the replies the socket is still owed.** The rotation
 signal is emitted from inside the action handler that logged in, so the action's
 own `::success` is behind it on the wire; reconnecting on arrival would throw

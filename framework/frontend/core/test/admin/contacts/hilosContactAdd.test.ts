@@ -18,10 +18,12 @@ import {
   HilosConnection,
   type WebSocketLike,
 } from '../../../src/connection/HilosConnection.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { Socket } from '../../status/fixtures.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 
 const cleanups: Array<() => void> = []
@@ -304,12 +306,11 @@ describe('createHilosContactAdd', () => {
     expect(h.add.submitAvailable.get()).toBe(true)
     expect(h.add.canSubmit.get()).toBe(false)
 
-    // Edits, reopen, close, and duplicate submits are blocked while saving.
+    // Edits, reopen and duplicate submits are blocked while saving.
     h.add.setValue('changed')
     h.add.setLabel('changed')
     h.add.setType('email')
     h.add.setBlockId(2)
-    h.add.close()
     h.add.open(2)
     await h.add.submit(h.run)
     expect(h.sent).toHaveLength(1)
@@ -417,6 +418,54 @@ describe('createHilosContactAdd', () => {
     expect(h.add.openState.get()).toBe(true)
     expect(h.add.draft.get().value).toBe('second@example.com')
     expect(h.add.saving.get()).toBe(false)
+  })
+
+  it('closes on a page turn with its save in flight; the late replies touch only the runner', async () => {
+    const h = setup()
+    const modal = createModalController({
+      busy: () => h.add.saving.get(),
+      onClose: () => h.add.close(),
+    })
+    const reopen = (blockId: number, value: string) => {
+      h.add.open(blockId)
+      modal.reset()
+      h.add.setValue(value)
+    }
+
+    reopen(1, 'first@example.com')
+    const first = h.add.submit(h.run)
+    const firstId = String(h.sent[0]!.requestId)
+    turnThePage('session')
+    expect(h.add.openState.get()).toBe(false)
+    expect(h.add.saving.get()).toBe(false)
+    reopen(2, 'next@example.com')
+    h.reply(firstId, true)
+    await first
+    expect(h.add.openState.get()).toBe(true)
+    expect(h.add.draft.get()).toMatchObject({
+      blockId: 2,
+      value: 'next@example.com',
+    })
+    expect(h.add.saving.get()).toBe(false)
+
+    const second = h.add.submit(h.run)
+    const secondId = String(h.sent[1]!.requestId)
+    turnThePage('leave')
+    expect(h.add.openState.get()).toBe(false)
+    reopen(1, 'third@example.com')
+    h.reply(secondId, false, 'Enter a valid email address.')
+    await second
+    expect(h.add.openState.get()).toBe(true)
+    expect(h.add.draft.get()).toMatchObject({
+      blockId: 1,
+      value: 'third@example.com',
+    })
+    expect(h.add.saving.get()).toBe(false)
+    // The refusal reaches the view's runner, which owns its toast.
+    expect(h.failures).toEqual([
+      expect.objectContaining({ message: 'Enter a valid email address.' }),
+    ])
+    modal.release()
   })
 
   it('sends the add request and settles saved and refused answers from its wire contract sample', async () => {

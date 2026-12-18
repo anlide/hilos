@@ -15,6 +15,7 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../../state/signal.js'
+import { hilosToasts } from '../../state/toasts.js'
 import { bindTableViewport } from '../../subscription/bindTableViewport.js'
 import { type HilosTableColumnOf } from '../../table/hilosTableColumn.js'
 import { TableViewportController } from '../../table/TableViewportController.js'
@@ -464,7 +465,9 @@ export function createHilosStatusSubscriberController(
       dialog.set(Object.freeze({ subscriberId: row.id, email: row.email }))
     },
     close() {
-      if (!disposed && !busy.get()) reset()
+      // A request in flight does not hold the window: a page change closes it,
+      // and its reply belongs to this opening only.
+      if (!disposed) reset()
     },
     async submit() {
       if (
@@ -497,24 +500,27 @@ export function createHilosStatusSubscriberController(
         success.set(result.message ?? HILOS_STATUS_SUBSCRIBERS_COPY.removed)
         return true
       } catch (caught) {
-        if (
-          disposed ||
-          started !== round ||
-          openedScope !== context.scopes.page()
-        )
-          return false
         const actionFailure = caught instanceof ActionError ? caught : null
-        failure.set(actionFailure)
         const uncertain =
           actionFailure !== null && actionFailure.outcome !== 'fail'
-        unconfirmed.set(uncertain)
-        error.set(
+        const message =
           actionFailure?.outcome === 'fail'
             ? actionFailure.message
             : uncertain
               ? HILOS_STATUS_SUBSCRIBERS_COPY.unconfirmed
-              : HILOS_STATUS_SUBSCRIBERS_COPY.localFailure,
-        )
+              : HILOS_STATUS_SUBSCRIBERS_COPY.localFailure
+        if (
+          disposed ||
+          started !== round ||
+          openedScope !== context.scopes.page()
+        ) {
+          // The opening that sent it is gone: its refusal still reaches the person.
+          hilosToasts.push(message, { severity: 'error' })
+          return false
+        }
+        failure.set(actionFailure)
+        unconfirmed.set(uncertain)
+        error.set(message)
         return false
       } finally {
         if (!disposed && started === round) {

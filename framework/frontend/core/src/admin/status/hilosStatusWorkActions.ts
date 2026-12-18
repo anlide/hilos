@@ -26,6 +26,7 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../../state/signal.js'
+import { hilosToasts } from '../../state/toasts.js'
 import {
   createIntlDateTimeZoneAdapter,
   type DateTimeZoneAdapter,
@@ -193,19 +194,23 @@ function createWorkRequest(context: HilosStatusWorksContext) {
         success.set(result.message ?? message)
         return true
       } catch (caught) {
-        if (!relevant()) return false
         const actionFailure = caught instanceof ActionError ? caught : null
         const uncertain =
           actionFailure !== null && actionFailure.outcome !== 'fail'
-        failure.set(actionFailure)
-        unconfirmed.set(uncertain)
-        error.set(
+        const message =
           actionFailure?.outcome === 'fail'
             ? actionFailure.message
             : uncertain
               ? HILOS_STATUS_WORK_ACTION_COPY.unconfirmed
-              : HILOS_STATUS_WORK_ACTION_COPY.localFailure,
-        )
+              : HILOS_STATUS_WORK_ACTION_COPY.localFailure
+        if (!relevant()) {
+          // The opening that sent it is gone: its refusal still reaches the person.
+          hilosToasts.push(message, { severity: 'error' })
+          return false
+        }
+        failure.set(actionFailure)
+        unconfirmed.set(uncertain)
+        error.set(message)
         return false
       } finally {
         if (!disposed && attempt === round) {
@@ -454,7 +459,10 @@ export function createHilosStatusWorkCreate(
       text.set({ ...text.get(), ...patch })
     },
     close() {
-      if (!request.busy.get()) close()
+      // A request in flight does not hold the window: a page change closes it,
+      // and its reply belongs to this opening only.
+      request.reset()
+      close()
     },
     async submit() {
       if (!canSubmit.get()) return false
@@ -827,7 +835,10 @@ export function createHilosStatusWorkCancel(
       return true
     },
     close() {
-      if (!request.busy.get()) close()
+      // A request in flight does not hold the window: a page change closes it,
+      // and its reply belongs to this opening only.
+      request.reset()
+      close()
     },
     async submit() {
       if (!canSubmit.get()) return false

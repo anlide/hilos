@@ -198,7 +198,6 @@ describe('HilosStatusWorkModal with real creation and row-edit factories', () =>
     await body().get('[data-id="modal"]').trigger('click')
     await body().get('[data-id="modal-close"]').trigger('click')
     await field('close').trigger('click')
-    h.wrapper.findComponent(HilosStatusWorkModal).props('controller').close()
     await h.open('create')
     expect(h.sent).toHaveLength(1)
     expect(body().find('[data-id="modal-confirm"]').exists()).toBe(false)

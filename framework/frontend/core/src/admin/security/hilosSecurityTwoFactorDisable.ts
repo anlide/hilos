@@ -19,6 +19,7 @@ import {
   type HilosStepUpStep,
 } from '../../auth/stepUp.js'
 import { ActionError } from '../../connection/actionLifecycle.js'
+import { hilosToasts } from '../../state/toasts.js'
 import { hilosAdminAccess } from '../../session/adminAccess.js'
 import { type Hideable } from '../../state/hiddenValue.js'
 import {
@@ -247,6 +248,9 @@ export function createHilosTwoFactorDisable(
         if (round === started) {
           busy.set(false)
           refusal.set(actionMessage(error))
+        } else {
+          // The opening that sent it is gone: its refusal still reaches the person.
+          hilosToasts.push(actionMessage(error), { severity: 'error' })
         }
       }
     },

@@ -12,6 +12,7 @@ import {
 } from '../../src/auth/stepUpConfirmed.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { createSignal } from '../../src/state/signal.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { formatCalendarDate } from '../../src/format/date.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
@@ -92,7 +93,9 @@ function world(answers: Record<string, unknown> = {}) {
         done:
           reply instanceof Error
             ? Promise.reject(reply)
-            : Promise.resolve({ reply }),
+            : reply instanceof Promise
+              ? reply.then((value) => ({ reply: value }))
+              : Promise.resolve({ reply }),
       }
     },
   } as unknown as ActionLifecycle
@@ -355,6 +358,39 @@ describe('data export', () => {
     expect(w.sent).toEqual(['hilos_step_up_start', 'hilos_step_up_start'])
     w.dispose()
   })
+  it('toasts the late refusal of an order whose window closed (HIL-2657)', async () => {
+    let refuse!: (error: ActionError) => void
+    const w = world({
+      hilos_step_up_start: {
+        required: true,
+        purpose: 'export your data',
+        method: 'password',
+      },
+      hilos_data_export_order: new Promise((_resolve, fail) => {
+        refuse = fail
+      }),
+    })
+    await w.flow.prepare()
+    w.flow.stepUp.password.set('a proof')
+    const confirming = w.flow.confirm()
+    await vi.waitFor(() => expect(w.sent).toContain('hilos_data_export_order'))
+    w.flow.close()
+    refuse(
+      new ActionError('hilos_data_export_order', 'fail', 'Export refused.'),
+    )
+    await confirming
+
+    expect(w.flow.open.get()).toBe(false)
+    expect(w.flow.refusal.get()).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'Export refused.', severity: 'error' }])
+    hilosToasts.clear()
+    w.dispose()
+  })
+
   it('does not order if its surface closes while the opening is in flight', async () => {
     const w = world({
       hilos_step_up_start: { required: false, purpose: 'export your data' },

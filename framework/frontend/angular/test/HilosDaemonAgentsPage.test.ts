@@ -3,6 +3,7 @@ import {
   HilosPages,
   createSignal,
   bindAdminAccess,
+  hilosToasts,
   ScopeManager,
   type ActionHandle,
   type ActionLifecycle,
@@ -17,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HilosDaemonAgentsPage } from '../src/admin/daemon/HilosDaemonAgentsPage.js'
 import { daemonHarness } from './helpers/hilosDaemon.js'
 import { bindTestTimeZone } from './timeZoneTestHarness.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 const UNAVAILABLE_REASON = 'This node cannot currently vouch for a restart.'
 const RESTARTING_REASON = 'This agent is already restarting.'
@@ -519,6 +521,30 @@ describe('HilosDaemonAgentsPage', () => {
     await settle(h)
     h.fixture.destroy()
     expect(h.listeners()).toBe(0)
+  })
+
+  it('closes on a page turn with its restart in flight, and opens again only after the reply', async () => {
+    const h = harness()
+    hilosToasts.clear()
+    open(h)
+    h.el('hilos-daemon-restart-confirm')!.click()
+    h.detect()
+    turnThePage()
+    h.detect()
+    expect(h.el('modal')).toBeNull()
+    open(h)
+    expect(h.el('modal')).toBeNull()
+    h.fail()
+    await settle(h)
+    expect(h.el('modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Restart refused', severity: 'error' },
+    ])
+    hilosToasts.clear()
+    open(h)
+    expect(h.el('modal')).not.toBeNull()
+    expect(h.el('modal')?.textContent).not.toContain('Restart refused')
+    expect(h.dispatch).toHaveBeenCalledTimes(1)
   })
 
   it('keeps a refused confirmation open with the error inside, then allows Cancel', async () => {

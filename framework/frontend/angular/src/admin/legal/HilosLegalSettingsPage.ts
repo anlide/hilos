@@ -231,7 +231,12 @@ export class HilosLegalSettingsPage {
   protected readonly editor = computed(() =>
     createHilosLegalSettingEdit(this.table().controller, this.actions()),
   )
-  protected readonly action = createHilosTrackedAction({ toast: false })
+  // Refusals belong beside the field; one closed by a page change is toasted
+  // instead. The window cannot open again before the reply (`open` below).
+  protected readonly action = createHilosTrackedAction({
+    toast: false,
+    isCurrent: () => this.editor().opened.get(),
+  })
   protected readonly settingsBody = signal<HilosTableBody>('loading')
   private readonly settingsRows = signal<
     readonly TableViewportRow<HilosLegalSettingRow>[]

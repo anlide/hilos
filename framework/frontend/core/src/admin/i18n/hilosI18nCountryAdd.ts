@@ -144,8 +144,10 @@ export function createHilosI18nCountryAdd(
     }
   }
 
+  // A save in flight does not hold the window: a page change closes it. The
+  // view's runner and open() wait for its reply, so no other opening meets it.
   function close(): void {
-    if (!saving.get()) step.set('closed')
+    step.set('closed')
   }
 
   return {

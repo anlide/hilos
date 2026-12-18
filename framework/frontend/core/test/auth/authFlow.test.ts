@@ -68,6 +68,7 @@ import {
 } from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { createSignal } from '../../src/state/signal.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import { bindPageScope } from '../../src/subscription/bindPageScope.js'
 
 /** One second in ms — the scale a backend `resendAt` moment is built in here. */
@@ -2338,6 +2339,147 @@ describe('cancelable Continue (HIL-1557)', () => {
     await second
     expect(flow.pending.get()).toBe(false)
     expect(dispatch).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('a dispatch whose surface went away before the answer (HIL-2657)', () => {
+  afterEach(() => hilosToasts.clear())
+
+  /** The toasts shown so far, by their words, severity and repeats. */
+  function toasts(): { message: string; severity: string; repeats: number }[] {
+    return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+      message,
+      severity,
+      repeats,
+    }))
+  }
+
+  /**
+   * Submit from the last step and leave the answer out.
+   *
+   * @returns The flow, its submit and the means to answer it.
+   */
+  function submitting(): {
+    flow: ReturnType<typeof setup>
+    submitted: Promise<unknown>
+    answer: (outcome: AuthFlowSubmitOutcome) => void
+  } {
+    let answer!: (outcome: AuthFlowSubmitOutcome) => void
+    const flow = setup({
+      onSubmit: () => new Promise((resolve) => (answer = resolve)),
+    })
+    flow.applyExternal({ step: 'second_factor', intent: 'login' })
+
+    return { flow, submitted: flow.submit(), answer }
+  }
+
+  it('toasts the refusal of a surface that was reset, in the words of its plate', async () => {
+    const { flow, submitted, answer } = submitting()
+    flow.reset()
+
+    answer({ ok: false, message: 'Wrong code', code: 'invalid_code' })
+
+    expect(await submitted).toBeUndefined()
+    expect(flow.error.get()).toBeNull()
+    expect(flow.pending.get()).toBe(false)
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(toasts()).toEqual([
+      { message: 'Wrong code', severity: 'error', repeats: 1 },
+    ])
+  })
+
+  it('toasts a refusal that names nothing in the words the plate shows for it', async () => {
+    const { flow, submitted, answer } = submitting()
+    flow.reset()
+
+    answer({ ok: false })
+
+    await submitted
+    expect(toasts()).toEqual([
+      {
+        message: 'That did not work. Please try again.',
+        severity: 'error',
+        repeats: 1,
+      },
+    ])
+  })
+
+  it.each([
+    ['a success', { ok: true }],
+    ['a consent ask', { ok: false, code: 'consent_required' }],
+  ])('says nothing of %s', async (_case, outcome) => {
+    const { flow, submitted, answer } = submitting()
+    flow.reset()
+
+    answer(outcome)
+
+    await submitted
+    expect(flow.error.get()).toBeNull()
+    expect(toasts()).toEqual([])
+  })
+
+  it('says nothing of a Continue whose wait the reset ended', async () => {
+    const flow = setup({
+      onSubmit: (_action, _flow, _form, signal) =>
+        new Promise((resolve) => {
+          signal!.addEventListener('abort', () =>
+            resolve({ ok: false, message: 'The wait was abandoned.' }),
+          )
+        }),
+    })
+    flow.applyExternal({ step: 'done' })
+    const submitted = flow.submit()
+
+    flow.reset()
+
+    await submitted
+    expect(flow.pending.get()).toBe(false)
+    expect(toasts()).toEqual([])
+  })
+
+  it('says nothing of a send on the terms whose ceremony the reset ended', async () => {
+    const flow = setup({
+      onMethodAction: (_key, _form, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener('abort', () =>
+            resolve({ ok: false, message: 'The send was abandoned.' }),
+          )
+        }),
+      onDetect: async (identifier) =>
+        detected({ identifier, status: 'none', methods: [] }),
+    })
+    await typeAndDetect(flow, 'new@b.com')
+    await flow.chooseMethod(MAGIC_LINK_METHOD_KEY)
+    await Promise.resolve()
+    flow.setField('consentAccepted', true)
+    const submitted = flow.submit()
+
+    flow.reset()
+
+    await submitted
+    expect(flow.pending.get()).toBe(false)
+    expect(toasts()).toEqual([])
+  })
+
+  it('says nothing of a refusal the person left by editing the address', async () => {
+    const { flow, submitted, answer } = submitting()
+    flow.setField('identifier', 'another@example.com')
+
+    answer({ ok: false, message: 'Wrong code' })
+
+    expect(await submitted).toBeUndefined()
+    expect(flow.error.get()).toBeNull()
+    expect(toasts()).toEqual([])
+  })
+
+  it('keeps the refusal of the open surface in its plate, with no toast', async () => {
+    const { flow, submitted, answer } = submitting()
+
+    answer({ ok: false, message: 'Wrong code' })
+
+    await submitted
+    expect(flow.error.get()).toMatchObject({ message: 'Wrong code' })
+    expect(toasts()).toEqual([])
   })
 })
 

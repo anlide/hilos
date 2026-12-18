@@ -251,8 +251,10 @@ function LocaleWindow({
           ? addAction
           : editAction
   const frozen = mode === 'view' || lockedOn
+  // An action in flight does not hold the window: a page change closes it, and
+  // the reply stays with the runners of this opening, unmounted with it.
   function close(): void {
-    if (!sending.current && !busy) onClose()
+    onClose()
   }
   async function submit(): Promise<void> {
     if (locked || busy || sending.current || subjectGone || step !== 'form')
@@ -342,7 +344,8 @@ function LocaleWindow({
       confirmOnClose={
         mode === 'add' ? addState.dirty : mode === 'edit' && editState.dirty
       }
-      busy={busy}
+      // A switch holds the gestures until its confirm resumes, past the runner.
+      busy={busy || ownSwitching}
       initialFocus="dialog"
       header={
         <div className="hilos-stack flex-grow-1">

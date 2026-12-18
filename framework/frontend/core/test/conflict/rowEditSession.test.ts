@@ -4,8 +4,8 @@
 // save" a save in flight leaves standing and the verdict "can save" it takes down
 // (HIL-1766), the one door of the send — unchanged closes, blocked sends
 // nothing, success closes, failure stays, a late outcome moves nothing — the
-// close that lets the row go and forgets, and the save that waits for the live
-// row. Creation in a known place (HIL-1643) may send unchanged shown values;
+// close that lets the row go and forgets, the page turn that closes the window
+// with its save in flight, and the save that waits for the live row. Creation in a known place (HIL-1643) may send unchanged shown values;
 // its first occupation marks matching visible fields updated once, and keeps
 // the same save guards, merge steps and opening-scoped outcomes.
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
@@ -27,6 +27,7 @@ import {
   type Hideable,
 } from '../../src/state/hiddenValue.js'
 import { createSignal, subscribeSignal } from '../../src/state/signal.js'
+import { turnThePage } from '../routing/turnThePage.js'
 
 interface Row {
   readonly id: number
@@ -882,6 +883,39 @@ describe('row-edit session: can save and the one door of the send', () => {
     await pending
     expect(edit.opened.get()).toBe(true)
     expect(edit.form.get().name).toBe('Carl')
+  })
+
+  it('closes on a page turn with its save in flight, and the late outcomes move nothing', async () => {
+    const { edit } = signalHarness()
+    edit.open()
+    edit.patchForm({ name: 'Bob', note: 'typed' })
+    const releases: Array<(saved: boolean) => void> = []
+    const send = () =>
+      new Promise<boolean>((resolve) => {
+        releases.push(resolve)
+      })
+    const refused = edit.save(send)
+
+    turnThePage()
+    expect(edit.opened.get()).toBe(false)
+    expect(edit.saving.get()).toBe(false)
+    expect(edit.form.get().note).toBe('')
+
+    expect(edit.open()).toBe(true)
+    edit.patchForm({ name: 'Carl' })
+    const saved = edit.save(send)
+    turnThePage('session')
+    expect(edit.opened.get()).toBe(false)
+
+    expect(edit.open()).toBe(true)
+    edit.patchForm({ name: 'Dora' })
+    releases[0]!(false)
+    releases[1]!(true)
+    await refused
+    await saved
+    expect(edit.opened.get()).toBe(true)
+    expect(edit.saving.get()).toBe(false)
+    expect(edit.form.get().name).toBe('Dora')
   })
 
   it('refuses to open while a save is in flight', () => {

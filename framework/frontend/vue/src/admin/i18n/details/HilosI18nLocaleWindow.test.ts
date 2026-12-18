@@ -2,6 +2,7 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import {
   ActionError,
   createSignal,
+  hilosToasts,
   type ActionHandle,
   type ActionLifecycle,
   type ActionResult,
@@ -22,6 +23,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest'
 import { nextTick, ref } from 'vue'
 
+import { turnThePage } from '../../../../../test-support/pageTurnFixtures.js'
 import { hilosAdminViewModeKey } from '../../../hilosAdminViewMode.js'
 import HilosI18nLocaleWindow from './HilosI18nLocaleWindow.vue'
 
@@ -577,6 +579,47 @@ describe('HilosI18nLocaleWindow switch-off', () => {
     )
     await nextTick()
     expect(h.view.emitted('close')).toBeDefined()
+  })
+
+  it('closes on a page turn with its switch-off in flight; the late refusal reaches only a toast', async () => {
+    hilosToasts.clear()
+    const h = harness(ordinary, 'view')
+    await nextTick()
+    el('i18n-locale-switch-off')?.click()
+    await nextTick()
+    el('i18n-locale-switch-off-confirm')?.click()
+    await nextTick()
+    turnThePage()
+    await settled()
+    const closes = h.view.emitted('close')?.length ?? 0
+    expect(closes).toBeGreaterThan(0)
+    await h.view.setProps({ opened: null })
+    await h.view.setProps({ opened: { rowKey: ordinary.rowKey, mode: 'view' } })
+    el('i18n-locale-switch-off')?.click()
+    await nextTick()
+    expect(
+      (el('i18n-locale-switch-off-confirm') as HTMLButtonElement).disabled,
+    ).toBe(false)
+    h.dispatched[0]?.refuse(
+      new ActionError(
+        HILOS_I18N_LOCALE_SWITCH_OFF_ACTION,
+        'fail',
+        'Refused late.',
+      ),
+    )
+    await settled()
+    expect(el('i18n-locale-switch-off-body')).not.toBeNull()
+    expect(el('i18n-locale-switch-off-error')?.textContent).not.toContain(
+      'Refused late.',
+    )
+    expect(
+      (el('i18n-locale-switch-off-confirm') as HTMLButtonElement).disabled,
+    ).toBe(false)
+    expect(h.view.emitted('close')).toHaveLength(closes)
+    expect(hilosToasts.toasts.get().map((toast) => toast.message)).toEqual([
+      'Refused late.',
+    ])
+    hilosToasts.clear()
   })
 
   it('locks on an external off and returns to view without opening an editor', async () => {

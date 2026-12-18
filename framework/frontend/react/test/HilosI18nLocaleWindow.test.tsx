@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { flushSync } from 'react-dom'
 import { act, fireEvent } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { hilosToasts } from '@hilos/core/base'
 import {
   type HilosI18nLanguageCard,
   type HilosI18nLocaleRow,
@@ -9,6 +10,7 @@ import {
 } from '@hilos/core/admin/i18n'
 import { HilosI18nLocaleWindow } from '../src/admin/i18n/details/HilosI18nLocaleWindow.js'
 import { HilosAdminViewModeContext } from '../src/hilosLookOnly.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import {
   harness,
   languageCard,
@@ -113,6 +115,29 @@ function wait(ms: number): void {
 }
 
 describe('React locale window forms', () => {
+  it('closes on a page turn with its switch-off in flight; the late refusal reaches only a toast', async () => {
+    const h = setup({ ...localeRow, enabled: true })
+    click('i18n-locale-switch-off')
+    click('i18n-locale-switch-off-confirm')
+    expect(h.calls).toHaveLength(1)
+    act(() => turnThePage())
+    expect(el('i18n-locale-window')).toBeNull()
+    expect(h.closed).toHaveBeenCalledTimes(1)
+    h.reopen()
+    click('i18n-locale-switch-off')
+    expect(
+      el<HTMLButtonElement>('i18n-locale-switch-off-confirm').getAttribute(
+        'aria-busy',
+      ),
+    ).toBeNull()
+    await settle(() => h.refuse())
+    expect(el('i18n-locale-switch-off-body')).not.toBeNull()
+    expect(el('i18n-locale-error').textContent).not.toContain('Server refused')
+    expect(h.closed).toHaveBeenCalledTimes(1)
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Server refused the language', severity: 'error' },
+    ])
+  })
   it('keeps the draft when a new locale takes the same parent pair', () => {
     const h = setup()
     change('i18n-locale-field-date', 'YYYY-MM-DD')

@@ -2,8 +2,9 @@
 // confirmation asked or skipped, the draft and snapshot taken when the form
 // shows, the project's length bounds, success by the name SENT, Take theirs
 // while the rename flies, the project's refusal, and a name moved elsewhere
-// while the form is open.
-import { describe, expect, it, vi } from 'vitest'
+// while the form is open; the project's refusal after its opening ended comes
+// as a toast (HIL-2657).
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ActionErrorStore,
   type ActionErrorSource,
@@ -21,6 +22,7 @@ import {
   type HilosProfileRename,
 } from '../../src/profile/profileRename.js'
 import { createSignal } from '../../src/state/signal.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import { Socket } from '../status/fixtures.js'
 import { readWireContract } from '../wireContract/wireContract.js'
 
@@ -376,5 +378,88 @@ describe('profile rename window', () => {
     flow.keepMine()
     expect(flow.edit.get().conflict).toBe(false)
     expect(flow.draft.get()).toBe('Bob')
+  })
+})
+
+describe('a project rename whose window closed before the answer (HIL-2657)', () => {
+  afterEach(() => hilosToasts.clear())
+
+  /** The toasts shown so far, by their words, severity and repeats. */
+  function toasts(): { message: string; severity: string; repeats: number }[] {
+    return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+      message,
+      severity,
+      repeats,
+    }))
+  }
+
+  /** Open the window, send a new name and leave the answer out. */
+  async function sentBob() {
+    const world = setup()
+    await world.flow.open()
+    world.flow.draft.set('Bob')
+    world.flow.save()
+
+    return world
+  }
+
+  it('toasts the refusal and leaves the reopened window clean', async () => {
+    const { flow, refusal } = await sentBob()
+    flow.close()
+    await flow.open()
+
+    refusal.set('That name is not allowed')
+
+    expect(flow.step.get()).toBe('form')
+    expect(flow.busy.get()).toBe(false)
+    expect(flow.refusal.get()).toBeNull()
+    expect(toasts()).toEqual([
+      { message: 'That name is not allowed', severity: 'error', repeats: 1 },
+    ])
+  })
+
+  it('toasts the refusal of a window its page released', async () => {
+    const { flow, refusal } = await sentBob()
+    flow.dispose()
+
+    refusal.set('That name is not allowed')
+
+    expect(flow.refusal.get()).toBeNull()
+    expect(toasts()).toEqual([
+      { message: 'That name is not allowed', severity: 'error', repeats: 1 },
+    ])
+  })
+
+  it('stops listening once the name lands', async () => {
+    const { flow, name, refusal } = await sentBob()
+    flow.close()
+    name.set('Bob')
+
+    refusal.set('A refusal of nothing sent from here')
+
+    expect(toasts()).toEqual([])
+  })
+
+  it('keeps the refusal of the open window in its plate, with no toast', async () => {
+    const { flow, refusal } = await sentBob()
+
+    refusal.set('That name is not allowed')
+
+    expect(flow.refusal.get()).toBe('That name is not allowed')
+    expect(toasts()).toEqual([])
+  })
+
+  it('leaves the refusal to the opening that sent last', async () => {
+    const { flow, refusal } = await sentBob()
+    flow.close()
+    await flow.open()
+    flow.draft.set('Carl')
+    flow.save()
+
+    refusal.set('That name is not allowed')
+
+    expect(flow.busy.get()).toBe(false)
+    expect(flow.refusal.get()).toBe('That name is not allowed')
+    expect(toasts()).toEqual([])
   })
 })

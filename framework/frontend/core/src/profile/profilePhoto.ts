@@ -14,6 +14,7 @@ import {
   type ReadonlySignal,
   type Unsubscribe,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 import {
   discardUploads,
   hilosUploads,
@@ -118,6 +119,12 @@ export const HILOS_PROFILE_PHOTO_COPY = {
 /**
  * Create the window over the profile's live session photo.
  *
+ * A photo already sent stays on its way when the window closes, and the window
+ * keeps its crop for the next opening. Its refusal arriving while the window is
+ * closed reaches the person as a toast at once; the next opening shows no plate
+ * of it. The refusal of a removal whose window has closed since reaches the
+ * person the same way, and a window opened since no longer waits on it.
+ *
  * @param context Page connection, scopes and action lifecycle.
  * @param photo The current user's published variant URL, or null.
  */
@@ -148,6 +155,8 @@ export function createHilosProfilePhotoFlow(
   let uploadStop: Unsubscribe | null = null
   let uploadId: string | null = null
   let awaiting: 'set' | 'remove' | null = null
+  // The opening whose removal `awaiting` waits on: one opening sends one at a time.
+  let removeRound = 0
   let was: string | null = null
   let round = 0
   let disposed = false
@@ -161,6 +170,24 @@ export function createHilosProfilePhotoFlow(
   function releaseBitmap(): void {
     bitmap.get()?.close()
     bitmap.set(null)
+  }
+
+  /**
+   * End the photo set on its refusal: in the plate of the open window, or as a
+   * toast once the window that sent it has closed.
+   *
+   * @param reason The words of the refusal.
+   */
+  function refuseSet(reason: string): void {
+    awaiting = null
+    busy.set(false)
+    checking.set(false)
+    if (step.get() === 'closed') {
+      hilosToasts.push(reason, { severity: 'error' })
+      return
+    }
+    refusal.set(reason)
+    if (bitmap.get() !== null) step.set('crop')
   }
 
   function finish(message: string): void {
@@ -190,14 +217,6 @@ export function createHilosProfilePhotoFlow(
         ) {
           step.set('pick')
         }
-      }),
-      subscribeSignal(setError, (reason) => {
-        if (reason === null || awaiting !== 'set') return
-        awaiting = null
-        busy.set(false)
-        checking.set(false)
-        refusal.set(reason)
-        if (bitmap.get() !== null) step.set('crop')
       }),
       context.connection.on('projectSignal', (signal) => {
         if (signal.type !== SIGNAL_MODERATION_CHECK) return
@@ -244,11 +263,13 @@ export function createHilosProfilePhotoFlow(
       void context.actions
         .dispatch(PROFILE_PHOTO_SET_ACTION, { clientUploadId })
         .done.catch((error: unknown) => {
-          if (round !== started) return
-          awaiting = null
-          busy.set(false)
-          checking.set(false)
-          refusal.set(
+          // A window opened again since owns the set it shows as its own.
+          if (
+            round !== started &&
+            (step.get() !== 'closed' || awaiting !== 'set')
+          )
+            return
+          refuseSet(
             error instanceof ActionError && error.outcome === 'fail'
               ? error.message
               : HILOS_PROFILE_PHOTO_COPY.unreached,
@@ -258,6 +279,12 @@ export function createHilosProfilePhotoFlow(
     uploadStop = subscribeSignal(hilosUploads, scan)
     scan()
   }
+
+  // Heard for the flow's whole life, not only while the window is open: a photo
+  // already sent stays on its way after the window closes.
+  const stopSetRefusal = subscribeSignal(setError, (reason) => {
+    if (reason !== null && awaiting === 'set') refuseSet(reason)
+  })
 
   return {
     step,
@@ -277,14 +304,7 @@ export function createHilosProfilePhotoFlow(
       listen()
       reconcile()
       if (step.get() !== 'closed') return
-      const lateRefusal = setError.get()
-      if (awaiting === 'set' && lateRefusal !== null) {
-        awaiting = null
-        checking.set(false)
-        refusal.set(lateRefusal)
-      } else {
-        refusal.set(null)
-      }
+      refusal.set(null)
       step.set(
         bitmap.get() !== null
           ? 'crop'
@@ -383,6 +403,7 @@ export function createHilosProfilePhotoFlow(
       if (step.get() === 'closed' || busy.get() || photo.get() === null) return
       const started = round
       awaiting = 'remove'
+      removeRound = started
       was = photo.get()
       busy.set(true)
       refusal.set(null)
@@ -390,14 +411,23 @@ export function createHilosProfilePhotoFlow(
         await context.actions.dispatch(PROFILE_PHOTO_REMOVE_ACTION, {}).done
         if (round === started) reconcile()
       } catch (error) {
-        if (round !== started) return
-        awaiting = null
-        busy.set(false)
-        refusal.set(
+        const reason =
           error instanceof ActionError && error.outcome === 'fail'
             ? error.message
-            : HILOS_PROFILE_PHOTO_COPY.unreached,
-        )
+            : HILOS_PROFILE_PHOTO_COPY.unreached
+        if (round === started) {
+          awaiting = null
+          busy.set(false)
+          refusal.set(reason)
+          return
+        }
+        // The window that sent it has closed: the refusal is told as a toast,
+        // and a window opened since stops waiting on this removal.
+        hilosToasts.push(reason, { severity: 'error' })
+        if (awaiting === 'remove' && removeRound === started) {
+          awaiting = null
+          busy.set(false)
+        }
       }
     },
     close,
@@ -405,6 +435,7 @@ export function createHilosProfilePhotoFlow(
       if (disposed) return
       close()
       releaseBitmap()
+      stopSetRefusal()
       errors.dispose()
       disposed = true
     },

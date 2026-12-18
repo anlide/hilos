@@ -8,14 +8,17 @@
 // notice stays until the window closes — the window's own deletion in flight
 // holding its target through the echo that comes before `::success`, the verdict
 // the red button's look reads and the verdict its submit reads, and the opening
-// a late reply belongs to. A window's own part — where its target comes from,
-// what its body names, its words, its action — comes in as options and as the
-// send. It merges nothing: an edit window takes createHilosRowEdit.
+// a late reply belongs to. A page change closes the window, its own deletion in
+// flight included: a turn of the page-turn counter, like a new value of the
+// page option. A window's own part — where its target comes from, what its
+// body names, its words, its action — comes in as options and as the send. It
+// merges nothing: an edit window takes createHilosRowEdit.
 //
 // Core signals only (state/signal.ts): the three view layers mirror them
 // through their own bridge and keep the markup, nothing else.
 
 import { type ActionHandle } from '../connection/actionLifecycle.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
 import {
   computedSignal,
   createSignal,
@@ -76,7 +79,10 @@ export interface HilosRowDeleteOptions<R, T> {
    * red button is off unless its own deletion is in flight; true by default.
    */
   readonly ready?: ReadonlySignal<boolean>
-  /** The page the window belongs to: a new value closes the window. */
+  /**
+   * The page the window belongs to: a new value closes the window. A turn of
+   * the page-turn counter closes it as well, with or without this.
+   */
   readonly page?: ReadonlySignal<unknown>
   /** The window's words: `deleted` for a gone target, `changed` for a changed one. */
   readonly words: { readonly deleted: string; readonly changed?: string }
@@ -100,7 +106,7 @@ export interface HilosRowDelete<T> {
   readonly canSubmit: ReadonlySignal<boolean>
   /** Why the red button is off, or null while there is nothing to say. */
   readonly notice: ReadonlySignal<HilosRowDeleteNotice | null>
-  /** Watch the page and the target — on mount of the view. */
+  /** Watch the page, the page turns and the target — on mount of the view. */
   start(): void
   /**
    * Open on a fresh target; an open window closes first. Nothing opens while a
@@ -149,8 +155,10 @@ export function createHilosRowDelete<R, T>(
   const target = createSignal<T | null>(null)
   const saving = createSignal(false)
   const notice = createSignal<HilosRowDeleteNotice | null>(null)
-  // The page the window opened on, and the number of the opening a reply belongs to.
+  // The page and the page turn the window opened on, and the number of the
+  // opening a reply belongs to.
   let openedPage: unknown
+  let openedTurn = 0
   let generation = 0
   let teardown: Unsubscribe[] = []
 
@@ -160,6 +168,7 @@ export function createHilosRowDelete<R, T>(
       !openState.get() ||
       captured === null ||
       page.get() !== openedPage ||
+      hilosPageTurn.get().count !== openedTurn ||
       notice.get() !== null
     ) {
       return false
@@ -214,10 +223,16 @@ export function createHilosRowDelete<R, T>(
     notice,
     start() {
       if (teardown.length > 0) return
-      if (openState.get() && page.get() !== openedPage) reset()
+      if (
+        openState.get() &&
+        (page.get() !== openedPage || hilosPageTurn.get().count !== openedTurn)
+      ) {
+        reset()
+      }
       observe()
       teardown = [
         subscribeSignal(page, reset),
+        subscribeSignal(hilosPageTurn, reset),
         subscribeSignal(ready, observe),
         subscribeSignal(source.live, observe),
       ]
@@ -233,6 +248,7 @@ export function createHilosRowDelete<R, T>(
         return false
       }
       openedPage = page.get()
+      openedTurn = hilosPageTurn.get().count
       target.set(capture(fresh))
       openState.set(true)
 

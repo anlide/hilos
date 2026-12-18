@@ -20,6 +20,7 @@ import {
   HilosModal,
   LoadingButton,
   createHilosTrackedAction,
+  type HilosTrackedAction,
   injectLookOnly,
   mirrorHilosSignal,
 } from '@hilos/angular/base'
@@ -94,7 +95,7 @@ export class HilosModerationRuleAdd {
   protected readonly target = signal<ReturnType<RuleAdd['target']['get']>>(null)
   protected readonly saving = signal(false)
   protected readonly submitAvailable = signal(false)
-  protected readonly action = signal(createHilosTrackedAction({ toast: false }))
+  protected readonly action = signal(this.newAction())
   protected readonly busy = computed(
     () => this.saving() || this.action().busy(),
   )
@@ -115,14 +116,12 @@ export class HilosModerationRuleAdd {
         mirrorHilosSignal(window.submitAvailable, this.submitAvailable),
         mirrorHilosSignal(window.rule, this.rule),
         mirrorHilosSignal(window.dirty, this.dirty),
-        subscribeSignal(window.target, () =>
-          this.action.set(createHilosTrackedAction({ toast: false })),
-        ),
+        subscribeSignal(window.target, () => this.action.set(this.newAction())),
       ]
-      this.action.set(createHilosTrackedAction({ toast: false }))
+      this.action.set(this.newAction())
       onCleanup(() => {
         for (const stop of off) stop()
-        this.action.set(createHilosTrackedAction({ toast: false }))
+        this.action.set(this.newAction())
       })
     })
   }
@@ -153,5 +152,17 @@ export class HilosModerationRuleAdd {
       }
       return success
     })
+  }
+
+  /**
+   * A runner for one opening: its refusal belongs beside the draft, and a
+   * refusal that settles after the opening is gone is toasted instead.
+   */
+  private newAction(): HilosTrackedAction {
+    const runner: HilosTrackedAction = createHilosTrackedAction({
+      toast: false,
+      isCurrent: () => this.action() === runner && this.opened(),
+    })
+    return runner
   }
 }

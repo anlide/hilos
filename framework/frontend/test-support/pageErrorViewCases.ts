@@ -15,6 +15,7 @@ import {
   routerWithError,
   UNAUTHORIZED,
 } from './errorPageFixtures.js'
+import { turnThePage } from './pageTurnFixtures.js'
 
 type PageErrorViewTestRunner = Pick<typeof Vitest, 'describe' | 'it' | 'expect'>
 
@@ -160,6 +161,37 @@ export function registerPageErrorViewCases(
           expect(heading?.textContent).toBe('Confirm your email')
           expect(dialog?.contains(heading)).toBe(true)
           expect(dialog?.getAttribute('aria-label')).toBe('Sign in')
+        },
+      )
+    })
+
+    it('closes the modal through the gate when the tab leaves the page', async () => {
+      const modalOpen = createSignal(true)
+      let dismissed = 0
+      await withPageErrorView(
+        {
+          router: routerWithError(null),
+          authSurface: {},
+          authGate: {
+            ...gate(),
+            modalOpen,
+            dismiss: () => {
+              dismissed += 1
+              modalOpen.set(false)
+            },
+          },
+        },
+        async (view) => {
+          expect(view.root.querySelector(modalSelector)).not.toBeNull()
+
+          await view.flush(() => turnThePage('session'))
+          expect(view.root.querySelector(modalSelector)).not.toBeNull()
+          expect(dismissed).toBe(0)
+
+          await view.flush(() => turnThePage('leave'))
+          expect(dismissed).toBe(1)
+          expect(view.root.querySelector(modalSelector)).toBeNull()
+          expect(view.root.querySelector(authSelector)).toBeNull()
         },
       )
     })

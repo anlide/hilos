@@ -193,7 +193,6 @@ describe('public Status subscription with real modal, form error and LoadingButt
     await form.trigger('submit')
     await byId('modal').trigger('keydown', { key: 'Escape' })
     await byId('modal').trigger('click')
-    h.controller.close()
     expect(body().find('[data-id="modal"]').exists()).toBe(true)
     expect(h.send).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(31)

@@ -2,13 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { StrictMode } from 'react'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import {
+  bindPageTurn,
   CONNECTION_INTERACTION_COPY,
   FocusTrap,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   PROTECTED_MODE_INACTIVE,
   RT_STALENESS_FRESH,
+  ScopeManager,
   type ConnectionState,
   type HilosConnection,
+  type HilosPageTurnReason,
+  type HilosRouter,
 } from '@hilos/core/base'
 
 import { HilosLayout } from '../src/HilosLayout.js'
@@ -1717,5 +1721,116 @@ describe('HilosModal connection interaction (HIL-1651)', () => {
       expect(
         node.closest('[aria-modal]')?.getAttribute('aria-describedby'),
       ).toBe(node.id)
+  })
+})
+
+/**
+ * Turn the page of the tab once, as the shell's binding does.
+ *
+ * @param reason `'leave'` for a leave of the navigator, `'session'` for a rotated key.
+ */
+function turnThePage(
+  reason: Exclude<HilosPageTurnReason, 'person'> = 'leave',
+): void {
+  const leaves: Array<() => void> = []
+  const rotations: Array<() => void> = []
+  const router = {
+    onLeave(listener: () => void): () => void {
+      leaves.push(listener)
+      return () => {}
+    },
+  }
+  const connection = {
+    on(event: string, listener: () => void): () => void {
+      if (event === 'sessionRotate') rotations.push(listener)
+      return () => {}
+    },
+  }
+  const release = bindPageTurn(
+    router as unknown as HilosRouter,
+    new ScopeManager(),
+    connection as unknown as HilosConnection,
+  )
+  act(() => {
+    for (const turn of reason === 'leave' ? leaves : rotations) turn()
+  })
+  release()
+}
+
+describe('HilosModal and the page turn', () => {
+  it('closes the open dialog past busy and the confirm step through onClose', () => {
+    const onClose = vi.fn()
+    const view = render(
+      <HilosModal open title="Edit" confirmOnClose onClose={onClose} />,
+    )
+    fireEvent.click(closeButton()!)
+    expect(byId('modal-confirm')).not.toBeNull()
+    view.rerender(
+      <HilosModal open busy title="Edit" confirmOnClose onClose={onClose} />,
+    )
+
+    turnThePage()
+
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(byId('modal-confirm')).toBeNull()
+    view.rerender(
+      <HilosModal
+        open={false}
+        busy
+        title="Edit"
+        confirmOnClose
+        onClose={onClose}
+      />,
+    )
+    expect(byId('modal')).toBeNull()
+  })
+
+  it('keeps the dialog for a reason closeOnPageTurn refuses and closes on one it accepts', () => {
+    const onClose = vi.fn()
+    render(
+      <HilosModal
+        open
+        closeOnPageTurn={(reason) => reason !== 'leave'}
+        onClose={onClose}
+      />,
+    )
+
+    turnThePage('leave')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(byId('modal')).not.toBeNull()
+
+    turnThePage('session')
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('follows no turn once closed or unmounted, and follows again when reopened', () => {
+    const onClose = vi.fn()
+    const view = render(<HilosModal open onClose={onClose} />)
+    view.rerender(<HilosModal open={false} onClose={onClose} />)
+    turnThePage()
+    expect(onClose).not.toHaveBeenCalled()
+
+    view.rerender(<HilosModal open onClose={onClose} />)
+    turnThePage()
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    view.rerender(<HilosModal open={false} onClose={onClose} />)
+    view.rerender(<HilosModal open onClose={onClose} />)
+    view.unmount()
+    turnThePage()
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('follows the page turns under StrictMode, whose effects run twice', () => {
+    const onClose = vi.fn()
+    render(
+      <StrictMode>
+        <HilosModal open onClose={onClose} />
+      </StrictMode>,
+    )
+
+    turnThePage()
+
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 })

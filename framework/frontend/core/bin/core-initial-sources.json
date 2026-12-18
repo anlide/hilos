@@ -159,6 +159,7 @@
   "src/routing/pageCopyright.ts",
   "src/routing/pageError.ts",
   "src/routing/pageTitle.ts",
+  "src/routing/pageTurn.ts",
   "src/routing/pageView.ts",
   "src/routing/pageViewState.ts",
   "src/routing/routedPages.ts",

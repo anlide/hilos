@@ -1009,6 +1009,7 @@ export {
   cancelOAuthTrip,
   createOAuthLogin,
   describeOAuthError,
+  oauthLinkWait,
   oauthTrip,
   oauthTripMessage,
   oauthTripTitle,
@@ -1100,6 +1101,7 @@ export {
 } from '../auth/authProtocol.js'
 export {
   createAuthGate,
+  authGateClosesOnPageTurn,
   AUTH_SURFACE_HEADING_ID,
   type AuthGate,
   type AuthGateOptions,
@@ -1476,6 +1478,12 @@ export {
   type HilosRowDeleteNotice,
   type HilosRowDeleteOptions,
 } from '../conflict/rowDelete.js'
+export {
+  bindPageTurn,
+  hilosPageTurn,
+  type HilosPageTurn,
+  type HilosPageTurnReason,
+} from '../routing/pageTurn.js'
 export {
   SIGNAL_ACCOUNT_STANDING_STATE,
   ACCOUNT_STANDING_SIGNAL_SCHEMAS,

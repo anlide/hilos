@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ActionError,
   type ActionHandle,
@@ -32,6 +32,7 @@ import {
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { createSignal, type WritableSignal } from '../../src/state/signal.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import {
   bindUploads,
   discardUploads,
@@ -83,6 +84,10 @@ vi.mock('../../src/profile/photoPick.js', () => ({
 }))
 
 const uploads = hilosUploads as WritableSignal<readonly HilosUpload[]>
+
+// A set left on its way by a flow a case disposed still ends, and its refusal
+// is told as a toast: the next case starts without it.
+afterEach(() => hilosToasts.clear())
 
 beforeEach(() => {
   uploadMockState.useReal = false
@@ -337,7 +342,7 @@ describe('profile photo flow', () => {
     flow.dispose()
   })
 
-  it('can close during checking and recover a refusal when reopened', async () => {
+  it('can close during checking, toasts a refusal arriving closed, and reopens on the crop without it', async () => {
     const { flow, emit, dispatch } = setup()
     flow.open()
     await flow.pick(new File(['a'], 'photo.png', { type: 'image/png' }))
@@ -357,12 +362,188 @@ describe('profile photo flow', () => {
       action: PROFILE_PHOTO_SET_ACTION,
       reason: 'Photos cannot be checked right now.',
     })
+    expect(
+      hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+        message,
+        severity,
+        repeats,
+      })),
+    ).toEqual([
+      {
+        message: 'Photos cannot be checked right now.',
+        severity: 'error',
+        repeats: 1,
+      },
+    ])
     flow.open()
     expect(flow.step.get()).toBe('crop')
     expect(flow.checking.get()).toBe(false)
-    expect(flow.refusal.get()).toBe('Photos cannot be checked right now.')
+    expect(flow.busy.get()).toBe(false)
+    expect(flow.refusal.get()).toBeNull()
+    expect(hilosToasts.toasts.get()).toHaveLength(1)
     flow.dispose()
   })
+
+  it.each([
+    [
+      'refused, its reply first',
+      new ActionError(PROFILE_PHOTO_SET_ACTION, 'fail', 'Upload is not yours.'),
+      ['reply', 'frame'],
+    ],
+    [
+      'refused, its frame first',
+      new ActionError(PROFILE_PHOTO_SET_ACTION, 'fail', 'Upload is not yours.'),
+      ['frame', 'reply'],
+    ],
+    [
+      'cut off',
+      new ActionError(
+        PROFILE_PHOTO_SET_ACTION,
+        'disconnected',
+        'Socket closed',
+      ),
+      ['reply'],
+    ],
+  ] as const)(
+    'toasts a set %s after its window closed once, with the words of its plate (HIL-2657)',
+    async (_case, error, order) => {
+      const words =
+        error.outcome === 'fail'
+          ? error.message
+          : HILOS_PROFILE_PHOTO_COPY.unreached
+      const { flow, emit, dispatch } = setup()
+      let refuse!: (error: ActionError) => void
+      dispatch.mockImplementationOnce(() => ({
+        done: new Promise((_resolve, reject) => {
+          refuse = reject
+        }),
+      }))
+      flow.open()
+      await submitPhotoUpload(flow)
+      await vi.waitFor(() =>
+        expect(dispatch).toHaveBeenCalledWith(PROFILE_PHOTO_SET_ACTION, {
+          clientUploadId: 'upload-1',
+        }),
+      )
+      flow.close()
+
+      for (const answer of order) {
+        if (answer === 'reply') {
+          refuse(error)
+          await new Promise((settle) => setTimeout(settle, 0))
+        } else {
+          emit('actionError', {
+            action: PROFILE_PHOTO_SET_ACTION,
+            reason: words,
+          })
+        }
+      }
+      expect(
+        hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+          message,
+          severity,
+          repeats,
+        })),
+      ).toEqual([{ message: words, severity: 'error', repeats: 1 }])
+      flow.open()
+
+      expect(flow.refusal.get()).toBeNull()
+      expect(flow.busy.get()).toBe(false)
+      expect(hilosToasts.toasts.get()).toHaveLength(1)
+      flow.dispose()
+    },
+  )
+
+  it('shows a removal refused while its window is open in the plate, not in a toast', async () => {
+    const { flow, dispatch } = setup('/_hilos/file?id=1')
+    dispatch.mockImplementationOnce(() => ({
+      done: Promise.reject(
+        new ActionError(
+          PROFILE_PHOTO_REMOVE_ACTION,
+          'fail',
+          'Photos cannot be checked right now.',
+        ),
+      ),
+    }))
+    flow.open()
+    await flow.remove()
+
+    expect(flow.step.get()).toBe('current')
+    expect(flow.refusal.get()).toBe('Photos cannot be checked right now.')
+    expect(flow.busy.get()).toBe(false)
+    expect(hilosToasts.toasts.get()).toEqual([])
+    flow.dispose()
+  })
+
+  it.each([
+    [
+      'refused before it reopens',
+      new ActionError(
+        PROFILE_PHOTO_REMOVE_ACTION,
+        'fail',
+        'Photos cannot be checked right now.',
+      ),
+      'after',
+    ],
+    [
+      'refused after it reopens',
+      new ActionError(
+        PROFILE_PHOTO_REMOVE_ACTION,
+        'fail',
+        'Photos cannot be checked right now.',
+      ),
+      'before',
+    ],
+    [
+      'cut off',
+      new ActionError(
+        PROFILE_PHOTO_REMOVE_ACTION,
+        'disconnected',
+        'Socket closed',
+      ),
+      'after',
+    ],
+  ] as const)(
+    'toasts the removal of a closed window, %s, with the words of its plate, and frees the reopened window (HIL-2657)',
+    async (_case, error, reopen) => {
+      const words =
+        error.outcome === 'fail'
+          ? error.message
+          : HILOS_PROFILE_PHOTO_COPY.unreached
+      const { flow, dispatch } = setup('/_hilos/file?id=1')
+      let refuse!: (error: ActionError) => void
+      dispatch.mockImplementationOnce(() => ({
+        done: new Promise((_resolve, reject) => {
+          refuse = reject
+        }),
+      }))
+      flow.open()
+      void flow.remove()
+      expect(dispatch).toHaveBeenCalledWith(PROFILE_PHOTO_REMOVE_ACTION, {})
+      flow.close()
+      if (reopen === 'before') {
+        flow.open()
+        expect(flow.busy.get()).toBe(true)
+      }
+
+      refuse(error)
+      await new Promise((settle) => setTimeout(settle, 0))
+      expect(
+        hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+          message,
+          severity,
+          repeats,
+        })),
+      ).toEqual([{ message: words, severity: 'error', repeats: 1 }])
+      if (reopen === 'after') flow.open()
+
+      expect(flow.step.get()).toBe('current')
+      expect(flow.refusal.get()).toBeNull()
+      expect(flow.busy.get()).toBe(false)
+      expect(hilosToasts.toasts.get()).toHaveLength(1)
+      flow.dispose()
+    },
+  )
 
   it('follows the check frame of the photo kind alone, and only a well-formed one', async () => {
     const { flow, emit, dispatch } = setup()

@@ -1,4 +1,4 @@
 interface:
   display_name: "Hilos Frontend Data Editing"
   short_description: "Modals: edits/known-place adds merge; new entities/runs don't; deletes confirm"
-  default_prompt: "Use $hilos-frontend-editing to implement or review a frontend modal for editing, creation in a known place observed through a live carrier row, a new entity by entered key or server-assigned id, or a run with an option — or a window, dialog or menu whose action may be answered after it was closed or reopened — or a delete button and the confirmation modal it opens."
+  default_prompt: "Use $hilos-frontend-editing to implement or review a frontend modal for editing, creation in a known place observed through a live carrier row, a new entity by entered key or server-assigned id, or a run with an option — or a window, dialog or menu whose action may be answered after it was closed or reopened — or any open window that a page change closes — or a delete button and the confirmation modal it opens."

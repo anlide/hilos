@@ -29,6 +29,7 @@ import HilosEditNotice from '../../HilosEditNotice.vue'
 import HilosModal from '../../HilosModal.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import HilosModerationRuleDelete from './HilosModerationRuleDelete.vue'
+import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -336,6 +337,24 @@ describe('HilosModerationRuleDelete', () => {
         .get()
         .map(({ severity, message, repeats }) => [severity, message, repeats]),
     ).toEqual([['success', 'Rule removed from "First kind".', 1]])
+  })
+
+  it('closes on a page turn with its deletion in flight and toasts the late refusal (HIL-2657)', async () => {
+    const h = harness()
+    await h.open()
+    confirm().click()
+    await settled()
+    const sentFrom = String(h.requests().at(-1)?.requestId)
+    turnThePage()
+    await settled()
+    expect(h.remove.openState.get()).toBe(false)
+    h.reply(sentFrom, false)
+    await settled()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'This rule could not be removed.', severity: 'error' },
+    ])
+    await h.open()
+    expect(document.querySelector('[data-id="hilos-action-error"]')).toBeNull()
   })
 
   it('keeps the refused snapshot and line, opens standard details and starts the next attempt clean', async () => {

@@ -3,6 +3,7 @@ import {
   applyServerTime,
   bindAccountStanding,
   bindLegalReconsent,
+  bindPageTurn,
   bindSessionScope,
   bindSignOut,
   hilosLegalReconsent,
@@ -16,6 +17,7 @@ import {
   type HilosConnection,
   type HilosConnectionEventMap,
   type HilosLegalReconsentContent,
+  type HilosRouter,
 } from '@hilos/core/base'
 import type * as Vitest from 'vitest'
 import { SIGNAL_TYPE_ACTION_SUCCESS } from '../core/src/protocol/constants.js'
@@ -58,6 +60,7 @@ export async function layoutReconsentSession() {
   >()
   const sent: { action: string; data: unknown; requestId?: string }[] = []
   const releases: (() => void)[] = []
+  const leaves: (() => void)[] = []
   let state: ConnectionState = 'connected'
   let released = false
   let releasing: Promise<void> | undefined
@@ -134,6 +137,17 @@ export async function layoutReconsentSession() {
   try {
     const scopes = new ScopeManager()
     bindSessionScope(source as unknown as HilosConnection, scopes)
+    // The page turns as the shell counts them, behind the session scope: the
+    // answers of this source and the leaves of a navigator that only announces.
+    const router = {
+      onLeave(listener: () => void) {
+        leaves.push(listener)
+        return () => {}
+      },
+    } as unknown as HilosRouter
+    releases.push(
+      bindPageTurn(router, scopes, source as unknown as HilosConnection),
+    )
     const actions = new ActionLifecycle(source)
     releases.push(bindAccountStanding(scopes, actions))
     releases.push(bindSignOut(scopes, actions))
@@ -141,6 +155,11 @@ export async function layoutReconsentSession() {
     ownsReconsent = true
     return {
       sent,
+      /** The tab leaves the page, as the navigator announces it. */
+      leave(): void {
+        if (released) return
+        for (const listener of leaves) listener()
+      },
       handshake(payload: ReturnType<typeof layoutReconsentHandshake>): void {
         if (released) return
         // Source injection only; transport parsing belongs to connection tests.

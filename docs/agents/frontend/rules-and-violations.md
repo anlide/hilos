@@ -302,6 +302,60 @@ Topic documents are referenced by filename; several are still being authored.
   blocks saving, Enter sends nothing either: an untouched edit closes without
   a round trip to the backend, and a write with nothing to save is never the
   way a dialog gets closed.
+- **A page change closes any open window.** A window is opened for the page under
+  it and does not outlive that page. This holds for every modal — an edit, a
+  creation, a confirmation, a deletion, a window that only shows something — in
+  a page and in the shell alike. Menus and drop-down lists are not windows, and
+  the rule does not reach them. The page changes in four cases:
+  - the tab leaves it: another address, the same page under other params, Back
+    or Forward;
+  - another person stands behind the session: a sign-in, a sign-out, a takeover
+    starting or stopping, in this tab or in another tab of the session;
+  - the session is replaced by another, a guest's lapsed session by a new
+    guest's included, in every tab of the session;
+  - what the page shows passes to another owner, as a guest's cart does to the
+    person who signed in.
+
+  Nothing else is a page change: the window's target going away or being edited
+  (the deletion and edit rules of this section answer for that), the page's own
+  resource deleted while the page still holds it, the server moving the same
+  record to another address (`page_moved`), a reconnect in the same session, a
+  refresh. The window closes at once and without "Discard changes?"; the draft
+  goes with it, because the page it was written for is gone. The window's own
+  action in flight does not hold it, and the reply follows the next rule. So a
+  close handler does not refuse on a busy flag, unless its state closes on the
+  counter below by itself: `HilosModal` already stops every gesture while it is
+  `busy`, and the close such a guard stops is this one. A window the change
+  itself raises, as a sign-in raises the repeated consent to the documents, is a
+  new opening and stays.
+
+  One place holds the first three cases. The core counts page changes in
+  `hilosPageTurn` (`framework/frontend/core/src/routing/pageTurn.ts`);
+  `HilosModal` closes through its ordinary close event when the counter moves
+  after the opening, and `createHilosRowEdit` and `createHilosRowDelete` close
+  on the same counter. A window writes no subscription of its own to the router,
+  the person or the session for these cases; state that lives outside the modal
+  follows the same counter, as `bindLanguageWindowSession()` does. The fourth
+  case belongs to the page, because only the page knows the owner of what it
+  shows: it closes its windows itself. The worked example is the shop cart,
+  `demo/ecommerce-shop/frontend/src/views/Cart/Cart.tsx`: each opening keeps its
+  owner, and the subscription to `cartPage` closes the window when a snapshot of
+  another owner arrives. Take that comparison from it, not the subscriptions to
+  the person and to `sessionRotate` beside it: those cases are the counter's.
+
+  Two windows depart from the rule, by the owner's decision of 2026-12-17. The
+  sign-in window closes when the tab leaves the page, while a sign-in, a
+  sign-out and a new session are left to its own rules
+  (`authGateClosesOnPageTurn`,
+  [core-and-connection.md](core-and-connection.md)). The own-name window closes
+  for good when the tab leaves the page, so coming back does not reopen it, and
+  a refresh restores it
+  ([conflict-resolution.md](conflict-resolution.md#the-standard-own-name-window-is-session-held)).
+  `closeOnPageTurn` on `HilosModal` is how a window refuses a reason; do not
+  take it to keep a draft or to wait for a reply. The wait for an OAuth link
+  takes it only because its own close cancels the link: it hides on the same
+  counter instead (`oauthLinkWait`), the link goes on, and its refusal reaches
+  the person as a toast.
 - **A reply belongs to the opening that sent it.** The modal's lock does not keep
   a window open until its reply: a sign-in, another tab, maintenance or an
   unmounted component closes it while the action is still in flight, and the
@@ -316,7 +370,10 @@ Topic documents are referenced by filename; several are still being authored.
   `createHilosRowDelete` for a deletion
   ([conflict-resolution.md](conflict-resolution.md)); for any other window the
   worked example is `chooseInLanguageWindow()` in
-  `framework/frontend/core/src/language/languageWindow.ts`. Prove it with two
+  `framework/frontend/core/src/language/languageWindow.ts`. A view whose tracked
+  action draws its refusal beside the fields hands that action `isCurrent`, so
+  a refusal of an opening that is gone still comes as a toast
+  ([toasts.md](toasts.md)). Prove it with two
   late replies, a success and a refusal, each delivered after the window was
   closed and opened again.
 - **A modal that edits nothing closes with one Close button.** A legend, a

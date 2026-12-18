@@ -494,7 +494,7 @@ describe('HilosModerationKindRulesPage', () => {
     },
   )
 
-  it('disposes an in-flight edit on context replacement and ignores its late refusal', async () => {
+  it('disposes an in-flight edit on context replacement and toasts its late refusal', async () => {
     const old = rulesHarness()
     old.open('edit')
     input('edit', 'Old draft')
@@ -522,7 +522,14 @@ describe('HilosModerationKindRulesPage', () => {
       old.view.getByRole('table', { name: 'Profile photo' }),
     ).not.toBeNull()
     expect(old.view.container.textContent).not.toContain('Old draft')
-    expect(hilosToasts.toasts.get()).toEqual([])
+    // The refusal of the disposed window still reaches the person (HIL-2657).
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([
+      { message: 'The saved rule no longer matches.', severity: 'error' },
+    ])
   })
 
   it('lets the real outlet leave Rules with an open form and show the ordinary unknown-kind refusal', () => {

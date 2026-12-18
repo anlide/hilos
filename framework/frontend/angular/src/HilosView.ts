@@ -61,6 +61,7 @@ import type { Type } from '@angular/core'
 import {
   ACCESS_LOSS_COPY,
   AUTH_SURFACE_HEADING_ID,
+  authGateClosesOnPageTurn,
   bindPageDeparture,
   computedSignal,
   createDeferredFlagState,
@@ -157,13 +158,17 @@ const ACCESS_LOST = computedSignal(() => hilosAccessLossReason.get() !== null)
     modal for an ack as well as for a gated action (HIL-422), and on a 401'd page
     that would draw a second copy of the surface over the first — two machines,
     two subscriptions, and every control on screen twice. The gate's resume closes
-    both states in one move, so nothing is left holding a modal nobody can see. -->
+    both states in one move, so nothing is left holding a modal nobody can see.
+
+    Leaving the page closes it as a dismiss; a sign-in, a sign-out and a new
+    session leave it to the gate (authGateClosesOnPageTurn). -->
     @if (authSurfaceType() && authGate() && !showAuthInPlace()) {
       <hilos-modal
         [open]="modalOpen()"
         [aria-label]="'Sign in'"
         [aria-labelledby]="headingId"
         initialFocus="inner"
+        [closeOnPageTurn]="closesOnPageTurn"
         (cancel)="onModalDismiss()"
       >
         <!-- Gated HERE and not by the modal's own @if around <ng-content/>:
@@ -202,6 +207,9 @@ export class HilosView {
   // A module constant is invisible to an Angular template, so the id the auth
   // surface names this modal by reaches the markup through a field.
   protected readonly headingId = AUTH_SURFACE_HEADING_ID
+
+  // Which page turns close the sign-in modal, for the same reason a field.
+  protected readonly closesOnPageTurn = authGateClosesOnPageTurn
 
   private readonly router = inject(HILOS_ROUTER)
   private readonly destroyRef = inject(DestroyRef)

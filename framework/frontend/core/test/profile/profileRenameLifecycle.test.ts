@@ -30,6 +30,8 @@ import {
 } from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { createSignal } from '../../src/state/signal.js'
+import { hilosToasts } from '../../src/state/toasts.js'
+import { turnThePage } from '../routing/turnThePage.js'
 
 const cleanup: Array<() => void> = []
 const SKIP = { required: false, purpose: 'change your name' }
@@ -526,6 +528,88 @@ describe('standard rename lifecycle', () => {
     expect(f.refusal.get()).toBe('Exact admission refusal.')
   })
 
+  describe('a send refused while its window is closed (HIL-2657)', () => {
+    afterEach(() => hilosToasts.clear())
+
+    /** The toasts shown so far, by their words, severity and repeats. */
+    function toasts(): {
+      message: string
+      severity: string
+      repeats: number
+    }[] {
+      return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+        message,
+        severity,
+        repeats,
+      }))
+    }
+
+    it('toasts the refusal and still restores it with the draft', async () => {
+      const t = tab()
+      const f = t.flow()
+      await send(f)
+      f.close()
+
+      t.tell('action_error', {
+        action: PROFILE_NAME_SET_ACTION,
+        reason: 'Exact admission refusal.',
+      })
+
+      expect(f.pending.get()).toBe(false)
+      expect(toasts()).toEqual([
+        { message: 'Exact admission refusal.', severity: 'error', repeats: 1 },
+      ])
+      await f.open()
+      expect(f.draft.get()).toBe('  Bob  ')
+      expect(f.refusal.get()).toBe('Exact admission refusal.')
+    })
+
+    it('toasts the refusal of a flow its page released', async () => {
+      const t = tab()
+      const f = t.flow()
+      await send(f)
+      f.dispose()
+
+      t.tell('action_error', {
+        action: PROFILE_NAME_SET_ACTION,
+        reason: 'Exact admission refusal.',
+      })
+
+      expect(toasts()).toEqual([
+        { message: 'Exact admission refusal.', severity: 'error', repeats: 1 },
+      ])
+    })
+
+    it('stops listening past disposal once the session records the attempt', async () => {
+      const t = tab()
+      const f = t.flow()
+      await send(f)
+      f.dispose()
+      t.state('checking')
+
+      t.tell('action_error', {
+        action: PROFILE_NAME_SET_ACTION,
+        reason: 'A refusal of nothing waiting here.',
+      })
+
+      expect(toasts()).toEqual([])
+    })
+
+    it('keeps the refusal of the open window in its plate, with no toast', async () => {
+      const t = tab()
+      const f = t.flow()
+      await send(f)
+
+      t.tell('action_error', {
+        action: PROFILE_NAME_SET_ACTION,
+        reason: 'Exact admission refusal.',
+      })
+
+      expect(f.refusal.get()).toBe('Exact admission refusal.')
+      expect(toasts()).toEqual([])
+    })
+  })
+
   it('does not show unscoped action errors to a new owner', async () => {
     const t = tab()
     t.tell('action_error', {
@@ -774,6 +858,33 @@ describe('tab rename checkpoint lifecycle', () => {
     await f.open()
     expect(f.draft.get()).toBe('Carol')
     expect(readProfileRenameMemory()).toBeNull()
+  })
+
+  it('stands again after a reload, and closes for good on leaving the page', async () => {
+    const first = tab()
+    const f = first.flow()
+    await f.open()
+    f.draft.set('Carol')
+    f.dispose()
+
+    const second = tab()
+    const reloaded = second.flow()
+    reloaded.start()
+    await flush()
+    expect(reloaded.step.get()).toBe('form')
+    expect(reloaded.draft.get()).toBe('Carol')
+
+    turnThePage('leave')
+    expect(reloaded.step.get()).toBe('closed')
+    expect(readProfileRenameMemory()?.open).toBe(false)
+    reloaded.dispose()
+
+    const third = tab()
+    const back = third.flow()
+    back.start()
+    await flush()
+    expect(back.step.get()).toBe('closed')
+    expect(third.dispatch).not.toHaveBeenCalled()
   })
 
   it('keeps explicit close false across disposal, fresh bindings and background frames', async () => {

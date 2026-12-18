@@ -1,5 +1,8 @@
 import { signal } from '@angular/core'
-import { createHilosTrackedAction } from '@hilos/angular/base'
+import {
+  createHilosTrackedAction,
+  type HilosTrackedAction,
+} from '@hilos/angular/base'
 import {
   hilosToasts,
   subscribeSignal,
@@ -7,9 +10,18 @@ import {
   type ReadonlySignal,
 } from '@hilos/core/base'
 
-/** Keep each opening's inline refusal and success toast in its own lifetime. */
+/**
+ * Keep each opening's inline refusal and success toast in its own lifetime; a
+ * refusal that settles after its opening is gone is toasted instead.
+ */
 export function createContactsDialogAction() {
-  const newAction = () => createHilosTrackedAction({ toast: false })
+  const newAction = (): HilosTrackedAction => {
+    const runner: HilosTrackedAction = createHilosTrackedAction({
+      toast: false,
+      isCurrent: () => action() === runner,
+    })
+    return runner
+  }
   const action = signal(newAction())
   const reset = () => action.set(newAction())
 

@@ -23,6 +23,7 @@ import {
 } from '@hilos/core/admin/i18n'
 import type { PageSubscriptionError } from '@hilos/core/base'
 import { describe, expect, it } from 'vitest'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 import { HilosI18nCountryPage } from '../src/admin/i18n/details/HilosI18nCountryPage.js'
 import {
@@ -72,6 +73,35 @@ const ownCard = {
 }
 
 describe('HilosI18nCountryPage', () => {
+  it.each(['on', 'off'] as const)(
+    'closes the switch-%s window on a page turn with its switch in flight, and opens it again only after the reply',
+    async (direction) => {
+      const h = setup()
+      h.act(() =>
+        direction === 'on' ? h.countryCard() : h.countryCard(enabledCard),
+      )
+      hilosToasts.clear()
+      h.click(`country-card-switch-${direction}`)
+      h.click(`country-card-switch-${direction}-confirm`)
+      expect(h.calls).toHaveLength(1)
+      h.act(() => turnThePage())
+      expect(h.el('modal')).toBeNull()
+      h.click(`country-card-switch-${direction}`)
+      expect(h.el('modal')).toBeNull()
+      await h.settle(() => h.refuse())
+      expect(h.el('modal')).toBeNull()
+      expect(hilosToasts.toasts.get()).toMatchObject([
+        { message: 'Server refused the language', severity: 'error' },
+      ])
+      h.click(`country-card-switch-${direction}`)
+      expect(h.el('modal')).not.toBeNull()
+      expect(
+        h.el(`country-card-switch-${direction}-error`)?.textContent ?? '',
+      ).not.toContain('Server refused')
+      expect(h.calls).toHaveLength(1)
+    },
+  )
+
   it('keeps a draft without retargeting a same-code country replacement', () => {
     const h = setup()
     h.act(() => h.countryCard())

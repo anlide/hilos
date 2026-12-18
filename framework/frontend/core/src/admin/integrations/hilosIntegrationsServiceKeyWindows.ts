@@ -338,8 +338,14 @@ export function createHilosIntegrationsServiceKeyWindows(
       const toast = successText ?? message
       if (toast !== undefined) hilosToasts.push(toast, { severity: 'success' })
     } catch (error) {
-      if (!acceptsReply()) return
-      writeError.set(describeWriteError(error))
+      const message = describeWriteError(error)
+      // A window closed or opened anew while the write travelled: the refusal
+      // still reaches the person who wrote, and no window shows it.
+      if (!acceptsReply()) {
+        hilosToasts.push(message, { severity: 'error' })
+        return
+      }
+      writeError.set(message)
       if (opening.kind === 'reset') resetReadResult.set(null)
       busy.set(false)
       if (opening.kind === 'reset') void readResetInfo()

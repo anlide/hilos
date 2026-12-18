@@ -61,7 +61,12 @@ export function HilosLegalSettingsPage({
     saveAvailable = useSignal(editor.saveAvailable),
     saveLabel = useSignal(editor.saveLabel),
     saving = useSignal(editor.saving)
-  const action = useTrackedAction({ toast: false })
+  // Refusals belong beside the field; one closed by a page change is toasted
+  // instead. The window cannot open again before the reply (`open` below).
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () => editor.opened.get(),
+  })
   const inputId = useId()
   useEffect(() => {
     table.start()

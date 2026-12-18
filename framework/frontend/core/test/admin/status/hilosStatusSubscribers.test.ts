@@ -13,6 +13,7 @@ import { HILOS_VIEW_MODE_COPY } from '../../../src/state/viewMode.js'
 import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
@@ -22,6 +23,7 @@ import {
   type TableRowFragment,
 } from '../../../src/state/normalizer.js'
 import { subscribeSignal } from '../../../src/state/signal.js'
+import { hilosToasts } from '../../../src/state/toasts.js'
 import {
   bindPageScope,
   PAGE_SIGNAL_SCHEMAS,
@@ -31,6 +33,7 @@ import {
   readWireContract,
   type WireContractCase,
 } from '../../wireContract/wireContract.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { harness, openStatusWireSocket } from './fixtures.js'
 
 const subscriber = {
@@ -685,7 +688,7 @@ describe('Status remove subscriber controller', () => {
     }
   })
 
-  it('captures id/caption, locks busy close/double-submit and closes on its page ack without optimistic deletion', async () => {
+  it('captures id/caption, locks busy reopen/double-submit and closes on its page ack without optimistic deletion', async () => {
     const h = setup()
     h.window()
     h.controller.open('7')
@@ -700,7 +703,6 @@ describe('Status remove subscriber controller', () => {
     ])
     expect(h.controller.busy.get()).toBe(true)
     expect(h.controller.loading.get()).toBe(false)
-    h.controller.close()
     h.controller.open('8')
     expect(await h.controller.submit()).toBe(false)
     expect(h.controller.dialog.get()?.subscriberId).toBe(7)
@@ -840,6 +842,50 @@ describe('Status remove subscriber controller', () => {
       )
     off()
     h.dispose()
+    h.dispose()
+  })
+
+  it('closes on a page turn with its removal in flight; the late replies touch only a toast', async () => {
+    const h = setup()
+    const toast = vi.spyOn(hilosToasts, 'push').mockReturnValue(1)
+    h.window([row(), row({ ...subscriber, id: 8, email: 'other@example.net' })])
+    const modal = createModalController({
+      busy: () => h.controller.busy.get(),
+      onClose: () => h.controller.close(),
+    })
+    const reopen = (rowKey: string) => {
+      h.controller.open(rowKey)
+      modal.reset()
+    }
+
+    reopen('7')
+    const first = h.controller.submit()
+    turnThePage('session')
+    expect(h.controller.dialog.get()).toBeNull()
+    expect(h.controller.busy.get()).toBe(false)
+    reopen('8')
+    h.answer(true, {}, 0)
+    expect(await first).toBe(false)
+    expect(h.controller.dialog.get()?.subscriberId).toBe(8)
+    expect(h.controller.success.get()).toBeNull()
+    expect(h.controller.busy.get()).toBe(false)
+    expect(toast).not.toHaveBeenCalled()
+
+    const second = h.controller.submit()
+    turnThePage('leave')
+    expect(h.controller.dialog.get()).toBeNull()
+    reopen('7')
+    h.answer(false, { reason: 'This status subscriber no longer exists.' }, 1)
+    expect(await second).toBe(false)
+    expect(h.controller.dialog.get()?.subscriberId).toBe(7)
+    expect(h.controller.error.get()).toBeNull()
+    expect(h.controller.failure.get()).toBeNull()
+    expect(h.controller.busy.get()).toBe(false)
+    expect(toast).toHaveBeenCalledExactlyOnceWith(
+      'This status subscriber no longer exists.',
+      { severity: 'error' },
+    )
+    modal.release()
     h.dispose()
   })
 })

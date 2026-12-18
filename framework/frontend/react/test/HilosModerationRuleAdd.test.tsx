@@ -2,6 +2,7 @@ import { act, fireEvent, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { hilosToasts, HILOS_VIEW_MODE_STRIP_TEXT_ID } from '@hilos/core/base'
 
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import { deliver, el, formHarness, initial } from './hilosModerationHarness.js'
 
 function field(): HTMLTextAreaElement {
@@ -221,14 +222,49 @@ describe('HilosModerationRuleAdd', () => {
       expect(field().value).toBe('Replacement draft')
       expect(save().getAttribute('aria-busy')).toBe('true')
       expect(el('hilos-action-error')).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The old refusal still reaches the person, as a toast (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        success
+          ? []
+          : [
+              {
+                message: 'The saved rule no longer matches.',
+                severity: 'error',
+              },
+            ],
+      )
       await settle(() => h.reply())
       expect(h.add.openState.get()).toBe(false)
-      expect(hilosToasts.toasts.get().map(({ repeats }) => repeats)).toEqual([
-        1,
-      ])
+      expect(hilosToasts.toasts.get().map(({ repeats }) => repeats)).toEqual(
+        success ? [1] : [1, 1],
+      )
     },
   )
+
+  it('closes on a page turn with its add in flight and toasts the late refusal (HIL-2657)', async () => {
+    const h = formHarness('add')
+    h.open()
+    input('Late rule')
+    submit()
+    const sentFrom = String(h.writes().at(-1)!.requestId)
+    act(() => turnThePage())
+    expect(h.add.openState.get()).toBe(false)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    await settle(() => h.reply(sentFrom, false))
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([
+      { message: 'The saved rule no longer matches.', severity: 'error' },
+    ])
+    h.open()
+    expect(el('hilos-action-error')).toBeNull()
+  })
 
   it('drops the old window voice after unmount while a write is pending', async () => {
     const h = formHarness('add')

@@ -42,6 +42,7 @@ import {
 import { HilosUserPage } from '../src/admin/users/HilosUserPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { readerTimeZone } from './readerTimeZone.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 const readerTimeZoneReleases: Array<() => void> = []
 
@@ -2884,6 +2885,54 @@ describe('HilosUserPage erasure (HIL-1961)', () => {
     )
   })
 
+  it('closes the lifecycle window on a page turn with its action in flight, and opens it again only after the reply', async () => {
+    const flying = userContext(true)
+    renderPage(flying)
+    const change = async (fn: () => void) => {
+      await act(async () => {
+        fn()
+      })
+    }
+    const click = async (id: string) => {
+      await change(() => {
+        fireEvent.click(byId(id) as Element)
+      })
+    }
+    await click('hilos-user-block-open')
+    expect(byId('modal')).not.toBeNull()
+    let reject!: (reason: unknown) => void
+    const dispatch = vi
+      .spyOn(flying.actions, 'dispatch')
+      .mockImplementation(() => ({
+        requestId: 'turn-req',
+        loading: createSignal(false),
+        done: new Promise<ActionResult>((_, no) => {
+          reject = no
+        }),
+      }))
+    await click('hilos-user-lifecycle-confirm')
+    hilosToasts.clear()
+
+    await change(() => turnThePage())
+    expect(byId('modal')).toBeNull()
+    await click('hilos-user-block-open')
+    expect(byId('modal')).toBeNull()
+
+    await change(() =>
+      reject(new ActionError('hilos_user_block_set', 'fail', 'Refused late.')),
+    )
+    dispatch.mockRestore()
+    expect(byId('modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Refused late.', severity: 'error' },
+    ])
+    await click('hilos-user-block-open')
+    expect(byId('modal')).not.toBeNull()
+    expect(byId('hilos-user-lifecycle-error')?.textContent ?? '').not.toContain(
+      'Refused late.',
+    )
+  })
+
   it('says the refusal in the cancel-deletion window opened before the erasure began and closes it when the erasure arrives (HIL-1959)', async () => {
     const context = userContext(true)
     renderPage(context)
@@ -3760,6 +3809,12 @@ describe('HilosUserPage merge observation, draft and cancellation', () => {
       world.answerMergeCancel('Old request refused.', oldRequest),
     )
     expect(dialog().textContent).not.toContain('Old request refused.')
+    // The closed observation's refusal still reaches the person (HIL-2657).
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'Old request refused.', severity: 'error' }])
     expect(
       byId('hilos-user-merge-operation-cancel')?.getAttribute('aria-busy'),
     ).toBe('true')

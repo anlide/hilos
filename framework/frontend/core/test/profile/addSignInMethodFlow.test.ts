@@ -15,6 +15,7 @@ import {
 import {
   ADD_SIGN_IN_METHOD_OPERATION,
   createHilosProfileAddSignInFlow,
+  HILOS_PROFILE_SIGN_IN_COPY,
 } from '../../src/profile/addSignInMethodFlow.js'
 import { type HilosAuthContext } from '../../src/auth/authContext.js'
 import { type OAuthTripOutcome } from '../../src/auth/oauthLogin.js'
@@ -24,6 +25,7 @@ import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { createSignal } from '../../src/state/signal.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import { resolveHilosProfileSignInMethods } from '../../src/profile/profileSignInMethods.js'
 
 /** Bind the held session list and return a sender for its frames. */
@@ -459,25 +461,107 @@ describe('add sign-in method flow', () => {
       expect.anything(),
     )
   })
-  it('does not apply a late rejection to a reopened dialog', async () => {
-    const world = setup()
-    await world.flow.open()
-    let reject!: (error: Error) => void
-    world.dispatch.mockReturnValueOnce({
-      done: new Promise((_, fail) => {
-        reject = fail
-      }),
+  describe('a phone or email send whose dialog closed before the answer (HIL-2657)', () => {
+    afterEach(() => hilosToasts.clear())
+
+    /** The toasts shown so far, by their words, severity and repeats. */
+    function toasts(): {
+      message: string
+      severity: string
+      repeats: number
+    }[] {
+      return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+        message,
+        severity,
+        repeats,
+      }))
+    }
+
+    /**
+     * Send a phone number from an open dialog and leave the answer out.
+     *
+     * @returns The send's ending, and the means to answer or refuse it.
+     */
+    async function sentPhone(): Promise<{
+      world: ReturnType<typeof setup>
+      pending: Promise<void>
+      answer: () => void
+      reject: (error: Error) => void
+    }> {
+      const world = setup()
+      await world.flow.open()
+      let answer!: () => void
+      let reject!: (error: Error) => void
+      world.dispatch.mockReturnValueOnce({
+        done: new Promise((resolve, fail) => {
+          answer = () => resolve({ reply: SEND_REPLY })
+          reject = fail
+        }),
+      })
+      world.flow.choosePhone()
+      const pending = world.flow.submitPhone('+15551234567')
+
+      return { world, pending, answer, reject }
+    }
+
+    it('toasts the refusal and leaves the reopened dialog clean', async () => {
+      const { world, pending, reject } = await sentPhone()
+      world.flow.close()
+      const reopened = world.flow.open()
+
+      reject(new ActionError('phone', 'fail', 'Too late'))
+      await pending
+      await reopened
+
+      expect(world.flow.step.get()).toBe('choose')
+      expect(world.flow.refusal.get()).toBeNull()
+      expect(world.flow.busy.get()).toBe(false)
+      expect(toasts()).toEqual([
+        { message: 'Too late', severity: 'error', repeats: 1 },
+      ])
     })
-    world.flow.choosePhone()
-    const pending = world.flow.submitPhone('+15551234567')
-    world.flow.close()
-    const reopened = world.flow.open()
-    reject(new ActionError('phone', 'fail', 'Too late'))
-    await pending
-    await reopened
-    expect(world.flow.step.get()).toBe('choose')
-    expect(world.flow.refusal.get()).toBeNull()
-    expect(world.flow.busy.get()).toBe(false)
+
+    it('toasts the refusal of a dialog its page released', async () => {
+      const { world, pending, reject } = await sentPhone()
+      world.flow.dispose()
+
+      reject(new Error('socket closed'))
+      await pending
+
+      expect(world.flow.step.get()).toBe('closed')
+      expect(world.flow.refusal.get()).toBeNull()
+      expect(toasts()).toEqual([
+        {
+          message: HILOS_PROFILE_SIGN_IN_COPY.failed,
+          severity: 'error',
+          repeats: 1,
+        },
+      ])
+    })
+
+    it('takes a late success silently and leaves the reopened dialog where it is', async () => {
+      const { world, pending, answer } = await sentPhone()
+      world.flow.close()
+      await world.flow.open()
+
+      answer()
+      await pending
+
+      expect(world.flow.step.get()).toBe('choose')
+      expect(world.flow.busy.get()).toBe(false)
+      expect(toasts()).toEqual([])
+    })
+
+    it('keeps the refusal of the open dialog in its plate, with no toast', async () => {
+      const { world, pending, reject } = await sentPhone()
+
+      reject(new ActionError('phone', 'fail', 'Number not reachable'))
+      await pending
+
+      expect(world.flow.step.get()).toBe('phone-number')
+      expect(world.flow.refusal.get()).toBe('Number not reachable')
+      expect(toasts()).toEqual([])
+    })
   })
   it('leaves a canceled device ceremony in the chooser and ignores success after closing', async () => {
     const world = setup()
@@ -503,6 +587,116 @@ describe('add sign-in method flow', () => {
     await reopened
     expect(world.flow.step.get()).toBe('choose')
   })
+  describe('a device key whose dialog closed before the ceremony ended (HIL-2657)', () => {
+    afterEach(() => hilosToasts.clear())
+
+    /** The toasts shown so far, by their words, severity and repeats. */
+    function toasts(): {
+      message: string
+      severity: string
+      repeats: number
+    }[] {
+      return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+        message,
+        severity,
+        repeats,
+      }))
+    }
+
+    /**
+     * Start the device ceremony from an open chooser, leave it running, and
+     * close the dialog.
+     *
+     * @returns The ceremony's ending, and the means to give its outcome or failure.
+     */
+    async function closedOnCeremony(): Promise<{
+      world: ReturnType<typeof setup>
+      pending: Promise<void>
+      end: (outcome: { ok: boolean; message?: string }) => void
+      fail: (error: Error) => void
+    }> {
+      const world = setup()
+      await world.flow.open()
+      let end!: (outcome: { ok: boolean; message?: string }) => void
+      let fail!: (error: Error) => void
+      doubles.passkey.mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          end = resolve
+          fail = reject
+        }),
+      )
+      const pending = world.flow.choosePasskey()
+      world.flow.close()
+
+      return { world, pending, end, fail }
+    }
+
+    it.each([
+      [
+        'refused by the server',
+        { ok: false, message: 'This device already has a passkey.' },
+        'This device already has a passkey.',
+      ],
+      [
+        'canceled by the person',
+        { ok: false, message: 'The passkey request was canceled.' },
+        'The passkey request was canceled.',
+      ],
+      ['ended without words', { ok: false }, HILOS_PROFILE_SIGN_IN_COPY.failed],
+    ])(
+      'toasts a ceremony %s with the words of its plate',
+      async (_case, outcome, words) => {
+        const { world, pending, end } = await closedOnCeremony()
+
+        end(outcome)
+        await pending
+
+        expect(world.flow.step.get()).toBe('closed')
+        expect(world.flow.refusal.get()).toBeNull()
+        expect(toasts()).toEqual([
+          { message: words, severity: 'error', repeats: 1 },
+        ])
+      },
+    )
+
+    it('toasts a ceremony that failed with the words of its plate', async () => {
+      const { world, pending, fail } = await closedOnCeremony()
+
+      fail(new ActionError('passkey_register', 'fail', 'Registration expired'))
+      await pending
+
+      expect(world.flow.refusal.get()).toBeNull()
+      expect(toasts()).toEqual([
+        { message: 'Registration expired', severity: 'error', repeats: 1 },
+      ])
+    })
+
+    it('adds a key silently and leaves the next opening alone', async () => {
+      const { world, pending, end } = await closedOnCeremony()
+      await world.flow.open()
+
+      end({ ok: true })
+      await pending
+
+      expect(world.flow.step.get()).toBe('choose')
+      expect(world.flow.refusal.get()).toBeNull()
+      expect(world.flow.busy.get()).toBe(false)
+      expect(toasts()).toEqual([])
+    })
+
+    it('keeps the refusal of the open dialog in its plate, with no toast', async () => {
+      const world = setup()
+      await world.flow.open()
+      doubles.passkey.mockRejectedValueOnce(
+        new ActionError('passkey_register', 'fail', 'Registration expired'),
+      )
+
+      await world.flow.choosePasskey()
+
+      expect(world.flow.refusal.get()).toBe('Registration expired')
+      expect(toasts()).toEqual([])
+    })
+  })
   it('keeps provider errors in the chooser and closes on a completed link', async () => {
     const world = setup()
     await world.flow.open()
@@ -515,6 +709,30 @@ describe('add sign-in method flow', () => {
     expect(world.flow.refusal.get()).toBe('Provider refused')
     await world.flow.chooseProvider('oauth:github')
     doubles.trip?.({ kind: 'linked', message: '' })
+    expect(world.flow.step.get()).toBe('closed')
+  })
+  it('leaves a provider trip running when its dialog closes and tells only its late refusal by a toast', async () => {
+    hilosToasts.clear()
+    const world = setup()
+    await world.flow.open()
+    await world.flow.chooseProvider('oauth:github')
+    const refused = doubles.trip
+    world.flow.close()
+    expect(world.flow.step.get()).toBe('closed')
+
+    refused?.({ kind: 'error', message: 'Provider refused' })
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Provider refused', severity: 'error' },
+    ])
+    expect(world.flow.refusal.get()).toBeNull()
+
+    hilosToasts.clear()
+    await world.flow.open()
+    await world.flow.chooseProvider('oauth:github')
+    const linked = doubles.trip
+    world.flow.close()
+    linked?.({ kind: 'linked', message: '' })
+    expect(hilosToasts.toasts.get()).toEqual([])
     expect(world.flow.step.get()).toBe('closed')
   })
   it('opens for one way straight at its first step when no confirmation is needed, and Back returns to the chooser', async () => {
@@ -541,10 +759,7 @@ describe('add sign-in method flow', () => {
     await world.flow.confirmStepUp()
     expect(world.flow.step.get()).toBe('choose')
     expect(world.flow.provider.get()).toBe('oauth:github')
-    expect(doubles.start).toHaveBeenCalledWith(
-      'oauth:github',
-      expect.anything(),
-    )
+    expect(doubles.start).toHaveBeenCalledWith('oauth:github')
   })
   it('keeps a refused opening for one way at the refusal and forgets the way on close', async () => {
     const world = setup(false, PASSWORD_STEP)

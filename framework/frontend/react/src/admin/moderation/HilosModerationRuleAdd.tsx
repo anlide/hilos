@@ -37,7 +37,6 @@ function RuleAddWindow({
   const dirty = useSignal(add.dirty)
   const saving = useSignal(add.saving)
   const submitAvailable = useSignal(add.submitAvailable)
-  const action = useTrackedAction({ toast: false })
   const { locked } = useLookOnly()
   const mounted = useRef(false)
   useEffect(() => {
@@ -46,6 +45,13 @@ function RuleAddWindow({
       mounted.current = false
     }
   }, [])
+  // Refusals belong beside the draft; a closed opening's refusal is toasted
+  // instead.
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () =>
+      mounted.current && add.target.get() === target && add.openState.get(),
+  })
 
   async function submit(): Promise<void> {
     if (locked || !add.canSubmit.get()) return

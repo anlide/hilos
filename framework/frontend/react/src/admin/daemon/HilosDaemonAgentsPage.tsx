@@ -140,8 +140,10 @@ function Agents({
     }
   }
 
+  // An action in flight does not hold the window: a page change closes it, and
+  // the opener waits for the reply before the window opens again.
   function closeRestart(): void {
-    if (!busy) restart.close()
+    restart.close()
   }
 
   async function submitRestart(): Promise<void> {

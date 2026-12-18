@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef } from 'react'
+import { useCallback, useId, useLayoutEffect, useRef } from 'react'
 import {
   HILOS_CHANGE_LOG_BATCH_RETURN_COPY as copy,
   type HilosChangeLogBatchReturn,
@@ -22,7 +22,12 @@ import { useTrackedAction } from '../../useTrackedAction.js'
 export function useChangeLogBatchConfirmation(
   confirmation: Pick<
     HilosChangeLogBatchReturn,
-    'saving' | 'submitAvailable' | 'notice' | 'canSubmit' | 'submit'
+    | 'openState'
+    | 'saving'
+    | 'submitAvailable'
+    | 'notice'
+    | 'canSubmit'
+    | 'submit'
   >,
 ) {
   const saving = useSignal(confirmation.saving)
@@ -30,7 +35,19 @@ export function useChangeLogBatchConfirmation(
   const notice = useSignal(confirmation.notice)
   const { locked } = useLookOnly()
   const available = submitAvailable && !locked
-  const action = useTrackedAction({ toast: false })
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  // Refusals belong beside the confirmation; a closed opening's refusal is
+  // toasted instead.
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () => mounted.current && confirmation.openState.get(),
+  })
   const confirmId = useId()
   const confirmHadFocus = useRef(false)
 

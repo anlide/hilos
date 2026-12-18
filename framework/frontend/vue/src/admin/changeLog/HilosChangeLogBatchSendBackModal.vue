@@ -12,7 +12,7 @@ import HilosModal from '../../HilosModal.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { useLookOnly } from '../../hilosAdminViewMode.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 
 const props = defineProps<{ confirmation: HilosChangeLogBatchSendBack }>()
 const copy = HILOS_CHANGE_LOG_BATCH_SEND_BACK_COPY
@@ -66,8 +66,14 @@ watch(
   { flush: 'pre' },
 )
 
-function createAction() {
-  const tracked = useTrackedAction({ toast: false })
+function createAction(): TrackedAction {
+  // Refusals belong beside the confirmation; a closed opening's refusal
+  // is toasted instead.
+  const tracked: TrackedAction = useTrackedAction({
+    toast: false,
+    isCurrent: () =>
+      action.value === attempt && props.confirmation.openState.get(),
+  })
   const error = computed(() => {
     switch (tracked.failure.value?.outcome) {
       case 'disconnected':
@@ -78,7 +84,8 @@ function createAction() {
         return tracked.error.value
     }
   })
-  return { ...tracked, error }
+  const attempt = { ...tracked, error }
+  return attempt
 }
 
 const action = shallowRef(createAction())

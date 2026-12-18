@@ -20,8 +20,14 @@
 // turns non-null, clears a 401 page error (page-case) and closes the modal
 // (action-case). Action replay after login is out of scope — the user repeats
 // the action (chat pre-disables the composer, so it is a non-issue).
+//
+// Of the page turns only leaving the page closes the modal, and it closes as a
+// dismiss: the view hands the modal authGateClosesOnPageTurn. A sign-in, a
+// sign-out and a new session leave it to the rules above — a sign-in resumes
+// unless an ack still stands, a sign-out leaves the surface where it is.
 
 import { type PageError } from '../routing/pageError.js'
+import { type HilosPageTurnReason } from '../routing/pageTurn.js'
 import {
   createSignal,
   subscribeSignal,
@@ -107,6 +113,20 @@ export interface AuthGate {
    * gone.
    */
   dismiss(): void
+}
+
+/**
+ * Whether a page turn closes the sign-in modal — the predicate a view hands its
+ * modal. Only the tab leaving the page does, and the modal's close path calls
+ * {@link AuthGate.dismiss}. Another person and a new session keep it: the gate's
+ * own resume closes it on a sign-in with nothing more to say, keeps the panel
+ * of an ack the sign-in still owes — this tab's or the one another tab of the
+ * session raised — and a sign-out leaves it standing.
+ *
+ * @param reason Why the page turned.
+ */
+export function authGateClosesOnPageTurn(reason: HilosPageTurnReason): boolean {
+  return reason === 'leave'
 }
 
 /**

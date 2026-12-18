@@ -7,17 +7,20 @@
 // Keep mine / Take theirs / Merge, the one line of notice, the verdict "fit to
 // save" the Save button's look reads and the verdict "can save" the form's
 // submit reads, and one door for the send with "nothing changed — close". A
-// window's own part — how its row projects onto fields and onto its form, its
-// words, its check of the input, what the form forgets on close — comes in as
-// options. A framework window wraps this once in a factory beside its module
-// (hilosSettingEdit.ts and its kin); a project window takes createHilosRowEdit
-// directly. Nobody assembles a window from the pure merge functions any more
-// — the linter refuses it.
+// page change closes the open window, its save in flight included: a turn of
+// the page-turn counter closes it as Cancel does. A window's own part — how
+// its row projects onto fields and onto its form, its words, its check of the
+// input, what the form forgets on close — comes in as options. A framework
+// window wraps this once in a factory beside its module (hilosSettingEdit.ts
+// and its kin); a project window takes createHilosRowEdit directly. Nobody
+// assembles a window from the pure merge functions any more — the linter
+// refuses it.
 //
 // Core signals only (state/signal.ts): the three view layers mirror them
 // through their own bridge and keep the markup, nothing else.
 
 import { type ActionHandle } from '../connection/actionLifecycle.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
 import { HIDDEN_VALUE, isHiddenValue } from '../state/hiddenValue.js'
 import {
   computedSignal,
@@ -396,7 +399,11 @@ export interface HilosRowEdit<R, T extends object, F = T> {
     send: (draft: T, row: R) => boolean,
     refusal: ReadonlySignal<string | null>,
   ): void
-  /** Close the window: the row is let go, and the form forgets what it must. */
+  /**
+   * Close the window: the row is let go, and the form forgets what it must. A
+   * page turn while the window is open closes it the same way, its save in
+   * flight included.
+   */
   close(): void
   /** Listen for the steps of the merge — on mount of the view. */
   start(): void
@@ -522,6 +529,8 @@ export function createHilosRowEdit<R, T extends object, F = T>(
   // moves nothing.
   let round = 0
   let stop: Unsubscribe | null = null
+  // The page turn closes the open window: followed from open to close.
+  let stopTurns: Unsubscribe | null = null
   let landing: Unsubscribe[] = []
   let awaitingOccupation = false
   // Permission is local to this session/opening, separate from checkpoint data
@@ -664,6 +673,8 @@ export function createHilosRowEdit<R, T extends object, F = T>(
       return
     }
     round += 1
+    stopTurns?.()
+    stopTurns = null
     stopLanding()
     awaitingOccupation = false
     opened.set(false)
@@ -724,6 +735,8 @@ export function createHilosRowEdit<R, T extends object, F = T>(
       baseline.set(openRowEdit(options.fields(fresh)))
       form.set(projectForm(fresh))
       opened.set(true)
+      stopTurns?.()
+      stopTurns = subscribeSignal(hilosPageTurn, close)
 
       return true
     },

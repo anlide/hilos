@@ -19,6 +19,7 @@ import { StrictMode, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosProfileTimeZone } from '../src/profile/HilosProfileTimeZone.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 const releases: (() => void)[] = []
 
@@ -459,6 +460,27 @@ describe('HilosProfileTimeZone', () => {
     expect(search().value).toBe('')
     expect(maybe('hilos-action-error')).toBeNull()
     expect(option('Asia/Tokyo').getAttribute('aria-current')).toBe('true')
+  })
+
+  it('closes on a page turn with its choice in flight and toasts the late refusal (HIL-2657)', async () => {
+    const server = setup()
+    server.open()
+    fireEvent.click(option('UTC'))
+    act(() => turnThePage())
+    expect(maybe('profile-time-zone-modal')).toBeNull()
+    await server.reply('fail')
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([
+      {
+        message: 'This time zone is no longer available.',
+        severity: 'error',
+      },
+    ])
+    server.open()
+    expect(maybe('hilos-action-error')).toBeNull()
   })
 
   it('does not close a later opening on an earlier success', async () => {

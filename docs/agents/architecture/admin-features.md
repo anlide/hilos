@@ -99,8 +99,9 @@ the end of code admission. Its `maintenance_disable` action keeps the ADMIN gate
 on the page and hands the exit to the index agent, which rechecks rights and
 admission. The tracked answer waits for inactive, while the ordinary lift reloads
 every browser independently of that answer. The dialog stays mounted through
-state pushes, holds refusals in its reserved error plate and blocks closing while
-busy. A viewer's opener and confirmation are disabled.
+state pushes, holds refusals in its reserved error plate and blocks the person's
+closing while busy; a page change still closes it. A viewer's opener and
+confirmation are disabled.
 
 A framework section may also come with a feature case that is not its own. The
 analytics section has no separate case: `HilosFeature::ANALYTICS` enables both

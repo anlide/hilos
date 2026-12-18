@@ -5,7 +5,7 @@ fills #header (defaults to the title), the body (default slot, or #body), and
 confirm guard). The footer exists exactly when #actions is declared or a
 copyText is given: a dialog with neither gets no footer element — neither
 buttons nor the bordered strip — and there is no default footer to opt out of.
-While the dialog's request is in flight (`busy`) nothing closes it and its body
+While the dialog's request is in flight (`busy`) no gesture closes it and its body
 is locked: the default slot stands inside a fieldset with no border or spacing
 that is always there and that `busy` disables, so every field in it turns
 natively disabled and keeps what was typed — the same nodes, never remounted.
@@ -35,7 +35,11 @@ Copy is the modal's own button: pass `copyText` and it draws one first in the
 footer, because a long technical text almost always has to be carried somewhere
 else, and the rule for showing such a text belongs here rather than to every
 page that has one (docs/agents/frontend/rules-and-violations.md, section E).
-Open state is v-model (`v-model="open"`); the dialog
+Open state is v-model (`v-model="open"`). A page change closes an open dialog —
+the tab left the page, another person stands behind the session, or the
+session was replaced — past busy and the confirm step, through the same
+`update:modelValue` and `cancel`; `closeOnPageTurn` keeps it for a reason it
+refuses, and the core modal controller decides. The dialog
 teleports to <body>, traps Tab focus and returns focus to the opener on close,
 and is keyboard- and ARIA-labelled (a11y ships in v1, styling-rules.md).
 Busy parks a newly disabled body field on the dialog and returns to that exact
@@ -78,6 +82,7 @@ import {
   leaveModalLayer,
   lockBodyScroll,
   type FocusPlacement,
+  type HilosPageTurnReason,
   type ModalLayerOwner,
   type ScrollLockOwner,
   unlockBodyScroll,
@@ -145,6 +150,14 @@ const props = withDefaults(
     /** Close on a backdrop click (through the confirm guard). */
     closeOnBackdrop?: boolean
     /**
+     * Whether a page change of this reason closes the open dialog — the tab
+     * left the page, another person stands behind the session, or the session
+     * was replaced. By default every page change closes it. The close goes
+     * past `busy` and the confirm step, and the parent hears it as any other:
+     * `update:modelValue` false, then `cancel`.
+     */
+    closeOnPageTurn?: (reason: HilosPageTurnReason) => boolean
+    /**
      * The dialog's request is in flight: the header close button and the
      * footer's Copy turn natively disabled, and neither Escape, a backdrop
      * click, nor the `requestClose` the #actions slot receives closes the
@@ -186,6 +199,7 @@ const props = withDefaults(
     size: '',
     closeOnEsc: true,
     closeOnBackdrop: true,
+    closeOnPageTurn: () => true,
     busy: false,
     confirmOnClose: false,
     confirmTitle: 'Discard changes?',
@@ -227,6 +241,7 @@ const modal = createModalController({
   closeOnBackdrop: () => props.closeOnBackdrop,
   busy: () => props.busy,
   interactionBlocked: () => interaction.blocked.get(),
+  closeOnPageTurn: (reason) => props.closeOnPageTurn(reason),
   onClose: () => {
     emit('update:modelValue', false)
     emit('cancel')
@@ -278,11 +293,11 @@ watch(
   () => props.modelValue,
   (open) => {
     const generation = ++activation
-    modal.reset()
     // The label is the only thing the button says, so it starts over with the
     // dialog: a reopened modal reporting "Copied" is reporting the last visit.
     copied.value = false
     if (open) {
+      modal.reset()
       lockBodyScroll(document, scrollLockOwner)
       layerDepth.value = enterModalLayer(document, modalLayerOwner)
       void nextTick(() => {
@@ -301,6 +316,7 @@ watch(
         }
       })
     } else {
+      modal.release()
       unlockBodyScroll(scrollLockOwner)
       leaveModalLayer(modalLayerOwner)
       leaveModalLayer(confirmLayerOwner)
@@ -313,6 +329,7 @@ watch(
 onUnmounted(() => {
   disposed = true
   activation++
+  modal.release()
   trap.release()
   unlockBodyScroll(scrollLockOwner)
   leaveModalLayer(modalLayerOwner)

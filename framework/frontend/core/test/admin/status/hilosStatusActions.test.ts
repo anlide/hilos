@@ -5,6 +5,7 @@ import {
   HILOS_STATUS_ACTION_COPY,
   type HilosStatusIncidentOperation,
 } from '../../../src/admin/status/index.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { hilosToasts } from '../../../src/state/toasts.js'
@@ -18,6 +19,7 @@ import {
   openStatusWireSocket,
   overview,
 } from './fixtures.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -94,7 +96,6 @@ describe('Status mutation controller', () => {
         },
       ])
       expect(await h.controller.submit()).toBe(false)
-      h.controller.close()
       h.controller.setDraft('replacement')
       h.controller.open('cancel-publication', 11)
       expect(h.controller.dialog.get()?.operation).toBe(operation)
@@ -310,6 +311,49 @@ describe('Status mutation controller', () => {
       h.dispose()
     },
   )
+
+  it('closes on a page turn with its request in flight; the late replies touch only a toast', async () => {
+    const h = setup(true)
+    const modal = createModalController({
+      busy: () => h.controller.busy.get(),
+      onClose: () => h.controller.close(),
+    })
+    const reopen = (text: string) => {
+      h.controller.open('add-update', 11)
+      modal.reset()
+      h.controller.setDraft(text)
+    }
+
+    reopen('first')
+    const first = h.controller.submit()
+    turnThePage('session')
+    expect(h.controller.dialog.get()).toBeNull()
+    expect(h.controller.busy.get()).toBe(false)
+    reopen('next')
+    h.answer(true, {}, 0)
+    expect(await first).toBe(false)
+    expect(h.controller.dialog.get()?.operation).toBe('add-update')
+    expect(h.controller.draft.get()).toBe('next')
+    expect(h.controller.busy.get()).toBe(false)
+    expect(h.toast).not.toHaveBeenCalled()
+
+    const second = h.controller.submit()
+    turnThePage('leave')
+    expect(h.controller.dialog.get()).toBeNull()
+    reopen('third')
+    h.answer(false, { reason: 'The incident is closed.' }, 1)
+    expect(await second).toBe(false)
+    expect(h.controller.dialog.get()?.operation).toBe('add-update')
+    expect(h.controller.draft.get()).toBe('third')
+    expect(h.controller.error.get()).toBeNull()
+    expect(h.controller.failure.get()).toBeNull()
+    expect(h.controller.busy.get()).toBe(false)
+    expect(h.toast).toHaveBeenCalledExactlyOnceWith('The incident is closed.', {
+      severity: 'error',
+    })
+    modal.release()
+    h.dispose()
+  })
 })
 
 function statusWireAction(

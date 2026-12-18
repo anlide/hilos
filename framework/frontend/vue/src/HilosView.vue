@@ -60,6 +60,7 @@ import type { Component } from 'vue'
 import {
   ACCESS_LOSS_COPY,
   AUTH_SURFACE_HEADING_ID,
+  authGateClosesOnPageTurn,
   bindPageDeparture,
   computedSignal,
   createDeferredFlagState,
@@ -284,13 +285,17 @@ function onModalToggle(open: boolean): void {
   for an ack as well as for a gated action (HIL-422), and on a 401'd page that
   would draw a second copy of the surface over the first — two machines, two
   subscriptions, and every control on screen twice. The gate's resume closes both
-  states in one move, so nothing is left holding a modal nobody can see. -->
+  states in one move, so nothing is left holding a modal nobody can see.
+
+  Leaving the page closes it as a dismiss; a sign-in, a sign-out and a new
+  session leave it to the gate (authGateClosesOnPageTurn). -->
   <HilosModal
     v-if="props.authSurface && props.authGate && !showAuthInPlace"
     :model-value="modalOpen"
     aria-label="Sign in"
     :aria-labelledby="AUTH_SURFACE_HEADING_ID"
     initial-focus="inner"
+    :close-on-page-turn="authGateClosesOnPageTurn"
     @update:model-value="onModalToggle"
   >
     <component :is="props.authSurface" />

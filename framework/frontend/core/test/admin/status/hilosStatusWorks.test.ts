@@ -23,6 +23,7 @@ import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../../src/state/signal.js'
+import { hilosToasts } from '../../../src/state/toasts.js'
 import {
   bindPageScope,
   PAGE_SIGNAL_SCHEMAS,
@@ -35,9 +36,11 @@ import {
   type WireContractCase,
 } from '../../wireContract/wireContract.js'
 import { harness, openStatusWireSocket, overview } from './fixtures.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { normalizeTableRow } from '../../../src/state/normalizer.js'
 import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import type { DateTimePickerController } from '../../../src/primitives/dateTimePicker.js'
 import type {
   DateTimePickerEdge,
@@ -893,7 +896,6 @@ describe('Works create, edit and cancel', () => {
       ])
       expect(h.create.busy.get()).toBe(true)
       expect(h.create.loading.get()).toBe(false)
-      h.create.close()
       expect(h.create.open()).toBe(false)
       h.create.patchForm({ title: 'double send' })
       expect(await h.create.submit()).toBe(false)
@@ -1128,7 +1130,6 @@ describe('Works create, edit and cancel', () => {
           expectedVersion: 4,
         },
       })
-      h.cancel.close()
       expect(await h.cancel.submit()).toBe(false)
       expect(h.cancel.opened.get()).toBe(true)
       h.delta({
@@ -1375,6 +1376,132 @@ describe('Works create, edit and cancel', () => {
       typeWindow(h.create, 'end', '2031-03-09T04:00:00')
       expect(h.create.canSubmit.get()).toBe(false)
       expect(h.sent).toHaveLength(1)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('closes create on a page turn with its schedule in flight; the late replies touch only a toast', async () => {
+    const h = setup()
+    const toast = vi.spyOn(hilosToasts, 'push').mockReturnValue(1)
+    const modal = createModalController({
+      busy: () => h.create.busy.get(),
+      onClose: () => h.create.close(),
+    })
+    const reopen = () => {
+      expect(h.create.open()).toBe(true)
+      modal.reset()
+      fillForm(h.create)
+    }
+    try {
+      h.window()
+      reopen()
+      const first = h.create.submit()
+      turnThePage('session')
+      expect(h.create.opened.get()).toBe(false)
+      expect(h.create.busy.get()).toBe(false)
+      reopen()
+      h.create.patchForm({ title: 'Next' })
+      h.answer(true, {}, 0)
+      expect(await first).toBe(false)
+      expect(h.create.opened.get()).toBe(true)
+      expect(h.create.form.get().title).toBe('Next')
+      expect(h.create.success.get()).toBeNull()
+      expect(h.create.busy.get()).toBe(false)
+      expect(toast).not.toHaveBeenCalled()
+
+      const second = h.create.submit()
+      turnThePage('leave')
+      expect(h.create.opened.get()).toBe(false)
+      reopen()
+      h.answer(false, refusal, 1)
+      expect(await second).toBe(false)
+      expect(h.create.opened.get()).toBe(true)
+      expect(h.create.error.get()).toBeNull()
+      expect(h.create.failure.get()).toBeNull()
+      expect(h.create.busy.get()).toBe(false)
+      expect(toast).toHaveBeenCalledExactlyOnceWith(refusal.reason, {
+        severity: 'error',
+      })
+    } finally {
+      modal.release()
+      h.dispose()
+    }
+  })
+
+  it('closes cancel on a page turn with its cancellation in flight; the late replies touch only a toast', async () => {
+    const h = setup()
+    const toast = vi.spyOn(hilosToasts, 'push').mockReturnValue(1)
+    const modal = createModalController({
+      busy: () => h.cancel.busy.get(),
+      onClose: () => h.cancel.close(),
+    })
+    const reopen = (rowKey: string) => {
+      expect(h.cancel.open(rowKey)).toBe(true)
+      modal.reset()
+    }
+    try {
+      h.window([
+        row(),
+        row({
+          ...announcement,
+          id: 8,
+          publicId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        }),
+      ])
+      reopen('7')
+      const first = h.cancel.submit()
+      turnThePage('session')
+      expect(h.cancel.opened.get()).toBe(false)
+      expect(h.cancel.busy.get()).toBe(false)
+      reopen('8')
+      h.answer(true, {}, 0)
+      expect(await first).toBe(false)
+      expect(h.cancel.opened.get()).toBe(true)
+      expect(h.cancel.target.get()?.id).toBe(8)
+      expect(h.cancel.success.get()).toBeNull()
+      expect(h.cancel.busy.get()).toBe(false)
+      expect(toast).not.toHaveBeenCalled()
+
+      const second = h.cancel.submit()
+      turnThePage('person')
+      expect(h.cancel.opened.get()).toBe(false)
+      reopen('7')
+      h.answer(false, refusal, 1)
+      expect(await second).toBe(false)
+      expect(h.cancel.opened.get()).toBe(true)
+      expect(h.cancel.target.get()?.id).toBe(7)
+      expect(h.cancel.error.get()).toBeNull()
+      expect(h.cancel.failure.get()).toBeNull()
+      expect(h.cancel.busy.get()).toBe(false)
+      expect(toast).toHaveBeenCalledExactlyOnceWith(refusal.reason, {
+        severity: 'error',
+      })
+    } finally {
+      modal.release()
+      h.dispose()
+    }
+  })
+
+  it('lets the edit machine close on a page turn in flight, and toasts the refusal of the closed opening', async () => {
+    const h = setup()
+    const toast = vi.spyOn(hilosToasts, 'push').mockReturnValue(1)
+    try {
+      h.window()
+      h.edit.open('7')
+      h.edit.patchForm({ title: 'Draft' })
+      const pending = h.edit.submit()
+      expect(h.sent).toHaveLength(1)
+      turnThePage('session')
+      expect(h.edit.opened.get()).toBe(false)
+      h.answer(false, refusal)
+      await pending
+      expect(h.edit.opened.get()).toBe(false)
+      expect(h.edit.error.get()).toBeNull()
+      expect(h.edit.busy.get()).toBe(false)
+      expect(toast).toHaveBeenCalledExactlyOnceWith(refusal.reason, {
+        severity: 'error',
+      })
     } finally {
       h.dispose()
     }

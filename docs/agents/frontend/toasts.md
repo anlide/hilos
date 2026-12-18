@@ -176,6 +176,22 @@ one by authoring a sentence or staying silent. The two reasons that qualify:
 Drawing the refusal in the dialog is **not** one of them: `HilosActionError`
 sits beside the toast, it does not replace it.
 
+`toast: false` answers for the opening that is on screen, and only for it. A
+window can close before its reply — a page change closes it with its action in
+flight — or be closed and opened again, and then nothing shows the plate the
+option counted on. So a runner that serves a window takes `isCurrent`, a
+function the runner asks when a refusal settles: whether the opening that sent
+the action is still the one on screen. Answered false, the refusal is a toast
+even with `toast: false`, and `error` and `failure` stay clear, so the next
+opening starts with no plate of the old one. A success is untouched, and an
+omitted `isCurrent` means always current. Pass it to a runner whose refusal is
+drawn next to the fields and whose opening may close before the answer — the
+contact windows are the worked example (`HilosContactDelete`, and the React
+`useContactsAction` and Angular `createContactsDialogAction` behind them); a
+runner that toasts by default needs nothing more
+([rules-and-violations.md](rules-and-violations.md), section E, "A reply
+belongs to the opening that sent it").
+
 Prefer pushing from the **core headless** rather than from each view — one
 call covers Vue, React and Angular at once:
 

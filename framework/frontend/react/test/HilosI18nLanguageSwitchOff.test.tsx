@@ -1,10 +1,11 @@
 import { act, fireEvent } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { createSignal } from '@hilos/core/base'
+import { createSignal, hilosToasts } from '@hilos/core/base'
 import { type HilosI18nLanguageCard } from '@hilos/core/admin/i18n'
 import { HilosI18nLanguageSwitchOff } from '../src/admin/i18n/details/HilosI18nLanguageSwitchOff.js'
 import { HilosAdminViewModeContext } from '../src/hilosLookOnly.js'
 import { useSignal } from '../src/useSignal.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import { harness, languageCard, el, click, settle } from './hilosI18nHarness.js'
 
 function setup(
@@ -28,6 +29,27 @@ function setup(
 }
 
 describe('React language switch-off', () => {
+  it('closes on a page turn with its switch in flight, and opens again only after the reply', async () => {
+    const h = setup()
+    click('language-card-switch-off')
+    click('language-card-switch-off-confirm')
+    expect(h.calls).toHaveLength(1)
+    act(() => turnThePage())
+    expect(el('modal')).toBeNull()
+    click('language-card-switch-off')
+    expect(el('modal')).toBeNull()
+    await settle(() => h.refuse())
+    expect(el('modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Server refused the language', severity: 'error' },
+    ])
+    click('language-card-switch-off')
+    expect(el('modal')).not.toBeNull()
+    expect(el('language-card-switch-off-error').textContent).not.toContain(
+      'Server refused',
+    )
+    expect(h.calls).toHaveLength(1)
+  })
   it('refuses the default before opening, with a visible accessible reason', () => {
     setup({
       ...languageCard,

@@ -1,10 +1,11 @@
 import { act, fireEvent } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { createSignal } from '@hilos/core/base'
+import { createSignal, hilosToasts } from '@hilos/core/base'
 import { type HilosI18nCountryCard } from '@hilos/core/admin/i18n'
 import { HilosI18nCountrySwitchOn } from '../src/admin/i18n/details/HilosI18nCountrySwitchOn.js'
 import { HilosAdminViewModeContext } from '../src/hilosLookOnly.js'
 import { useSignal } from '../src/useSignal.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import { harness, countryCard, el, click, settle } from './hilosI18nHarness.js'
 
 function setup(
@@ -28,6 +29,27 @@ function setup(
 }
 
 describe('React country switch-on', () => {
+  it('closes on a page turn with its switch in flight, and opens again only after the reply', async () => {
+    const h = setup()
+    click('country-card-switch-on')
+    click('country-card-switch-on-confirm')
+    expect(h.calls).toHaveLength(1)
+    act(() => turnThePage())
+    expect(el('modal')).toBeNull()
+    click('country-card-switch-on')
+    expect(el('modal')).toBeNull()
+    await settle(() => h.refuse())
+    expect(el('modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Server refused the language', severity: 'error' },
+    ])
+    click('country-card-switch-on')
+    expect(el('modal')).not.toBeNull()
+    expect(el('country-card-switch-on-error').textContent).not.toContain(
+      'Server refused',
+    )
+    expect(h.calls).toHaveLength(1)
+  })
   it.each(['missing', 'off', 'on'] as const)(
     'keeps %s default locale as a live note without blocking switching on',
     (defaultLocale) => {

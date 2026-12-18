@@ -114,8 +114,9 @@ export function createHilosI18nLanguageAdd(
   )
   const canSubmit = computedSignal(() => submitAvailable.get() && !saving.get())
 
+  // A save in flight does not hold the window: a page change closes it. The
+  // view's runner and open() wait for its reply, so no other opening meets it.
   function close(): void {
-    if (saving.get()) return
     step.set('closed')
     form.set({ code: '', nativeName: '', rtl: false })
   }

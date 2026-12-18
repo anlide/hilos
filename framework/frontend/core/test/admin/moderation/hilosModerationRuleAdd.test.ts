@@ -9,10 +9,12 @@ import {
 import { type HilosActionRun } from '../../../src/conflict/rowEditSession.js'
 import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { Socket } from '../../status/fixtures.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import { proveModerationRuleAction } from './moderationRuleActionWireContract.js'
 
@@ -233,14 +235,13 @@ describe('createHilosModerationRuleAdd', () => {
     expect(h.add.submitAvailable.get()).toBe(false)
   })
 
-  it('locks repeated submit, input, opening and closing throughout saving', async () => {
+  it('locks repeated submit, input and opening throughout saving', async () => {
     const h = setup()
     h.add.open()
     h.add.setRule('Original draft')
     const pending = h.add.submit(h.run)
     expect(h.add.canSubmit.get()).toBe(false)
     expect(h.add.submitAvailable.get()).toBe(true)
-    h.add.close()
     h.add.open()
     h.add.setRule('Changed')
     await h.add.submit(h.run)
@@ -250,6 +251,48 @@ describe('createHilosModerationRuleAdd', () => {
     expect(h.add.rule.get()).toBe('Original draft')
     h.reply()
     await pending
+  })
+
+  it('closes on a page turn with its save in flight; the late replies touch only the runner', async () => {
+    const h = setup()
+    const modal = createModalController({
+      busy: () => h.add.saving.get(),
+      onClose: () => h.add.close(),
+    })
+    const reopen = (rule: string) => {
+      h.add.open()
+      modal.reset()
+      h.add.setRule(rule)
+    }
+
+    reopen('First')
+    const first = h.add.submit(h.run)
+    const firstId = String(h.sent[0]!.requestId)
+    turnThePage('session')
+    expect(h.add.openState.get()).toBe(false)
+    expect(h.add.saving.get()).toBe(false)
+    reopen('Next')
+    h.reply(firstId, true)
+    await first
+    expect(h.add.openState.get()).toBe(true)
+    expect(h.add.rule.get()).toBe('Next')
+    expect(h.add.saving.get()).toBe(false)
+
+    const second = h.add.submit(h.run)
+    const secondId = String(h.sent[1]!.requestId)
+    turnThePage('leave')
+    expect(h.add.openState.get()).toBe(false)
+    reopen('Third')
+    h.reply(secondId, false)
+    await second
+    expect(h.add.openState.get()).toBe(true)
+    expect(h.add.rule.get()).toBe('Third')
+    expect(h.add.saving.get()).toBe(false)
+    // The refusal reaches the view's runner, which owns its toast.
+    expect(h.failures).toMatchObject([
+      { message: 'This rule could not be added.' },
+    ])
+    modal.release()
   })
 
   it('retains a refused draft and sends again only on an explicit submit', async () => {

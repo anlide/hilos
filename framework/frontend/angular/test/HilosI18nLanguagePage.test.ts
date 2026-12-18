@@ -4,7 +4,7 @@
 // the deletion that returns to the list only after its ack, a viewer of the
 // admin view mode, and a new language or context under open windows. The
 // verdicts themselves are the core's and are tested there.
-import { HilosPages } from '@hilos/core/base'
+import { HilosPages, hilosToasts } from '@hilos/core/base'
 import {
   HILOS_I18N_LANGUAGE_DELETE_COPY,
   HILOS_I18N_LANGUAGE_MARKS,
@@ -12,6 +12,7 @@ import {
   HILOS_I18N_LANGUAGE_WINDOW_COPY,
 } from '@hilos/core/admin/i18n'
 import { describe, expect, it } from 'vitest'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 import { HilosI18nLanguagePage } from '../src/admin/i18n/details/HilosI18nLanguagePage.js'
 import {
@@ -35,6 +36,33 @@ function setup(viewer = false) {
 const enabledCard = { ...languageCard, enabled: true }
 
 describe('HilosI18nLanguagePage', () => {
+  it.each(['on', 'off'] as const)(
+    'closes the switch-%s window on a page turn with its switch in flight, and opens it again only after the reply',
+    async (direction) => {
+      const h = setup()
+      h.act(() => (direction === 'on' ? h.card() : h.card(enabledCard)))
+      hilosToasts.clear()
+      h.click(`language-card-switch-${direction}`)
+      h.click(`language-card-switch-${direction}-confirm`)
+      expect(h.calls).toHaveLength(1)
+      h.act(() => turnThePage())
+      expect(h.el('modal')).toBeNull()
+      h.click(`language-card-switch-${direction}`)
+      expect(h.el('modal')).toBeNull()
+      await h.settle(() => h.refuse())
+      expect(h.el('modal')).toBeNull()
+      expect(hilosToasts.toasts.get()).toMatchObject([
+        { message: 'Server refused the language', severity: 'error' },
+      ])
+      h.click(`language-card-switch-${direction}`)
+      expect(h.el('modal')).not.toBeNull()
+      expect(
+        h.el(`language-card-switch-${direction}-error`)?.textContent ?? '',
+      ).not.toContain('Server refused')
+      expect(h.calls).toHaveLength(1)
+    },
+  )
+
   it.each(['missing', 'off', 'on'] as const)(
     'reads zero and live nonzero summary values with countryless=%s',
     (countrylessLocale) => {

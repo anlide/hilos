@@ -20,6 +20,7 @@ import { HILOS_TAKEOVER_VIEW_ONLY } from '@hilos/angular/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HILOS_ADMIN_VIEW_MODE } from '../src/hilosLookOnly.js'
 import { HilosModerationRuleDelete } from '../src/admin/moderation/HilosModerationRuleDelete.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 let fixture: ComponentFixture<HilosModerationRuleDelete> | undefined
 const cleanups: Array<() => void> = []
@@ -342,12 +343,40 @@ describe('HilosModerationRuleDelete', () => {
       expect(
         document.querySelector('[data-id="hilos-action-error"]'),
       ).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The old refusal still reaches the person, as a toast (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        success ? [] : [{ message: 'Rule refused.', severity: 'error' }],
+      )
       h.reply(false)
       await settled()
       expect(el('hilos-action-error').textContent).toContain('Rule refused.')
     },
   )
+  it('closes on a page turn with its deletion in flight and toasts the late refusal (HIL-2657)', async () => {
+    const h = harness()
+    await h.open()
+    save().click()
+    await settled()
+    const sentFrom = String(h.writes().at(-1)!.requestId)
+    turnThePage()
+    await settled()
+    expect(h.window.openState.get()).toBe(false)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    h.reply(false, sentFrom)
+    await settled()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'Rule refused.', severity: 'error' }])
+    await h.open()
+    expect(document.querySelector('[data-id="hilos-action-error"]')).toBeNull()
+  })
+
   it('releases an old scope and keeps its late response out of the replacement opening', async () => {
     const h = harness()
     await h.open()
@@ -364,7 +393,12 @@ describe('HilosModerationRuleDelete', () => {
     await settled()
     expect(document.querySelector('[data-id="hilos-action-error"]')).toBeNull()
     expect(save().hasAttribute('aria-busy')).toBe(false)
-    expect(hilosToasts.toasts.get()).toEqual([])
+    // The old refusal still reaches the person, as a toast (HIL-2657).
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'Rule refused.', severity: 'error' }])
   })
 
   it('does not publish a late success after the component and its factory are destroyed', async () => {

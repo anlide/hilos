@@ -8,6 +8,7 @@ import {
   bindBrowserLanguages,
   bindImpersonation,
   bindLanguageChoiceState,
+  bindPageTurn,
   bindSessionScope,
   bindSignOut,
   bindTabLanguageState,
@@ -25,6 +26,7 @@ import {
   type HilosAvailableLanguage,
   type HilosConnection,
   type HilosLanguageChoice,
+  type HilosRouter,
   type HilosTabLanguage,
   type ProtectedModeStatus,
 } from '@hilos/core/base'
@@ -56,12 +58,14 @@ export interface LanguageMenuServer {
   >
   /**
    * A handshake answer. Who is signed in and the person's choice are restated
-   * from the previous answer unless given.
+   * from the previous answer unless given; the person taking the session over
+   * is named only when given.
    */
   handshake(
     tabLanguage: HilosTabLanguage | null,
     userId?: number | null,
     languageChoice?: HilosLanguageChoice | null,
+    impersonatedById?: number,
   ): void
   /** The reply to the last action sent, or to the one the request id names. */
   reply(outcome: 'success' | 'fail', requestId?: string): void
@@ -69,6 +73,8 @@ export interface LanguageMenuServer {
   browserLanguages(tags: readonly string[]): void
   impersonate(): void
   stopImpersonation(): void
+  /** The tab leaves the page, as the navigator announces it. */
+  leave(): void
   state(value: ConnectionState): void
   protectedMode(active: boolean): void
 }
@@ -241,6 +247,8 @@ export async function withLanguageMenuState(
   let releaseTabLanguage: (() => void) | undefined
   let releaseLanguageChoice: (() => void) | undefined
   let releaseBrowserLanguages: (() => void) | undefined
+  let releaseTurns: (() => void) | undefined
+  const leaves: Array<() => void> = []
 
   let currentBrowserLanguages: readonly string[] =
     input.browserLanguages ?? DEFAULT_BROWSER_LANGUAGES
@@ -261,6 +269,18 @@ export async function withLanguageMenuState(
       connection as unknown as ActionLifecycleSource,
     )
     bindSessionScope(connection, scopes)
+    // The page turns as the shell counts them, bound before the first answer:
+    // the answers of this transport and a navigator that only announces leaves.
+    releaseTurns = bindPageTurn(
+      {
+        onLeave(listener: () => void) {
+          leaves.push(listener)
+          return () => {}
+        },
+      } as unknown as HilosRouter,
+      scopes,
+      connection,
+    )
     releaseSession = bindSignOut(scopes, actions)
     releaseImpersonation = bindImpersonation(scopes, actions)
     releaseTabLanguage = bindTabLanguageState(connection)
@@ -283,6 +303,7 @@ export async function withLanguageMenuState(
         tabLanguage,
         userId = currentUserId,
         languageChoice = currentChoice,
+        impersonatedById,
       ) {
         currentUserId = userId
         currentChoice = languageChoice
@@ -291,6 +312,11 @@ export async function withLanguageMenuState(
           data: {
             entities: {
               currentUser: userId === null ? null : { id: userId, name: 'Ada' },
+              ...(impersonatedById === undefined
+                ? {}
+                : {
+                    impersonatedBy: { id: impersonatedById, name: 'Eve' },
+                  }),
             },
             data: {
               tabLanguage,
@@ -321,6 +347,9 @@ export async function withLanguageMenuState(
       },
       stopImpersonation() {
         scopes.session.data.set('impersonatedBy', null)
+      },
+      leave() {
+        for (const listener of leaves) listener()
       },
       state(value) {
         state = value
@@ -354,6 +383,7 @@ export async function withLanguageMenuState(
       releaseBrowserLanguages?.()
       releaseSession?.()
       releaseImpersonation?.()
+      releaseTurns?.()
       hilosAvailableLanguages.clear()
       // The window's view is module state of the core: a case left open must not
       // open the next one.

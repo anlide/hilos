@@ -95,7 +95,8 @@ export function createHilosDaemonAgentRestart(
       key.set(row.rowKey)
     },
     close() {
-      if (pending.get()) return
+      // A restart in flight does not hold the window: a page change closes it.
+      // open() and the view's runner wait for its reply, so no other opening meets it.
       key.set(null)
       controller.releaseFocus()
     },

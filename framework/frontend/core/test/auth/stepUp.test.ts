@@ -19,6 +19,8 @@ import {
 } from '../../src/auth/stepUpConfirmed.js'
 import { ActionError } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { hilosToasts } from '../../src/state/toasts.js'
+import { turnThePage } from '../routing/turnThePage.js'
 import {
   sessionActionProof,
   type SessionActionSender,
@@ -523,6 +525,182 @@ describe('a confirmation step passed in another tab of the session', () => {
     tell(['change_email'])
 
     expect(passed).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('a step whose page turned (HIL-2657)', () => {
+  afterEach(() => hilosToasts.clear())
+
+  /** The toasts shown so far, by their words, severity and repeats. */
+  function toasts(): { message: string; severity: string; repeats: number }[] {
+    return hilosToasts.toasts
+      .get()
+      .map(({ message, severity, repeats }) => ({ message, severity, repeats }))
+  }
+
+  /**
+   * A step with one request of `at` in flight and the means to refuse it.
+   *
+   * @param at The request left in flight: the opening, Send again or Confirm.
+   */
+  async function inFlight(at: 'open' | 'sendAgain' | 'confirm'): Promise<{
+    step: ReturnType<typeof createHilosStepUpStep>
+    asked: Promise<unknown>
+    refuse: (reason: string) => void
+  }> {
+    const request = pendingSend()
+    const waiting = { done: request.done } as ReturnType<
+      HilosStepUpActions['start']
+    >
+    const start = vi.fn<HilosStepUpActions['start']>(() => handle(ASK_CODE))
+    const step = createHilosStepUpStep({
+      start,
+      confirm: () =>
+        waiting as unknown as ReturnType<HilosStepUpActions['confirm']>,
+    })
+    if (at !== 'open') await step.open('change_email')
+    if (at !== 'confirm') start.mockReturnValueOnce(waiting)
+    step.code.set('123456')
+    const asked =
+      at === 'open'
+        ? step.open('change_email')
+        : at === 'sendAgain'
+          ? step.sendAgain()
+          : step.confirm()
+
+    return {
+      step,
+      asked,
+      refuse: (reason) =>
+        request.reject(
+          new ActionError(
+            at === 'confirm' ? 'hilos_step_up_confirm' : 'hilos_step_up_start',
+            'fail',
+            reason,
+          ),
+        ),
+    }
+  }
+
+  it.each(['open', 'sendAgain', 'confirm'] as const)(
+    'toasts the refusal of %s answered after the turn, and the next opening starts clean',
+    async (at) => {
+      const { step, asked, refuse } = await inFlight(at)
+      expect(step.busy.get()).toBe(true)
+
+      turnThePage()
+      expect(step.busy.get()).toBe(false)
+      refuse('Too many attempts')
+      await asked
+
+      expect(step.refusal.get()).toBeNull()
+      expect(toasts()).toEqual([
+        { message: 'Too many attempts', severity: 'error', repeats: 1 },
+      ])
+      expect(await step.open('change_email')).toBe('ask')
+      expect(step.refusal.get()).toBeNull()
+      expect(toasts()).toHaveLength(1)
+    },
+  )
+
+  it.each(['open', 'sendAgain', 'confirm'] as const)(
+    'keeps the refusal of %s of the opening still current in the step, with no toast',
+    async (at) => {
+      const { step, asked, refuse } = await inFlight(at)
+
+      refuse('Too many attempts')
+      await asked
+
+      expect(step.refusal.get()).toBe('Too many attempts')
+      expect(toasts()).toEqual([])
+    },
+  )
+
+  it('toasts the refusal of an opening answered after the step was opened again', async () => {
+    const first = pendingSend()
+    const start = vi
+      .fn<HilosStepUpActions['start']>()
+      .mockReturnValueOnce({ done: first.done } as ReturnType<
+        HilosStepUpActions['start']
+      >)
+      .mockReturnValueOnce(handle(ASK_PASSWORD))
+    const step = createHilosStepUpStep({ start, confirm: () => handle() })
+    const earlier = step.open('change_email')
+    expect(await step.open('delete_account')).toBe('ask')
+
+    first.reject(new ActionError('hilos_step_up_start', 'fail', 'No proof'))
+
+    expect(await earlier).toBe('refused')
+    expect(step.refusal.get()).toBeNull()
+    expect(step.opening.get()?.method).toBe('password')
+    expect(toasts()).toEqual([
+      { message: 'No proof', severity: 'error', repeats: 1 },
+    ])
+  })
+
+  it('toasts a device key not confirmed after the turn', async () => {
+    const confirm = vi.fn(() => handle())
+    const step = createHilosStepUpStep({
+      start: () =>
+        handle({
+          required: true,
+          purpose: 'change your name',
+          method: 'passkey',
+          signedChallenge: 'signed',
+          publicKeyOptions: { challenge: 'AA' },
+        }),
+      confirm,
+    })
+    await step.open('change_name')
+    const confirmation = step.confirm()
+
+    turnThePage()
+
+    expect(await confirmation).toBe(false)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(step.refusal.get()).toBeNull()
+    expect(toasts()).toEqual([
+      {
+        message: 'The device key was not confirmed',
+        severity: 'error',
+        repeats: 1,
+      },
+    ])
+  })
+
+  it('stops a step asking with nothing in flight from passing, and asks again once opened again', async () => {
+    const tell = confirmedElsewhere()
+    const passed = vi.fn()
+    const confirm = vi.fn(() => handle())
+    const step = createHilosStepUpStep(
+      { start: () => handle(ASK_PASSWORD), confirm },
+      passed,
+    )
+    await step.open('change_email')
+
+    turnThePage()
+    tell(['change_email'])
+    expect(passed).not.toHaveBeenCalled()
+
+    expect(await step.open('change_email')).toBe('ask')
+    step.password.set('secret')
+    expect(await step.confirm()).toBe(true)
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(toasts()).toEqual([])
+  })
+
+  it('leaves a disposed step to the next opening it is given', async () => {
+    const step = createHilosStepUpStep({
+      start: () => handle(ASK_PASSWORD),
+      confirm: () => handle(),
+    })
+    await step.open('change_email')
+    step.dispose()
+    turnThePage()
+
+    expect(await step.open('change_email')).toBe('ask')
+    step.password.set('secret')
+    expect(await step.confirm()).toBe(true)
   })
 })
 

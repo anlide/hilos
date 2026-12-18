@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   createModalController,
   type ModalController,
 } from '../../src/primitives/modal.js'
+import { type HilosPageTurnReason } from '../../src/routing/pageTurn.js'
+import { turnThePage } from '../routing/turnThePage.js'
 
 /** Close-guard flags; the getters read them live, so a test may flip them. */
 interface Flags {
@@ -12,7 +14,14 @@ interface Flags {
   closeOnBackdrop?: boolean
   busy?: boolean
   interactionBlocked?: boolean
+  closeOnPageTurn?: (reason: HilosPageTurnReason) => boolean
 }
+
+const opened: ModalController[] = []
+
+afterEach(() => {
+  for (const modal of opened.splice(0)) modal.release()
+})
 
 function setup(flags: Flags = {}) {
   let closed = 0
@@ -22,10 +31,14 @@ function setup(flags: Flags = {}) {
     closeOnBackdrop: () => flags.closeOnBackdrop ?? true,
     busy: () => flags.busy ?? false,
     interactionBlocked: () => flags.interactionBlocked ?? false,
+    ...(flags.closeOnPageTurn === undefined
+      ? {}
+      : { closeOnPageTurn: flags.closeOnPageTurn }),
     onClose: () => {
       closed += 1
     },
   })
+  opened.push(modal)
 
   return { modal, closed: () => closed }
 }
@@ -130,6 +143,71 @@ describe('createModalController', () => {
     modal.requestClose()
     modal.reset()
     expect(modal.confirmVisible.get()).toBe(false)
+  })
+
+  it('release clears the confirm step', () => {
+    const { modal } = setup({ confirmOnClose: true })
+    modal.reset()
+    modal.requestClose()
+    modal.release()
+    expect(modal.confirmVisible.get()).toBe(false)
+  })
+
+  describe('a page turn', () => {
+    it('closes the open dialog past busy, the interaction block and the confirm step', () => {
+      const flags: Flags = { confirmOnClose: true }
+      const { modal, closed } = setup(flags)
+      modal.reset()
+      modal.requestClose()
+      expect(modal.confirmVisible.get()).toBe(true)
+      flags.busy = true
+      flags.interactionBlocked = true
+
+      turnThePage()
+
+      expect(closed()).toBe(1)
+      expect(modal.confirmVisible.get()).toBe(false)
+    })
+
+    it('closes nothing before the dialog opens or after it is released', () => {
+      const { modal, closed } = setup()
+      turnThePage()
+      modal.reset()
+      modal.release()
+      turnThePage()
+
+      expect(closed()).toBe(0)
+    })
+
+    it('closes once, and closes again only after the dialog reopens', () => {
+      const { modal, closed } = setup()
+      modal.reset()
+      turnThePage()
+      turnThePage()
+      expect(closed()).toBe(1)
+
+      modal.reset()
+      turnThePage()
+      expect(closed()).toBe(2)
+    })
+
+    it('keeps the dialog for a reason it refuses and closes on the next it accepts', () => {
+      const reasons: HilosPageTurnReason[] = []
+      const { modal, closed } = setup({
+        closeOnPageTurn: (reason) => {
+          reasons.push(reason)
+
+          return reason !== 'leave'
+        },
+      })
+      modal.reset()
+
+      turnThePage('leave')
+      expect(closed()).toBe(0)
+      turnThePage('session')
+      expect(closed()).toBe(1)
+      expect(reasons).toEqual(['leave', 'session'])
+    })
   })
 
   it('is idle and interactive when neither optional guard is given', () => {

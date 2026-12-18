@@ -17,7 +17,7 @@ import HilosModal from '../../HilosModal.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { useLookOnly } from '../../hilosAdminViewMode.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 
 const props = defineProps<{
   /** Add-contact modal controller owned by the Contacts admin page. */
@@ -111,9 +111,16 @@ const noticeText = computed(() => {
   return kind === 'conflict' ? `${deletedBlock} ${text}` : deletedBlock
 })
 
-function createAction() {
-  // Server validation refusals belong beside the draft, without a duplicate toast.
-  return useTrackedAction({ toast: false })
+function createAction(): TrackedAction {
+  // Server validation refusals belong beside the draft, without a duplicate toast;
+  // a closed opening's refusal is toasted instead.
+  const runner: TrackedAction = useTrackedAction({
+    toast: false,
+    isCurrent: () =>
+      action.value === runner &&
+      (props.add.openState.get() || props.edit.opened.get()),
+  })
+  return runner
 }
 
 const action = shallowRef(createAction())

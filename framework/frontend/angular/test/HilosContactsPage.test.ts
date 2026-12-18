@@ -528,7 +528,14 @@ describe('HilosContactsPage (admin)', () => {
       expect(element(h.root, 'modal')).toBe(modal)
       expect(second.value).toBe('second@example.com')
       expect(byId(modal, 'hilos-action-error')).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The old refusal still reaches the person, as a toast (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        reason === undefined ? [] : [{ message: reason, severity: 'error' }],
+      )
       second.form!.requestSubmit()
       expect(replacement.writes).toHaveLength(1)
       replacement.reply()
@@ -987,7 +994,14 @@ describe('HilosContactsPage (admin)', () => {
       expect(byId(h.root, 'modal')).not.toBeNull()
       expect(second.value).toBe('Second draft')
       expect(byId(h.root, 'hilos-action-error')).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The old refusal still reaches the person, as a toast (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        reason === undefined ? [] : [{ message: reason, severity: 'error' }],
+      )
       second.form!.requestSubmit()
       expect(replacement.writes).toHaveLength(1)
       replacement.reply()

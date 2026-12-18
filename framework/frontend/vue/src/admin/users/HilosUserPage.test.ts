@@ -69,6 +69,7 @@ import HilosView from '../../HilosView.vue'
 import HilosHideable from '../../HilosHideable.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
+import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
 
 /**
  * Navigation uses the production page identity and live instance-name binding.
@@ -4431,6 +4432,47 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
     )
   })
 
+  it('closes the lifecycle window on a page turn with its action in flight, and opens it again only after the reply', async () => {
+    const flying = userContext()
+    await mountCard(flying.context)
+    modalEl('hilos-user-block-open')?.click()
+    await settle()
+    let reject!: (reason: unknown) => void
+    const dispatch = vi
+      .spyOn(flying.context.actions, 'dispatch')
+      .mockImplementation(() => ({
+        requestId: 'turn-req',
+        loading: createSignal(false),
+        done: new Promise<ActionResult>((_, no) => {
+          reject = no
+        }),
+      }))
+    modalEl('hilos-user-lifecycle-confirm')?.click()
+    await settle()
+    hilosToasts.clear()
+
+    turnThePage()
+    await settle()
+    expect(modalEl('modal')).toBeNull()
+    modalEl('hilos-user-block-open')?.click()
+    await settle()
+    expect(modalEl('modal')).toBeNull()
+
+    reject(new ActionError('hilos_user_block_set', 'fail', 'Refused late.'))
+    await settle()
+    dispatch.mockRestore()
+    expect(modalEl('modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Refused late.', severity: 'error' },
+    ])
+    modalEl('hilos-user-block-open')?.click()
+    await settle()
+    expect(modalEl('modal')).not.toBeNull()
+    expect(modalEl('hilos-user-lifecycle-error')?.textContent).not.toContain(
+      'Refused late.',
+    )
+  })
+
   it('says the refusal in the cancel-deletion window opened before the erasure began and closes it when the erasure arrives (HIL-1959)', async () => {
     const { context, standingFrame } = userContext()
     await mountCard(context)
@@ -5797,7 +5839,19 @@ describe('HilosUserPage merge observation', () => {
       )
       expect(dialog.textContent).not.toContain('Old request refused.')
       expect(modalEl('hilos-user-merge-operation-cancel')).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The closed observation's failure still reaches the person (HIL-2657).
+      const late = {
+        fail: 'Old request refused.',
+        timeout: 'The action timed out. Please try again.',
+        disconnected:
+          'The connection dropped before the action completed. Please try again.',
+        success: null,
+      }[reply]
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(late === null ? [] : [{ message: late, severity: 'error' }])
       expect(vi.getTimerCount()).toBe(0)
     },
   )
@@ -5858,8 +5912,16 @@ describe('HilosUserPage merge observation', () => {
         'This merge no longer exists',
       )
       expect(dialog.textContent).not.toContain('Old request refused.')
+      // The closed observation's failure still reaches the person (HIL-2657).
       expect(hilosToasts.toasts.get()).toMatchObject([
         { message: 'Merge canceled', repeats: 1 },
+        {
+          message:
+            reply === 'fail'
+              ? 'Old request refused.'
+              : 'The connection dropped before the action completed. Please try again.',
+          severity: 'error',
+        },
       ])
     },
   )
@@ -5923,7 +5985,12 @@ describe('HilosUserPage merge observation', () => {
       expect(modalEl('hilos-user-merge-cancel-refusal')?.textContent).toBe(
         'This merge no longer exists',
       )
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The detached observation's refusal still reaches the person (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual([{ message: 'Old request refused.', severity: 'error' }])
       wrapper.unmount()
       mounted.splice(mounted.indexOf(wrapper), 1)
       expect(world.listenerCount('projectSignal')).toBe(listenersBefore)

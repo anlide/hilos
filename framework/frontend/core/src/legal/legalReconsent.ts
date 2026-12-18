@@ -34,6 +34,7 @@ import {
   type ReadonlySignal,
   subscribeSignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 import {
   sessionAccountStanding,
   sessionHandshakeHeard,
@@ -477,7 +478,8 @@ export interface HilosLegalReconsentStore {
 /**
  * The live state of the screen over one action lifecycle. A counter of reads
  * keeps an answer that arrives after the screen was reset or read again from
- * landing. A separate counter of window openings guards acceptance answers.
+ * landing. A separate counter of window openings guards acceptance answers: an
+ * acceptance refused after its screen closed comes as a toast instead.
  *
  * @param context Where the actions are dispatched.
  * @param options What to do once the acceptance landed.
@@ -558,13 +560,18 @@ export function createHilosLegalReconsentStore(
 
         return true
       } catch (failure) {
-        // The screen was closed while the answer travelled: nothing to tell anybody.
-        if (opened !== opening) return false
-        error.set(
+        const message =
           failure instanceof ActionError && failure.message !== ''
             ? failure.message
-            : LEGAL_RECONSENT_COPY.loadFailed,
-        )
+            : LEGAL_RECONSENT_COPY.loadFailed
+        // The screen was closed while the answer travelled: the refusal still
+        // reaches the person who accepted, and the next screen starts clean.
+        if (opened !== opening) {
+          hilosToasts.push(message, { severity: 'error' })
+
+          return false
+        }
+        error.set(message)
         view.set({ kind: 'changes' })
         await read()
 

@@ -16,7 +16,7 @@ import HilosModal from '../../HilosModal.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { useLookOnly } from '../../hilosAdminViewMode.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 
 const props = defineProps<{ remove: HilosContactDelete }>()
 const copy = HILOS_CONTACT_DELETE_COPY
@@ -39,8 +39,14 @@ const hasLabel = computed(
     target.value.label !== '',
 )
 
-function createAction() {
-  return useTrackedAction({ toast: false })
+function createAction(): TrackedAction {
+  // Refusals belong beside the confirmation; a closed opening's refusal
+  // is toasted instead.
+  const runner: TrackedAction = useTrackedAction({
+    toast: false,
+    isCurrent: () => action.value === runner && props.remove.openState.get(),
+  })
+  return runner
 }
 
 const action = shallowRef(createAction())

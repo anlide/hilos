@@ -124,7 +124,7 @@ import HilosViewportTable from '../../HilosViewportTable.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 import HilosUserMergeObservation from './HilosUserMergeObservation.vue'
 import HilosUserPageShell from './HilosUserPageShell.vue'
 
@@ -217,7 +217,15 @@ const mergeCancel = createHilosAccountMergeCancel(
 const mergeCancelAvailable = useSignal(mergeCancel.available)
 const mergeCancelPending = useSignal(mergeCancel.pending)
 const mergeAccess = useSignal(hilosAdminAccess)
-const cancelAction = shallowRef(useTrackedAction({ toast: false }))
+function createCancelAction(): TrackedAction {
+  // A refusal of an observation that closed is toasted instead of drawn.
+  const runner: TrackedAction = useTrackedAction({
+    toast: false,
+    isCurrent: () => cancelAction.value === runner && mergeWindow.opened.get(),
+  })
+  return runner
+}
+const cancelAction = shallowRef(createCancelAction())
 const cancelError = computed(() => cancelAction.value.error.value)
 const mergeObserved = useSignal(mergeWindow.opened)
 const mergeView = useSignal(mergeWindow.view)
@@ -232,7 +240,7 @@ watch(
       ? (mergeObservation.value?.progress.operationId ?? null)
       : null,
   () => {
-    cancelAction.value = useTrackedAction({ toast: false })
+    cancelAction.value = createCancelAction()
   },
   { flush: 'sync' },
 )
@@ -333,8 +341,10 @@ async function confirmLifecycleStep(): Promise<void> {
   }
 }
 
+// An action in flight does not hold the window: a page change closes it, and
+// the opener waits for the reply before the window opens again.
 function closeLifecycle(): void {
-  if (!lifecycleAction.busy.value) lifecyclePrompt.value = null
+  lifecyclePrompt.value = null
 }
 
 async function submitLifecycle(): Promise<void> {
@@ -415,8 +425,10 @@ async function confirmImpersonateStep(): Promise<void> {
   }
 }
 
+// An action in flight does not hold the window: a page change closes it, and
+// the opener waits for the reply before the window opens again.
 function closeImpersonate(): void {
-  if (!impersonateAction.busy.value) impersonateTarget.value = null
+  impersonateTarget.value = null
 }
 
 watch(impersonation, (section) => {
@@ -812,8 +824,8 @@ watch(offersActions, (offers) => {
   }
   if (!loading.value) closeEdit()
   if (!mergeObserved.value && !mergeAction.busy.value) closeMerge()
-  closeLifecycle()
-  closeImpersonate()
+  if (!lifecycleAction.busy.value) closeLifecycle()
+  if (!impersonateAction.busy.value) closeImpersonate()
 })
 
 // Save and Enter go through the window's one door: it refuses, closes an

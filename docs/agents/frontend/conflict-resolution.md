@@ -20,7 +20,10 @@ in flight (`busy`; [Vue `HilosModal`](../../../framework/frontend/vue/src/HilosM
 [React `HilosModal`](../../../framework/frontend/react/src/HilosModal.tsx),
 [Angular `HilosModal`](../../../framework/frontend/angular/src/HilosModal.ts)):
 user close gestures do not dismiss it, and its body is locked; the parent can
-still close it by changing `open`. The Vue default slot, React `children`, and
+still close it by changing `open`. A page change is no gesture: it closes the
+busy modal all the same, through its ordinary close event
+([rules-and-violations.md](rules-and-violations.md), section E, "A page change
+closes any open window"). The Vue default slot, React `children`, and
 Angular's fallback `ng-content` sit in an always-present `fieldset` with no
 border or spacing, which `busy` disables, so their fields turn natively disabled
 and keep what was typed — the same nodes, never remounted. A custom body replaces
@@ -289,6 +292,12 @@ of an edit window is written once, not once per window.
   the live fields read as the draft sent — Take theirs in the meantime rewrites
   the draft, not what is waited for — or until the refusal turns non-null. The
   outcome of a save whose window closed in the meantime moves nothing.
+- **The page turn.** From `open()` to the close the session follows
+  `hilosPageTurn` (`framework/frontend/core/src/routing/pageTurn.ts`): a page
+  change closes the window, its own save in flight included, and that save's
+  outcome belongs to the closed opening and moves nothing. The view writes no
+  subscription of its own to the router, the person or the session
+  ([rules-and-violations.md](rules-and-violations.md), section E).
 
 **What stays with the window.** The markup; the tracked action
 (`useTrackedAction`, `createHilosTrackedAction`), which draws the loading, the
@@ -341,8 +350,11 @@ machine holds.
   (`submitAvailable` stays true) and `close()` does nothing. The success closes
   the window; after a refusal it watches the target again. A reply of an earlier
   opening closes and changes nothing.
-- **The page.** A new value of `page` closes the window, its own deletion in
-  flight included. The page scope is such a value, but it stays the same when
+- **The page.** A turn of `hilosPageTurn`
+  (`framework/frontend/core/src/routing/pageTurn.ts`) after the opening closes
+  the window, and so does a new value of `page` — its own deletion in flight
+  included, either way; the reply of that deletion moves nothing. The page
+  scope is such a value, but it stays the same when
   the server moves the page to another address of its own (`page_moved`,
   [`PageSubscription.followMove`](../../../framework/frontend/core/src/subscription/PageSubscription.ts)),
   so the scope alone does not close the window there. The moderation rule delete
@@ -356,7 +368,9 @@ and the whole markup, built by each view from `HilosModal`, `HilosEditNotice`,
 button from `submitAvailable`, and the modal's `busy` and the footer Cancel from
 `saving`; on an admin page it checks the lock of the view mode itself. It gives
 each opening a tracked action of its own, so that a late refusal leaves no plate
-in the next one. The example is `HilosContactDelete`
+in the next one, and hands that action `isCurrent`, so that the refusal of an
+opening that is gone still reaches the person as a toast
+([toasts.md](toasts.md)). The example is `HilosContactDelete`
 ([Vue](../../../framework/frontend/vue/src/admin/contacts/HilosContactDelete.vue),
 [React](../../../framework/frontend/react/src/admin/contacts/HilosContactDelete.tsx),
 [Angular](../../../framework/frontend/angular/src/admin/contacts/HilosContactDelete.ts))
@@ -493,9 +507,14 @@ draft, edit checkpoint and request id. The strict versioned shape is untrusted
 tab data; it does not store a server phase, refusal, permission or step-up
 proof. Its strict checkpoint baseline permits optional `conflicts` containing
 only `name`, so unresolved name conflicts survive storage without admitting
-other fields. Explicit close writes `open: false`; dispose and F5 preserve the
-prior open intent. After authoritative handshake and name state, the same tab
-and person may restore its open checkpoint without sending again. A new tab has
+other fields. Explicit close writes `open: false`, and so does the tab leaving
+the page — a `'leave'` turn of `hilosPageTurn`: the window closes for good, and
+coming back to the page does not reopen it. A dispose keeps the intent the tab
+last wrote, and a refresh turns no page, so F5 restores an open window. This is
+one of the two windows that depart from "A page change closes any open window"
+([rules-and-violations.md](rules-and-violations.md), section E). After
+authoritative handshake and name state, the same tab and person may restore
+its open checkpoint without sending again. A new tab has
 no checkpoint to open. Sign-out, an identity change and browser value erase
 clear the tab data; inaccessible or invalid storage leaves the live window
 usable.
@@ -508,7 +527,10 @@ while the person has typed a newer draft, success advances the baseline without
 discarding that text; it closes the window only if the same submission is still
 open and unchanged. Explicitly closed windows stay closed. Manual open shows
 the current attempt or refusal, or the current live name when the session is
-ready.
+ready. A refusal of a send the session has not yet accepted also reaches the
+person as a toast when it arrives while the window is closed, and the next
+opening still restores it with the draft; after the page disposed the flow,
+such a refusal is a toast as long as the session has not recorded the attempt.
 
 All three SDKs keep the name field editable during pending work and gate both
 Save and Enter with the same operation verdict. They show `Checking your

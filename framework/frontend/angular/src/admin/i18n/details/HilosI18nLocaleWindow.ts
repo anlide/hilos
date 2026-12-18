@@ -72,6 +72,7 @@ import {
   injectLookOnly,
   mirrorHilosSignal,
   createHilosTrackedAction,
+  type HilosTrackedAction,
 } from '@hilos/angular/base'
 
 /** One of the formats. */
@@ -95,6 +96,22 @@ const NOTHING_CHOSEN: HilosI18nLocaleAddForm = {
   measurement: '',
   collation: '',
   firstWeekday: '',
+}
+
+/**
+ * The runners of one opening: a page change closes the window with its action
+ * in flight, and that reply must not mark the next opening.
+ */
+function openingRunners(): Record<
+  'add' | 'edit' | 'switchOn' | 'switchOff',
+  HilosTrackedAction
+> {
+  return {
+    add: createHilosTrackedAction(),
+    edit: createHilosTrackedAction(),
+    switchOn: createHilosTrackedAction(),
+    switchOff: createHilosTrackedAction(),
+  }
 }
 
 /** The footer row of one step, as the modal draws its own. */
@@ -689,10 +706,19 @@ export class HilosI18nLocaleWindow {
     undefined,
   )
 
-  protected readonly addAction = createHilosTrackedAction()
-  protected readonly editAction = createHilosTrackedAction()
-  protected readonly switchAction = createHilosTrackedAction()
-  protected readonly offAction = createHilosTrackedAction()
+  private readonly runners = signal(openingRunners())
+  protected get addAction(): HilosTrackedAction {
+    return this.runners().add
+  }
+  protected get editAction(): HilosTrackedAction {
+    return this.runners().edit
+  }
+  protected get switchAction(): HilosTrackedAction {
+    return this.runners().switchOn
+  }
+  protected get offAction(): HilosTrackedAction {
+    return this.runners().switchOff
+  }
   private readonly lookOnly = injectLookOnly()
   private readonly destroyRef = inject(DestroyRef)
   private readonly body = viewChild<ElementRef<HTMLElement>>('body')
@@ -925,14 +951,7 @@ export class HilosI18nLocaleWindow {
     const card = this.card()
     this.openedName.set(card?.nativeName ?? '')
     this.address.set(card?.languageId ?? null)
-    for (const action of [
-      this.addAction,
-      this.editAction,
-      this.switchAction,
-      this.offAction,
-    ]) {
-      action.clearError()
-    }
+    this.runners.set(openingRunners())
     if (opening.mode === 'add' && !creator.open(opening.rowKey)) {
       this.closed.emit()
     }
@@ -946,8 +965,9 @@ export class HilosI18nLocaleWindow {
     }
   }
 
+  // An action in flight does not hold the window: a page change closes it, and
+  // the reply stays with the runners of this opening.
   protected closeWindow(): void {
-    if (this.busy()) return
     const { controller, editor, creator } = this.session()
     this.step.set('form')
     this.unsavedAtStep.set(false)
@@ -1061,14 +1081,17 @@ export class HilosI18nLocaleWindow {
     event?.preventDefault()
     if (this.lookOnly.locked() || this.busy() || this.step() !== 'form') return
     const { editor, creator } = this.session()
+    const opening = this.openingToken
+    const current = (): boolean =>
+      !this.destroyRef.destroyed && this.openingToken === opening
     if (this.mode() === 'add') {
       await creator.add(this.addAction.run)
-      if (!this.destroyRef.destroyed && !creator.opened.get()) {
+      if (current() && !creator.opened.get()) {
         this.closed.emit()
       }
     } else if (this.mode() === 'edit') {
       await editor.save(this.editAction.run)
-      if (!this.destroyRef.destroyed && !editor.opened.get()) {
+      if (current() && !editor.opened.get()) {
         this.closed.emit()
       }
     }

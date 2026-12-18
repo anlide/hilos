@@ -221,7 +221,9 @@ export function createHilosStatusIncidentController(
       if (!disposed && dialog.get() !== null && !busy.get()) draft.set(text)
     },
     close() {
-      if (!busy.get()) reset()
+      // A request in flight does not hold the window: a page change closes it,
+      // and its reply belongs to this opening only.
+      reset()
     },
     async submit() {
       if (!canSubmit.get()) return false
@@ -257,27 +259,28 @@ export function createHilosStatusIncidentController(
         reset()
         return true
       } catch (caught) {
-        if (
-          disposed ||
-          started !== round ||
-          openedScope !== context.scopes.page()
-        )
-          return false
         const actionFailure = caught instanceof ActionError ? caught : null
-        failure.set(actionFailure)
         const uncertain =
           actionFailure?.outcome === 'timeout' ||
           actionFailure?.outcome === 'disconnected' ||
           actionFailure?.outcome === 'invalid-reply'
-        unconfirmed.set(uncertain)
         const message =
           actionFailure?.outcome === 'fail'
             ? actionFailure.message
             : uncertain
               ? HILOS_STATUS_ACTION_COPY.unconfirmed
               : HILOS_STATUS_ACTION_COPY.localFailure
-        error.set(message)
+        // The refusal reaches the person whether or not its opening is still here.
         hilosToasts.push(message, { severity: 'error' })
+        if (
+          disposed ||
+          started !== round ||
+          openedScope !== context.scopes.page()
+        )
+          return false
+        failure.set(actionFailure)
+        unconfirmed.set(uncertain)
+        error.set(message)
         return false
       } finally {
         if (started === round) {

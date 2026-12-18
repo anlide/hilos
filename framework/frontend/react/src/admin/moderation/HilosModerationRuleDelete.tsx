@@ -38,7 +38,6 @@ function RuleDeleteWindow({
   const saving = useSignal(remove.saving)
   const submitAvailable = useSignal(remove.submitAvailable)
   const notice = useSignal(remove.notice)
-  const action = useTrackedAction({ toast: false })
   const { locked } = useLookOnly()
   const mounted = useRef(false)
   useEffect(() => {
@@ -47,6 +46,15 @@ function RuleDeleteWindow({
       mounted.current = false
     }
   }, [])
+  // Refusals belong beside the confirmation; a closed opening's refusal is toasted
+  // instead.
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () =>
+      mounted.current &&
+      remove.target.get() === target &&
+      remove.openState.get(),
+  })
 
   async function submit(): Promise<void> {
     if (locked || !remove.canSubmit.get()) return

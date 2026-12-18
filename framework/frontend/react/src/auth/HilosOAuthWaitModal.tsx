@@ -9,10 +9,13 @@
 // auth surface's waiting screen, and a modal over that would be the same wait said
 // twice. Cancel is offered only while the person is at the provider — once the code
 // is being exchanged the window has closed itself and there is nothing left to take
-// back. Bootstrap classes only, no CSS of its own (styling-rules.md).
+// back. A page change hides it until the trip ends and cancels nothing: the modal
+// refuses the close every other dialog takes on a page change, since its close
+// cancels, and follows the core's oauthLinkWait instead. Bootstrap classes only,
+// no CSS of its own (styling-rules.md).
 import {
   cancelOAuthTrip,
-  oauthTrip,
+  oauthLinkWait,
   oauthTripMessage,
   oauthTripTitle,
 } from '@hilos/core/base'
@@ -20,12 +23,17 @@ import {
 import { HilosModal } from '../HilosModal.js'
 import { useSignal } from '../useSignal.js'
 
+/** A page change never closes it through `onClose`: that would cancel. */
+function keepsOnPageTurn(): boolean {
+  return false
+}
+
 /**
  * The wait an OAuth link puts over the page that started it.
  */
 export function HilosOAuthWaitModal() {
-  const trip = useSignal(oauthTrip)
-  const open = trip?.intent === 'link'
+  const trip = useSignal(oauthLinkWait)
+  const open = trip !== null
   // Only the provider leg can be taken back; the exchange leg is our own round trip
   // and closing over it would leave the account half-linked in the person's head.
   const cancelable = trip?.phase === 'authorizing'
@@ -38,6 +46,7 @@ export function HilosOAuthWaitModal() {
       title={trip ? oauthTripTitle(trip) : ''}
       busy={exchanging}
       initialFocus="dialog"
+      closeOnPageTurn={keepsOnPageTurn}
       // The trip owns whether this is open, so refusing to cancel simply leaves
       // it open.
       onClose={cancelable ? cancelOAuthTrip : undefined}

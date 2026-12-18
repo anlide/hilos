@@ -26,6 +26,7 @@ import {
   type NavigationEnvironment,
 } from '../routing/HilosRouter.js'
 import { resolvePageTitle } from '../routing/pageTitle.js'
+import { bindPageTurn } from '../routing/pageTurn.js'
 import {
   hilosUnbuiltPages,
   type HilosViewLayer,
@@ -278,6 +279,13 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
     },
     hilosUnbuiltPages(config.viewLayer, config.projectViews),
   )
+  // The page-turn counter every open window closes on: a leave, another person
+  // behind the session, a new session in this tab or another of the browser.
+  // The navigator's first leave listener, so no other one can end a leave
+  // before it is counted; after the session scope, whose person it reads off
+  // the same answer; before the socket opens, so no answer passes unheard. No
+  // option: a window left over a page that is gone is never what anybody wants.
+  bindPageTurn(hilosRouter, config.scopes, config.connection, config.session)
   // A page answers that its address moved (HIL-2190): the navigator rewrites
   // the address without a history entry, and the same page is subscribed again
   // in place under the new params.

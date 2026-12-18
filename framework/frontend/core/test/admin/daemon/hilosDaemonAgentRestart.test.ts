@@ -7,7 +7,9 @@ import {
   type ActionLifecycleSource,
 } from '../../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 
@@ -153,12 +155,32 @@ describe('daemon restart confirmation', () => {
     )
     expect(h.restart.canSubmit.get()).toBe(false)
     expect(() => h.restart.sendRestart()).toThrow('unavailable')
-    h.restart.close()
     expect(h.restart.opened.get()).toBe(true)
     expect(h.restart.target.get()?.restarting).toBe(false)
     h.answer()
     await handle.done
     expect(h.restart.canSubmit.get()).toBe(true)
+    h.restart.close()
+  })
+
+  it('closes on a page turn with its restart in flight and opens again only after the reply', async () => {
+    const h = harness()
+    const modal = createModalController({ onClose: () => h.restart.close() })
+    h.restart.open('agent:1')
+    modal.reset()
+    const handle = h.restart.sendRestart()
+    turnThePage('person')
+    expect(h.restart.opened.get()).toBe(false)
+    h.restart.open('agent:1')
+    expect(h.restart.opened.get()).toBe(false)
+    const failed = expect(handle.done).rejects.toThrow('Restart refused')
+    h.answer(true)
+    await failed
+    expect(h.restart.opened.get()).toBe(false)
+    h.restart.open('agent:1')
+    expect(h.restart.opened.get()).toBe(true)
+    expect(h.restart.canSubmit.get()).toBe(true)
+    modal.release()
     h.restart.close()
   })
 

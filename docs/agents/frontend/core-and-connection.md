@@ -133,6 +133,20 @@ stay. Leaving a step is the server's to tell: it sends the other tabs of the
 session back to the field, naming the address. The rule lives in
 `followReportedStep()` of `framework/frontend/core/src/auth/authFlow.ts`.
 
+Of the page changes that close an open window
+([rules-and-violations.md](rules-and-violations.md), section E), only the tab
+leaving the page closes the sign-in window, and it closes as a dismiss. A
+sign-in, a sign-out and a new session are left to the gate's own rules: a
+sign-in closes the window unless it still owes an acknowledgement — this tab's
+or the one another tab of the session raised — and a sign-out and a new session
+leave it standing. The view hands its modal `authGateClosesOnPageTurn` of
+`framework/frontend/core/src/auth/authGate.ts`; write no subscription of your
+own to the router, the person or the session for it. A refusal of a send whose
+opening ended before the answer — the window closed, or closed and opened
+again — reaches the person as a toast in the words its plate would have shown;
+the demand for consent draws no plate and so no toast (`dispatch()` of
+`authFlow.ts`).
+
 ### Authorization — permission, per resource
 
 `allowed / forbidden`, evaluated per page, action, or resource, and dynamic. An

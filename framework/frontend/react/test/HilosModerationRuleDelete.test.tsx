@@ -3,6 +3,7 @@ import { act, fireEvent } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { hilosToasts } from '@hilos/core/base'
 
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import * as loadingButton from '../src/LoadingButton.js'
 import {
   deliver,
@@ -80,6 +81,26 @@ describe('HilosModerationRuleDelete', () => {
         .get()
         .map(({ severity, message, repeats }) => [severity, message, repeats]),
     ).toEqual([['success', 'Rule written.', 1]])
+  })
+
+  it('closes on a page turn with its deletion in flight and toasts the late refusal (HIL-2657)', async () => {
+    const h = formHarness('delete')
+    h.open()
+    fireEvent.click(confirm())
+    const sentFrom = String(h.writes().at(-1)!.requestId)
+    act(() => turnThePage())
+    expect(h.remove.openState.get()).toBe(false)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    await settle(() => h.reply(sentFrom, false))
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([
+      { message: 'The saved rule no longer matches.', severity: 'error' },
+    ])
+    h.open()
+    expect(el('hilos-action-error')).toBeNull()
   })
 
   it('keeps a refusal in the same room, offers details and retries against the same snapshot', async () => {
@@ -197,12 +218,26 @@ describe('HilosModerationRuleDelete', () => {
       expect(el('hilos-moderation-rule-delete-rule')).toBe(snapshot)
       expect(confirm().getAttribute('aria-busy')).toBe('true')
       expect(el('hilos-action-error')).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The old refusal still reaches the person, as a toast (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        success
+          ? []
+          : [
+              {
+                message: 'The saved rule no longer matches.',
+                severity: 'error',
+              },
+            ],
+      )
       await settle(() => h.reply())
       expect(h.remove.openState.get()).toBe(false)
-      expect(hilosToasts.toasts.get().map(({ repeats }) => repeats)).toEqual([
-        1,
-      ])
+      expect(hilosToasts.toasts.get().map(({ repeats }) => repeats)).toEqual(
+        success ? [1] : [1, 1],
+      )
     },
   )
 })

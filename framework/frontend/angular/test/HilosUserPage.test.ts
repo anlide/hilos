@@ -43,6 +43,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HilosUserPage } from '../src/admin/users/HilosUserPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 import { bindTestTimeZone } from './timeZoneTestHarness.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 function router(overrides: Partial<HilosRouter> = {}): HilosRouter {
   return {
@@ -1804,6 +1805,32 @@ describe('HilosUserPage impersonation (HIL-1170)', () => {
 
     expect(el(fixture, 'modal')).toBeNull()
     expect(hilosToasts.toasts.get()).toEqual([])
+  })
+
+  it('closes on a page turn with its takeover in flight, and opens again only after the reply', async () => {
+    const { fixture, world } = mountCard('skip', {
+      impersonation: impersonationSettings(),
+    })
+    await click(fixture, 'hilos-user-impersonate-open')
+    await click(fixture, 'hilos-user-impersonate-confirm')
+    hilosToasts.clear()
+    turnThePage()
+    await settle(fixture)
+    expect(el(fixture, 'modal')).toBeNull()
+    await click(fixture, 'hilos-user-impersonate-open')
+    expect(el(fixture, 'modal')).toBeNull()
+
+    world.answerImpersonate('Refused late.')
+    await settle(fixture)
+    expect(el(fixture, 'modal')).toBeNull()
+    expect(
+      hilosToasts.toasts.get().map((toast) => [toast.severity, toast.message]),
+    ).toEqual([['error', 'Refused late.']])
+    await click(fixture, 'hilos-user-impersonate-open')
+    expect(el(fixture, 'modal')).not.toBeNull()
+    expect(
+      el(fixture, 'hilos-user-impersonate-error')?.textContent ?? '',
+    ).not.toContain('Refused late.')
   })
 
   it('keeps a refusal in the window and toasts it', async () => {
@@ -3926,6 +3953,44 @@ describe('HilosUserPage merge cancel (HIL-2011)', () => {
     expect(
       el(fixture, 'hilos-user-merge-cancel-refusal')?.textContent,
     ).toContain('The merge can no longer be canceled')
+  })
+
+  it('closes the observation on a page turn with its cancel in flight and toasts the late refusal (HIL-2657)', async () => {
+    hilosToasts.clear()
+    const world = userContext(true)
+    sessionReleases.push(bindAdminAccess(world.context.scopes))
+    world.scopes
+      .page()!
+      .data.set(
+        HILOS_USER_MERGE_SECTION,
+        mergeProgress({ state: 'preparing', operationId: 41 }),
+      )
+    const fixture = mountCard(world.context)
+    await settle(fixture)
+    el(fixture, 'hilos-user-merge-view')?.click()
+    await settle(fixture)
+    el(fixture, 'hilos-user-merge-operation-cancel')?.click()
+    await settle(fixture)
+
+    turnThePage()
+    await settle(fixture)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    world.answerMergeCancel('The merge can no longer be canceled')
+    await settle(fixture)
+
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([
+      { message: 'The merge can no longer be canceled', severity: 'error' },
+    ])
+    el(fixture, 'hilos-user-merge-view')?.click()
+    await settle(fixture)
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(
+      el(fixture, 'hilos-user-merge-cancel-refusal')?.textContent ?? '',
+    ).not.toContain('The merge can no longer be canceled')
   })
 
   it('restores cancellation button on timeout without toast', async () => {

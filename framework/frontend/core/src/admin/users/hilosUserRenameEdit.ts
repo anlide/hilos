@@ -4,14 +4,20 @@
 // focus from. What is the window's own and the same in every view layer lives
 // here: the bounds of a name and the check of the input, the words about the
 // other side, and the send that is confirmed by the live name reaching the one
-// sent, not by the action's reply.
+// sent, not by the action's reply. A rename refused after the opening that sent
+// it closed or another began comes as a toast, and no opening shows it.
 import {
   createHilosRowEdit,
   hilosSignalRowEditSource,
   type HilosRowEdit,
 } from '../../conflict/rowEditSession.js'
 import { isHiddenValue, type Hideable } from '../../state/hiddenValue.js'
-import { type ReadonlySignal } from '../../state/signal.js'
+import {
+  subscribeSignal,
+  type ReadonlySignal,
+  type Unsubscribe,
+} from '../../state/signal.js'
+import { hilosToasts } from '../../state/toasts.js'
 import { hiddenAsWord } from '../../state/viewMode.js'
 import { type HilosUserDetailRow, type HilosUserRename } from './hilosUsers.js'
 
@@ -80,11 +86,46 @@ export function createHilosUserRenameEdit(
     },
   })
 
+  // The number of the window's opening, and the watch on the last rename sent:
+  // the session stops listening when its opening ends, the refusal does not.
+  let opening = 0
+  let following: Unsubscribe[] = []
+
+  function stopFollowing(): void {
+    for (const stop of following.splice(0)) stop()
+  }
+
+  /**
+   * Hear the rename just sent to its end: its name landing, or its refusal.
+   * Refused after its opening ended, it is told as a toast and taken off the
+   * window. A later send takes the watch over: the refusal does not say which
+   * send it answers, and the opening that sent last owns it.
+   *
+   * @param name The trimmed name the rename sent.
+   */
+  function follow(name: string): void {
+    stopFollowing()
+    const sentFrom = opening
+    following = [
+      subscribeSignal(rename.renameError, (reason) => {
+        if (reason === null) return
+        stopFollowing()
+        if (sentFrom === opening && edit.opened.get()) return
+        hilosToasts.push(reason, { severity: 'error' })
+        rename.clearRenameError()
+      }),
+      subscribeSignal(detail, (row) => {
+        if (row?.name === name) stopFollowing()
+      }),
+    ]
+  }
+
   return {
     ...edit,
     // The refusal of the last rename is forgotten when the window opens and
     // when it closes, so a window never opens on an old one.
     open() {
+      opening += 1
       rename.clearRenameError()
 
       return edit.open()
@@ -100,13 +141,15 @@ export function createHilosUserRenameEdit(
     // A hidden draft never passes the check, so it never reaches here; the type
     // alone does not know that.
     save() {
-      edit.saveLanded(
-        (draft, row) =>
-          isHiddenValue(draft.name)
-            ? false
-            : rename.submitRename(row.id, draft.name),
-        rename.renameError,
-      )
+      edit.saveLanded((draft, row) => {
+        if (
+          isHiddenValue(draft.name) ||
+          !rename.submitRename(row.id, draft.name)
+        )
+          return false
+        follow(draft.name)
+        return true
+      }, rename.renameError)
     },
   }
 }

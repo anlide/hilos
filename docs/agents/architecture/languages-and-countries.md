@@ -285,9 +285,10 @@ Another tab switching the locale off disables confirmation and says
 says `Deleted elsewhere — your text stays to copy.`. A pair whose locale vanished
 can remain as a table row: a null locale code or formats still closes the write
 door. The action's own source echo is not a foreign change, and its pending
-request blocks closing and another submit until acknowledgement. An admin-view
-reader can open the step, with confirmation disabled. A known locale also warns
-that the next reflow can replace its formats while it stays off.
+request blocks the person's closing and another submit until acknowledgement;
+a page change still closes the step. An admin-view reader can open the step,
+with confirmation disabled. A known locale also warns that the next reflow can
+replace its formats while it stays off.
 
 What a switched-off language, locale or country hides from people is in
 [What Is Available](language-and-region.md#what-is-available). The live list
@@ -782,8 +783,9 @@ server's refusal. An idle missing locale, country or language says
 `Deleted elsewhere.`, and a changed language name or country label says that the
 locale changed; the window stays open with Delete disabled. During its own
 request it retains the target and tracked action through the deletion echo,
-closing only on success.
-Failures stay in the reserved error row; pending blocks closing and repeat sends.
+closing only on success or a page change.
+Failures stay in the reserved error row; pending blocks the person's closing and
+repeat sends.
 A viewer can read the window with Delete disabled. The table keeps the same pair
 in place, immediately shows `No locale` and the plus instead of its tick and
 edit/view/delete controls in every tab, and lowers the card's locale count.

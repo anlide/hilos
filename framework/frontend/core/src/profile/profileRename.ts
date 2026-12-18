@@ -9,6 +9,14 @@
 // a name changed elsewhere while the window is open arriving as "Updated just
 // now" or as a conflict to resolve by Keep mine or Take theirs, and the one
 // door for Save and Enter.
+//
+// Leaving the page closes the window for good: the tab's memory keeps it shut,
+// and coming back to the page does not reopen it. A refresh turns no page, so
+// the window it took down stands up again from that memory.
+//
+// A rename refused after its window closed — or, for a project binding, after
+// another opening began — reaches the person as a toast; the standard window
+// still keeps that refusal with its draft for the next opening to restore.
 import {
   createHilosStepUpActions,
   createHilosStepUpStep,
@@ -34,6 +42,7 @@ import {
   type HilosProfileRenameMemory,
 } from './profileRenameMemory.js'
 import { type ActionErrorStore } from '../connection/ActionErrorStore.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
 import { type ActionLifecycle } from '../connection/actionLifecycle.js'
 import { type HilosConnection } from '../connection/HilosConnection.js'
 import {
@@ -41,8 +50,10 @@ import {
   createSignal,
   subscribeSignal,
   type ReadonlySignal,
+  type Unsubscribe,
   type WritableSignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 
 /** The binding the profile page uses to let a person change their own name. */
 export interface HilosProfileRename {
@@ -245,6 +256,38 @@ export function createHilosProfileRenameFlow(
     },
   )
   let round = 0
+  // The watch on the last rename sent: the session stops listening when its
+  // opening ends, the refusal does not.
+  let following: Unsubscribe[] = []
+
+  function stopFollowing(): void {
+    for (const stop of following.splice(0)) stop()
+  }
+
+  /**
+   * Hear the rename just sent to its end: its name landing, or its refusal.
+   * Refused after its opening ended, it is told as a toast and taken off the
+   * window. A later send takes the watch over: the refusal does not say which
+   * send it answers, and the opening that sent last owns it.
+   *
+   * @param sent The trimmed name the rename sent.
+   */
+  function follow(sent: string): void {
+    stopFollowing()
+    const sentFrom = round
+    following = [
+      subscribeSignal(rename.refusal, (reason) => {
+        if (reason === null) return
+        stopFollowing()
+        if (sentFrom === round && step.get() === 'form') return
+        hilosToasts.push(reason, { severity: 'error' })
+        rename.clearRefusal()
+      }),
+      subscribeSignal(name, (live) => {
+        if (live === sent) stopFollowing()
+      }),
+    ]
+  }
 
   // The form shows on the name as it is now, not as it was at the Change click;
   // with no name known there is nothing to rename, and the window shuts.
@@ -303,8 +346,10 @@ export function createHilosProfileRenameFlow(
     save() {
       edit.saveLanded((sent) => {
         rename.clearRefusal()
+        if (!rename.send(sent.name)) return false
+        follow(sent.name)
 
-        return rename.send(sent.name)
+        return true
       }, rename.refusal)
     },
     keepMine: edit.keepMine,
@@ -410,6 +455,30 @@ function createAuthoritativeRenameFlow(
   let transitioning = false
   let opening: Promise<void> | null = null
   let stops: Array<() => void> = []
+  // The watch a disposed flow keeps on a send not yet accepted: its refusal
+  // still reaches the person, until the session records the attempt.
+  let afterDispose: Unsubscribe[] = []
+
+  function stopAfterDispose(): void {
+    for (const stop of afterDispose.splice(0)) stop()
+  }
+
+  /** Hear the send still waiting for acceptance past the flow's disposal. */
+  function followAfterDispose(): void {
+    const sent = waiting.get()
+    if (sent === null) return
+    afterDispose = [
+      subscribeSignal(rename.refusal, (reason) => {
+        if (reason === null) return
+        stopAfterDispose()
+        hilosToasts.push(reason, { severity: 'error' })
+      }),
+      subscribeSignal(owner.snapshot, () => {
+        if ((change.get()?.requestId ?? null) !== sent.previousRequestId)
+          stopAfterDispose()
+      }),
+    ]
+  }
 
   function persist(): void {
     const userId = owner.identity.get()
@@ -679,6 +748,7 @@ function createAuthoritativeRenameFlow(
 
   function start(): void {
     if (active) return
+    stopAfterDispose()
     active = true
     memory = options.remember ? readProfileRenameMemory() : memory
     retain = true
@@ -703,6 +773,9 @@ function createAuthoritativeRenameFlow(
       }),
       subscribeSignal(rename.refusal, (reason) => {
         if (reason !== null && waiting.get() !== null) {
+          // Kept for the next opening all the same; told now when nothing shows it.
+          if (step.get() === 'closed')
+            hilosToasts.push(reason, { severity: 'error' })
           preacceptRefusal.set(reason)
           waiting.set(null)
           tracked = null
@@ -712,6 +785,12 @@ function createAuthoritativeRenameFlow(
       }),
       subscribeSignal(draft, persist),
       subscribeSignal(edit.state, persist),
+      // Leaving the page is an explicit close: what the tab remembers says shut,
+      // so the next start on this page leaves the window down. Another person
+      // or session is settled by the identity, as before.
+      subscribeSignal(hilosPageTurn, (turn) => {
+        if (turn.reason === 'leave' && intent) close()
+      }),
       onBrowserValueErased((key) => {
         if (key === PROFILE_RENAME_MEMORY_STORAGE_KEY) discard()
       }),
@@ -841,6 +920,7 @@ function createAuthoritativeRenameFlow(
       persist()
       active = false
       for (const stop of stops.splice(0)) stop()
+      followAfterDispose()
       transitioning = true
       shut()
       transitioning = false

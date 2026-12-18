@@ -52,6 +52,7 @@ import { HilosLayout } from '../src/HilosLayout.js'
 import { HilosPageTemplate } from '../src/HilosPageTemplate.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 import { bindTestTimeZone } from './timeZoneTestHarness.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 const timeZoneReleases: (() => void)[] = []
 const MAINTENANCE_LEAD =
@@ -1059,6 +1060,52 @@ function thresholdFacts(): Record<string, string> {
 function leavePage(): void {
   TestBed.resetTestingModule()
 }
+
+describe('HilosMaintenancePage on a page turn', () => {
+  const windows = [
+    ...MANUAL_CASES.map((manual) => ({
+      name: manual.name,
+      open: () => openManual(manual),
+      modal: () => byId(`hilos-maintenance-${manual.name}-modal`),
+      confirm: () => manualButton(manual.name, 'confirm'),
+    })),
+    ...RESTORE_IDS.map((id) => ({
+      name: `restore ${id}`,
+      open: () => openRestore(id),
+      modal: () => restoreModal(id),
+      confirm: () => restoreButton(id, 'confirm'),
+    })),
+  ]
+
+  it.each(windows)(
+    'closes the $name window with its request in flight, and opens it again only after the reply',
+    async ({ open, modal, confirm }) => {
+      const { fixture, dispatched, opener } = await open()
+      confirm().click()
+      await settled(fixture)
+      expect(dispatched).toHaveLength(1)
+      turnThePage()
+      await settled(fixture)
+      expect(modal()).toBeNull()
+      opener.click()
+      await settled(fixture)
+      expect(modal()).toBeNull()
+      dispatched[0]?.refuse(
+        new ActionError(dispatched[0].action, 'fail', 'Refused late.'),
+      )
+      await settled(fixture)
+      expect(modal()).toBeNull()
+      expect(hilosToasts.toasts.get()).toMatchObject([
+        { message: 'Refused late.', severity: 'error' },
+      ])
+      opener.click()
+      await settled(fixture)
+      expect(modal()).not.toBeNull()
+      expect(modal()?.textContent).not.toContain('Refused late.')
+      expect(dispatched).toHaveLength(1)
+    },
+  )
+})
 
 describe('HilosMaintenancePage and the admin view mode', () => {
   const releases: (() => void)[] = []

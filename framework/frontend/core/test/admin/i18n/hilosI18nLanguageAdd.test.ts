@@ -15,7 +15,9 @@ import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../../../src/connection/actionLifecycle.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 
 const languages: readonly HilosI18nBuiltInLanguage[] = [
   { code: 'fr', nativeName: 'Français', rtl: false },
@@ -183,7 +185,7 @@ describe('createHilosI18nLanguageAdd', () => {
   )
 
   it.each(['fr', 'cy'])(
-    'locks closing and repeat sends while saving %s, and stays fit to submit',
+    'locks reopening and repeat sends while saving %s, and stays fit to submit',
     async (code) => {
       const { add, catalog, calls } = harness()
       add.open()
@@ -199,7 +201,6 @@ describe('createHilosI18nLanguageAdd', () => {
       expect(add.saving.get()).toBe(true)
       expect(add.canSubmit.get()).toBe(false)
       expect(add.submitAvailable.get()).toBe(true)
-      add.close()
       add.open()
       await add.submit(run)
       await add.confirm(run)
@@ -216,6 +217,39 @@ describe('createHilosI18nLanguageAdd', () => {
       expect(add.submitAvailable.get()).toBe(false)
     },
   )
+
+  it('closes on a page turn with its save in flight and opens again only after the reply', async () => {
+    const { add, calls } = harness()
+    const modal = createModalController({
+      busy: () => add.saving.get(),
+      onClose: () => add.close(),
+    })
+    add.open()
+    modal.reset()
+    add.setCode('fr')
+    add.setNativeName('Name')
+    let settle: ((value: boolean) => void) | undefined
+    const pending = add.submit(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settle = resolve
+        }),
+    )
+    expect(add.saving.get()).toBe(true)
+    turnThePage('session')
+    expect(add.step.get()).toBe('closed')
+    add.open()
+    expect(add.step.get()).toBe('closed')
+    settle?.(false)
+    await pending
+    expect(add.step.get()).toBe('closed')
+    expect(add.saving.get()).toBe(false)
+    add.open()
+    expect(add.step.get()).toBe('form')
+    expect(add.form.get()).toEqual({ code: '', nativeName: '', rtl: false })
+    expect(calls).toHaveLength(1)
+    modal.release()
+  })
 
   it('discards the draft on cancel and opens an empty form again', async () => {
     const { add } = harness()

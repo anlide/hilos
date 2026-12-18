@@ -20,6 +20,7 @@ import {
 } from '@hilos/core/base'
 import { nextTick } from 'vue'
 
+import { turnThePage } from '../../../test-support/pageTurnFixtures.js'
 import HilosOAuthWaitModal from './HilosOAuthWaitModal.vue'
 
 /**
@@ -207,6 +208,23 @@ describe('HilosOAuthWaitModal', () => {
     expect(world.window.closed).toBe(true)
     expect(world.oauth.trip.get()).toBeNull()
     expect(document.body.querySelector('[data-id="modal"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('hides on a page turn and leaves the trip and its provider window alone', async () => {
+    const world = tripWorld()
+    active = world
+    const wrapper = mount(HilosOAuthWaitModal)
+    await world.oauth.startOAuthLink(GITHUB)
+    await nextTick()
+    expect(document.body.querySelector('[data-id="modal"]')).not.toBeNull()
+
+    turnThePage()
+    await nextTick()
+
+    expect(document.body.querySelector('[data-id="modal"]')).toBeNull()
+    expect(world.window.closed).toBe(false)
+    expect(world.oauth.trip.get()?.phase).toBe('authorizing')
     wrapper.unmount()
   })
 

@@ -14,9 +14,11 @@ import {
   HilosConnection,
   type WebSocketLike,
 } from '../../../src/connection/HilosConnection.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 
 const cleanups: Array<() => void> = []
@@ -219,7 +221,7 @@ describe('createHilosContactsBlockAdd', () => {
     expect(h.add.openState.get()).toBe(false)
   })
 
-  it('locks repeated submit, input, opening, and closing throughout saving', async () => {
+  it('locks repeated submit, input and opening throughout saving', async () => {
     const h = setup()
     h.add.open()
     h.add.setTitle('Original title')
@@ -227,7 +229,6 @@ describe('createHilosContactsBlockAdd', () => {
     const pending = h.add.submit(h.run)
     expect(h.add.canSubmit.get()).toBe(false)
     expect(h.add.submitAvailable.get()).toBe(true)
-    h.add.close()
     h.add.open()
     h.add.setTitle('Changed title')
     h.add.setDescription('Changed description')
@@ -239,6 +240,48 @@ describe('createHilosContactsBlockAdd', () => {
     expect(h.add.description.get()).toBe('Original description')
     h.reply()
     await pending
+  })
+
+  it('closes on a page turn with its save in flight; the late replies touch only the runner', async () => {
+    const h = setup()
+    const modal = createModalController({
+      busy: () => h.add.saving.get(),
+      onClose: () => h.add.close(),
+    })
+    const reopen = (title: string) => {
+      h.add.open()
+      modal.reset()
+      h.add.setTitle(title)
+    }
+
+    reopen('First')
+    const first = h.add.submit(h.run)
+    const firstId = String(h.sent[0]!.requestId)
+    turnThePage('session')
+    expect(h.add.openState.get()).toBe(false)
+    expect(h.add.saving.get()).toBe(false)
+    reopen('Next')
+    h.reply(firstId, true)
+    await first
+    expect(h.add.openState.get()).toBe(true)
+    expect(h.add.title.get()).toBe('Next')
+    expect(h.add.saving.get()).toBe(false)
+
+    const second = h.add.submit(h.run)
+    const secondId = String(h.sent[1]!.requestId)
+    turnThePage('person')
+    expect(h.add.openState.get()).toBe(false)
+    reopen('Third')
+    h.reply(secondId, false)
+    await second
+    expect(h.add.openState.get()).toBe(true)
+    expect(h.add.title.get()).toBe('Third')
+    expect(h.add.saving.get()).toBe(false)
+    // The refusal reaches the view's runner, which owns its toast.
+    expect(h.failures).toMatchObject([
+      { message: 'Block title cannot be empty.' },
+    ])
+    modal.release()
   })
 
   it('retains both draft fields on refusal and retries only on explicit submit', async () => {

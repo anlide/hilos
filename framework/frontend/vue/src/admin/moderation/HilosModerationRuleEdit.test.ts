@@ -30,6 +30,7 @@ import {
   hilosTakeoverViewOnlyKey,
 } from '../../hilosAdminViewMode.js'
 import HilosModerationRuleEdit from './HilosModerationRuleEdit.vue'
+import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -412,6 +413,28 @@ describe('HilosModerationRuleEdit', () => {
     expect(hilosToasts.toasts.get()).toHaveLength(1)
   })
 
+  it('closes on a page turn with its save in flight and toasts the late refusal (HIL-2657)', async () => {
+    const h = harness()
+    await h.open()
+    await input('Late draft')
+    submit()
+    await settled()
+    const sentFrom = String(h.writes().at(-1)?.requestId)
+    turnThePage()
+    await settled()
+    expect(h.edit.opened.get()).toBe(false)
+    h.reply(sentFrom, false)
+    await settled()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      {
+        message: 'The rule changed. Review it and try again.',
+        severity: 'error',
+      },
+    ])
+    await h.open()
+    expect(document.querySelector('[data-id="hilos-action-error"]')).toBeNull()
+  })
+
   it('keeps a timeout inline without retry and starts the next opening without the old error or draft', async () => {
     vi.useFakeTimers()
     const h = harness()
@@ -595,7 +618,21 @@ describe('HilosModerationRuleEdit', () => {
       expect(
         document.querySelector('[data-id="hilos-action-error"]'),
       ).toBeNull()
-      expect(hilosToasts.toasts.get()).toEqual([])
+      // The old refusal still reaches the person, as a toast (HIL-2657).
+      expect(
+        hilosToasts.toasts
+          .get()
+          .map(({ message, severity }) => ({ message, severity })),
+      ).toEqual(
+        success
+          ? []
+          : [
+              {
+                message: 'The rule changed. Review it and try again.',
+                severity: 'error',
+              },
+            ],
+      )
       h.reply(undefined, false, null, 'Replacement refused.')
       await settled()
       expect(element('hilos-moderation-rule-edit-error').textContent).toContain(

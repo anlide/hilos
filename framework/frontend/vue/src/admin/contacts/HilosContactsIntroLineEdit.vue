@@ -13,7 +13,7 @@ import HilosModal from '../../HilosModal.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { useLookOnly } from '../../hilosAdminViewMode.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 
 const props = defineProps<{
   /** The page-owned intro line edit session. */
@@ -37,11 +37,19 @@ const open = computed({
   },
 })
 
-const action = shallowRef(useTrackedAction({ toast: false }))
+function createAction(): TrackedAction {
+  // Refusals belong beside the draft; a closed opening's refusal is toasted
+  // instead.
+  const runner: TrackedAction = useTrackedAction({
+    toast: false,
+    isCurrent: () => action.value === runner && props.edit.opened.get(),
+  })
+  return runner
+}
+
+const action = shallowRef(createAction())
 // A refusal or success belongs to the opening that sent the action.
-watch(opened, () => (action.value = useTrackedAction({ toast: false })), {
-  flush: 'sync',
-})
+watch(opened, () => (action.value = createAction()), { flush: 'sync' })
 
 function changeIntroLine(event: Event): void {
   if (event.target instanceof HTMLInputElement && !locked.value) {

@@ -9,7 +9,10 @@
 // auth surface's waiting screen, and a modal over that would be the same wait said
 // twice. Cancel is offered only while the person is at the provider — once the code
 // is being exchanged the window has closed itself and there is nothing left to take
-// back. Bootstrap classes only, no CSS of its own (styling-rules.md).
+// back. A page change hides it until the trip ends and cancels nothing: the modal
+// refuses the close every other dialog takes on a page change, since its close
+// cancels, and follows the core's oauthLinkWait instead. Bootstrap classes only,
+// no CSS of its own (styling-rules.md).
 import {
   ChangeDetectionStrategy,
   Component,
@@ -19,7 +22,7 @@ import {
 } from '@angular/core'
 import {
   cancelOAuthTrip,
-  oauthTrip,
+  oauthLinkWait,
   oauthTripMessage,
   oauthTripTitle,
 } from '@hilos/core/base'
@@ -38,6 +41,7 @@ import { hilosSignal } from '../hilosSignal.js'
       [title]="title()"
       [busy]="exchanging()"
       initialFocus="dialog"
+      [closeOnPageTurn]="keepsOnPageTurn"
       (cancel)="onCloseRequest()"
     >
       <div class="text-center py-2" data-id="auth-oauth-wait">
@@ -63,7 +67,7 @@ import { hilosSignal } from '../hilosSignal.js'
   `,
 })
 export class HilosOAuthWaitModal {
-  protected readonly trip = hilosSignal(oauthTrip)
+  protected readonly trip = hilosSignal(oauthLinkWait)
 
   /**
    * Whether the dialog stands open, mirrored from the trip.
@@ -101,9 +105,12 @@ export class HilosOAuthWaitModal {
     return trip === null ? '' : oauthTripMessage(trip)
   })
 
+  /** A page change never closes it through `cancel`: that would cancel the trip. */
+  protected readonly keepsOnPageTurn = (): boolean => false
+
   constructor() {
     effect(() => {
-      this.modalOpen.set(this.trip()?.intent === 'link')
+      this.modalOpen.set(this.trip() !== null)
     })
   }
 

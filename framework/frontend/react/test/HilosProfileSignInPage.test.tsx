@@ -15,6 +15,7 @@ import {
   CODE_SEND_STATE_SENT,
   createConnectionInteractionState,
   createSignal,
+  hilosToasts,
   HILOS_PROFILE_IDENTITIES_LIST,
   PROFILE_UNLINK_IDENTITY_ACTION,
   profileFlowsSchema,
@@ -31,6 +32,7 @@ import {
 import { profileSectionFixture } from '../../core/test/profile/profileSectionFixture.js'
 import { HilosProfileSignInPage } from '../src/profile/HilosProfileSignInPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import { HilosConnectionInteractionContext } from '../src/hilosConnectionInteraction.js'
 
 let releaseTimeZone: (() => void) | undefined
@@ -1011,6 +1013,43 @@ describe('profile sign-in page locks a pressed button at once and the others by 
       removal.resolve({ reply: {} })
     })
     expect(node('profile-unlink-modal')).toBeNull()
+  })
+
+  it('closes the unlink window on a page turn with its unlink in flight, and opens it again only after the reply', async () => {
+    const { dispatch, node } = setup(NO_STEP, LINK_AND_PASSKEY)
+    const unlink = () =>
+      fireEvent.click(
+        document.querySelector('[data-id="identity-unlink"]') as HTMLElement,
+      )
+    unlink()
+    const removal = held()
+    dispatch.mockImplementationOnce(() => removal.answer)
+    await act(async () => {
+      fireEvent.click(node('identity-unlink-yes') as HTMLButtonElement)
+    })
+    hilosToasts.clear()
+    act(() => turnThePage())
+    expect(node('profile-unlink-modal')).toBeNull()
+    unlink()
+    expect(node('profile-unlink-modal')).toBeNull()
+    await act(async () => {
+      removal.reject(
+        new ActionError(
+          PROFILE_UNLINK_IDENTITY_ACTION,
+          'fail',
+          'Refused late.',
+        ),
+      )
+    })
+    expect(node('profile-unlink-modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Refused late.', severity: 'error' },
+    ])
+    unlink()
+    expect(node('profile-unlink-modal')).not.toBeNull()
+    expect(node('profile-unlink-modal')?.textContent).not.toContain(
+      'Refused late.',
+    )
   })
 
   it('locks the confirmation of the step by its own flight, not natively', async () => {

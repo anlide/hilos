@@ -21,14 +21,20 @@ import {
   hilosLegalReconsentOpen,
   hilosLegalReconsentPerson,
   hilosLegalReconsentSections,
+  LEGAL_RECONSENT_COPY,
   legalReconsentContentSchema,
   legalReconsentPreviewSchema,
   openLegalReconsent,
   type HilosLegalReconsentContent,
 } from '../../src/legal/legalReconsent.js'
+import { createModalController } from '../../src/primitives/modal.js'
+import { type HilosRouter } from '../../src/routing/HilosRouter.js'
+import { bindPageTurn } from '../../src/routing/pageTurn.js'
 import { bindSessionScope } from '../../src/session/sessionScope.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { subscribeSignal } from '../../src/state/signal.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import {
   type HilosConnection,
   type ProjectSignal,
@@ -147,7 +153,7 @@ function bind(
     dispatch,
   } as unknown as ActionLifecycle)
 
-  return { connection, dispatch, unbind }
+  return { connection, scopes, dispatch, unbind }
 }
 
 describe('the re-consent window rises on a sign-in only (HIL-500)', () => {
@@ -190,6 +196,49 @@ describe('the re-consent window rises on a sign-in only (HIL-500)', () => {
     await vi.waitFor(() =>
       expect(hilosLegalReconsent.content.get()).not.toBeNull(),
     )
+  })
+
+  it('stands through the page turn of the sign-in that raised it, and a leave closes it as Later', async () => {
+    const booted = bind()
+    const leaves: Array<() => void> = []
+    const router = {
+      onLeave(listener: () => void) {
+        leaves.push(listener)
+        return () => {}
+      },
+    } as unknown as HilosRouter
+    const stopTurns = bindPageTurn(
+      router,
+      booted.scopes,
+      booted.connection as unknown as HilosConnection,
+    )
+    // The window as a view mounts it: closing is "Later", and the dialog starts
+    // following the page turns once the view has rendered it open.
+    const modal = createModalController({ onClose: closeLegalReconsent })
+    const stopView = subscribeSignal(hilosLegalReconsentOpen, (open) => {
+      if (open) queueMicrotask(() => modal.reset())
+      else modal.release()
+    })
+    unbind = () => {
+      stopView()
+      modal.release()
+      stopTurns()
+      booted.unbind()
+    }
+    booted.connection.handshake(handshake(null))
+
+    booted.connection.handshake(handshake(standing(IN_WINDOW)))
+    await Promise.resolve()
+
+    expect(hilosLegalReconsentOpen.get()).toBe(true)
+
+    for (const leave of leaves) leave()
+
+    expect(hilosLegalReconsentOpen.get()).toBe(false)
+    expect(hilosLegalReconsentDue.get()).toEqual({
+      nearestDeadline: '2026-11-10',
+    })
+    expect(booted.dispatch).toHaveBeenCalledTimes(1)
   })
 
   it('stays down on a sign-in with nothing due', () => {
@@ -709,28 +758,95 @@ describe('the acceptance guards (HIL-500)', () => {
     expect(dispatch).toHaveBeenCalledTimes(1)
   })
 
-  it('leaves a screen closed during the acceptance closed when it is refused', async () => {
-    let refuse!: (reason: unknown) => void
-    const dispatch = vi
-      .fn()
-      .mockReturnValueOnce({ done: Promise.resolve({ reply: content() }) })
-      .mockReturnValueOnce({
-        done: new Promise((_, reject) => {
-          refuse = reject
-        }),
-      })
-    const store = createHilosLegalReconsentStore({
-      actions: { dispatch } as unknown as ActionLifecycle,
-    })
-    await store.load()
-    const accepting = store.accept()
-    store.reset()
-    refuse(new ActionError('hilos_legal_accept', 'fail', 'Refused'))
+  describe('an acceptance whose screen closed before the answer (HIL-2657)', () => {
+    afterEach(() => hilosToasts.clear())
 
-    expect(await accepting).toBe(false)
-    expect(store.error.get()).toBeNull()
-    expect(store.content.get()).toBeNull()
-    expect(dispatch).toHaveBeenCalledTimes(2)
+    /** The toasts shown so far, by their words, severity and repeats. */
+    function toasts(): {
+      message: string
+      severity: string
+      repeats: number
+    }[] {
+      return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+        message,
+        severity,
+        repeats,
+      }))
+    }
+
+    /**
+     * Read the screen and accept, leaving the acceptance's answer out.
+     *
+     * @returns The screen, its acceptance and the means to refuse it.
+     */
+    async function accepting(): Promise<{
+      store: ReturnType<typeof createHilosLegalReconsentStore>
+      dispatch: ReturnType<typeof vi.fn>
+      acceptance: Promise<boolean>
+      refuse: (reason: unknown) => void
+    }> {
+      let refuse!: (reason: unknown) => void
+      const dispatch = vi
+        .fn()
+        .mockReturnValueOnce({ done: Promise.resolve({ reply: content() }) })
+        .mockReturnValueOnce({
+          done: new Promise((_, reject) => {
+            refuse = reject
+          }),
+        })
+        .mockReturnValueOnce({ done: Promise.resolve({ reply: content() }) })
+      const store = createHilosLegalReconsentStore({
+        actions: { dispatch } as unknown as ActionLifecycle,
+      })
+      await store.load()
+
+      return { store, dispatch, acceptance: store.accept(), refuse }
+    }
+
+    it('leaves the screen closed and toasts the refusal in the words of its plate', async () => {
+      const { store, dispatch, acceptance, refuse } = await accepting()
+      store.reset()
+
+      refuse(new ActionError('hilos_legal_accept', 'fail', 'Refused'))
+
+      expect(await acceptance).toBe(false)
+      expect(store.error.get()).toBeNull()
+      expect(store.content.get()).toBeNull()
+      expect(dispatch).toHaveBeenCalledTimes(2)
+      expect(toasts()).toEqual([
+        { message: 'Refused', severity: 'error', repeats: 1 },
+      ])
+    })
+
+    it('toasts a refusal without words and leaves a reopened screen clean', async () => {
+      const { store, acceptance, refuse } = await accepting()
+      store.reset()
+      await store.load()
+
+      refuse(new Error('socket closed'))
+
+      expect(await acceptance).toBe(false)
+      expect(store.error.get()).toBeNull()
+      expect(store.busy.get()).toBe(false)
+      expect(store.content.get()).not.toBeNull()
+      expect(toasts()).toEqual([
+        {
+          message: LEGAL_RECONSENT_COPY.loadFailed,
+          severity: 'error',
+          repeats: 1,
+        },
+      ])
+    })
+
+    it('keeps the refusal of the open screen in its plate, with no toast', async () => {
+      const { store, acceptance, refuse } = await accepting()
+
+      refuse(new ActionError('hilos_legal_accept', 'fail', 'Refused'))
+
+      expect(await acceptance).toBe(false)
+      expect(store.error.get()).toBe('Refused')
+      expect(toasts()).toEqual([])
+    })
   })
 
   it('keeps a new acceptance busy when an earlier window is accepted', async () => {

@@ -61,8 +61,15 @@ import {
   createSignal,
   type ReadonlySignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 import { type CodeSendProgress } from './authSendProgress.js'
 import { dropOAuthAccount } from './oauthLogin.js'
+
+/**
+ * What the surface shows for a refusal that names nothing; the three views say
+ * the same in their plate.
+ */
+const AUTH_FLOW_REFUSED_MESSAGE = 'That did not work. Please try again.'
 
 /**
  * What an identifier looks like. Drives which icon methods and code channels
@@ -1903,6 +1910,11 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
   // a slow onSubmit resolution would merge its `next` into whatever flow exists
   // by then, and its pending-clear would release a NEWER dispatch's guard.
   let dispatchSeq = 0
+  // The number of the surface's opening: reset() starts the next one. A
+  // dispatch orphaned by it belongs to a surface that is gone, and its refusal
+  // reaches the person as a toast; one orphaned inside the same opening — an
+  // identifier edit, Back, a cancel — was left by the person and says nothing.
+  let opening = 0
   // One Continue owns its subscription wait; leaving its scenario ends that wait.
   let continueController: AbortController | null = null
   // The icon ceremony currently owning the external step, so a cancel can reach
@@ -2449,7 +2461,8 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
   /**
    * Run one guarded dispatch: clear the error, hold pending, apply the outcome.
    * A dispatch orphaned by a newer generation (an identifier edit, a reset, a
-   * canceled ceremony) applies nothing and releases nothing.
+   * canceled ceremony) applies nothing and releases nothing; one orphaned by a
+   * reset — its surface gone — still tells its refusal as a toast.
    *
    * The applied outcome is returned for the caller that has a move of its own to
    * make on top of it (consent parking a started ceremony); `undefined` says the
@@ -2471,9 +2484,24 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     moveFlow({ ...flow.get(), sendProgress: null })
     pending.set(true)
     const seq = ++dispatchSeq
+    const openedAt = opening
+    // What ends this dispatch's driver early: a Continue's own wait, or the
+    // ceremony it runs under. An outcome after either is no server's refusal.
+    const stops = [controller?.signal, ceremony?.controller.signal]
     try {
       const outcome = await run()
       if (seq !== dispatchSeq) {
+        if (
+          openedAt !== opening &&
+          !outcome.ok &&
+          outcome.code !== 'consent_required' &&
+          !stops.some((stop) => stop?.aborted === true)
+        ) {
+          hilosToasts.push(outcome.message ?? AUTH_FLOW_REFUSED_MESSAGE, {
+            severity: 'error',
+          })
+        }
+
         return undefined
       }
       if (controller !== undefined && continueController === controller) {
@@ -3325,6 +3353,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       ceremony?.controller.abort()
       ceremony = null
       dispatchSeq += 1
+      opening += 1
       moveFlow(INITIAL_FLOW)
       form.set(EMPTY_FORM)
       detectionSource.set(IDLE_DETECTION)

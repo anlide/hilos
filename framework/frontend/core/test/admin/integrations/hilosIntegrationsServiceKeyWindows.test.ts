@@ -129,6 +129,56 @@ describe('Service key windows', () => {
     ])
   })
 
+  it('toasts the refusal of a closed opening and leaves the reopened window clean', async () => {
+    const { backend, windows } = harness()
+    windows.openEditor(providerKey.code)
+    windows.updateDraft('one sample value')
+    const old = windows.submitEdit()
+    const oldRequest = backend.actionsSent().at(-1)
+    windows.close()
+    windows.openEditor(providerKey.code)
+
+    backend.reply('The service owner did not accept the value.', oldRequest)
+    await old
+
+    expect(windows.editing.get()?.code).toBe(providerKey.code)
+    expect(windows.editError.get()).toBeNull()
+    expect(windows.busy.get()).toBe(false)
+    expect(
+      hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+        message,
+        severity,
+        repeats,
+      })),
+    ).toEqual([
+      {
+        message: 'The service owner did not accept the value.',
+        severity: 'error',
+        repeats: 1,
+      },
+    ])
+  })
+
+  it('toasts the refusal of a write whose windows the page released', async () => {
+    const { backend, windows } = harness()
+    windows.openEditor(providerKey.code)
+    windows.updateDraft('one sample value')
+    const old = windows.submitEdit()
+    windows.dispose()
+
+    backend.reply('The service owner did not accept the value.')
+    await old
+
+    expect(windows.editing.get()).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      {
+        message: 'The service owner did not accept the value.',
+        severity: 'error',
+        repeats: 1,
+      },
+    ])
+  })
+
   it('lets a viewer read a reason but does not open either write dialog', async () => {
     const row = { ...providerKey, source: 'env' } as const
     const { backend, windows } = harness([row], true)

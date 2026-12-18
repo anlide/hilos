@@ -140,11 +140,10 @@ export function HilosMaintenancePage({ context }: HilosMaintenancePageProps) {
     setEnableOpen(true)
   }
 
+  // An action in flight does not hold a window of this page: a page change
+  // closes it, and its opener waits for the reply before it opens again.
   function closeEnable(): void {
-    // The controlled model guards the header's close button as well as Cancel.
-    if (!enableAction.busy) {
-      setEnableOpen(false)
-    }
+    setEnableOpen(false)
   }
 
   async function submitEnable(): Promise<void> {
@@ -173,9 +172,7 @@ export function HilosMaintenancePage({ context }: HilosMaintenancePageProps) {
   }
 
   function closeDisable(): void {
-    if (!disableAction.busy) {
-      setDisableOpen(false)
-    }
+    setDisableOpen(false)
   }
 
   async function submitDisable(): Promise<void> {
@@ -214,9 +211,6 @@ export function HilosMaintenancePage({ context }: HilosMaintenancePageProps) {
   }
 
   function closePass(): void {
-    if (passAction.busy) {
-      return
-    }
     passOpenNow.current = false
     setPassOpen(false)
     setPass(null)
@@ -283,9 +277,6 @@ export function HilosMaintenancePage({ context }: HilosMaintenancePageProps) {
   }
 
   function closeRestorePass(): void {
-    if (restorePassAction.busy) {
-      return
-    }
     restorePassOpenNow.current = false
     setRestorePassOpen(false)
     setRestorePass(null)
@@ -338,9 +329,7 @@ export function HilosMaintenancePage({ context }: HilosMaintenancePageProps) {
   }
 
   function closeRestoreOpen(): void {
-    if (!restoreOpenAction.busy) {
-      setRestoreOpenOpen(false)
-    }
+    setRestoreOpenOpen(false)
   }
 
   async function submitRestoreOpen(): Promise<void> {
@@ -368,9 +357,7 @@ export function HilosMaintenancePage({ context }: HilosMaintenancePageProps) {
   }
 
   function closeRestoreClose(): void {
-    if (!restoreCloseAction.busy) {
-      setRestoreCloseOpen(false)
-    }
+    setRestoreCloseOpen(false)
   }
 
   async function submitRestoreClose(): Promise<void> {

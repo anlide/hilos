@@ -20,6 +20,7 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 
 export const HILOS_DATA_EXPORT_ORDER_ACTION = 'hilos_data_export_order'
 export const SIGNAL_DATA_EXPORT_STATE = 'hilos_data_export_state'
@@ -192,10 +193,11 @@ export function createHilosDataExportFlow(
       await actions.dispatch(HILOS_DATA_EXPORT_ORDER_ACTION, {}).done
       if (round === started) close()
     } catch (error) {
-      if (round === started)
-        refusal.set(
-          error instanceof ActionError ? error.message : 'The action failed.',
-        )
+      const message =
+        error instanceof ActionError ? error.message : 'The action failed.'
+      if (round === started) refusal.set(message)
+      // The opening that sent it is gone: its refusal still reaches the person.
+      else hilosToasts.push(message, { severity: 'error' })
     }
   }
   return {

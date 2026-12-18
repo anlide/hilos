@@ -5,7 +5,9 @@ import {
 } from '../../../src/admin/changeLog/index.js'
 import { type HilosActionRun } from '../../../src/conflict/rowEditSession.js'
 import { ActionError } from '../../../src/connection/actionLifecycle.js'
+import { createModalController } from '../../../src/primitives/modal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import { openChangeLogWireSocket } from './changeLogWireSocket.js'
 
@@ -247,6 +249,47 @@ describe('createHilosChangeLogBatchReturn', () => {
       expect(h.confirmation.openState.get()).toBe(false)
     },
   )
+
+  it('closes on a page turn with its request in flight; the late replies touch only the runner', async () => {
+    const h = setup()
+    const reason = 'Month 2025-08 is not in the archive'
+    const modal = createModalController({
+      busy: () => h.confirmation.saving.get(),
+      onClose: () => h.confirmation.close(),
+    })
+    const reopen = () => {
+      h.confirmation.open('2025-08')
+      modal.reset()
+    }
+
+    reopen()
+    const first = h.confirmation.submit(h.run)
+    const firstId = h.requests().at(-1)?.requestId
+    turnThePage('session')
+    expect(h.confirmation.openState.get()).toBe(false)
+    expect(h.confirmation.saving.get()).toBe(false)
+    expect(h.controller.focusedRow.get()).toBeUndefined()
+    reopen()
+    h.reply(firstId)
+    await first
+    expect(h.confirmation.openState.get()).toBe(true)
+    expect(h.confirmation.saving.get()).toBe(false)
+    expect(h.controller.focusedRow.get()?.rowKey).toBe('batch-1')
+
+    const second = h.confirmation.submit(h.run)
+    const secondId = h.requests().at(-1)?.requestId
+    turnThePage('leave')
+    expect(h.confirmation.openState.get()).toBe(false)
+    reopen()
+    h.reply(secondId, reason)
+    await second
+    expect(h.confirmation.openState.get()).toBe(true)
+    expect(h.confirmation.saving.get()).toBe(false)
+    expect(h.controller.focusedRow.get()?.rowKey).toBe('batch-1')
+    // The refusal reaches the view's runner, which owns its toast.
+    expect(h.failures).toMatchObject([{ message: reason }])
+    modal.release()
+  })
 })
 
 it('proves the Change Log return action on the wire', async () => {

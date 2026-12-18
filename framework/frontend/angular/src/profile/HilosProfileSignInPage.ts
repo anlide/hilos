@@ -934,7 +934,9 @@ export class HilosProfileSignInPage {
     this.unlinkKey.set(method.key)
   }
   protected closeUnlink(open: boolean): void {
-    if (!open && !this.unlinkAction.busy()) this.unlinkKey.set(null)
+    // An unlink in flight does not hold the window: a page change closes it,
+    // and askUnlink waits for the reply before the window opens again.
+    if (!open) this.unlinkKey.set(null)
   }
   protected async remove(): Promise<void> {
     const key = this.unlinkKey()

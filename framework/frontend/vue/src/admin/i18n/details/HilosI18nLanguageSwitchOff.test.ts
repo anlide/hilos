@@ -2,6 +2,7 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import {
   ActionError,
   createSignal,
+  hilosToasts,
   type ActionHandle,
   type ActionLifecycle,
   type ActionResult,
@@ -14,6 +15,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest'
 import { nextTick, ref } from 'vue'
 
+import { turnThePage } from '../../../../../test-support/pageTurnFixtures.js'
 import { hilosAdminViewModeKey } from '../../../hilosAdminViewMode.js'
 import HilosI18nLanguageSwitchOff from './HilosI18nLanguageSwitchOff.vue'
 
@@ -98,6 +100,35 @@ async function settled(): Promise<void> {
 }
 
 describe('HilosI18nLanguageSwitchOff', () => {
+  it('closes on a page turn with its switch in flight and opens again only after the reply', async () => {
+    const h = harness()
+    await openWindow()
+    control('language-card-switch-off-confirm')?.click()
+    await nextTick()
+    turnThePage()
+    await settled()
+    expect(control('language-card-switch-off-confirm')).toBeNull()
+    await openWindow()
+    expect(control('language-card-switch-off-confirm')).toBeNull()
+    h.dispatched[0]?.refuse(
+      new ActionError(
+        HILOS_I18N_LANGUAGE_SWITCH_OFF_ACTION,
+        'fail',
+        'Server refused',
+      ),
+    )
+    await settled()
+    expect(control('language-card-switch-off-confirm')).toBeNull()
+    expect(hilosToasts.toasts.get().map((toast) => toast.message)).toEqual([
+      'Server refused',
+    ])
+    hilosToasts.clear()
+    await openWindow()
+    expect(control('language-card-switch-off-confirm')?.disabled).toBe(false)
+    expect(document.body.textContent).not.toContain('Server refused')
+    expect(h.dispatched).toHaveLength(1)
+  })
+
   it('shows the opening control, default-language reason, and no control for a disabled card', async () => {
     const enabled = harness()
     expect(control('language-card-switch-off')?.disabled).toBe(false)

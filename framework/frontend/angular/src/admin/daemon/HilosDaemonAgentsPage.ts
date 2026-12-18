@@ -380,8 +380,10 @@ export class HilosDaemonAgentsPage {
       this.restartAction.clearError()
     }
   }
+  // A restart in flight does not hold the window: a page change closes it, and
+  // the opener waits for the reply before the window opens again.
   protected closeRestart(): void {
-    if (!this.restartBusy()) this.restart().close()
+    this.restart().close()
   }
   protected async submitRestart(): Promise<void> {
     if (!this.canRestart() || this.restartBusy()) return

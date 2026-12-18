@@ -31,6 +31,7 @@ import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { hilosToasts } from '../../src/state/toasts.js'
 import {
   bindProfileFlows,
   profileFlowsSchema,
@@ -636,6 +637,39 @@ describe('the window', () => {
     expect(flow.step.get()).toBe('code')
     expect(flow.refusal.get()).toBe('Invalid or expired code')
     expect(flow.code.get()).toBe('000000')
+  })
+
+  it('toasts the late refusal of a start whose window closed (HIL-2657)', async () => {
+    let refuse!: (error: ActionError) => void
+    const waiting = new Promise<unknown>((_resolve, fail) => {
+      refuse = fail
+    })
+    const { flow } = flowSetup({
+      hilos_step_up_start: SKIP,
+      hilos_account_deletion_open: OPENING,
+      hilos_account_deletion_start: waiting,
+    })
+    await flow.open()
+    await flow.next()
+    flow.code.set('000000')
+    const starting = flow.start()
+    flow.close()
+    refuse(
+      new ActionError(
+        'hilos_account_deletion_start',
+        'fail',
+        'Invalid or expired code',
+      ),
+    )
+    await starting
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.refusal.get()).toBeNull()
+    expect(
+      hilosToasts.toasts
+        .get()
+        .map(({ message, severity }) => ({ message, severity })),
+    ).toEqual([{ message: 'Invalid or expired code', severity: 'error' }])
+    hilosToasts.clear()
   })
 
   it('closes a window on step 1 when another tab schedules deletion', async () => {

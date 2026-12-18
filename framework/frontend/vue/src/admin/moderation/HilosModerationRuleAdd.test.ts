@@ -26,6 +26,7 @@ import HilosActionError from '../../HilosActionError.vue'
 import HilosModal from '../../HilosModal.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import HilosModerationRuleAdd from './HilosModerationRuleAdd.vue'
+import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -375,6 +376,25 @@ describe('HilosModerationRuleAdd', () => {
     expect(h.sent).toHaveLength(2)
     expect(h.add.openState.get()).toBe(false)
     expect(hilosToasts.toasts.get()).toHaveLength(1)
+  })
+
+  it('closes on a page turn with its add in flight and toasts the late refusal (HIL-2657)', async () => {
+    const h = harness()
+    await h.open()
+    await input('Late rule')
+    submit()
+    await settled()
+    const sentFrom = String(h.sent.at(-1)?.requestId)
+    turnThePage()
+    await settled()
+    expect(h.add.openState.get()).toBe(false)
+    h.reply(sentFrom, false)
+    await settled()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'This rule could not be added.', severity: 'error' },
+    ])
+    await h.open()
+    expect(document.querySelector('[data-id="hilos-action-error"]')).toBeNull()
   })
 
   it('stays silent on a successful reply without a message and starts the next opening clean', async () => {

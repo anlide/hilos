@@ -17,6 +17,7 @@ import {
   type HilosStepUpStep,
 } from '../../auth/stepUp.js'
 import { ActionError } from '../../connection/actionLifecycle.js'
+import { hilosToasts } from '../../state/toasts.js'
 import { formatBytes } from '../../format/bytes.js'
 import { formatMoment } from '../../format/moment.js'
 import { formatNumber } from '../../format/number.js'
@@ -315,10 +316,13 @@ export function createHilosLegalAcceptancesExport(
         close()
       }
     } catch (error) {
+      const message =
+        error instanceof ActionError ? error.message : 'The action failed.'
       if (round === started) {
-        refusal.set(
-          error instanceof ActionError ? error.message : 'The action failed.',
-        )
+        refusal.set(message)
+      } else {
+        // The opening that sent it is gone: its refusal still reaches the person.
+        hilosToasts.push(message, { severity: 'error' })
       }
     }
   }

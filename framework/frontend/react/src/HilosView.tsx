@@ -52,6 +52,7 @@ import type { ComponentType, ReactNode } from 'react'
 import {
   ACCESS_LOSS_COPY,
   AUTH_SURFACE_HEADING_ID,
+  authGateClosesOnPageTurn,
   bindPageDeparture,
   computedSignal,
   createDeferredFlagState,
@@ -279,13 +280,17 @@ export function HilosView({
           401'd page that would draw a second copy of the surface over the first
           — two machines, two subscriptions, and every control on screen twice.
           The gate's resume closes both states in one move, so nothing is left
-          holding a modal nobody can see. */}
+          holding a modal nobody can see.
+
+          Leaving the page closes it as a dismiss; a sign-in, a sign-out and a
+          new session leave it to the gate (authGateClosesOnPageTurn). */}
       {AuthSurface && authGate && !showAuthInPlace ? (
         <HilosModal
           open={modalOpen}
           aria-label="Sign in"
           aria-labelledby={AUTH_SURFACE_HEADING_ID}
           initialFocus="inner"
+          closeOnPageTurn={authGateClosesOnPageTurn}
           onClose={() => authGate.dismiss()}
         >
           <AuthSurface />

@@ -39,10 +39,15 @@ const state = useSignal(editor.state)
 const noticeText = useSignal(editor.noticeText)
 const saveAvailable = useSignal(editor.saveAvailable)
 const saveLabel = useSignal(editor.saveLabel)
-// The session's save in flight: nothing closes the modal and its body stays
+// The session's save in flight: no gesture closes the modal and its body stays
 // locked until the reply, and Cancel waits with it.
 const saving = useSignal(editor.saving)
-const action = useTrackedAction({ toast: false })
+// Refusals belong beside the field; one closed by a page change is toasted
+// instead. The window cannot open again before the reply (`open` below).
+const action = useTrackedAction({
+  toast: false,
+  isCurrent: () => editor.opened.get(),
+})
 const { busy, clearError, run } = action
 const inputId = useId()
 const modalOpen = computed({

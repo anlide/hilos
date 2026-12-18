@@ -429,6 +429,9 @@ describe('HilosStatusWorksPage lifecycle', () => {
     await h.open('cancel', 8)
     fireEvent.submit(get('hilos-status-work-cancel-form'))
     expect(h.sent).toHaveLength(1)
+    // Answer it: a cancellation left in flight would toast its refusal after the test.
+    act(() => h.reply(true))
+    await settled()
   })
 
   it('replaces the generation when the context changes, and its windows act on the new one', async () => {

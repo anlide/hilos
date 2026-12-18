@@ -44,6 +44,7 @@ import type { HilosMaintenanceContext } from '@hilos/core/admin/maintenance'
 import { HilosMaintenancePage } from '../src/admin/maintenance/HilosMaintenancePage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { readerTimeZone } from './readerTimeZone.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 function router(): HilosRouter {
   return {
@@ -1577,6 +1578,31 @@ describe('HilosMaintenancePage code result', () => {
 })
 
 describe('HilosMaintenancePage restore ladder', () => {
+  it.each(RESTORE_NAMES)(
+    'closes the restore %s window on a page turn with its request in flight, and opens it again only after the reply',
+    async (name) => {
+      const { dispatched, opener } = await openRestore(name)
+      await settled(() => fireEvent.click(restoreButton(name, 'confirm')))
+      expect(dispatched).toHaveLength(1)
+      await settled(() => turnThePage())
+      expect(restoreModal(name)).toBeNull()
+      await settled(() => fireEvent.click(opener))
+      expect(restoreModal(name)).toBeNull()
+      await settled(() =>
+        dispatched[0]?.refuse(
+          new ActionError(dispatched[0].action, 'fail', 'Refused late.'),
+        ),
+      )
+      expect(restoreModal(name)).toBeNull()
+      expect(hilosToasts.toasts.get()).toMatchObject([
+        { message: 'Refused late.', severity: 'error' },
+      ])
+      await settled(() => fireEvent.click(opener))
+      expect(restoreModal(name)).not.toBeNull()
+      expect(restoreModal(name)?.textContent).not.toContain('Refused late.')
+      expect(dispatched).toHaveLength(1)
+    },
+  )
   it('gives the initiator three live buttons and another browser only the line', async () => {
     const { context, pushState } = overviewContext()
     await mountPage(context)

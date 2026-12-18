@@ -14,6 +14,7 @@ import {
   createConnectionInteractionState,
   createSignal,
   HILOS_PROFILE_IDENTITIES_LIST,
+  hilosToasts,
   PROFILE_UNLINK_IDENTITY_ACTION,
   profileFlowsSchema,
   ScopeManager,
@@ -30,6 +31,7 @@ import { profileSectionFixture } from '../../core/test/profile/profileSectionFix
 import { HilosProfileSignInPage } from '../src/profile/HilosProfileSignInPage.js'
 import { HILOS_CONNECTION_INTERACTION } from '../src/hilosConnectionInteraction.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 let releaseTimeZone: (() => void) | undefined
 
@@ -1079,6 +1081,39 @@ describe('profile sign-in page locks a pressed button at once and the others by 
     expect(passkey.hasAttribute('aria-busy')).toBe(false)
     expect(passkey.hasAttribute('aria-disabled')).toBe(false)
     expect(provider.disabled).toBe(false)
+    fixture.destroy()
+  })
+
+  it('closes the unlink window on a page turn with its unlink in flight, and opens it again only after the reply', async () => {
+    const { dispatch, fixture, node } = setup(NO_STEP, LINK_AND_PASSKEY)
+    const unlink = () => {
+      node('identity-unlink').click()
+      fixture.detectChanges()
+    }
+    unlink()
+    const removal = held()
+    dispatch.mockImplementationOnce(() => removal.answer)
+    ;(node('identity-unlink-yes') as HTMLButtonElement).click()
+    fixture.detectChanges()
+    hilosToasts.clear()
+    turnThePage()
+    fixture.detectChanges()
+    expect(node('profile-unlink-modal')).toBeNull()
+    unlink()
+    expect(node('profile-unlink-modal')).toBeNull()
+    removal.reject(
+      new ActionError(PROFILE_UNLINK_IDENTITY_ACTION, 'fail', 'Refused late.'),
+    )
+    await flush(fixture)
+    expect(node('profile-unlink-modal')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Refused late.', severity: 'error' },
+    ])
+    unlink()
+    expect(node('profile-unlink-modal')).not.toBeNull()
+    expect(node('profile-unlink-modal')?.textContent).not.toContain(
+      'Refused late.',
+    )
     fixture.destroy()
   })
 

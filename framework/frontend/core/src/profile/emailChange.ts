@@ -38,6 +38,7 @@ import {
   type Unsubscribe,
   type WritableSignal,
 } from '../state/signal.js'
+import { hilosToasts } from '../state/toasts.js'
 import {
   hilosProfileFlowFor,
   PROFILE_FLOW_CANCEL_ACTION,
@@ -436,13 +437,13 @@ export function createHilosProfileEmailChangeFlow(
         operation: EMAIL_CHANGE_OPERATION,
       }).done
     } catch (error) {
-      if (round !== started) return
+      if (round !== started) {
+        // The opening that sent it is gone: its refusal still reaches the person.
+        hilosToasts.push(emailChangeRefusal(error), { severity: 'error' })
+        return
+      }
       busy.set(false)
-      refusal.set(
-        error instanceof ActionError && error.outcome === 'fail'
-          ? error.message
-          : HILOS_PROFILE_EMAIL_CHANGE_COPY.unreached,
-      )
+      refusal.set(emailChangeRefusal(error))
       return
     } finally {
       pending -= 1
@@ -517,15 +518,15 @@ export function createHilosProfileEmailChangeFlow(
           sendReply = codeSendReplySchema.parse(result.reply)
         }
       } catch (error) {
-        if (round !== started) return
+        if (round !== started) {
+          // The opening that sent it is gone: its refusal still reaches the person.
+          hilosToasts.push(emailChangeRefusal(error), { severity: 'error' })
+          return
+        }
         if (current === 'send-current' || current === 'new-address')
           hiddenTicket.set(null)
         busy.set(false)
-        refusal.set(
-          error instanceof ActionError && error.outcome === 'fail'
-            ? error.message
-            : HILOS_PROFILE_EMAIL_CHANGE_COPY.unreached,
-        )
+        refusal.set(emailChangeRefusal(error))
         return
       } finally {
         pending -= 1
@@ -586,11 +587,10 @@ export function createHilosProfileEmailChangeFlow(
       } catch (error) {
         if (round === started) {
           hiddenTicket.set(null)
-          refusal.set(
-            error instanceof ActionError && error.outcome === 'fail'
-              ? error.message
-              : HILOS_PROFILE_EMAIL_CHANGE_COPY.unreached,
-          )
+          refusal.set(emailChangeRefusal(error))
+        } else {
+          // The opening that sent it is gone: its refusal still reaches the person.
+          hilosToasts.push(emailChangeRefusal(error), { severity: 'error' })
         }
       } finally {
         pending -= 1
@@ -607,4 +607,16 @@ export function createHilosProfileEmailChangeFlow(
     },
     dispose: finish,
   }
+}
+
+/**
+ * The words of a failed email-change request: the server's refusal, or the
+ * section's own sentence when no answer came back.
+ *
+ * @param error What the request failed with.
+ */
+function emailChangeRefusal(error: unknown): string {
+  return error instanceof ActionError && error.outcome === 'fail'
+    ? error.message
+    : HILOS_PROFILE_EMAIL_CHANGE_COPY.unreached
 }

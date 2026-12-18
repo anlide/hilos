@@ -8,11 +8,14 @@ must be held still while the trip runs, whereas a sign-in is already parked on t
 auth surface's waiting screen, and a modal over that would be the same wait said
 twice. Cancel is offered only while the person is at the provider — once the code is
 being exchanged the window has closed itself and there is nothing left to take back.
+A page change hides it until the trip ends and cancels nothing: the modal refuses
+the close every other dialog takes on a page change, since its close cancels, and
+follows the core's oauthLinkWait instead.
 Bootstrap classes only, no CSS of its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
   cancelOAuthTrip,
-  oauthTrip,
+  oauthLinkWait,
   oauthTripMessage,
   oauthTripTitle,
 } from '@hilos/core/base'
@@ -23,9 +26,9 @@ import { useSignal } from '../useSignal.js'
 
 defineOptions({ name: 'HilosOAuthWaitModal' })
 
-const trip = useSignal(oauthTrip)
+const trip = useSignal(oauthLinkWait)
 
-const open = computed(() => trip.value?.intent === 'link')
+const open = computed(() => trip.value !== null)
 
 // Only the provider leg can be taken back; the exchange leg is our own round trip
 // and closing over it would leave the account half-linked in the person's head.
@@ -43,6 +46,11 @@ function onCloseRequest(): void {
     cancelOAuthTrip()
   }
 }
+
+/** A page change never closes it through the close above: that would cancel. */
+function keepsOnPageTurn(): boolean {
+  return false
+}
 </script>
 
 <template>
@@ -51,6 +59,7 @@ function onCloseRequest(): void {
     :title="trip ? oauthTripTitle(trip) : ''"
     :busy="exchanging"
     initial-focus="dialog"
+    :close-on-page-turn="keepsOnPageTurn"
     @update:model-value="onCloseRequest"
   >
     <div class="text-center py-2" data-id="auth-oauth-wait">

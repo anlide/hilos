@@ -6,8 +6,8 @@
 // "conflict" and a notice stays until the window is reopened; the window's own
 // deletion holds its target through the echo before `::success`, closes on
 // success and watches again after a refusal; a late reply of an earlier
-// opening moves nothing; a new page closes the window; a source that is not
-// ready is not judged.
+// opening moves nothing; a new page closes the window, and so does a page
+// turn; a source that is not ready is not judged.
 import { describe, expect, it, vi } from 'vitest'
 import {
   createHilosRowDelete,
@@ -22,6 +22,7 @@ import {
   type ActionResult,
 } from '../../src/connection/actionLifecycle.js'
 import { computedSignal, createSignal } from '../../src/state/signal.js'
+import { turnThePage } from '../routing/turnThePage.js'
 
 interface Row {
   readonly id: number
@@ -381,6 +382,42 @@ describe('createHilosRowDelete', () => {
     await pending
     expect(h.remove.openState.get()).toBe(false)
     expect(h.remove.open('1')).toBe(true)
+  })
+
+  it('closes on a page turn, even during its own deletion, and the late replies move nothing', async () => {
+    const h = harness()
+    h.remove.open('1')
+    const refused = h.submit()
+
+    turnThePage()
+    expect(h.remove.openState.get()).toBe(false)
+    expect(h.remove.saving.get()).toBe(false)
+    expect(h.remove.target.get()).toBeNull()
+    expect(h.source.close).toHaveBeenCalledTimes(1)
+
+    expect(h.remove.open('2')).toBe(true)
+    const succeeded = h.submit()
+    turnThePage('session')
+    expect(h.remove.openState.get()).toBe(false)
+
+    expect(h.remove.open('1')).toBe(true)
+    h.replies[0]!.refuse()
+    h.replies[1]!.succeed()
+    await refused
+    await succeeded
+    expect(h.remove.openState.get()).toBe(true)
+    expect(h.remove.saving.get()).toBe(false)
+    expect(h.remove.target.get()).toEqual({ id: 1, name: 'Ann' })
+  })
+
+  it('closes on start a window whose page turned while it was not watching', () => {
+    const h = harness()
+    h.remove.dispose()
+    h.remove.open('1')
+    turnThePage()
+    expect(h.remove.submitAvailable.get()).toBe(false)
+    h.remove.start()
+    expect(h.remove.openState.get()).toBe(false)
   })
 
   it('closes on start a window whose page changed while it was not watching', () => {

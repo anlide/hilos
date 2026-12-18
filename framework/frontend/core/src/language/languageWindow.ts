@@ -1,6 +1,6 @@
 import { type ActionHandle } from '../connection/actionLifecycle.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
 import { hilosImpersonation } from '../session/impersonation.js'
-import { hilosSignedIn } from '../session/signOut.js'
 import {
   hilosAvailableLanguages,
   type HilosAvailableLanguage,
@@ -133,21 +133,19 @@ export function closeLanguageWindow(): void {
 }
 
 /**
- * Close the window when sign-in or impersonation changes.
+ * Close the window when the page turns: the tab leaves the page, another person
+ * stands behind the session — a sign-in, a sign-out, a takeover starting or
+ * stopping — or the session is replaced. A takeover strip changing its tone is
+ * the same person and closes nothing.
  *
- * @returns The release for this binding of the shell's session signals.
+ * @returns The release for this binding of the page-turn counter.
  */
 export function bindLanguageWindowSession(): () => void {
   releaseSession?.()
-  const stopSignedIn = subscribeSignal(hilosSignedIn, closeLanguageWindow)
-  const stopImpersonation = subscribeSignal(
-    hilosImpersonation,
-    closeLanguageWindow,
-  )
+  const stopTurns = subscribeSignal(hilosPageTurn, closeLanguageWindow)
   const release = (): void => {
     if (releaseSession === release) {
-      stopSignedIn()
-      stopImpersonation()
+      stopTurns()
       releaseSession = null
     }
   }

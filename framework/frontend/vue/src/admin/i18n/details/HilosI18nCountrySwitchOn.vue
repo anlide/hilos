@@ -29,10 +29,9 @@ const openedId = ref<number | null>(null)
 const openedLabel = ref('')
 const modalOpen = computed({
   get: () => open.value,
+  // A switch in flight does not hold the window: a page change closes it.
   set: (next: boolean) => {
-    if (next || !action.busy.value) {
-      open.value = next
-    }
+    open.value = next
   },
 })
 const elsewhere = computed(
@@ -49,7 +48,8 @@ watch(
 )
 
 function openWindow(): void {
-  if (props.card === null) {
+  // The reply of a closed opening comes back before another opening starts.
+  if (props.card === null || action.busy.value) {
     return
   }
   action.clearError()
@@ -59,9 +59,7 @@ function openWindow(): void {
 }
 
 function closeWindow(): void {
-  if (!action.busy.value) {
-    open.value = false
-  }
+  open.value = false
 }
 
 async function confirm(): Promise<void> {
