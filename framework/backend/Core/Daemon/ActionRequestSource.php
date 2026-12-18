@@ -19,7 +19,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 class ActionRequestSource extends SignalSource
 {
     /** Browser text for a refusal proved before handoff. */
-    public const string UNDELIVERED_REASON = 'Сейчас это действие недоступно, попробуйте позже';
+    public const string UNDELIVERED_REASON = 'This action is not available right now; try again later';
 
     /**
      * @param SignalSourceInterface $source Application source of the action

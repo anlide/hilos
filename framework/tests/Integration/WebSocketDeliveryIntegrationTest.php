@@ -3354,7 +3354,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             'type' => SignalConstants::ACTION_ERROR,
             'data' => [
                 'action' => DeliveryFlowClient::PROOF_ACTION,
-                'reason' => 'Сейчас это действие недоступно, попробуйте позже',
+                'reason' => 'This action is not available right now; try again later',
                 'requestId' => 'local-refusal',
             ],
             'outcome' => 'fail',
@@ -4049,7 +4049,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 'type' => SignalConstants::ACTION_ERROR,
                 'data' => [
                     'action' => DeliveryFlowClient::PROOF_ACTION,
-                    'reason' => 'Сейчас это действие недоступно, попробуйте позже',
+                    'reason' => 'This action is not available right now; try again later',
                     'requestId' => 'peer-refusal',
                 ],
                 'outcome' => 'fail',
@@ -4380,7 +4380,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             'type' => SignalConstants::ACTION_ERROR,
             'data' => [
                 'action' => $action,
-                'reason' => 'Сейчас это действие недоступно, попробуйте позже',
+                'reason' => 'This action is not available right now; try again later',
                 'requestId' => $requestId,
             ],
             'outcome' => 'fail',

@@ -740,7 +740,7 @@ final class PeerServerClientDeliveryTest extends TestCase
                 'type' => SignalConstants::ACTION_ERROR,
                 'data' => [
                     'action' => 'allowed',
-                    'reason' => 'Сейчас это действие недоступно, попробуйте позже',
+                    'reason' => 'This action is not available right now; try again later',
                     'requestId' => $requestId,
                 ],
                 'outcome' => 'fail',

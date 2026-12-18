@@ -290,7 +290,7 @@ final class CartVoucherRemoveDispatchTest extends TestCase
             'type' => 'action_error',
             'data' => [
                 'action' => $action,
-                'reason' => 'Сейчас это действие недоступно, попробуйте позже',
+                'reason' => 'This action is not available right now; try again later',
                 'requestId' => $requestId,
             ],
             'outcome' => 'fail',

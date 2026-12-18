@@ -1414,7 +1414,7 @@ ended provides no proof. With the existing refusal
 permission and proven pre-admission non-delivery, each action may receive
 at most one `action_error` for its original `requestId`. The shape is
 `action_error {data:{action,reason,requestId},outcome:"fail",requestId}`.
-The literal `reason` value is `Сейчас это действие недоступно, попробуйте позже`.
+The literal `reason` value is `This action is not available right now; try again later`.
 Missing correlation or permission leaves the browser's usual wait while
 execution is stopped. A possible handoff with an unknown outcome keeps the ordinary wait; agent actions,
 other tabs, and new page openings keep their existing paths. Actions are never
