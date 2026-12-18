@@ -17,7 +17,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\WiringRefusal;
 
 /**
- * Publishes what receipts wrote into the open feed and table-history windows, once per agent tick.
+ * Publishes what receipts wrote into the open feed and table-history windows, after a worker pass drains its input.
  *
  * The memory is the journal agent's own: its one worker in the cluster serves these windows and
  * receives the receipt frames, nobody else reads it, and a restart may lose it. Windows then come
@@ -68,9 +68,10 @@ final class ChangeLogLiveWindows
      * Publishes the journal rows each marked receipt wrote since its last publication.
      *
      * Nothing is read without a mark or once every window has closed. A receipt's new rows are read
-     * inside the build of the first window, once for all of them, and no mark outlives the flush, so
-     * an agent that flushes on its tick may keep a long idle wait: the tick runs in the pass that
-     * received the frame. Rows that take more than one portion are read and published as the agent's
+     * inside the build of the first window, once for all of them, and no mark outlives the flush. The
+     * worker flushes after a pass has handled its incoming frames and delivery outcomes; a receipt
+     * whose trigger work has not settled is marked only once it has, and the worker keeps its idle
+     * wait short meanwhile. Rows that take more than one portion are read and published as the agent's
      * declared long step. A failed read freezes every window it was built for, is logged, and costs
      * that receipt this flush; the next write under it reads again from what was published.
      *

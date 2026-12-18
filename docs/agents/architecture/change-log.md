@@ -1276,14 +1276,19 @@ history asks `historyHolds`.
   by a project's own trigger.
 - What it costs: the agent notes the receipt only while its worker serves a
   Feed or table history page (`Hilos::$sr->getAcceptKeysForPage`). With no
-  open window nothing is read or kept. The agent's tick, in the same worker
-  pass that received the frame, reads the noted receipts' new entries with
-  `receiptEntries`, every portion of a receipt within one flush; a tick
-  without a note reads nothing. The read runs inside the build of the first
-  window and serves every window of the flush; the histories of one table
-  share one read of their rows. A receipt whose new entries take more than one
-  portion is read whole and published into every window as the agent's
-  declared `longOperation()`, so the worker is not replaced for its silence.
+  open window nothing is read or kept. The worker publishes after a pass has
+  handled its incoming frames and delivery outcomes
+  (`WorkerManager::publishChangeLogWindows`): a noted receipt goes out once
+  every `CHANGE_LOG_CUSTOM_TRIGGER_ROWS` it sent has an outcome and no
+  `CHANGE_LOG_CUSTOM_TRIGGER_FIRED` frame of it is still held or parked in the
+  worker; until then it waits, and the worker keeps its idle wait short. The
+  flush reads the published receipts' new entries with `receiptEntries`, every
+  portion of a receipt within one flush; a pass without a note reads nothing.
+  The read runs inside the build of the first window and serves every window
+  of the flush; the histories of one table share one read of their rows. A
+  receipt whose new entries take more than one portion is read whole and
+  published into every window as the agent's declared `longOperation()`, so
+  the worker is not replaced for its silence.
 - What it publishes: the Feed gets the receipt's row, or a bare entry's row,
   placed newest first by its lossless key (moment in milliseconds, kind, id).
   The history gets a Create for each entry of its own table.
