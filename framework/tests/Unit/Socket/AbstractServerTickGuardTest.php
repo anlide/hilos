@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Socket;
 
 use Hilos\Core\EventLoop\EventLoop;
 use Closure;
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\Daemon\Master\MasterFailureUnit;
@@ -130,6 +131,28 @@ final class AbstractServerTickGuardTest extends TestCase
             $this->fail('The tick must not contain a refusal that belongs to the node.');
         } catch (RandomException $exception) {
             $this->assertSame('source of randomness unavailable', $exception->getMessage());
+        }
+
+        $this->assertFalse($client->closed);
+        $this->assertSame('', $this->logged());
+    }
+
+    /**
+     * Since HIL-2551 the refusal reaches the tick wrapped: a write to a peer link that cannot
+     * obtain entropy throws the cluster's own exception with the refusal as its cause. The
+     * guard lets the original refusal through, exactly as when it comes bare.
+     */
+    public function testTheRefusalOfTheSecureRandomSourceWrappedByAPeerWritePassesTheGuardUnwrapped(): void
+    {
+        $server = new AbstractServerTickGuardTestServer();
+        $refusal = new RandomException('source of randomness unavailable');
+        $client = $server->seedClient(new ClusterException('Could not obtain entropy while writing to the peer link', previous: $refusal));
+
+        try {
+            $server->onTick();
+            $this->fail('The tick must not contain a refusal that belongs to the node, even a wrapped one.');
+        } catch (RandomException $exception) {
+            $this->assertSame($refusal, $exception);
         }
 
         $this->assertFalse($client->closed);
