@@ -2894,7 +2894,7 @@ class SignalRouter
      *
      * @param string $acceptKey Client accept key
      * @param ?string $companionPage Page of a just-queued handler refusal, if it may share an active answer's exit
-     * @return bool Whether this connection has not been told yet, and is owed the error frame
+     * @return bool Whether this connection is owed the error frame for this failure
      */
     public function markPageDeliveryFailure(string $acceptKey, ?string $companionPage = null): bool
     {
