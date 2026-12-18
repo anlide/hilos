@@ -51,10 +51,10 @@ const SLACK_PX = 1
 const SWEEP_LIMIT = 12
 
 /**
- * How long one close click may wait. Short on purpose: the cross is on screen
- * when the sweep reaches it, so a click that does not land at once means the
- * card expired under us rather than that it is slow, and the next pass reads the
- * emptier stack correctly.
+ * How long one close click or the subsequent detach wait on the clicked button
+ * may take. Short on purpose: the cross is on screen when the sweep snapshots
+ * it, and a handle that detaches before or during the click fails immediately
+ * so the next pass reads the updated stack without burning this budget.
  */
 const CLOSE_CLICK_TIMEOUT_MS = 2_000
 
@@ -73,16 +73,35 @@ export async function dismissToasts(page: Page): Promise<void> {
   const closes = page.getByTestId(TOAST_CLOSE)
 
   for (let sweep = 0; sweep < SWEEP_LIMIT; sweep += 1) {
-    if ((await closes.count()) === 0) {
+    const handles = await closes.elementHandles()
+    if (handles.length === 0) {
       return
     }
-    // The newest card is the lowest one. A card may expire between the count and
-    // the click, and that refusal is the stack shrinking under us — which the
-    // next pass reads correctly and the wait below judges.
-    await closes
-      .last()
-      .click({ timeout: CLOSE_CLICK_TIMEOUT_MS })
-      .catch(() => undefined)
+    try {
+      // The newest card is the lowest one. Click its snapshotted handle so a
+      // card that expires before or during the click fails at once instead of
+      // retrying via a locator, then wait for that exact node to detach so an
+      // asynchronous teardown or a queued card replacing it is not clicked
+      // twice.
+      const target = handles[handles.length - 1]
+      const clicked = await target
+        .click({ timeout: CLOSE_CLICK_TIMEOUT_MS })
+        .then(
+          () => true,
+          () => false,
+        )
+      if (clicked) {
+        await page
+          .waitForFunction((node) => !node.isConnected, target, {
+            timeout: CLOSE_CLICK_TIMEOUT_MS,
+          })
+          .catch(() => undefined)
+      }
+    } finally {
+      await Promise.all(
+        handles.map((handle) => handle.dispose().catch(() => undefined)),
+      )
+    }
   }
 
   // Out of passes with cards still standing: let the wait say so in the language
