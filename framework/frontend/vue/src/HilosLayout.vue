@@ -1055,7 +1055,7 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
             <button
               v-if="copyrightMark !== null"
               type="button"
-              class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+              class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate btn-sm align-baseline"
               aria-haspopup="dialog"
               data-id="footer-copyright"
               :aria-label="copyrightMark"
@@ -1081,7 +1081,7 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
             </HilosLink>
             <button
               type="button"
-              class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+              class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none btn-sm align-baseline"
               aria-haspopup="dialog"
               :disabled="siteMapBlocked"
               :aria-describedby="

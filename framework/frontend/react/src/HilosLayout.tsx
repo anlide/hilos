@@ -1057,7 +1057,7 @@ export function HilosLayout({
                     {copyrightMark !== null && (
                       <button
                         type="button"
-                        className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+                        className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate btn-sm align-baseline"
                         aria-haspopup="dialog"
                         data-id="footer-copyright"
                         aria-label={copyrightMark}
@@ -1097,7 +1097,7 @@ export function HilosLayout({
                     ))}
                     <button
                       type="button"
-                      className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+                      className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none btn-sm align-baseline"
                       aria-haspopup="dialog"
                       disabled={siteMapBlocked}
                       aria-describedby={

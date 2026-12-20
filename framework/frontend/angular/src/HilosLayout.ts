@@ -587,7 +587,7 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
                     <button
                       #pageAboutTrigger
                       type="button"
-                      class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+                      class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate btn-sm align-baseline"
                       aria-haspopup="dialog"
                       data-id="footer-copyright"
                       [attr.aria-label]="mark"
@@ -614,7 +614,7 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
                   <button
                     #siteMapTrigger
                     type="button"
-                    class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+                    class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none btn-sm align-baseline"
                     aria-haspopup="dialog"
                     [disabled]="siteMapBlocked()"
                     [attr.aria-describedby]="
