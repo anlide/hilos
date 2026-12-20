@@ -69,15 +69,14 @@ const darkHref = router.path(PAGE_FACTORY_DARK) ?? ''
         exist.
       </p>
       <p>
-        <strong>Division of labour.</strong> The work is split into narrow
-        roles, and a role is not a person. Each role has its own charter with a
-        defined input and output: design, epic and sprint planning, the
-        interview, cutting epics into tasks, the executor, the coordinator,
-        scouts, the reviewer, judges of test results, estimation, code reading,
-        proposals, and the master plan, which is the maintainer's. Knowledge is
-        split the same way, by layer: data, signals, pages, code style, each in
-        its own skill. The charters and the skills are the same for every
-        vendor.
+        <strong>Division of labor.</strong> The work is split into narrow roles,
+        and a role is not a person. Each role has its own charter with a defined
+        input and output: design, epic and sprint planning, the interview,
+        cutting epics into tasks, the executor, the coordinator, scouts, the
+        reviewer, judges of test results, estimation, code reading, proposals,
+        and the master plan, which is the maintainer's. Knowledge is split the
+        same way, by layer: data, signals, pages, code style, each in its own
+        skill. The charters and the skills are the same for every vendor.
       </p>
       <p>
         <strong>A conveyor.</strong> One funnel from idea to merged code:
