@@ -980,7 +980,7 @@ export function HilosLayout({
             )}
             {banner}
           </div>
-          <div className="hilos-shell-scroll">
+          <div className="hilos-shell-scroll position-relative">
             <div className="hilos-shell-page d-flex flex-column">
               <main
                 id="hilos-main-content"

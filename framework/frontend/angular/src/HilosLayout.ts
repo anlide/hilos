@@ -507,7 +507,7 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
           }
           <ng-content select="[banner]" />
         </div>
-        <div class="hilos-shell-scroll">
+        <div class="hilos-shell-scroll position-relative">
           <div class="hilos-shell-page d-flex flex-column">
             <main
               #mainContent

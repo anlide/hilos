@@ -980,7 +980,7 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
       </div>
       <slot name="banner" />
     </div>
-    <div class="hilos-shell-scroll">
+    <div class="hilos-shell-scroll position-relative">
       <div class="hilos-shell-page d-flex flex-column">
         <main
           id="hilos-main-content"
