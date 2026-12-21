@@ -1,18 +1,15 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useCallback, useRef } from 'react'
 import {
   HilosActionError,
+  HilosEditNotice,
   HilosModal,
   LoadingButton,
   useLookOnly,
+  useSignal,
   useTrackedAction,
 } from '@hilos/react/base'
 
-import {
-  cartIdentity,
-  type CartSnapshot,
-  type CartVoucher,
-} from '../../types/Cart.js'
-import { sendCartRemoveVoucher } from './cartActions.js'
+import { type CartVoucherRemove } from './cartVoucherRemove.js'
 
 const REMOVE_VOUCHER_GONE_ID = 'cart-voucher-remove-gone'
 
@@ -36,125 +33,91 @@ function parkClosingControl(cancel: HTMLButtonElement | null): void {
 
 /** Props for {@link CartVoucherRemoveModal}. */
 export interface CartVoucherRemoveModalProps {
-  readonly cart: CartSnapshot | null
-  readonly owner: string
-  readonly initialVoucher: CartVoucher
-  readonly readCart: () => CartSnapshot | null
-  readonly onClose: () => void
+  readonly remove: CartVoucherRemove
 }
 
 /**
  * Confirm removing the applied voucher from the current cart.
  *
- * @param props Live cart snapshot, owner identity, initial voucher, fresh reader, and close callback.
+ * @param props Modal controller for the current voucher removal opening.
  */
 export function CartVoucherRemoveModal({
-  cart,
-  owner,
-  initialVoucher,
-  readCart,
-  onClose,
+  remove,
 }: CartVoucherRemoveModalProps) {
-  // Refusals render inside the confirmation dialog through HilosActionError.
-  const action = useTrackedAction({ toast: false })
+  const target = useSignal(remove.target)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
   const { locked } = useLookOnly()
-  const sending = useRef(false)
-  const cancelRef = useRef<HTMLButtonElement>(null)
-  const confirmRef = useRef<HTMLButtonElement>(null)
+  // Refusals render inside the confirmation dialog through HilosActionError;
+  // a late refusal after this opening closes still surfaces as a toast.
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () => target !== null && remove.target.get() === target,
+  })
+  const cancelButton = useRef<HTMLButtonElement | null>(null)
+  const confirmButton = useRef<HTMLButtonElement>(null)
+  const confirmHadFocus = useRef(false)
+  const confirmAvailable = submitAvailable && !locked
 
-  const matchedOwner = cart !== null && cartIdentity(cart) === owner
-  const emptyCart = matchedOwner && cart.lines.length === 0
-  const live =
-    matchedOwner && !emptyCart && cart.voucher?.id === initialVoucher.id
-      ? cart.voucher
-      : undefined
-  const gone = matchedOwner && live === undefined && !action.busy
-  const goneText = emptyCart
-    ? 'Your cart is now empty.'
-    : 'This voucher is no longer applied to your cart.'
-  const ready =
-    matchedOwner &&
-    live !== undefined &&
-    cart.pageSubscriptionProof !== undefined
-  const code = live?.code ?? initialVoucher.code
-
-  // ARIA-disable the submit button while unavailable so focus moves cleanly to
-  // Cancel instead of leaving the active dialog.
-  useLayoutEffect(() => {
-    const cancel = cancelRef.current
-    if (
-      !ready &&
-      !action.busy &&
-      cancel &&
-      cancel.ownerDocument.activeElement === confirmRef.current
-    ) {
-      cancel.focus({ preventScroll: true })
-    }
-  }, [ready, action.busy])
-
-  async function submit(): Promise<void> {
-    if (locked || sending.current || action.busy) return
-
-    const fresh = readCart()
-    if (
-      fresh === null ||
-      cartIdentity(fresh) !== owner ||
-      fresh.lines.length === 0 ||
-      fresh.voucher?.id !== initialVoucher.id ||
-      fresh.pageSubscriptionProof === undefined
-    ) {
-      return
-    }
-
-    // Dispatch sends synchronously, before the tracked runner accepts a handle.
-    sending.current = true
-    parkClosingControl(cancelRef.current)
-    try {
-      const removed = await action.run(
-        sendCartRemoveVoucher(
-          initialVoucher.id,
-          fresh.userId === null ? 'guest' : 'account',
-          fresh.pageSubscriptionProof,
-        ),
-      )
-      if (removed) {
-        onClose()
+  // A live change can disable a focused confirmation. Return focus to an
+  // available control in the same dialog after the new eligibility commits.
+  const cancelRef = useCallback(
+    (cancel: HTMLButtonElement | null) => {
+      cancelButton.current = cancel
+      if (!cancel) return
+      if (!confirmAvailable && confirmHadFocus.current) {
+        const destination = cancel.matches(':disabled')
+          ? cancel.closest<HTMLElement>('[role="dialog"]')
+          : cancel
+        destination?.focus({ preventScroll: true })
       }
-    } finally {
-      sending.current = false
-    }
-  }
+      confirmHadFocus.current = false
+      return () => {
+        confirmHadFocus.current =
+          confirmAvailable &&
+          cancel.ownerDocument.activeElement === confirmButton.current
+      }
+    },
+    [confirmAvailable],
+  )
+
+  if (target === null) return null
 
   return (
     <HilosModal
       open
       title="Remove voucher?"
-      busy={action.busy}
+      busy={saving}
       initialFocus="dialog"
-      onClose={() => {
-        if (!sending.current && !action.busy) onClose()
-      }}
+      onClose={remove.close}
       actions={({ requestClose }) => (
         <>
           <button
             ref={cancelRef}
             type="button"
             className="btn btn-secondary"
-            disabled={action.busy}
+            disabled={saving}
             data-id="cart-voucher-remove-cancel"
             onClick={requestClose}
           >
             Cancel
           </button>
           <LoadingButton
-            ref={confirmRef}
-            className={`btn-danger${!ready && !action.busy ? ' opacity-50' : ''}`}
-            loading={action.busy}
-            aria-disabled={!ready || undefined}
-            tabIndex={ready ? undefined : -1}
-            aria-describedby={gone ? REMOVE_VOUCHER_GONE_ID : undefined}
+            ref={confirmButton}
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            aria-describedby={
+              notice !== null ? REMOVE_VOUCHER_GONE_ID : undefined
+            }
             data-id="cart-voucher-remove-confirm"
-            onClick={() => void submit()}
+            onClick={() => {
+              if (!locked && remove.canSubmit.get()) {
+                parkClosingControl(cancelButton.current)
+                void remove.submit(action.run)
+              }
+            }}
           >
             Remove
           </LoadingButton>
@@ -170,18 +133,16 @@ export function CartVoucherRemoveModal({
         </div>
         <p className="mb-0">
           Remove voucher{' '}
-          <strong className="font-monospace text-break">{code}</strong> from
-          your cart?
+          <strong className="font-monospace text-break">{target.code}</strong>{' '}
+          from your cart?
         </p>
-        {gone ? (
-          <p
-            id={REMOVE_VOUCHER_GONE_ID}
-            data-id="cart-voucher-remove-gone"
-            className="mb-0 mt-2 text-body-secondary"
-          >
-            {goneText}
-          </p>
-        ) : null}
+        <div id={REMOVE_VOUCHER_GONE_ID}>
+          <HilosEditNotice
+            kind={notice?.kind ?? null}
+            text={notice?.text ?? ''}
+            dataId={REMOVE_VOUCHER_GONE_ID}
+          />
+        </div>
       </div>
     </HilosModal>
   )

@@ -6,16 +6,14 @@
 // the admin page so the view mode reaches their submit.
 // Bootstrap classes only (styling-rules.md).
 import { useEffect, useMemo, useState } from 'react'
-import {
-  HILOS_TABLE_ACTIONS_KEY,
-  hilosTableRowEditSource,
-} from '@hilos/core/base'
+import { HILOS_TABLE_ACTIONS_KEY } from '@hilos/core/base'
 import {
   HilosAdminPage,
   HilosViewportTable,
   useSignal,
 } from '@hilos/react/base'
 
+import { scopes } from '../../bootstrap/session.js'
 import { PAGE_ADMIN_CATEGORIES } from '../../pages/keys.js'
 import {
   CATEGORY_NAME_FIELD,
@@ -24,6 +22,7 @@ import {
   createCategoriesTable,
 } from './adminCategoriesPage.js'
 import { CategoryAddModal } from './CategoryAddModal.js'
+import { createCategoryDelete } from './categoryDelete.js'
 import { CategoryDeleteModal } from './CategoryDeleteModal.js'
 import { createCategoryEdit } from './categoryEdit.js'
 import { CategoryEditModal } from './CategoryEditModal.js'
@@ -55,27 +54,29 @@ export default function AdminCategories() {
   const editing = useSignal(edit.opened)
   const [editKey, setEditKey] = useState(0)
 
-  const deleteSource = useMemo(
+  const remove = useMemo(
     () =>
-      hilosTableRowEditSource(categories.controller, (row) => String(row.id)),
+      createCategoryDelete(categories.controller, {
+        get: () => scopes.page(),
+      }),
     [categories],
   )
+  const removing = useSignal(remove.openState)
   const [deleteKey, setDeleteKey] = useState(0)
-  const [deleteInitialRow, setDeleteInitialRow] = useState<CategoryRow | null>(
-    null,
-  )
 
-  // The edit listens to the live row over the same lifetime as the table.
+  // The edit and delete windows listen to the live row over the same lifetime
+  // as the table.
   useEffect(() => {
     categories.start()
     edit.start()
+    remove.start()
 
     return () => {
-      deleteSource.close()
+      remove.dispose()
       edit.dispose()
       categories.dispose()
     }
-  }, [categories, edit, deleteSource])
+  }, [categories, edit, remove])
 
   function openEdit(id: number): void {
     if (edit.open(String(id))) {
@@ -84,16 +85,9 @@ export default function AdminCategories() {
   }
 
   function openDelete(row: CategoryRow): void {
-    const initial = deleteSource.open(String(row.id))
-    if (initial !== null) {
-      setDeleteInitialRow(initial)
+    if (remove.open(String(row.id))) {
       setDeleteKey((key) => key + 1)
     }
-  }
-
-  function closeDelete(): void {
-    deleteSource.close()
-    setDeleteInitialRow(null)
   }
 
   return (
@@ -139,13 +133,8 @@ export default function AdminCategories() {
         />
       ) : null}
       {editing ? <CategoryEditModal key={editKey} edit={edit} /> : null}
-      {deleteInitialRow ? (
-        <CategoryDeleteModal
-          key={deleteKey}
-          source={deleteSource}
-          initialRow={deleteInitialRow}
-          onClose={closeDelete}
-        />
+      {removing ? (
+        <CategoryDeleteModal key={deleteKey} remove={remove} />
       ) : null}
     </HilosAdminPage>
   )

@@ -19,7 +19,11 @@ import { scopes } from '../../../src/bootstrap/session.js'
 import { PAGE_ADMIN_CATEGORIES } from '../../../src/pages/keys.js'
 import { router as routes } from '../../../src/pages/routes.js'
 import AdminCategories from '../../../src/views/AdminCategories/AdminCategories.js'
-import { CATEGORY_PRODUCTS_REASON } from '../../../src/views/AdminCategories/categoryDelete.js'
+import { createCategoriesTable } from '../../../src/views/AdminCategories/adminCategoriesPage.js'
+import {
+  CATEGORY_PRODUCTS_REASON,
+  createCategoryDelete,
+} from '../../../src/views/AdminCategories/categoryDelete.js'
 import { type CategoryRow } from '../../../src/views/AdminCategories/types/tables/CategoryRow.js'
 
 const wire = vi.hoisted(() => {
@@ -176,6 +180,46 @@ async function mountPage(
   })
 }
 
+async function emitCategoryUpdated(row: CategoryRow) {
+  await act(async () => {
+    wire.emit('tableViewportDelta', {
+      data: {
+        page: PAGE_ADMIN_CATEGORIES,
+        tableKey: 'categories',
+        kind: 'row_updated',
+        rowKey: String(row.id),
+        row: {
+          rowKey: row.id,
+          slots: { category: row },
+        },
+      },
+    })
+  })
+}
+
+async function emitCategoryRemoved(id: number) {
+  await act(async () => {
+    wire.emit('tableViewportDelta', {
+      data: {
+        page: PAGE_ADMIN_CATEGORIES,
+        tableKey: 'categories',
+        kind: 'row_removed',
+        rowKey: String(id),
+        reason: 'deleted',
+      },
+    })
+  })
+}
+
+async function openEmptyCategoryDelete() {
+  const emptyBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-open"][aria-label="Delete · Dried flowers"]',
+  )
+  await act(async () => {
+    emptyBtn?.click()
+  })
+}
+
 it('disables delete for category with products with reason description, and enables it for empty category', async () => {
   await mountPage()
 
@@ -199,25 +243,29 @@ it('disables delete for category with products with reason description, and enab
   expect(emptyBtn?.getAttribute('aria-describedby')).toBeNull()
 })
 
-it('opens delete confirmation with the category name and sends category_delete on confirm', async () => {
+it('opens delete confirmation with the category name, reserves notice space, and sends category_delete on confirm', async () => {
   await mountPage()
-
-  const emptyBtn = document.querySelector<HTMLButtonElement>(
-    '[data-id="admin-categories-delete-open"][aria-label="Delete · Dried flowers"]',
-  )
-  await act(async () => {
-    emptyBtn?.click()
-  })
+  await openEmptyCategoryDelete()
 
   const modal = document.querySelector('[role="dialog"]')
   expect(modal).not.toBeNull()
   expect(modal?.textContent).toContain('Delete category?')
   expect(modal?.textContent).toContain('Permanently delete Dried flowers?')
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone-slot"]'),
+  ).not.toBeNull()
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone-idle"]'),
+  ).not.toBeNull()
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]'),
+  ).toBeNull()
 
   const confirmBtn = document.querySelector<HTMLButtonElement>(
     '[data-id="admin-categories-delete-confirm"]',
   )
   expect(confirmBtn).not.toBeNull()
+  expect(confirmBtn?.disabled).toBe(false)
   await act(async () => {
     confirmBtn?.click()
   })
@@ -235,15 +283,9 @@ it('opens delete confirmation with the category name and sends category_delete o
   expect(document.querySelector('[role="dialog"]')).toBeNull()
 })
 
-it('disables confirmation and moves focus to Cancel when products arrive while the modal is open', async () => {
+it('disables confirmation when products arrive and re-enables it when products drop back to zero', async () => {
   await mountPage()
-
-  const emptyBtn = document.querySelector<HTMLButtonElement>(
-    '[data-id="admin-categories-delete-open"][aria-label="Delete · Dried flowers"]',
-  )
-  await act(async () => {
-    emptyBtn?.click()
-  })
+  await openEmptyCategoryDelete()
 
   const confirmBtn = document.querySelector<HTMLButtonElement>(
     '[data-id="admin-categories-delete-confirm"]',
@@ -259,32 +301,18 @@ it('disables confirmation and moves focus to Cancel when products arrive while t
   })
   expect(document.activeElement).toBe(confirmBtn)
 
-  await act(async () => {
-    wire.emit('tableViewportDelta', {
-      data: {
-        page: PAGE_ADMIN_CATEGORIES,
-        tableKey: 'categories',
-        kind: 'row_updated',
-        rowKey: String(emptyCategory.id),
-        row: {
-          rowKey: emptyCategory.id,
-          slots: {
-            category: {
-              ...emptyCategory,
-              productCount: 5,
-            },
-          },
-        },
-      },
-    })
-  })
+  await emitCategoryUpdated({ ...emptyCategory, productCount: 5 })
 
+  expect(confirmBtn?.disabled).toBe(true)
   expect(confirmBtn?.getAttribute('aria-disabled')).toBe('true')
   const descId = confirmBtn?.getAttribute('aria-describedby')
   expect(descId).toBe('admin-categories-delete-products-reason')
   const descEl = document.getElementById(descId!)
   expect(descEl?.textContent).toBe(CATEGORY_PRODUCTS_REASON)
-  expect(descEl?.classList.contains('invisible')).toBe(false)
+  expect(descEl?.getAttribute('aria-hidden')).toBe('false')
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]'),
+  ).toBeNull()
   expect(document.activeElement).toBe(cancelBtn)
 
   wire.connection.sendAction.mockClear()
@@ -292,59 +320,266 @@ it('disables confirmation and moves focus to Cancel when products arrive while t
     confirmBtn?.click()
   })
   expect(wire.connection.sendAction).not.toHaveBeenCalled()
+
+  await emitCategoryUpdated({ ...emptyCategory, productCount: 0 })
+
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-disabled')).toBeNull()
+  expect(confirmBtn?.getAttribute('aria-describedby')).toBeNull()
+  expect(descEl?.getAttribute('aria-hidden')).toBe('true')
 })
 
-it('disables confirmation and displays gone message when row is removed elsewhere while modal is open', async () => {
+it('disables confirmation, moves focus to Cancel, and keeps deleted notice sticky when row is removed elsewhere', async () => {
   await mountPage()
-
-  const emptyBtn = document.querySelector<HTMLButtonElement>(
-    '[data-id="admin-categories-delete-open"][aria-label="Delete · Dried flowers"]',
-  )
-  await act(async () => {
-    emptyBtn?.click()
-  })
+  await openEmptyCategoryDelete()
 
   const confirmBtn = document.querySelector<HTMLButtonElement>(
     '[data-id="admin-categories-delete-confirm"]',
   )
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-cancel"]',
+  )
   expect(confirmBtn).not.toBeNull()
+  expect(cancelBtn).not.toBeNull()
 
   await act(async () => {
     confirmBtn?.focus()
   })
   expect(document.activeElement).toBe(confirmBtn)
 
-  await act(async () => {
-    wire.emit('tableViewportDelta', {
-      data: {
-        page: PAGE_ADMIN_CATEGORIES,
-        tableKey: 'categories',
-        kind: 'row_removed',
-        rowKey: String(emptyCategory.id),
-        reason: 'deleted',
-      },
-    })
-  })
+  await emitCategoryRemoved(emptyCategory.id)
 
   const goneEl = document.querySelector(
     '[data-id="admin-categories-delete-gone"]',
   )
   expect(goneEl).not.toBeNull()
-  expect(goneEl?.textContent).toBe(
-    'This category was already deleted elsewhere.',
-  )
+  expect(goneEl?.textContent).toBe('This category no longer exists.')
+  expect(confirmBtn?.disabled).toBe(true)
   expect(confirmBtn?.getAttribute('aria-disabled')).toBe('true')
+  expect(confirmBtn?.textContent).toBe('Delete category')
   expect(confirmBtn?.getAttribute('aria-describedby')).toBe(
     'admin-categories-delete-gone',
   )
-  const modal = document.querySelector('[role="dialog"]')
-  expect(modal?.contains(document.activeElement)).toBe(true)
+  expect(cancelBtn?.disabled).toBe(false)
+  expect(document.activeElement).toBe(cancelBtn)
 
   wire.connection.sendAction.mockClear()
   await act(async () => {
     confirmBtn?.click()
   })
   expect(wire.connection.sendAction).not.toHaveBeenCalled()
+
+  // Even if the row returns under the same key, this opening stays disabled.
+  await emitCategoryUpdated(emptyCategory)
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]')
+      ?.textContent,
+  ).toBe('This category no longer exists.')
+})
+
+it('keeps opening snapshot on rename, latches conflict notice, and lets deleted outrank conflict', async () => {
+  await mountPage()
+  await openEmptyCategoryDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-confirm"]',
+  )
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-cancel"]',
+  )
+  await act(async () => {
+    confirmBtn?.focus()
+  })
+  expect(document.activeElement).toBe(confirmBtn)
+
+  // Renaming while products are also present hides products reason and shows conflict.
+  await emitCategoryUpdated({
+    ...emptyCategory,
+    name: 'Dried stems',
+    productCount: 3,
+  })
+
+  const modal = document.querySelector('[role="dialog"]')
+  expect(modal?.textContent).toContain('Permanently delete Dried flowers?')
+  expect(modal?.textContent).not.toContain('Dried stems')
+  const noticeEl = document.querySelector(
+    '[data-id="admin-categories-delete-gone"]',
+  )
+  expect(noticeEl?.textContent).toBe(
+    'This category changed. Close this window and confirm again.',
+  )
+  expect(
+    document
+      .getElementById('admin-categories-delete-products-reason')
+      ?.getAttribute('aria-hidden'),
+  ).toBe('true')
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(confirmBtn?.getAttribute('aria-disabled')).toBe('true')
+  expect(confirmBtn?.textContent).toBe('Delete category')
+  expect(confirmBtn?.getAttribute('aria-describedby')).toBe(
+    'admin-categories-delete-gone',
+  )
+  expect(document.activeElement).toBe(cancelBtn)
+
+  wire.connection.sendAction.mockClear()
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  expect(wire.connection.sendAction).not.toHaveBeenCalled()
+
+  // Restoring the original name does not revive the button in this opening.
+  await emitCategoryUpdated(emptyCategory)
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]')
+      ?.textContent,
+  ).toBe('This category changed. Close this window and confirm again.')
+
+  // Deletion outranks conflict.
+  await emitCategoryRemoved(emptyCategory.id)
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]')
+      ?.textContent,
+  ).toBe('This category no longer exists.')
+})
+
+it('does not disable confirmation when only description changes', async () => {
+  await mountPage()
+  await openEmptyCategoryDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-confirm"]',
+  )
+  await emitCategoryUpdated({
+    ...emptyCategory,
+    description: 'Updated description text',
+  })
+
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-disabled')).toBeNull()
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]'),
+  ).toBeNull()
+})
+
+it('holds snapshot through own deletion echo in flight and closes only on success', async () => {
+  await mountPage()
+  await openEmptyCategoryDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-confirm"]',
+  )
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-cancel"]',
+  )
+  await act(async () => {
+    confirmBtn?.focus()
+    confirmBtn?.click()
+  })
+
+  expect(wire.connection.sendAction).toHaveBeenCalledTimes(1)
+  const [action, , requestId] = wire.connection.sendAction.mock.calls[0]!
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-busy')).toBe('true')
+  expect(cancelBtn?.disabled).toBe(true)
+  expect(document.activeElement).toBe(confirmBtn)
+
+  // Own deletion echo arrives before actionSuccess.
+  await emitCategoryRemoved(emptyCategory.id)
+
+  const modal = document.querySelector('[role="dialog"]')
+  expect(modal).not.toBeNull()
+  expect(modal?.textContent).toContain('Permanently delete Dried flowers?')
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]'),
+  ).toBeNull()
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-busy')).toBe('true')
+  expect(document.activeElement).toBe(confirmBtn)
+
+  await act(async () => {
+    wire.emit('actionSuccess', { action, requestId })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+})
+
+it('shows server refusal, allows retry after failure, and resets notice on reopen', async () => {
+  await mountPage()
+  await openEmptyCategoryDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-confirm"]',
+  )
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  const [action, , requestId] = wire.connection.sendAction.mock.calls[0]!
+
+  await act(async () => {
+    wire.emit('actionError', {
+      action,
+      requestId,
+      reason: 'Category is referenced by an active promotion.',
+    })
+  })
+
+  const modal = document.querySelector('[role="dialog"]')
+  expect(modal).not.toBeNull()
+  expect(modal?.textContent).toContain(
+    'Category is referenced by an active promotion.',
+  )
+  expect(confirmBtn?.disabled).toBe(false)
+
+  // Retry succeeds.
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  expect(wire.connection.sendAction).toHaveBeenCalledTimes(2)
+  const [retryAction, , retryRequestId] =
+    wire.connection.sendAction.mock.calls[1]!
+  await act(async () => {
+    wire.emit('actionSuccess', {
+      action: retryAction,
+      requestId: retryRequestId,
+    })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+  // Reopen after a conflict notice clears the previous notice.
+  await openEmptyCategoryDelete()
+  await emitCategoryUpdated({ ...emptyCategory, name: 'Dried stems' })
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]')
+      ?.textContent,
+  ).toBe('This category changed. Close this window and confirm again.')
+
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-cancel"]',
+  )
+  await act(async () => {
+    cancelBtn?.click()
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+  const reopenedBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-open"][aria-label="Delete · Dried stems"]',
+  )
+  await act(async () => {
+    reopenedBtn?.click()
+  })
+  const reopenedModal = document.querySelector('[role="dialog"]')
+  expect(reopenedModal?.textContent).toContain(
+    'Permanently delete Dried stems?',
+  )
+  expect(
+    document.querySelector('[data-id="admin-categories-delete-gone"]'),
+  ).toBeNull()
+  const reopenedConfirm = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-confirm"]',
+  )
+  expect(reopenedConfirm?.disabled).toBe(false)
 })
 
 it('has no delete button or delete confirmation modal inside Edit category', async () => {
@@ -369,4 +604,83 @@ it('has no delete button or delete confirmation modal inside Edit category', asy
     '[role="dialog"][aria-label="Delete category?"]',
   )
   expect(deleteDialog).toBeNull()
+})
+
+it('refuses to open delete confirmation on a category with remaining products', async () => {
+  await mountPage()
+  const table = createCategoriesTable(() => {})
+  const remove = createCategoryDelete(table.controller, {
+    get: () => scopes.page(),
+  })
+  table.start()
+  remove.start()
+  release.push(
+    () => remove.dispose(),
+    () => table.dispose(),
+  )
+
+  await act(async () => {
+    wire.emit('projectSignal', {
+      type: SIGNAL_TYPE_PAGE_RESPONSE,
+      data: {
+        page: PAGE_ADMIN_CATEGORIES,
+        payload: {
+          windows: {
+            categories: {
+              rows: [stockedCategory, emptyCategory].map((row) => ({
+                rowKey: row.id,
+                slots: { category: row },
+              })),
+              totalCount: 2,
+              totalExact: true,
+              firstAnchor: {
+                position: stockedCategory.position,
+                id: stockedCategory.id,
+              },
+              lastAnchor: {
+                position: emptyCategory.position,
+                id: emptyCategory.id,
+              },
+              limit: 25,
+              sort: [{ field: 'position', direction: 'asc' }],
+              filter: {},
+            },
+          },
+        },
+      },
+    })
+  })
+
+  expect(remove.open(String(stockedCategory.id))).toBe(false)
+  expect(remove.openState.get()).toBe(false)
+  expect(remove.target.get()).toBeNull()
+})
+
+it('closes delete modal on page change even while deletion is in flight', async () => {
+  await mountPage()
+  await openEmptyCategoryDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-categories-delete-confirm"]',
+  )
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  const [action, , requestId] = wire.connection.sendAction.mock.calls[0]!
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+
+  await act(async () => {
+    scopes.openPage('other')
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+  // A late refusal from the closed opening does not reopen the window.
+  await act(async () => {
+    wire.emit('actionError', {
+      action,
+      requestId,
+      reason: 'Too late.',
+    })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
 })

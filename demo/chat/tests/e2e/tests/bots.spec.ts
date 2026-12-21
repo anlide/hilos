@@ -1051,12 +1051,13 @@ test('the last foreign deletion retains a data-free slot until an explicit windo
   await tabB.close()
 })
 
-// HIL-1051: the edit and the delete dialogs merge against the live row through
-// the shared row-edit helper. Two tabs of one context over a bot A creates first
-// in the window; every value B writes keeps the row there, so A's dialogs keep
-// their live row throughout. The edit dialog has six fields, so what it says
-// names the field.
-test('an open edit follows the other tab field by field, and a delete dialog reads Deleted', async ({
+// HIL-1051 / HIL-2656: the edit dialog merges against the live row through
+// createHilosRowEdit, while the delete dialog holds its opening snapshot
+// through createHilosRowDelete and locks on rename or deletion. Two tabs of one
+// context over a bot A creates first in the window; every value B writes keeps
+// the row there, so A's dialogs keep their live row throughout. The edit dialog
+// has six fields, so what it says names the field.
+test('an open edit follows the other tab field by field, and a delete dialog locks on rename or foreign deletion', async ({
   page,
 }) => {
   const stamp = Date.now()
@@ -1292,21 +1293,32 @@ test('an open edit follows the other tab field by field, and a delete dialog rea
     await expect(page.getByTestId('admin-bots-save')).toHaveCount(0)
   })
 
-  await test.step('the delete dialog follows a rename and a foreign deletion', async () => {
-    // The delete dialog reads the live row: B renames the bot and A's dialog
-    // shows the new name; B deletes it and A's button reads Deleted, locked, with
-    // the reason on the message line. Cancel is all that is left to press.
+  await test.step('the delete dialog locks on a rename and on a foreign deletion', async () => {
+    // The delete dialog keeps its opening snapshot: B renames the bot and A's
+    // dialog still names the original bot while locking Delete with the change
+    // notice; B deletes it and A's button stays Delete, disabled, with the
+    // deleted notice replacing the change notice. Cancel is all that is left.
     await shownByTestId(page, `admin-bots-delete-${key}`).click()
     await expect(page.getByTestId('admin-bots-delete-confirm')).toBeEnabled()
     await renameBot(tabB, key, renamed)
-    await expect(page.getByTestId('modal')).toContainText(renamed)
-    await deleteBot(tabB, key)
-    await expect(page.getByTestId('admin-bots-delete-confirm')).toHaveText(
-      'Deleted',
-    )
-    await expect(page.getByTestId('admin-bots-delete-confirm')).toBeDisabled()
     await expect(page.getByTestId('admin-bots-delete-notice')).toContainText(
-      'Deleted elsewhere.',
+      'This bot changed. Close this window and confirm again.',
+    )
+    await expect(page.getByTestId('modal')).toContainText(name)
+    await expect(page.getByTestId('modal')).not.toContainText(renamed)
+    await expect(page.getByTestId('admin-bots-delete-confirm')).toBeDisabled()
+    await expect(page.getByTestId('admin-bots-delete-confirm')).toHaveText(
+      'Delete',
+    )
+    await deleteBot(tabB, key)
+    await expect(page.getByTestId('admin-bots-delete-notice')).toContainText(
+      'This bot no longer exists.',
+    )
+    await expect(page.getByTestId('modal')).toContainText(name)
+    await expect(page.getByTestId('modal')).not.toContainText(renamed)
+    await expect(page.getByTestId('admin-bots-delete-confirm')).toBeDisabled()
+    await expect(page.getByTestId('admin-bots-delete-confirm')).toHaveText(
+      'Delete',
     )
     await page.getByTestId('modal-close').click()
     await expect(page.getByTestId('admin-bots-delete-confirm')).toHaveCount(0)

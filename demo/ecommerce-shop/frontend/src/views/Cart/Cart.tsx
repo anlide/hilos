@@ -11,6 +11,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from 'react'
 
 import { connection } from '../../bootstrap/connection.js'
@@ -33,7 +34,9 @@ import CartSkeleton from './CartSkeleton.js'
 import { CartVoucherApplyModal } from './CartVoucherApplyModal.js'
 import { CartVoucherRemoveModal } from './CartVoucherRemoveModal.js'
 import { type CartOwnerKind } from './cartActions.js'
+import { createCartLineRemove } from './cartLineRemove.js'
 import { createCartQuantityEdit } from './cartQuantityEdit.js'
+import { createCartVoucherRemove } from './cartVoucherRemove.js'
 
 const cartPage = createCartPageSignal(
   scopes,
@@ -431,28 +434,6 @@ interface CartVoucherOpening {
   readonly owner: string
 }
 
-interface CartLineRemoveOpening {
-  readonly id: number
-  readonly owner: string
-  readonly line: CartLine
-}
-
-interface CartVoucherRemoveOpening {
-  readonly id: number
-  readonly owner: string
-  readonly voucher: CartVoucher
-}
-
-/** Read the current owner's accepted cart snapshot. */
-function readAcceptedCart(): CartSnapshot | null {
-  const snapshot = cartPage.get()
-  if (snapshot === null || snapshot.userId !== currentUserId.get()) {
-    return null
-  }
-
-  return snapshot
-}
-
 /** The current owner's public storefront cart. */
 export default function Cart() {
   const cart = useSignal(cartPage)
@@ -467,30 +448,25 @@ export default function Cart() {
   )
   const voucher = useSignal(voucherOpening)
   const nextVoucherId = useRef(0)
-  const lineRemoveOpening = useMemo(
-    () => createSignal<CartLineRemoveOpening | null>(null),
+  const lineRemove = useMemo(
+    () => createCartLineRemove(cartPage, currentUserId, scopes),
     [],
   )
-  const lineRemove = useSignal(lineRemoveOpening)
-  const nextLineRemoveId = useRef(0)
-  const voucherRemoveOpening = useMemo(
-    () => createSignal<CartVoucherRemoveOpening | null>(null),
+  const lineRemoveOpen = useSignal(lineRemove.openState)
+  const [lineRemoveKey, setLineRemoveKey] = useState(0)
+  const voucherRemove = useMemo(
+    () => createCartVoucherRemove(cartPage, currentUserId, scopes),
     [],
   )
-  const voucherRemove = useSignal(voucherRemoveOpening)
-  const nextVoucherRemoveId = useRef(0)
+  const voucherRemoveOpen = useSignal(voucherRemove.openState)
+  const [voucherRemoveKey, setVoucherRemoveKey] = useState(0)
   const surface = useRef<HTMLElement>(null)
 
   useLayoutEffect(edit.start, [edit])
+  useLayoutEffect(lineRemove.start, [lineRemove])
+  useLayoutEffect(voucherRemove.start, [voucherRemove])
   useLayoutEffect(() => {
     const closeVoucher = () => voucherOpening.set(null)
-    const closeLineRemove = () => lineRemoveOpening.set(null)
-    const closeVoucherRemove = () => voucherRemoveOpening.set(null)
-    const closeAll = () => {
-      closeVoucher()
-      closeLineRemove()
-      closeVoucherRemove()
-    }
     const stopCart = subscribeSignal(cartPage, (snapshot) => {
       if (snapshot === null) return
       const currentOwner = cartIdentity(snapshot)
@@ -502,26 +478,16 @@ export default function Cart() {
       ) {
         closeVoucher()
       }
-
-      const lineOpening = lineRemoveOpening.get()
-      if (lineOpening !== null && currentOwner !== lineOpening.owner) {
-        closeLineRemove()
-      }
-
-      const voucherRemoval = voucherRemoveOpening.get()
-      if (voucherRemoval !== null && currentOwner !== voucherRemoval.owner) {
-        closeVoucherRemove()
-      }
     })
-    const stopOwner = subscribeSignal(currentUserId, closeAll)
-    const stopRotation = connection.on('sessionRotate', closeAll)
+    const stopOwner = subscribeSignal(currentUserId, closeVoucher)
+    const stopRotation = connection.on('sessionRotate', closeVoucher)
 
     return () => {
       stopCart()
       stopOwner()
       stopRotation()
     }
-  }, [voucherOpening, lineRemoveOpening, voucherRemoveOpening])
+  }, [voucherOpening])
   useLayoutEffect(() => {
     const root = surface.current
     if (!root) return
@@ -618,8 +584,8 @@ export default function Cart() {
     return (
       edit.opened.get() ||
       voucherOpening.get() !== null ||
-      lineRemoveOpening.get() !== null ||
-      voucherRemoveOpening.get() !== null
+      lineRemove.openState.get() ||
+      voucherRemove.openState.get()
     )
   }
 
@@ -640,35 +606,19 @@ export default function Cart() {
   }
 
   function openRemoveLine(lineId: number): void {
-    const snapshot = readAcceptedCart()
-    if (hasOpenModal() || snapshot === null) return
+    if (hasOpenModal()) return
 
-    const line = snapshot.lines.find((row) => row.lineId === lineId)
-    if (line === undefined) return
-
-    lineRemoveOpening.set({
-      id: ++nextLineRemoveId.current,
-      owner: cartIdentity(snapshot),
-      line,
-    })
+    if (lineRemove.open(lineId)) {
+      setLineRemoveKey((key) => key + 1)
+    }
   }
 
   function openRemoveVoucher(): void {
-    const snapshot = readAcceptedCart()
-    if (
-      hasOpenModal() ||
-      snapshot === null ||
-      snapshot.lines.length === 0 ||
-      snapshot.voucher === null
-    ) {
-      return
-    }
+    if (hasOpenModal()) return
 
-    voucherRemoveOpening.set({
-      id: ++nextVoucherRemoveId.current,
-      owner: cartIdentity(snapshot),
-      voucher: snapshot.voucher,
-    })
+    if (voucherRemove.open()) {
+      setVoucherRemoveKey((key) => key + 1)
+    }
   }
 
   function voucherOwnerKind(opening: CartVoucherOpening): CartOwnerKind | null {
@@ -716,32 +666,13 @@ export default function Cart() {
             }}
           />
         )}
-        {lineRemove !== null && (
-          <CartLineRemoveModal
-            key={lineRemove.id}
-            cart={cart}
-            owner={lineRemove.owner}
-            initialLine={lineRemove.line}
-            readCart={readAcceptedCart}
-            onClose={() => {
-              if (lineRemoveOpening.get() === lineRemove) {
-                lineRemoveOpening.set(null)
-              }
-            }}
-          />
+        {lineRemoveOpen && (
+          <CartLineRemoveModal key={lineRemoveKey} remove={lineRemove} />
         )}
-        {voucherRemove !== null && (
+        {voucherRemoveOpen && (
           <CartVoucherRemoveModal
-            key={voucherRemove.id}
-            cart={cart}
-            owner={voucherRemove.owner}
-            initialVoucher={voucherRemove.voucher}
-            readCart={readAcceptedCart}
-            onClose={() => {
-              if (voucherRemoveOpening.get() === voucherRemove) {
-                voucherRemoveOpening.set(null)
-              }
-            }}
+            key={voucherRemoveKey}
+            remove={voucherRemove}
           />
         )}
       </Fragment>

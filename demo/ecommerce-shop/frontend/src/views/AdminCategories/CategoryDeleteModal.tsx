@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef } from 'react'
-import { type HilosRowEditSource } from '@hilos/core/base'
+import { useCallback, useRef } from 'react'
 import {
   HilosActionError,
+  HilosEditNotice,
   HilosModal,
   LoadingButton,
   useLookOnly,
@@ -9,9 +9,10 @@ import {
   useTrackedAction,
 } from '@hilos/react/base'
 
-import { sendCategoryDelete } from './adminCategoriesActions.js'
-import { CATEGORY_PRODUCTS_REASON } from './categoryDelete.js'
-import { type CategoryRow } from './types/tables/CategoryRow.js'
+import {
+  CATEGORY_PRODUCTS_REASON,
+  type CategoryDelete,
+} from './categoryDelete.js'
 
 const DELETE_PRODUCTS_REASON_ID = 'admin-categories-delete-products-reason'
 const DELETE_GONE_ID = 'admin-categories-delete-gone'
@@ -64,101 +65,91 @@ function CategoryProductsReason({
 
 /** Props for {@link CategoryDeleteModal}. */
 export interface CategoryDeleteModalProps {
-  readonly source: HilosRowEditSource<CategoryRow>
-  readonly initialRow: CategoryRow
-  readonly onClose: () => void
+  readonly remove: CategoryDelete
 }
 
 /**
  * One opening of Delete category over the focused row of the categories table.
  *
- * @param props Modal source, initial row snapshot, and close callback.
+ * @param props Modal controller for the current category delete opening.
  */
-export function CategoryDeleteModal({
-  source,
-  initialRow,
-  onClose,
-}: CategoryDeleteModalProps) {
-  const live = useSignal(source.live)
-  const deletion = useTrackedAction()
+export function CategoryDeleteModal({ remove }: CategoryDeleteModalProps) {
+  const target = useSignal(remove.target)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
+  const hasProducts = useSignal(remove.hasProducts)
   const { locked } = useLookOnly()
-  const deleteCancel = useRef<HTMLButtonElement>(null)
-  const deleteConfirm = useRef<HTMLButtonElement>(null)
-  const sending = useRef(false)
+  const deletion = useTrackedAction({
+    isCurrent: () => target !== null && remove.target.get() === target,
+  })
+  const cancelButton = useRef<HTMLButtonElement | null>(null)
+  const confirmButton = useRef<HTMLButtonElement>(null)
+  const confirmHadFocus = useRef(false)
+  const confirmAvailable = submitAvailable && !locked
 
-  const empty = live?.productCount === 0
-  const hasProducts = live !== undefined && live.productCount > 0
-  const gone = live === undefined && !deletion.busy
-  const canConfirm = live !== undefined && empty
-  const name = live?.name ?? initialRow.name
-
-  // ARIA-disable the submit button so native focus survives the products count change.
-  // Move it to Cancel before Tab can leave the top dialog from the old target.
-  useLayoutEffect(() => {
-    const cancel = deleteCancel.current
-    if (
-      !canConfirm &&
-      !deletion.busy &&
-      cancel &&
-      cancel.ownerDocument.activeElement === deleteConfirm.current
-    ) {
-      cancel.focus({ preventScroll: true })
-    }
-  }, [canConfirm, deletion.busy])
-
-  async function submitDelete(): Promise<void> {
-    if (locked || sending.current || deletion.busy) return
-    const row = source.live.get()
-    if (!row || row.productCount !== 0) return
-
-    sending.current = true
-    parkClosingControl(deleteCancel.current)
-    try {
-      const deleted = await deletion.run(sendCategoryDelete(row.id))
-      if (deleted) {
-        onClose()
+  // A live change can disable a focused confirmation. Return focus to an
+  // available control in the same dialog after the new eligibility commits.
+  const cancelRef = useCallback(
+    (cancel: HTMLButtonElement | null) => {
+      cancelButton.current = cancel
+      if (!cancel) return
+      if (!confirmAvailable && confirmHadFocus.current) {
+        const destination = cancel.matches(':disabled')
+          ? cancel.closest<HTMLElement>('[role="dialog"]')
+          : cancel
+        destination?.focus({ preventScroll: true })
       }
-    } finally {
-      sending.current = false
-    }
-  }
+      confirmHadFocus.current = false
+      return () => {
+        confirmHadFocus.current =
+          confirmAvailable &&
+          cancel.ownerDocument.activeElement === confirmButton.current
+      }
+    },
+    [confirmAvailable],
+  )
+
+  if (target === null) return null
 
   return (
     <HilosModal
       open
       title="Delete category?"
-      busy={deletion.busy}
+      busy={saving}
       initialFocus="dialog"
-      onClose={onClose}
+      onClose={remove.close}
       actions={({ requestClose }) => (
         <>
           <button
-            ref={deleteCancel}
+            ref={cancelRef}
             type="button"
             className="btn btn-secondary"
-            disabled={deletion.busy}
+            disabled={saving}
             data-id="admin-categories-delete-cancel"
             onClick={requestClose}
           >
             Cancel
           </button>
           <LoadingButton
-            className={`btn-danger${!canConfirm && !deletion.busy ? ' opacity-50' : ''}`}
-            loading={deletion.busy}
-            aria-disabled={!canConfirm || undefined}
-            tabIndex={canConfirm ? undefined : -1}
+            ref={confirmButton}
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
             aria-describedby={
               hasProducts
                 ? DELETE_PRODUCTS_REASON_ID
-                : gone
+                : notice !== null
                   ? DELETE_GONE_ID
                   : undefined
             }
             data-id="admin-categories-delete-confirm"
-            onFocus={(event) => {
-              deleteConfirm.current = event.currentTarget
+            onClick={() => {
+              if (!locked && remove.canSubmit.get()) {
+                parkClosingControl(cancelButton.current)
+                void remove.submit(deletion.run)
+              }
             }}
-            onClick={() => void submitDelete()}
           >
             Delete category
           </LoadingButton>
@@ -171,21 +162,20 @@ export function CategoryDeleteModal({
           detailsTitle="Couldn't delete the category"
         />
         <p className="mb-0">
-          Permanently delete <strong className="text-break">{name}</strong>?
+          Permanently delete{' '}
+          <strong className="text-break">{target.name}</strong>?
         </p>
         <CategoryProductsReason
           id={DELETE_PRODUCTS_REASON_ID}
           visible={hasProducts}
         />
-        {gone ? (
-          <p
-            id={DELETE_GONE_ID}
-            data-id="admin-categories-delete-gone"
-            className="mb-0 mt-2 text-body-secondary"
-          >
-            This category was already deleted elsewhere.
-          </p>
-        ) : null}
+        <div id={DELETE_GONE_ID}>
+          <HilosEditNotice
+            kind={notice?.kind ?? null}
+            text={notice?.text ?? ''}
+            dataId={DELETE_GONE_ID}
+          />
+        </div>
       </div>
     </HilosModal>
   )

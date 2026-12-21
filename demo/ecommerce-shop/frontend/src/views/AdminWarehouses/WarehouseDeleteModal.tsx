@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef } from 'react'
-import { type HilosRowEditSource } from '@hilos/core/base'
+import { useCallback, useRef } from 'react'
 import {
   HilosActionError,
+  HilosEditNotice,
   HilosModal,
   LoadingButton,
   useLookOnly,
@@ -9,9 +9,10 @@ import {
   useTrackedAction,
 } from '@hilos/react/base'
 
-import { sendWarehouseDelete } from './adminWarehousesActions.js'
-import { type WarehouseRow } from './types/tables/WarehouseRow.js'
-import { WAREHOUSE_STOCK_REASON } from './warehouseDelete.js'
+import {
+  WAREHOUSE_STOCK_REASON,
+  type WarehouseDelete,
+} from './warehouseDelete.js'
 
 const DELETE_STOCK_REASON_ID = 'admin-warehouses-delete-stock-reason'
 const DELETE_GONE_ID = 'admin-warehouses-delete-gone'
@@ -64,101 +65,91 @@ function WarehouseStockReason({
 
 /** Props for {@link WarehouseDeleteModal}. */
 export interface WarehouseDeleteModalProps {
-  readonly source: HilosRowEditSource<WarehouseRow>
-  readonly initialRow: WarehouseRow
-  readonly onClose: () => void
+  readonly remove: WarehouseDelete
 }
 
 /**
  * One opening of Delete warehouse over the focused row of the warehouses table.
  *
- * @param props Modal source, initial row snapshot, and close callback.
+ * @param props Modal controller for the current warehouse delete opening.
  */
-export function WarehouseDeleteModal({
-  source,
-  initialRow,
-  onClose,
-}: WarehouseDeleteModalProps) {
-  const live = useSignal(source.live)
-  const action = useTrackedAction()
+export function WarehouseDeleteModal({ remove }: WarehouseDeleteModalProps) {
+  const target = useSignal(remove.target)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
+  const hasStock = useSignal(remove.hasStock)
   const { locked } = useLookOnly()
-  const deleteCancel = useRef<HTMLButtonElement>(null)
-  const deleteConfirm = useRef<HTMLButtonElement>(null)
-  const sending = useRef(false)
+  const action = useTrackedAction({
+    isCurrent: () => target !== null && remove.target.get() === target,
+  })
+  const cancelButton = useRef<HTMLButtonElement | null>(null)
+  const confirmButton = useRef<HTMLButtonElement>(null)
+  const confirmHadFocus = useRef(false)
+  const confirmAvailable = submitAvailable && !locked
 
-  const empty = live?.productCount === 0
-  const hasStock = live !== undefined && live.productCount > 0
-  const gone = live === undefined && !action.busy
-  const canConfirm = live !== undefined && empty
-  const name = live?.name ?? initialRow.name
-
-  // ARIA-disable the submit button so native focus survives the stock change.
-  // Move it to Cancel before Tab can leave the top dialog from the old target.
-  useLayoutEffect(() => {
-    const cancel = deleteCancel.current
-    if (
-      !canConfirm &&
-      !action.busy &&
-      cancel &&
-      cancel.ownerDocument.activeElement === deleteConfirm.current
-    ) {
-      cancel.focus({ preventScroll: true })
-    }
-  }, [canConfirm, action.busy])
-
-  async function submitDelete(): Promise<void> {
-    if (locked || sending.current || action.busy) return
-    const row = source.live.get()
-    if (!row || row.productCount !== 0) return
-
-    sending.current = true
-    parkClosingControl(deleteCancel.current)
-    try {
-      const deleted = await action.run(sendWarehouseDelete(row.id))
-      if (deleted) {
-        onClose()
+  // A live change can disable a focused confirmation. Return focus to an
+  // available control in the same dialog after the new eligibility commits.
+  const cancelRef = useCallback(
+    (cancel: HTMLButtonElement | null) => {
+      cancelButton.current = cancel
+      if (!cancel) return
+      if (!confirmAvailable && confirmHadFocus.current) {
+        const destination = cancel.matches(':disabled')
+          ? cancel.closest<HTMLElement>('[role="dialog"]')
+          : cancel
+        destination?.focus({ preventScroll: true })
       }
-    } finally {
-      sending.current = false
-    }
-  }
+      confirmHadFocus.current = false
+      return () => {
+        confirmHadFocus.current =
+          confirmAvailable &&
+          cancel.ownerDocument.activeElement === confirmButton.current
+      }
+    },
+    [confirmAvailable],
+  )
+
+  if (target === null) return null
 
   return (
     <HilosModal
       open
       title="Delete warehouse?"
-      busy={action.busy}
+      busy={saving}
       initialFocus="dialog"
-      onClose={onClose}
+      onClose={remove.close}
       actions={({ requestClose }) => (
         <>
           <button
-            ref={deleteCancel}
+            ref={cancelRef}
             type="button"
             className="btn btn-secondary"
-            disabled={action.busy}
+            disabled={saving}
             data-id="admin-warehouses-delete-cancel"
             onClick={requestClose}
           >
             Cancel
           </button>
           <LoadingButton
-            className={`btn-danger${!canConfirm && !action.busy ? ' opacity-50' : ''}`}
-            loading={action.busy}
-            aria-disabled={!canConfirm || undefined}
-            tabIndex={canConfirm ? undefined : -1}
+            ref={confirmButton}
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
             aria-describedby={
               hasStock
                 ? DELETE_STOCK_REASON_ID
-                : gone
+                : notice !== null
                   ? DELETE_GONE_ID
                   : undefined
             }
             data-id="admin-warehouses-delete-confirm"
-            onFocus={(event) => {
-              deleteConfirm.current = event.currentTarget
+            onClick={() => {
+              if (!locked && remove.canSubmit.get()) {
+                parkClosingControl(cancelButton.current)
+                void remove.submit(action.run)
+              }
             }}
-            onClick={() => void submitDelete()}
           >
             Delete warehouse
           </LoadingButton>
@@ -171,18 +162,17 @@ export function WarehouseDeleteModal({
           detailsTitle="Couldn't delete the warehouse"
         />
         <p className="mb-0">
-          Permanently delete <strong className="text-break">{name}</strong>?
+          Permanently delete{' '}
+          <strong className="text-break">{target.name}</strong>?
         </p>
         <WarehouseStockReason id={DELETE_STOCK_REASON_ID} visible={hasStock} />
-        {gone ? (
-          <p
-            id={DELETE_GONE_ID}
-            data-id="admin-warehouses-delete-gone"
-            className="mb-0 mt-2 text-body-secondary"
-          >
-            This warehouse was already deleted elsewhere.
-          </p>
-        ) : null}
+        <div id={DELETE_GONE_ID}>
+          <HilosEditNotice
+            kind={notice?.kind ?? null}
+            text={notice?.text ?? ''}
+            dataId={DELETE_GONE_ID}
+          />
+        </div>
       </div>
     </HilosModal>
   )

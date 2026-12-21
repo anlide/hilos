@@ -6,16 +6,14 @@
 // mounted inside the admin page so the view mode reaches their submit.
 // Bootstrap classes only (styling-rules.md).
 import { useEffect, useMemo, useState } from 'react'
-import {
-  HILOS_TABLE_ACTIONS_KEY,
-  hilosTableRowEditSource,
-} from '@hilos/core/base'
+import { HILOS_TABLE_ACTIONS_KEY } from '@hilos/core/base'
 import {
   HilosAdminPage,
   HilosViewportTable,
   useSignal,
 } from '@hilos/react/base'
 
+import { scopes } from '../../bootstrap/session.js'
 import { PAGE_ADMIN_WAREHOUSES } from '../../pages/keys.js'
 import {
   WAREHOUSE_ADDRESS_FIELD,
@@ -26,6 +24,7 @@ import {
 } from './adminWarehousesPage.js'
 import { type WarehouseRow } from './types/tables/WarehouseRow.js'
 import { WarehouseAddModal } from './WarehouseAddModal.js'
+import { createWarehouseDelete } from './warehouseDelete.js'
 import { WarehouseDeleteModal } from './WarehouseDeleteModal.js'
 import { createWarehouseEdit } from './warehouseEdit.js'
 import { WarehouseEditModal } from './WarehouseEditModal.js'
@@ -57,29 +56,30 @@ export default function AdminWarehouses() {
   // Every opening of the edit takes a new key too: one window per opening.
   const [editKey, setEditKey] = useState(0)
 
-  const deleteSource = useMemo(
+  const remove = useMemo(
     () =>
-      hilosTableRowEditSource(warehouses.controller, (row) => String(row.id)),
+      createWarehouseDelete(warehouses.controller, {
+        get: () => scopes.page(),
+      }),
     [warehouses],
   )
+  const removing = useSignal(remove.openState)
   const [deleteKey, setDeleteKey] = useState(0)
-  const [deleteInitialRow, setDeleteInitialRow] = useState<WarehouseRow | null>(
-    null,
-  )
 
   // Bind the table on mount, consuming its initial page window, and release its
-  // listeners on unmount; the edit listens for the merge's steps over the same
+  // listeners on unmount; the edit and delete windows listen over the same
   // span.
   useEffect(() => {
     warehouses.start()
     edit.start()
+    remove.start()
 
     return () => {
-      deleteSource.close()
+      remove.dispose()
       edit.dispose()
       warehouses.dispose()
     }
-  }, [warehouses, edit, deleteSource])
+  }, [warehouses, edit, remove])
 
   // A row already gone opens no window.
   function openEdit(row: WarehouseRow): void {
@@ -89,16 +89,9 @@ export default function AdminWarehouses() {
   }
 
   function openDelete(row: WarehouseRow): void {
-    const initial = deleteSource.open(String(row.id))
-    if (initial !== null) {
-      setDeleteInitialRow(initial)
+    if (remove.open(String(row.id))) {
       setDeleteKey((key) => key + 1)
     }
-  }
-
-  function closeDelete(): void {
-    deleteSource.close()
-    setDeleteInitialRow(null)
   }
 
   return (
@@ -133,13 +126,8 @@ export default function AdminWarehouses() {
         />
       ) : null}
       {editing ? <WarehouseEditModal key={editKey} edit={edit} /> : null}
-      {deleteInitialRow ? (
-        <WarehouseDeleteModal
-          key={deleteKey}
-          source={deleteSource}
-          initialRow={deleteInitialRow}
-          onClose={closeDelete}
-        />
+      {removing ? (
+        <WarehouseDeleteModal key={deleteKey} remove={remove} />
       ) : null}
     </HilosAdminPage>
   )

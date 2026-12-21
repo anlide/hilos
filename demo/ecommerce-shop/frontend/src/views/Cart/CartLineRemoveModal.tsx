@@ -1,18 +1,15 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useCallback, useRef } from 'react'
 import {
   HilosActionError,
+  HilosEditNotice,
   HilosModal,
   LoadingButton,
   useLookOnly,
+  useSignal,
   useTrackedAction,
 } from '@hilos/react/base'
 
-import {
-  cartIdentity,
-  type CartLine,
-  type CartSnapshot,
-} from '../../types/Cart.js'
-import { sendCartRemoveLine } from './cartActions.js'
+import { type CartLineRemove } from './cartLineRemove.js'
 
 const REMOVE_LINE_GONE_ID = 'shop-cart-remove-line-gone'
 
@@ -36,114 +33,87 @@ function parkClosingControl(cancel: HTMLButtonElement | null): void {
 
 /** Props for {@link CartLineRemoveModal}. */
 export interface CartLineRemoveModalProps {
-  readonly cart: CartSnapshot | null
-  readonly owner: string
-  readonly initialLine: CartLine
-  readonly readCart: () => CartSnapshot | null
-  readonly onClose: () => void
+  readonly remove: CartLineRemove
 }
 
 /**
  * Confirm removing one saved line from the current cart.
  *
- * @param props Live cart snapshot, owner identity, initial line, fresh reader, and close callback.
+ * @param props Modal controller for the current cart line removal opening.
  */
-export function CartLineRemoveModal({
-  cart,
-  owner,
-  initialLine,
-  readCart,
-  onClose,
-}: CartLineRemoveModalProps) {
-  // Refusals render inside the confirmation dialog through HilosActionError.
-  const action = useTrackedAction({ toast: false })
+export function CartLineRemoveModal({ remove }: CartLineRemoveModalProps) {
+  const target = useSignal(remove.target)
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
   const { locked } = useLookOnly()
-  const sending = useRef(false)
-  const cancelRef = useRef<HTMLButtonElement>(null)
-  const confirmRef = useRef<HTMLButtonElement>(null)
+  // Refusals render inside the confirmation dialog through HilosActionError;
+  // a late refusal after this opening closes still surfaces as a toast.
+  const action = useTrackedAction({
+    toast: false,
+    isCurrent: () => target !== null && remove.target.get() === target,
+  })
+  const cancelButton = useRef<HTMLButtonElement | null>(null)
+  const confirmButton = useRef<HTMLButtonElement>(null)
+  const confirmHadFocus = useRef(false)
+  const confirmAvailable = submitAvailable && !locked
 
-  const matchedOwner = cart !== null && cartIdentity(cart) === owner
-  const live = matchedOwner
-    ? cart.lines.find((line) => line.lineId === initialLine.lineId)
-    : undefined
-  const gone = matchedOwner && live === undefined && !action.busy
-  const ready = matchedOwner && live !== undefined
-  const name = live?.name ?? initialLine.name
-
-  // ARIA-disable the submit button while unavailable so focus moves cleanly to
-  // Cancel instead of leaving the active dialog.
-  useLayoutEffect(() => {
-    const cancel = cancelRef.current
-    if (
-      !ready &&
-      !action.busy &&
-      cancel &&
-      cancel.ownerDocument.activeElement === confirmRef.current
-    ) {
-      cancel.focus({ preventScroll: true })
-    }
-  }, [ready, action.busy])
-
-  async function submit(): Promise<void> {
-    if (locked || sending.current || action.busy) return
-
-    const fresh = readCart()
-    if (
-      fresh === null ||
-      cartIdentity(fresh) !== owner ||
-      !fresh.lines.some((line) => line.lineId === initialLine.lineId)
-    ) {
-      return
-    }
-
-    // Dispatch sends synchronously, before the tracked runner accepts a handle.
-    sending.current = true
-    parkClosingControl(cancelRef.current)
-    try {
-      const removed = await action.run(
-        sendCartRemoveLine(
-          initialLine.lineId,
-          fresh.userId === null ? 'guest' : 'account',
-        ),
-      )
-      if (removed) {
-        onClose()
+  // A live change can disable a focused confirmation. Return focus to an
+  // available control in the same dialog after the new eligibility commits.
+  const cancelRef = useCallback(
+    (cancel: HTMLButtonElement | null) => {
+      cancelButton.current = cancel
+      if (!cancel) return
+      if (!confirmAvailable && confirmHadFocus.current) {
+        const destination = cancel.matches(':disabled')
+          ? cancel.closest<HTMLElement>('[role="dialog"]')
+          : cancel
+        destination?.focus({ preventScroll: true })
       }
-    } finally {
-      sending.current = false
-    }
-  }
+      confirmHadFocus.current = false
+      return () => {
+        confirmHadFocus.current =
+          confirmAvailable &&
+          cancel.ownerDocument.activeElement === confirmButton.current
+      }
+    },
+    [confirmAvailable],
+  )
+
+  if (target === null) return null
 
   return (
     <HilosModal
       open
       title="Remove from cart?"
-      busy={action.busy}
+      busy={saving}
       initialFocus="dialog"
-      onClose={() => {
-        if (!sending.current && !action.busy) onClose()
-      }}
+      onClose={remove.close}
       actions={({ requestClose }) => (
         <>
           <button
             ref={cancelRef}
             type="button"
             className="btn btn-secondary"
-            disabled={action.busy}
+            disabled={saving}
             data-id="shop-cart-remove-line-cancel"
             onClick={requestClose}
           >
             Cancel
           </button>
           <LoadingButton
-            ref={confirmRef}
-            className={`btn-danger${!ready && !action.busy ? ' opacity-50' : ''}`}
-            loading={action.busy}
-            aria-disabled={!ready || undefined}
-            tabIndex={ready ? undefined : -1}
-            aria-describedby={gone ? REMOVE_LINE_GONE_ID : undefined}
+            ref={confirmButton}
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            aria-describedby={notice !== null ? REMOVE_LINE_GONE_ID : undefined}
             data-id="shop-cart-remove-line-confirm"
-            onClick={() => void submit()}
+            onClick={() => {
+              if (!locked && remove.canSubmit.get()) {
+                parkClosingControl(cancelButton.current)
+                void remove.submit(action.run)
+              }
+            }}
           >
             Remove
           </LoadingButton>
@@ -158,17 +128,16 @@ export function CartLineRemoveModal({
           />
         </div>
         <p className="mb-0">
-          Remove <strong className="text-break">{name}</strong> from your cart?
+          Remove <strong className="text-break">{target.name}</strong> from your
+          cart?
         </p>
-        {gone ? (
-          <p
-            id={REMOVE_LINE_GONE_ID}
-            data-id="shop-cart-remove-line-gone"
-            className="mb-0 mt-2 text-body-secondary"
-          >
-            This item is no longer in your cart.
-          </p>
-        ) : null}
+        <div id={REMOVE_LINE_GONE_ID}>
+          <HilosEditNotice
+            kind={notice?.kind ?? null}
+            text={notice?.text ?? ''}
+            dataId={REMOVE_LINE_GONE_ID}
+          />
+        </div>
       </div>
     </HilosModal>
   )

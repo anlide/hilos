@@ -19,8 +19,12 @@ import { scopes } from '../../../src/bootstrap/session.js'
 import { PAGE_ADMIN_WAREHOUSES } from '../../../src/pages/keys.js'
 import { router as routes } from '../../../src/pages/routes.js'
 import AdminWarehouses from '../../../src/views/AdminWarehouses/AdminWarehouses.js'
+import { createWarehousesTable } from '../../../src/views/AdminWarehouses/adminWarehousesPage.js'
 import { type WarehouseRow } from '../../../src/views/AdminWarehouses/types/tables/WarehouseRow.js'
-import { WAREHOUSE_STOCK_REASON } from '../../../src/views/AdminWarehouses/warehouseDelete.js'
+import {
+  WAREHOUSE_STOCK_REASON,
+  createWarehouseDelete,
+} from '../../../src/views/AdminWarehouses/warehouseDelete.js'
 
 const wire = vi.hoisted(() => {
   const listeners = new Map<string, Set<(signal: unknown) => void>>()
@@ -168,6 +172,46 @@ async function mountPage(
   })
 }
 
+async function emitWarehouseUpdated(row: WarehouseRow) {
+  await act(async () => {
+    wire.emit('tableViewportDelta', {
+      data: {
+        page: PAGE_ADMIN_WAREHOUSES,
+        tableKey: 'warehouses',
+        kind: 'row_updated',
+        rowKey: String(row.id),
+        row: {
+          rowKey: row.id,
+          slots: { warehouse: row },
+        },
+      },
+    })
+  })
+}
+
+async function emitWarehouseRemoved(id: number) {
+  await act(async () => {
+    wire.emit('tableViewportDelta', {
+      data: {
+        page: PAGE_ADMIN_WAREHOUSES,
+        tableKey: 'warehouses',
+        kind: 'row_removed',
+        rowKey: String(id),
+        reason: 'deleted',
+      },
+    })
+  })
+}
+
+async function openEmptyWarehouseDelete() {
+  const emptyBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-open"][aria-label="Delete · Lviv · Center"]',
+  )
+  await act(async () => {
+    emptyBtn?.click()
+  })
+}
+
 it('disables delete for stocked warehouse with reason description, and enables it for empty warehouse', async () => {
   await mountPage()
 
@@ -191,25 +235,29 @@ it('disables delete for stocked warehouse with reason description, and enables i
   expect(emptyBtn?.getAttribute('aria-describedby')).toBeNull()
 })
 
-it('opens delete confirmation with the warehouse name and sends warehouse_delete on confirm', async () => {
+it('opens delete confirmation with the warehouse name, reserves notice space, and sends warehouse_delete on confirm', async () => {
   await mountPage()
-
-  const emptyBtn = document.querySelector<HTMLButtonElement>(
-    '[data-id="admin-warehouses-delete-open"][aria-label="Delete · Lviv · Center"]',
-  )
-  await act(async () => {
-    emptyBtn?.click()
-  })
+  await openEmptyWarehouseDelete()
 
   const modal = document.querySelector('[role="dialog"]')
   expect(modal).not.toBeNull()
   expect(modal?.textContent).toContain('Delete warehouse?')
   expect(modal?.textContent).toContain('Permanently delete Lviv · Center?')
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone-slot"]'),
+  ).not.toBeNull()
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone-idle"]'),
+  ).not.toBeNull()
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]'),
+  ).toBeNull()
 
   const confirmBtn = document.querySelector<HTMLButtonElement>(
     '[data-id="admin-warehouses-delete-confirm"]',
   )
   expect(confirmBtn).not.toBeNull()
+  expect(confirmBtn?.disabled).toBe(false)
   await act(async () => {
     confirmBtn?.click()
   })
@@ -219,17 +267,17 @@ it('opens delete confirmation with the warehouse name and sends warehouse_delete
     { id: emptyWarehouse.id },
     expect.any(String),
   )
+
+  const [action, , requestId] = wire.connection.sendAction.mock.calls.at(-1)!
+  await act(async () => {
+    wire.emit('actionSuccess', { action, requestId })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
 })
 
-it('disables confirmation and moves focus to Cancel when stock arrives while the modal is open', async () => {
+it('disables confirmation when stock arrives and re-enables it when stock drops back to zero', async () => {
   await mountPage()
-
-  const emptyBtn = document.querySelector<HTMLButtonElement>(
-    '[data-id="admin-warehouses-delete-open"][aria-label="Delete · Lviv · Center"]',
-  )
-  await act(async () => {
-    emptyBtn?.click()
-  })
+  await openEmptyWarehouseDelete()
 
   const confirmBtn = document.querySelector<HTMLButtonElement>(
     '[data-id="admin-warehouses-delete-confirm"]',
@@ -245,33 +293,22 @@ it('disables confirmation and moves focus to Cancel when stock arrives while the
   })
   expect(document.activeElement).toBe(confirmBtn)
 
-  await act(async () => {
-    wire.emit('tableViewportDelta', {
-      data: {
-        page: PAGE_ADMIN_WAREHOUSES,
-        tableKey: 'warehouses',
-        kind: 'row_updated',
-        rowKey: String(emptyWarehouse.id),
-        row: {
-          rowKey: emptyWarehouse.id,
-          slots: {
-            warehouse: {
-              ...emptyWarehouse,
-              productCount: 5,
-              unitCount: 10,
-            },
-          },
-        },
-      },
-    })
+  await emitWarehouseUpdated({
+    ...emptyWarehouse,
+    productCount: 5,
+    unitCount: 10,
   })
 
+  expect(confirmBtn?.disabled).toBe(true)
   expect(confirmBtn?.getAttribute('aria-disabled')).toBe('true')
   const descId = confirmBtn?.getAttribute('aria-describedby')
   expect(descId).toBe('admin-warehouses-delete-stock-reason')
   const descEl = document.getElementById(descId!)
   expect(descEl?.textContent).toBe(WAREHOUSE_STOCK_REASON)
-  expect(descEl?.classList.contains('invisible')).toBe(false)
+  expect(descEl?.getAttribute('aria-hidden')).toBe('false')
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]'),
+  ).toBeNull()
   expect(document.activeElement).toBe(cancelBtn)
 
   wire.connection.sendAction.mockClear()
@@ -279,59 +316,269 @@ it('disables confirmation and moves focus to Cancel when stock arrives while the
     confirmBtn?.click()
   })
   expect(wire.connection.sendAction).not.toHaveBeenCalled()
+
+  await emitWarehouseUpdated({
+    ...emptyWarehouse,
+    productCount: 0,
+    unitCount: 0,
+  })
+
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-disabled')).toBeNull()
+  expect(confirmBtn?.getAttribute('aria-describedby')).toBeNull()
+  expect(descEl?.getAttribute('aria-hidden')).toBe('true')
 })
 
-it('disables confirmation and displays gone message when row is removed elsewhere while modal is open', async () => {
+it('disables confirmation, moves focus to Cancel, and keeps deleted notice sticky when row is removed elsewhere', async () => {
   await mountPage()
-
-  const emptyBtn = document.querySelector<HTMLButtonElement>(
-    '[data-id="admin-warehouses-delete-open"][aria-label="Delete · Lviv · Center"]',
-  )
-  await act(async () => {
-    emptyBtn?.click()
-  })
+  await openEmptyWarehouseDelete()
 
   const confirmBtn = document.querySelector<HTMLButtonElement>(
     '[data-id="admin-warehouses-delete-confirm"]',
   )
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-cancel"]',
+  )
   expect(confirmBtn).not.toBeNull()
+  expect(cancelBtn).not.toBeNull()
 
   await act(async () => {
     confirmBtn?.focus()
   })
   expect(document.activeElement).toBe(confirmBtn)
 
-  await act(async () => {
-    wire.emit('tableViewportDelta', {
-      data: {
-        page: PAGE_ADMIN_WAREHOUSES,
-        tableKey: 'warehouses',
-        kind: 'row_removed',
-        rowKey: String(emptyWarehouse.id),
-        reason: 'deleted',
-      },
-    })
-  })
+  await emitWarehouseRemoved(emptyWarehouse.id)
 
   const goneEl = document.querySelector(
     '[data-id="admin-warehouses-delete-gone"]',
   )
   expect(goneEl).not.toBeNull()
-  expect(goneEl?.textContent).toBe(
-    'This warehouse was already deleted elsewhere.',
-  )
+  expect(goneEl?.textContent).toBe('This warehouse no longer exists.')
+  expect(confirmBtn?.disabled).toBe(true)
   expect(confirmBtn?.getAttribute('aria-disabled')).toBe('true')
+  expect(confirmBtn?.textContent).toBe('Delete warehouse')
   expect(confirmBtn?.getAttribute('aria-describedby')).toBe(
     'admin-warehouses-delete-gone',
   )
-  const modal = document.querySelector('[role="dialog"]')
-  expect(modal?.contains(document.activeElement)).toBe(true)
+  expect(cancelBtn?.disabled).toBe(false)
+  expect(document.activeElement).toBe(cancelBtn)
 
   wire.connection.sendAction.mockClear()
   await act(async () => {
     confirmBtn?.click()
   })
   expect(wire.connection.sendAction).not.toHaveBeenCalled()
+
+  // Even if the row returns under the same key, this opening stays disabled.
+  await emitWarehouseUpdated(emptyWarehouse)
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]')
+      ?.textContent,
+  ).toBe('This warehouse no longer exists.')
+})
+
+it('keeps opening snapshot on rename, latches conflict notice, and lets deleted outrank conflict', async () => {
+  await mountPage()
+  await openEmptyWarehouseDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-confirm"]',
+  )
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-cancel"]',
+  )
+  await act(async () => {
+    confirmBtn?.focus()
+  })
+  expect(document.activeElement).toBe(confirmBtn)
+
+  // Renaming while stock is also present hides stock reason and shows conflict.
+  await emitWarehouseUpdated({
+    ...emptyWarehouse,
+    name: 'Lviv · West',
+    productCount: 3,
+    unitCount: 6,
+  })
+
+  const modal = document.querySelector('[role="dialog"]')
+  expect(modal?.textContent).toContain('Permanently delete Lviv · Center?')
+  expect(modal?.textContent).not.toContain('Lviv · West')
+  const noticeEl = document.querySelector(
+    '[data-id="admin-warehouses-delete-gone"]',
+  )
+  expect(noticeEl?.textContent).toBe(
+    'This warehouse changed. Close this window and confirm again.',
+  )
+  expect(
+    document
+      .getElementById('admin-warehouses-delete-stock-reason')
+      ?.getAttribute('aria-hidden'),
+  ).toBe('true')
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(confirmBtn?.getAttribute('aria-disabled')).toBe('true')
+  expect(confirmBtn?.textContent).toBe('Delete warehouse')
+  expect(confirmBtn?.getAttribute('aria-describedby')).toBe(
+    'admin-warehouses-delete-gone',
+  )
+  expect(document.activeElement).toBe(cancelBtn)
+
+  wire.connection.sendAction.mockClear()
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  expect(wire.connection.sendAction).not.toHaveBeenCalled()
+
+  // Restoring the original name does not revive the button in this opening.
+  await emitWarehouseUpdated(emptyWarehouse)
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]')
+      ?.textContent,
+  ).toBe('This warehouse changed. Close this window and confirm again.')
+
+  // Deletion outranks conflict.
+  await emitWarehouseRemoved(emptyWarehouse.id)
+  expect(confirmBtn?.disabled).toBe(true)
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]')
+      ?.textContent,
+  ).toBe('This warehouse no longer exists.')
+})
+
+it('does not disable confirmation when only address changes', async () => {
+  await mountPage()
+  await openEmptyWarehouseDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-confirm"]',
+  )
+  await emitWarehouseUpdated({
+    ...emptyWarehouse,
+    address: 'Lviv, 10 Svobody Ave',
+  })
+
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-disabled')).toBeNull()
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]'),
+  ).toBeNull()
+})
+
+it('holds snapshot through own deletion echo in flight and closes only on success', async () => {
+  await mountPage()
+  await openEmptyWarehouseDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-confirm"]',
+  )
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-cancel"]',
+  )
+  await act(async () => {
+    confirmBtn?.focus()
+    confirmBtn?.click()
+  })
+
+  expect(wire.connection.sendAction).toHaveBeenCalledTimes(1)
+  const [action, , requestId] = wire.connection.sendAction.mock.calls[0]!
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-busy')).toBe('true')
+  expect(cancelBtn?.disabled).toBe(true)
+  expect(document.activeElement).toBe(confirmBtn)
+
+  // Own deletion echo arrives before actionSuccess.
+  await emitWarehouseRemoved(emptyWarehouse.id)
+
+  const modal = document.querySelector('[role="dialog"]')
+  expect(modal).not.toBeNull()
+  expect(modal?.textContent).toContain('Permanently delete Lviv · Center?')
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]'),
+  ).toBeNull()
+  expect(confirmBtn?.disabled).toBe(false)
+  expect(confirmBtn?.getAttribute('aria-busy')).toBe('true')
+  expect(document.activeElement).toBe(confirmBtn)
+
+  await act(async () => {
+    wire.emit('actionSuccess', { action, requestId })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+})
+
+it('shows server refusal, allows retry after failure, and resets notice on reopen', async () => {
+  await mountPage()
+  await openEmptyWarehouseDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-confirm"]',
+  )
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  const [action, , requestId] = wire.connection.sendAction.mock.calls[0]!
+
+  await act(async () => {
+    wire.emit('actionError', {
+      action,
+      requestId,
+      reason: 'Warehouse has pending shipments.',
+    })
+  })
+
+  const modal = document.querySelector('[role="dialog"]')
+  expect(modal).not.toBeNull()
+  expect(modal?.textContent).toContain('Warehouse has pending shipments.')
+  expect(confirmBtn?.disabled).toBe(false)
+
+  // Retry succeeds.
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  expect(wire.connection.sendAction).toHaveBeenCalledTimes(2)
+  const [retryAction, , retryRequestId] =
+    wire.connection.sendAction.mock.calls[1]!
+  await act(async () => {
+    wire.emit('actionSuccess', {
+      action: retryAction,
+      requestId: retryRequestId,
+    })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+  // Reopen after a conflict notice clears the previous notice.
+  await openEmptyWarehouseDelete()
+  await emitWarehouseUpdated({ ...emptyWarehouse, name: 'Lviv · West' })
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]')
+      ?.textContent,
+  ).toBe('This warehouse changed. Close this window and confirm again.')
+
+  const cancelBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-cancel"]',
+  )
+  await act(async () => {
+    cancelBtn?.click()
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+  const reopenedBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-open"][aria-label="Delete · Lviv · West"]',
+  )
+  await act(async () => {
+    reopenedBtn?.click()
+  })
+  const reopenedModal = document.querySelector('[role="dialog"]')
+  expect(reopenedModal?.textContent).toContain(
+    'Permanently delete Lviv · West?',
+  )
+  expect(
+    document.querySelector('[data-id="admin-warehouses-delete-gone"]'),
+  ).toBeNull()
+  const reopenedConfirm = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-confirm"]',
+  )
+  expect(reopenedConfirm?.disabled).toBe(false)
 })
 
 it('has no delete button or delete confirmation modal inside Edit warehouse', async () => {
@@ -356,4 +603,83 @@ it('has no delete button or delete confirmation modal inside Edit warehouse', as
     '[role="dialog"][aria-label="Delete warehouse?"]',
   )
   expect(deleteDialog).toBeNull()
+})
+
+it('refuses to open delete confirmation on a warehouse with remaining stock', async () => {
+  await mountPage()
+  const table = createWarehousesTable(() => {})
+  const remove = createWarehouseDelete(table.controller, {
+    get: () => scopes.page(),
+  })
+  table.start()
+  remove.start()
+  release.push(
+    () => remove.dispose(),
+    () => table.dispose(),
+  )
+
+  await act(async () => {
+    wire.emit('projectSignal', {
+      type: SIGNAL_TYPE_PAGE_RESPONSE,
+      data: {
+        page: PAGE_ADMIN_WAREHOUSES,
+        payload: {
+          windows: {
+            warehouses: {
+              rows: [stockedWarehouse, emptyWarehouse].map((row) => ({
+                rowKey: row.id,
+                slots: { warehouse: row },
+              })),
+              totalCount: 2,
+              totalExact: true,
+              firstAnchor: {
+                name: stockedWarehouse.name,
+                id: stockedWarehouse.id,
+              },
+              lastAnchor: {
+                name: emptyWarehouse.name,
+                id: emptyWarehouse.id,
+              },
+              limit: 25,
+              sort: [{ field: 'name', direction: 'asc' }],
+              filter: {},
+            },
+          },
+        },
+      },
+    })
+  })
+
+  expect(remove.open(String(stockedWarehouse.id))).toBe(false)
+  expect(remove.openState.get()).toBe(false)
+  expect(remove.target.get()).toBeNull()
+})
+
+it('closes delete modal on page change even while deletion is in flight', async () => {
+  await mountPage()
+  await openEmptyWarehouseDelete()
+
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    '[data-id="admin-warehouses-delete-confirm"]',
+  )
+  await act(async () => {
+    confirmBtn?.click()
+  })
+  const [action, , requestId] = wire.connection.sendAction.mock.calls[0]!
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+
+  await act(async () => {
+    scopes.openPage('other')
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+  // A late refusal from the closed opening does not reopen the window.
+  await act(async () => {
+    wire.emit('actionError', {
+      action,
+      requestId,
+      reason: 'Too late.',
+    })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
 })

@@ -12,7 +12,9 @@ is the core row-edit session over the focused row (createHilosRowEdit,
 rowEditSession.ts, conflict-resolution.md) and says what happened elsewhere on
 one line of room held in advance (HilosEditNotice); Save stays locked while
 nothing changed. The create shares its form and has no snapshot to merge
-against; the delete dialog reads the same focused row. Bootstrap classes only (styling-rules.md). -->
+against; the delete dialog is the core row-delete confirmation
+(createHilosRowDelete, rowDelete.ts, conflict-resolution.md) over the focused
+row. Bootstrap classes only (styling-rules.md). -->
 <script setup lang="ts">
 import {
   ConflictActions,
@@ -23,18 +25,31 @@ import {
   HilosModal,
   HilosViewportTable,
   LoadingButton,
+  useLookOnly,
   useSignal,
   useTrackedAction,
+  type TrackedAction,
 } from '@hilos/vue/base'
 import {
+  createHilosRowDelete,
   createHilosRowEdit,
   createSignal,
   hilosTableRowEditSource,
   mergeTextLines,
   type RowEditMergeResult,
 } from '@hilos/core/base'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import {
+  computed,
+  defineComponent,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  watch,
+  type SlotsType,
+} from 'vue'
 
+import { scopes } from '../../bootstrap/session.js'
 import {
   sendBotCreate,
   sendBotDelete,
@@ -48,11 +63,6 @@ import { type BotRow } from './types/tables/BotRow'
 defineOptions({ name: 'AdminBotsPage' })
 
 const bots = createBotsTable({ openAdd: openCreate })
-
-// The row the open dialog holds in focus, which the server follows wherever it
-// goes; undefined once the row is gone. The edit form and the delete dialog both
-// read it: one dialog is open at a time, and it is the one holding the focus.
-const focusedRow = useSignal(bots.controller.focusedRow)
 
 // Bind the server-windowed table to the connection on mount, request the first
 // window, and unbind on unmount.
@@ -196,6 +206,24 @@ const editor = createHilosRowEdit<BotRow, BotInput, BotForm>(
 )
 onMounted(editor.start)
 onUnmounted(editor.dispose)
+
+const botDelete = createHilosRowDelete<
+  BotRow,
+  { readonly id: number; readonly name: string }
+>({
+  source: hilosTableRowEditSource(bots.controller, (row) => String(row.id)),
+  capture: (row) => ({ id: row.id, name: row.name }),
+  sameTarget: (opened, live) => live.id === opened.id,
+  unchanged: (opened, live) => live.name === opened.name,
+  page: { get: () => scopes.page() },
+  words: {
+    deleted: 'This bot no longer exists.',
+    changed: 'This bot changed. Close this window and confirm again.',
+  },
+})
+onMounted(botDelete.start)
+onUnmounted(botDelete.dispose)
+
 const form = useSignal(botForm)
 const editing = useSignal(editor.opened)
 const creating = ref(false)
@@ -231,15 +259,53 @@ const {
   clearError: clearFormError,
 } = formAction
 
-// Delete dialog.
-const deleteOpen = ref(false)
-const deleteRow = ref<BotRow | null>(null)
-const deleteAction = useTrackedAction()
-const {
-  busy: deleteBusy,
-  run: runDeleteAction,
-  clearError: clearDeleteError,
-} = deleteAction
+// Delete dialog: core row-delete confirmation over the focused row.
+const deleteOpenState = useSignal(botDelete.openState)
+const deleteOpen = computed({
+  get: () => deleteOpenState.value,
+  set: (next: boolean) => {
+    if (!next) botDelete.close()
+  },
+})
+const deleteTarget = useSignal(botDelete.target)
+const deleteSaving = useSignal(botDelete.saving)
+const deleteAvailable = useSignal(botDelete.submitAvailable)
+const deleteNotice = useSignal(botDelete.notice)
+
+/**
+ * Guards the delete confirmation handler through `useLookOnly()` from inside
+ * `HilosAdminPage`, which provides `hilosAdminViewModeKey`; this page's own
+ * script stands outside the shell and cannot see that provide.
+ */
+const DeleteConfirmGuard = defineComponent({
+  emits: ['confirm'],
+  slots: Object as SlotsType<{
+    default: (props: { confirm: () => void }) => unknown
+  }>,
+  setup(_props, { emit, slots }) {
+    const { locked } = useLookOnly()
+
+    function confirm(): void {
+      if (!locked.value) emit('confirm')
+    }
+
+    return () => slots.default?.({ confirm })
+  },
+})
+
+function createDeleteAction(): TrackedAction {
+  const runner: TrackedAction = useTrackedAction({
+    isCurrent: () => deleteAction.value === runner && botDelete.openState.get(),
+  })
+
+  return runner
+}
+
+const deleteAction = shallowRef<TrackedAction>(createDeleteAction())
+// A replacement confirmation must not inherit an old runner or its late refusal.
+watch(deleteTarget, () => (deleteAction.value = createDeleteAction()), {
+  flush: 'sync',
+})
 
 // What the form's refusal details are headed with: adding and saving fail
 // differently, and the panel names which one did.
@@ -331,48 +397,17 @@ async function submitForm(): Promise<void> {
   }
 }
 
-// The live row the delete dialog is about: its name is read live, and the row
-// the dialog opened with stays on screen once it is gone.
-const deleteLive = computed(() =>
-  deleteRow.value ? focusedRow.value : undefined,
-)
-const deleteShown = computed(() => deleteLive.value ?? deleteRow.value)
-// Gone elsewhere. Our own delete in flight is not that: its echo makes the row
-// a placeholder before the `::success` reply lands
-// (TableViewportController.applyOwnDelta), and that placeholder is our doing.
-const deleteGone = computed(
-  () =>
-    deleteRow.value !== null &&
-    !deleteBusy.value &&
-    deleteLive.value === undefined,
-)
-const deleteLabel = computed(() => (deleteGone.value ? 'Deleted' : 'Delete'))
-
 function openDelete(row: BotRow): void {
-  // Flush pending and take the row into focus; a row already removed by someone
-  // else does not open a delete.
-  const fresh = bots.controller.focusRow(String(row.id))
-  if (!fresh) {
-    return
-  }
-  clearDeleteError()
-  deleteRow.value = fresh
-  deleteOpen.value = true
-}
-
-function closeDelete(): void {
-  deleteOpen.value = false
-  bots.controller.releaseFocus()
+  botDelete.open(String(row.id))
 }
 
 async function submitDelete(): Promise<void> {
-  const row = deleteRow.value
-  if (!row || deleteBusy.value || deleteGone.value) {
-    return
-  }
-  if (await runDeleteAction(sendBotDelete(row.id))) {
-    closeDelete()
-  }
+  if (!botDelete.canSubmit.get()) return
+  const attempt = deleteAction.value
+  await botDelete.submit(
+    (opened) => sendBotDelete(opened.id),
+    (handle) => attempt.run(handle),
+  )
 }
 </script>
 
@@ -568,10 +603,9 @@ async function submitDelete(): Promise<void> {
 
       <HilosModal
         v-model="deleteOpen"
-        :title="deleteShown ? `Delete · ${deleteShown.name}` : 'Delete bot'"
-        :busy="deleteBusy"
+        :title="deleteTarget ? `Delete · ${deleteTarget.name}` : 'Delete bot'"
+        :busy="deleteSaving"
         initial-focus="dialog"
-        @cancel="closeDelete"
       >
         <HilosActionError
           :action="deleteAction"
@@ -580,32 +614,35 @@ async function submitDelete(): Promise<void> {
         <p class="mb-0 text-body-secondary">
           This permanently removes the bot and stops its agent.
         </p>
-        <p v-if="deleteShown" class="mb-0 mt-2 fw-medium">
-          {{ deleteShown.name }}
+        <p v-if="deleteTarget" class="mb-0 mt-2 fw-medium">
+          {{ deleteTarget.name }}
         </p>
         <HilosEditNotice
-          :kind="deleteGone ? 'deleted' : null"
-          text="Deleted elsewhere."
+          :kind="deleteNotice?.kind ?? null"
+          :text="deleteNotice?.text ?? ''"
           data-id="admin-bots-delete-notice"
         />
         <template #actions="{ requestClose }">
           <button
             type="button"
             class="btn btn-secondary"
-            :disabled="deleteBusy"
+            :disabled="deleteSaving"
+            data-id="admin-bots-delete-cancel"
             @click="requestClose"
           >
             Cancel
           </button>
-          <LoadingButton
-            class="btn-danger"
-            :loading="deleteBusy"
-            :disabled="deleteGone"
-            data-id="admin-bots-delete-confirm"
-            @click="submitDelete"
-          >
-            {{ deleteLabel }}
-          </LoadingButton>
+          <DeleteConfirmGuard v-slot="{ confirm }" @confirm="submitDelete">
+            <LoadingButton
+              class="btn-danger"
+              :loading="deleteSaving"
+              :disabled="!deleteAvailable"
+              data-id="admin-bots-delete-confirm"
+              @click="confirm"
+            >
+              Delete
+            </LoadingButton>
+          </DeleteConfirmGuard>
         </template>
       </HilosModal>
     </section>
