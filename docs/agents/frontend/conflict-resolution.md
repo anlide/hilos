@@ -364,9 +364,12 @@ machine holds.
 
 **What stays with the window.** Its source, snapshot, checks, words and action;
 and the whole markup, built by each view from `HilosModal`, `HilosEditNotice`,
-`LoadingButton` and `HilosActionError`. The view takes the look of the red
-button from `submitAvailable`, and the modal's `busy` and the footer Cancel from
-`saving`; on an admin page it checks the lock of the view mode itself. It gives
+`LoadingButton` and the error surface already used by its controller:
+`HilosActionError` for a tracked action, or an existing `HilosFormError` where
+the existing form is the error surface, as the Status cancellation form does.
+The view takes the look of the red button from `submitAvailable`, and the
+modal's `busy` and the footer Cancel from `saving`; on an admin page it checks
+the lock of the view mode itself. It gives
 each opening a tracked action of its own, so that a late refusal leaves no plate
 in the next one, and hands that action `isCurrent`, so that the refusal of an
 opening that is gone still reaches the person as a toast

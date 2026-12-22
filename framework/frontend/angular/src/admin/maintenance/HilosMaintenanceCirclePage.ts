@@ -17,10 +17,13 @@ import {
 import { HilosPages, isHiddenValue, subscribeSignal } from '@hilos/core/base'
 import {
   createHilosMaintenanceActions,
+  createHilosMaintenanceCircleRemove,
   createHilosMaintenanceCircleTable,
   HILOS_MAINTENANCE_CIRCLE_COPY,
   MAINTENANCE_CIRCLE_IDENTIFIER_FIELD,
   MAINTENANCE_CIRCLE_ONLINE_FIELD,
+  type HilosMaintenanceCircleRemove,
+  type HilosMaintenanceCircleRemoveTarget,
   type HilosMaintenanceCircleRow,
   type HilosMaintenanceContext,
 } from '@hilos/core/admin/maintenance'
@@ -36,6 +39,7 @@ import {
   HilosViewportTable,
   LoadingButton,
   createHilosTrackedAction,
+  mirrorHilosSignal,
 } from '@hilos/angular/base'
 
 /**
@@ -87,7 +91,7 @@ import {
             [title]="circleCopy.removeTitle"
             [attr.aria-label]="circleCopy.removeTitle"
             [attr.data-id]="'hilos-maintenance-circle-remove-' + circleKey(row)"
-            (click)="openCircleRemove(row)"
+            (click)="remove().open(row.memberId)"
           >
             <i class="bi bi-trash" aria-hidden="true"></i>
           </button>
@@ -151,16 +155,16 @@ import {
 
       <hilos-modal
         [open]="circleRemoveOpen()"
-        (openChange)="$event ? circleRemoveOpen.set(true) : closeCircleRemove()"
+        (openChange)="$event || remove().close()"
         [title]="circleCopy.removeTitle"
-        [busy]="circleRemove.busy()"
+        [busy]="removeSaving()"
         initialFocus="dialog"
       >
         <hilos-action-error
-          [action]="circleRemove"
+          [action]="circleRemove()"
           [detailsTitle]="circleCopy.removeRefusalTitle"
         />
-        @if (removeShown(); as member) {
+        @if (removeTarget(); as member) {
           <p class="mb-0">
             {{ circleCopy.removeAskBefore }}
             @if (isHiddenValue(member.identifier)) {
@@ -173,15 +177,15 @@ import {
         }
         <p class="mb-0 mt-2 text-body-secondary">{{ circleCopy.removeNote }}</p>
         <hilos-edit-notice
-          [kind]="removeGone() ? 'deleted' : null"
-          [text]="circleCopy.removeGone"
+          [kind]="removeNotice()?.kind ?? null"
+          [text]="removeNotice()?.text ?? ''"
           dataId="hilos-maintenance-circle-remove-notice"
         />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="circleRemove.busy()"
+            [disabled]="removeSaving()"
             data-id="hilos-maintenance-circle-remove-cancel"
             (click)="requestClose()"
           >
@@ -190,16 +194,12 @@ import {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="circleRemove.busy()"
-            [disabled]="removeGone()"
+            [loading]="removeSaving()"
+            [disabled]="!removeAvailable()"
             data-id="hilos-maintenance-circle-remove-confirm"
-            (click)="submitCircleRemove()"
+            (click)="remove().submit(circleRemove().run)"
           >
-            {{
-              removeGone()
-                ? circleCopy.removeGoneConfirm
-                : circleCopy.removeConfirm
-            }}
+            {{ circleCopy.removeConfirm }}
           </button>
         </ng-template>
       </hilos-modal>
@@ -230,59 +230,54 @@ export class HilosMaintenanceCirclePage {
   private readonly actions = computed(() =>
     createHilosMaintenanceActions(this.context()),
   )
-  // The row the remove dialog holds in focus, as it stands now — undefined once it
-  // is gone.
-  private readonly liveRow = signal<HilosMaintenanceCircleRow | undefined>(
-    undefined,
-  )
-
   // The add dialog. It closes on the server's word only: a refusal keeps it open
   // with what was typed, and the named row arrives over the live table.
   protected readonly circleAddOpen = signal(false)
   protected readonly circleAddIdentifier = signal('')
   protected readonly circleAdd = createHilosTrackedAction()
 
-  // The remove dialog. It closes on the server's word only, and the row leaves over
-  // the live table. The dialog holds its row in focus while open.
+  protected readonly remove = computed(() =>
+    createHilosMaintenanceCircleRemove(
+      this.context(),
+      this.circle(),
+      this.actions(),
+    ),
+  )
   protected readonly circleRemoveOpen = signal(false)
-  protected readonly circleRemoveRow = signal<HilosMaintenanceCircleRow | null>(
-    null,
-  )
-  protected readonly circleRemove = createHilosTrackedAction()
-  private readonly removeLive = computed(() =>
-    this.circleRemoveRow() ? this.liveRow() : undefined,
-  )
-  protected readonly removeShown = computed(
-    () => this.removeLive() ?? this.circleRemoveRow(),
-  )
-  // Gone elsewhere. Our own removal in flight is not that: its echo makes the row
-  // a placeholder before the action's ack arrives, and that placeholder is ours.
-  protected readonly removeGone = computed(
-    () =>
-      this.circleRemoveRow() !== null &&
-      !this.circleRemove.busy() &&
-      this.removeLive() === undefined,
-  )
+  protected readonly removeTarget =
+    signal<HilosMaintenanceCircleRemoveTarget | null>(null)
+  protected readonly removeSaving = signal(false)
+  protected readonly removeAvailable = signal(false)
+  protected readonly removeNotice =
+    signal<ReturnType<HilosMaintenanceCircleRemove['notice']['get']>>(null)
+  protected readonly circleRemove = signal(createHilosTrackedAction())
 
   constructor() {
-    // Bind the table to Circle — consuming the window of the page's own answer —
-    // together with its focused-row mirror; a context change or leaving the page
-    // lets the focused row go, drops every listener of the table and closes the
-    // dialogs, which spoke for that table's rows and not for the new one's.
     effect((onCleanup) => {
       const circle = this.circle()
+      const remove = this.remove()
       circle.start()
-      this.liveRow.set(circle.controller.focusedRow.get())
-      const unsubscribe = subscribeSignal(circle.controller.focusedRow, (row) =>
-        this.liveRow.set(row),
-      )
+      remove.start()
+      const stop = [
+        mirrorHilosSignal(remove.openState, this.circleRemoveOpen),
+        mirrorHilosSignal(remove.target, this.removeTarget),
+        mirrorHilosSignal(remove.saving, this.removeSaving),
+        mirrorHilosSignal(remove.submitAvailable, this.removeAvailable),
+        mirrorHilosSignal(remove.notice, this.removeNotice),
+        subscribeSignal(remove.target, (target) => {
+          this.circleRemove.set(
+            createHilosTrackedAction({
+              isCurrent: () =>
+                target !== null && remove.target.get() === target,
+            }),
+          )
+        }),
+      ]
       onCleanup(() => {
-        unsubscribe()
-        circle.controller.releaseFocus()
+        remove.dispose()
+        for (const release of stop) release()
         circle.dispose()
         this.circleAddOpen.set(false)
-        this.circleRemoveOpen.set(false)
-        this.circleRemoveRow.set(null)
       })
     })
   }
@@ -321,36 +316,5 @@ export class HilosMaintenanceCirclePage {
     return isHiddenValue(row.identifier)
       ? `member-${row.memberId}`
       : row.identifier
-  }
-
-  protected openCircleRemove(row: HilosMaintenanceCircleRow): void {
-    // Flush pending and take the row into focus; a row already taken out by
-    // someone else does not open the dialog.
-    const fresh = this.circle().controller.focusRow(String(row.memberId))
-    if (!fresh) {
-      return
-    }
-    this.circleRemove.clearError()
-    this.circleRemoveRow.set(fresh)
-    this.circleRemoveOpen.set(true)
-  }
-
-  protected closeCircleRemove(): void {
-    this.circleRemoveOpen.set(false)
-    this.circle().controller.releaseFocus()
-  }
-
-  protected async submitCircleRemove(): Promise<void> {
-    const row = this.circleRemoveRow()
-    if (!row || this.circleRemove.busy() || this.removeGone()) {
-      return
-    }
-    if (
-      await this.circleRemove.run(
-        this.actions().sendMaintenanceCircleRemove(row.memberId),
-      )
-    ) {
-      this.closeCircleRemove()
-    }
   }
 }

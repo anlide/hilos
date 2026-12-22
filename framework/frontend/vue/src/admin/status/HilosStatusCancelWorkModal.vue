@@ -1,4 +1,4 @@
-<!-- Cancellation follows the live caption of the captured public identity. -->
+<!-- The cancellation names the announcement as it stood when the window opened. -->
 <script setup lang="ts">
 import { formatMoment, hilosReaderDisplay, hilosToasts } from '@hilos/core/base'
 import type { HilosStatusWorkCancel } from '@hilos/core/admin/status'
@@ -17,7 +17,9 @@ const props = defineProps<{
 const opened = useSignal(props.controller.opened)
 const target = useSignal(props.controller.target)
 const busy = useSignal(props.controller.busy)
+const submitAvailable = useSignal(props.controller.submitAvailable)
 const canSubmit = useSignal(props.controller.canSubmit)
+const notice = useSignal(props.controller.notice)
 const blockedReason = useSignal(props.controller.blockedReason)
 const error = useSignal(props.controller.error)
 const failure = useSignal(props.controller.failure)
@@ -54,7 +56,7 @@ async function submit(): Promise<void> {
     @update:model-value="controller.close()"
   >
     <form
-      v-if="opened"
+      v-if="opened && target"
       :id="formId"
       aria-label="Cancel scheduled maintenance"
       :aria-describedby="descriptionId"
@@ -74,9 +76,9 @@ async function submit(): Promise<void> {
         class="fw-semibold text-break"
         data-id="hilos-status-work-cancel-target"
       >
-        {{ target?.title ?? 'Announcement unavailable' }}
+        {{ target.title }}
       </p>
-      <p v-if="target" data-id="hilos-status-work-cancel-interval">
+      <p data-id="hilos-status-work-cancel-interval">
         {{ moment(target.startsAt) }} – {{ moment(target.endsAt) }}
       </p>
       <p :id="descriptionId" class="mb-0 text-body-secondary">
@@ -84,8 +86,8 @@ async function submit(): Promise<void> {
         notified of the cancellation.
       </p>
       <HilosEditNotice
-        :kind="blockedReason ? 'deleted' : null"
-        :text="blockedReason ?? ''"
+        :kind="notice?.kind ?? (blockedReason ? 'deleted' : null)"
+        :text="notice?.text ?? blockedReason ?? ''"
         data-id="hilos-status-work-cancel-blocked"
       />
     </form>
@@ -104,12 +106,11 @@ async function submit(): Promise<void> {
         type="submit"
         class="btn-danger"
         :loading="busy"
-        :disabled="!busy && !canSubmit"
+        :disabled="!busy && (!submitAvailable || !canSubmit)"
         data-id="hilos-status-work-cancel-confirm"
-        >{{
-          !busy && target === undefined ? 'Deleted' : 'Cancel maintenance'
-        }}</LoadingButton
       >
+        Cancel maintenance
+      </LoadingButton>
     </template>
   </HilosModal>
 </template>

@@ -19,11 +19,12 @@ const props = defineProps<{
   controller: HilosStatusSubscriberController
 }>()
 const dialog = useSignal(props.controller.dialog)
-const target = useSignal(props.controller.target)
 const busy = useSignal(props.controller.busy)
 const error = useSignal(props.controller.error)
 const failure = useSignal(props.controller.failure)
+const notice = useSignal(props.controller.notice)
 const blockedReason = useSignal(props.controller.blockedReason)
+const submitAvailable = useSignal(props.controller.submitAvailable)
 const canSubmit = useSignal(props.controller.canSubmit)
 const copyText = computed(() => {
   const detail = failure.value?.errorDetail
@@ -79,8 +80,8 @@ async function submit(): Promise<void> {
         {{ HILOS_STATUS_SUBSCRIBERS_COPY.removeHint }}
       </p>
       <HilosEditNotice
-        :kind="blockedReason ? 'deleted' : null"
-        :text="blockedReason ?? ''"
+        :kind="notice?.kind ?? (blockedReason ? 'deleted' : null)"
+        :text="notice?.text ?? blockedReason ?? ''"
         data-id="hilos-status-subscriber-remove-blocked"
       />
     </form>
@@ -99,14 +100,11 @@ async function submit(): Promise<void> {
         type="submit"
         class="btn-danger"
         :loading="busy"
-        :disabled="!busy && !canSubmit"
+        :disabled="!busy && (!submitAvailable || !canSubmit)"
         data-id="hilos-status-subscriber-remove-confirm"
-        >{{
-          !busy && target === null
-            ? HILOS_STATUS_SUBSCRIBERS_COPY.deletedLabel
-            : HILOS_STATUS_SUBSCRIBERS_COPY.removeConfirm
-        }}</LoadingButton
       >
+        {{ HILOS_STATUS_SUBSCRIBERS_COPY.removeConfirm }}
+      </LoadingButton>
     </template>
   </HilosModal>
 </template>

@@ -22,6 +22,8 @@ const props = defineProps<{
   resendAt: number | null
   /** Whether this window is ordering a code now. */
   busy: boolean
+  /** Whether another send is unavailable while delivery details stay readable. */
+  sendAgainDisabled?: boolean
   /** Data-id of the whole block; the row and controls derive theirs from it. */
   dataId: string
 }>()
@@ -118,7 +120,7 @@ onUnmounted(() => {
         v-else-if="hasSend"
         type="button"
         class="btn btn-link btn-sm p-0"
-        :disabled="locked"
+        :disabled="locked || sendAgainDisabled"
         :aria-busy="busy || undefined"
         :data-id="`${dataId}-again`"
         @click="emit('send-again')"

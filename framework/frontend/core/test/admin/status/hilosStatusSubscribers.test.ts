@@ -578,10 +578,15 @@ describe('Status subscribers viewport and page state', () => {
     expect(h.state.counts.get()).toEqual({ confirmedCount: 0, pendingCount: 1 })
     expect(h.facets).toEqual([[page, tableKey, { confirmed: [true, false] }]])
     h.controller.open('7')
-    expect(h.controller.dialog.get()?.email).toBe(HIDDEN_VALUE)
+    expect(h.controller.dialog.get()).toEqual({
+      subscriberId: 7,
+      email: HIDDEN_VALUE,
+    })
     expect(h.controller.blockedReason.get()).toBe(
       HILOS_VIEW_MODE_COPY.explanation,
     )
+    expect(h.controller.submitAvailable.get()).toBe(false)
+    expect(h.controller.notice.get()).toBeNull()
     expect(await h.controller.submit()).toBe(false)
     expect(h.sent).toEqual([])
     const requests = h.viewports.length
@@ -725,7 +730,7 @@ describe('Status remove subscriber controller', () => {
     h.dispose()
   })
 
-  it('keeps the captured identity through reorder, replacement and delete/recreate of the same email', async () => {
+  it('keeps a changed email blocked even if it changes back, and upgrades to deleted when the row leaves', async () => {
     const h = setup()
     h.window([row(), row({ ...subscriber, id: 8, email: 'other@example.net' })])
     h.controller.open('7')
@@ -737,11 +742,20 @@ describe('Status remove subscriber controller', () => {
       subscriberId: 7,
       email: 'reader@example.net',
     })
+    expect(h.controller.notice.get()).toEqual({
+      kind: 'conflict',
+      text: HILOS_STATUS_SUBSCRIBERS_COPY.changed,
+    })
+    h.window([row()])
+    expect(h.controller.notice.get()?.kind).toBe('conflict')
+    expect(h.controller.submitAvailable.get()).toBe(false)
+    expect(await h.controller.submit()).toBe(false)
     h.delta({ kind: 'row_removed', rowKey: '7', reason: 'deleted' })
     expect(h.controller.target.get()).toBeNull()
-    expect(h.controller.blockedReason.get()).toBe(
-      HILOS_STATUS_SUBSCRIBERS_COPY.deleted,
-    )
+    expect(h.controller.notice.get()).toEqual({
+      kind: 'deleted',
+      text: HILOS_STATUS_SUBSCRIBERS_COPY.deleted,
+    })
     expect(await h.controller.submit()).toBe(false)
     h.window([row({ ...subscriber, id: 9 })])
     expect(h.controller.dialog.get()?.subscriberId).toBe(7)
@@ -749,6 +763,48 @@ describe('Status remove subscriber controller', () => {
     expect(h.sent).toEqual([])
     h.dispose()
   })
+
+  it.each([true, false])(
+    'keeps the window busy through the row update while settling an answer (success: %s)',
+    async (success) => {
+      const h = setup()
+      try {
+        h.window()
+        h.controller.open('7')
+        const notices = vi.fn()
+        const off = subscribeSignal(h.controller.notice, notices)
+        const submit = h.controller.submit()
+        const reason = 'This subscriber cannot be removed.'
+        h.answer(success, success ? {} : { reason })
+        await Promise.resolve()
+        h.delta({
+          kind: 'row_removed',
+          rowKey: '7',
+          reason: 'deleted',
+          own: success,
+        })
+        expect(h.controller.busy.get()).toBe(true)
+        expect(h.controller.submitAvailable.get()).toBe(true)
+        expect(h.controller.dialog.get()?.email).toBe(subscriber.email)
+        expect(h.controller.blockedReason.get()).toBeNull()
+        expect(notices).not.toHaveBeenCalled()
+        expect(await submit).toBe(success)
+        expect(h.controller.busy.get()).toBe(false)
+        if (success) {
+          expect(h.controller.dialog.get()).toBeNull()
+          expect(notices).not.toHaveBeenCalled()
+        } else {
+          expect(h.controller.dialog.get()?.email).toBe(subscriber.email)
+          expect(h.controller.error.get()).toBe(reason)
+          expect(h.controller.notice.get()?.kind).toBe('deleted')
+          expect(h.controller.submitAvailable.get()).toBe(false)
+        }
+        off()
+      } finally {
+        h.dispose()
+      }
+    },
+  )
 
   it.each(['disconnect', 'freeze', 'viewer', 'stale', 'frozen-window'])(
     'blocks new removals under %s and retains the captured dialog',
@@ -769,6 +825,7 @@ describe('Status remove subscriber controller', () => {
         h.emit('tableViewportFrozen', { data: { page, tableKey, since: 1 } })
       expect(h.controller.canSubmit.get()).toBe(false)
       expect(h.controller.blockedReason.get()).not.toBeNull()
+      expect(h.controller.notice.get()).toBeNull()
       expect(await h.controller.submit()).toBe(false)
       expect(h.controller.dialog.get()?.subscriberId).toBe(7)
       expect(h.sent).toEqual([])

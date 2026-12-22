@@ -12,6 +12,7 @@ import {
   dismissToasts,
   expectHiddenUserTimeZones,
   expectHilosUserBlockSettled,
+  expectHilosUserBlockStale,
   expectHilosUserOverview,
   expectHilosUserOverviewAccessibility,
   expectSessionRotation,
@@ -1063,7 +1064,7 @@ test("shows a person's standing on the card and in the takeover strip", async ({
   }
 })
 
-test('closes an idle block confirmation when another tab changes the block', async ({
+test('keeps an idle block confirmation open when another tab changes the block', async ({
   page,
   browser,
 }) => {
@@ -1116,7 +1117,7 @@ test('closes an idle block confirmation when another tab changes the block', asy
           pageB.getByTestId('hilos-user-lifecycle-confirm'),
         )
         await expectHilosUserBlockSettled(expect, pageB, true)
-        await expectHilosUserBlockSettled(expect, page, true)
+        await expectHilosUserBlockStale(expect, page, true)
 
         await expect(
           targetRow.getByText('Blocked', { exact: true }),
@@ -1144,7 +1145,7 @@ test('closes an idle block confirmation when another tab changes the block', asy
           pageB.getByTestId('hilos-user-lifecycle-confirm'),
         )
         await expectHilosUserBlockSettled(expect, pageB, false)
-        await expectHilosUserBlockSettled(expect, page, false)
+        await expectHilosUserBlockStale(expect, page, false)
 
         await expect(
           targetRow.getByText('Blocked', { exact: true }),

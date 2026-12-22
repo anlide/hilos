@@ -5,7 +5,10 @@ import HilosFormError from '../HilosFormError.vue'
 import HilosSendProgress from '../HilosSendProgress.vue'
 import { useSignal } from '../useSignal.js'
 
-const props = defineProps<{ controller: HilosStepUpStep }>()
+const props = defineProps<{
+  controller: HilosStepUpStep
+  actionsDisabled?: boolean
+}>()
 const opening = useSignal(props.controller.opening)
 const code = useSignal(props.controller.code)
 const password = useSignal(props.controller.password)
@@ -53,6 +56,7 @@ function copy(template: string): string {
         :to="opening.destination ?? ''"
         :resend-at="resendAt"
         :busy="busy"
+        :send-again-disabled="actionsDisabled"
         data-id="step-up-send"
         @send-again="void controller.sendAgain()"
       />
@@ -64,6 +68,7 @@ function copy(template: string): string {
         inputmode="numeric"
         data-id="step-up-code"
         data-autofocus
+        :disabled="actionsDisabled"
         :value="code"
         @input="controller.code.set(($event.target as HTMLInputElement).value)"
       />
@@ -73,6 +78,7 @@ function copy(template: string): string {
           type="button"
           class="btn btn-sm btn-link p-0 ms-1"
           data-id="step-up-backup-toggle"
+          :disabled="actionsDisabled"
           @click="controller.backupCode.set(!backupCode)"
         >
           {{
@@ -92,6 +98,7 @@ function copy(template: string): string {
         autocomplete="current-password"
         data-id="step-up-password"
         data-autofocus
+        :disabled="actionsDisabled"
         :value="password"
         @input="
           controller.password.set(($event.target as HTMLInputElement).value)

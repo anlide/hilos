@@ -7,9 +7,13 @@ import { useSignal } from '../useSignal.js'
 
 export interface HilosStepUpStepProps {
   controller: HilosStepUpController
+  actionsDisabled?: boolean
 }
 
-export function HilosStepUpStep({ controller }: HilosStepUpStepProps) {
+export function HilosStepUpStep({
+  controller,
+  actionsDisabled = false,
+}: HilosStepUpStepProps) {
   const opening = useSignal(controller.opening)
   const code = useSignal(controller.code)
   const password = useSignal(controller.password)
@@ -50,6 +54,7 @@ export function HilosStepUpStep({ controller }: HilosStepUpStepProps) {
               to={opening.destination ?? ''}
               resendAt={resendAt}
               busy={busy}
+              sendAgainDisabled={actionsDisabled}
               dataId="step-up-send"
               onSendAgain={() => void controller.sendAgain()}
             />
@@ -64,6 +69,7 @@ export function HilosStepUpStep({ controller }: HilosStepUpStepProps) {
             inputMode="numeric"
             data-id="step-up-code"
             data-autofocus
+            disabled={actionsDisabled}
             value={code}
             onChange={(event) => controller.code.set(event.target.value)}
           />
@@ -74,6 +80,7 @@ export function HilosStepUpStep({ controller }: HilosStepUpStepProps) {
                 type="button"
                 className="btn btn-sm btn-link p-0 ms-1"
                 data-id="step-up-backup-toggle"
+                disabled={actionsDisabled}
                 onClick={() => controller.backupCode.set(!backupCode)}
               >
                 {backupCode
@@ -95,6 +102,7 @@ export function HilosStepUpStep({ controller }: HilosStepUpStepProps) {
             autoComplete="current-password"
             data-id="step-up-password"
             data-autofocus
+            disabled={actionsDisabled}
             value={password}
             onChange={(event) => controller.password.set(event.target.value)}
           />

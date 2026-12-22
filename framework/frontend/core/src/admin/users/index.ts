@@ -1,6 +1,12 @@
 // @hilos/core/admin/users: lazy section APIs.
 
 export {
+  createHilosUserLifecycleWindow,
+  type HilosUserLifecycleWindow,
+  type HilosUserLifecycleWindowTarget,
+} from './hilosUserLifecycleWindow.js'
+
+export {
   toHilosPresence,
   hilosPresenceBadge,
   HILOS_PRESENCE_WIDEST_LABEL,

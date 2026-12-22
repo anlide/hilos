@@ -22,6 +22,8 @@ export interface HilosSendProgressProps {
   resendAt: number | null
   /** Whether this window is ordering a code now. */
   busy: boolean
+  /** Whether another send is unavailable while delivery details stay readable. */
+  sendAgainDisabled?: boolean
   /** Data-id of the whole block; the row and controls derive theirs from it. */
   dataId: string
   /** Called when the person asks for another code. */
@@ -34,6 +36,7 @@ export function HilosSendProgress({
   to,
   resendAt,
   busy,
+  sendAgainDisabled = false,
   dataId,
   onSendAgain,
 }: HilosSendProgressProps) {
@@ -117,7 +120,7 @@ export function HilosSendProgress({
             <button
               type="button"
               className="btn btn-link btn-sm p-0"
-              disabled={locked}
+              disabled={locked || sendAgainDisabled}
               aria-busy={busy || undefined}
               data-id={`${dataId}-again`}
               onClick={onSendAgain}

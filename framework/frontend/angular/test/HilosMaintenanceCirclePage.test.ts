@@ -39,6 +39,7 @@ import { HilosMaintenanceCirclePage as exportedPage } from '@hilos/angular/admin
 import { HilosMaintenanceCirclePage } from '../src/admin/maintenance/HilosMaintenanceCirclePage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 import { registerMaintenanceCircleAddCases } from '../../test/maintenanceCircleAddCases.js'
+import { registerMaintenanceCircleRemoveCases } from '../../test-support/maintenanceCircleRemoveCases.js'
 
 const CIRCLE_TABLE = 'hilosVerifierCircle'
 const MAINTENANCE_LEAD =
@@ -472,6 +473,28 @@ registerMaintenanceCircleAddCases({ it, expect }, async () => {
   }
 })
 
+registerMaintenanceCircleRemoveCases({ it, expect }, async (identifier) => {
+  const { actions, dispatched } = makeActions()
+  const { context, pushUpdate } = seededContext(
+    [{ ...ANN, identifier }],
+    actions,
+  )
+  const fixture = mountPage(context)
+
+  return {
+    root: document.body,
+    dispatched,
+    updateIdentifier: (next) => pushUpdate({ ...ANN, identifier: next }),
+    async change(change) {
+      change()
+      await settled(fixture)
+    },
+    async unmount() {
+      leavePage()
+    },
+  }
+})
+
 describe('HilosMaintenanceCirclePage', () => {
   it('is exported by the maintenance entry and draws the first window of its own answer without asking for one', () => {
     expect(exportedPage).toBe(HilosMaintenanceCirclePage)
@@ -725,9 +748,7 @@ describe('HilosMaintenanceCirclePage', () => {
         '[data-id="hilos-maintenance-circle-remove-notice"]',
       )?.textContent,
     ).toContain(HILOS_MAINTENANCE_CIRCLE_COPY.removeGone)
-    expect(removeConfirm()?.textContent?.trim()).toBe(
-      HILOS_MAINTENANCE_CIRCLE_COPY.removeGoneConfirm,
-    )
+    expect(removeConfirm()?.textContent?.trim()).toBe('Remove')
     expect(removeConfirm()?.disabled).toBe(true)
     // The address the dialog opened with stays on screen.
     expect(document.querySelector('[data-id="modal"] code')?.textContent).toBe(

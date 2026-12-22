@@ -29,6 +29,7 @@ import {
   hilosMaintenanceWatchdogThresholds,
   resolveHilosMaintenanceCircleRow,
 } from '../../../src/admin/maintenance/hilosMaintenance.js'
+import { createHilosMaintenanceCircleRemove } from '../../../src/admin/maintenance/hilosMaintenanceCircleRemove.js'
 import { createHilosMaintenanceNodesTable } from '../../../src/admin/maintenance/hilosMaintenanceNodes.js'
 import { createHilosMaintenanceWordsTable } from '../../../src/admin/maintenance/hilosMaintenanceWords.js'
 import { HILOS_TABLE_ACTIONS_KEY } from '../../../src/table/hilosTableColumn.js'
@@ -50,6 +51,7 @@ import { createHilosConnection } from '../../../src/connection/createHilosConnec
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../../src/protocol/constants.js'
 import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
@@ -620,6 +622,99 @@ describe('createHilosMaintenanceCircleTable', () => {
       rendered[0]?.rendered,
     )
   })
+})
+
+describe('createHilosMaintenanceCircleRemove', () => {
+  const memberId = 7
+  const rowKey = String(memberId)
+  const address = 'ann@example.test'
+  const user = { type: 'users', id: '1' }
+
+  function circleRemoval() {
+    const connection = new MaintenanceCircleConnection()
+    const scopes = new ScopeManager()
+    scopes.openPage(HilosPages.MAINTENANCE_CIRCLE)
+    const context = {
+      connection: connection.connection,
+      scopes,
+      actions: new ActionLifecycle(connection.connection),
+    }
+    const circle = createHilosMaintenanceCircleTable(
+      context,
+      circleView(),
+      HilosPages.MAINTENANCE_CIRCLE,
+    )
+    circle.controller.ingestSubscriptionWindow(
+      [circleRow(rowKey, { identifier: address })],
+      1,
+      true,
+      null,
+      null,
+      25,
+      undefined,
+      {},
+      [],
+    )
+    const remove = createHilosMaintenanceCircleRemove(context, circle)
+    remove.start()
+    return { remove, controller: circle.controller, scopes }
+  }
+
+  it('takes the fresh address on open and releases table focus when the page scope changes', () => {
+    const { remove, controller, scopes } = circleRemoval()
+    const renamed = 'ann.new@example.test'
+    try {
+      controller.ingestDelta({
+        kind: 'row_updated',
+        rowKey,
+        row: circleRow(rowKey, { identifier: renamed }),
+      })
+      expect(remove.open(memberId)).toBe(true)
+      expect(remove.target.get()).toEqual({ memberId, identifier: renamed })
+      expect(remove.canSubmit.get()).toBe(true)
+
+      scopes.openPage(HilosPages.MAINTENANCE_CIRCLE)
+      expect(remove.openState.get()).toBe(false)
+      expect(remove.target.get()).toBeNull()
+      expect(controller.focusedRow.get()).toBeUndefined()
+    } finally {
+      remove.dispose()
+    }
+  })
+
+  it.each([true, false])(
+    'judges a hidden address according to whether the admin keeps full access (%s)',
+    (keepFullAccess) => {
+      const { remove, controller, scopes } = circleRemoval()
+      scopes.session.data.set('currentUser', user)
+      scopes.session.data.set('adminViewMode', true)
+      scopes.session.entities.upsert(user, { admin: true })
+      const releaseAccess = bindAdminAccess(scopes)
+      try {
+        expect(remove.open(memberId)).toBe(true)
+        scopes.session.entities.upsert(user, { admin: keepFullAccess })
+        controller.ingestDelta({
+          kind: 'row_updated',
+          rowKey,
+          row: circleRow(rowKey, { identifier: { _hidden: true } }),
+        })
+
+        expect(remove.target.get()).toEqual({ memberId, identifier: address })
+        expect(remove.notice.get()).toEqual(
+          keepFullAccess
+            ? {
+                kind: 'conflict',
+                text: 'This verifier changed. Close this window and confirm again.',
+              }
+            : null,
+        )
+        expect(remove.submitAvailable.get()).toBe(!keepFullAccess)
+      } finally {
+        remove.dispose()
+        releaseAccess()
+      }
+    },
+  )
 })
 
 describe('createHilosMaintenanceActions', () => {

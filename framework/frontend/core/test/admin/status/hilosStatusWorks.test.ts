@@ -1090,7 +1090,7 @@ describe('Works create, edit and cancel', () => {
     }
   })
 
-  it('keeps focus and the draft through Apply and an unrelated viewport, then cancels using the live caption/version', async () => {
+  it('keeps focus and the draft through Apply and an unrelated viewport, then cancels with the live version', async () => {
     const h = setup()
     try {
       h.window([
@@ -1118,8 +1118,9 @@ describe('Works create, edit and cancel', () => {
       h.edit.close()
       h.window()
       h.cancel.open('7')
-      h.update({ title: 'Live caption', version: 4 })
-      expect(h.cancel.target.get()?.title).toBe('Live caption')
+      h.update({ description: 'Live description', version: 4 })
+      expect(h.cancel.target.get()?.title).toBe(announcement.title)
+      expect(h.cancel.canSubmit.get()).toBe(true)
       const pending = h.cancel.submit()
       expect(h.sent[0]).toEqual({
         action: 'hilos_status_work_cancel',
@@ -1132,16 +1133,106 @@ describe('Works create, edit and cancel', () => {
       })
       expect(await h.cancel.submit()).toBe(false)
       expect(h.cancel.opened.get()).toBe(true)
+      const notices = vi.fn()
+      const off = subscribeSignal(h.cancel.notice, notices)
       h.delta({
         kind: 'row_removed',
         rowKey: '7',
         reason: 'deleted',
         own: true,
       })
+      expect(h.cancel.submitAvailable.get()).toBe(true)
+      expect(h.cancel.target.get()?.title).toBe(announcement.title)
+      expect(h.cancel.blockedReason.get()).toBeNull()
+      expect(notices).not.toHaveBeenCalled()
       h.answer(true)
       expect(await pending).toBe(true)
       expect(h.cancel.opened.get()).toBe(false)
+      expect(notices).not.toHaveBeenCalled()
+      off()
       expect(h.table.controller.rows.get()[0]?.placeholder).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it.each([
+    { title: 'Revised announcement' },
+    { startsAt: announcement.startsAt + 1_000 },
+    { endsAt: announcement.endsAt + 1_000 },
+  ])(
+    'keeps the captured cancellation blocked after %o changes back',
+    async (change) => {
+      const h = setup()
+      try {
+        h.window()
+        expect(h.cancel.open('7')).toBe(true)
+        const captured = h.cancel.target.get()
+        h.update({ ...change, version: 2 })
+        expect(h.cancel.target.get()).toBe(captured)
+        expect(h.cancel.notice.get()).toEqual({
+          kind: 'conflict',
+          text: HILOS_STATUS_WORK_ACTION_COPY.cancelChanged,
+        })
+        h.update({ ...announcement, version: 3 })
+        expect(h.cancel.notice.get()?.kind).toBe('conflict')
+        expect(h.cancel.submitAvailable.get()).toBe(false)
+        expect(await h.cancel.submit()).toBe(false)
+        expect(h.sent).toEqual([])
+        h.cancel.close()
+        expect(h.cancel.open('7')).toBe(true)
+        expect(h.cancel.notice.get()).toBeNull()
+        expect(h.cancel.canSubmit.get()).toBe(true)
+      } finally {
+        h.dispose()
+      }
+    },
+  )
+
+  it('watches the captured work again after a refusal arrives before the row goes away', async () => {
+    const h = setup()
+    try {
+      h.window()
+      h.cancel.open('7')
+      const captured = h.cancel.target.get()
+      const pending = h.cancel.submit()
+      h.answer(false, refusal)
+      await Promise.resolve()
+      h.delta({ kind: 'row_removed', rowKey: '7', reason: 'deleted' })
+      expect(h.cancel.busy.get()).toBe(true)
+      expect(h.cancel.submitAvailable.get()).toBe(true)
+      expect(h.cancel.notice.get()).toBeNull()
+      expect(await pending).toBe(false)
+      expect(h.cancel.busy.get()).toBe(false)
+      expect(h.cancel.opened.get()).toBe(true)
+      expect(h.cancel.target.get()).toBe(captured)
+      expect(h.cancel.error.get()).toBe(refusal.reason)
+      expect(h.cancel.notice.get()).toEqual({
+        kind: 'deleted',
+        text: HILOS_STATUS_WORK_ACTION_COPY.cancelDeleted,
+      })
+      expect(h.cancel.submitAvailable.get()).toBe(false)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('keeps the cancellation open with the local failure when dispatch throws', async () => {
+    const h = setup()
+    try {
+      h.window()
+      h.cancel.open('7')
+      vi.spyOn(h.context.actions, 'dispatch').mockImplementationOnce(() => {
+        throw new Error('Socket send failed.')
+      })
+      expect(await h.cancel.submit()).toBe(false)
+      expect(h.cancel.opened.get()).toBe(true)
+      expect(h.cancel.busy.get()).toBe(false)
+      expect(h.cancel.error.get()).toBe(
+        HILOS_STATUS_WORK_ACTION_COPY.localFailure,
+      )
+      expect(h.cancel.canSubmit.get()).toBe(true)
+      expect(h.sent).toEqual([])
     } finally {
       h.dispose()
     }
@@ -1181,7 +1272,7 @@ describe('Works create, edit and cancel', () => {
           )
         expect(await h.cancel.submit()).toBe(false)
         expect(h.cancel.blockedReason.get()).toBe(
-          HILOS_STATUS_WORK_ACTION_COPY.gone,
+          HILOS_STATUS_WORK_ACTION_COPY.cancelDeleted,
         )
         expect(h.sent).toEqual([])
       } finally {
@@ -1458,7 +1549,7 @@ describe('Works create, edit and cancel', () => {
       h.answer(true, {}, 0)
       expect(await first).toBe(false)
       expect(h.cancel.opened.get()).toBe(true)
-      expect(h.cancel.target.get()?.id).toBe(8)
+      expect(h.cancel.target.get()?.workId).toBe(8)
       expect(h.cancel.success.get()).toBeNull()
       expect(h.cancel.busy.get()).toBe(false)
       expect(toast).not.toHaveBeenCalled()
@@ -1470,7 +1561,7 @@ describe('Works create, edit and cancel', () => {
       h.answer(false, refusal, 1)
       expect(await second).toBe(false)
       expect(h.cancel.opened.get()).toBe(true)
-      expect(h.cancel.target.get()?.id).toBe(7)
+      expect(h.cancel.target.get()?.workId).toBe(7)
       expect(h.cancel.error.get()).toBeNull()
       expect(h.cancel.failure.get()).toBeNull()
       expect(h.cancel.busy.get()).toBe(false)

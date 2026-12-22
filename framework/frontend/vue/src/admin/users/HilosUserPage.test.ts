@@ -70,6 +70,7 @@ import HilosHideable from '../../HilosHideable.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 import { turnThePage } from '../../../../test-support/pageTurnFixtures.js'
+import { registerUserLifecycleProofCases } from '../../../../test-support/userLifecycleProofCases.js'
 
 /**
  * Navigation uses the production page identity and live instance-name binding.
@@ -143,7 +144,7 @@ function userContext(
     candidateUnverifiedPasswordAddress?: string | null
     candidateNameHidden?: boolean
     candidateIdentitiesHidden?: boolean
-    stepUp?: 'skip' | 'ask' | 'refused'
+    stepUp?: 'skip' | 'ask' | 'ask-email' | 'refused'
     scopes?: ScopeManager
     currentUserId?: number
     graceDays?: Hideable<number>
@@ -298,6 +299,7 @@ function userContext(
       },
     })
   }
+  const resendAt = Date.now()
   // The server's word on the step, answered on the next microtask as a socket would.
   const answerStepUp = (action: string, requestId?: string): void => {
     const stepUp = options.stepUp ?? 'skip'
@@ -318,9 +320,15 @@ function userContext(
       reply:
         action === 'hilos_step_up_start'
           ? {
-              required: stepUp === 'ask',
+              required: stepUp === 'ask' || stepUp === 'ask-email',
               purpose: 'grant admin rights',
-              method: 'password',
+              method: stepUp === 'ask-email' ? 'email_code' : 'password',
+              ...(stepUp === 'ask-email'
+                ? {
+                    destination: 'admin@example.test',
+                    send: { sent: true, resendAt, expiresAt: null },
+                  }
+                : {}),
             }
           : undefined,
     })
@@ -2989,7 +2997,7 @@ describe('HilosUserPage lifecycle', () => {
     expect(find('hilos-user-lifecycle-confirm')).toBeNull()
   })
 
-  it('closes idle confirmation modals when background data invalidates the choice across all three pairs in both directions', async () => {
+  it('keeps all six idle confirmations open until Cancel when the choice is withdrawn', async () => {
     const { context, standingFrame, renameElsewhere } = userContext()
     context.scopes.session.data.set('currentUser', { type: 'user', id: 99 })
     context.scopes.page()?.data.set('accountDeletionGraceDays', 30)
@@ -3015,6 +3023,23 @@ describe('HilosUserPage lifecycle', () => {
       await settle()
     }
     const initialDispatchCount = vi.spyOn(context.actions, 'dispatch')
+    const expectStale = (message: string) => {
+      expect(find('modal')).not.toBeNull()
+      expect(find('hilos-user-lifecycle-notice')?.textContent).toContain(
+        message,
+      )
+      expect(
+        find('hilos-user-lifecycle-confirm')?.hasAttribute('disabled'),
+      ).toBe(true)
+      expect(
+        find('hilos-user-lifecycle-cancel')?.hasAttribute('disabled'),
+      ).toBe(false)
+    }
+    const cancelStale = async () => {
+      expectStale('This action is no longer available.')
+      await click('hilos-user-lifecycle-cancel')
+      expect(find('modal')).toBeNull()
+    }
 
     // 1. Admin pair: grant -> admin becomes true
     let dispatches: number
@@ -3026,7 +3051,7 @@ describe('HilosUserPage lifecycle', () => {
         .page()
         ?.entities.upsert({ type: 'user', id: 1 }, { admin: true })
     })
-    expect(find('modal')).toBeNull()
+    await cancelStale()
     expect(initialDispatchCount.mock.calls.length).toBe(dispatches)
     expect(initialDispatchCount).not.toHaveBeenCalledWith(
       'hilos_user_admin_set',
@@ -3042,7 +3067,7 @@ describe('HilosUserPage lifecycle', () => {
         .page()
         ?.entities.upsert({ type: 'user', id: 1 }, { admin: false })
     })
-    expect(find('modal')).toBeNull()
+    await cancelStale()
     expect(initialDispatchCount.mock.calls.length).toBe(dispatches)
     expect(initialDispatchCount).not.toHaveBeenCalledWith(
       'hilos_user_admin_set',
@@ -3059,7 +3084,7 @@ describe('HilosUserPage lifecycle', () => {
         accountStanding: standing({ shown: 'blocked', blocked: true }),
       })
     })
-    expect(find('modal')).toBeNull()
+    await cancelStale()
     expect(initialDispatchCount.mock.calls.length).toBe(dispatches)
     expect(initialDispatchCount).not.toHaveBeenCalledWith(
       'hilos_user_block_set',
@@ -3076,7 +3101,7 @@ describe('HilosUserPage lifecycle', () => {
         accountStanding: standing({ shown: 'none', blocked: false }),
       })
     })
-    expect(find('modal')).toBeNull()
+    await cancelStale()
     expect(initialDispatchCount.mock.calls.length).toBe(dispatches)
     expect(initialDispatchCount).not.toHaveBeenCalledWith(
       'hilos_user_block_set',
@@ -3096,7 +3121,7 @@ describe('HilosUserPage lifecycle', () => {
         }),
       })
     })
-    expect(find('modal')).toBeNull()
+    await cancelStale()
     expect(initialDispatchCount.mock.calls.length).toBe(dispatches)
     expect(initialDispatchCount).not.toHaveBeenCalledWith(
       'hilos_user_deletion_set',
@@ -3116,26 +3141,42 @@ describe('HilosUserPage lifecycle', () => {
         }),
       })
     })
-    expect(find('modal')).toBeNull()
+    await cancelStale()
     expect(initialDispatchCount.mock.calls.length).toBe(dispatches)
     expect(initialDispatchCount).not.toHaveBeenCalledWith(
       'hilos_user_deletion_set',
       expect.anything(),
     )
 
-    // Independent update (rename) keeps modal open
+    // A name change leaves the original confirmation visible and disabled.
     await click('hilos-user-block-open')
     expect(find('modal')).not.toBeNull()
     await change(() => {
       renameElsewhere('Bob')
     })
-    expect(find('modal')).not.toBeNull()
+    expectStale('This account changed. Close this window and confirm again.')
+    await click('hilos-user-lifecycle-cancel')
+    expect(find('modal')).toBeNull()
+
+    await click('hilos-user-deletion-open')
+    expect(find('modal')?.textContent).toContain('30 days')
+    await change(() => {
+      context.scopes.page()?.data.set('accountDeletionGraceDays', 45)
+    })
+    expectStale('This account changed. Close this window and confirm again.')
+    expect(find('modal')?.textContent).toContain('30 days')
+    await change(() => {
+      context.scopes.page()?.data.set('accountDeletionGraceDays', 30)
+    })
+    expectStale('This account changed. Close this window and confirm again.')
     await click('hilos-user-lifecycle-cancel')
     expect(find('modal')).toBeNull()
   })
 
-  it('closes the modal if choice is invalidated during delayed step-up opening', async () => {
-    const { context, standingFrame } = userContext(false, { stepUp: 'ask' })
+  registerUserLifecycleProofCases({ it, expect, vi }, () => {
+    const { context, standingFrame, sent } = userContext(false, {
+      stepUp: 'ask-email',
+    })
     context.scopes.session.data.set('currentUser', { type: 'user', id: 99 })
     const wrapper = mount(HilosUserPage, {
       props: { context: markRaw(context) },
@@ -3145,34 +3186,23 @@ describe('HilosUserPage lifecycle', () => {
       },
     })
     mounted.push(wrapper)
-    const find = modalEl
-    const settle = async () => {
-      await nextTick()
-      await flushPromises()
+    return {
+      find: modalEl,
+      async change(update) {
+        update()
+        await nextTick()
+        await flushPromises()
+      },
+      withdrawBlock: () =>
+        standingFrame({
+          userId: 1,
+          accountStanding: standing({ shown: 'blocked', blocked: true }),
+        }),
+      sent,
     }
-    const change = async (fn: () => void) => {
-      fn()
-      await settle()
-    }
-    const click = async (id: string) => {
-      find(id)?.click()
-      await settle()
-    }
-
-    await click('hilos-user-block-open')
-    expect(find('hilos-user-lifecycle-step-up')).not.toBeNull()
-
-    // Standing changes while step-up prompt is open
-    await change(() => {
-      standingFrame({
-        userId: 1,
-        accountStanding: standing({ shown: 'blocked', blocked: true }),
-      })
-    })
-    expect(find('modal')).toBeNull()
   })
 
-  it('closes the modal when user row disappears', async () => {
+  it('keeps the confirmation open with a notice when the user row disappears', async () => {
     const { context, removeRow } = userContext()
     context.scopes.session.data.set('currentUser', { type: 'user', id: 99 })
     const wrapper = mount(HilosUserPage, {
@@ -3203,6 +3233,14 @@ describe('HilosUserPage lifecycle', () => {
     await change(() => {
       removeRow()
     })
+    expect(find('modal')).not.toBeNull()
+    expect(find('hilos-user-lifecycle-notice')?.textContent).toContain(
+      'This action is no longer available.',
+    )
+    expect(find('hilos-user-lifecycle-confirm')?.hasAttribute('disabled')).toBe(
+      true,
+    )
+    await click('hilos-user-lifecycle-cancel')
     expect(find('modal')).toBeNull()
   })
 
@@ -3287,6 +3325,7 @@ describe('HilosUserPage lifecycle', () => {
     })
     // Busy=true kept the modal open
     expect(find('modal')).not.toBeNull()
+    expect(find('hilos-user-lifecycle-notice')).toBeNull()
 
     // Reject with refusal
     await change(() => {
@@ -3301,6 +3340,9 @@ describe('HilosUserPage lifecycle', () => {
 
     // Modal stays open, showing refusal
     expect(find('modal')).not.toBeNull()
+    expect(find('hilos-user-lifecycle-notice')?.textContent).toContain(
+      'This action is no longer available.',
+    )
     expect(find('hilos-user-lifecycle-error')?.textContent).toContain(
       'Operation refused by server',
     )
@@ -3437,6 +3479,129 @@ describe('HilosUserPage confirmation step (HIL-1275)', () => {
     expect(modalEl('step-up')).toBeNull()
     expect(modalEl('hilos-user-lifecycle-confirm')).not.toBeNull()
     expect(modalEl('modal')?.textContent).not.toContain("Confirm it's you")
+  })
+
+  it('discards the step-up opening reply after its page turns', async () => {
+    const { context } = mountCard('ask')
+    const find = modalEl
+    let answer!: (result: ActionResult) => void
+    const dispatch = vi
+      .spyOn(context.actions, 'dispatch')
+      .mockImplementationOnce(() => ({
+        requestId: 'step-up-opening',
+        loading: createSignal(false),
+        done: new Promise<ActionResult>((resolve) => {
+          answer = resolve
+        }),
+      }))
+
+    await click('hilos-user-block-open')
+    expect(dispatch).toHaveBeenCalledWith(
+      'hilos_step_up_start',
+      { operation: 'block_account' },
+      expect.anything(),
+    )
+    expect(find('modal')).toBeNull()
+
+    turnThePage()
+    answer({ reply: { required: true, method: 'password' } })
+    await flushPromises()
+    await nextTick()
+    expect(find('modal')).toBeNull()
+  })
+
+  it('ignores a successful proof after Cancel and verifies the replacement opening separately', async () => {
+    const { context } = mountCard('ask')
+    const find = modalEl
+    await click('hilos-user-block-open')
+    await typePassword('secret')
+    let answer!: (result: ActionResult) => void
+    const dispatch = vi
+      .spyOn(context.actions, 'dispatch')
+      .mockImplementationOnce(() => ({
+        requestId: 'step-up-proof',
+        loading: createSignal(false),
+        done: new Promise<ActionResult>((resolve) => {
+          answer = resolve
+        }),
+      }))
+    await click('hilos-user-lifecycle-step-up-confirm')
+    expect(dispatch).toHaveBeenCalledWith(
+      'hilos_step_up_confirm',
+      expect.objectContaining({ operation: 'block_account' }),
+    )
+
+    await click('hilos-user-lifecycle-cancel')
+    expect(find('modal')).toBeNull()
+    await click('hilos-user-admin-open')
+    expect(find('hilos-user-lifecycle-step-up-confirm')).not.toBeNull()
+
+    answer({})
+    await flushPromises()
+    await nextTick()
+    expect(find('hilos-user-lifecycle-step-up-confirm')).not.toBeNull()
+    expect(find('hilos-user-lifecycle-confirm')).toBeNull()
+    await typePassword('secret')
+    await click('hilos-user-lifecycle-step-up-confirm')
+    expect(find('hilos-user-lifecycle-confirm')?.textContent).toContain(
+      'Grant rights',
+    )
+
+    dispatch.mockImplementationOnce(() => ({
+      requestId: 'lifecycle-refusal',
+      loading: createSignal(false),
+      done: Promise.reject(
+        new ActionError('hilos_user_admin_set', 'fail', 'Grant refused.'),
+      ),
+    }))
+    await click('hilos-user-lifecycle-confirm')
+    expect(find('hilos-user-lifecycle-error')?.textContent).toContain(
+      'Grant refused.',
+    )
+    expect(find('hilos-user-lifecycle-confirm')?.hasAttribute('disabled')).toBe(
+      false,
+    )
+
+    dispatch.mockImplementationOnce(() => ({
+      requestId: 'lifecycle-retry',
+      loading: createSignal(false),
+      done: Promise.resolve({}),
+    }))
+    await click('hilos-user-lifecycle-confirm')
+    expect(find('modal')).toBeNull()
+  })
+
+  it('shows the step-up refusal in the same scope even when the row disappears', async () => {
+    const { context, removeRow } = mountCard('refused')
+    const find = modalEl
+    let refuse!: (reason: unknown) => void
+    vi.spyOn(context.actions, 'dispatch').mockImplementationOnce(() => ({
+      requestId: 'refused-step-up-opening',
+      loading: createSignal(false),
+      done: new Promise<ActionResult>((_, reject) => {
+        refuse = reject
+      }),
+    }))
+    await click('hilos-user-block-open')
+    expect(find('modal')).toBeNull()
+    removeRow()
+    refuse(new ActionError('hilos_step_up_start', 'fail', STEP_UP_REFUSAL))
+    await flushPromises()
+    await nextTick()
+    expect(find('step-up-error')?.textContent).toContain(STEP_UP_REFUSAL)
+    const details = find('step-up-error-details') as HTMLButtonElement
+    expect(details.disabled).toBe(false)
+    expect(details.closest('fieldset[disabled]')).toBeNull()
+    await click('step-up-error-details')
+    expect(find('step-up-error-full')?.textContent?.trim()).toBe(
+      STEP_UP_REFUSAL,
+    )
+    await click('step-up-error-close')
+    expect(find('step-up-error-full')).toBeNull()
+    expect(find('hilos-user-lifecycle-confirm')).toBeNull()
+    expect(find('hilos-user-lifecycle-step-up-confirm')).toBeNull()
+    await click('hilos-user-lifecycle-cancel')
+    expect(find('modal')).toBeNull()
   })
 
   it('opens Lift the block without asking the server', async () => {
@@ -4386,7 +4551,7 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
     )
   })
 
-  it('closes an open window when the erasure begins and keeps one whose action is in flight', async () => {
+  it('marks an idle confirmation unavailable when erasure begins and preserves an in-flight refusal', async () => {
     const opened = userContext()
     await mountCard(opened.context)
     modalEl('hilos-user-block-open')?.click()
@@ -4395,7 +4560,13 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
 
     opened.standingFrame({ userId: 1, accountStanding: erasing })
     await settle()
-    expect(modalEl('modal')).toBeNull()
+    expect(modalEl('modal')).not.toBeNull()
+    expect(modalEl('hilos-user-lifecycle-notice')?.textContent).toContain(
+      'This action is no longer available.',
+    )
+    expect(
+      modalEl('hilos-user-lifecycle-confirm')?.hasAttribute('disabled'),
+    ).toBe(true)
     expect(modalEl('hilos-user-erasing')).not.toBeNull()
 
     for (const wrapper of mounted.splice(0)) wrapper.unmount()
@@ -4432,21 +4603,28 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
     )
   })
 
-  it('closes the lifecycle window on a page turn with its action in flight, and opens it again only after the reply', async () => {
+  it('keeps a late refusal out of the confirmation reopened after a page turn', async () => {
     const flying = userContext()
     await mountCard(flying.context)
     modalEl('hilos-user-block-open')?.click()
     await settle()
     let reject!: (reason: unknown) => void
+    const dispatchAction = flying.context.actions.dispatch.bind(
+      flying.context.actions,
+    )
     const dispatch = vi
       .spyOn(flying.context.actions, 'dispatch')
-      .mockImplementation(() => ({
-        requestId: 'turn-req',
-        loading: createSignal(false),
-        done: new Promise<ActionResult>((_, no) => {
-          reject = no
-        }),
-      }))
+      .mockImplementation((action, data) =>
+        action === 'hilos_user_block_set'
+          ? {
+              requestId: 'turn-req',
+              loading: createSignal(false),
+              done: new Promise<ActionResult>((_, no) => {
+                reject = no
+              }),
+            }
+          : dispatchAction(action, data),
+      )
     modalEl('hilos-user-lifecycle-confirm')?.click()
     await settle()
     hilosToasts.clear()
@@ -4456,24 +4634,21 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
     expect(modalEl('modal')).toBeNull()
     modalEl('hilos-user-block-open')?.click()
     await settle()
-    expect(modalEl('modal')).toBeNull()
+    expect(modalEl('modal')).not.toBeNull()
 
     reject(new ActionError('hilos_user_block_set', 'fail', 'Refused late.'))
     await settle()
     dispatch.mockRestore()
-    expect(modalEl('modal')).toBeNull()
+    expect(modalEl('modal')).not.toBeNull()
     expect(hilosToasts.toasts.get()).toMatchObject([
       { message: 'Refused late.', severity: 'error' },
     ])
-    modalEl('hilos-user-block-open')?.click()
-    await settle()
-    expect(modalEl('modal')).not.toBeNull()
     expect(modalEl('hilos-user-lifecycle-error')?.textContent).not.toContain(
       'Refused late.',
     )
   })
 
-  it('says the refusal in the cancel-deletion window opened before the erasure began and closes it when the erasure arrives (HIL-1959)', async () => {
+  it('says the refusal in the cancel-deletion window opened before the erasure began and keeps it open when the erasure arrives (HIL-1959)', async () => {
     const { context, standingFrame } = userContext()
     await mountCard(context)
     standingFrame({
@@ -4519,7 +4694,16 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
 
     standingFrame({ userId: 1, accountStanding: erasing })
     await settle()
-    expect(modalEl('modal')).toBeNull()
+    expect(modalEl('modal')).not.toBeNull()
+    expect(modalEl('hilos-user-lifecycle-notice')?.textContent).toContain(
+      'This action is no longer available.',
+    )
+    expect(
+      modalEl('hilos-user-lifecycle-confirm')?.hasAttribute('disabled'),
+    ).toBe(true)
+    expect(modalEl('hilos-user-lifecycle-error')?.textContent).toContain(
+      'This account is being deleted.',
+    )
     expect(modalEl('hilos-user-erasing')).not.toBeNull()
     expect(modalEl('hilos-user-deletion-open')).toBeNull()
   })

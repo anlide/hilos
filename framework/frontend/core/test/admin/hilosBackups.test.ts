@@ -296,6 +296,7 @@ function tableContext(): HilosBackupsContext {
       sendTableFacets: () => {},
       sendTableViewport: () => {},
       sendTableRendered: () => {},
+      sendTableRowFocus: vi.fn(() => true),
     },
   } as unknown as HilosBackupsContext
 }
@@ -1397,6 +1398,31 @@ describe('Backup page response wire contract', () => {
 })
 
 describe('createHilosBackupsTable', () => {
+  it('sends the backup row key to the history table focus address', () => {
+    const context = tableContext()
+    const { controller } = createHilosBackupsTable(context, { openCreate() {} })
+    const rowKey = '2026-09-10_03-00-00'
+    controller.ingestWindow(
+      [{ rowKey, slots: { backup: { finished: true } } }],
+      1,
+      true,
+      null,
+      null,
+      10,
+    )
+
+    expect(controller.focusRow(rowKey)?.id).toBe(rowKey)
+    expect(
+      context.connection.sendTableRowFocus,
+    ).toHaveBeenCalledExactlyOnceWith(HilosPages.BACKUP, 'hilosBackups', rowKey)
+    controller.releaseFocus()
+    expect(context.connection.sendTableRowFocus).toHaveBeenLastCalledWith(
+      HilosPages.BACKUP,
+      'hilosBackups',
+      '',
+    )
+  })
+
   // The one seam between the view and the core this leaf adds: the create button is
   // declared on the frame, and its press is the opener the view lent. Drawing the
   // button is the bar's and the empty state's, covered in every view already.

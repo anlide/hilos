@@ -385,7 +385,9 @@ draw the picker as one field, `Window, <zone>`; Enter from inside that field
 while its calendar is open belongs to the calendar, and from any other field it
 follows the Save verdict, the narrow calendar sheet included. Action frames
 continue to carry epoch milliseconds UTC.
-Cancellation remains bound to the focused row's immutable public id; an
+Cancellation keeps the title and interval captured when its window opens, while
+[`createHilosStatusWorkCancel`](../../../framework/frontend/core/src/admin/status/hilosStatusWorkActions.ts)
+sends the focused row's immutable public id and its live version at submit; an
 unrelated late acknowledgement cannot retarget another dialog. Vue uses the
 standard Status admin
 page, viewport table, create/edit/cancel modals and action notices; React draws

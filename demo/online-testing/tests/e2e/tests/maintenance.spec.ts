@@ -127,10 +127,9 @@ test('an administrator walks Maintenance by its tabs, history, F5 and a direct a
           .getByText(`${email} removed from the circle.`),
       ).toBeVisible()
 
-      // A's dialog heard it before anybody pressed anything: Remove reads Removed
-      // and is locked, and the message line says why. Cancel is all that is left
-      // to press.
-      await expect(confirmA).toHaveText('Removed')
+      // A's dialog heard the update from tab B. Remove is disabled, the notice
+      // explains why, and the window can still be dismissed.
+      await expect(confirmA).toHaveText('Remove')
       await expect(confirmA).toBeDisabled()
       await expect(
         page.getByTestId('hilos-maintenance-circle-remove-notice'),

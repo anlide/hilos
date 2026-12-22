@@ -207,6 +207,7 @@
   "src/table/tablePlaceholder.ts",
   "src/table/tableRendered.ts",
   "src/table/tableRowMessage.ts",
+  "src/table/tableSelectionConfirm.ts",
   "src/table/tableSortOrder.ts",
   "src/table/tableStaleness.ts",
   "src/table/tableTextExpansion.ts",

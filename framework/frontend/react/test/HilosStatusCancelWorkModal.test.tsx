@@ -98,7 +98,7 @@ async function open(strict = false) {
 }
 
 describe('HilosStatusCancelWorkModal with the real focused target and action handle', () => {
-  it('names the confirmation, traps focus, returns to the opener and follows the latest title and interval', async () => {
+  it('names the confirmation, traps focus and returns to the opener', async () => {
     const { h, opener } = await open()
     const modal = get('modal')
     expect(modal.getAttribute('aria-label')).toBe(
@@ -117,17 +117,6 @@ describe('HilosStatusCancelWorkModal with the real focused target and action han
     expect(get('hilos-status-work-cancel-target').textContent).toBe(
       'Database upgrade',
     )
-    const before = interval()
-    h.update({
-      title: 'Latest title',
-      startsAt: announcement.startsAt + 1000,
-      endsAt: announcement.endsAt + 1000,
-      version: 2,
-    })
-    expect(get('hilos-status-work-cancel-target').textContent).toBe(
-      'Latest title',
-    )
-    expect(interval()).not.toBe(before)
     confirmButton().focus()
     fireEvent.keyDown(modal, { key: 'Tab' })
     expect(document.activeElement).toBe(get('modal-close'))
@@ -160,7 +149,7 @@ describe('HilosStatusCancelWorkModal with the real focused target and action han
 
   it('sends the live version once, holds every busy close path and waits for its correlated ack', async () => {
     const { h } = await open()
-    h.update({ title: 'Latest title', version: 4 })
+    h.update({ description: 'Latest description', version: 4 })
     const fieldset = form().closest('fieldset')!
     fireEvent.submit(form())
     expect(h.sent).toEqual([
@@ -243,14 +232,28 @@ describe('HilosStatusCancelWorkModal with the real focused target and action han
     },
   )
 
-  it('names a target that is gone and labels the confirmation Deleted', async () => {
+  it('keeps the original caption, interval and confirm label when the target changes or goes away', async () => {
     const { h } = await open()
+    const original = interval()
+    h.update({
+      title: 'Latest title',
+      endsAt: announcement.endsAt + 1000,
+      version: 2,
+    })
+    expect(get('hilos-status-work-cancel-blocked').textContent).toContain(
+      'This announcement changed. Close this window and confirm again.',
+    )
+    h.update({ ...announcement, version: 3 })
+    expect(confirmButton().disabled).toBe(true)
     h.window([workRow({ publicId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' })])
     expect(get('hilos-status-work-cancel-target').textContent).toBe(
-      'Announcement unavailable',
+      announcement.title,
     )
-    expect(find('hilos-status-work-cancel-interval')).toBeNull()
-    expect(confirmButton().textContent).toBe('Deleted')
+    expect(interval()).toBe(original)
+    expect(get('hilos-status-work-cancel-blocked').textContent).toContain(
+      'This announcement is no longer available to cancel.',
+    )
+    expect(confirmButton().textContent).toBe('Cancel maintenance')
     expect(confirmButton().disabled).toBe(true)
   })
 

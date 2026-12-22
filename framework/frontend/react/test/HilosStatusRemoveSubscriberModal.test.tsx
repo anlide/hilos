@@ -174,6 +174,7 @@ describe('HilosStatusRemoveSubscriberModal through the real page, modal and trac
     expect(confirmButton().textContent).toBe('Remove')
     expect(confirmButton().getAttribute('aria-busy')).toBe('true')
     expect(find('modal')).not.toBeNull()
+    expect(find('hilos-status-subscriber-remove-blocked')).toBeNull()
     expect(toasts()).toEqual([])
     act(() => h.reply(true))
     await settled()
@@ -202,15 +203,21 @@ describe('HilosStatusRemoveSubscriberModal through the real page, modal and trac
     ])
     const target = () =>
       get('hilos-status-subscriber-remove-target').textContent
+    const notice = () =>
+      get('hilos-status-subscriber-remove-blocked').textContent
     expect(target()).toBe('reader@example.net · #7')
+    expect(notice()).toContain(
+      'This subscriber changed. Close this window and confirm again.',
+    )
+    h.window([subscriberRow()])
+    expect(confirmButton().disabled).toBe(true)
+    expect(notice()).toContain('This subscriber changed.')
     h.delta({ kind: 'row_removed', rowKey: '7', reason: 'deleted' })
     h.window([subscriberRow({ id: 9 })])
     expect(target()).toBe('reader@example.net · #7')
-    expect(confirmButton().textContent).toBe('Deleted')
+    expect(confirmButton().textContent).toBe('Remove')
     expect(confirmButton().disabled).toBe(true)
-    expect(get('hilos-status-subscriber-remove-blocked').textContent).toContain(
-      'This subscriber was deleted.',
-    )
+    expect(notice()).toContain('This subscriber no longer exists.')
     await submit()
     expect(h.sent).toEqual([])
   })
@@ -324,10 +331,7 @@ describe('HilosStatusRemoveSubscriberModal through the real page, modal and trac
     expect(get('hilos-status-subscriber-remove-target').textContent).toBe(
       'reader@example.net · #7',
     )
-    h.window([
-      subscriberRow({ id: 8 }),
-      subscriberRow({ email: 'changed@example.net' }),
-    ])
+    h.window([subscriberRow({ id: 8 }), subscriberRow({ confirmed: true })])
     expect(get('hilos-status-subscriber-remove-target').textContent).toBe(
       'reader@example.net · #7',
     )

@@ -2534,6 +2534,8 @@ export const HILOS_USER_LIFECYCLE_COPY = {
   delete: 'Delete account…',
   cancelDeletion: 'Cancel deletion',
   cancel: 'Cancel',
+  actionUnavailable: 'This action is no longer available.',
+  actionChanged: 'This account changed. Close this window and confirm again.',
   ownRevokeReason: 'You cannot remove your own rights',
   ownBlockReason: 'You cannot block yourself',
   ownDeleteReason: 'Delete your own account from your profile',
@@ -3104,7 +3106,9 @@ function cardOperation(window: HilosUserCardWindow): string | undefined {
 export function createHilosUserCardStepUp(
   context: HilosUsersContext,
   onPassed?: () => void | Promise<void>,
-): HilosUserCardStepUp {
+): HilosUserCardStepUp & {
+  readonly step: ReturnType<typeof createHilosStepUpStep>
+} {
   const step = createHilosStepUpStep(
     createHilosStepUpActions(context.actions),
     onPassed,

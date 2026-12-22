@@ -74,7 +74,7 @@ import { HilosModal } from './HilosModal.js'
           <button
             type="button"
             class="btn btn-link btn-sm p-0"
-            [disabled]="locked()"
+            [disabled]="locked() || sendAgainDisabled()"
             [attr.aria-busy]="busy() ? 'true' : null"
             [attr.data-id]="dataId() + '-again'"
             (click)="sendAgain.emit()"
@@ -125,6 +125,9 @@ export class HilosSendProgress {
 
   /** Whether this window is ordering a code now. */
   readonly busy = input.required<boolean>()
+
+  /** Whether another send is unavailable while delivery details stay readable. */
+  readonly sendAgainDisabled = input(false)
 
   /** Data-id of the whole block; the row and controls derive theirs from it. */
   readonly dataId = input.required<string>()

@@ -496,7 +496,10 @@ export {
   saveAppearanceSwitching,
 } from './appearance.js'
 
-export { expectHilosUserBlockSettled } from './hilosUserLifecycle.js'
+export {
+  expectHilosUserBlockSettled,
+  expectHilosUserBlockStale,
+} from './hilosUserLifecycle.js'
 export {
   expectHilosUserOverview,
   expectHilosUserOverviewAccessibility,

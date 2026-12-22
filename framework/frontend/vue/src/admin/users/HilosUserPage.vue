@@ -60,15 +60,18 @@ import {
   HILOS_STEP_UP_COPY,
   type HilosStepUpOpenOutcome,
   HilosPages,
+  hilosPageTurn,
   hiddenAsWord,
   hilosReaderDisplay,
   isHiddenValue,
   sessionUserId,
+  subscribeSignal,
 } from '@hilos/core/base'
 import {
   createHilosImpersonate,
   createHilosUserCardStepUp,
   createHilosUserLifecycle,
+  createHilosUserLifecycleWindow,
   createHilosUserStanding,
   HILOS_USER_IMPERSONATION_COPY,
   HILOS_USER_LIFECYCLE_COPY,
@@ -79,12 +82,8 @@ import {
   HILOS_USER_ERASURE_COPY,
   hilosUserErasureSection,
   hilosUserLifecycleSections,
-  hilosUserLifecyclePrompt,
-  hilosUserLifecyclePromptOffered,
-  submitHilosUserLifecycle,
   type HilosUserImpersonationSection,
   type HilosUserLifecycleChoice,
-  type HilosUserLifecyclePrompt,
   createHilosUserDetail,
   createHilosUserSessions,
   createHilosAccountMerge,
@@ -167,24 +166,96 @@ function focusWindow(body: Ref<HTMLElement | null>): void {
   })
 }
 
-const lifecycle = createHilosUserLifecycle(props.context)
-const lifecycleAction = useTrackedAction()
-const lifecyclePrompt = ref<HilosUserLifecyclePrompt | null>(null)
+const lifecycleContext = props.context
+const lifecycle = createHilosUserLifecycle(lifecycleContext)
+const userStanding = createHilosUserStanding(lifecycleContext)
+const lifecycleWindow = createHilosUserLifecycleWindow(
+  lifecycleContext,
+  userDetail,
+  lifecycle,
+  userStanding.standing,
+  Date.now,
+)
+const lifecyclePage = computedSignal(() => ({
+  scope: lifecycleContext.scopes.page(),
+  turn: hilosPageTurn.get().count,
+}))
+const lifecycleTarget = useSignal(lifecycleWindow.target)
+const lifecyclePrompt = computed(() => lifecycleTarget.value?.prompt)
+const lifecycleOpenState = useSignal(lifecycleWindow.openState)
+const lifecycleSaving = useSignal(lifecycleWindow.saving)
+const lifecycleAvailable = useSignal(lifecycleWindow.submitAvailable)
+const lifecycleNotice = useSignal(lifecycleWindow.notice)
+const lifecycleAction = shallowRef(useTrackedAction())
 // The confirmation step the window opens with (HIL-1275): `ask` draws it,
 // `refused` draws its refusal, `skip` the window's own content.
-const lifecycleStepUp = createHilosUserCardStepUp(props.context, () => {
-  if (lifecycleProof.value === 'ask') lifecycleProof.value = 'skip'
-})
+const lifecycleStepUp = createHilosUserCardStepUp(
+  lifecycleContext,
+  advanceLifecycleProof,
+)
 const lifecycleStepUpBusy = useSignal(lifecycleStepUp.step.busy)
 const lifecycleStepUpRefusal = useSignal(lifecycleStepUp.step.refusal)
 const lifecycleProof = ref<HilosStepUpOpenOutcome>('skip')
 // The window whose button waits for the server's word; a second press sends nothing.
 const lifecycleOpening = ref<HilosUserLifecycleChoice | null>(null)
+let lifecycleAttempt = 0
+let lifecycleMounted = false
 const lifecycleBody = ref<HTMLElement | null>(null)
 watch(lifecycleProof, () => focusWindow(lifecycleBody))
+let lifecycleFocus: Element | null = null
+watch(
+  lifecycleBody,
+  (body, _, onCleanup) => {
+    const dialog = body?.closest('[role="dialog"]')
+    if (!dialog) return
+    const document = dialog.ownerDocument
+    lifecycleFocus = document.activeElement
+    const remember = (event: FocusEvent) => {
+      // Disabling a focused control can move focus to body during rendering.
+      if (
+        event.target === document.body &&
+        lifecycleFocus?.matches(':disabled')
+      )
+        return
+      lifecycleFocus = event.target instanceof Element ? event.target : null
+    }
+    document.addEventListener('focusin', remember, true)
+    onCleanup(() => {
+      document.removeEventListener('focusin', remember, true)
+      lifecycleFocus = null
+    })
+  },
+  { flush: 'post' },
+)
+watch(
+  [lifecycleProof, lifecycleAvailable],
+  ([proof, available], [previousProof, wasAvailable]) => {
+    if (
+      proof !== 'ask' ||
+      previousProof !== 'ask' ||
+      available ||
+      !wasAvailable
+    )
+      return
+    const dialog = lifecycleBody.value?.closest<HTMLElement>('[role="dialog"]')
+    const target = lifecycleFocus
+    if (
+      !dialog ||
+      !target?.matches(':disabled') ||
+      target.closest('dialog, [role="dialog"], [role="alertdialog"]') !== dialog
+    )
+      return
+    const document = dialog.ownerDocument
+    if (
+      document.activeElement === target ||
+      document.activeElement === document.body
+    )
+      dialog.focus({ preventScroll: true })
+  },
+  { flush: 'post' },
+)
 const graceDays = useSignal(lifecycle.graceDays)
 const lifecycleUserId = useSignal(lifecycle.currentUserId)
-const userStanding = createHilosUserStanding(props.context)
 const standing = useSignal(userStanding.standing)
 const readerDisplay = useSignal(hilosReaderDisplay)
 const frozenRow = computed(() => {
@@ -279,22 +350,33 @@ const lifecycleSections = computed(() => {
     standing.value,
   )
 })
-const lifecycleOffered = computed(
-  () =>
-    lifecyclePrompt.value === null ||
-    hilosUserLifecyclePromptOffered(
-      lifecyclePrompt.value,
-      detail.value,
-      lifecycleSections.value,
-    ),
+watch(
+  lifecycleTarget,
+  (target) => {
+    if (target === null) {
+      resetLifecycle()
+      return
+    }
+    lifecycleAction.value = useTrackedAction({
+      isCurrent: () => lifecycleWindow.target.get() === target,
+    })
+  },
+  { flush: 'sync' },
 )
-watch([lifecyclePrompt, lifecycleOffered], ([prompt, offered]) => {
-  if (prompt !== null && !offered && !lifecycleAction.busy.value) {
-    closeLifecycle()
-  }
+const stopLifecyclePage = subscribeSignal(lifecyclePage, () => {
+  // The row window handles page changes once it has captured a target.
+  if (!lifecycleWindow.openState.get()) resetLifecycle()
 })
+watch(
+  () => props.context,
+  () => {
+    lifecycleWindow.dispose()
+    resetLifecycle()
+  },
+  { flush: 'sync' },
+)
 const lifecycleOpen = computed({
-  get: () => lifecyclePrompt.value !== null,
+  get: () => lifecycleOpenState.value || lifecycleProof.value === 'refused',
   set: (open: boolean) => {
     if (!open) closeLifecycle()
   },
@@ -303,11 +385,17 @@ let lifecycleTick: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   userStanding.start()
   editor.start()
+  lifecycleWindow.start()
+  lifecycleMounted = true
   lifecycleTick = setInterval(() => {
     lifecycleNow.value = Date.now()
   }, ACCOUNT_DELETION_TICK_MS)
 })
 onUnmounted(() => {
+  lifecycleMounted = false
+  stopLifecyclePage()
+  lifecycleWindow.dispose()
+  resetLifecycle()
   editor.dispose()
   mergeCancel.dispose()
   mergeWindow.dispose()
@@ -316,50 +404,71 @@ onUnmounted(() => {
 })
 
 async function openLifecycle(choice: HilosUserLifecycleChoice): Promise<void> {
+  const userId = userDetail.get()?.id
   if (
-    !detail.value ||
-    lifecycleAction.busy.value ||
-    lifecycleOpening.value !== null
+    !lifecycleMounted ||
+    props.context !== lifecycleContext ||
+    userId === undefined ||
+    lifecycleOpening.value !== null ||
+    lifecycleOpen.value
   )
     return
-  lifecycleAction.clearError()
-  const prompt = hilosUserLifecyclePrompt(detail.value, choice, graceDays.value)
+
+  const page = lifecyclePage.get()
+  const attempt = ++lifecycleAttempt
   lifecycleOpening.value = choice
-  lifecycleProof.value = await lifecycleStepUp.open(choice)
+  const proof = await lifecycleStepUp.open(choice)
+  if (attempt !== lifecycleAttempt) return
   lifecycleOpening.value = null
-  lifecyclePrompt.value = prompt
+  if (
+    !lifecycleMounted ||
+    props.context !== lifecycleContext ||
+    lifecyclePage.get() !== page ||
+    (proof !== 'refused' &&
+      (userDetail.get()?.id !== userId || !lifecycleWindow.open(choice)))
+  ) {
+    resetLifecycle()
+    return
+  }
+  lifecycleProof.value = proof
 }
 
-/** Send the step's proof; the window's own content follows a success. */
-async function confirmLifecycleStep(): Promise<void> {
-  if (
-    lifecycleProof.value === 'ask' &&
-    (await lifecycleStepUp.step.confirm()) &&
-    lifecyclePrompt.value !== null
-  ) {
+function advanceLifecycleProof(): void {
+  if (lifecycleProof.value === 'ask' && lifecycleWindow.canSubmit.get()) {
     lifecycleProof.value = 'skip'
   }
 }
 
-// An action in flight does not hold the window: a page change closes it, and
-// the opener waits for the reply before the window opens again.
-function closeLifecycle(): void {
-  lifecyclePrompt.value = null
-}
-
-async function submitLifecycle(): Promise<void> {
+/** Send proof only for the open confirmation and apply it to that opening. */
+async function confirmLifecycleStep(): Promise<void> {
   if (
-    !lifecyclePrompt.value ||
-    lifecycleAction.busy.value ||
-    !lifecycleOffered.value
+    lifecycleProof.value !== 'ask' ||
+    !lifecycleWindow.canSubmit.get() ||
+    hilosAdminAccess.get() === 'view'
   )
     return
-  if (
-    await lifecycleAction.run(
-      submitHilosUserLifecycle(lifecycle, lifecyclePrompt.value),
-    )
-  )
-    closeLifecycle()
+  const attempt = lifecycleAttempt
+  if ((await lifecycleStepUp.step.confirm()) && attempt === lifecycleAttempt) {
+    advanceLifecycleProof()
+  }
+}
+
+function resetLifecycle(): void {
+  lifecycleAttempt += 1
+  lifecycleStepUp.step.dispose()
+  lifecycleOpening.value = null
+  lifecycleProof.value = 'skip'
+}
+
+function closeLifecycle(): void {
+  if (lifecycleWindow.openState.get()) lifecycleWindow.close()
+  else resetLifecycle()
+}
+
+function submitLifecycle(): void {
+  if (lifecycleProof.value === 'skip') {
+    void lifecycleWindow.submit(lifecycleAction.value.run)
+  }
 }
 
 // The takeover (HIL-1170): the section reads the installation's settings the
@@ -815,16 +924,14 @@ function closeEdit(): void {
   editor.close()
 }
 
-// A merge (HIL-1292) or a begun erasure (HIL-1957) that lands under an open
-// window closes it: there is nothing left to do over the account. A window whose
-// action is in flight stays, and the server's answer comes as usual - a refusal.
+// A merge (HIL-1292) or a begun erasure (HIL-1957) closes the idle
+// rename, merge draft, and impersonation windows.
 watch(offersActions, (offers) => {
   if (offers) {
     return
   }
   if (!loading.value) closeEdit()
   if (!mergeObserved.value && !mergeAction.busy.value) closeMerge()
-  if (!lifecycleAction.busy.value) closeLifecycle()
   if (!impersonateAction.busy.value) closeImpersonate()
 })
 
@@ -1162,7 +1269,7 @@ function submit(): void {
             : HILOS_STEP_UP_COPY.title
         "
         initial-focus="inner"
-        :busy="lifecycleAction.busy.value"
+        :busy="lifecycleSaving"
         @cancel="closeLifecycle"
       >
         <div ref="lifecycleBody">
@@ -1179,7 +1286,10 @@ function submit(): void {
             data-id="hilos-user-lifecycle-step-up"
             @submit.prevent="confirmLifecycleStep()"
           >
-            <HilosStepUpStep :controller="lifecycleStepUp.step" />
+            <HilosStepUpStep
+              :controller="lifecycleStepUp.step"
+              :actions-disabled="!lifecycleAvailable"
+            />
           </form>
           <template v-else>
             <p
@@ -1195,12 +1305,17 @@ function submit(): void {
               />
             </div>
           </template>
+          <HilosEditNotice
+            :kind="lifecycleNotice?.kind ?? null"
+            :text="lifecycleNotice?.text ?? ''"
+            data-id="hilos-user-lifecycle-notice"
+          />
         </div>
         <template #actions="{ requestClose }">
           <button
             type="button"
             class="btn btn-secondary"
-            :disabled="lifecycleAction.busy.value"
+            :disabled="lifecycleSaving"
             data-id="hilos-user-lifecycle-cancel"
             @click="requestClose"
           >
@@ -1212,14 +1327,15 @@ function submit(): void {
             type="submit"
             form="hilos-user-lifecycle-proof"
             :loading="lifecycleStepUpBusy"
+            :disabled="!lifecycleAvailable"
             data-id="hilos-user-lifecycle-step-up-confirm"
             >{{ HILOS_STEP_UP_COPY.confirm }}</LoadingButton
           >
           <LoadingButton
             v-else-if="lifecycleProof === 'skip'"
             :class="lifecyclePrompt?.danger ? 'btn-danger' : 'btn-primary'"
-            :loading="lifecycleAction.busy.value"
-            :disabled="!lifecyclePrompt || !lifecycleOffered"
+            :loading="lifecycleSaving"
+            :disabled="!lifecycleAvailable"
             data-id="hilos-user-lifecycle-confirm"
             @click="submitLifecycle"
             >{{ lifecyclePrompt?.confirm }}</LoadingButton

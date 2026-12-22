@@ -44,6 +44,11 @@ export {
   type HilosMaintenanceRestoreLadder,
 } from './hilosMaintenance.js'
 export {
+  createHilosMaintenanceCircleRemove,
+  type HilosMaintenanceCircleRemove,
+  type HilosMaintenanceCircleRemoveTarget,
+} from './hilosMaintenanceCircleRemove.js'
+export {
   MAINTENANCE_STATE_SIGNAL,
   MAINTENANCE_STATE_SIGNAL_SCHEMAS,
   maintenanceStateSchema,

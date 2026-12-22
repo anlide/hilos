@@ -210,6 +210,12 @@ export {
   type HilosTableSelectionTarget,
 } from '../table/tableSelection.js'
 export {
+  createHilosTableSelectionConfirm,
+  HILOS_TABLE_SELECTION_CONFIRM_COPY,
+  type HilosTableSelectionConfirm,
+  type HilosTableSelectionConfirmTarget,
+} from '../table/tableSelectionConfirm.js'
+export {
   type HilosTableProgress,
   type HilosTableProgressFrame,
   type HilosTableProgressScope,

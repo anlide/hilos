@@ -30,6 +30,7 @@ import type { HilosMaintenanceContext } from '@hilos/core/admin/maintenance'
 import HilosMaintenanceCirclePage from './HilosMaintenanceCirclePage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 import { registerMaintenanceCircleAddCases } from '../../../../test/maintenanceCircleAddCases.js'
+import { registerMaintenanceCircleRemoveCases } from '../../../../test-support/maintenanceCircleRemoveCases.js'
 
 const CIRCLE_TABLE = 'hilosVerifierCircle'
 
@@ -383,6 +384,30 @@ async function openAndType(
   await nextTick()
 }
 
+registerMaintenanceCircleRemoveCases({ it, expect }, async (identifier) => {
+  const { actions, dispatched } = makeActions()
+  const { context, pushUpdate } = seededContext(
+    [{ ...ANN, identifier }],
+    actions,
+  )
+  const wrapper = await mountPage(context)
+
+  return {
+    root: document.body,
+    dispatched,
+    updateIdentifier: (next) => pushUpdate({ ...ANN, identifier: next }),
+    async change(change) {
+      change()
+      await settled()
+    },
+    async unmount() {
+      wrapper.unmount()
+      mounted.splice(mounted.indexOf(wrapper), 1)
+      wrapper.element.remove()
+    },
+  }
+})
+
 describe('HilosMaintenanceCirclePage', () => {
   it('renders a row per member with the mark of whether they are signed in', async () => {
     const { context } = seededContext([
@@ -588,9 +613,7 @@ describe('HilosMaintenanceCirclePage', () => {
         '[data-id="hilos-maintenance-circle-remove-notice"]',
       )?.textContent,
     ).toContain(HILOS_MAINTENANCE_CIRCLE_COPY.removeGone)
-    expect(removeConfirm()?.textContent?.trim()).toBe(
-      HILOS_MAINTENANCE_CIRCLE_COPY.removeGoneConfirm,
-    )
+    expect(removeConfirm()?.textContent?.trim()).toBe('Remove')
     expect(removeConfirm()?.disabled).toBe(true)
     // The address the dialog opened with stays on screen.
     expect(document.querySelector('[data-id="modal"] code')?.textContent).toBe(

@@ -1,12 +1,8 @@
 // HilosStatusCancelWorkModal — the confirmation window for canceling one
 // scheduled maintenance announcement. React counterpart of the Vue modal: the
-// page-owned core controller holds the focused row's immutable public identity,
-// follows that announcement's live caption and interval, decides whether it
-// still allows the cancellation, and runs the tracked action with the live
-// version; this view only draws that state. The window stays open on a refusal,
-// an unconfirmed outcome or an announcement that ended, and closes on the
-// server's answer alone; only a correlated success of this still-mounted window
-// speaks to its initiator. Bootstrap classes only.
+// page-owned core controller holds the caption and interval shown on open, and
+// runs the tracked action with the live version. The view renders that snapshot
+// and the controller's outcome.
 import { useId } from 'react'
 import { formatMoment, hilosReaderDisplay, hilosToasts } from '@hilos/core/base'
 import type { HilosStatusWorkCancel } from '@hilos/core/admin/status'
@@ -46,7 +42,9 @@ export function HilosStatusCancelWorkModal({
   const opened = useSignal(controller.opened)
   const target = useSignal(controller.target)
   const busy = useSignal(controller.busy)
+  const submitAvailable = useSignal(controller.submitAvailable)
   const canSubmit = useSignal(controller.canSubmit)
+  const notice = useSignal(controller.notice)
   const blockedReason = useSignal(controller.blockedReason)
   const error = useSignal(controller.error)
   const failure = useSignal(controller.failure)
@@ -89,15 +87,15 @@ export function HilosStatusCancelWorkModal({
             type="submit"
             className="btn-danger"
             loading={busy}
-            disabled={!busy && !canSubmit}
+            disabled={!busy && (!submitAvailable || !canSubmit)}
             data-id="hilos-status-work-cancel-confirm"
           >
-            {!busy && target === undefined ? 'Deleted' : 'Cancel maintenance'}
+            Cancel maintenance
           </LoadingButton>
         </>
       )}
     >
-      {opened && (
+      {opened && target && (
         <form
           id={formId}
           aria-label={TITLE}
@@ -121,20 +119,18 @@ export function HilosStatusCancelWorkModal({
             className="fw-semibold text-break"
             data-id="hilos-status-work-cancel-target"
           >
-            {target?.title ?? 'Announcement unavailable'}
+            {target.title}
           </p>
-          {target && (
-            <p data-id="hilos-status-work-cancel-interval">
-              {moment(target.startsAt)} – {moment(target.endsAt)}
-            </p>
-          )}
+          <p data-id="hilos-status-work-cancel-interval">
+            {moment(target.startsAt)} – {moment(target.endsAt)}
+          </p>
           <p id={descriptionId} className="mb-0 text-body-secondary">
             This announcement will leave the upcoming list. Subscribers will be
             notified of the cancellation.
           </p>
           <HilosEditNotice
-            kind={blockedReason ? 'deleted' : null}
-            text={blockedReason ?? ''}
+            kind={notice?.kind ?? (blockedReason ? 'deleted' : null)}
+            text={notice?.text ?? blockedReason ?? ''}
             dataId="hilos-status-work-cancel-blocked"
           />
         </form>

@@ -1,9 +1,15 @@
 import { z } from 'zod'
 import {
+  createHilosRowDelete,
+  type HilosRowDeleteNotice,
+} from '../../conflict/rowDelete.js'
+import { hilosTableRowEditSource } from '../../conflict/rowEditSession.js'
+import {
   ActionError,
   type ActionHandle,
 } from '../../connection/actionLifecycle.js'
 import { HilosPages } from '../../routing/hilosPages.js'
+import { hilosPageTurn } from '../../routing/pageTurn.js'
 import { hilosAdminAccess } from '../../session/adminAccess.js'
 import { hideable } from '../../state/hideableSchema.js'
 import { isHiddenValue } from '../../state/hiddenValue.js'
@@ -85,10 +91,10 @@ export const HILOS_STATUS_SUBSCRIBERS_COPY = {
   removeHint:
     'People can unsubscribe using the link in any letter. Use this action if they asked another way. They can subscribe again themselves.',
   cancel: 'Cancel',
-  deletedLabel: 'Deleted',
   removed: 'Subscriber removed.',
   unavailable: 'Subscriber data is unavailable.',
-  deleted: 'This subscriber was deleted.',
+  deleted: 'This subscriber no longer exists.',
+  changed: 'This subscriber changed. Close this window and confirm again.',
   // TODO(i18n): Local transport outcomes have no backend-authored sentence.
   disconnected: 'A live connection is required to continue.',
   unconfirmed:
@@ -334,7 +340,9 @@ export interface HilosStatusSubscriberController {
   readonly unconfirmed: ReadonlySignal<boolean>
   readonly success: ReadonlySignal<string | null>
   readonly requestId: ReadonlySignal<string | null>
+  readonly notice: ReadonlySignal<HilosRowDeleteNotice | null>
   readonly blockedReason: ReadonlySignal<string | null>
+  readonly submitAvailable: ReadonlySignal<boolean>
   readonly canSubmit: ReadonlySignal<boolean>
   start(): void
   open(rowKey: string): void
@@ -349,8 +357,6 @@ export function createHilosStatusSubscriberController(
   table: HilosStatusSubscribersTable,
 ): HilosStatusSubscriberController {
   const actions = createHilosStatusSubscribersActions(context)
-  const dialog = createSignal<HilosStatusSubscriberDialog | null>(null)
-  const busy = createSignal(false)
   const loading = createSignal(false)
   const error = createSignal<string | null>(null)
   const failure = createSignal<ActionError | null>(null)
@@ -361,49 +367,70 @@ export function createHilosStatusSubscriberController(
   const usable = createSignal(false)
   let disposed = false
   let round = 0
-  let openedScope = context.scopes.page()
   let offLoading: (() => void) | undefined
   const teardown: Array<() => void> = []
-  const target = computedSignal(() => {
-    const current = table.controller.focusedRow.get()
-    return current?.id === dialog.get()?.subscriberId ? (current ?? null) : null
+  const source = hilosTableRowEditSource(table.controller, (row) =>
+    String(row.id),
+  )
+  const tableUnavailable = (rowKey?: string): boolean =>
+    table.controller.frozenSince.get() !== null ||
+    table.controller.rows
+      .get()
+      .some(
+        (row) =>
+          row.rowKey === rowKey &&
+          row.staleSources.includes(HILOS_STATUS_SUBSCRIBER_SLOT),
+      )
+  const unavailable = computedSignal((): boolean => {
+    const captured = remove.target.get()
+    return tableUnavailable(
+      captured ? String(captured.subscriberId) : undefined,
+    )
   })
+  const page = { get: () => context.scopes.page() }
+  const remove = createHilosRowDelete<
+    HilosStatusSubscriberRow,
+    HilosStatusSubscriberDialog
+  >({
+    source,
+    capture: (row) => Object.freeze({ subscriberId: row.id, email: row.email }),
+    sameTarget: (opened, live) => live.id === opened.subscriberId,
+    unchanged: (opened, live) => Object.is(opened.email, live.email),
+    // The source can take a snapshot from the visible row before live checks resume.
+    ready: {
+      get: (): boolean =>
+        !remove.openState.get() ||
+        (usable.get() &&
+          hilosAdminAccess.get() === 'full' &&
+          !unavailable.get()),
+    },
+    page,
+    words: HILOS_STATUS_SUBSCRIBERS_COPY,
+  })
+  const target = computedSignal(() => source.live.get() ?? null)
   const blockedReason = computedSignal(() => {
-    if (dialog.get() === null) return null
+    if (!remove.openState.get() || remove.saving.get()) return null
+    const notice = remove.notice.get()
+    if (notice !== null) return notice.text
     if (hilosAdminAccess.get() !== 'full')
       return HILOS_VIEW_MODE_COPY.explanation
     if (!usable.get()) return HILOS_STATUS_SUBSCRIBERS_COPY.disconnected
-    if (
-      table.controller.frozenSince.get() !== null ||
-      table.controller.rows
-        .get()
-        .some(
-          (row) =>
-            row.rowKey === String(dialog.get()?.subscriberId) &&
-            row.staleSources.includes(HILOS_STATUS_SUBSCRIBER_SLOT),
-        )
-    )
-      return HILOS_STATUS_SUBSCRIBERS_COPY.unavailable
-    if (target.get() === null) return HILOS_STATUS_SUBSCRIBERS_COPY.deleted
+    if (unavailable.get()) return HILOS_STATUS_SUBSCRIBERS_COPY.unavailable
     if (isHiddenValue(target.get()?.email))
       return HILOS_VIEW_MODE_COPY.explanation
     return null
   })
+  const submitAvailable = computedSignal(
+    () => remove.submitAvailable.get() && blockedReason.get() === null,
+  )
   const canSubmit = computedSignal(
     () =>
-      active.get() &&
-      dialog.get() !== null &&
-      openedScope === context.scopes.page() &&
-      !busy.get() &&
-      blockedReason.get() === null,
+      active.get() && remove.canSubmit.get() && blockedReason.get() === null,
   )
   const reset = (): void => {
     round++
     offLoading?.()
     offLoading = undefined
-    table.controller.releaseFocus()
-    dialog.set(null)
-    busy.set(false)
     loading.set(false)
     error.set(null)
     failure.set(null)
@@ -415,6 +442,7 @@ export function createHilosStatusSubscriberController(
     disposed = true
     active.set(false)
     for (const off of teardown.splice(0)) off()
+    remove.dispose()
     reset()
     success.set(null)
   }
@@ -425,50 +453,49 @@ export function createHilosStatusSubscriberController(
     )
   }
   return {
-    dialog,
+    dialog: remove.target,
     target,
-    busy,
+    busy: remove.saving,
     loading,
     error,
     failure,
     unconfirmed,
     success,
     requestId,
+    notice: remove.notice,
     blockedReason,
+    submitAvailable,
     canSubmit,
     start() {
       if (disposed || active.get()) return
       active.set(true)
-      const scope = context.scopes.page()
+      const scope = page.get()
       teardown.push(
-        subscribeSignal({ get: () => context.scopes.page() }, (current) => {
+        subscribeSignal(page, (current) => {
           if (current !== scope) dispose()
+        }),
+        subscribeSignal(remove.openState, (opened) => {
+          if (!opened) reset()
         }),
         context.connection.on('state', updateUsable),
         context.connection.on('protectedMode', updateUsable),
       )
       updateUsable()
+      remove.start()
     },
     open(rowKey) {
       if (
         disposed ||
         !active.get() ||
-        busy.get() ||
-        context.scopes.page()?.key !== HilosPages.STATUS_SUBSCRIBERS
+        remove.saving.get() ||
+        page.get()?.key !== HilosPages.STATUS_SUBSCRIBERS
       )
         return
       reset()
       success.set(null)
-      const row = table.controller.focusRow(rowKey)
-      if (row === null) return
-      openedScope = context.scopes.page()
-      dialog.set(Object.freeze({ subscriberId: row.id, email: row.email }))
+      remove.open(rowKey)
     },
-    close() {
-      // A request in flight does not hold the window: a page change closes it,
-      // and its reply belongs to this opening only.
-      if (!disposed) reset()
-    },
+    close: () => remove.close(),
     async submit() {
       if (
         !canSubmit.get() ||
@@ -476,60 +503,74 @@ export function createHilosStatusSubscriberController(
         context.connection.protectedMode.active
       )
         return false
-      const current = dialog.get()!
       const started = ++round
-      busy.set(true)
+      const scope = page.get()
+      const turn = hilosPageTurn.get().count
+      const relevant = (): boolean =>
+        !disposed &&
+        started === round &&
+        scope === page.get() &&
+        turn === hilosPageTurn.get().count
       error.set(null)
       failure.set(null)
       unconfirmed.set(false)
-      const handle = actions.remove(current.subscriberId)
-      requestId.set(handle.requestId)
-      loading.set(handle.loading.get())
-      offLoading = subscribeSignal(handle.loading, (value) =>
-        loading.set(value),
+      let confirmation: string | null = null
+      await remove.submit(
+        (captured) => actions.remove(captured.subscriberId),
+        async (handle) => {
+          if (relevant()) {
+            requestId.set(handle.requestId)
+            loading.set(handle.loading.get())
+            offLoading = subscribeSignal(handle.loading, (value) =>
+              loading.set(value),
+            )
+          }
+          try {
+            const result = await handle.done
+            if (!relevant()) return false
+            confirmation =
+              result.message ?? HILOS_STATUS_SUBSCRIBERS_COPY.removed
+            return true
+          } catch (caught) {
+            const actionFailure = caught instanceof ActionError ? caught : null
+            const uncertain =
+              actionFailure !== null && actionFailure.outcome !== 'fail'
+            const message =
+              actionFailure?.outcome === 'fail'
+                ? actionFailure.message
+                : uncertain
+                  ? HILOS_STATUS_SUBSCRIBERS_COPY.unconfirmed
+                  : HILOS_STATUS_SUBSCRIBERS_COPY.localFailure
+            if (!relevant()) {
+              // The opening that sent it is gone: its refusal still reaches the person.
+              hilosToasts.push(message, { severity: 'error' })
+              return false
+            }
+            failure.set(actionFailure)
+            unconfirmed.set(uncertain)
+            error.set(message)
+            return false
+          } finally {
+            if (relevant()) {
+              offLoading?.()
+              offLoading = undefined
+              loading.set(false)
+            }
+          }
+        },
       )
-      try {
-        const result = await handle.done
-        if (
-          disposed ||
-          started !== round ||
-          openedScope !== context.scopes.page()
-        )
-          return false
-        reset()
-        success.set(result.message ?? HILOS_STATUS_SUBSCRIBERS_COPY.removed)
-        return true
-      } catch (caught) {
-        const actionFailure = caught instanceof ActionError ? caught : null
-        const uncertain =
-          actionFailure !== null && actionFailure.outcome !== 'fail'
-        const message =
-          actionFailure?.outcome === 'fail'
-            ? actionFailure.message
-            : uncertain
-              ? HILOS_STATUS_SUBSCRIBERS_COPY.unconfirmed
-              : HILOS_STATUS_SUBSCRIBERS_COPY.localFailure
-        if (
-          disposed ||
-          started !== round ||
-          openedScope !== context.scopes.page()
-        ) {
-          // The opening that sent it is gone: its refusal still reaches the person.
-          hilosToasts.push(message, { severity: 'error' })
-          return false
-        }
-        failure.set(actionFailure)
-        unconfirmed.set(uncertain)
-        error.set(message)
+      // Closing the confirmed opening advances the round once. A new opening
+      // or a page turn during settlement must not inherit its success.
+      if (
+        confirmation === null ||
+        disposed ||
+        round !== started + 1 ||
+        scope !== page.get() ||
+        turn !== hilosPageTurn.get().count
+      )
         return false
-      } finally {
-        if (!disposed && started === round) {
-          offLoading?.()
-          offLoading = undefined
-          loading.set(false)
-          busy.set(false)
-        }
-      }
+      success.set(confirmation)
+      return true
     },
     dispose,
   }

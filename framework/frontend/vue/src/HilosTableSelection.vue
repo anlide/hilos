@@ -1,27 +1,16 @@
-<!-- HilosTableSelection — the panel that stands in place of the bar's controls
-while rows are marked: how many are marked, the way to take the whole filtered
-set, the operations the page declared, and the way to drop the marks. It holds
-NO rule about the marks: which rows they are, what the header checkbox shows and how a
-deleted row leaves the selection are all the controller's, and every control here
-is a call into it (multiframework-core.md). What it does hold is what only the
-view can know — which operation a confirmation is about. The run those operations
-start and the report it ends with live in the live message room above the table
-(HilosTableLive), not inside this panel. Internal to the Vue view layer on purpose:
-it is not exported from index.ts, for the reason the bar and the footer are not.
-It is MOUNTED for the whole life of a table that declared bulk operations and only
-shows itself while rows are marked. Its confirmation is a HilosModal, and a dialog
-owns the page's scroll lock: it takes the lock when it opens, and a closed one
-releases it the moment it mounts, whosever lock that was. A panel that came and
-went with what the server sends would pass that lock around on nobody's behalf,
-and would take an open dialog off the screen with it. -->
+<!-- The controller owns the marks and sends the declared bulk operations.
+The confirmation outlives the selection strip so the reader can see why its
+captured selection became unavailable. HilosTableLive shows the run and its
+report. The panel is internal to the SDK's table bar. -->
 <script setup lang="ts" generic="R">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, shallowRef, watch } from 'vue'
 import {
-  type HilosTableBulkAction,
+  createHilosTableSelectionConfirm,
   type TableViewportController,
 } from '@hilos/core/base'
 
 import HilosActionError from './HilosActionError.vue'
+import HilosEditNotice from './HilosEditNotice.vue'
 import HilosModal from './HilosModal.vue'
 import LoadingButton from './LoadingButton.vue'
 import { useLookOnly } from './hilosAdminViewMode.js'
@@ -66,46 +55,44 @@ const pinnedKey = computed(
       ?.key,
 )
 
-// Which operation the open confirmation is about. The dialog draws its title and
-// its confirming button from it, so the two cannot say different things.
-const confirmAction = ref<HilosTableBulkAction | null>(null)
-const confirmOpen = ref(false)
-
-const bulkTracked = useTrackedAction()
-const { busy: bulkBusy, run: runBulk, clearError: clearBulkError } = bulkTracked
-
-const confirmBody = computed(() =>
-  byFilter.value
-    ? 'Every row matching the current filter will be affected, including rows that are not on this page'
-    : `${count.value} ${count.value === 1 ? 'row' : 'rows'} on this page will be affected`,
+const confirmation = createHilosTableSelectionConfirm(props.controller)
+onMounted(confirmation.start)
+onUnmounted(confirmation.dispose)
+const confirmTarget = useSignal(confirmation.target)
+const openState = useSignal(confirmation.openState)
+const saving = useSignal(confirmation.saving)
+const submitAvailable = useSignal(confirmation.submitAvailable)
+const notice = useSignal(confirmation.notice)
+const confirmOpen = computed({
+  get: () => openState.value,
+  set: (open: boolean) => {
+    if (!open) confirmation.close()
+  },
+})
+const confirmAction = computed(() => confirmTarget.value?.action)
+const bulkTracked = shallowRef(useTrackedAction())
+watch(
+  confirmTarget,
+  (target) => {
+    bulkTracked.value = useTrackedAction({
+      isCurrent: () => target !== null && confirmation.target.get() === target,
+    })
+  },
+  { flush: 'sync' },
 )
 
-function openConfirm(action: HilosTableBulkAction): void {
-  clearBulkError()
-  confirmAction.value = action
-  confirmOpen.value = true
-}
-
-function closeConfirm(): void {
-  confirmOpen.value = false
-}
-
-// Authoritative-backend: the reply answers ACCEPTANCE and nothing more — the work
-// itself is watched through the bar and ends in the report — so a success closes
-// the dialog, while a refusal keeps it open with the sentence the page sent back.
-// The target is read HERE rather than when the button was pressed: between the two
-// the reader may have cleared a checkbox (Flow F7).
-async function submitBulk(): Promise<void> {
-  const action = confirmAction.value
-  const runTarget = target.value
-  if (action === null || runTarget === null || bulkBusy.value) {
-    return
+const confirmBody = computed(() => {
+  const held = confirmTarget.value?.target
+  if (held?.kind === 'filter') {
+    return 'Every row matching the current filter will be affected, including rows that are not on this page'
   }
-  const handle = props.controller.runBulk(action, runTarget)
-  if (!(await runBulk(handle))) {
-    return
-  }
-  closeConfirm()
+  if (held === undefined) return ''
+  const marked = held.rowKeys.length
+  return `${marked} ${marked === 1 ? 'row' : 'rows'} on this page will be affected`
+})
+
+function submitBulk(): void {
+  if (!lookOnly.value) void confirmation.submit(bulkTracked.value.run)
 }
 </script>
 
@@ -157,7 +144,7 @@ async function submitBulk(): Promise<void> {
         :disabled="bulkProgress !== null || lookOnly"
         :aria-describedby="lookOnlyReason"
         :data-id="`hilos-table-bulk-${action.key}`"
-        @click="openConfirm(action)"
+        @click="confirmation.open(action)"
       >
         {{ action.label }}
       </button>
@@ -179,27 +166,32 @@ async function submitBulk(): Promise<void> {
   <HilosModal
     v-model="confirmOpen"
     :title="confirmAction?.label"
-    :busy="bulkBusy"
+    :busy="saving"
     initial-focus="dialog"
-    @cancel="closeConfirm"
   >
     <HilosActionError
       :action="bulkTracked"
       :details-title="confirmAction?.refusalTitle ?? ''"
     />
     <p class="mb-0">{{ confirmBody }}</p>
+    <HilosEditNotice
+      :kind="notice?.kind ?? null"
+      :text="notice?.text ?? ''"
+      data-id="hilos-table-bulk-notice"
+    />
     <template #actions="{ requestClose }">
       <button
         type="button"
         class="btn btn-secondary"
-        :disabled="bulkBusy"
+        :disabled="saving"
         @click="requestClose"
       >
         Cancel
       </button>
       <LoadingButton
         :class="confirmAction?.danger === true ? 'btn-danger' : 'btn-primary'"
-        :loading="bulkBusy"
+        :loading="saving"
+        :disabled="!submitAvailable"
         data-id="hilos-table-bulk-confirm"
         @click="submitBulk"
       >

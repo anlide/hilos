@@ -54,6 +54,7 @@ import {
   resolveHilosMergeCandidateRow,
   resolveHilosUserRow,
   toHilosPresence,
+  type HilosUserCardStepUp,
   type HilosUserCardWindow,
   type HilosUserDetailRow,
   type HilosUserLifecycle,
@@ -4478,8 +4479,11 @@ describe('createHilosUserCardStepUp', () => {
     const asking = createHilosUserCardStepUp(
       stepUpContext({ required: true }).context,
     )
-    expect(await asking.open('merge')).toBe('ask')
-    expect(asking.step.opening.get()?.method).toBe('password')
+    const { dispose, ...step } = asking.step
+    const card: HilosUserCardStepUp = { open: asking.open, step }
+    expect(await card.open('merge')).toBe('ask')
+    expect(card.step.opening.get()?.method).toBe('password')
+    dispose()
 
     const refusing = createHilosUserCardStepUp(
       stepUpContext(

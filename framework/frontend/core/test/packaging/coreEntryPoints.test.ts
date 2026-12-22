@@ -10,6 +10,7 @@ import * as analyticsPeriod from '../../src/admin/analytics/hilosAnalyticsPeriod
 import * as analyticsSessionList from '../../src/admin/analytics/hilosAnalyticsBrowserSessionList.js'
 import * as appearance from '../../src/admin/appearance/index.js'
 import * as backup from '../../src/admin/backup/index.js'
+import * as backupDelete from '../../src/admin/backup/hilosBackupDelete.js'
 import * as changeLog from '../../src/admin/changeLog/index.js'
 import * as changeLogBatchReturn from '../../src/admin/changeLog/hilosChangeLogBatchReturn.js'
 import * as changeLogBatchSendBack from '../../src/admin/changeLog/hilosChangeLogBatchSendBack.js'
@@ -56,6 +57,7 @@ import * as logNodes from '../../src/admin/logs/hilosLogNodes.js'
 import { logsOverviewThresholdPassed } from '../../src/admin/logs/hilosLogsOverview.js'
 import * as maintenance from '../../src/admin/maintenance/index.js'
 import * as maintenanceModel from '../../src/admin/maintenance/hilosMaintenance.js'
+import * as maintenanceCircleRemove from '../../src/admin/maintenance/hilosMaintenanceCircleRemove.js'
 import * as maintenanceWords from '../../src/admin/maintenance/hilosMaintenanceWords.js'
 import * as maintenanceNodes from '../../src/admin/maintenance/hilosMaintenanceNodes.js'
 import * as moderation from '../../src/admin/moderation/index.js'
@@ -78,6 +80,7 @@ import * as users from '../../src/admin/users/index.js'
 import * as userRows from '../../src/admin/users/hilosUsers.js'
 import * as userSessions from '../../src/admin/users/hilosUserSessions.js'
 import * as mergeCancel from '../../src/admin/users/hilosAccountMergeCancel.js'
+import * as userLifecycleWindow from '../../src/admin/users/hilosUserLifecycleWindow.js'
 import * as base from '../../src/base/index.js'
 import * as calendarDates from '../../src/calendar/calendarDate.js'
 import * as calendarMatrix from '../../src/calendar/monthMatrix.js'
@@ -497,6 +500,14 @@ const tableRowMessageTypes = [
   'HilosTableRowMessage',
   'HilosTableRowMessageCell',
 ]
+const tableSelectionConfirmValues = [
+  'createHilosTableSelectionConfirm',
+  'HILOS_TABLE_SELECTION_CONFIRM_COPY',
+]
+const tableSelectionConfirmTypes = [
+  'HilosTableSelectionConfirm',
+  'HilosTableSelectionConfirmTarget',
+]
 /** Explicit table focus return additions, with one DOM owner for base. */
 const tableFocusReturnValues = ['captureTableFocusReturnTarget']
 const tableFocusReturnTypes = ['TableFocusReturnRow']
@@ -728,6 +739,7 @@ const statusWorkActionTypes = [
   'HilosStatusWorkCreate',
   'HilosStatusWorkEdit',
   'HilosStatusWorkCancel',
+  'HilosStatusWorkCancelTarget',
 ]
 const statusHistoryValues = [
   'HILOS_STATUS_HISTORY_DATA',
@@ -799,6 +811,12 @@ const publicStatusDerivedTypes = [
 ]
 /** The original deletion duration, shared by the base. */
 const accountDeletionValues = ['accountDeletionGraceDays']
+/** The verifier confirmation belongs to the lazy Maintenance section. */
+const maintenanceCircleRemoveValues = ['createHilosMaintenanceCircleRemove']
+const maintenanceCircleRemoveTypes = [
+  'HilosMaintenanceCircleRemove',
+  'HilosMaintenanceCircleRemoveTarget',
+]
 /** Maintenance Words APIs stay exclusive to their lazy section. */
 const maintenanceWordsValues = [
   'HILOS_MAINTENANCE_WORDS_COLUMNS',
@@ -1063,6 +1081,27 @@ describe('core public entries', () => {
       expect(base).not.toHaveProperty(name)
     }
     expectTypeOf<users.HilosAccountMergeCancel>().toEqualTypeOf<mergeCancel.HilosAccountMergeCancel>()
+  })
+
+  it('keeps the backup deletion confirmation in the lazy backup entry', () => {
+    for (const name of [
+      'createHilosBackupDelete',
+      'HILOS_BACKUP_DELETE_COPY',
+    ] as const) {
+      expect(backup[name]).toBe(backupDelete[name])
+      expect(base).not.toHaveProperty(name)
+    }
+    expectTypeOf<backup.HilosBackupDelete>().toEqualTypeOf<backupDelete.HilosBackupDelete>()
+    expectTypeOf<backup.HilosBackupDeleteTarget>().toEqualTypeOf<backupDelete.HilosBackupDeleteTarget>()
+  })
+
+  it('keeps the lifecycle confirmation in the lazy users entry', () => {
+    expect(users.createHilosUserLifecycleWindow).toBe(
+      userLifecycleWindow.createHilosUserLifecycleWindow,
+    )
+    expect(base).not.toHaveProperty('createHilosUserLifecycleWindow')
+    expectTypeOf<users.HilosUserLifecycleWindow>().toEqualTypeOf<userLifecycleWindow.HilosUserLifecycleWindow>()
+    expectTypeOf<users.HilosUserLifecycleWindowTarget>().toEqualTypeOf<userLifecycleWindow.HilosUserLifecycleWindowTarget>()
   })
 
   it('exports the local dependency controller from one implementation in base', () => {
@@ -1435,6 +1474,16 @@ describe('core public entries', () => {
           ).toBe(true)
         } else if (
           entry === './admin/maintenance' &&
+          maintenanceCircleRemoveValues.includes(name)
+        ) {
+          expect(base, name).not.toHaveProperty(name)
+          expect(value, name).toBe(
+            maintenanceCircleRemove[
+              name as keyof typeof maintenanceCircleRemove
+            ],
+          )
+        } else if (
+          entry === './admin/maintenance' &&
           maintenanceWordsValues.includes(name)
         ) {
           expect(base, name).not.toHaveProperty(name)
@@ -1580,6 +1629,7 @@ describe('core public entries', () => {
       ...tableViewValues,
       ...tableViewPreferenceValues,
       ...tableRowMessageValues,
+      ...tableSelectionConfirmValues,
       ...tableFocusReturnValues,
       ...moderationValues,
       ...connectionInteractionValues,
@@ -1984,6 +2034,16 @@ describe('core public entries', () => {
     for (const name of tableViewPreferenceValues) {
       expect(baseExports.get(name), name).toBe(preferenceExports.get(name))
     }
+    const selectionConfirmExports = exportsOf('table/tableSelectionConfirm.ts')
+    for (const name of [
+      ...tableSelectionConfirmValues,
+      ...tableSelectionConfirmTypes,
+    ]) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(
+        selectionConfirmExports.get(name),
+      )
+    }
     const overviewExports = exportsOf(
       'admin/analytics/hilosAnalyticsOverview.ts',
     )
@@ -2061,6 +2121,13 @@ describe('core public entries', () => {
     const kindNames = [
       ...adminModerationKindValues,
       ...adminModerationKindTypes,
+    ]
+    const circleRemoveExports = exportsOf(
+      'admin/maintenance/hilosMaintenanceCircleRemove.ts',
+    )
+    const circleRemoveNames = [
+      ...maintenanceCircleRemoveValues,
+      ...maintenanceCircleRemoveTypes,
     ]
     const wordsExports = exportsOf('admin/maintenance/hilosMaintenanceWords.ts')
     const wordsNames = [...maintenanceWordsValues, ...maintenanceWordsTypes]
@@ -2307,6 +2374,12 @@ describe('core public entries', () => {
           expect(symbol, `${entry}:${name}`).toBe(kindExports.get(name))
         } else if (
           entry === 'admin/maintenance/index.ts' &&
+          circleRemoveNames.includes(name)
+        ) {
+          expect(baseExports.has(name), name).toBe(false)
+          expect(symbol, `${entry}:${name}`).toBe(circleRemoveExports.get(name))
+        } else if (
+          entry === 'admin/maintenance/index.ts' &&
           wordsNames.includes(name)
         ) {
           expect(baseExports.has(name), name).toBe(false)
@@ -2541,6 +2614,7 @@ describe('core public entries', () => {
     'table/hilosTableColumn.ts',
     'table/tableFrame.ts',
     'table/tableRowMessage.ts',
+    'table/tableSelectionConfirm.ts',
     'table/tableTextExpansion.ts',
     'table/tableTextHeight.ts',
     'table/tableSortOrder.ts',

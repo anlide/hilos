@@ -1,3 +1,5 @@
+import { hilosToasts } from '@hilos/core/base'
+import { turnThePage } from './pageTurnFixtures.js'
 import type {
   TableSelectionMount,
   TableSelectionReply,
@@ -54,7 +56,7 @@ export function registerTableSelectionConfirmCases(
   }
   describe(`HilosTableSelection confirmation on ${sdk}`, () => {
     scenario(
-      'S04 reads the target at confirmation, after a new mark',
+      'S04 holds the opening count and blocks confirmation after a new mark',
       async (resources) => {
         const fixture = resources.create()
         fixture.controller.selectRow('a', true)
@@ -71,12 +73,43 @@ export function registerTableSelectionConfirmCases(
           '1 row on this page will be affected',
         )
         expect(fixture.asked).toHaveLength(0)
+        const confirm = byId<HTMLButtonElement>(
+          modal,
+          'hilos-table-bulk-confirm',
+        )
         await view.change(() => fixture.controller.selectRow('b', true))
-        await view.change(() => byId(modal, 'hilos-table-bulk-confirm').click())
+        expect(required(modal, 'p').textContent).toBe(
+          '1 row on this page will be affected',
+        )
+        expect(byId(modal, 'hilos-table-bulk-notice').textContent).toContain(
+          'The marked rows changed. Close this window and confirm again.',
+        )
+        expect(confirm.disabled).toBe(true)
+        await view.change(() => dispatchClick(confirm))
         await view.settle()
-        expect(fixture.asked).toEqual([{ kind: 'rows', rowKeys: ['a', 'b'] }])
-        expect(dialogs(view, initial)).toEqual([])
+        expect(fixture.asked).toEqual([])
+        expect(dialogs(view, initial)).toEqual([modal])
+
+        await view.change(() => fixture.controller.selectRow('b', false))
+        expect(confirm.disabled).toBe(true)
+        expect(byId(modal, 'hilos-table-bulk-notice').textContent).toContain(
+          'The marked rows changed.',
+        )
+        await view.change(() => byId(modal, 'modal-close').click())
         expect(modal.isConnected).toBe(false)
+        await view.change(() =>
+          byId(view.root, 'hilos-table-bulk-delete').click(),
+        )
+        const reopened = dialogs(view, initial)[0]!
+        expect(
+          reopened.querySelector('[data-id="hilos-table-bulk-notice"]'),
+        ).toBeNull()
+        await view.change(() =>
+          byId(reopened, 'hilos-table-bulk-confirm').click(),
+        )
+        await view.settle()
+        expect(fixture.asked).toEqual([{ kind: 'rows', rowKeys: ['a'] }])
+        expect(dialogs(view, initial)).toEqual([])
       },
     )
 
@@ -135,6 +168,7 @@ export function registerTableSelectionConfirmCases(
           // Query a real room before comparing identity: null === null proves nothing.
           const room = byId(modal, 'hilos-action-error-slot')
           const message = required<HTMLParagraphElement>(body, 'p')
+          const noticeSlot = byId(modal, 'hilos-table-bulk-notice-slot')
           const originalMessage = message.textContent
           const cancel = Array.from(modal.querySelectorAll('button')).find(
             (button) => button.textContent?.trim() === 'Cancel',
@@ -211,6 +245,7 @@ export function registerTableSelectionConfirmCases(
           expect(required(modal, '.modal-body > fieldset')).toBe(body)
           expect(byId(modal, 'hilos-action-error-slot')).toBe(room)
           expect(required(body, 'p')).toBe(message)
+          expect(byId(modal, 'hilos-table-bulk-notice-slot')).toBe(noticeSlot)
           expect(message.textContent).toBe(originalMessage)
           expect(byId(modal, 'hilos-action-error').textContent).toContain(
             'The node is frozen',
@@ -243,6 +278,23 @@ export function registerTableSelectionConfirmCases(
                 total: 4,
               }),
             )
+            await view.change(() =>
+              controller.ingestDelta({
+                kind: 'row_removed',
+                rowKey: 'a',
+                reason: 'deleted',
+                own: true,
+              }),
+            )
+            expect(controller.selection.target.get()).toBeNull()
+            expect(dialogs(view, initial)).toEqual([modal])
+            expect(byId(modal, 'hilos-table-bulk-notice-slot')).toBe(noticeSlot)
+            expect(
+              modal.querySelector('[data-id="hilos-table-bulk-notice"]'),
+            ).toBeNull()
+            expect(required(body, 'p')).toBe(message)
+            expect(message.textContent).toBe(originalMessage)
+            expect(confirm.getAttribute('aria-busy')).toBe('true')
             await view.change(() => runs[1]!.accept('run-1', 4))
             await view.settle()
             expect(dialogs(view, initial)).toEqual([])
@@ -291,6 +343,209 @@ export function registerTableSelectionConfirmCases(
               byId<HTMLButtonElement>(view.root, 'hilos-table-bulk-delete')
                 .disabled,
             ).toBe(false)
+          }
+        },
+      )
+    }
+
+    scenario(
+      'blocks a selection as its rows wait for Apply',
+      async (resources) => {
+        const fixture = resources.create()
+        const { controller, asked } = fixture
+        controller.selectWindow(true)
+        const view = await resources.mount(fixture)
+        const initial = new Set(
+          view.root.ownerDocument.querySelectorAll('[role="dialog"]'),
+        )
+        await view.change(() =>
+          byId(view.root, 'hilos-table-bulk-delete').click(),
+        )
+        const modal = dialogs(view, initial)[0]!
+        const confirm = byId<HTMLButtonElement>(
+          modal,
+          'hilos-table-bulk-confirm',
+        )
+        await view.change(() =>
+          controller.ingestDelta({
+            kind: 'row_removed',
+            rowKey: 'a',
+            reason: 'deleted',
+          }),
+        )
+        expect(controller.selection.count.get()).toBe(2)
+        expect(byId(modal, 'hilos-table-bulk-notice').textContent).toContain(
+          'The marked rows changed. Close this window and confirm again.',
+        )
+        expect(confirm.disabled).toBe(true)
+        await view.change(() =>
+          controller.ingestDelta({
+            kind: 'row_removed',
+            rowKey: 'b',
+            reason: 'deleted',
+          }),
+        )
+        expect(controller.selection.count.get()).toBe(2)
+        expect(byId(modal, 'hilos-table-bulk-notice').textContent).toContain(
+          'The marked rows are no longer available.',
+        )
+        expect(confirm.disabled).toBe(true)
+        expect(required(modal, 'p').textContent).toBe(
+          '2 rows on this page will be affected',
+        )
+        await view.change(() => dispatchClick(confirm))
+        expect(asked).toEqual([])
+        expect(dialogs(view, initial)).toEqual([modal])
+      },
+    )
+
+    scenario(
+      'sends a mark that was waiting for Apply before opening',
+      async (resources) => {
+        const fixture = resources.create()
+        const { controller, asked } = fixture
+        controller.selectWindow(true)
+        controller.ingestDelta({
+          kind: 'row_removed',
+          rowKey: 'a',
+          reason: 'deleted',
+        })
+        const view = await resources.mount(fixture)
+        const initial = new Set(
+          view.root.ownerDocument.querySelectorAll('[role="dialog"]'),
+        )
+        await view.change(() =>
+          byId(view.root, 'hilos-table-bulk-delete').click(),
+        )
+        const modal = dialogs(view, initial)[0]!
+        const confirm = byId<HTMLButtonElement>(
+          modal,
+          'hilos-table-bulk-confirm',
+        )
+        expect(confirm.disabled).toBe(false)
+        await view.change(() => confirm.click())
+        await view.settle()
+        expect(asked).toEqual([{ kind: 'rows', rowKeys: ['a', 'b'] }])
+        expect(dialogs(view, initial)).toEqual([])
+      },
+    )
+
+    scenario(
+      'holds a filter confirmation when the last visible row leaves',
+      async (resources) => {
+        const fixture = resources.create()
+        const { controller, asked } = fixture
+        controller.selectAllByFilter()
+        const view = await resources.mount(fixture)
+        const initial = new Set(
+          view.root.ownerDocument.querySelectorAll('[role="dialog"]'),
+        )
+        await view.change(() =>
+          byId(view.root, 'hilos-table-bulk-delete').click(),
+        )
+        const modal = dialogs(view, initial)[0]!
+        const message = required(modal, 'p')
+        await view.change(() =>
+          controller.ingestWindow([], 0, true, null, null, 10),
+        )
+        expect(controller.selection.count.get()).toBe(0)
+        expect(dialogs(view, initial)).toEqual([modal])
+        expect(required(modal, 'p')).toBe(message)
+        expect(message.textContent).toBe(
+          'Every row matching the current filter will be affected, including rows that are not on this page',
+        )
+        expect(
+          modal.querySelector('[data-id="hilos-table-bulk-notice"]'),
+        ).toBeNull()
+        const confirm = byId<HTMLButtonElement>(
+          modal,
+          'hilos-table-bulk-confirm',
+        )
+        expect(confirm.disabled).toBe(false)
+        await view.change(() => confirm.click())
+        await view.settle()
+        expect(asked).toEqual([{ kind: 'filter', filter: {} }])
+        expect(dialogs(view, initial)).toEqual([])
+      },
+    )
+
+    scenario('judges lost marks again after a refusal', async (resources) => {
+      const reply = resources.deferred()
+      const fixture = resources.create(() => reply.handle)
+      const { controller, asked } = fixture
+      controller.selectRow('a', true)
+      const view = await resources.mount(fixture)
+      const initial = new Set(
+        view.root.ownerDocument.querySelectorAll('[role="dialog"]'),
+      )
+      await view.change(() =>
+        byId(view.root, 'hilos-table-bulk-delete').click(),
+      )
+      const modal = dialogs(view, initial)[0]!
+      const confirm = byId<HTMLButtonElement>(modal, 'hilos-table-bulk-confirm')
+      await view.change(() => confirm.click())
+      await view.change(() => controller.clearSelection())
+      expect(
+        modal.querySelector('[data-id="hilos-table-bulk-notice"]'),
+      ).toBeNull()
+      expect(confirm.getAttribute('aria-busy')).toBe('true')
+      await view.change(() => reply.refuse())
+      await view.settle()
+      expect(byId(modal, 'hilos-action-error').textContent).toContain(
+        'The node is frozen',
+      )
+      expect(byId(modal, 'hilos-table-bulk-notice').textContent).toContain(
+        'The marked rows are no longer available.',
+      )
+      expect(confirm.disabled).toBe(true)
+      expect(confirm.getAttribute('aria-busy')).toBeNull()
+      expect(dialogs(view, initial)).toEqual([modal])
+      await view.change(() => dispatchClick(confirm))
+      expect(asked).toEqual([{ kind: 'rows', rowKeys: ['a'] }])
+    })
+
+    for (const outcome of ['acceptance', 'refusal'] as const) {
+      scenario(
+        `keeps a new opening through a late ${outcome}`,
+        async (resources) => {
+          const reply = resources.deferred()
+          const fixture = resources.create(() => reply.handle)
+          fixture.controller.selectRow('a', true)
+          const view = await resources.mount(fixture)
+          const initial = new Set(
+            view.root.ownerDocument.querySelectorAll('[role="dialog"]'),
+          )
+          const trigger = byId(view.root, 'hilos-table-bulk-delete')
+          await view.change(() => trigger.click())
+          const first = dialogs(view, initial)[0]!
+          await view.change(() =>
+            byId(first, 'hilos-table-bulk-confirm').click(),
+          )
+          await view.change(() => turnThePage())
+          expect(dialogs(view, initial)).toEqual([])
+          await view.change(() => trigger.click())
+          const second = dialogs(view, initial)[0]!
+          expect(second).not.toBe(first)
+          await view.change(() => {
+            if (outcome === 'acceptance') reply.accept('run-1', 1)
+            else reply.refuse()
+          })
+          await view.settle()
+          expect(dialogs(view, initial)).toEqual([second])
+          expect(
+            second.querySelector('[data-id="hilos-action-error"]'),
+          ).toBeNull()
+          expect(
+            byId<HTMLButtonElement>(second, 'hilos-table-bulk-confirm')
+              .disabled,
+          ).toBe(false)
+          if (outcome === 'refusal') {
+            expect(hilosToasts.toasts.get()).toEqual([
+              expect.objectContaining({
+                message: 'The node is frozen',
+                severity: 'error',
+              }),
+            ])
           }
         },
       )

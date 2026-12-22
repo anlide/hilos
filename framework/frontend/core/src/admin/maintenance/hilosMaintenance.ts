@@ -887,8 +887,8 @@ export const HILOS_MAINTENANCE_CIRCLE_COPY = {
   removeConfirm: 'Remove',
   /** Notice of the remove dialog when its row was taken out in another tab. */
   removeGone: 'Removed from the circle elsewhere.',
-  /** Label of the remove dialog's confirm button once its row is gone. */
-  removeGoneConfirm: 'Removed',
+  /** Notice when the address named in the remove dialog has changed. */
+  removeChanged: 'This verifier changed. Close this window and confirm again.',
   /** Title of the refusal details window of the remove dialog. */
   removeRefusalTitle: "Couldn't remove the verifier",
 } as const

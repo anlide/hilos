@@ -17,9 +17,11 @@ afterEach(() => {
   hilosToasts.clear()
   vi.useRealTimers()
 })
-async function open() {
-  const h = await worksPage(cleanups)
+async function open(mode?: 'stale' | 'viewer') {
+  const h = await worksPage(cleanups, mode === 'viewer')
   h.window()
+  if (mode === 'stale')
+    h.delta({ kind: 'row_stale', rowKey: '7', staleSources: ['work'] })
   await nextTick()
   const opener = await h.open('cancel')
   return { ...h, opener }
@@ -28,28 +30,12 @@ const form = () => body().get('[data-id="hilos-status-work-cancel-form"]')
 const confirm = () => body().get('[data-id="hilos-status-work-cancel-confirm"]')
 
 describe('HilosStatusCancelWorkModal with the real focused target and action handle', () => {
-  it('names the confirmation, traps focus, returns to the opener and follows the latest title and interval', async () => {
+  it('names the confirmation, traps focus and returns to the opener', async () => {
     const h = await open()
     const modal = body().get('[data-id="modal"]')
     expect(modal.attributes('aria-label')).toBe('Cancel scheduled maintenance')
     expect(modal.attributes('aria-modal')).toBe('true')
     expect(document.activeElement).toBe(modal.element)
-    const before = body()
-      .get('[data-id="hilos-status-work-cancel-interval"]')
-      .text()
-    h.update({
-      title: 'Latest title',
-      startsAt: announcement.startsAt + 1000,
-      endsAt: announcement.endsAt + 1000,
-      version: 2,
-    })
-    await nextTick()
-    expect(
-      body().get('[data-id="hilos-status-work-cancel-target"]').text(),
-    ).toBe('Latest title')
-    expect(
-      body().get('[data-id="hilos-status-work-cancel-interval"]').text(),
-    ).not.toBe(before)
     ;(confirm().element as HTMLElement).focus()
     await modal.trigger('keydown', { key: 'Tab' })
     expect(document.activeElement).toBe(
@@ -71,7 +57,7 @@ describe('HilosStatusCancelWorkModal with the real focused target and action han
 
   it('sends the live version once, holds every busy close path and leaves the mail mark unchanged until a real row echo', async () => {
     const h = await open()
-    h.update({ title: 'Latest title', version: 4 })
+    h.update({ description: 'Latest description', version: 4 })
     await nextTick()
     await form().trigger('submit')
     expect(h.sent).toEqual([
@@ -113,6 +99,34 @@ describe('HilosStatusCancelWorkModal with the real focused target and action han
     ).toBe('—')
   })
 
+  it('keeps the original title and interval and blocks cancellation after a change', async () => {
+    const h = await open()
+    const interval = () =>
+      body().get('[data-id="hilos-status-work-cancel-interval"]').text()
+    const original = interval()
+    h.update({
+      title: 'Latest title',
+      startsAt: announcement.startsAt + 1000,
+      version: 2,
+    })
+    await nextTick()
+    expect(
+      body().get('[data-id="hilos-status-work-cancel-target"]').text(),
+    ).toBe(announcement.title)
+    expect(interval()).toBe(original)
+    expect(
+      body().get('[data-id="hilos-status-work-cancel-blocked"]').text(),
+    ).toContain(
+      'This announcement changed. Close this window and confirm again.',
+    )
+    h.update({ ...announcement, version: 3 })
+    await nextTick()
+    expect(confirm().text()).toBe('Cancel maintenance')
+    expect(confirm().attributes('disabled')).toBeDefined()
+    await form().trigger('submit')
+    expect(h.sent).toEqual([])
+  })
+
   it.each([
     'deleted',
     'recreated',
@@ -135,6 +149,13 @@ describe('HilosStatusCancelWorkModal with the real focused target and action han
       else h.update({ [`${outcome}At`]: 1_900_000_000_000 })
       await nextTick()
       expect(confirm().attributes('disabled')).toBeDefined()
+      expect(confirm().text()).toBe('Cancel maintenance')
+      expect(
+        body().get('[data-id="hilos-status-work-cancel-target"]').text(),
+      ).toBe(announcement.title)
+      expect(
+        body().get('[data-id="hilos-status-work-cancel-interval"]').text(),
+      ).not.toBe('')
       if (outcome === 'viewer')
         expect(confirm().attributes('aria-describedby')).toContain(
           HILOS_VIEW_MODE_STRIP_TEXT_ID,
@@ -150,6 +171,51 @@ describe('HilosStatusCancelWorkModal with the real focused target and action han
       expect(body().find('[data-id="modal"]').exists()).toBe(false)
     },
   )
+
+  it('opens on visible stale maintenance and enables confirmation when the same row recovers', async () => {
+    const h = await open('stale')
+    const dialog = body().get('[data-id="modal"]').element
+    const blocked = '[data-id="hilos-status-work-cancel-blocked"]'
+    const back = body().get('[data-id="hilos-status-work-cancel-close"]')
+    expect(
+      body().get('[data-id="hilos-status-work-cancel-target"]').text(),
+    ).toBe(announcement.title)
+    expect(
+      body().get('[data-id="hilos-status-work-cancel-interval"]').text(),
+    ).not.toBe('')
+    expect(body().get(blocked).text()).toContain(
+      'Scheduled maintenance data is unavailable.',
+    )
+    expect(confirm().attributes('disabled')).toBeDefined()
+    expect(back.attributes('disabled')).toBeUndefined()
+    await form().trigger('submit')
+
+    h.delta({ kind: 'row_stale', rowKey: '7', staleSources: [] })
+    await nextTick()
+    expect(body().get('[data-id="modal"]').element).toBe(dialog)
+    expect(body().find(blocked).exists()).toBe(false)
+    expect(confirm().attributes('disabled')).toBeUndefined()
+    expect(h.sent).toEqual([])
+    await back.trigger('click')
+    expect(body().find('[data-id="modal"]').exists()).toBe(false)
+  })
+
+  it('opens the cancellation for a viewer with an explanation and Back', async () => {
+    const h = await open('viewer')
+    const back = body().get('[data-id="hilos-status-work-cancel-close"]')
+    expect(
+      body().get('[data-id="hilos-status-work-cancel-blocked"]').text(),
+    ).not.toBe('')
+    expect(confirm().attributes('aria-describedby')).toContain(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    expect(confirm().attributes('disabled')).toBeDefined()
+    expect(back.attributes('disabled')).toBeUndefined()
+    await form().trigger('submit')
+    expect(h.sent).toEqual([])
+    await back.trigger('click')
+    expect(body().find('[data-id="modal"]').exists()).toBe(false)
+  })
 
   it('shows exact backend refusal and diagnostics through the standard reserved form error', async () => {
     const h = await open()

@@ -1,21 +1,7 @@
-// HilosTableSelection — the panel that stands in place of the bar's controls
-// while rows are marked: how many are marked, the way to take the whole filtered
-// set, the operations the page declared, and the way to drop the marks. It holds
-// NO rule about the marks: which rows they are, what the header checkbox shows and how a
-// deleted row leaves the selection are all the controller's, and every control here
-// is a call into it (multiframework-core.md). What it does hold is what only the
-// view can know — which operation a confirmation is about. The run those operations
-// start and the report it ends with live in the live message room above the table
-// (HilosTableLive), not inside this panel. Internal to the Angular view layer on
-// purpose: it is not exported from index.ts, for the reason the bar and the footer
-// are not. It is MOUNTED for the whole life of a table that declared bulk
-// operations and only shows itself while rows are marked. Its confirmation is a
-// HilosModal, and a dialog owns the page's scroll lock: it takes the lock when it
-// opens, and a closed one releases it the moment it mounts, whosever lock that was.
-// A panel that came and went with what the server sends would pass that lock around
-// on nobody's behalf, and would take an open dialog off the screen with it. The
-// Angular port of the Vue reference (vue/src/HilosTableSelection.vue), under the
-// same names and words.
+// The controller owns the marks and sends the declared bulk operations.
+// The confirmation outlives the selection strip so the reader can see why its
+// captured selection became unavailable. HilosTableLive shows the run and its
+// report. The panel is internal to the SDK's table bar.
 import {
   ChangeDetectionStrategy,
   Component,
@@ -24,27 +10,31 @@ import {
   input,
   signal,
 } from '@angular/core'
-import type { WritableSignal } from '@angular/core'
-import { subscribeSignal } from '@hilos/core/base'
+import {
+  createHilosTableSelectionConfirm,
+  subscribeSignal,
+} from '@hilos/core/base'
 import type {
-  HilosTableBulkAction,
+  HilosRowDeleteNotice,
   HilosTableProgress as HilosTableProgressState,
+  HilosTableSelectionConfirmTarget,
   HilosTableSelectionTarget,
-  ReadonlySignal,
   TableViewportController,
 } from '@hilos/core/base'
 
 import { HilosActionError } from './HilosActionError.js'
+import { HilosEditNotice } from './HilosEditNotice.js'
 import { HilosModal } from './HilosModal.js'
 import { LoadingButton } from './LoadingButton.js'
 import { injectLookOnly } from './hilosLookOnly.js'
+import { mirrorHilosSignal } from './hilosSignal.js'
 import { createHilosTrackedAction } from './hilosTrackedAction.js'
 
 /** The selection panel of a table that declared bulk operations. */
 @Component({
   selector: 'hilos-table-selection',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [HilosActionError, HilosModal, LoadingButton],
+  imports: [HilosActionError, HilosEditNotice, HilosModal, LoadingButton],
   template: `
     <div
       class="d-flex flex-column gap-2 p-2 rounded border bg-body-tertiary"
@@ -89,7 +79,7 @@ import { createHilosTrackedAction } from './hilosTrackedAction.js'
             [disabled]="bulkProgress() !== null || lookOnly.locked()"
             [attr.aria-describedby]="lookOnly.describedBy() ?? null"
             [attr.data-id]="'hilos-table-bulk-' + action.key"
-            (click)="openConfirm(action)"
+            (click)="confirmation().open(action)"
           >
             {{ action.label }}
           </button>
@@ -110,21 +100,27 @@ import { createHilosTrackedAction } from './hilosTrackedAction.js'
     a panel going away under the reader cannot take an open dialog — and the
     page's scroll lock — with it. -->
     <hilos-modal
-      [(open)]="confirmOpen"
+      [open]="confirmOpen()"
+      (openChange)="$event || confirmation().close()"
       [title]="confirmAction()?.label ?? ''"
       initialFocus="dialog"
-      [busy]="bulkTracked.busy()"
+      [busy]="saving()"
     >
       <hilos-action-error
-        [action]="bulkTracked"
+        [action]="bulkTracked()"
         [detailsTitle]="confirmAction()?.refusalTitle ?? ''"
       />
       <p class="mb-0">{{ confirmBody() }}</p>
+      <hilos-edit-notice
+        [kind]="notice()?.kind ?? null"
+        [text]="notice()?.text ?? ''"
+        dataId="hilos-table-bulk-notice"
+      />
       <ng-template #modalActions let-requestClose="requestClose">
         <button
           type="button"
           class="btn btn-secondary"
-          [disabled]="bulkTracked.busy()"
+          [disabled]="saving()"
           (click)="requestClose()"
         >
           Cancel
@@ -133,7 +129,8 @@ import { createHilosTrackedAction } from './hilosTrackedAction.js'
           hilosLoadingButton
           [class.btn-danger]="confirmAction()?.danger === true"
           [class.btn-primary]="confirmAction()?.danger !== true"
-          [loading]="bulkTracked.busy()"
+          [loading]="saving()"
+          [disabled]="!submitAvailable()"
           data-id="hilos-table-bulk-confirm"
           (click)="submitBulk()"
         >
@@ -183,18 +180,28 @@ export class HilosTableSelection<R> {
     return (actions.find((action) => action.danger === true) ?? actions[0])?.key
   })
 
-  // Which operation the open confirmation is about. The dialog draws its title and
-  // its confirming button from it, so the two cannot say different things.
-  protected readonly confirmAction = signal<HilosTableBulkAction | null>(null)
-  protected readonly confirmOpen = signal(false)
-
-  protected readonly bulkTracked = createHilosTrackedAction()
-
-  protected readonly confirmBody = computed(() =>
-    this.byFilter()
-      ? 'Every row matching the current filter will be affected, including rows that are not on this page'
-      : `${this.count()} ${this.count() === 1 ? 'row' : 'rows'} on this page will be affected`,
+  protected readonly confirmation = computed(() =>
+    createHilosTableSelectionConfirm(this.controller()),
   )
+  private readonly confirmTarget =
+    signal<HilosTableSelectionConfirmTarget | null>(null)
+  protected readonly confirmAction = computed(
+    () => this.confirmTarget()?.action,
+  )
+  protected readonly confirmOpen = signal(false)
+  protected readonly saving = signal(false)
+  protected readonly submitAvailable = signal(false)
+  protected readonly notice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly bulkTracked = signal(createHilosTrackedAction())
+  protected readonly confirmBody = computed(() => {
+    const held = this.confirmTarget()?.target
+    if (held?.kind === 'filter') {
+      return 'Every row matching the current filter will be affected, including rows that are not on this page'
+    }
+    if (held === undefined) return ''
+    const marked = held.rowKeys.length
+    return `${marked} ${marked === 1 ? 'row' : 'rows'} on this page will be affected`
+  })
 
   constructor() {
     // The controller arrives via input (not at construction) and carries core
@@ -202,20 +209,28 @@ export class HilosTableSelection<R> {
     // the cleanup drops the subscriptions if the controller is replaced.
     effect((onCleanup) => {
       const controller = this.controller()
-      const bind = <T>(
-        source: ReadonlySignal<T>,
-        target: WritableSignal<T>,
-      ): (() => void) => {
-        target.set(source.get())
-
-        return subscribeSignal(source, (value) => target.set(value))
-      }
+      const confirmation = this.confirmation()
+      confirmation.start()
       const subscriptions = [
-        bind(controller.selection.target, this.target),
-        bind(controller.selection.count, this.count),
-        bind(controller.progress.bulk, this.bulkProgress),
+        mirrorHilosSignal(controller.selection.target, this.target),
+        mirrorHilosSignal(controller.selection.count, this.count),
+        mirrorHilosSignal(controller.progress.bulk, this.bulkProgress),
+        mirrorHilosSignal(confirmation.openState, this.confirmOpen),
+        mirrorHilosSignal(confirmation.target, this.confirmTarget),
+        mirrorHilosSignal(confirmation.saving, this.saving),
+        mirrorHilosSignal(confirmation.submitAvailable, this.submitAvailable),
+        mirrorHilosSignal(confirmation.notice, this.notice),
+        subscribeSignal(confirmation.target, (held) => {
+          this.bulkTracked.set(
+            createHilosTrackedAction({
+              isCurrent: () =>
+                held !== null && confirmation.target.get() === held,
+            }),
+          )
+        }),
       ]
       onCleanup(() => {
+        confirmation.dispose()
         for (const unsubscribe of subscriptions) {
           unsubscribe()
         }
@@ -223,27 +238,9 @@ export class HilosTableSelection<R> {
     })
   }
 
-  protected openConfirm(action: HilosTableBulkAction): void {
-    this.bulkTracked.clearError()
-    this.confirmAction.set(action)
-    this.confirmOpen.set(true)
-  }
-
-  // Authoritative-backend: the reply answers ACCEPTANCE and nothing more — the work
-  // itself is watched through the bar and ends in the report — so a success closes
-  // the dialog, while a refusal keeps it open with the sentence the page sent back.
-  // The target is read HERE rather than when the button was pressed: between the two
-  // the reader may have cleared a checkbox (Flow F7).
-  protected async submitBulk(): Promise<void> {
-    const action = this.confirmAction()
-    const runTarget = this.target()
-    if (action === null || runTarget === null || this.bulkTracked.busy()) {
-      return
+  protected submitBulk(): void {
+    if (!this.lookOnly.locked()) {
+      void this.confirmation().submit(this.bulkTracked().run)
     }
-    const handle = this.controller().runBulk(action, runTarget)
-    if (!(await this.bulkTracked.run(handle))) {
-      return
-    }
-    this.confirmOpen.set(false)
   }
 }

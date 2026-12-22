@@ -36,11 +36,12 @@ export function HilosStatusRemoveSubscriberModal({
   controller,
 }: HilosStatusRemoveSubscriberModalProps) {
   const dialog = useSignal(controller.dialog)
-  const target = useSignal(controller.target)
   const busy = useSignal(controller.busy)
   const error = useSignal(controller.error)
   const failure = useSignal(controller.failure)
+  const notice = useSignal(controller.notice)
   const blockedReason = useSignal(controller.blockedReason)
+  const submitAvailable = useSignal(controller.submitAvailable)
   const canSubmit = useSignal(controller.canSubmit)
   const formId = useId()
   const descriptionId = useId()
@@ -80,12 +81,10 @@ export function HilosStatusRemoveSubscriberModal({
             type="submit"
             className="btn-danger"
             loading={busy}
-            disabled={!busy && !canSubmit}
+            disabled={!busy && (!submitAvailable || !canSubmit)}
             data-id="hilos-status-subscriber-remove-confirm"
           >
-            {!busy && target === null
-              ? HILOS_STATUS_SUBSCRIBERS_COPY.deletedLabel
-              : HILOS_STATUS_SUBSCRIBERS_COPY.removeConfirm}
+            {HILOS_STATUS_SUBSCRIBERS_COPY.removeConfirm}
           </LoadingButton>
         </>
       )}
@@ -121,8 +120,8 @@ export function HilosStatusRemoveSubscriberModal({
             {HILOS_STATUS_SUBSCRIBERS_COPY.removeHint}
           </p>
           <HilosEditNotice
-            kind={blockedReason ? 'deleted' : null}
-            text={blockedReason ?? ''}
+            kind={notice?.kind ?? (blockedReason ? 'deleted' : null)}
+            text={notice?.text ?? blockedReason ?? ''}
             dataId="hilos-status-subscriber-remove-blocked"
           />
         </form>

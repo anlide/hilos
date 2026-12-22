@@ -125,6 +125,7 @@ export {
   type HilosStatusWorkEdit,
   createHilosStatusWorkEdit,
   type HilosStatusWorkCancel,
+  type HilosStatusWorkCancelTarget,
   createHilosStatusWorkCancel,
 } from './hilosStatusWorkActions.js'
 

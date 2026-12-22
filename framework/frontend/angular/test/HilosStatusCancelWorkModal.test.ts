@@ -24,8 +24,8 @@ function submit(): void {
   )
 }
 
-describe('HilosStatusCancelWorkModal over the captured live work', () => {
-  it('keeps the live caption and current version for its immutable public identity and waits for its acknowledgement', async () => {
+describe('HilosStatusCancelWorkModal over the captured work', () => {
+  it('formats the captured interval in the reader zone and sends the current version', async () => {
     const h = open()
     expect(el('modal').getAttribute('aria-label')).toBe(
       'Cancel scheduled maintenance',
@@ -35,10 +35,10 @@ describe('HilosStatusCancelWorkModal over the captured live work', () => {
     expect(el('hilos-status-work-cancel-interval').textContent).not.toBe(
       interval,
     )
-    h.update({ title: 'Changed title', version: 3 })
+    h.update({ description: 'Changed description', version: 3 })
     h.detect()
     expect(el('hilos-status-work-cancel-target').textContent).toContain(
-      'Changed title',
+      announcement.title,
     )
     h.act(submit)
     expect(h.sent).toEqual([
@@ -72,10 +72,36 @@ describe('HilosStatusCancelWorkModal over the captured live work', () => {
     expect(query('hilos-status-work-title-7')).toBeNull()
   })
 
+  it('keeps the captured title and interval on conflict even after the values change back', () => {
+    const h = open()
+    const interval = () => el('hilos-status-work-cancel-interval').textContent
+    const original = interval()
+    h.update({
+      title: 'Changed title',
+      endsAt: announcement.endsAt + 1000,
+      version: 2,
+    })
+    h.detect()
+    expect(el('hilos-status-work-cancel-blocked').textContent).toContain(
+      'This announcement changed. Close this window and confirm again.',
+    )
+    h.update({ ...announcement, version: 3 })
+    h.detect()
+    expect(el('hilos-status-work-cancel-target').textContent).toContain(
+      announcement.title,
+    )
+    expect(interval()).toBe(original)
+    expect(confirm().textContent?.trim()).toBe('Cancel maintenance')
+    expect(confirm().disabled).toBe(true)
+    h.act(submit)
+    expect(h.sent).toEqual([])
+  })
+
   it.each(['deleted', 'replaced', 'consumed', 'expired', 'stale'] as const)(
     'blocks cancellation after the captured announcement is %s',
     (outcome) => {
       const h = open()
+      const interval = el('hilos-status-work-cancel-interval').textContent
       if (outcome === 'deleted') {
         h.delta({ kind: 'row_removed', rowKey: '7', reason: 'deleted' })
         h.window([workRow({ id: 9 })])
@@ -86,6 +112,11 @@ describe('HilosStatusCancelWorkModal over the captured live work', () => {
       else h.update({ [`${outcome}At`]: 1_900_000_000_000 })
       h.detect()
       expect(confirm().disabled).toBe(true)
+      expect(confirm().textContent?.trim()).toBe('Cancel maintenance')
+      expect(el('hilos-status-work-cancel-target').textContent).toContain(
+        announcement.title,
+      )
+      expect(el('hilos-status-work-cancel-interval').textContent).toBe(interval)
       expect(
         el('hilos-status-work-cancel-blocked').textContent?.trim(),
       ).not.toBe('')

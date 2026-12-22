@@ -34,9 +34,11 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
+  TableViewportDelta,
 } from '@hilos/core/base'
 import type { HilosBackupsContext } from '@hilos/core/admin/backup'
 
+import { registerBackupDeleteCases } from '../../test-support/backupDeleteCases.js'
 import { HilosBackupPage } from '../src/admin/backup/HilosBackupPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { readerTimeZone } from './readerTimeZone.js'
@@ -164,6 +166,7 @@ interface SeededBackupsContext extends HilosBackupsContext {
    * @param row The updated archive row.
    */
   updateBackupRow(row: BackupFixture): void
+  deliverDelta(delta: TableViewportDelta): void
   /** Deliver the next table progress frame.
    * @param progress The server's running or ended work.
    */
@@ -280,6 +283,13 @@ function seededContext(
     connection: connection as unknown as HilosBackupsContext['connection'],
     scopes,
     actions,
+    deliverDelta(delta): void {
+      for (const listener of deltaListeners) {
+        listener({
+          data: { ...delta, page: HilosPages.BACKUP, tableKey: BACKUPS_TABLE },
+        })
+      }
+    },
     updateProgress(progress): void {
       act(() => {
         for (const listener of progressListeners) {
@@ -1377,6 +1387,25 @@ describe('HilosBackupPage in the admin view mode', () => {
     fireEvent.click(cancelButton as Element)
     expect(byId('hilos-backup-create-scope')).toBeNull()
   })
+
+  registerBackupDeleteCases(
+    { it, expect },
+    wireRow(ARCHIVE_FIXTURE),
+    async () => {
+      const { actions, dispatched } = makeActions()
+      const context = seededContext([ARCHIVE_FIXTURE], actions)
+      bindSession(context.scopes).handshake({ id: 1, admin: true }, true)
+      mountPage(context)
+
+      return {
+        dispatched,
+        deliverDelta: context.deliverDelta,
+        async change(change) {
+          await act(async () => change())
+        },
+      }
+    },
+  )
 
   it('a viewer opens the delete dialog over a row and has nothing to delete with', async () => {
     const { actions, dispatched } = makeActions()

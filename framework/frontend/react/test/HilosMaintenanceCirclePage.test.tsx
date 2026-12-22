@@ -37,6 +37,7 @@ import { HilosMaintenanceCirclePage as exportedPage } from '@hilos/react/admin/m
 import { HilosMaintenanceCirclePage } from '../src/admin/maintenance/HilosMaintenanceCirclePage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { registerMaintenanceCircleAddCases } from '../../test/maintenanceCircleAddCases.js'
+import { registerMaintenanceCircleRemoveCases } from '../../test-support/maintenanceCircleRemoveCases.js'
 
 const CIRCLE_TABLE = 'hilosVerifierCircle'
 
@@ -429,6 +430,25 @@ async function tryEveryClose(cancel: HTMLButtonElement): Promise<void> {
   await settled(() => fireEvent.click(dialog))
 }
 
+registerMaintenanceCircleRemoveCases({ it, expect }, async (identifier) => {
+  const { actions, dispatched } = makeActions()
+  const { context, pushUpdate } = seededContext(
+    [{ ...ANN, identifier }],
+    actions,
+  )
+  const view = mountPage(context)
+
+  return {
+    root: document.body,
+    dispatched,
+    updateIdentifier: (next) => pushUpdate({ ...ANN, identifier: next }),
+    change: settled,
+    async unmount() {
+      await settled(() => view.unmount())
+    },
+  }
+})
+
 describe('HilosMaintenanceCirclePage', () => {
   it('renders a row per member with the mark of whether they are signed in', () => {
     const { context } = seededContext([
@@ -611,9 +631,7 @@ describe('HilosMaintenanceCirclePage', () => {
     expect(
       byId('hilos-maintenance-circle-remove-notice')?.textContent,
     ).toContain(HILOS_MAINTENANCE_CIRCLE_COPY.removeGone)
-    expect(removeConfirm()?.textContent?.trim()).toBe(
-      HILOS_MAINTENANCE_CIRCLE_COPY.removeGoneConfirm,
-    )
+    expect(removeConfirm()?.textContent?.trim()).toBe('Remove')
     expect(removeConfirm()?.disabled).toBe(true)
     // The address the dialog opened with stays on screen.
     expect(document.querySelector('[data-id="modal"] code')?.textContent).toBe(

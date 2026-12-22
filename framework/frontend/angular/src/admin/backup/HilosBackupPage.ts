@@ -36,6 +36,7 @@ import {
   HILOS_BACKUP_SCOPES,
   backupMigrationBehind,
   backupMigrationNotes,
+  createHilosBackupDelete,
   createHilosBackupsActions,
   createHilosBackupsReopenGate,
   createHilosBackupsRestoreGate,
@@ -81,6 +82,8 @@ import type {
   HilosTableProgress,
 } from '@hilos/core/base'
 import type {
+  HilosBackupDelete,
+  HilosBackupDeleteTarget,
   HilosBackupRestoreGate,
   HilosBackupRow,
   HilosBackupsContext,
@@ -90,6 +93,7 @@ import {
   HilosActionReason,
   HilosActionError,
   HilosAdminPage,
+  HilosEditNotice,
   HilosHiddenMark,
   HilosHideable,
   HilosLink,
@@ -101,6 +105,7 @@ import {
   LoadingButton,
   createHilosTrackedAction,
   hilosSignal,
+  mirrorHilosSignal,
 } from '@hilos/angular/base'
 
 /** The framework backup admin page: the searchable list with create / delete / keep. */
@@ -110,6 +115,7 @@ import {
   imports: [
     HilosActionReason,
     HilosAdminPage,
+    HilosEditNotice,
     HilosHiddenMark,
     HilosHideable,
     HilosLink,
@@ -441,7 +447,7 @@ import {
               title="Delete backup"
               aria-label="Delete backup"
               [attr.data-id]="'hilos-backup-delete-' + row.id"
-              (click)="openDelete(row)"
+              (click)="backupDelete().open(row.id)"
             >
               <i class="bi bi-trash" aria-hidden="true"></i>
             </button>
@@ -451,29 +457,34 @@ import {
 
       <hilos-modal
         [open]="deleteOpen()"
-        (openChange)="deleteOpen.set($event)"
+        (openChange)="$event || backupDelete().close()"
         [title]="deleteTitle()"
-        [busy]="del.busy()"
+        [busy]="deleteSaving()"
         initialFocus="dialog"
       >
         <hilos-action-error
-          [action]="del"
+          [action]="deleteAction()"
           detailsTitle="Couldn't delete the backup"
         />
         <p class="mb-0 text-body-secondary">
           This permanently deletes the backup archive and its metadata. A pinned
           backup is deleted too — the pin only protects it from rotation.
         </p>
-        @if (deleteRow(); as row) {
+        @if (deleteTarget(); as target) {
           <p class="mb-0 mt-2">
-            <code>{{ row.id }}</code>
+            <code>{{ target.id }}</code>
           </p>
         }
+        <hilos-edit-notice
+          [kind]="deleteNotice()?.kind ?? null"
+          [text]="deleteNotice()?.text ?? ''"
+          dataId="hilos-backup-delete-notice"
+        />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="del.busy()"
+            [disabled]="deleteSaving()"
             data-id="hilos-backup-delete-cancel"
             (click)="requestClose()"
           >
@@ -482,9 +493,10 @@ import {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="del.busy()"
+            [loading]="deleteSaving()"
+            [disabled]="!deleteAvailable()"
             data-id="hilos-backup-delete-confirm"
-            (click)="submitDelete()"
+            (click)="backupDelete().submit(deleteAction().run)"
           >
             Delete
           </button>
@@ -848,15 +860,21 @@ export class HilosBackupPage {
   protected readonly keep = createHilosTrackedAction()
   protected readonly keepPendingId = signal<string | null>(null)
 
-  // Delete dialog: every row of this set is a run that ended, so every one can be deleted.
+  protected readonly backupDelete = computed(() =>
+    createHilosBackupDelete(this.context(), this.backups()),
+  )
   protected readonly deleteOpen = signal(false)
-  protected readonly deleteRow = signal<HilosBackupRow | null>(null)
-  protected readonly del = createHilosTrackedAction()
+  protected readonly deleteTarget = signal<HilosBackupDeleteTarget | null>(null)
+  protected readonly deleteSaving = signal(false)
+  protected readonly deleteAvailable = signal(false)
+  protected readonly deleteNotice =
+    signal<ReturnType<HilosBackupDelete['notice']['get']>>(null)
+  protected readonly deleteAction = signal(createHilosTrackedAction())
 
   protected readonly deleteTitle = computed(() => {
-    const row = this.deleteRow()
+    const target = this.deleteTarget()
 
-    return row ? `Delete · ${row.id}` : 'Delete backup'
+    return target ? `Delete · ${target.id}` : 'Delete backup'
   })
 
   // Failure-detail dialog: a read-only view of a failed backup's stored reason. It
@@ -960,8 +978,29 @@ export class HilosBackupPage {
     // window once the context input is bound; unbind on destroy or context swap.
     effect((onCleanup) => {
       const backups = this.backups()
+      const backupDelete = this.backupDelete()
       backups.start()
-      onCleanup(() => backups.dispose())
+      backupDelete.start()
+      const stop = [
+        mirrorHilosSignal(backupDelete.openState, this.deleteOpen),
+        mirrorHilosSignal(backupDelete.target, this.deleteTarget),
+        mirrorHilosSignal(backupDelete.saving, this.deleteSaving),
+        mirrorHilosSignal(backupDelete.submitAvailable, this.deleteAvailable),
+        mirrorHilosSignal(backupDelete.notice, this.deleteNotice),
+        subscribeSignal(backupDelete.target, (target) => {
+          this.deleteAction.set(
+            createHilosTrackedAction({
+              isCurrent: () =>
+                target !== null && backupDelete.target.get() === target,
+            }),
+          )
+        }),
+      ]
+      onCleanup(() => {
+        backupDelete.dispose()
+        for (const release of stop) release()
+        backups.dispose()
+      })
     })
     // The progress clock belongs to the page rather than to the context: it ticks off
     // wall time, not off anything that arrives over a connection, so it is built once
@@ -1039,12 +1078,6 @@ export class HilosBackupPage {
     this.keepPendingId.set(null)
   }
 
-  protected openDelete(row: HilosBackupRow): void {
-    this.del.clearError()
-    this.deleteRow.set(row)
-    this.deleteOpen.set(true)
-  }
-
   protected openDetails(row: HilosBackupRow): void {
     this.detailsRow.set(row)
     this.detailsOpen.set(true)
@@ -1058,18 +1091,6 @@ export class HilosBackupPage {
   protected openJournalArchive(row: HilosBackupRow): void {
     this.journalArchiveRow.set(row)
     this.journalArchiveOpen.set(true)
-  }
-
-  // Authoritative-backend: dispatch the tracked action, close on its `::success`
-  // reply; a failure stays open with the reason shown.
-  protected async submitDelete(): Promise<void> {
-    const row = this.deleteRow()
-    if (!row || this.del.busy()) {
-      return
-    }
-    if (await this.del.run(this.actions().sendBackupDelete(row.id))) {
-      this.deleteOpen.set(false)
-    }
   }
 
   protected onRestoreTyped(event: Event): void {

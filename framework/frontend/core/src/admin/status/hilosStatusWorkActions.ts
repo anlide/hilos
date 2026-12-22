@@ -3,6 +3,10 @@ import {
   type CalendarDate,
 } from '../../calendar/calendarDate.js'
 import {
+  createHilosRowDelete,
+  type HilosRowDeleteNotice,
+} from '../../conflict/rowDelete.js'
+import {
   createHilosRowEdit,
   hilosTableRowEditSource,
   type HilosRowEdit,
@@ -18,6 +22,7 @@ import {
 import { hilosTabPickerFactors } from '../../primitives/dateTimePickerTabFactors.js'
 import type { DateTimePickerEndpointSnapshot } from '../../primitives/dateTimePickerValue.js'
 import { HilosPages } from '../../routing/hilosPages.js'
+import { hilosPageTurn } from '../../routing/pageTurn.js'
 import { hilosAdminAccess } from '../../session/adminAccess.js'
 import { offsetMs } from '../../session/serverClock.js'
 import {
@@ -49,6 +54,9 @@ export const HILOS_STATUS_WORK_CANCEL_ACTION = 'hilos_status_work_cancel'
 export const HILOS_STATUS_WORK_ACTION_COPY = {
   unavailable: 'Scheduled maintenance data is unavailable.',
   gone: 'This announcement is no longer available to change. Your draft stays to copy.',
+  cancelDeleted: 'This announcement is no longer available to cancel.',
+  cancelChanged:
+    'This announcement changed. Close this window and confirm again.',
   conflict:
     'Changed elsewhere. Choose Keep mine or Take theirs for the conflicting fields.',
   disconnected: 'A live connection is required to continue.',
@@ -93,9 +101,11 @@ export interface HilosStatusWorkRequest {
 }
 
 /** Shared local request lifetime, using the existing action lifecycle for correlation. */
-function createWorkRequest(context: HilosStatusWorksContext) {
+function createWorkRequest(
+  context: HilosStatusWorksContext,
+  usable = createSignal(false),
+) {
   const active = createSignal(false)
-  const usable = createSignal(false)
   const busy = createSignal(false)
   const loading = createSignal(false)
   const error = createSignal<string | null>(null)
@@ -125,6 +135,24 @@ function createWorkRequest(context: HilosStatusWorksContext) {
     success.set(null)
     requestId.set(null)
   }
+  const reportFailure = (caught: unknown, relevant: () => boolean): void => {
+    const actionFailure = caught instanceof ActionError ? caught : null
+    const uncertain = actionFailure !== null && actionFailure.outcome !== 'fail'
+    const message =
+      actionFailure?.outcome === 'fail'
+        ? actionFailure.message
+        : uncertain
+          ? HILOS_STATUS_WORK_ACTION_COPY.unconfirmed
+          : HILOS_STATUS_WORK_ACTION_COPY.localFailure
+    if (!relevant()) {
+      // The opening that sent it is gone: its refusal still reaches the person.
+      hilosToasts.push(message, { severity: 'error' })
+      return
+    }
+    failure.set(actionFailure)
+    unconfirmed.set(uncertain)
+    error.set(message)
+  }
   return {
     active,
     busy,
@@ -136,6 +164,7 @@ function createWorkRequest(context: HilosStatusWorksContext) {
     requestId,
     blockedReason,
     reset,
+    reportFailure,
     start(dispose: () => void) {
       if (disposed || active.get()) return
       const scope = context.scopes.page()
@@ -194,23 +223,7 @@ function createWorkRequest(context: HilosStatusWorksContext) {
         success.set(result.message ?? message)
         return true
       } catch (caught) {
-        const actionFailure = caught instanceof ActionError ? caught : null
-        const uncertain =
-          actionFailure !== null && actionFailure.outcome !== 'fail'
-        const message =
-          actionFailure?.outcome === 'fail'
-            ? actionFailure.message
-            : uncertain
-              ? HILOS_STATUS_WORK_ACTION_COPY.unconfirmed
-              : HILOS_STATUS_WORK_ACTION_COPY.localFailure
-        if (!relevant()) {
-          // The opening that sent it is gone: its refusal still reaches the person.
-          hilosToasts.push(message, { severity: 'error' })
-          return false
-        }
-        failure.set(actionFailure)
-        unconfirmed.set(uncertain)
-        error.set(message)
+        reportFailure(caught, relevant)
         return false
       } finally {
         if (!disposed && attempt === round) {
@@ -490,6 +503,12 @@ export interface HilosStatusWorkTarget {
   readonly focusGeneration: number
 }
 
+function workOffered(row: HilosStatusWorkRow): boolean {
+  return (
+    row.canceledAt === null && row.consumedAt === null && row.expiredAt === null
+  )
+}
+
 /** One focus source shared by the edit and cancel factories, not a second row store. */
 function workSource(table: HilosStatusWorksTable) {
   const parent = hilosTableRowEditSource(table.controller, (row) =>
@@ -530,12 +549,7 @@ function workSource(table: HilosStatusWorksTable) {
     },
     live: computedSignal(() => {
       const row = target.get()
-      return row !== undefined &&
-        row.canceledAt === null &&
-        row.consumedAt === null &&
-        row.expiredAt === null
-        ? row
-        : undefined
+      return row !== undefined && workOffered(row) ? row : undefined
     }),
     close() {
       // A stale dialog must never release the focus another dialog now holds.
@@ -545,28 +559,30 @@ function workSource(table: HilosStatusWorksTable) {
   }
 }
 
-function targetBlocked(
+function workTableUnavailable(
   table: HilosStatusWorksTable,
-  target: HilosStatusWorkRow | undefined,
-): string | null {
-  if (
+  rowKey?: string,
+): boolean {
+  return (
     table.controller.frozenSince.get() !== null ||
     table.controller.frame.body.get() === 'unavailable' ||
     table.controller.rows
       .get()
       .some(
         (row) =>
-          row.rowKey === String(target?.id) &&
+          row.rowKey === rowKey &&
           row.staleSources.includes(HILOS_STATUS_WORK_SLOT),
       )
   )
+}
+
+function targetBlocked(
+  table: HilosStatusWorksTable,
+  target: HilosStatusWorkRow | undefined,
+): string | null {
+  if (workTableUnavailable(table, target ? String(target.id) : undefined))
     return HILOS_STATUS_WORK_ACTION_COPY.unavailable
-  if (
-    target === undefined ||
-    target.canceledAt !== null ||
-    target.consumedAt !== null ||
-    target.expiredAt !== null
-  )
+  if (target === undefined || !workOffered(target))
     return HILOS_STATUS_WORK_ACTION_COPY.gone
   return null
 }
@@ -775,10 +791,20 @@ export function createHilosStatusWorkEdit(
   }
 }
 
+/** The identity, caption and interval shown when cancellation was opened. */
+export interface HilosStatusWorkCancelTarget {
+  readonly workId: number
+  readonly publicId: string
+  readonly title: string
+  readonly startsAt: number
+  readonly endsAt: number
+}
+
 export interface HilosStatusWorkCancel extends HilosStatusWorkRequest {
   readonly opened: ReadonlySignal<boolean>
-  /** Live caption and metadata of the same immutable public identity. */
-  readonly target: ReadonlySignal<HilosStatusWorkRow | undefined>
+  readonly target: ReadonlySignal<HilosStatusWorkCancelTarget | null>
+  readonly notice: ReadonlySignal<HilosRowDeleteNotice | null>
+  readonly submitAvailable: ReadonlySignal<boolean>
   readonly canSubmit: ReadonlySignal<boolean>
   start(): void
   open(rowKey: string): boolean
@@ -797,68 +823,131 @@ export function createHilosStatusWorkCancel(
   context: HilosStatusWorksContext,
   table: HilosStatusWorksTable,
 ): HilosStatusWorkCancel {
-  const request = createWorkRequest(context)
+  const usable = createSignal(false)
+  const request = createWorkRequest(context, usable)
   const source = workSource(table)
-  const opened = createSignal(false)
-  const blockedReason = computedSignal(
-    () =>
-      request.blockedReason.get() ?? targetBlocked(table, source.target.get()),
+  const unavailable = computedSignal(() => {
+    const held = source.identity.get()
+    return workTableUnavailable(table, held ? String(held.workId) : undefined)
+  })
+  const page = { get: () => context.scopes.page() }
+  const cancel = createHilosRowDelete<
+    HilosStatusWorkRow,
+    HilosStatusWorkCancelTarget
+  >({
+    source,
+    capture: (row) => ({
+      workId: row.id,
+      publicId: row.publicId,
+      title: row.title,
+      startsAt: row.startsAt,
+      endsAt: row.endsAt,
+    }),
+    offered: workOffered,
+    sameTarget: (opened, live) =>
+      live.id === opened.workId && live.publicId === opened.publicId,
+    unchanged: (opened, live) =>
+      live.title === opened.title &&
+      live.startsAt === opened.startsAt &&
+      live.endsAt === opened.endsAt,
+    // The source can take a snapshot from the visible row before live checks resume.
+    ready: {
+      get: (): boolean =>
+        !cancel.openState.get() || (usable.get() && !unavailable.get()),
+    },
+    page,
+    words: {
+      deleted: HILOS_STATUS_WORK_ACTION_COPY.cancelDeleted,
+      changed: HILOS_STATUS_WORK_ACTION_COPY.cancelChanged,
+    },
+  })
+  const blockedReason = computedSignal(() => {
+    if (!cancel.openState.get() || cancel.saving.get()) return null
+    return (
+      cancel.notice.get()?.text ??
+      request.blockedReason.get() ??
+      (unavailable.get() ? HILOS_STATUS_WORK_ACTION_COPY.unavailable : null)
+    )
+  })
+  const submitAvailable = computedSignal(
+    () => cancel.submitAvailable.get() && blockedReason.get() === null,
   )
   const canSubmit = computedSignal(
     () =>
       request.active.get() &&
-      opened.get() &&
-      !request.busy.get() &&
+      cancel.canSubmit.get() &&
       blockedReason.get() === null,
   )
-  const close = (): void => {
-    source.close()
-    opened.set(false)
-  }
+  let openedPage = page.get()
+  let openedTurn = hilosPageTurn.get().count
+  let offClosed: (() => void) | undefined
+  const onOpeningPage = (): boolean =>
+    openedPage === page.get() && openedTurn === hilosPageTurn.get().count
   const dispose = (): void => {
+    offClosed?.()
+    offClosed = undefined
     request.dispose()
-    close()
+    cancel.dispose()
   }
   return {
     ...request,
-    opened,
-    target: source.target,
+    opened: cancel.openState,
+    target: cancel.target,
+    busy: cancel.saving,
+    notice: cancel.notice,
     blockedReason,
+    submitAvailable,
     canSubmit,
-    start: () => request.start(dispose),
+    start() {
+      request.start(dispose)
+      if (!request.active.get() || offClosed !== undefined) return
+      offClosed = subscribeSignal(cancel.openState, (opened) => {
+        // Keep a correlated success for the view to announce after closure.
+        if (!opened && (!onOpeningPage() || request.success.get() === null))
+          request.reset()
+      })
+      cancel.start()
+    },
     open(rowKey) {
-      if (!request.active.get() || request.busy.get()) return false
-      close()
+      if (!request.active.get() || cancel.saving.get()) return false
       request.reset()
-      if (source.open(rowKey) === null) return false
-      opened.set(true)
-      return true
+      openedPage = page.get()
+      openedTurn = hilosPageTurn.get().count
+      return cancel.open(rowKey)
     },
     close() {
-      // A request in flight does not hold the window: a page change closes it,
-      // and its reply belongs to this opening only.
+      if (cancel.saving.get()) return
       request.reset()
-      close()
+      cancel.close()
     },
     async submit() {
       if (!canSubmit.get()) return false
-      const live = source.live.get()!
-      const identity = source.identity.get()
-      const saved = await request.run(
-        () =>
-          context.actions.dispatch(HILOS_STATUS_WORK_CANCEL_ACTION, {
-            workId: live.id,
-            publicId: live.publicId,
-            expectedVersion: live.version,
-          }),
-        () =>
-          opened.get() &&
-          source.identity.get() === identity &&
-          source.current(),
-        HILOS_STATUS_WORK_ACTION_COPY.canceled,
-      )
-      if (saved) close()
-      return saved
+      const target = cancel.target.get()
+      const current = (): boolean =>
+        cancel.target.get() === target && source.current()
+      let saved = false
+      try {
+        await cancel.submit(
+          (captured) =>
+            context.actions.dispatch(HILOS_STATUS_WORK_CANCEL_ACTION, {
+              workId: captured.workId,
+              publicId: captured.publicId,
+              expectedVersion: source.live.get()!.version,
+            }),
+          async (handle) => {
+            saved = await request.run(
+              () => handle,
+              current,
+              HILOS_STATUS_WORK_ACTION_COPY.canceled,
+            )
+            return saved
+          },
+        )
+      } catch (caught) {
+        request.reportFailure(caught, current)
+        return false
+      }
+      return saved && request.success.get() !== null
     },
     dispose,
   }

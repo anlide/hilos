@@ -12,12 +12,12 @@ import {
   hilosAdminAccess,
   hilosToasts,
   type ActionError,
+  type HilosRowDeleteNotice,
 } from '@hilos/core/base'
 import {
   HILOS_STATUS_SUBSCRIBERS_COPY,
   type HilosStatusSubscriberController,
   type HilosStatusSubscriberDialog,
-  type HilosStatusSubscriberRow,
 } from '@hilos/core/admin/status'
 import {
   HilosEditNotice,
@@ -76,8 +76,8 @@ let subscriberFormSequence = 0
           <p [id]="descriptionId">{{ copy.removeLead }}</p>
           <p class="text-body-secondary">{{ copy.removeHint }}</p>
           <hilos-edit-notice
-            [kind]="blockedReason() ? 'deleted' : null"
-            [text]="blockedReason() ?? ''"
+            [kind]="notice()?.kind ?? (blockedReason() ? 'deleted' : null)"
+            [text]="notice()?.text ?? blockedReason() ?? ''"
             dataId="hilos-status-subscriber-remove-blocked"
           />
         </form>
@@ -98,14 +98,10 @@ let subscriberFormSequence = 0
           type="submit"
           class="btn-danger"
           [loading]="busy()"
-          [disabled]="!busy() && !canSubmit()"
+          [disabled]="!busy() && (!submitAvailable() || !canSubmit())"
           data-id="hilos-status-subscriber-remove-confirm"
         >
-          {{
-            !busy() && target() === null
-              ? copy.deletedLabel
-              : copy.removeConfirm
-          }}
+          {{ copy.removeConfirm }}
         </button>
       </ng-template>
     </hilos-modal>
@@ -119,7 +115,6 @@ export class HilosStatusRemoveSubscriberModal {
   protected readonly formId = `hilos-status-subscriber-remove-form-${subscriberFormSequence++}`
   protected readonly descriptionId = `${this.formId}-description`
   protected readonly dialog = signal<HilosStatusSubscriberDialog | null>(null)
-  protected readonly target = signal<HilosStatusSubscriberRow | null>(null)
   protected readonly email = computed(() =>
     this.adminAccess() === 'full'
       ? (this.dialog()?.email ?? HIDDEN_VALUE)
@@ -128,7 +123,9 @@ export class HilosStatusRemoveSubscriberModal {
   protected readonly busy = signal(false)
   protected readonly error = signal<string | null>(null)
   protected readonly failure = signal<ActionError | null>(null)
+  protected readonly notice = signal<HilosRowDeleteNotice | null>(null)
   protected readonly blockedReason = signal<string | null>(null)
+  protected readonly submitAvailable = signal(false)
   protected readonly canSubmit = signal(false)
   private readonly adminAccess = hilosSignal(hilosAdminAccess)
   protected readonly copyText = computed(() => {
@@ -143,11 +140,12 @@ export class HilosStatusRemoveSubscriberModal {
       const controller = this.controller()
       const stops = [
         mirrorHilosSignal(controller.dialog, this.dialog),
-        mirrorHilosSignal(controller.target, this.target),
         mirrorHilosSignal(controller.busy, this.busy),
         mirrorHilosSignal(controller.error, this.error),
         mirrorHilosSignal(controller.failure, this.failure),
+        mirrorHilosSignal(controller.notice, this.notice),
         mirrorHilosSignal(controller.blockedReason, this.blockedReason),
+        mirrorHilosSignal(controller.submitAvailable, this.submitAvailable),
         mirrorHilosSignal(controller.canSubmit, this.canSubmit),
       ]
       onCleanup(() => {

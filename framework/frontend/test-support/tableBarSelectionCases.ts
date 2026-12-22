@@ -132,6 +132,18 @@ export function registerTableBarSelectionCases(
           confirmation,
         )
         expect(confirmation?.isConnected).toBe(true)
+        const modal = required(view.root.ownerDocument, '[data-id="modal"]')
+        expect(required(modal, 'p').textContent).toBe(
+          '1 row on this page will be affected',
+        )
+        expect(
+          required(modal, '[data-id="hilos-table-bulk-notice"]').textContent,
+        ).toContain('The marked rows are no longer available.')
+        expect(
+          required(modal, '[data-id="hilos-table-bulk-confirm"]').matches(
+            ':disabled',
+          ),
+        ).toBe(true)
       }))
 
     it('P04 exposes the selection panel after the first row is marked', () =>

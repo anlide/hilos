@@ -413,10 +413,15 @@ a line and "+N more" past them (`hilosUsersErasureCaption`, read through
 `HilosUsersTable.erasures`). React's list puts "Being deleted" beside the name
 (Blocked and You are not on React's list) and the same caption above the bar;
 React's card draws the "Being deleted" badge, the "This account is being deleted."
-notice, the progress section, and closes its modals (HIL-1961). Angular's card
-(without the shared header yet) puts the
-erasure row in place of the merged row, draws the "Being deleted" badge, the
-progress section, and closes its modals; Angular's list puts "Being deleted"
+notice and the progress section, and closes its other idle modals when erasure
+begins. An already-open lifecycle confirmation keeps its opening text, shows
+why the action is unavailable and has a disabled confirm button (HIL-1961).
+Angular's card (without
+the shared header yet) puts the erasure row in place of the merged row, draws
+the "Being deleted" badge and the progress section, and closes its other idle
+modals; an already-open lifecycle confirmation keeps its opening text, shows
+why the action is unavailable and has a disabled confirm button. Angular's list
+puts "Being deleted"
 beside the name and the same caption above the bar (`hilosUsersErasureCaption`).
 
 Merge progress in the users list is drawn by Vue's list (HIL-2005) through

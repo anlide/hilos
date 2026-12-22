@@ -22,7 +22,7 @@ async function settled() {
   await flushPromises()
   await nextTick()
 }
-async function page() {
+async function page(stale = false) {
   const h = statusSubscribersHarness()
   cleanups.push(h.dispose)
   const wrapper = mount(HilosStatusSubscribersPage, {
@@ -32,6 +32,8 @@ async function page() {
   })
   cleanups.push(() => wrapper.unmount())
   h.window()
+  if (stale)
+    h.delta({ kind: 'row_stale', rowKey: '7', staleSources: ['subscriber'] })
   await nextTick()
   const opener = wrapper.get(
     'table [data-id="hilos-status-subscriber-remove-7"]',
@@ -140,6 +142,11 @@ describe('HilosStatusRemoveSubscriberModal through the real page, modal and trac
     expect(confirm().text()).toBe('Remove')
     expect(confirm().attributes('aria-busy')).toBe('true')
     expect(body().find('[data-id="modal"]').exists()).toBe(true)
+    expect(
+      body()
+        .find('[data-id="hilos-status-subscriber-remove-blocked"]')
+        .exists(),
+    ).toBe(false)
     expect(hilosToasts.toasts.get()).toEqual([])
     h.reply(true)
     await settled()
@@ -174,16 +181,23 @@ describe('HilosStatusRemoveSubscriberModal through the real page, modal and trac
     await nextTick()
     const target = () =>
       body().get('[data-id="hilos-status-subscriber-remove-target"]').text()
+    const notice = () =>
+      body().get('[data-id="hilos-status-subscriber-remove-blocked"]').text()
     expect(target()).toBe('reader@example.net · #7')
+    expect(notice()).toContain(
+      'This subscriber changed. Close this window and confirm again.',
+    )
+    h.window([subscriberRow()])
+    await nextTick()
+    expect((confirm().element as HTMLButtonElement).disabled).toBe(true)
+    expect(notice()).toContain('This subscriber changed.')
     h.delta({ kind: 'row_removed', rowKey: '7', reason: 'deleted' })
     h.window([subscriberRow({ id: 9 })])
     await nextTick()
     expect(target()).toBe('reader@example.net · #7')
-    expect(confirm().text()).toBe('Deleted')
+    expect(confirm().text()).toBe('Remove')
     expect((confirm().element as HTMLButtonElement).disabled).toBe(true)
-    expect(
-      body().get('[data-id="hilos-status-subscriber-remove-blocked"]').text(),
-    ).toContain('This subscriber was deleted.')
+    expect(notice()).toContain('This subscriber no longer exists.')
     await form().trigger('submit')
     expect(h.sent).toEqual([])
   })
@@ -220,6 +234,33 @@ describe('HilosStatusRemoveSubscriberModal through the real page, modal and trac
       expect(body().find('[data-id="modal"]').exists()).toBe(false)
     },
   )
+
+  it('opens on a visible stale subscriber and enables Remove when the same row recovers', async () => {
+    const h = await page(true)
+    const dialog = body().get('[data-id="modal"]').element
+    const blocked = '[data-id="hilos-status-subscriber-remove-blocked"]'
+    const cancel = body().get(
+      '[data-id="hilos-status-subscriber-remove-cancel"]',
+    )
+    expect(
+      body().get('[data-id="hilos-status-subscriber-remove-target"]').text(),
+    ).toBe('reader@example.net · #7')
+    expect(body().get(blocked).text()).toContain(
+      'Subscriber data is unavailable.',
+    )
+    expect(confirm().attributes('disabled')).toBeDefined()
+    expect(cancel.attributes('disabled')).toBeUndefined()
+    await form().trigger('submit')
+
+    h.delta({ kind: 'row_stale', rowKey: '7', staleSources: [] })
+    await nextTick()
+    expect(body().get('[data-id="modal"]').element).toBe(dialog)
+    expect(body().find(blocked).exists()).toBe(false)
+    expect(confirm().attributes('disabled')).toBeUndefined()
+    expect(h.sent).toEqual([])
+    await cancel.trigger('click')
+    expect(body().find('[data-id="modal"]').exists()).toBe(false)
+  })
 
   it('uses HiddenValue in the captured modal without coercion or address leakage', async () => {
     const h = await page()

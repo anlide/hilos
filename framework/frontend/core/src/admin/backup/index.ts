@@ -74,6 +74,12 @@ export {
   type HilosBackupRestoreGate,
 } from './hilosBackups.js'
 export {
+  createHilosBackupDelete,
+  HILOS_BACKUP_DELETE_COPY,
+  type HilosBackupDelete,
+  type HilosBackupDeleteTarget,
+} from './hilosBackupDelete.js'
+export {
   BACKUP_SIGNAL_SCHEMAS,
   BACKUP_RESTORE_PROGRESS_SIGNAL,
   type HilosRestoreStatus,

@@ -34,10 +34,7 @@ describe('HilosStatusRemoveSubscriberModal through the real page and core contro
     expect(el('hilos-status-subscriber-remove-target').textContent).toContain(
       'reader@example.net · #7',
     )
-    h.window([
-      subscriberRow({ id: 8 }),
-      subscriberRow({ email: 'changed@example.net' }),
-    ])
+    h.window([subscriberRow({ id: 8 }), subscriberRow({ confirmed: true })])
     h.detect()
     expect(el('hilos-status-subscriber-remove-target').textContent).toContain(
       'reader@example.net · #7',
@@ -80,6 +77,11 @@ describe('HilosStatusRemoveSubscriberModal through the real page and core contro
     expect(modal()).not.toBeNull()
     expect(confirm().textContent).toContain('Remove')
     expect(confirm().getAttribute('aria-busy')).toBe('true')
+    expect(
+      document.querySelector(
+        '[data-id="hilos-status-subscriber-remove-blocked"]',
+      ),
+    ).toBeNull()
     expect(hilosToasts.toasts.get()).toEqual([])
     h.reply(true)
     await settled(h.fixture)
@@ -110,19 +112,28 @@ describe('HilosStatusRemoveSubscriberModal through the real page and core contro
     expect(document.body.textContent).toContain('Admin diagnostic')
   })
 
-  it('refuses a deleted captured id after a replacement row appears', () => {
+  it('keeps the original address through a change and the removal of its row', () => {
     const h = page()
+    const notice = () =>
+      el('hilos-status-subscriber-remove-blocked').textContent
+    h.window([subscriberRow({ email: 'changed@example.net' })])
+    h.detect()
+    expect(notice()).toContain(
+      'This subscriber changed. Close this window and confirm again.',
+    )
+    h.window([subscriberRow()])
+    h.detect()
+    expect(confirm().disabled).toBe(true)
+    expect(notice()).toContain('This subscriber changed.')
     h.delta({ kind: 'row_removed', rowKey: '7', reason: 'deleted' })
     h.window([subscriberRow({ id: 9 })])
     h.detect()
     expect(el('hilos-status-subscriber-remove-target').textContent).toContain(
       'reader@example.net · #7',
     )
-    expect(confirm().textContent).toContain('Deleted')
+    expect(confirm().textContent).toContain('Remove')
     expect(confirm().disabled).toBe(true)
-    expect(el('hilos-status-subscriber-remove-blocked').textContent).toContain(
-      'This subscriber was deleted.',
-    )
+    expect(notice()).toContain('This subscriber no longer exists.')
     h.act(submit)
     expect(h.sent).toEqual([])
   })

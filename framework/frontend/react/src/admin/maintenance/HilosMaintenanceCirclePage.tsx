@@ -6,10 +6,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   createHilosMaintenanceActions,
+  createHilosMaintenanceCircleRemove,
   createHilosMaintenanceCircleTable,
   HILOS_MAINTENANCE_CIRCLE_COPY,
   MAINTENANCE_CIRCLE_IDENTIFIER_FIELD,
   MAINTENANCE_CIRCLE_ONLINE_FIELD,
+  type HilosMaintenanceCircleRemove as CircleRemove,
+  type HilosMaintenanceCircleRemoveTarget,
   type HilosMaintenanceCircleRow,
   type HilosMaintenanceContext,
 } from '@hilos/core/admin/maintenance'
@@ -27,6 +30,7 @@ import { HilosHideable } from '../../HilosHideable.js'
 import { HilosModal } from '../../HilosModal.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { LoadingButton } from '../../LoadingButton.js'
+import { useLookOnly } from '../../hilosLookOnly.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
 
@@ -83,35 +87,20 @@ export function HilosMaintenanceCirclePage({
     () => createHilosMaintenanceActions(context),
     [context],
   )
-  // The row the remove dialog holds in focus, as it stands now — undefined once it is gone.
-  const focusedRow = useSignal(circle.controller.focusedRow)
+  const remove = useMemo(
+    () => createHilosMaintenanceCircleRemove(context, circle, actions),
+    [context, circle, actions],
+  )
 
-  // Bind the table to Circle on mount, consuming its initial page window, and
-  // release its row focus and listeners on unmount.
   useEffect(() => {
     circle.start()
+    remove.start()
 
     return () => {
-      circle.controller.releaseFocus()
+      remove.dispose()
       circle.dispose()
     }
-  }, [circle])
-
-  // The remove dialog. It closes on the server's word only, and the row leaves over
-  // the live table, not from here. The dialog holds its row in focus while open.
-  const [circleRemoveOpen, setCircleRemoveOpen] = useState(false)
-  const [circleRemoveRow, setCircleRemoveRow] =
-    useState<HilosMaintenanceCircleRow | null>(null)
-  const circleRemove = useTrackedAction()
-  // The live row the remove dialog is about; the row the dialog opened with stays on
-  // screen once it is gone.
-  const removeLive = circleRemoveRow ? focusedRow : undefined
-  const removeShown = removeLive ?? circleRemoveRow
-  // Gone elsewhere. Our own removal in flight is not that: its echo makes the row a
-  // placeholder before the `::success` reply lands
-  // (TableViewportController.applyOwnDelta), and that placeholder is our doing.
-  const removeGone =
-    circleRemoveRow !== null && !circleRemove.busy && removeLive === undefined
+  }, [circle, remove])
 
   function closeCircleAdd(): void {
     setCircleAddOpen(false)
@@ -132,36 +121,6 @@ export function HilosMaintenanceCirclePage({
       }
     } finally {
       circleAddSending.current = false
-    }
-  }
-
-  function openCircleRemove(row: HilosMaintenanceCircleRow): void {
-    // Flush pending and take the row into focus; a row already taken out by someone
-    // else does not open the dialog.
-    const fresh = circle.controller.focusRow(String(row.memberId))
-    if (!fresh) {
-      return
-    }
-    circleRemove.clearError()
-    setCircleRemoveRow(fresh)
-    setCircleRemoveOpen(true)
-  }
-
-  function closeCircleRemove(): void {
-    setCircleRemoveOpen(false)
-    circle.controller.releaseFocus()
-  }
-
-  async function submitCircleRemove(): Promise<void> {
-    if (!circleRemoveRow || circleRemove.busy || removeGone) {
-      return
-    }
-    if (
-      await circleRemove.run(
-        actions.sendMaintenanceCircleRemove(circleRemoveRow.memberId),
-      )
-    ) {
-      closeCircleRemove()
     }
   }
 
@@ -197,7 +156,7 @@ export function HilosMaintenanceCirclePage({
               title={HILOS_MAINTENANCE_CIRCLE_COPY.removeTitle}
               aria-label={HILOS_MAINTENANCE_CIRCLE_COPY.removeTitle}
               data-id={`hilos-maintenance-circle-remove-${circleKey(row)}`}
-              onClick={() => openCircleRemove(row)}
+              onClick={() => remove.open(row.memberId)}
             >
               <i className="bi bi-trash" aria-hidden="true" />
             </button>
@@ -269,61 +228,92 @@ export function HilosMaintenanceCirclePage({
         </form>
       </HilosModal>
 
-      <HilosModal
-        open={circleRemoveOpen}
-        title={HILOS_MAINTENANCE_CIRCLE_COPY.removeTitle}
-        busy={circleRemove.busy}
-        initialFocus="dialog"
-        onClose={closeCircleRemove}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={circleRemove.busy}
-              data-id="hilos-maintenance-circle-remove-cancel"
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={circleRemove.busy}
-              disabled={removeGone}
-              data-id="hilos-maintenance-circle-remove-confirm"
-              onClick={() => void submitCircleRemove()}
-            >
-              {removeGone
-                ? HILOS_MAINTENANCE_CIRCLE_COPY.removeGoneConfirm
-                : HILOS_MAINTENANCE_CIRCLE_COPY.removeConfirm}
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={circleRemove}
-          detailsTitle={HILOS_MAINTENANCE_CIRCLE_COPY.removeRefusalTitle}
-        />
-        {removeShown ? (
-          <p className="mb-0">
-            {HILOS_MAINTENANCE_CIRCLE_COPY.removeAskBefore}{' '}
-            {isHiddenValue(removeShown.identifier) ? (
-              <HilosHiddenMark />
-            ) : (
-              <code>{removeShown.identifier}</code>
-            )}{' '}
-            {HILOS_MAINTENANCE_CIRCLE_COPY.removeAskAfter}
-          </p>
-        ) : null}
-        <p className="mb-0 mt-2 text-body-secondary">
-          {HILOS_MAINTENANCE_CIRCLE_COPY.removeNote}
-        </p>
-        <HilosEditNotice
-          kind={removeGone ? 'deleted' : null}
-          text={HILOS_MAINTENANCE_CIRCLE_COPY.removeGone}
-          dataId="hilos-maintenance-circle-remove-notice"
-        />
-      </HilosModal>
+      <CircleRemoveWindow remove={remove} />
     </HilosAdminPage>
+  )
+}
+
+function CircleRemoveWindow({ remove }: { remove: CircleRemove }) {
+  const target = useSignal(remove.target)
+  const [opening, setOpening] = useState({ target, key: 0 })
+  if (opening.target !== target) {
+    setOpening({ target, key: opening.key + 1 })
+  }
+
+  return target ? (
+    <CircleRemoveDialog key={opening.key} remove={remove} target={target} />
+  ) : null
+}
+
+function CircleRemoveDialog({
+  remove,
+  target,
+}: {
+  remove: CircleRemove
+  target: HilosMaintenanceCircleRemoveTarget
+}) {
+  const copy = HILOS_MAINTENANCE_CIRCLE_COPY
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
+  const { locked } = useLookOnly()
+  const action = useTrackedAction({
+    isCurrent: () => remove.target.get() === target,
+  })
+
+  return (
+    <HilosModal
+      open
+      title={copy.removeTitle}
+      busy={saving}
+      initialFocus="dialog"
+      onClose={remove.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            data-id="hilos-maintenance-circle-remove-cancel"
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            data-id="hilos-maintenance-circle-remove-confirm"
+            onClick={() => {
+              if (!locked && remove.target.get() === target) {
+                void remove.submit(action.run)
+              }
+            }}
+          >
+            {copy.removeConfirm}
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={action}
+        detailsTitle={copy.removeRefusalTitle}
+      />
+      <p className="mb-0">
+        {copy.removeAskBefore}{' '}
+        {isHiddenValue(target.identifier) ? (
+          <HilosHiddenMark />
+        ) : (
+          <code>{target.identifier}</code>
+        )}{' '}
+        {copy.removeAskAfter}
+      </p>
+      <p className="mb-0 mt-2 text-body-secondary">{copy.removeNote}</p>
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="hilos-maintenance-circle-remove-notice"
+      />
+    </HilosModal>
   )
 }

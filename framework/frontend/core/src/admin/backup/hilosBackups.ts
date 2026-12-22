@@ -1331,6 +1331,12 @@ export function createHilosBackupsTable(
         HILOS_BACKUPS_TABLE,
         rendered,
       ),
+    sendFocus: (rowKey) =>
+      context.connection.sendTableRowFocus(
+        HilosPages.BACKUP,
+        HILOS_BACKUPS_TABLE,
+        rowKey,
+      ),
     sendFacets: (facets) =>
       context.connection.sendTableFacets(
         HilosPages.BACKUP,

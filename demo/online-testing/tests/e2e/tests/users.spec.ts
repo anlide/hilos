@@ -6,6 +6,7 @@ import {
   dismissToasts,
   expectDocumentUnchanged,
   expectHilosUserBlockSettled,
+  expectHilosUserBlockStale,
   leaveSecondAdmin,
   shownByTestId,
   watchTableModalFocus,
@@ -429,7 +430,7 @@ test('shows a merge started from account:merge on the framework card without a r
   }
 })
 
-test('closes an idle block confirmation when another tab changes the block', async ({
+test('keeps an idle block confirmation open when another tab changes the block', async ({
   page,
   browser,
 }) => {
@@ -456,7 +457,7 @@ test('closes an idle block confirmation when another tab changes the block', asy
 
     await clickSubmit(expect, pageB.getByTestId('hilos-user-lifecycle-confirm'))
     await expectHilosUserBlockSettled(expect, pageB, true)
-    await expectHilosUserBlockSettled(expect, page, true)
+    await expectHilosUserBlockStale(expect, page, true)
 
     await dismissToasts(pageB)
 
@@ -467,7 +468,7 @@ test('closes an idle block confirmation when another tab changes the block', asy
 
     await clickSubmit(expect, pageB.getByTestId('hilos-user-lifecycle-confirm'))
     await expectHilosUserBlockSettled(expect, pageB, false)
-    await expectHilosUserBlockSettled(expect, page, false)
+    await expectHilosUserBlockStale(expect, page, false)
   } finally {
     await pageB.close()
     await personContext.close()

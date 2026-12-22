@@ -39,6 +39,7 @@ import {
   BACKUP_STATUS_FIELD,
   backupMigrationBehind,
   backupMigrationNotes,
+  createHilosBackupDelete,
   createHilosBackupsActions,
   createHilosBackupsReopenGate,
   createHilosBackupsRestoreGate,
@@ -80,6 +81,8 @@ import {
 } from '@hilos/core/base'
 import type { Hideable, HilosProgressAnchors } from '@hilos/core/base'
 import type {
+  HilosBackupDelete,
+  HilosBackupDeleteTarget,
   HilosBackupRow,
   HilosBackupsContext,
 } from '@hilos/core/admin/backup'
@@ -87,6 +90,7 @@ import type {
 import { HilosActionError } from '../../HilosActionError.js'
 import { HilosActionReason } from '../../HilosActionReason.js'
 import { HilosAdminPage } from '../../HilosAdminPage.js'
+import { HilosEditNotice } from '../../HilosEditNotice.js'
 import { HilosHiddenMark } from '../../HilosHiddenMark.js'
 import { HilosHideable } from '../../HilosHideable.js'
 import { HilosLink } from '../../HilosLink.js'
@@ -95,6 +99,7 @@ import { HilosModal } from '../../HilosModal.js'
 import { HilosSwitch } from '../../HilosSwitch.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { LoadingButton } from '../../LoadingButton.js'
+import { useLookOnly } from '../../hilosLookOnly.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
 
@@ -227,6 +232,10 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
     () => createHilosBackupsTable(context, { openCreate }),
     [context, openCreate],
   )
+  const backupDelete = useMemo(
+    () => createHilosBackupDelete(context, backups),
+    [context, backups],
+  )
   const actions = useMemo(() => createHilosBackupsActions(context), [context])
   const restoreProgress = useMemo(
     () => createHilosRestoreProgress(context.connection),
@@ -256,14 +265,16 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
   // connection and start arriving the moment it asks for a run.
   useEffect(() => {
     backups.start()
+    backupDelete.start()
     restoreProgress.start()
 
     return () => {
+      backupDelete.dispose()
       backups.dispose()
       restoreProgress.dispose()
       progressClock.dispose()
     }
-  }, [backups, restoreProgress, progressClock])
+  }, [backups, backupDelete, restoreProgress, progressClock])
 
   function closeCreate(): void {
     setCreateOpen(false)
@@ -290,30 +301,6 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
     setKeepPendingId(row.id)
     await keep.run(actions.sendBackupSetKeep(row.id, next))
     setKeepPendingId(null)
-  }
-
-  // Delete dialog: every row of this set is a run that ended, so every one can be deleted.
-  const [deleteOpen, setDeleteOpen] = useState(false)
-  const [deleteRow, setDeleteRow] = useState<HilosBackupRow | null>(null)
-  const del = useTrackedAction()
-
-  function openDelete(row: HilosBackupRow): void {
-    del.clearError()
-    setDeleteRow(row)
-    setDeleteOpen(true)
-  }
-
-  function closeDelete(): void {
-    setDeleteOpen(false)
-  }
-
-  async function submitDelete(): Promise<void> {
-    if (!deleteRow || del.busy) {
-      return
-    }
-    if (await del.run(actions.sendBackupDelete(deleteRow.id))) {
-      closeDelete()
-    }
   }
 
   // Failure-detail dialog: a read-only view of a failed backup's stored reason. It
@@ -770,7 +757,7 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
                     title="Delete backup"
                     aria-label="Delete backup"
                     data-id={`hilos-backup-delete-${row.id}`}
-                    onClick={() => openDelete(row)}
+                    onClick={() => backupDelete.open(row.id)}
                   >
                     <i className="bi bi-trash" aria-hidden="true" />
                   </button>
@@ -781,48 +768,7 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
         }}
       />
 
-      <HilosModal
-        open={deleteOpen}
-        title={deleteRow ? `Delete · ${deleteRow.id}` : 'Delete backup'}
-        busy={del.busy}
-        initialFocus="dialog"
-        onClose={closeDelete}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={del.busy}
-              data-id="hilos-backup-delete-cancel"
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={del.busy}
-              data-id="hilos-backup-delete-confirm"
-              onClick={() => void submitDelete()}
-            >
-              Delete
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={del}
-          detailsTitle="Couldn't delete the backup"
-        />
-        <p className="mb-0 text-body-secondary">
-          This permanently deletes the backup archive and its metadata. A pinned
-          backup is deleted too — the pin only protects it from rotation.
-        </p>
-        {deleteRow ? (
-          <p className="mb-0 mt-2">
-            <code>{deleteRow.id}</code>
-          </p>
-        ) : null}
-      </HilosModal>
+      <BackupDeleteWindow backupDelete={backupDelete} />
 
       <HilosModal
         open={detailsOpen}
@@ -1125,5 +1071,94 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
         </select>
       </HilosModal>
     </HilosAdminPage>
+  )
+}
+
+function BackupDeleteWindow({
+  backupDelete,
+}: {
+  backupDelete: HilosBackupDelete
+}) {
+  const target = useSignal(backupDelete.target)
+  const [opening, setOpening] = useState({ target, key: 0 })
+  if (opening.target !== target) {
+    setOpening({ target, key: opening.key + 1 })
+  }
+
+  return target ? (
+    <BackupDeleteDialog
+      key={opening.key}
+      backupDelete={backupDelete}
+      target={target}
+    />
+  ) : null
+}
+
+function BackupDeleteDialog({
+  backupDelete,
+  target,
+}: {
+  backupDelete: HilosBackupDelete
+  target: HilosBackupDeleteTarget
+}) {
+  const saving = useSignal(backupDelete.saving)
+  const submitAvailable = useSignal(backupDelete.submitAvailable)
+  const notice = useSignal(backupDelete.notice)
+  const { locked } = useLookOnly()
+  const action = useTrackedAction({
+    isCurrent: () => backupDelete.target.get() === target,
+  })
+
+  return (
+    <HilosModal
+      open
+      title={`Delete · ${target.id}`}
+      busy={saving}
+      initialFocus="dialog"
+      onClose={backupDelete.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            data-id="hilos-backup-delete-cancel"
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            data-id="hilos-backup-delete-confirm"
+            onClick={() => {
+              if (!locked && backupDelete.target.get() === target) {
+                void backupDelete.submit(action.run)
+              }
+            }}
+          >
+            Delete
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={action}
+        detailsTitle="Couldn't delete the backup"
+      />
+      <p className="mb-0 text-body-secondary">
+        This permanently deletes the backup archive and its metadata. A pinned
+        backup is deleted too — the pin only protects it from rotation.
+      </p>
+      <p className="mb-0 mt-2">
+        <code>{target.id}</code>
+      </p>
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="hilos-backup-delete-notice"
+      />
+    </HilosModal>
   )
 }

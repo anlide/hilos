@@ -23,12 +23,14 @@ import type {
   PageRouteMatch,
   ProjectSignal,
   TableViewportController,
+  TableViewportDelta,
 } from '@hilos/core/base'
 import type {
   HilosBackupRow,
   HilosBackupsContext,
 } from '@hilos/core/admin/backup'
 
+import { registerBackupDeleteCases } from '../../../../test-support/backupDeleteCases.js'
 import HilosBackupPage from './HilosBackupPage.vue'
 import HilosViewportTable from '../../HilosViewportTable.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
@@ -175,6 +177,7 @@ function seededContext(
 ): {
   context: HilosBackupsContext
   emit: (event: string, data: unknown, type?: string) => void
+  deliverDelta: (delta: TableViewportDelta) => void
 } {
   const rows = initial.slice()
   const scopes = new ScopeManager()
@@ -285,6 +288,13 @@ function seededContext(
 
   return {
     emit,
+    deliverDelta(delta): void {
+      for (const listener of deltaListeners) {
+        listener({
+          data: { ...delta, page: HilosPages.BACKUP, tableKey: BACKUPS_TABLE },
+        })
+      }
+    },
     context: {
       connection: connection as unknown as HilosBackupsContext['connection'],
       scopes,
@@ -1273,6 +1283,29 @@ describe('HilosBackupPage in the admin view mode', () => {
       document.querySelector('[data-id="hilos-backup-create-scope"]'),
     ).toBeNull()
   })
+
+  registerBackupDeleteCases(
+    { it, expect },
+    wireRow(ARCHIVE_FIXTURE),
+    async () => {
+      bindSession().handshake({ id: 1, admin: true }, true)
+      const { actions, dispatched } = makeActions()
+      const { context, deliverDelta } = seededContext(
+        [ARCHIVE_FIXTURE],
+        actions,
+      )
+      await mountPage(context)
+
+      return {
+        dispatched,
+        deliverDelta,
+        async change(change) {
+          change()
+          await settled()
+        },
+      }
+    },
+  )
 
   it('a viewer opens the delete dialog over a row and has nothing to delete with', async () => {
     const { handshake } = bindSession()

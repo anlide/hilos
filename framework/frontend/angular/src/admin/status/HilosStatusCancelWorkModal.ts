@@ -1,4 +1,4 @@
-// Cancellation follows the live caption of the captured public identity.
+// The cancellation names the announcement as it stood when the window opened.
 import {
   ChangeDetectionStrategy,
   Component,
@@ -12,10 +12,11 @@ import {
   hilosReaderDisplay,
   hilosToasts,
   type ActionError,
+  type HilosRowDeleteNotice,
 } from '@hilos/core/base'
 import type {
   HilosStatusWorkCancel,
-  HilosStatusWorkRow,
+  HilosStatusWorkCancelTarget,
 } from '@hilos/core/admin/status'
 import {
   HilosEditNotice,
@@ -41,7 +42,7 @@ let cancelWorkFormSequence = 0
       initialFocus="dialog"
       (openChange)="controller().close()"
     >
-      @if (opened()) {
+      @if (opened() && target(); as target) {
         <form
           [id]="formId"
           aria-label="Cancel scheduled maintenance"
@@ -62,20 +63,18 @@ let cancelWorkFormSequence = 0
             class="fw-semibold text-break"
             data-id="hilos-status-work-cancel-target"
           >
-            {{ target()?.title ?? 'Announcement unavailable' }}
+            {{ target.title }}
           </p>
-          @if (target(); as target) {
-            <p data-id="hilos-status-work-cancel-interval">
-              {{ moment(target.startsAt) }} – {{ moment(target.endsAt) }}
-            </p>
-          }
+          <p data-id="hilos-status-work-cancel-interval">
+            {{ moment(target.startsAt) }} – {{ moment(target.endsAt) }}
+          </p>
           <p [id]="descriptionId" class="mb-0 text-body-secondary">
             This announcement will leave the upcoming list. Subscribers will be
             notified of the cancellation.
           </p>
           <hilos-edit-notice
-            [kind]="blockedReason() ? 'deleted' : null"
-            [text]="blockedReason() ?? ''"
+            [kind]="notice()?.kind ?? (blockedReason() ? 'deleted' : null)"
+            [text]="notice()?.text ?? blockedReason() ?? ''"
             dataId="hilos-status-work-cancel-blocked"
           />
         </form>
@@ -96,12 +95,10 @@ let cancelWorkFormSequence = 0
           type="submit"
           class="btn-danger"
           [loading]="busy()"
-          [disabled]="!busy() && !canSubmit()"
+          [disabled]="!busy() && (!submitAvailable() || !canSubmit())"
           data-id="hilos-status-work-cancel-confirm"
         >
-          {{
-            !busy() && target() === undefined ? 'Deleted' : 'Cancel maintenance'
-          }}
+          Cancel maintenance
         </button>
       </ng-template>
     </hilos-modal>
@@ -114,9 +111,11 @@ export class HilosStatusCancelWorkModal {
   protected readonly formId = `hilos-status-work-cancel-form-${cancelWorkFormSequence++}`
   protected readonly descriptionId = `${this.formId}-description`
   protected readonly opened = signal(false)
-  protected readonly target = signal<HilosStatusWorkRow | undefined>(undefined)
+  protected readonly target = signal<HilosStatusWorkCancelTarget | null>(null)
   protected readonly busy = signal(false)
+  protected readonly submitAvailable = signal(false)
   protected readonly canSubmit = signal(false)
+  protected readonly notice = signal<HilosRowDeleteNotice | null>(null)
   protected readonly blockedReason = signal<string | null>(null)
   protected readonly error = signal<string | null>(null)
   protected readonly failure = signal<ActionError | null>(null)
@@ -135,7 +134,9 @@ export class HilosStatusCancelWorkModal {
         mirrorHilosSignal(controller.opened, this.opened),
         mirrorHilosSignal(controller.target, this.target),
         mirrorHilosSignal(controller.busy, this.busy),
+        mirrorHilosSignal(controller.submitAvailable, this.submitAvailable),
         mirrorHilosSignal(controller.canSubmit, this.canSubmit),
+        mirrorHilosSignal(controller.notice, this.notice),
         mirrorHilosSignal(controller.blockedReason, this.blockedReason),
         mirrorHilosSignal(controller.error, this.error),
         mirrorHilosSignal(controller.failure, this.failure),

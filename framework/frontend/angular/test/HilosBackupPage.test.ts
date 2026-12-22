@@ -29,6 +29,7 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
+  TableViewportDelta,
 } from '@hilos/core/base'
 import type { HilosBackupsContext } from '@hilos/core/admin/backup'
 import {
@@ -37,6 +38,7 @@ import {
 } from '@hilos/core/admin/backup'
 import { formatMoment, type HilosTableProgressFrame } from '@hilos/core/base'
 
+import { registerBackupDeleteCases } from '../../test-support/backupDeleteCases.js'
 import { HilosBackupPage } from '../src/admin/backup/HilosBackupPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 import { bindTestTimeZone } from './timeZoneTestHarness.js'
@@ -176,6 +178,7 @@ interface SeededOptions {
 interface SeededContext {
   context: HilosBackupsContext
   pushUpdate: (item: BackupFixture) => void
+  deliverDelta: (delta: TableViewportDelta) => void
   updatePageResponse: () => void
   updateProgress: (progress: HilosTableProgressFrame) => void
   updateRestoreStatus: (status: HilosRestoreStatus) => void
@@ -329,6 +332,13 @@ function seededContext(
       actions,
     },
     pushUpdate,
+    deliverDelta(delta): void {
+      for (const listener of deltaListeners) {
+        listener({
+          data: { ...delta, page: HilosPages.BACKUP, tableKey: BACKUPS_TABLE },
+        })
+      }
+    },
     updatePageResponse,
     updateProgress(progress): void {
       for (const listener of progressListeners) {
@@ -1025,6 +1035,29 @@ describe('HilosBackupPage in the admin view mode', () => {
     expect(reopened?.value).toBe('full')
     expect(reopened?.selectedOptions[0]?.value).toBe('full')
   })
+
+  registerBackupDeleteCases(
+    { it, expect },
+    wireRow(ARCHIVE_FIXTURE),
+    async () => {
+      bindSession().handshake({ id: 1, admin: true }, true)
+      const { actions, dispatched } = makeActions()
+      const { context, deliverDelta } = seededContext(
+        [ARCHIVE_FIXTURE],
+        actions,
+      )
+      const fixture = mountPage(context)
+
+      return {
+        dispatched,
+        deliverDelta,
+        async change(change) {
+          change()
+          await settled(fixture)
+        },
+      }
+    },
+  )
 
   it('a viewer opens the delete dialog over a row and has nothing to delete with', async () => {
     const { handshake } = bindSession()

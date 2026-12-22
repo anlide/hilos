@@ -1405,11 +1405,13 @@ row whose removal has already arrived.
 
 ### A row an open dialog holds in focus
 
-A dialog that edits or deletes a row keeps showing that row after it opens, and
-the row keeps changing under it: another tab renames it, moves it under the
-order, takes it out of the search, deletes it. The gate above answers none of
-that for the dialog — a move or a removal waits for Apply, and a row that left
-the window is a row the server stopped sending. So the dialog takes the row
+A dialog that edits or deletes a row keeps the row in focus. A delete dialog
+keeps the text it opened with as a snapshot, while `focusedRow` follows the
+live row for the window's checks; that row can change under it as another tab
+renames it, moves it under the order, takes it out of the search, or deletes
+it. The gate above answers none of that for the dialog — a move or a removal
+waits for Apply, and a row that left the window is a row the server stopped
+sending. So the dialog takes the row
 **into focus**: `focusRow(key)` on open (it resolves what waits on the row
 first, exactly as `applyAndResolve` does, and returns the fresh row or `null`
 when there is none to open on), `releaseFocus()` on close, and `focusedRow` to
@@ -1986,13 +1988,27 @@ side.
 - **The declaration carries the sender.** One operation declares `run(target)`
   beside its key and its label, and that is what the panel calls: the view owns
   the button and the confirmation, while which action the press becomes is the
-  page's, exactly as the main action's `press` is. The target is read off the
-  controller **at the moment of the confirmation** and not when the button was
-  pressed — between the two the reader may have cleared a checkbox.
+  page's, exactly as the main action's `press` is. Opening the confirmation
+  captures that operation and the current selection: a copy of the marked keys
+  and their row occurrences, or a copy of the filter condition. The filter
+  remains a condition, with no exact count. Confirmation sends this snapshot
+  while the opening occurrences and selection still pass their checks; it does
+  not replace the target with whatever the controller holds at the later click.
 - **Every bulk operation is confirmed in a modal**, `danger` or not: `danger`
   changes how the button reads and nothing else. Irreversible work over twenty
   records from a single click is the one outcome the confirmation exists against,
   and two behaviors on one place would be a flag the frame does not carry.
+- **The confirmation keeps its opening snapshot.** If at least one opening row
+  occurrence remains, a missing or replaced occurrence, or a newly marked row,
+  shows `conflict`. If no opening occurrence remains, or the selection goes
+  away or changes kind, it shows `deleted`. A full `ingestWindow` issues new
+  occurrences even for the same keys, so the snapshot is stale; an ordinary
+  delta to the same occurrence does not disable the button. A key already
+  waiting for Apply when the window opens can still be sent while its mark and
+  occurrence remain. The modal keeps its opening text while the request runs;
+  the request's early `row_removed` and `ingestProgress` do not shift the
+  window. Acceptance closes it, refusal resumes observation, and the table owns
+  the bulk run, its progress and its final report.
 - **The panel stands while rows are marked**, and the ordinary controls of the
   bar stand otherwise. The two share the one stacked cell (`.hilos-stack`), the
   inactive one invisible and taking no focus. Rows a run deletes drop out of the
@@ -2173,6 +2189,8 @@ Everything inside the root keeps the `hilos-table-*` prefix:
   `hilos-table-select-all-filtered`, `hilos-table-selection-clear`,
   `hilos-table-bulk-<actionKey>` — the button of one declared operation,
   `hilos-table-bulk-confirm` — the button that confirms it,
+  `hilos-table-bulk-notice` — the explanation that the opening selection changed
+  or disappeared,
   `hilos-table-bulk-report` — the report the run ended with,
   `hilos-table-bulk-report-details` — the button that opens the details dialog,
   `hilos-table-bulk-report-list` — the list of untouched rows in the details dialog,

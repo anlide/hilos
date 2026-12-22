@@ -33,6 +33,7 @@ import { HilosSendProgress } from '../HilosSendProgress.js'
             [to]="opening()?.destination ?? ''"
             [resendAt]="resendAt()"
             [busy]="busy()"
+            [sendAgainDisabled]="actionsDisabled()"
             dataId="step-up-send"
             (sendAgain)="resend()"
           />
@@ -45,6 +46,7 @@ import { HilosSendProgress } from '../HilosSendProgress.js'
           inputmode="numeric"
           data-id="step-up-code"
           data-autofocus
+          [disabled]="actionsDisabled()"
           [value]="code()"
           (input)="setCode($event)"
         />
@@ -55,6 +57,7 @@ import { HilosSendProgress } from '../HilosSendProgress.js'
               type="button"
               class="btn btn-sm btn-link p-0 ms-1"
               data-id="step-up-backup-toggle"
+              [disabled]="actionsDisabled()"
               (click)="toggleBackup()"
             >
               {{ backupCode() ? copy.useApp : copy.useBackup }}
@@ -70,6 +73,7 @@ import { HilosSendProgress } from '../HilosSendProgress.js'
           autocomplete="current-password"
           data-id="step-up-password"
           data-autofocus
+          [disabled]="actionsDisabled()"
           [value]="password()"
           (input)="setPassword($event)"
         />
@@ -80,6 +84,7 @@ import { HilosSendProgress } from '../HilosSendProgress.js'
 })
 export class HilosStepUpStep {
   readonly controller = input.required<HilosStepUpController>()
+  readonly actionsDisabled = input(false)
   protected readonly copy = HILOS_STEP_UP_COPY
   protected readonly opening = signal<HilosStepUpOpening | null>(null)
   protected readonly code = signal('')

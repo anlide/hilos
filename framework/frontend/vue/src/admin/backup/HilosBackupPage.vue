@@ -26,6 +26,7 @@ import {
   backupMigrationNotes,
   backupProgressPercent,
   createBackupProgressClock,
+  createHilosBackupDelete,
   createHilosBackupsActions,
   createHilosBackupsReopenGate,
   createHilosBackupsRestoreGate,
@@ -70,11 +71,12 @@ import {
   isHiddenValue,
   type Hideable,
 } from '@hilos/core/base'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 
 import HilosActionError from '../../HilosActionError.vue'
 import HilosActionReason from '../../HilosActionReason.vue'
 import HilosAdminPage from '../../HilosAdminPage.vue'
+import HilosEditNotice from '../../HilosEditNotice.vue'
 import HilosHiddenMark from '../../HilosHiddenMark.vue'
 import HilosHideable from '../../HilosHideable.vue'
 import HilosLink from '../../HilosLink.vue'
@@ -118,12 +120,9 @@ function shipping(row: HilosBackupRow): string {
 const createOpen = ref(false)
 const backups = createHilosBackupsTable(props.context, { openCreate })
 const backupsTable = backups.controller
-const {
-  sendBackupCreate,
-  sendBackupDelete,
-  sendBackupSetKeep,
-  sendBackupRestore,
-} = createHilosBackupsActions(props.context)
+const backupDelete = createHilosBackupDelete(props.context, backups)
+const { sendBackupCreate, sendBackupSetKeep, sendBackupRestore } =
+  createHilosBackupsActions(props.context)
 
 // What this installation offers for restoring, and the live frames a restore this
 // tab started sends back while the node is frozen.
@@ -160,9 +159,11 @@ const subsystemBusy = computed(() =>
 // window, and unbind on unmount.
 onMounted(() => {
   backups.start()
+  backupDelete.start()
   restoreProgress.start()
 })
 onUnmounted(() => {
+  backupDelete.dispose()
   backups.dispose()
   restoreProgress.dispose()
   progressClock.dispose()
@@ -261,25 +262,27 @@ async function toggleKeep(row: HilosBackupRow, next: boolean): Promise<void> {
   keepPendingId.value = null
 }
 
-// Delete dialog: every row of this set is a run that ended, so every one can be deleted.
-const deleteOpen = ref(false)
-const deleteRow = ref<HilosBackupRow | null>(null)
-const deleteAction = useTrackedAction()
-const {
-  busy: deleteBusy,
-  run: runDeleteAction,
-  clearError: clearDeleteError,
-} = deleteAction
-
-function openDelete(row: HilosBackupRow): void {
-  clearDeleteError()
-  deleteRow.value = row
-  deleteOpen.value = true
-}
-
-function closeDelete(): void {
-  deleteOpen.value = false
-}
+const deleteOpenState = useSignal(backupDelete.openState)
+const deleteTarget = useSignal(backupDelete.target)
+const deleteSaving = useSignal(backupDelete.saving)
+const deleteAvailable = useSignal(backupDelete.submitAvailable)
+const deleteNotice = useSignal(backupDelete.notice)
+const deleteOpen = computed({
+  get: () => deleteOpenState.value,
+  set: (open: boolean) => {
+    if (!open) backupDelete.close()
+  },
+})
+const deleteAction = shallowRef(useTrackedAction())
+watch(
+  deleteTarget,
+  (target) => {
+    deleteAction.value = useTrackedAction({
+      isCurrent: () => target !== null && backupDelete.target.get() === target,
+    })
+  },
+  { flush: 'sync' },
+)
 
 // Failure-detail dialog: a read-only view of a failed backup's stored reason. It
 // holds a snapshot of the row it opened on, so a parallel delete or rotation does
@@ -312,16 +315,6 @@ const journalArchiveRow = ref<HilosBackupRow | null>(null)
 function openJournalArchive(row: HilosBackupRow): void {
   journalArchiveRow.value = row
   journalArchiveOpen.value = true
-}
-
-async function submitDelete(): Promise<void> {
-  const row = deleteRow.value
-  if (!row || deleteBusy.value) {
-    return
-  }
-  if (await runDeleteAction(sendBackupDelete(row.id))) {
-    closeDelete()
-  }
 }
 
 // Restore dialog: the destructive one. Confirmation is typing the archive's id —
@@ -698,7 +691,7 @@ function openOutcome(row: HilosBackupRow): void {
           title="Delete backup"
           aria-label="Delete backup"
           :data-id="`hilos-backup-delete-${row.id}`"
-          @click="openDelete(row)"
+          @click="backupDelete.open(row.id)"
         >
           <i class="bi bi-trash" aria-hidden="true"></i>
         </button>
@@ -707,10 +700,9 @@ function openOutcome(row: HilosBackupRow): void {
 
     <HilosModal
       v-model="deleteOpen"
-      :title="deleteRow ? `Delete · ${deleteRow.id}` : 'Delete backup'"
-      :busy="deleteBusy"
+      :title="deleteTarget ? `Delete · ${deleteTarget.id}` : 'Delete backup'"
+      :busy="deleteSaving"
       initial-focus="dialog"
-      @cancel="closeDelete"
     >
       <HilosActionError
         :action="deleteAction"
@@ -720,14 +712,19 @@ function openOutcome(row: HilosBackupRow): void {
         This permanently deletes the backup archive and its metadata. A pinned
         backup is deleted too — the pin only protects it from rotation.
       </p>
-      <p v-if="deleteRow" class="mb-0 mt-2">
-        <code>{{ deleteRow.id }}</code>
+      <p v-if="deleteTarget" class="mb-0 mt-2">
+        <code>{{ deleteTarget.id }}</code>
       </p>
+      <HilosEditNotice
+        :kind="deleteNotice?.kind ?? null"
+        :text="deleteNotice?.text ?? ''"
+        data-id="hilos-backup-delete-notice"
+      />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="deleteBusy"
+          :disabled="deleteSaving"
           data-id="hilos-backup-delete-cancel"
           @click="requestClose"
         >
@@ -735,9 +732,10 @@ function openOutcome(row: HilosBackupRow): void {
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="deleteBusy"
+          :loading="deleteSaving"
+          :disabled="!deleteAvailable"
           data-id="hilos-backup-delete-confirm"
-          @click="submitDelete"
+          @click="backupDelete.submit(deleteAction.run)"
         >
           Delete
         </LoadingButton>
