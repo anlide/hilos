@@ -29,6 +29,7 @@ root.
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab | `frontend/src/views/History/History.vue` |
 | `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; at the bottom, a line leading to Contacts | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
 | `/contacts` | "Contacts" | The author's contacts: an intro line and the blocks Author and Project with their links. A framework page; its content is the data of the Contacts admin section (see "Contacts" below) | the framework's `HilosContactsPage`, bound in `frontend/src/views/Contacts/Contacts.vue` |
+| `/status` | "System status" | Public service status for the Website component, announced and active maintenance, incident and 90-day history, and guest email subscriptions, read from published static JSON files even during maintenance or without a live connection (see [Guest status page and status mail](#guest-status-page-and-status-mail)) | the framework's `HilosStatusPage` (not built yet: HIL-2689) |
 
 Terms, Privacy and License — with their revision histories and Dependencies —
 are framework pages that carry the site's text; they open from the footer's
@@ -56,8 +57,11 @@ There is no sign-in button. Static brand assets come from
   `demo/chat/frontend/src/App.vue` holds its own.
 - **Site map window**: the footer's Site map window is assembled from
   framework pages only (`HILOS_SITE_MAP` in
-  `framework/frontend/core/src/routing/hilosPages.ts`); the site's own pages
-  are not in it.
+  `framework/frontend/core/src/routing/hilosPages.ts`), filtered to the routes
+  the site mounts: Terms, Privacy and License (with their companion pages),
+  About and Contacts today. Its Status entry (`/status`) joins the window once
+  the site mounts public `/status` (not built yet: HIL-2689). The site's own
+  pages are not in it.
 - **Factory section**: four pages — `/factory` "The factory",
   `/factory/pipeline` "How a task travels", `/factory/checks` "Checks and
   acceptance" and `/factory/dark` "Dark factory". Under the heading of each
@@ -104,11 +108,20 @@ There is no sign-in button. Static brand assets come from
   by a command — `admin:create <sessionToken>` makes the browser session an
   administrator; on the profile's "Ways to sign in" tab the owner then adds a
   password, confirmed by a code sent by mail.
-- **Admin**: Analytics — the visits of the site — Settings, Contacts, and the
-  journal of the email deliveries.
+- **Admin**: behind `/hilos`, the site serves the dashboard, Analytics — the
+  visits of the site (with browser sessions and people drill-downs) —
+  Settings (`/hilos/settings`), Contacts (`/hilos/contacts`), and the email
+  delivery journal (`/hilos/communications/channel/{channelId}/deliveries` for
+  the `email` channel registered in
+  `backend/Notification/HilosWebsiteDeliveryChannelRegistry.php`; the rest of
+  Communications is not mounted), alongside the owner's profile pages
+  (`/profile`, `/profile/data`, `/profile/sign-in`). Planned single-node
+  operational sections and public `/status` are listed with their task marks
+  under [Single-node operations](#single-node-operations).
 
 The site has no e2e: its PHP tests and frontend checks and unit tests run in
-its test stack, and the owner accepts the visible result by hand.
+its test stack, and the owner accepts the visible result by hand
+(`docs/agents/testing/ordinary-carriers.md`).
 
 ### Where the text of a page lives
 
@@ -165,6 +178,15 @@ History is the sample; each step names its place there.
 
 ## Run it locally
 
+Everything in this section and in [Stack commands](#stack-commands) runs the
+**local development stack** (`docker/docker-compose.local.yml`). Outgoing mail
+is pinned to the local Mailpit interceptor (`hilos-website-mailpit-local`), and
+the daemon's HTTP diagnostic port, WebSocket, and MariaDB are published on host
+loopback ports for local development only. Production runs
+`docker/docker-compose.prod.yml` with the installation's real `MAIL_*` settings
+in `.env`, no Mailpit service, and no host-published database or daemon ports
+(see [Single-node operations](#single-node-operations)).
+
 ```bash
 composer run setup-env          # create .env from .env.example (tests/.env is tracked)
 composer run install-deps       # composer install in the PHP container
@@ -172,19 +194,19 @@ composer run install-deps       # composer install in the PHP container
 #   docker compose -f framework/docker/docker-compose.frontend.yml \
 #     run --rm hilos-frontend-cli npm install
 composer run frontend:install   # npm install in the frontend container
-composer run daemon-start       # MySQL + Mailpit + daemon + Vite dev server
+composer run daemon-start       # MySQL + Mailpit + daemon + Vite dev server (local only)
 ```
 
-The daemon applies migrations on startup. Endpoints (defaults):
+The daemon applies migrations on startup. Local endpoints (loopback defaults):
 
 | Endpoint | URL |
 |---|---|
-| Frontend dev server (HMR) | http://localhost:5185 |
-| Built frontend behind nginx (`daemon-start-build`) | https://localhost:8296 |
-| Mailpit (the codes the site sends) | http://localhost:8300 |
-| Daemon status API | http://localhost:8290/status |
-| Daemon WebSocket | ws://localhost:8292 |
-| MySQL (from host) | localhost:33085 |
+| Frontend dev server (HMR, local) | http://localhost:5185 |
+| Built frontend behind nginx (`daemon-start-build`, local) | https://localhost:8296 |
+| Mailpit (local mail interceptor for codes the site sends) | http://localhost:8300 |
+| Daemon local HTTP diagnostic API | http://localhost:8290/status |
+| Daemon WebSocket (local direct publish) | ws://localhost:8292 |
+| MySQL (from host, local) | localhost:33085 |
 
 A file put into `data/media/` is served by the nginx of `daemon-start-build` at
 `https://localhost:8296/media/<name>`.
@@ -197,15 +219,22 @@ the container `env_file`.
 
 ## Stack commands
 
+Local development shortcuts from `composer.json` (every script below targets
+`docker/docker-compose.local.yml`). Do not run `composer run cli`,
+`composer run daemon-*`, or `composer run test:db-reset` against a production
+installation — production operations invoke `docker/docker-compose.prod.yml`
+directly with `-p <environment>` (see
+[Production environment, persistent data, and CLI context](#production-environment-persistent-data-and-cli-context)).
+
 | Command | What it does |
 |---|---|
 | `composer run daemon-start` | start the local stack (MySQL, Mailpit, daemon, Vite dev server) |
-| `composer run daemon-start-build` | the same plus the prod-parity nginx over the built artifact |
+| `composer run daemon-start-build` | the same plus the prod-parity nginx over the built artifact (local) |
 | `composer run daemon-stop` | stop the local stack |
-| `composer run daemon-restart` | restart the daemon container |
-| `composer run daemon-status` | daemon status via the CLI |
-| `composer run cli -- admin:create <sessionToken>` | make a browser session the administrator |
-| `composer run frontend:install` | `npm install` in the frontend container |
+| `composer run daemon-restart` | restart the local daemon container |
+| `composer run daemon-status` | daemon status on the local stack via the CLI |
+| `composer run cli -- admin:create <sessionToken>` | make a browser session the administrator on the local stack |
+| `composer run frontend:install` | `npm install` in the local frontend CLI container |
 | `composer run frontend:check` | type-check the frontend (`vue-tsc`) |
 | `composer run frontend:lint` | lint the frontend (`eslint . --max-warnings 0`) |
 | `composer run frontend:format-check` | check frontend formatting (`prettier --check .`) |
@@ -222,11 +251,641 @@ the container `env_file`.
 | `composer run test:check` | frontend type-check, unit tests, lint and format check |
 | `composer run test:down` | stop the test stack |
 
+## Single-node operations
+
+`hilos-website` runs as a single-node Vue installation with no cluster stand.
+Before moving to its own repository (`HIL-2153`), it adds six single-node
+administrative sections (`Logs`, `Daemon`, `Status`, `Maintenance`,
+`Change Log`, `Backup`) and public `/status`. Each task below removes its
+`(not built yet: HIL-…)` mark when its implementation lands.
+
+The framework route catalog (`framework/frontend/core/src/routing/hilosPages.ts`)
+already declares `/hilos/logs`, `/hilos/daemon`, `/hilos/status`,
+`/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/change-log`,
+`/hilos/backup`, and `/status`, and the site's nginx configuration
+(`docker/nginx.conf.template`) falls back to `/index.html` with HTTP `200` for
+any unmounted path (`try_files $uri $uri.html /index.html;`). Neither an entry
+in `hilosPages.ts` nor an HTTP `200` HTML shell means a screen is wired on the
+site: a feature works only when `backend/Hilos.php` registers its pages,
+agents, tables, and storage, `frontend/src/App.vue` mounts its views, and nginx
+serves any static files it owns.
+
+### Active today and target rollout
+
+What already runs on the single node today:
+
+- Public content pages (`/` in `frontend/src/views/Main/Main.vue`, the four
+  `/factory` pages, `/demos`, `/video`, `/history`, `/about`, and
+  Terms/Privacy/License with their revision histories and Dependencies)
+  prerendered with `HILOS_SITE_ORIGIN`, read-only `/media/` assets, and live
+  `/contacts`.
+- One MariaDB database (`ONE_LOGICAL_DATABASE` in `backend/Hilos.php`), with
+  schema migrations applied automatically on daemon startup.
+- Sign-in only at `/hilos` with registration closed, one owner administrator
+  account bootstrapped with `admin:create <sessionToken>` and email-confirmed
+  password setup on `/profile/sign-in`, and the active admin surfaces: `/hilos`
+  dashboard, Analytics (`/hilos/analytics`), Settings (`/hilos/settings`),
+  Contacts (`/hilos/contacts`), and the `email` channel's delivery journal
+  (`/hilos/communications/channel/{channelId}/deliveries`).
+- The daemon's local HTTP diagnostic endpoint `http://localhost:8290/status`
+  (see [Run it locally](#run-it-locally)), which is internal to the host and
+  distinct from admin `/hilos/status` and guest `/status`.
+
+Target single-node additions, split by the task that builds each step:
+
+- **Node process logs (`Logs`)**: register and mount `/hilos/logs` and its
+  child views over the single node's log directory, live file viewer,
+  rotations, and retention controls (not built yet: HIL-2685).
+- **Live node and process picture (`Daemon`)**: register and mount
+  `/hilos/daemon` and `/hilos/daemon/node/{nodeId}` with worker, agent, cron,
+  WebSocket, HTTP, and environment tabs, plus jumps from a running node or
+  worker into its log stream in `Logs` (not built yet: HIL-2686).
+- **Companion Change Log database**: prepare the `<main-db>-change-log`
+  MariaDB database on the same server and grant the application user access to
+  both databases for clean installs and existing data volumes alike before
+  Change Log starts (not built yet: HIL-2687).
+- **Service status and publisher (`Status`)**: register and mount
+  `/hilos/status` and its child views for one `Website` component observed from
+  the public-pages agent, publishing static status and heartbeat files and
+  sending post-commit subscriber mail for incidents and scheduled works
+  (not built yet: HIL-2688).
+- **Public status reader and guest subscription relay (`/status`)**: mount
+  `/status` (exposing `Status` in the footer's Site map window), serve
+  `/status-data/status.json` and `/status-data/heartbeat.json` from nginx with
+  `Cache-Control: no-store`, and wire guest email subscribe, confirm, and
+  unsubscribe actions without an account (not built yet: HIL-2689).
+- **Manual freeze and verifier circle (`Maintenance`)**: register and mount
+  `/hilos/maintenance`, `/hilos/maintenance/circle`, and
+  `/hilos/maintenance/words` for manual site closure and reopening, guest
+  maintenance stub wording, and the verifier circle (not built yet: HIL-2690).
+- **Audit trail (`Change Log`)**: register and mount `/hilos/change-log` and
+  its child views on the companion journal database (`HIL-2687`), installing
+  triggers and a persistent monthly archive for new edits to contacts,
+  settings, and the owner account (not built yet: HIL-2691).
+- **Database and journal archives (`Backup`)**: provision a private persistent
+  backup directory and container dump/import tools, and mount `/hilos/backup`
+  for manual and daily (03:00 project time) full backups of both databases and
+  the Change Log archive, integrity verification, and production CLI
+  `How to restore` guidance (not built yet: HIL-2692).
+
+### Administrator task directory
+
+All paths below come from `framework/frontend/core/src/routing/hilosPages.ts`.
+Until each owning task lands, visiting its URL only loads the SPA fallback or
+an unmounted route rather than a live subscribed section.
+
+| When you need to… | Entry and child addresses | What proves it is wired (beyond opening the URL) |
+|---|---|---|
+| Read node process logs, follow a log file, or manage rotations and retention | **Logs** — `/hilos/logs`, `/hilos/logs/keys`, `/hilos/logs/workers`, `/hilos/logs/rotations/{state?}`, `/hilos/logs/settings`, `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}` | `LogStoreAgent` lists the single node's own log streams, rotation batches, and retention settings, and `/hilos/logs/view/...` streams real lines from the node (`docs/agents/architecture/logs.md`) (not built yet: HIL-2685) |
+| Inspect the active node, workers, agents, cron, connections, or environment, or jump to a process log | **Daemon** — `/hilos/daemon`, `/hilos/daemon/placement`, `/hilos/daemon/node/{nodeId}` (`/workers`, `/agents`, `/cron`, `/websockets`, `/http`, `/env`, `/env/orphans`), `/hilos/daemon/env-mismatch` | Shows one active standalone node (`Single installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents, Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections now` tile, and — once `Logs` (`HIL-2685`) is wired — a working jump from the node or worker into `/hilos/logs/view/...` (`docs/agents/architecture/daemon-section.md`) (not built yet: HIL-2686) |
+| Check the `Website` component, publish incidents or scheduled works, or review 90-day history and subscribers | **Status** — `/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`, `/hilos/status/works`, `/hilos/status/history` | Reports one `Website` component observed internally from the public-pages agent (`HilosWebsiteAgent`) — not an external HTTP probe — and publishes static status files and post-commit subscriber notices; scheduling a work in `/hilos/status/works` announces a window only and never closes visitor access (`docs/agents/architecture/status-page.md`) (not built yet: HIL-2688) |
+| Close or reopen the site by hand, inspect visitor stub wording, or manage the verifier circle | **Maintenance** — `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/maintenance/words` (catalog also declares `/hilos/maintenance/nodes`) | Open `/hilos/maintenance` directly (or from the admin menu) to enable manual maintenance, including for an announced window; `/hilos/status` (`HIL-2688`) shows a `View Maintenance` link to `/hilos/maintenance` only while maintenance is already active, and `/hilos/backup` (`HIL-2692`) always links to `/hilos/maintenance/circle` to prepare verifiers; toggling manual maintenance actually gates guest pages behind the stub and lifts cleanly (`docs/agents/architecture/admin-features.md`) (not built yet: HIL-2690) |
+| Audit who changed contacts, settings, or the owner account and when, or browse archived journal months | **Change Log** — `/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`, `/hilos/change-log/archive`, `/hilos/change-log/tables`, `/hilos/change-log/table/{tableId}` (`/columns`, `/triggers`, `/history/{record?}`) | Backed by the companion journal database (`HIL-2687`); records new edits made after activation with author, timestamp, and masked secrets (no retrospective backfill of earlier rows), and a fresh contact or setting edit appears in the feed while `/hilos/change-log/archive` loads cleanly (not built yet: HIL-2691) |
+| Take or verify full backups, check the daily 03:00 backup history, prune old copies, or get production CLI restore commands | **Backup** — `/hilos/backup` | Writes to a private persistent backup directory outside web serving, covers both MariaDB databases and the Change Log archive (`media/` is backed up separately), links to `/hilos/maintenance/circle` (`HIL-2690`), exposes only `How to restore` CLI instructions in production (no UI restore trigger), passes integrity verification, and retains history across container recreation (not built yet: HIL-2692) |
+
+### Guest status page and status mail
+
+Keep the three status addresses separate: guest `/status` is the public visitor
+page, admin `/hilos/status` is the operator console (`HIL-2688`), and
+`http://localhost:8290/status` is the daemon's local HTTP diagnostic API
+already active on the host (see [Run it locally](#run-it-locally)). Today
+`docker/nginx.conf.template` serves `/index.html` with HTTP `200` for any
+unmounted path (`try_files $uri $uri.html /index.html;`), so an HTTP `200`
+response on `/status` or `/status-data/*` proves nothing by itself.
+
+For email delivery, `MailDeliveryChannel` (`email`) is already registered in
+`backend/Notification/HilosWebsiteDeliveryChannelRegistry.php` for the site's
+`MAIL_*` transport and the email delivery journal used by dispatched
+notifications (Auth verification codes and future Status subscriber emails use
+direct raw mail sends rather than delivery-journal rows), **but status email
+subscriptions are not enabled today**. In the current framework code
+(`framework/backend/Status/StatusSubscriptionLink.php`), confirmation and
+unsubscribe links read `HILOS_STATUS_URL` (the full public `/status` URL,
+without query or fragment), separate from the frontend build's
+`HILOS_SITE_ORIGIN`. When configuring mail and build URLs, check the target
+release (`HIL-2810`): the current keys stay in force only until their readers
+migrate (`HIL-2816` derives `/status` subscription links from the primary site
+address, and `HIL-2822` aligns the build origin), so neither prescribe the
+legacy keys permanently nor require the unified keys before those tasks land.
+
+Planned guest `/status` and status mail behavior (`docs/agents/architecture/status-page.md`):
+
+- **Direct, Site map, and maintenance-freeze access over static JSON**: guests
+  open `/status` directly, from the footer's Site map window, or from the
+  **Service status** link on the maintenance stub — even during manual
+  maintenance (`HIL-2690`) and without a live WebSocket connection or daemon
+  reply, as long as nginx is reachable. nginx serves only
+  `/status-data/status.json` and `/status-data/heartbeat.json` (`GET` and
+  `HEAD` only, `Cache-Control: no-store`, directory listing disabled, every
+  other `/status-data/` path refused), and the reader accepts a pair only when
+  both files share a matching publication `revision` and a supported
+  `schemaVersion` (not built yet: HIL-2689).
+- **Temporary read errors, stale heartbeat, and current state vs history**: a
+  missing, empty, malformed, or temporarily unreadable file on reread does not
+  replace the last accepted coherent pair; the reader retains that pair and
+  keeps aging its accepted `aliveAt` heartbeat against the browser clock. Once
+  heartbeat age exceeds `staleAfterSeconds` (120 s by default) — or before any
+  first coherent pair has been accepted — the reader never invents
+  `Operational`: the banner reports `not responding` (or `Unknown` before a
+  first pair), **current** component state becomes `Unknown`, and the live
+  `Checking` list is hidden (with any retained active maintenance observation
+  marked unconfirmed current), whereas **history** remains distinct and keeps
+  accepted open outages, scheduled maintenance announcements, and completed
+  90-day incident/maintenance history (marking silent elapsed calendar
+  intervals as `No data` rather than `Operational`) (not built yet: HIL-2689).
+- **Subscriber mail publication from Status**: `StatusAgent` issues
+  confirmation mail after a subscription challenge commits and sends
+  post-commit notification mail to confirmed subscribers for published incident
+  timeline events and scheduled works (not built yet: HIL-2688).
+- **Guest subscribe, confirm, and unsubscribe without an account**: while the
+  application is running and reachable, a visitor on `/status` can subscribe by
+  email without an account, open the confirmation link (`#status-confirm=…`),
+  receive published notifications, and unsubscribe from the unsubscribe link
+  (`#status-unsubscribe=…`) without signing in; verification inspects the
+  destination URL of both links in the delivered emails to confirm they point
+  to the installation's public `/status` address (not built yet: HIL-2689).
+
+### Production environment, persistent data, and CLI context
+
+Run every production command from the site's project directory
+(`demo/hilos-website` inside the framework checkout, with Git LFS objects
+materialized in `framework/data/` via `git lfs install && git lfs pull` and
+Docker Compose 2.17+ / BuildKit available for the `hilos-event` native build
+context in `docker/docker-compose.prod.yml`). Before any install or upgrade,
+record the exact checked-out release revision (`git rev-parse HEAD`) and the
+target `<environment>` name.
+
+`docker/docker-compose.prod.yml` omits `container_name` on every service (`name:
+hilos-hilos-website-prod` is only a fallback). Pass `-p <environment> -f
+docker/docker-compose.prod.yml` on every invocation so containers, networks,
+and volumes belong to `<environment>`. Both `hilos-website-prod` and
+`hilos-website-cli-prod` run with `APP_ENV=prod` (`HILOS_ADMIN_VIEW_MODE_ENABLED`
+is omitted and stays off).
+
+Configuration is split across two separate layers — never commit secret values
+or reuse local development defaults in production:
+
+- **Compose interpolation (`docker/.env` or shell environment)** — resolved by
+  Docker Compose before any container starts (see `docker/.env.example`), never
+  read from `.env`:
+  - **Six required keys with no default** (`docker/docker-compose.prod.yml`
+    refuses to start when any is unset): `MYSQL_ROOT_PASSWORD` and
+    `MYSQL_PASSWORD` (root and application database passwords), plus
+    `DOCKER_NETWORK_SUBNET`, `DOCKER_MYSQL_IP`, `DOCKER_DAEMON_IP`, and
+    `DOCKER_NGINX_IP` (one dedicated subnet outside Docker's default pools —
+    such as one `/24` from `10.240.0.0/16` per host environment,
+    `docs/new-project/README.md` — and the three fixed container addresses on
+    it; `hilos-website-prod` trusts only
+    `HILOS_TRUSTED_PROXIES=${DOCKER_NGINX_IP}/32`).
+  - **One persistent `HILOS_DATA_ROOT` outside replaceable release
+    directories**: defaults to `../data` inside the checkout, but an
+    installation whose code is updated or unpacked into a new release directory
+    sets `HILOS_DATA_ROOT` to one permanent absolute path outside every release
+    tree. All stateful mounts hang off that single root:
+    `${HILOS_DATA_ROOT}/mysql` (`/var/lib/mysql` on
+    `hilos-website-mysql-prod`), `${HILOS_DATA_ROOT}/media` (`/media:ro` on
+    `hilos-website-frontend-prod`, e.g. `hilos.mp4`),
+    `${HILOS_DATA_ROOT}/logs-prod` (`/var/log/hilos` on `hilos-website-prod`),
+    `${HILOS_DATA_ROOT}/data_export` (`/data_export:ro` on
+    `hilos-website-frontend-prod`), and `${HILOS_DATA_ROOT}` (`/app/data` on
+    `hilos-website-prod` and `hilos-website-cli-prod`, holding
+    `analytics_journal/`, `data_export/`, and `media/` today):
+    - Persistent `change_log_archive/` directory under `${HILOS_DATA_ROOT}` for
+      monthly journal batches (not built yet: HIL-2691).
+    - Private persistent backup directory under `${HILOS_DATA_ROOT}` outside
+      nginx web serving (not built yet: HIL-2692).
+  - **Optional Compose overrides**: `MYSQL_DATABASE` (default
+    `hilos-demo-hilos-website`), `MYSQL_USER` (default `hilos`),
+    `HILOS_SITE_ORIGIN` (default `https://hilos-dev.org` on
+    `hilos-website-frontend-builder` for `robots.txt`, `sitemap.xml`, and
+    prerendered canonical/Open Graph tags), `HILOS_BIND_HOST` (default
+    `0.0.0.0`; set `127.0.0.1` behind a host reverse proxy), `NGINX_HTTP_PORT`
+    (`80`), `NGINX_HTTPS_PORT` (`443`), and `NGINX_REAL_IP_FROM`
+    (comma-separated upstream proxy CIDRs; leave empty when
+    `hilos-website-frontend-prod` is the public front door).
+- **Application container `.env` (`.env`, copied from `.env.example`)** —
+  loaded as `env_file` by `hilos-website-prod` and `hilos-website-cli-prod`
+  (Compose `environment` entries such as `APP_ENV=prod` and `DB_*` take
+  precedence over `.env`):
+  - Outgoing `MAIL_*` settings for the installation's real SMTP relay (no
+    Mailpit runs in production) and `HILOS_PROJECT_TIME_ZONE` (keep constant
+    across upgrades so cron rules and calendar retention buckets do not shift).
+  - **Mail and build URL keys across releases (`HIL-2810`)**: verify the target
+    release before setting URL variables. Current code reads
+    `HILOS_SITE_ORIGIN` during the frontend build and — once Status mail lands
+    (`HIL-2688`, `HIL-2689`) — `HILOS_STATUS_URL` (full public `/status` URL
+    without query or fragment) for status subscription links, until their
+    readers switch over (`HIL-2816` derives `/status` email links from the
+    primary site address, and `HIL-2822` aligns the build origin). Neither lock
+    a deployment permanently to the legacy keys nor require the unified keys
+    before those tasks land.
+
+**Production CLI entry point.** Never run `composer run cli` or
+`composer run test:db-reset` against production: those shortcuts target the
+local and test stacks. Run the site's CLI (`backend/Bootstrap/cli.php` from
+`working_dir: /app`) inside `<environment>` through `hilos-website-cli-prod`
+(declared under the `composer` profile in `docker/docker-compose.prod.yml`,
+reaching the daemon on `HILOS_DAEMON_HOST=${DOCKER_DAEMON_IP}` and
+`COMMAND_PORT=8094`):
+
+```bash
+docker compose -p <environment> -f docker/docker-compose.prod.yml \
+  --profile composer run --rm hilos-website-cli-prod \
+  php backend/Bootstrap/cli.php <command>
+```
+
+When `hilos-website-prod` is already running, `docker compose -p <environment>
+-f docker/docker-compose.prod.yml exec hilos-website-prod php
+backend/Bootstrap/cli.php <command>` also reaches the daemon's command channel
+over loopback from `/app`; `hilos-website-cli-prod` works whether the daemon
+container is running or stopped.
+
+### Clean install
+
+Run all commands from `demo/hilos-website`:
+
+1. **Prepare the release checkout, persistent `HILOS_DATA_ROOT`, and env
+   files:**
+   - **Active today**: verify `git lfs pull` has materialized
+     `framework/data/`. Create the permanent `HILOS_DATA_ROOT` directory
+     outside the release directory (with `mysql/`, `media/`, `logs-prod/`,
+     `data_export/`, and `analytics_journal/`; place `hilos.mp4` in
+     `${HILOS_DATA_ROOT}/media/hilos.mp4` when serving the video). Configure
+     `docker/.env` (the six required passwords/network keys, `HILOS_DATA_ROOT`,
+     and any bind/port or `HILOS_SITE_ORIGIN` overrides) and `.env` (real
+     `MAIL_*` delivery settings, `HILOS_PROJECT_TIME_ZONE`, and release-matched
+     URL keys).
+   - **Target Backup storage and runtime tools**: provision the private
+     persistent backup directory inside `HILOS_DATA_ROOT` outside web serving,
+     with `mysqldump` and `mysql` client utilities installed in the PHP runtime
+     image (not built yet: HIL-2692).
+2. **Build the PHP images and install locked PHP dependencies:**
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     --profile composer build hilos-website-prod hilos-website-cli-prod
+
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     --profile composer run --rm hilos-website-cli-prod \
+     composer install --no-dev --no-interaction
+   ```
+3. **Build the production frontend artifact before starting nginx.**
+   `hilos-website-frontend-prod` mounts `../frontend/dist:/usr/share/nginx/html:ro`
+   and serves prerendered HTML from it, so build `frontend/dist` first:
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     --profile build run --rm hilos-website-frontend-builder
+   ```
+4. **Start MariaDB and complete first-boot database catalog and privilege
+   initialization:**
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     up -d hilos-website-mysql-prod
+   ```
+   Initializing an empty MariaDB data directory and installing tables via
+   project migrations are separate steps: `/docker-entrypoint-initdb.d/` runs
+   once on an empty `${HILOS_DATA_ROOT}/mysql` volume to create empty database
+   catalogs and user grants, and creates no tables.
+   - **Active today**: `docker/mysql/init.sql` creates only the primary
+     database (`hilos-demo-hilos-website`) and grants privileges on it to
+     `'hilos'@'%'`, matching `Database::openConnections()` in
+     `backend/Database/Database.php` (index `0` only). If `MYSQL_DATABASE` or
+     `MYSQL_USER` in `docker/.env` differs from `docker/mysql/init.sql`, ensure
+     matching database creation and grants exist for the configured names.
+   - **Target companion Change Log database**: first-boot initialization on
+     empty storage also creates `<actual-primary-db>-change-log`
+     (`utf8mb4` / `utf8mb4_0900_ai_ci`) on the same MariaDB server and grants
+     the application user privileges on both databases (with
+     `log_bin_trust_function_creators=1` when binary logging is enabled) before
+     the application opens connection index `1` (not built yet: HIL-2687).
+5. **Start the application daemon (automatic migrations) and nginx:**
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     up -d hilos-website-prod hilos-website-frontend-prod
+   ```
+   - **Active today**: on startup, `backend/Bootstrap/docker.php`
+     (`DockerApplication::run()`) connects to MariaDB with retries, applies
+     pending migrations on the primary track before `Hilos::init()`, and
+     supervises `daemon.php`. Run the post-startup CLI checks immediately and
+     confirm `Overall status: ✓ UP TO DATE` (see
+     [Migrations and post-startup verification](#migrations-and-post-startup-verification)).
+   - **Target Change Log startup rollout**: once Change Log is enabled, the
+     startup rollout hook after migrations also extends the monthly journal
+     partitions, runs `Hilos::init()`, and installs journal triggers across the
+     site's six journaled tables (not built yet: HIL-2691).
+6. **Bootstrap the single owner administrator account.** Registration is
+   closed (see [Around the pages](#around-the-pages)). Open `/hilos` in a
+   browser over HTTPS so the WebSocket handshake creates a guest session, copy
+   that browser tab's `sessionToken`, and promote it to the administrator
+   account:
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     --profile composer run --rm hilos-website-cli-prod \
+     php backend/Bootstrap/cli.php admin:create <sessionToken>
+   ```
+   In that promoted browser session, open `/profile/sign-in` ("Ways to sign
+   in"), add a password, and confirm it with the verification code delivered by
+   the configured `MAIL_*` relay.
+
+### Upgrade an existing installation
+
+This procedure preserves an existing installation's owner account, database
+rows, settings, contacts, analytics, and persistent files across a release
+change. End-to-end upgrade validation on an isolated populated installation
+carrying the six new operational sections is tracked in `HIL-2694` and has not
+been executed yet — do not treat the rollout upgrade as verified until that
+rehearsal passes.
+
+1. **Record control facts and take an independent backup before touching code
+   or containers.** Sign in at `/hilos` as the existing administrator and note
+   baseline values to verify after the upgrade: working owner sign-in and
+   closed registration, Settings (`/hilos/settings`, including
+   `contacts.intro_line`), Contacts (`/hilos/contacts` and public `/contacts`),
+   Analytics visit/session totals (`/hilos/analytics`), recent `email` delivery
+   journal rows, and files under `HILOS_DATA_ROOT` (`media/hilos.mp4` on
+   `/video` when present, `analytics_journal/`, `data_export/`, `logs-prod/`).
+   Take an **independent host-level backup** of MariaDB (consistent SQL dump or
+   stopped-service copy of `${HILOS_DATA_ROOT}/mysql`), all directories under
+   `HILOS_DATA_ROOT`, `docker/.env`, and `.env` — do not rely on the planned
+   in-app `/hilos/backup` section (`HIL-2692`) as the pre-upgrade safety copy.
+2. **Preserve environment, project time zone, data, and volume mounts when
+   switching code.** Keep the same `-p <environment>`, the same external
+   `HILOS_DATA_ROOT` path, the same `docker/.env` (database credentials,
+   subnet, fixed container IPs, bind/proxy settings), and the same `.env`
+   (`MAIL_*`, `HILOS_PROJECT_TIME_ZONE`, and release-appropriate URL keys per
+   `HIL-2810`). Never clear `HILOS_DATA_ROOT`, never pass `down -v` /
+   `--volumes`, never run `test:db-reset` or `test:stand:reset`, and never
+   delete or recreate the owner administrator account. In the target release
+   checkout (`demo/hilos-website`), materialize LFS files (`git lfs pull`),
+   rebuild PHP images and run `composer install --no-dev --no-interaction` via
+   `hilos-website-cli-prod`, and rebuild `frontend/dist` via
+   `hilos-website-frontend-builder` before restarting nginx.
+3. **Provision the companion Change Log database on populated storage before
+   the first Change Log startup.** Because `${HILOS_DATA_ROOT}/mysql` is
+   already populated, MariaDB will **not** re-run `/docker-entrypoint-initdb.d/`
+   initialization scripts on restart (`docs/agents/architecture/change-log.md`).
+   - Before starting a release that opens the Change Log connection for the
+     first time, run the repeatable companion-database provisioning step
+     against `hilos-website-mysql-prod` so `<actual-primary-db>-change-log`
+     (`utf8mb4` / `utf8mb4_0900_ai_ci`) exists on the same MariaDB server and
+     the site's application user holds privileges on
+     `<escaped-actual-primary-db>-change-log.*` (escaping `_` and `%` in the
+     `GRANT` database identifier, and ensuring
+     `log_bin_trust_function_creators=1` when binary logging is enabled),
+     without clearing or resetting existing data (not built yet: HIL-2687).
+   - Confirm with the site's application database credentials (`DB_USERNAME` /
+     `DB_PASSWORD`) that the application account can connect to and access
+     **both** the primary database and `<actual-primary-db>-change-log` before
+     starting `hilos-website-prod` with Change Log enabled — without the
+     companion schema or grant, connection index `1` refuses startup naming the
+     missing database (not built yet: HIL-2687).
+4. **Restart the application and web server, verify startup and control data,
+   and confirm persistence across a second restart:**
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     up -d --build hilos-website-prod hilos-website-frontend-prod
+   ```
+   Complete the CLI and browser checks in
+   [Migrations and post-startup verification](#migrations-and-post-startup-verification),
+   compare every recorded control point against the pre-upgrade baseline, then
+   restart the running containers once more and repeat the check to confirm
+   that every database row and `HILOS_DATA_ROOT` mount survives a second start:
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     restart hilos-website-prod hilos-website-frontend-prod
+   ```
+
+### Migrations and post-startup verification
+
+All release migrations run on the single primary track
+(`backend/Database/Migration/Schema/`) during container startup
+(`backend/Bootstrap/docker.php` →
+`framework/backend/Core/Daemon/DockerApplication.php`): the watchdog connects
+without reading table schemas, takes the primary `hilos_migration_claim`
+(`docs/agents/orm/migrations.md`), applies pending migrations via
+`Migration::migrateUp()`, and calls `Hilos::init()` only after the rollout
+completes. `<actual-primary-db>-change-log` has no separate migration journal.
+Do not assume fixed migration numbers ahead of their tasks; along the primary
+track, the planned additions land in order:
+
+- `Status` schema tables for the `Website` component, incidents, scheduled
+  works, 90-day history, and email subscribers (not built yet: HIL-2688).
+- `Change Log` tables in `<actual-primary-db>-change-log` (created from the
+  primary track after the `Status` migrations), followed under the startup
+  rollout claim by preparing the current and next 24 UTC monthly partitions,
+  running `Hilos::init()`, installing journal triggers across the site's six
+  journaled tables (users, identities, second factor, settings, contact blocks,
+  and contacts), and mounting the persistent `change_log_archive` directory
+  under `HILOS_DATA_ROOT` (not built yet: HIL-2691).
+
+**Mandatory CLI check after every startup and restart:**
+
+```bash
+docker compose -p <environment> -f docker/docker-compose.prod.yml \
+  --profile composer run --rm hilos-website-cli-prod \
+  php backend/Bootstrap/cli.php daemon:status
+
+docker compose -p <environment> -f docker/docker-compose.prod.yml \
+  --profile composer run --rm hilos-website-cli-prod \
+  php backend/Bootstrap/cli.php db:migration:status
+```
+
+`MigrationStatusCommand`
+(`framework/backend/Core/CLI/Commands/MigrationStatusCommand.php`) returns exit
+code `0` (`ExitCode::SUCCESS`) even when its report prints
+`Overall status: ⚠ HAS FAILURES` or `Overall status: ○ PENDING`. Always read
+the printed report and verify **`Overall status: ✓ UP TO DATE`** (with no stuck
+`Rollout claim:` line) alongside a healthy `daemon:status`. If database access
+is refused, or if `db:migration:status` reports `HAS FAILURES` or `PENDING`,
+**stop immediately and investigate the cause** (check logs, grants, and the
+failed SQL statement, running the offline `db:migration:retry <version>`
+command via `hilos-website-cli-prod` only while the daemon container
+`hilos-website-prod` is stopped and after fixing the underlying issue) — never
+reset or wipe a live database.
+
+**Baseline checks active today (run after startup and again after a second
+restart):**
+
+- Public pages (`/`, `/factory` and its three sibling tabs, `/demos`, `/video`
+  and `/media/hilos.mp4` when present, `/history`, `/about`, `/contacts`,
+  Legal/License pages, `robots.txt`, and `sitemap.xml`) load with the
+  configured `HILOS_SITE_ORIGIN`.
+- `/hilos` signs in the existing owner administrator, refuses unknown addresses
+  with registration closed, and preserves Settings (`/hilos/settings`),
+  Contacts (`/hilos/contacts`), Analytics (`/hilos/analytics`), the `email`
+  delivery journal, and persistent files under `HILOS_DATA_ROOT`.
+- Owner verification codes leave through the configured `MAIL_*` relay (verify
+  receipt through the relay or inbox, since Auth codes use direct raw sends
+  without writing delivery-journal rows), while
+  `/hilos/communications/channel/email/deliveries` opens for the registered
+  `email` channel and records dispatched notifications.
+
+**Post-activation checklist for the target rollout (verify live behavior, not
+HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
+
+- **`Logs` (`/hilos/logs`)**: lists the single node's active log streams,
+  rotations, and retention settings from `${HILOS_DATA_ROOT}/logs-prod`, opens
+  `/hilos/logs/settings`, and follows live lines from the node in
+  `/hilos/logs/view/...` (not built yet: HIL-2685).
+- **`Daemon` (`/hilos/daemon`)**: shows one active standalone node (`Single
+  installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents,
+  Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections
+  now` count, and working jumps from the node, workers, and agents into `Logs`
+  (`HIL-2685`) (not built yet: HIL-2686).
+- **Companion Change Log database**: the application database account connects
+  to both `<actual-primary-db>` and `<actual-primary-db>-change-log` cleanly on
+  fresh and upgraded volumes alike without altering existing primary rows
+  (not built yet: HIL-2687).
+- **`Status` (`/hilos/status`) and status notification mail**: `/hilos/status`
+  and its child tabs report one `Website` component observed internally from
+  `HilosWebsiteAgent`, `/hilos/status/works` announces a scheduled window
+  without closing visitor access, published static status files update on disk,
+  and incident or work publications send post-commit subscriber mail directly
+  through the configured `MAIL_*` relay — verify delivery via the relay or the
+  subscriber inbox (or Mailpit locally), not in
+  `/hilos/communications/channel/email/deliveries`, because Status mail
+  bypasses the notification delivery journal (not built yet: HIL-2688).
+- **Public `/status`, `/status-data/*`, and guest email subscriptions**:
+  `/status` opens directly, from the footer's Site map window, and from the
+  maintenance stub — even during manual maintenance or with WebSocket
+  disconnected — reading `/status-data/status.json` and
+  `/status-data/heartbeat.json` (`Cache-Control: no-store`, every other
+  `/status-data/` path refused, showing `not responding` / `Unknown` when stale
+  or missing); while the daemon is up, a guest without an account can
+  subscribe, confirm (`#status-confirm=…`), and unsubscribe
+  (`#status-unsubscribe=…`), with both email links pointing to the
+  installation's public `/status` URL (not built yet: HIL-2689).
+- **`Maintenance` (`/hilos/maintenance`)**: `/hilos/maintenance`,
+  `/hilos/maintenance/circle`, and `/hilos/maintenance/words` open directly (or
+  from the admin menu) to enable manual maintenance, including for an announced
+  window; `/hilos/status` (`HIL-2688`) shows a `View Maintenance` link to
+  `/hilos/maintenance` only while maintenance is already active, and
+  `/hilos/backup` (`HIL-2692`) always links to `/hilos/maintenance/circle`;
+  enabling manual maintenance gates visitor pages behind the stub while
+  verifier-circle members pass through and `/status` stays readable, and
+  disabling it reopens the site cleanly (not built yet: HIL-2690).
+- **`Change Log` (`/hilos/change-log`)**: make a new edit to a contact in
+  `/hilos/contacts` or a setting in `/hilos/settings` after activation, locate
+  that new change in `/hilos/change-log` with its author and timestamp across
+  the six covered tables, confirm secret values stay masked and pre-activation
+  rows are not retrospectively backfilled, and verify `/hilos/change-log/archive`
+  reads the persistent archive directory cleanly (not built yet: HIL-2691).
+- **`Backup` (`/hilos/backup`)**: verify a manual full backup, the daily
+  `03:00` project-time schedule, archive coverage of both databases and the
+  Change Log archive, `backup:verify` checksum validation, `How to restore` in
+  production UI (no UI restore trigger), navigation to
+  `/hilos/maintenance/circle` (`HIL-2690`), and history survival after
+  recreating `hilos-website-prod` (not built yet: HIL-2692).
+
+### Backups and media preservation
+
+Today neither the private backup directory nor the database dump/import client
+binaries are installed: `docker/Dockerfile` installs only `libevent-dev`,
+`libssl-dev`, `git`, `zip`, and `unzip` (no `mysqldump` or `mysql` client), and
+`backend/Fs/HilosWebsiteFsContext.php` registers only `analytics_journal` and
+`data_export`. Until `/hilos/backup` lands, take host-level backups of MariaDB
+and `HILOS_DATA_ROOT`.
+
+Planned `/hilos/backup` setup and verification:
+
+- **Private persistent directory and image tools**: backups are stored in a
+  private directory inside `HILOS_DATA_ROOT`, outside nginx web serving and
+  mounted into both `hilos-website-prod` and `hilos-website-cli-prod`, with
+  `mysqldump` and `mysql` client binaries installed on `PATH` in the PHP
+  runtime image (not built yet: HIL-2692).
+- **Manual and daily `03:00` project-time full backups**: full backups run on
+  demand from `/hilos/backup` and daily by default at `03:00` in
+  `HILOS_PROJECT_TIME_ZONE` (`BackupConstants::DEFAULT_SCHEDULE_CRON = '0 3 * *
+  *'` in `framework/backend/Backup/BackupConstants.php`, with calendar
+  retention buckets also evaluated in the project time zone,
+  `docs/agents/architecture/time-zones.md`) (not built yet: HIL-2692).
+- **Archive contents vs separate `media/` preservation**: a full backup
+  captures **both MariaDB databases** (the primary database and
+  `<actual-primary-db>-change-log`), the **Change Log monthly archive**, and a
+  sidecar with the archive's SHA-256 digest; **files in
+  `${HILOS_DATA_ROOT}/media/` (such as `hilos.mp4`) are not included in
+  database/journal archives and must be backed up separately from
+  `HILOS_DATA_ROOT`** (not built yet: HIL-2692).
+- **Composition, integrity, and history persistence checks**: trigger a manual
+  full backup, verify that the archive contains both database dumps and the
+  Change Log archive, run `backup:verify <id> --scope=full` to confirm the
+  SHA-256 digest, and recreate `hilos-website-prod` to verify that
+  `/hilos/backup` rescans the persistent backup directory on startup and
+  preserves its backup history (not built yet: HIL-2692).
+
+### Emergency restore in production
+
+Emergency restore is an owner-only disaster-recovery procedure — keep it
+completely separate from clean installs, upgrades, and routine acceptance
+checks, and never execute `backup:restore` as a smoke test.
+
+- **Production UI exposes `How to restore` only**: because `hilos-website-prod`
+  runs with `APP_ENV=prod`, `/hilos/backup` withholds the interactive Restore
+  button (`docs/agents/architecture/admin-feature-scaffold.md`) and displays
+  only `How to restore` with the archive's `<id>` and `--scope` (archives from
+  newer code are badged `incompatible` and refused permanently because there is
+  no downgrade path, and non-prod archives are always refused in `prod`)
+  (not built yet: HIL-2692).
+- **1. Verify the archive from the site's production CLI (`/app`) before
+  deciding to restore**: from `demo/hilos-website`, run `backup:verify`
+  (`backend/Bootstrap/cli.php` inside `hilos-website-cli-prod`) against the
+  candidate full backup and confirm exit code `0` and a matched SHA-256 digest
+  on a compatible `prod` archive (not built yet: HIL-2692):
+  ```bash
+  # Planned owner pre-restore integrity check (not built yet: HIL-2692)
+  docker compose -p <environment> -f docker/docker-compose.prod.yml \
+    --profile composer run --rm hilos-website-cli-prod \
+    php backend/Bootstrap/cli.php backup:verify <id> --scope=full
+  ```
+- **2. Destructive replacement warning and deliberate owner restore command
+  (reference only — do not run during checks)**: `backup:restore`
+  (`framework/backend/Core/CLI/Commands/BackupRestoreCommand.php`) is
+  **destructive** — it drops and recreates the tables carried by the dump in
+  both configured databases (and on `--scope=full` drops late tables proved to
+  be recreated empty by newer migrations), permanently replacing live database
+  changes written after the backup was taken. Run it only as a deliberate owner
+  decision for a verified, compatible production archive (hot restore is the
+  default when the daemon is running; `--cold` is only for a stopped daemon,
+  and a silent daemon fails rather than falling back to cold)
+  (not built yet: HIL-2692):
+  ```bash
+  # Planned destructive owner restore — reference only, do not execute as a test (not built yet: HIL-2692)
+  docker compose -p <environment> -f docker/docker-compose.prod.yml \
+    --profile composer run --rm hilos-website-cli-prod \
+    php backend/Bootstrap/cli.php backup:restore <id> --scope=full --yes
+  ```
+- **3. Post-restore verification window and separate reopening by the owner**:
+  during a hot restore, `BackupAgent` freezes the node in protected mode
+  (`docs/agents/architecture/protected-mode.md`), replays the dumps (migrating
+  forward if the archive was behind the current code), and runs the
+  `REHYDRATING` barrier across the daemon and workers. Completing the restore
+  **does not reopen the site automatically**: once rehydration closes, the node
+  remains in the **verification window** (closed to ordinary visitors, open
+  only to the initiating session, pass holders via `protected-mode:pass`, and
+  the verifier circle photographed when the freeze began; if rehydration fails,
+  the node stays shut to everyone and `protected-mode:inspect` reports the
+  phase). After inspecting the restored state, the owner reopens public access
+  separately (`protected-mode:close` re-freezes if needed)
+  (not built yet: HIL-2692):
+  ```bash
+  # Planned owner command to open the site after post-restore verification (not built yet: HIL-2692)
+  docker compose -p <environment> -f docker/docker-compose.prod.yml \
+    --profile composer run --rm hilos-website-cli-prod \
+    php backend/Bootstrap/cli.php protected-mode:open
+  ```
+
 ## Thin on purpose
 
-The site carries only the owner's sign-in and Analytics. A change that switches
-a framework feature on in every demo leaves this one out, and the site has no
-cluster stand. The thinner the site, the cheaper its move.
+The site carries its public content pages (the filled home page, the Factory
+section, Demos, Video, History, About, Legal and License pages, and
+`/contacts`) and, behind `/hilos` with registration closed, the owner's sign-in
+and profile, Analytics, Settings, Contacts, and the email delivery journal
+(`backend/Hilos.php`, `frontend/src/App.vue`). The six single-node operational
+sections and public `/status` under
+[Single-node operations](#single-node-operations) are planned deliberately for
+running the official site before its repository split, while a change that
+switches a framework feature on in every demo still leaves this one out, and
+the site has no e2e suite of its own and no cluster stand. The thinner the
+site, the cheaper its move.
 
 ## Its own repository
 
