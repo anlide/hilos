@@ -1133,7 +1133,8 @@ the [reset design](calculated-results.md#invalidate-build-publish).
 - Serve an affected summary again only once a whole replacement for the
   current attempt is ready (not in the code yet — HIL-2871).
 
-HIL-2866 and HIL-2337 cover the detailed redefinition and rebuild procedure.
+See [Rebuilding Visit Totals](calculated-results.md#rebuilding-visit-totals)
+for the detailed redefinition and rebuild procedure.
 
 ### Hour and day examples
 

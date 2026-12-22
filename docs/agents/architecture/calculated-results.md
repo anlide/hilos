@@ -6,26 +6,29 @@ invalidated, rebuilt and presented to an open reader.
 
 ## Scope And Status
 
-**This is the approved research design of HIL-1793, not a description of code
-already built.** It settles the behavior and its cost, so implementation leaves
-do not reopen the rejected choice of serving two versions. It adds no callable
-API, permission, table, DB or RT field, signal, DTO or route. The result and
-attempt described below are logical values, not new contracts.
+The **HIL-1793 research of 2026-11-03** records the approved
+[decisions and cost](#owner-decisions-and-cost), including the rejection of
+serving two versions. Its general design and
+[inputs to the future cut](#inputs-to-the-future-cut) preserve that history.
+The current plan is in [Rebuilding Visit Totals](#rebuilding-visit-totals).
+Each
+[implementation marker](../rule-authoring.md#a-rule-written-ahead-of-its-code)
+there names the leaf responsible for the behavior.
 
-The code leaves have not been cut. Their exact schemas, public names, atomic
-operations and topology pass the existing contract approval gate at their own
-interviews. Following [rule-authoring.md](../rule-authoring.md#a-rule-written-ahead-of-its-code),
-each future leaf takes its norms and implementation markers when it is cut;
-this research invents neither leaf keys nor markers without an implementation
-owner. The status boundary follows the precedent in
-[account-operations.md](account-operations.md#scope-and-status), not its protocol.
+As in [Account Operations](account-operations.md#scope-and-status), the design
+distinguishes planned behavior from running code. Results, attempts and states
+here describe outcomes only. This page defines no DB or RT schema, lock,
+API, permission, signal, DTO or route. The existing contract approval gate
+applies to implementation changes.
 
-Today's code remains governed by [analytics.md](analytics.md),
-[time-zones.md](time-zones.md) and
-[work-in-portions.md](../signals/work-in-portions.md). In particular, the
-reader-zone Overview of HIL-1734 remains as implemented. Physical storage of
-moments, wire moment formats, the shared formatter and human-readable exports
-are not redesigned here.
+Today's [Overview](analytics.md#the-section-and-its-phase-1-screens)
+(HIL-1734) counts browser sessions in one query using week, day and hour
+starts in the reader's zone and a common `asOfTs`. It keeps the first
+complete valid snapshot for the page scope, even across reconnects.
+The rules for [time zones](time-zones.md) and
+[work in portions](../signals/work-in-portions.md) still apply. Physical
+storage of moments, wire moment formats, the shared formatter and
+human-readable exports are outside this design.
 
 ## Owner Decisions And Cost
 
@@ -195,6 +198,176 @@ Research `Hilos::$db` before adding queries. HIL-1402 already allows raw SQL for
 raw data and building, with ORM for the final readable tables. This document
 does not enlarge that exception or authorize arbitrary SQL from readers.
 
+## Rebuilding Visit Totals
+
+[Browser Visits](analytics.md#browser-visits) defines the published input and
+visit numbers. [Visit Cube](analytics.md#visit-cube) specifies the counting
+rules and the work of two agents, one cube owner and one summary owner per
+cluster. [What a reader can use](analytics.md#what-a-reader-can-use) covers
+the ORM read path and availability during ordinary replacement.
+
+### Which changes require a reset
+
+When deciding to calculate, capture only the conditions that affect this
+result, including the effective project zone, applied definition and relevant
+parameters (not in the code yet — HIL-2867).
+Bind those conditions to the publication along with its period, step, actual
+boundaries in UTC epoch milliseconds, coverage and confirmed data cutoff
+(not in the code yet — HIL-2867).
+Track the input publication and its advancing cutoff separately from the
+calculation conditions, distinguishing publications even at the same cutoff
+(not in the code yet — HIL-2867).
+Start a weekly period on Monday in the project zone regardless of locale,
+and keep hours and days independent of the week start (not in the code yet — HIL-2867).
+This plan adds no weekly summary.
+
+The [research decision](#owner-decisions-and-cost) treated the Visitors
+event threshold and the MCP call threshold independently.
+Declare dependencies in each calculation without a central
+registry of settings (not in the code yet — HIL-2868).
+
+| Cause | What loses validity | What remains valid |
+|---|---|---|
+| Project zone changes on restart | All current project cubes and their dependent results | The published visits themselves (not in the code yet — HIL-2868) |
+| Visit cube definition changes | That cube and its hourly and daily summaries | Published visits and independent cubes and results (not in the code yet — HIL-2868) |
+| Only the daily rule changes | Daily summaries and their dependents | The cube and hourly summaries (not in the code yet — HIL-2868) |
+| Only the hourly summary rule changes | Hourly summaries and their dependents | The cube and independent daily summaries (not in the code yet — HIL-2868) |
+| Restart or handover with unchanged conditions | Nothing | The recorded basis and current attempt (not in the code yet — HIL-2868) |
+| Personal zone, locale or journal byte limit changes | Nothing | The project calendar and shared results (not in the code yet — HIL-2868) |
+| More facts, a late correction or an advancing cutoff | Nothing | The recorded basis (not in the code yet — HIL-2868) |
+
+### When a reset takes effect
+
+- For a project-zone or visit cube definition change, the current visit
+  cube owner commits one reset covering that cube and its dependent summaries
+  (not in the code yet — HIL-2869).
+- If only a summary rule changes, the current summary owner commits the
+  reset for just the affected results (not in the code yet — HIL-2869).
+- **At that commit**, invalidate all affected cells, summaries, answers,
+  readiness and progress together, even if the summary agent is stopped
+  (not in the code yet — HIL-2869).
+- Leave availability unchanged when a node merely observes a new value,
+  an isolated node lacks authority, the reset rolls back or the same reset
+  request arrives again (not in the code yet — HIL-2869).
+- Each agent writes only its own data, with no transaction spanning
+  [owners](../signals/work-in-portions.md#related-records)
+  (not in the code yet — HIL-2869).
+
+Keep the basis and current attempt in the database across ordinary restarts
+and handovers, using runtime state only as a projection
+(not in the code yet — HIL-2869).
+Identify each attempt independently of its conditions in both A→B→C and A→B→A
+(not in the code yet — HIL-2869).
+After a handover, change of majority or reset, reject writes to the shared
+database from a former owner or superseded attempt, whether for a portion,
+progress or readiness, even when the nodes have lost their peer link
+(not in the code yet — HIL-2869).
+Neither late confirmation nor restoring an old derived result can revive
+superseded work (not in the code yet — HIL-2869).
+
+### From reset to a whole summary
+
+1. At startup and on taking responsibility for work, compare the recorded
+   basis with the effective conditions (not in the code yet — HIL-2872).
+   After commit, find pending work from durable state and automatically
+   carry it through summary publication even without another visit
+   (not in the code yet — HIL-2872).
+   Use post-commit notices only to wake the agents sooner, so loss,
+   duplication or reordering makes no difference to the result
+   (not in the code yet — HIL-2872).
+   Recover without a manual start, separate cron job, polling on every
+   tick or repeating an external effect whose outcome is unknown
+   (not in the code yet — HIL-2872).
+2. Reuse the cube if still valid (not in the code yet — HIL-2870).
+   Otherwise the cube agent first rebuilds it in bounded portions from
+   available published visits, without reconstructing visits from events
+   or changing their numbers (not in the code yet — HIL-2870).
+   The summary agent rebuilds affected totals in portions from one ready
+   cube publication (not in the code yet — HIL-2870).
+   Keep collection, backfill and late corrections running throughout
+   (not in the code yet — HIL-2870).
+3. On another reset, discard superseded work (not in the code yet — HIL-2870).
+   [After failure](../signals/work-in-portions.md#after-a-failure), use
+   committed records of completed work to find what remains, discard any
+   unfinished whole unseen and rebuild it from the start without a saved
+   cursor (not in the code yet — HIL-2870).
+   Match a clean calculation on the same input and boundaries
+   (not in the code yet — HIL-2870).
+
+Leave raw data, published visits, archives and independent exports intact
+on reset (not in the code yet — HIL-2870).
+Archives do not return automatically, and history without accessible
+sources may be lost (not in the code yet — HIL-2870).
+
+### Reading the result
+
+See [What a reader can use](analytics.md#what-a-reader-can-use) for the first
+publication, reading data and its date from one publication, comparison with
+the visit list, and ordinary whole replacement including failure.
+
+- After an accepted reset, withhold both count and data date for the affected
+  result until the whole summary for the current attempt is ready, even if
+  the rebuild fails or the cube alone is ready (not in the code yet — HIL-2871).
+- Include the basis actually applied by that summary in the new whole answer
+  (not in the code yet — HIL-2871). Keep the count labeled with its published
+  basis even when current settings differ (not in the code yet — HIL-2871).
+- Use the Visit Cube availability table for shared states after a reset,
+  keeping waiting distinct from work in progress and a ready zero distinct
+  from a positive total (not in the code yet — HIL-2871).
+- Report the current attempt and its progress separately from the answer,
+  excluding superseded attempts from lag and keeping unknown lag distinct
+  from zero (not in the code yet — HIL-2871).
+
+### Examples
+
+**One visit, two calendars.** Assume one published visit on 18 January 2026
+from 23:30 to 23:35Z and full coverage of both days.
+
+| Project zone | Local visit | Full project day in UTC | Ready count |
+|---|---|---|---|
+| UTC | Sunday 18 January, 23:30–23:35 | `[18 Jan 00:00Z, 19 Jan 00:00Z)` | 1 (not in the code yet — HIL-2867) |
+| Europe/Warsaw | Monday 19 January, 00:30–00:35 (+01:00) | `[18 Jan 23:00Z, 19 Jan 23:00Z)` | 1 (not in the code yet — HIL-2867) |
+
+Changing the reader's zone changes how the instants appear, leaving the
+visit in the same project day (not in the code yet — HIL-2868).
+Changing the project zone regroups that same visit without altering it
+(not in the code yet — HIL-2868).
+Between reset and publication of the rebuilt daily summary there is no
+daily count or data date (not in the code yet — HIL-2871).
+
+**Ordinary correction.** Use [Corrections at one cutoff](analytics.md#corrections-at-one-cutoff)
+on 15 January 2026 UTC, covered from midnight through 10:15Z. Read the
+triple as the 09:00 hour, the 10:00 hour through cutoff and the day through
+cutoff.
+
+At the split, #42 touches 10:00 and counts in that hour alongside #43
+(not in the code yet — HIL-2843).
+For #41 → (#42 and #43) → #44, replace the whole triple at each summary
+publication, **1/1/1 → 1/2/2 → 1/1/1** (not in the code yet — HIL-2850).
+Until the summary agent commits the split, even if its work fails and
+collection reaches 10:20Z, return only **1/1/1 as of 10:15Z** with the
+new work's state separately (not in the code yet — HIL-2851).
+On success return **1/2/2 as of 10:15Z** without mixing publications
+(not in the code yet — HIL-2851).
+
+**Selective reset.** With the split published, changing only the daily
+rule leaves the 10:00 hour at **2 as of 10:15Z** (not in the code yet — HIL-2868).
+Withhold the day until its replacement is ready (not in the code yet — HIL-2871).
+
+**Return to UTC.** In UTC₁ → Europe/Warsaw₂ → UTC₃, a late completion
+from attempt 1 can neither write a portion nor declare readiness for
+attempt 3 (not in the code yet — HIL-2869).
+Even if the rebuild fails or only the cube is ready, return no count
+or data date (not in the code yet — HIL-2871).
+
+**Missing history.** If the source for part of a day is unavailable,
+rebuild the fully covered intervals without claiming a complete day
+(not in the code yet — HIL-2870).
+
+**Empty hour.** If the rebuilt summary confirms full coverage of the
+09:00 hour with no visits and a cutoff of 09:59:59.999Z, return
+**0 as of 09:59:59.999Z** (not in the code yet — HIL-2871).
+
 ## Warning At The Configuration Source
 
 The accepted warning belongs in each project's `.env.example`, immediately
@@ -249,10 +422,10 @@ is introduced to compensate for that limit.
 
 ## Inputs To The Future Cut
 
-HIL-1792 can cut the following work from this design. These are inputs, not new
-tickets or promises of APIs. Each implementation item owns its necessary
-behavioral coverage with its code; no test obligation is handed to an unrelated
-later leaf.
+This table preserves the original HIL-1793 research inputs to HIL-1792.
+For visit totals follow [Rebuilding Visit Totals](#rebuilding-visit-totals).
+The table records which behavioral checks belong with each implementation
+and makes no API commitments.
 
 | Subject | Accepted behavior, dependency and boundary | Coverage that belongs with the implementation |
 |---|---|---|
