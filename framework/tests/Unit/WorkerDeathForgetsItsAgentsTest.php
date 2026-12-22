@@ -638,6 +638,11 @@ final class WorkerDeathTestPlacementExecutor implements PlacementExecutor
         return 3;
     }
 
+    public function busyUntilMs(string $agentType, ?string $agentIndex): ?int
+    {
+        return null;
+    }
+
     /**
      * @param string $agentType Fixture input
      * @param ?string $agentIndex Fixture input

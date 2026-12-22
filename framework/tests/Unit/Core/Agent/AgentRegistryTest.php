@@ -16,6 +16,7 @@ use PHPUnit\Framework\TestCase;
  * Locks the two placement axes and the predicate over them: only an enum case declares an axis,
  * and anything else — a missing key, a string, a boolean, a non-array entry — reads as the
  * fail-safe default, so a malformed declaration under-runs an agent instead of double-running it.
+ * The pinned mark beside them is read the same way: only a declared true pins (HIL-2775).
  */
 final class AgentRegistryTest extends TestCase
 {
@@ -61,6 +62,21 @@ final class AgentRegistryTest extends TestCase
             AgentRegistry::placement([AgentRegistryKey::PLACEMENT => 'policy']),
         );
         $this->assertSame(AgentPlacement::LEADER, AgentRegistry::placement('placement'));
+    }
+
+    public function testPinnedReadsTheDeclaredValue(): void
+    {
+        $this->assertTrue(AgentRegistry::pinned([AgentRegistryKey::PINNED => true]));
+        $this->assertFalse(AgentRegistry::pinned([AgentRegistryKey::PINNED => false]));
+    }
+
+    public function testPinnedIsFalseByDefaultAndForANonBooleanValue(): void
+    {
+        $this->assertFalse(AgentRegistry::pinned([]));
+        $this->assertFalse(AgentRegistry::pinned([AgentRegistryKey::PINNED => 'true']));
+        $this->assertFalse(AgentRegistry::pinned([AgentRegistryKey::PINNED => 1]));
+        $this->assertFalse(AgentRegistry::pinned(null));
+        $this->assertFalse(AgentRegistry::pinned('pinned'));
     }
 
     public function testStartsOnEveryNodeIsTheNodeScope(): void

@@ -16,6 +16,7 @@ use Hilos\Core\Daemon\RtReadInterest;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
@@ -1361,6 +1362,15 @@ final class PeerNodeSession
     public function heldHostedAgentGroups(): array
     {
         return $this->incomingHold?->heldHostedAgentGroups() ?? [];
+    }
+
+    /**
+     * @param string $agentId Agent id ("type" or "type:index")
+     * @return bool Whether a hosted fact naming that agent was received on this generation and is not applied yet
+     */
+    public function holdsHostedFact(string $agentId): bool
+    {
+        return isset($this->heldHostedAgentGroups()[PeerOrderGroup::Agent->value . ':' . $agentId]);
     }
 
     /**

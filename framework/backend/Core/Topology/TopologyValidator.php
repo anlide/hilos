@@ -1053,6 +1053,15 @@ final class TopologyValidator
                     . ': an idle window is declared on an instance agent, and only an addressed'
                     . ' frame brings one back';
             }
+
+            $pinned = $registryEntry[AgentRegistryKey::PINNED] ?? false;
+            if (!is_bool($pinned)) {
+                $errors[] = 'AGENTS[' . $agentType . '][' . AgentRegistryKey::PINNED . '] must be a boolean';
+            } elseif ($pinned && ($scope === AgentScope::NODE || $placement !== AgentPlacement::POLICY)) {
+                $errors[] = 'AGENTS[' . $agentType . '] cannot set ' . AgentRegistryKey::PINNED
+                    . ' without ' . AgentRegistryKey::PLACEMENT . ' ' . AgentPlacement::POLICY->name
+                    . ': only a policy-placed agent can be moved';
+            }
         }
     }
 

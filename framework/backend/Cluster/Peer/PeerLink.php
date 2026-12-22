@@ -364,7 +364,11 @@ final class PeerLink extends AbstractClient
     private static function agentIdsOf(PeerDTO $frame): array
     {
         if ($frame instanceof PeerRequestOutcomeDTO) {
-            return $frame->reply === null ? [] : self::agentIdsOf($frame->reply);
+            return match (true) {
+                $frame->reply !== null => self::agentIdsOf($frame->reply),
+                $frame->afterAgent !== null => [$frame->afterAgent],
+                default => [],
+            };
         }
         $payload = match (true) {
             $frame instanceof PeerTopicSnapshotDTO => $frame->picture,

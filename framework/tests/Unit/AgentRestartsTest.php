@@ -38,6 +38,7 @@ use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\MoveObstacle;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementId;
@@ -680,6 +681,77 @@ final class AgentRestartsTest extends TestCase
         self::assertTrue($this->forwarded[0][1]->inPlace);
         self::assertNull(Hilos::$sr?->getNextQueuedSignal());
         self::assertSame([], $this->worker->restarted);
+    }
+
+    /** No other mark tells the leader about this restart, and an unfinished one must not look movable. */
+    #[TestWith([DeliveryOutcome::Done])]
+    #[TestWith([DeliveryOutcome::Refused])]
+    #[TestWith([DeliveryOutcome::NotDelivered])]
+    #[TestWith([DeliveryOutcome::Unknown])]
+    #[TestWith([DeliveryOutcome::Expired])]
+    public function testAForwardedRestartHoldsTheAddressUntilItsHostAnswers(DeliveryOutcome $outcome): void
+    {
+        $placement = $this->leaderOfARunningPolicyAgent();
+        $this->restarts->request($this->request('policy'));
+        self::assertTrue($this->forwarded[0][1]->inPlace);
+        self::assertSame(MoveObstacle::StateUnknown, $placement->moveVerdict('policy', null)->obstacle);
+
+        ($this->forwarded[0][2])(new PeerRequestOutcome(
+            $outcome, $outcome === DeliveryOutcome::Refused ? DeliveryRefusalReason::HandlerFailed : null,
+        ));
+
+        self::assertTrue($placement->moveVerdict('policy', null)->isAllowed());
+    }
+
+    public function testARestartTheTransportCouldNotTakeHoldsNothing(): void
+    {
+        $placement = $this->leaderOfARunningPolicyAgent();
+        $restarts = new AgentRestarts($this->agents, fn (): WorkerServer => $this->worker, new CommandReplyOrigins(),
+            sendRestartFrame: static fn () => throw new RuntimeException('no transport'));
+
+        $restarts->request($this->request('policy'));
+
+        self::assertSame('No node can take policy now; it was not stopped', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
+        self::assertTrue($placement->moveVerdict('policy', null)->isAllowed());
+    }
+
+    /** The policy prefers another node, and the pinned agent still comes back where it ran. */
+    public function testLeaderRestartsAPinnedAgentOnItsHostWhenAnotherNodeIsBetter(): void
+    {
+        [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => [], 'target' => ['slots=10']]);
+        self::assertSame('target', $placement->bestNodeFor('pinned', null));
+        $record = new PlacementRecord('pinned', null, 'remote', PlacementState::Started);
+        $placement->registry()->put($record);
+
+        $this->restarts->request($this->request('pinned'));
+
+        self::assertCount(1, $this->forwarded);
+        self::assertSame('remote', $this->forwarded[0][0]);
+        self::assertSame('remote', $this->forwarded[0][1]->nodeId);
+        self::assertTrue($this->forwarded[0][1]->inPlace);
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+        self::assertSame([], $mesh->sent);
+        self::assertSame($record, $placement->registry()->get('pinned'));
+    }
+
+    /** The same shortage that refuses an ordinary agent does not concern a pinned one. */
+    public function testLeaderRestartsAPinnedAgentOnItsHostWhenNoNodeFits(): void
+    {
+        [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => []]);
+        self::assertNull($placement->bestNodeFor('pinned', null));
+        $placement->registry()->put(new PlacementRecord('policy', null, 'remote', PlacementState::Started));
+        $placement->registry()->put(new PlacementRecord('pinned', null, 'remote', PlacementState::Started));
+
+        $this->restarts->request($this->request('policy'));
+        self::assertSame('No node can take policy now; it was not stopped', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
+        self::assertSame([], $this->forwarded);
+
+        $this->restarts->request($this->request('pinned'));
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+        self::assertCount(1, $this->forwarded);
+        self::assertSame('remote', $this->forwarded[0][0]);
+        self::assertTrue($this->forwarded[0][1]->inPlace);
+        self::assertSame([], $mesh->sent);
     }
 
     public function testLeaderMovesPolicyOnlyAfterOldHostReportsStopped(): void
@@ -1948,6 +2020,23 @@ final class AgentRestartsTest extends TestCase
         return [$placement, $mesh];
     }
 
+    /** @return ClusterPlacement Leader free to move an agent that its remote host reports as running */
+    private function leaderOfARunningPolicyAgent(): ClusterPlacement
+    {
+        [$placement] = $this->installCluster(true, ['self' => [], 'remote' => ['slots=10']]);
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $placement->onBecameLeader(1000.0, 1);
+        $topics->hosted('remote', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('policy', null, new PlacementId('self', 1, 1), PlacementState::Started, workerStarted: true),
+        ], null));
+        for ($pass = 0; $pass < 3; ++$pass) {
+            $placement->tick(1000.1);
+        }
+        self::assertTrue($placement->moveVerdict('policy', null)->isAllowed());
+
+        return $placement;
+    }
+
     /**
      * @param string $id Agent id
      * @param string $correlationId Command id
@@ -2196,6 +2285,11 @@ final class AgentRestartsTestExecutor implements PlacementExecutor
         return 1;
     }
 
+    public function busyUntilMs(string $agentType, ?string $agentIndex): ?int
+    {
+        return null;
+    }
+
     /**
      * @param string $agentType Fixture input
      * @param ?string $agentIndex Fixture input
@@ -2236,6 +2330,7 @@ abstract class AgentRestartsTestHilos extends Hilos
         'replica' => [AgentRegistryKey::SCOPE => AgentScope::NODE],
         'singleton' => [],
         'policy' => [AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY],
+        'pinned' => [AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY, AgentRegistryKey::PINNED => true],
         'indexed-policy' => [AgentRegistryKey::INDEXED => true, AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY],
         'indexed' => [AgentRegistryKey::INDEXED => true],
         'lazy' => [AgentRegistryKey::INDEXED => true, AgentRegistryKey::IDLE_TIMEOUT => 240],

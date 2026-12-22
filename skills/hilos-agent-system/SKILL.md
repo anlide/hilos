@@ -44,7 +44,8 @@ Use this skill for agent business logic and registration work. Start by reading 
 - Agent lifecycle and signal methods, and how long an agent that serves one
   instance stays alive: `docs/agents/architecture/agent-lifecycle.md`
 - An agent that holds a whole entity's set — one entity one library, and which
-  of the two placement axes is yours: `docs/agents/architecture/entity-libraries.md`
+  of the two placement axes is yours, and the `AgentRegistryKey::PINNED` mark
+  that forbids a planned move: `docs/agents/architecture/entity-libraries.md`
 - An agent that owns one instance of a top-level entity — whether the entity
   needs one, what it writes and what stays with the library:
   `docs/agents/architecture/instance-owners.md`

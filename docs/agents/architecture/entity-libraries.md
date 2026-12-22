@@ -87,6 +87,17 @@ behavior that came before, so an agent that declares neither is untouched.
 `INDEXED` (a sharded pool needs an index, a replica has none), and `NODE` with
 any `PLACEMENT` (a replica runs everywhere, so no node is picked).
 
+`AgentRegistryKey::PINNED = 'pinned'` stands beside the axes and is not a third
+one: it answers neither how many nor who picks, but forbids a planned move to
+take the agent off the node it already runs on. It is a boolean, false by
+default, so a `POLICY` agent may be moved until its entry pins it. The mark
+chooses no node — the first placement is the policy's as ever — and it holds
+against a planned move only: when the node is lost, failover re-places a pinned
+agent like any other, and an operator's restart brings it up on the same node.
+`TopologyValidator` refuses a value that is not a boolean, and a true one on
+anything but `CLUSTER` with `POLICY`: a replica and a leader-hosted agent have
+nothing to move.
+
 It was worth splitting because one question used to be answered twice, in two
 files that had to agree by convention. `AgentDaemonInterface::requiresClusterLeadership()`
 was the **gate** on the daemon; `AgentRegistryKey::PER_NODE` in the registry was
@@ -587,7 +598,7 @@ brought to the rule.
 | iteration without a declared complete set | `CollectionNotFullyLoadedException`, naming the collection |
 | no holder — quorum lost, or the library is between nodes | the list answers `SignalConstants::SUBSCRIPTION_PAGE_ERROR`; reads by key keep working, because they never needed the holder |
 | the holder's node dies | the existing failover re-places it (HIL-183); the new instance calls `preloadAll()` again |
-| rebalance | a library is not moved: a truth source is not relocatable (HIL-1244). See [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance) for placement and recovery. |
+| rebalance | nothing moves a library to even out load. It is the single writer of its set, and `ClusterPlacement::moveVerdict()` allows its planned move (not in the code yet — HIL-2779) only from a confirmed state. See [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance) for placement and recovery. |
 
 **An empty list where the holder is missing is forbidden.** `[]` is a statement
 about the data — "there are no rows" — and a caller cannot tell it from "nobody

@@ -88,6 +88,18 @@ interface PlacementExecutor
     public function placedWorkerId(string $agentType, ?string $agentIndex): ?int;
 
     /**
+     * Returns when the long operation open on the agent's worker is declared to end.
+     *
+     * The declaration may belong to another agent of the same worker: that worker reads a stop
+     * only after the operation, whoever declared it.
+     *
+     * @param string $agentType Agent type
+     * @param ?string $agentIndex Agent index, or null for a singleton agent
+     * @return ?int Declared end (UTC, epoch ms), possibly already past, or null when nothing is declared or the agent has no worker
+     */
+    public function busyUntilMs(string $agentType, ?string $agentIndex): ?int;
+
+    /**
      * Stops a placed agent on this node; a no-op when it is not running.
      *
      * $stopped runs once the stopped instance is gone: at once when nothing ran or the agent only waited for a worker;

@@ -1524,10 +1524,43 @@ once and excluding the order's own agent.
 - A conflicting RT ownership claim can produce `Refused`, which excludes
   the agent from automatic retry for that term.
 
+**Whether an agent may be moved.** The leader answers for one agent at a time
+whether a planned move may take it off its node, and names one obstacle at
+most:
+
+| Obstacle | What it says | Can pass by itself |
+|---|---|---|
+| `node_duty` | a `NODE` agent has a copy on every node, so there is nowhere to move it | no |
+| `leader_duty` | the agent runs where leadership sits and moves only with it | no |
+| `pinned` | the registry entry [forbids planned moves](entity-libraries.md#placement-is-two-axes-not-one-flag) | no |
+| `state_unknown` | this node cannot confirm one running copy: it does not lead, the host has not reported the copy as started by its worker, or a move, restart, stop, failover or unapplied report still concerns the address | yes |
+| `busy` | the agent's worker has a [long operation](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker) declared | yes |
+
+The first three come from the declaration, and any node names them. The answer
+also marks an agent whose class writes a DB or RT collection. That mark is no
+obstacle.
+
+Only the host knows that a worker is busy. The leader looks at its own worker
+before it starts the move. A remote host is asked by the planned stop itself,
+and a busy one [refuses it](transport.md#the-outcome-a-sender-is-owed). The
+leader then calls the move off: the agent keeps running where it was, and
+nothing was started on the target. Any open declaration is enough, even one past
+its `until`. A stop the host has accepted is not taken back, and an operation
+declared after that only delays it.
+
+An operator's restart, a cancellation, a refused RT claim and the cleanup of a
+stray copy never ask. They stop the agent of a busy worker once the operation
+returns, and they do so even when a planned stop of the same agent is still out.
+
+Nothing in production starts a planned move yet. Choosing its target, settling
+an unclear outcome and returning the agent to its source belong to its caller
+(not in the code yet — HIL-2779).
+
 **Evidence for one move.** On a [single-agent restart](daemon-section.md#restarting-one-agent)
 the leader checks best fit for a running `POLICY` agent before stopping it.
 If no node fits, the agent keeps running. The policy can select the current
-host for an in-place restart. For a move, trace the separate
+host for an in-place restart. A pinned agent skips the check and restarts
+on its host. For a move, trace the separate
 [Stop and Place requests](transport.md#addressed-placement-and-stop).
 
 1. Match the agent, host and `placementId` (issuing leader, term and sequence).
@@ -1628,11 +1661,12 @@ reconnection or an unchanged account, or use the gap threshold from
 
 **Draining work.** On an explicit request, establish or keep the block and
 move one agent at a time for that node (not in the code yet — HIL-2780).
-Account separately for `NODE` duties that stay local and `LEADER` duties
-that follow leadership (not in the code yet — HIL-2775). Before each
-`POLICY` move, recheck whether the agent is pinned or busy and whether
-the transfer preserves a single writer, leaving unsafe moves pending
-(not in the code yet — HIL-2775).
+[The leader's verdict](#what-the-cluster-can-prove-today) names `NODE` duties
+that stay local and `LEADER` duties that follow leadership apart from
+`POLICY` work. For that work it says before each move whether the agent is
+pinned and whether its state is confirmed, and marks an agent that writes
+collections. Its host refuses the planned stop of a busy one. Leave a move that
+meets an obstacle pending (not in the code yet — HIL-2780).
 
 Find an eligible destination before stopping the agent on its old host,
 counting its reservation once and leaving it running if no destination fits

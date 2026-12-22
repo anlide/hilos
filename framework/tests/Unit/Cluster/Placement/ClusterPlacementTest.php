@@ -4884,6 +4884,9 @@ final class FakePlacementExecutor implements PlacementExecutor
 
     public ?InvalidFormatException $raiseAfterRevoke = null;
 
+    /** Declared end of the long operation on every agent's worker (UTC, epoch ms), or null when nothing is declared */
+    public ?int $busyUntilMs = null;
+
     /** @var ResourceProfile Resource profile every agent type reports */
     private readonly ResourceProfile $profile;
 
@@ -4930,6 +4933,11 @@ final class FakePlacementExecutor implements PlacementExecutor
     public function placedWorkerId(string $agentType, ?string $agentIndex): ?int
     {
         return $this->waitsForWorker ? $this->seatedWorkerId : $this->workerId;
+    }
+
+    public function busyUntilMs(string $agentType, ?string $agentIndex): ?int
+    {
+        return $this->busyUntilMs;
     }
 
     /**

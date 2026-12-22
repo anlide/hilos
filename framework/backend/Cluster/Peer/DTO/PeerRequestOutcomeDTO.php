@@ -29,6 +29,7 @@ final class PeerRequestOutcomeDTO extends PeerDTO
      * @param ?DeliveryRefusalReason $reason Reason for a refused request
      * @param ?PeerDTO $reply Frame returned by a completed request
      * @param ?int $until End of a busy declaration in UTC epoch milliseconds
+     * @param ?string $afterAgent Agent id whose earlier hosted facts leave this node first; not serialized
      * @throws PeerTransportException When the number or the combination of outcome fields is invalid
      */
     public function __construct(
@@ -37,6 +38,7 @@ final class PeerRequestOutcomeDTO extends PeerDTO
         public readonly ?DeliveryRefusalReason $reason = null,
         public readonly ?PeerDTO $reply = null,
         public readonly ?int $until = null,
+        public readonly ?string $afterAgent = null,
     ) {
         if ($requestId < 1) {
             throw new PeerTransportException('Peer request outcome requires a positive requestId');

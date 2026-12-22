@@ -12,6 +12,7 @@ use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\Exception\EventLoopPollException;
 use Closure;
 use Generator;
+use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use WeakMap;
@@ -60,6 +61,7 @@ use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Agent\Exception\AgentNotLinkedToWorkerException;
 use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
+use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -289,10 +291,15 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * @var array<string, array{
      *     host: string, target: string, placing: bool, order: ?PlacementId, direct: bool,
-     *     assignment: ?PlacementId, rejoin: ?RestartPlacementRejoin, intent: PlacementRestartIntent
-     * }> Pending POLICY moves, with separate orders for the old stop and the replacement
+     *     assignment: ?PlacementId, rejoin: ?RestartPlacementRejoin, intent: PlacementRestartIntent,
+     *     calledOff: ?Closure(MoveObstacle, ?int): void
+     * }> Pending POLICY moves, with separate orders for the old stop and the replacement; calledOff marks a planned one
      */
     private array $restartsElsewhere = [];
+
+    /** @var array<string, array<int, true>> In-place restarts sent to the agent's remote host and still unanswered, by agent id */
+    private array $forwardedRestarts = [];
+    private int $forwardedRestartSequence = 0;
 
     /** @var array<string, array{?PlacementId, ?Closure(?string, ?string): void}> POLICY orders retained across their old stop report */
     private array $restartsInPlace = [];
@@ -1948,6 +1955,73 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * Answers whether a planned move may take the agent off its node, without changing anything.
+     *
+     * An obstacle of the declaration is named before one that passes, and is named on any node.
+     * Everything else is the leader's to confirm. The host's long operation is not in this picture,
+     * so {@see MoveObstacle::Busy} is never this method's answer.
+     *
+     * @param string $agentType Agent type
+     * @param ?string $agentIndex Agent index
+     * @return MoveVerdict One obstacle at most, and the single-writer mark
+     */
+    public function moveVerdict(string $agentType, ?string $agentIndex): MoveVerdict
+    {
+        $registryEntry = Hilos::appClass()::AGENTS[$agentType] ?? null;
+        $obstacle = match (true) {
+            $registryEntry === null => MoveObstacle::StateUnknown,
+            AgentRegistry::scope($registryEntry) === AgentScope::NODE => MoveObstacle::NodeDuty,
+            AgentRegistry::placement($registryEntry) === AgentPlacement::LEADER => MoveObstacle::LeaderDuty,
+            AgentRegistry::pinned($registryEntry) => MoveObstacle::Pinned,
+            !$this->hasConfirmedState($this->agentId($agentType, $agentIndex)) => MoveObstacle::StateUnknown,
+            default => null,
+        };
+
+        return new MoveVerdict($obstacle, $this->writesCollections(AgentRegistry::workerClass($registryEntry)));
+    }
+
+    /**
+     * Starts a planned move of one agent: stops it on its node, then places it on the named one.
+     *
+     * An obstacle starts nothing. A remote host answers for its worker only when the stop reaches
+     * it, so an allowed verdict can still be followed by a refusal: the move is then called off and
+     * the agent stays where it runs. Any other end of the stop, a cancellation and a restart that
+     * takes the address over are those of an ordinary move and are not reported to this caller.
+     *
+     * The target is the caller's choice and is not checked here. As in an ordinary move, a target
+     * that cannot take the agent once the stop is done gives way to the node the policy picks.
+     *
+     * @param string $agentType Agent type
+     * @param ?string $agentIndex Agent index
+     * @param string $targetNodeId Node chosen by the caller
+     * @param Closure(MoveObstacle, ?int): void $calledOff Told at most once that a started move was called off, with the
+     *     declared end of the host's long operation (UTC, epoch ms); it can run before this call returns
+     * @return MoveVerdict Allowed when the move has started, otherwise what stands in the way
+     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     */
+    public function movePlanned(string $agentType, ?string $agentIndex, string $targetNodeId, Closure $calledOff): MoveVerdict
+    {
+        $verdict = $this->moveVerdict($agentType, $agentIndex);
+        if (!$verdict->isAllowed()) {
+            return $verdict;
+        }
+        $hostNodeId = $this->registry->get($this->agentId($agentType, $agentIndex))->nodeId;
+        if ($hostNodeId === $this->selfNodeId) {
+            $busyUntilMs = $this->executor->busyUntilMs($agentType, $agentIndex);
+            if ($busyUntilMs !== null) {
+                return new MoveVerdict(MoveObstacle::Busy, $verdict->singleWriter, $busyUntilMs);
+            }
+        }
+        // No operator asked for this move, so its end must not answer an operator's restart of the same agent.
+        $this->restartElsewhere($agentType, $agentIndex, $hostNodeId, $targetNodeId,
+            reply: static function (?string $nodeId, ?string $failure): void {}, calledOff: $calledOff);
+
+        return $verdict;
+    }
+
+    /**
      * Makes sure an agent somebody just addressed is placed somewhere, on whichever node the
      * frame that addressed it happened to land (HIL-628).
      *
@@ -2282,6 +2356,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $targetNodeId Policy's selected target
      * @param bool $direct Whether placement demand initiated the move without a restart caller
      * @param ?Closure(?string, ?string): void $reply Completion scoped to the operator's original live run
+     * @param ?Closure(MoveObstacle, ?int): void $calledOff Marks a planned move and hears its host's refusal
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -2293,6 +2368,7 @@ final class ClusterPlacement implements WorkerPlacement
         string $targetNodeId,
         bool $direct = false,
         ?Closure $reply = null,
+        ?Closure $calledOff = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $order = $this->registry->get($agentId);
@@ -2303,7 +2379,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->restartsElsewhere[$agentId] = [
             'host' => $hostNodeId, 'target' => $targetNodeId, 'placing' => false,
             'order' => $order?->placementId, 'direct' => $direct, 'assignment' => null, 'rejoin' => null,
-            'intent' => $intent,
+            'intent' => $intent, 'calledOff' => $calledOff,
         ];
         if ($direct && isset($this->offlineDepartures[$hostNodeId])) {
             if ($order?->placementId !== null) {
@@ -2322,7 +2398,7 @@ final class ClusterPlacement implements WorkerPlacement
             }
             : null;
         try {
-            $this->revokeOnNode($agentType, $agentIndex, $hostNodeId, $stopped);
+            $this->revokeOnNode($agentType, $agentIndex, $hostNodeId, $stopped, planned: $calledOff !== null);
         } catch (Throwable $failure) {
             if (!$direct && ($this->restartsElsewhere[$agentId]['intent'] ?? null) === $intent) {
                 unset($this->restartsElsewhere[$agentId]);
@@ -2362,6 +2438,30 @@ final class ClusterPlacement implements WorkerPlacement
             }
         }
         $this->answerSelectionDiagnosis($selection);
+    }
+
+    /**
+     * Holds an address while its remote host has an in-place restart this leader sent and has not answered.
+     *
+     * The host answers after the facts the restart published, so by the release this leader has
+     * received them, applied or not. Losing leadership releases every hold.
+     *
+     * @param string $agentType Agent type
+     * @param ?string $agentIndex Agent index
+     * @return Closure(): void Releases this one hold; every outcome of the request has to call it
+     */
+    public function holdForwardedRestart(string $agentType, ?string $agentIndex): Closure
+    {
+        $agentId = $this->agentId($agentType, $agentIndex);
+        $hold = ++$this->forwardedRestartSequence;
+        $this->forwardedRestarts[$agentId][$hold] = true;
+
+        return function () use ($agentId, $hold): void {
+            unset($this->forwardedRestarts[$agentId][$hold]);
+            if (($this->forwardedRestarts[$agentId] ?? []) === []) {
+                unset($this->forwardedRestarts[$agentId]);
+            }
+        };
     }
 
     /**
@@ -2514,6 +2614,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?PlacementSelection $cancellation Exact imported stop, when publication crossed an external port
      * @param ?PlacementRecord $expectedHosted Local instance captured before publishing the imported stop
      * @param ?Closure(): void $localStopAdmitted Marks handoff to the local executor
+     * @param bool $planned Whether a peer host may refuse the stop while its worker is busy
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
@@ -2526,6 +2627,7 @@ final class ClusterPlacement implements WorkerPlacement
         ?PlacementSelection $cancellation = null,
         ?PlacementRecord $expectedHosted = null,
         ?Closure $localStopAdmitted = null,
+        bool $planned = false,
     ): void
     {
         if ($nodeId === $this->selfNodeId) {
@@ -2539,10 +2641,13 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
-        $this->revokePeerPlacement($agentType, $agentIndex, $nodeId);
+        $this->revokePeerPlacement($agentType, $agentIndex, $nodeId, planned: $planned);
     }
 
     /**
+     * A host may refuse a planned Stop, so any other revocation issues a Stop of its own instead
+     * of taking the planned one over.
+     *
      * @param string $agentType Agent type to stop
      * @param ?string $agentIndex Agent index
      * @param string $nodeId Remote host to stop
@@ -2551,6 +2656,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?Closure(PeerStopAgentDTO, Closure(PeerRequestOutcome, ?Closure=): void, Closure(): void, Closure(): bool): void $sendRefusedStop
      *     Route tied to the refusal picture, when used
      * @param bool $dependsOnRefusal Whether this entry requires the refusal publication's route
+     * @param bool $planned Whether the host may refuse the stop while its worker is busy
      */
     private function revokePeerPlacement(
         string $agentType,
@@ -2560,6 +2666,7 @@ final class ClusterPlacement implements WorkerPlacement
         ?PlacementStop &$revoked = null,
         ?Closure $sendRefusedStop = null,
         bool $dependsOnRefusal = false,
+        bool $planned = false,
     ): void
     {
         if ($failedOrder !== null) {
@@ -2574,7 +2681,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         $stop = $this->peerStops[$agentId] ?? null;
-        if ($stop === null || !$stop->matches($record)) {
+        if ($stop === null || !$stop->matches($record) || ($stop->order->planned && !$planned)) {
             unset($this->pendingPeerPlacements[$agentId]);
             if (isset($this->restoredPeerPlacements[$agentId])) {
                 $this->restoredPeerPlacements[$agentId][1] = null;
@@ -2582,7 +2689,7 @@ final class ClusterPlacement implements WorkerPlacement
             if ($stop !== null) {
                 $this->unindexStop($agentId, $stop);
             }
-            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id));
+            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id, $planned));
             $this->peerStops[$agentId] = $stop;
             $this->noteRegistryChanged($agentId);
         }
@@ -2674,6 +2781,8 @@ final class ClusterPlacement implements WorkerPlacement
             } elseif ($outcome->reason === DeliveryRefusalReason::NotLeader) {
                 // A later refusal publication may offer its own Stop after this definite refusal.
                 $stop->ordinaryPositionedLeaves = null;
+            } elseif ($outcome->reason === DeliveryRefusalReason::Busy && $stop->order->planned) {
+                $this->callOffPlannedMove($stop, $outcome->until);
             } elseif ($outcome->reason === DeliveryRefusalReason::HandlerFailed) {
                 Logger::warning("Stop of '{$agentId}' failed on '{$stop->nodeId}'");
             }
@@ -2694,6 +2803,30 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $sendRefusedStop($stop->order, $outcome, $admitted, $mayAdmit);
+    }
+
+    /**
+     * The agent never left its host, so its record stands as it was. Demand that came while the
+     * Stop was out could not be offered that host and gets its answer now.
+     *
+     * @param PlacementStop $stop Current planned Stop its host refused
+     * @param ?int $untilMs Declared end of the host's long operation (UTC, epoch ms)
+     * @throws EventLoopException When the resumed demand cannot arm a deadline
+     * @throws Throwable When the move's caller or the resumed demand raises
+     */
+    private function callOffPlannedMove(PlacementStop $stop, ?int $untilMs): void
+    {
+        $order = $stop->order;
+        $agentId = $this->agentId($order->agentType, $order->agentIndex);
+        $calledOff = $this->restartsElsewhere[$agentId]['calledOff'] ?? null;
+        unset($this->restartsElsewhere[$agentId]);
+        $this->forgetPeerStop($agentId);
+        Logger::info("Planned move of '{$agentId}' called off: its worker on '{$stop->nodeId}' is busy");
+        try {
+            $this->placeOnDemand($order->agentType, $order->agentIndex);
+        } finally {
+            $calledOff?->__invoke(MoveObstacle::Busy, $untilMs);
+        }
     }
 
     /**
@@ -2844,11 +2977,12 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index
      * @param ?PlacementId $id Assignment named by the stop
+     * @param bool $planned Whether the host may refuse it while its worker is busy
      * @return PeerStopAgentDTO Fresh command in this authority
      */
-    private function newStop(string $agentType, ?string $agentIndex, ?PlacementId $id): PeerStopAgentDTO
+    private function newStop(string $agentType, ?string $agentIndex, ?PlacementId $id, bool $planned = false): PeerStopAgentDTO
     {
-        return new PeerStopAgentDTO($agentType, $agentIndex, $this->leaderTerm, RandomHelper::hex(self::STOP_ID_BYTES), $id);
+        return new PeerStopAgentDTO($agentType, $agentIndex, $this->leaderTerm, RandomHelper::hex(self::STOP_ID_BYTES), $id, $planned);
     }
 
     /**
@@ -4007,6 +4141,10 @@ final class ClusterPlacement implements WorkerPlacement
      * answered the RT operations this node handed it before (HIL-2108), so the leader cannot start
      * the agent elsewhere ahead of its last writes. Each live request receives its own outcome.
      *
+     * A planned stop this node has not accepted yet is refused while the agent's worker has a long
+     * operation declared, and nothing here changes. An accepted one is never taken back: a worker
+     * that declares its operation later reads the stop after it.
+     *
      * @param string $fromNodeId Id of the leader node that requested the stop
      * @param PeerStopAgentDTO $frame Received stop-agent frame
      * @param PeerRequestReply $reply Answer on the requesting session
@@ -4058,6 +4196,11 @@ final class ClusterPlacement implements WorkerPlacement
             } else {
                 $reply->done($frame->stoppedStatus());
             }
+            return;
+        }
+        $busyUntilMs = $frame->planned ? $this->executor->busyUntilMs($frame->agentType, $frame->agentIndex) : null;
+        if ($busyUntilMs !== null) {
+            $reply->refuse(DeliveryRefusalReason::Busy, $busyUntilMs);
             return;
         }
         $stop = new ReceivedPlacementStop($fromNodeId, $frame);
@@ -5632,6 +5775,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->registry->clear();
         $this->restartsElsewhere = [];
         $this->restartsInPlace = [];
+        $this->forwardedRestarts = [];
         $this->failoverDeadlines = [];
         $this->peerStops = [];
         $this->retireStopOrders();
@@ -9351,6 +9495,89 @@ final class ClusterPlacement implements WorkerPlacement
         return $entry !== null && ($entry->placementId?->equals($record->placementId) ?? $record->placementId === null)
             && ($entry->workerStarted ? PlacementState::Started : ($entry->state ?? PlacementState::Placing)) === $record->state
             && $entry->workerStarted === $record->workerStarted;
+    }
+
+    /**
+     * @param ?class-string<AbstractAgent> $workerClass Worker class of the registry entry, when it names one
+     * @return bool Whether the class claims any write to a DB or RT collection, whatever its width
+     */
+    private function writesCollections(?string $workerClass): bool
+    {
+        return $workerClass !== null && (OwnershipDeclaration::dbCollectionsOf($workerClass) !== []
+            || OwnershipDeclaration::dbRowCollectionsOf($workerClass) !== []
+            || OwnershipDeclaration::dbSetCollectionsOf($workerClass) !== []
+            || OwnershipDeclaration::rtCollectionsOf($workerClass) !== []
+            || OwnershipDeclaration::rtRowCollectionsOf($workerClass) !== []
+            || OwnershipDeclaration::rtSetCollectionsOf($workerClass) !== []);
+    }
+
+    /**
+     * Without a hosted basis {@see self::hasLiveHostedPlacement()} trusts the record alone, which is
+     * no confirmation from the host. Neither is a picture the host has already corrected: its later
+     * fact may be waiting on the session behind other frames.
+     *
+     * @param string $agentId Address a planned move would release
+     * @return bool Whether this leader's record is a running copy its host confirms, with nothing unfinished around it
+     */
+    private function hasConfirmedState(string $agentId): bool
+    {
+        $basis = $this->hostedPlacement;
+        if ($basis === null || !$this->ownsLocalPlacementAuthority()) {
+            return false;
+        }
+        $record = $this->registry->get($agentId);
+
+        return $record?->state === PlacementState::Started && $record->workerStarted
+            && $this->hasLiveHostedPlacement($record, requireFact: true)
+            && $basis->source($record->nodeId, $agentId)?->holdsHostedFact($agentId) !== true
+            && !$this->hasUnfinishedOperation($basis, $agentId);
+    }
+
+    /**
+     * Reads only marks that end with their operation. A rollback memory, a demand kept for a stop
+     * already over, the last received Stop or a replay still held weakly can outlive it and would
+     * keep the address closed for good; while their operation runs, the record itself is not a
+     * confirmed running copy.
+     *
+     * @param HostedPlacementBasis $basis Current term's hosted evidence
+     * @param string $agentId Address being judged
+     * @return bool Whether a move, restart, stop, failover or unapplied evidence still concerns it
+     */
+    private function hasUnfinishedOperation(HostedPlacementBasis $basis, string $agentId): bool
+    {
+        return isset($this->restartsElsewhere[$agentId]) || isset($this->restartsInPlace[$agentId])
+            || isset($this->forwardedRestarts[$agentId]) || isset($this->peerStops[$agentId]) || isset($this->failoverDeadlines[$agentId])
+            || $this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId])
+            || $this->hostedRecoveryHolds($basis, $agentId) || $basis->isWaiting($agentId) || isset($basis->ready[$agentId])
+            || $this->awaitsStrayCopy($basis, $agentId);
+    }
+
+    /**
+     * A cleanup Stop is forgotten only when its address is visited again, and nothing visits it when
+     * the host left with the stray copy and came back without one. So the host's evidence answers here.
+     *
+     * @param HostedPlacementBasis $basis Current term's hosted evidence
+     * @param string $agentId Address with a copy running in its own place
+     * @return bool Whether a host told to stop another copy may still run it
+     */
+    private function awaitsStrayCopy(HostedPlacementBasis $basis, string $agentId): bool
+    {
+        foreach ($this->cleanupStops[$agentId] ?? [] as $nodeId => $stop) {
+            $nodeId = (string)$nodeId;
+            if (isset($this->offlineDepartures[$nodeId])) {
+                // Past the departure grace the isolated host has fenced its placed work.
+                if (isset($this->timers[PlacementDuty::HostedDeparture->value][$nodeId])) {
+                    return true;
+                }
+                continue;
+            }
+            $entry = $basis->entry($agentId, $nodeId);
+            if ($basis->picture($nodeId, $agentId) === null || ($entry !== null && $stop->matches($entry->placementId))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

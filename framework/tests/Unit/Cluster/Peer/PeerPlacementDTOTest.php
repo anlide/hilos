@@ -474,6 +474,19 @@ final class PeerPlacementDTOTest extends TestCase
         self::assertArrayNotHasKey(PeerAgentStatusDTO::FIELD_PLACEMENT_ID, $ordinary->stoppedStatus()->toArray());
     }
 
+    /** Only a planned Stop says so; a host reads the silence as an ordinary one. */
+    public function testOnlyAPlannedStopCarriesItsMark(): void
+    {
+        $planned = new PeerStopAgentDTO('render', '9', 8, 'stop', new PlacementId('leader', 7, 1), planned: true);
+        $ordinary = new PeerStopAgentDTO('render', '9', 8, 'stop', new PlacementId('leader', 7, 1));
+
+        self::assertTrue($planned->toArray()['planned']);
+        self::assertArrayNotHasKey('planned', $ordinary->toArray());
+        self::assertEquals($planned, PeerDTO::fromWire($planned->toJson()));
+        self::assertEquals($ordinary, PeerDTO::fromWire($ordinary->toJson()));
+        self::assertFalse(PeerStopAgentDTO::fromArray(['planned' => false] + $ordinary->toArray())->planned);
+    }
+
     /** @return iterable<string, array{PeerDTO, string, mixed}> Invalid new coordinates and incompatible combinations */
     public static function invalidPlacementCoordinates(): iterable
     {
@@ -485,6 +498,8 @@ final class PeerPlacementDTOTest extends TestCase
         yield 'stop with negative term' => [$stop, PeerStopAgentDTO::FIELD_AUTHORITY_TERM, -1];
         yield 'stop with empty correlation' => [$stop, PeerStopAgentDTO::FIELD_STOP_ID, ''];
         yield 'stop with null order' => [$stop, PeerStopAgentDTO::FIELD_PLACEMENT_ID, null];
+        yield 'stop with null planned mark' => [$stop, PeerStopAgentDTO::FIELD_PLANNED, null];
+        yield 'stop with numeric planned mark' => [$stop, PeerStopAgentDTO::FIELD_PLANNED, 1];
         yield 'receipt with null stop id' => [$stop->stoppedStatus(), PeerAgentStatusDTO::FIELD_STOP_ID, null];
         yield 'receipt with null term' => [$stop->stoppedStatus(), PeerAgentStatusDTO::FIELD_AUTHORITY_TERM, null];
         yield 'receipt with worker proof' => [$stop->stoppedStatus(), PeerAgentStatusDTO::FIELD_WORKER_STARTED, false];

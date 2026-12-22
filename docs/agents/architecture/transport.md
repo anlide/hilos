@@ -525,7 +525,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `57`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `58`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -540,7 +540,8 @@ handshake frame's fields. Version 55 adds group orders addressed to one socket
 master and their exact results to `browser_connections`, including the pending
 browser join id on its order. Version 56 lets that topic revoke an unfinished
 browser join by its attempt id. Version 57 adds `cancelGroupAdmission` from
-the socket master to the original agent master.
+the socket master to the original agent master. Version 58 lets
+`peer_stop_agent` mark a planned stop, which its host may refuse as `busy`.
 
 **The start number.**
 
@@ -1104,9 +1105,13 @@ The recipient sends `peer_request_outcome` with the same `requestId`. The
 numbered requests with a deadline. A `peer_place_agent` `done` carries the
 initial `started` or `failed` status for that exact order. A
 `peer_stop_agent` `done` carries `stopped` after the worker and its RT writes
-have finished. Both statuses use `peer_agent_status` only as the typed
+have finished. A stop marked `planned: true` can instead return `refused` with
+`busy` and `until`, and then the agent keeps running there. Any other stop
+omits the key. Both statuses use `peer_agent_status` only as the typed
 `reply` of `peer_request_outcome`. Later hosting facts travel in
 `hosted_agents`. A restart's `done` means the handler accepted the handoff.
+It leaves after the `hosted_agents` facts the host has published for that agent
+by then, so the facts of an in-place restart are on the wire before it.
 Its command result returns separately in `peer_command_reply`. A
 `peer_placement_request` returns its typed
 `peer_placement_verdict` in `reply`. A protected-mode enable returns
@@ -1288,7 +1293,7 @@ node as a correlated error.
 | `agent_stopped` | the agent has stopped | returned through local and peer delivery |
 | `start_refused` | the agent had to be started for the message, and its start was refused, failed or was lost with its worker | returned through local and peer delivery |
 | `hold_full` | the master already holds `AGENT_SIGNAL_HOLD_MAX_PER_AGENT` (default 1,000) frames for this address before their first worker byte | returned through local and peer delivery |
-| `busy`, with `until` | the addressed worker's current declaration gives an `until` at or after the unwritten signal's deadline | returned through local and peer delivery |
+| `busy`, with `until` | the addressed worker's current declaration gives an `until` at or after the unwritten signal's deadline; or a planned `peer_stop_agent` finds any declaration open on its agent's worker, whatever the `until` | returned through local and peer delivery; the stop's, by its host |
 | `not_leader` | a placement request reaches a node that is not leader for its term or is unavailable; a place/stop host is shutting down, rejects the command's authority/term, or has lost authority for accepted work; an in-place restart sender differs from the host's known leader (restart carries no term) | today |
 | `handler_failed` | the handler threw, or the worker received an agent signal without its required wrapper | returned through local and peer delivery |
 | `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | returned through local and peer delivery |
@@ -1563,6 +1568,11 @@ after an RT wait or a socket write that accepted zero bytes. Loss of the
 worker lets the unwritten signal follow the replacement through the same
 FIFO. If the original deadline passes while the signal is unwritten, it
 ends as `not_delivered`.
+
+A stop of an agent does not wait on the master: the worker reads it after the
+operation. The host checks only a planned one, once, before accepting it. A
+repeat of a stop it has accepted joins that stop even if the worker has
+declared an operation since.
 
 **A dead worker.**
 
@@ -2166,7 +2176,10 @@ and all of the frame's shared keys are ready. `agentIdsOf()` derives the keys
 for ordinary signals, hosted facts, Place, Stop, Restart, placement requests and
 placement replies. It also names each affected agent in an RT claim refusal
 snapshot or change. The refusal follows the preceding RT prefix, and applying
-it still requires fresh membership for its term. The order and original
+it still requires fresh membership for its term. The outcome of a Restart
+carries no key on the wire: only its sender orders it behind the agent's hosted
+facts, and a receiver can handle it while such a fact still waits for its RT
+prefix. The order and original
 reply survive writer replacement. Placement records a rejoin Stop as sent
 when it acquires a session position, leaving an unsent order eligible for
 the existing replay.
@@ -2207,8 +2220,8 @@ The ordinary session ACK covers the numbered position.
 | `peer_topic_resync` | requests the current snapshot for `hosted_agents` or `placement_view` on the exact live session | `reliable` | `control` | no | — | placement topic reader |
 | **Placement** | | | | | | |
 | `peer_place_agent` | a numbered request with a deadline. `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
-| `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A fresh session replays only outstanding exact Stops | `request` | `control` | yes | `agent`, `placement` | today |
-| `peer_agent_restart` | a numbered request with a deadline. `done` means handoff, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
+| `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A `planned` one can be `refused/busy` with `until`. A fresh session replays only outstanding exact Stops | `request` | `control` | yes | `agent`, `placement` | today |
+| `peer_agent_restart` | a numbered request with a deadline. `done` means handoff and leaves after the agent's published hosted facts, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
 | `peer_agent_status` | only the typed reply to Place or Stop inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | yes | `agent` | Place and Stop handlers |
 | `peer_placement_request` | after an outcome without a valid placement reply, the address pauses for 5 s; a placement fact wakes it sooner | `request`, through the peer request mechanism | `control` | no | `agent` | today |
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |

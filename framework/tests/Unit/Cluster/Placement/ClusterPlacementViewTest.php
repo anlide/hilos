@@ -640,6 +640,11 @@ final class PlacementViewTestExecutor implements PlacementExecutor
         return 1;
     }
 
+    public function busyUntilMs(string $agentType, ?string $agentIndex): ?int
+    {
+        return null;
+    }
+
     /**
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index, or null for a singleton agent

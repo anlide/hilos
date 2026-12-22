@@ -51,6 +51,17 @@ final class AgentRegistryKey
     public const string PLACEMENT = 'placement';
 
     /**
+     * When true, a planned move may not take the agent off the node it already runs on; false by
+     * default, so a policy-placed agent is movable until its entry says otherwise.
+     *
+     * The mark forbids and does not choose: the first placement is the policy's as ever, and so is
+     * the recovery after a lost node. Only an entry of {@see AgentScope::CLUSTER} with
+     * {@see AgentPlacement::POLICY} may set it, because a node replica and a leader-hosted agent
+     * have nothing to move; topology validation refuses the others.
+     */
+    public const string PINNED = 'pinned';
+
+    /**
      * How long an instance agent may sit unaddressed before it is stopped, in whole seconds;
      * {@see AgentRegistry::DEFAULT_IDLE_TIMEOUT_SEC} is the framework's own number to point at.
      *

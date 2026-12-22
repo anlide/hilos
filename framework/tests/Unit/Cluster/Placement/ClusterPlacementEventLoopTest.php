@@ -2246,6 +2246,11 @@ final class NativePlacementExecutor implements PlacementExecutor
         return $this->waitsForWorker ? null : 1;
     }
 
+    public function busyUntilMs(string $agentType, ?string $agentIndex): ?int
+    {
+        return null;
+    }
+
     /**
      * @param string $agentType Fixture input
      * @param ?string $agentIndex Fixture input

@@ -66,7 +66,9 @@ use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
+use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Daemon\PageMirrorReader;
+use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -427,12 +429,16 @@ final class PeerPlacementTopicTest extends TestCase
             self::assertArrayNotHasKey(PeerSessionWire::FIELD_AFTER, $outcome);
         }
         self::assertEquals(['independent' => [$empty]], $observed);
+        self::assertTrue($source->holdsHostedFact('render:active'));
+        self::assertTrue($source->holdsHostedFact('render:failed'));
+        self::assertFalse($source->holdsHostedFact('render:independent'));
 
         $settle('first');
         self::assertEquals($first, $this->fresh('b', $source, self::HOSTED));
         self::assertEquals(['independent' => [$empty]], $observed, 'Both removed addresses still wait for the second snapshot');
 
         $settle('second');
+        self::assertFalse($source->holdsHostedFact('render:active'));
         self::assertSame($version, $source->placementTopic(self::HOSTED)->copyVersion());
         self::assertEquals(['independent' => [$empty], 'active' => [$empty], 'failed' => [$empty]], $observed);
 
@@ -480,6 +486,53 @@ final class PeerPlacementTopicTest extends TestCase
         $settle('repair');
         self::assertSame($version, $source->placementTopic(self::HOSTED)->copyVersion());
         self::assertEquals([$empty], $observed);
+    }
+
+    /** The master publishes a hosted fact on a later pass, while a restart is answered at once. */
+    public function testARestartIsAnsweredAfterTheFactItPublished(): void
+    {
+        $this->connect();
+        $id = new PlacementId('b', 1, 1);
+        $running = new PeerPlacedAgentEntry('render', '9', $id, PlacementState::Started, workerStarted: true);
+        $restarting = new PeerPlacedAgentEntry('render', '9', $id, PlacementState::Placing);
+        $publisher = $this->hosted('a', [$running]);
+        $this->hosted('b');
+        $this->start('a', 'b', self::HOSTED);
+        $this->awaitHostedSnapshot('b', 'a');
+        $server = $this->network->server('a');
+        $later = [];
+        $server->setSourceInterestDelivery(static function (Closure $delivery) use (&$later): void {
+            $later[] = $delivery;
+        });
+        $door = $this->createStub(AgentRestartDoor::class);
+        $door->method('requestPeerAgentRestart')->willReturnCallback(static function () use ($publisher, $restarting): void {
+            $publisher->publish(new HostedAgentsChange($restarting), [PeerLink::orderAgentId('render', '9')]);
+        });
+        new ReflectionProperty(PeerServer::class, 'agentRestartDoor')->setValue($server, $door);
+        new ReflectionProperty(PeerServer::class, 'placement')->setValue($server, new ClusterPlacement('a', $server, new FakePlacementExecutor()));
+
+        $seen = [];
+        $source = $this->session('b', 'a');
+        $onOutcome = function (PeerRequestOutcome $outcome) use ($source, &$seen): void {
+            self::assertSame(DeliveryOutcome::Done, $outcome->outcome);
+            $seen[] = $this->fresh('b', $source, self::HOSTED)->agents;
+        };
+        $restart = new PeerAgentRestartDTO('restart', 'b', 'render', '9', null, false);
+        $this->network->within('b', fn () => $this->network->server('b')->request('a', $restart, $onOutcome));
+        $settle = function (): void {
+            for ($round = 0; $round < 4; ++$round) {
+                $this->flushHostedOrderControls();
+            }
+        };
+        $settle();
+        self::assertCount(1, $later);
+        self::assertSame([], $seen);
+
+        $this->deliverPublications($later[0](new SignalDispatch(null, static function (): Generator {
+            yield from [];
+        })));
+        $settle();
+        self::assertEquals([[$restarting]], $seen);
     }
 
     #[TestWith([true], 'an already offered fact orders the commands')]

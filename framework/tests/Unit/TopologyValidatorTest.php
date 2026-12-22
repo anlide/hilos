@@ -1150,6 +1150,46 @@ final class TopologyValidatorTest extends TestCase
         TopologyPerNodePlacedHilos::validateTopology();
     }
 
+    public function testPinnedPolicyPlacedAgentPassesValidation(): void
+    {
+        TopologyPinnedPolicyAgentHilos::validateTopology();
+
+        $this->assertTrue(
+            AgentRegistry::pinned(TopologyPinnedPolicyAgentHilos::AGENTS[TopologyValidAgent::AGENT_TYPE]),
+        );
+    }
+
+    public function testNodeScopeCannotBePinned(): void
+    {
+        // The entry names POLICY too, so the scope alone is what refuses the mark here.
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage(
+            'cannot set ' . AgentRegistryKey::PINNED . ' without ' . AgentRegistryKey::PLACEMENT . ' '
+            . AgentPlacement::POLICY->name . ': only a policy-placed agent can be moved',
+        );
+
+        TopologyPinnedPerNodeHilos::validateTopology();
+    }
+
+    public function testLeaderHostedAgentCannotBePinned(): void
+    {
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage(
+            'cannot set ' . AgentRegistryKey::PINNED . ' without ' . AgentRegistryKey::PLACEMENT . ' '
+            . AgentPlacement::POLICY->name . ': only a policy-placed agent can be moved',
+        );
+
+        TopologyPinnedWithoutPlacementHilos::validateTopology();
+    }
+
+    public function testPinnedMustBeABoolean(): void
+    {
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage(AgentRegistryKey::PINNED . '] must be a boolean');
+
+        TopologyPinnedNotABooleanHilos::validateTopology();
+    }
+
     public function testIdleWindowedInstanceAgentPassesValidation(): void
     {
         TopologyIdleWindowedAgentHilos::validateTopology();
@@ -3947,6 +3987,94 @@ final class TopologyPerNodePlacedHilos extends HilosFacade
             AgentRegistryKey::DAEMON => TopologyValidAgentDaemon::class,
             AgentRegistryKey::SCOPE => AgentScope::NODE,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+    ];
+
+    /**
+     * Creates a no-op DB context for tests.
+     *
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new TopologyTestDbContext();
+    }
+}
+
+final class TopologyPinnedPolicyAgentHilos extends HilosFacade
+{
+    public const array AGENTS = [
+        TopologyValidAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyValidAgent::class,
+            AgentRegistryKey::DAEMON => TopologyValidAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+            AgentRegistryKey::PINNED => true,
+        ],
+    ];
+
+    /**
+     * Creates a no-op DB context for tests.
+     *
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new TopologyTestDbContext();
+    }
+}
+
+final class TopologyPinnedPerNodeHilos extends HilosFacade
+{
+    public const array AGENTS = [
+        TopologyValidAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyValidAgent::class,
+            AgentRegistryKey::DAEMON => TopologyValidAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+            AgentRegistryKey::PINNED => true,
+        ],
+    ];
+
+    /**
+     * Creates a no-op DB context for tests.
+     *
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new TopologyTestDbContext();
+    }
+}
+
+final class TopologyPinnedWithoutPlacementHilos extends HilosFacade
+{
+    public const array AGENTS = [
+        TopologyValidAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyValidAgent::class,
+            AgentRegistryKey::DAEMON => TopologyValidAgentDaemon::class,
+            AgentRegistryKey::PINNED => true,
+        ],
+    ];
+
+    /**
+     * Creates a no-op DB context for tests.
+     *
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new TopologyTestDbContext();
+    }
+}
+
+final class TopologyPinnedNotABooleanHilos extends HilosFacade
+{
+    public const array AGENTS = [
+        TopologyValidAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyValidAgent::class,
+            AgentRegistryKey::DAEMON => TopologyValidAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+            AgentRegistryKey::PINNED => 'true',
         ],
     ];
 

@@ -396,6 +396,9 @@ final class AgentRestarts
     /**
      * Sends one restart request over the existing peer channel.
      *
+     * Until the host answers, only this request knows of an in-place restart, so placement holds
+     * the address meanwhile. A send that raised is refused to the operator and holds nothing.
+     *
      * @param CommandRequestDTO $request Original held command
      * @param string $type Agent type
      * @param ?string $index Agent index
@@ -426,17 +429,26 @@ final class AgentRestarts
             $inPlace ? $target : ($request->payload[CommandConstants::FIELD_NODE_ID] ?? null),
             $inPlace,
         );
-        $onOutcome = fn (PeerRequestOutcome $outcome) => $this->onForwardOutcome($frame, $target, $localNodeId, $toLeader, $outcome);
-        if ($this->sendRestartFrame !== null) {
-            ($this->sendRestartFrame)($target, $frame, $onOutcome);
-            return;
+        $release = $inPlace ? Hilos::$cluster->placement()?->holdForwardedRestart($type, $index) : null;
+        $onOutcome = function (PeerRequestOutcome $outcome) use ($frame, $target, $localNodeId, $toLeader, $release): void {
+            $release?->__invoke();
+            $this->onForwardOutcome($frame, $target, $localNodeId, $toLeader, $outcome);
+        };
+        $handedOff = false;
+        try {
+            if ($this->sendRestartFrame !== null) {
+                ($this->sendRestartFrame)($target, $frame, $onOutcome);
+            } elseif (($peer = $this->peerServer?->__invoke()) !== null) {
+                $peer->request($target, $frame, $onOutcome);
+            } else {
+                $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            }
+            $handedOff = true;
+        } finally {
+            if (!$handedOff) {
+                $release?->__invoke();
+            }
         }
-        $peer = $this->peerServer?->__invoke();
-        if ($peer === null) {
-            $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
-            return;
-        }
-        $peer->request($target, $frame, $onOutcome);
     }
 
     /**
@@ -563,7 +575,7 @@ final class AgentRestarts
             )));
             return;
         }
-        $target = $placement->bestNodeFor($type, $index);
+        $target = AgentRegistry::pinned($registry) ? $record->nodeId : $placement->bestNodeFor($type, $index);
         if ($target === null) {
             $this->reply($request, CommandReplyDTO::error($request->correlationId, sprintf(
                 'No node can take %s now; it was not stopped', $id,

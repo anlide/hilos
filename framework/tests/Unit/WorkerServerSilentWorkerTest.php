@@ -5927,6 +5927,33 @@ final class WorkerServerSilentWorkerTest extends TestCase
         self::assertCount(1, $this->server->children);
     }
 
+    /** The worker reads a stop of either agent only after the operation one of them declared. */
+    public function testEveryAgentOfABusyWorkerIsBusyUntilItsNextFrame(): void
+    {
+        $this->startNoteHost();
+        $this->server->requestStart('other');
+        self::assertNull($this->server->busyUntilMs('hosted', null));
+        $busy = $this->declareNoteWorkerBusy(10, 'other');
+
+        self::assertSame($busy->untilEpochMs, $this->server->busyUntilMs('hosted', null));
+        self::assertSame($busy->untilEpochMs, $this->server->busyUntilMs('other', null));
+
+        $this->arrive(new WorkerPongDTO());
+        self::assertNull($this->server->busyUntilMs('hosted', null));
+    }
+
+    /** The only worker is busy, and an agent still waiting for one has nothing to wait out. */
+    public function testAnAgentWithoutAWorkerIsNotBusy(): void
+    {
+        $this->arrive(new WorkerLongOperationDTO('agent', 'copy', 20));
+        $this->server->requestStart('waiting');
+        $this->pump();
+        self::assertTrue($this->server->isAgentAwaitingWorker('waiting'));
+
+        self::assertNull($this->server->busyUntilMs('waiting', null));
+        self::assertNull($this->server->busyUntilMs('never-started', null));
+    }
+
     #[TestWith(['started'])]
     #[TestWith(['startup hold'])]
     #[TestWith(['direct predecessor'])]

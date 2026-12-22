@@ -21,6 +21,7 @@ final class AgentRegistry
         AgentRegistryKey::INDEXED,
         AgentRegistryKey::SCOPE,
         AgentRegistryKey::PLACEMENT,
+        AgentRegistryKey::PINNED,
         AgentRegistryKey::IDLE_TIMEOUT,
     ];
 
@@ -111,6 +112,24 @@ final class AgentRegistry
         $placement = $registryEntry[AgentRegistryKey::PLACEMENT] ?? null;
 
         return $placement instanceof AgentPlacement ? $placement : AgentPlacement::LEADER;
+    }
+
+    /**
+     * Whether the entry forbids a planned move of the agent off the node it runs on.
+     *
+     * Only a declared true pins. Anything else reads as false, and topology validation is what
+     * reports a malformed declaration, exactly as it does for {@see self::scope()}.
+     *
+     * @param mixed $registryEntry Raw Hilos::AGENTS entry for one agent type
+     * @return bool True when the entry declares the agent pinned
+     */
+    public static function pinned(mixed $registryEntry): bool
+    {
+        if (!is_array($registryEntry)) {
+            return false;
+        }
+
+        return ($registryEntry[AgentRegistryKey::PINNED] ?? false) === true;
     }
 
     /**

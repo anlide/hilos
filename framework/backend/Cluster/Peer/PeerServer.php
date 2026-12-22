@@ -4369,7 +4369,8 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         $this->agentRestartDoor->requestPeerAgentRestart($frame, $route);
-        $reply->done();
+        // The leader reads the answer as "this node's picture already shows the restart".
+        $reply->done(afterAgent: PeerLink::orderAgentId($frame->agentType, $frame->agentIndex));
     }
 
     /**
@@ -5722,7 +5723,9 @@ final class PeerServer extends AbstractTlsServer implements
             if ($held === null || !$this->isCurrentPeerSession($held) || $this->sessionForAdmission($held->nodeId) !== $held) {
                 return PeerSendAdmission::Refused;
             }
-            $frame = new PeerRequestOutcomeDTO($wire->requestId, $outcome->outcome, $outcome->reason, $outcome->reply, $outcome->until);
+            $frame = new PeerRequestOutcomeDTO(
+                $wire->requestId, $outcome->outcome, $outcome->reason, $outcome->reply, $outcome->until, $outcome->afterAgent,
+            );
             if ($acceptedPlacement !== null) {
                 // A declined placement offer leaves its original request open.
                 return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $mayAdmit, positionAssigned: $acceptedPlacement);

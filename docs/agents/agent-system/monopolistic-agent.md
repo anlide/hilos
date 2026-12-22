@@ -57,7 +57,9 @@ runs inside `$this->longOperation($what, $seconds, $work)`. Any agent may use
 it. Name the step in `$what` and give that step a duration in seconds, including
 its margin. The framework applies no multiplier. The declaration marks the
 whole worker busy. In a regular worker every other agent waits for the step to
-return, so give long work to a monopolistic agent.
+return, so give long work to a monopolistic agent. While the declaration is
+open, the host refuses a [planned move](../architecture/daemon-lifecycle.md#what-the-cluster-can-prove-today)
+of any agent on that worker.
 
 The first fresh frame the master receives from the worker clears the
 declaration. It cannot be extended. After 60 seconds of silence without a

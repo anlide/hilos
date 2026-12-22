@@ -145,15 +145,16 @@ final class PeerRequestReply
     /**
      * @param ?PeerDTO $reply Typed answer, if the handler produces one
      * @param ?Closure(): bool $mayAdmit Whether the successful reply is still valid when numbered
+     * @param ?string $afterAgent Agent id whose hosted facts published so far must leave before this answer
      * @throws PeerTransportException When the reply declares the data lane
      */
-    public function done(?PeerDTO $reply = null, ?Closure $mayAdmit = null): void
+    public function done(?PeerDTO $reply = null, ?Closure $mayAdmit = null, ?string $afterAgent = null): void
     {
         $reply?->frameDelivery()->requireControlReply();
         if ($this->send !== null && $this->prepared === null) {
             $this->mayAdmitDone = $mayAdmit;
         }
-        $this->answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $reply));
+        $this->answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $reply, afterAgent: $afterAgent));
     }
 
     /**

@@ -6338,6 +6338,20 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
+     * Reads the declaration off the link of the worker the agent sits on ({@see PlacementExecutor}).
+     *
+     * @param string $agentType Agent type
+     * @param ?string $agentIndex Agent index (optional)
+     * @return ?int Declared end (UTC, epoch ms), or null when nothing is declared or the agent has no worker
+     */
+    public function busyUntilMs(string $agentType, ?string $agentIndex): ?int
+    {
+        $workerId = $this->placedWorkerId($agentType, $agentIndex);
+
+        return $workerId === null ? null : $this->findWorkerClientById($workerId)?->busy()?->untilEpochMs;
+    }
+
+    /**
      * Stops a local agent and asks the ordinary start to bring it back on its former worker.
      *
      * @param string $agentType Agent type to restart
