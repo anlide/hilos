@@ -1,0 +1,455 @@
+# Site MCP
+
+## Which Addresses Belong To This Installation?
+
+Start with the installation's public addresses. Keep the Site address
+separate from the product link a caller wants to look up.
+For the installation-wide origins list and the transition from existing
+per-feature settings, see the
+[installation address guide](../../new-project/installation-addresses.md).
+
+Today the environment has separate entries for [language hosts and their main
+host](../../../framework/backend/Constants/EnvConstants.php#L357) and
+[WebAuthn origins](../../../framework/backend/Constants/EnvConstants.php#L862).
+Neither supplies a general list of origins. The [MCP entries in the page
+catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
+describe admin pages. The daemon mounts the routes declared by registered
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1575).
+The shop has no Site MCP endpoint in its current entry configuration.
+See the [local proxy map](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70)
+and the [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34)
+and [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template#L62)
+HTTPS configurations.
+
+1. Check that the build and all nodes receive the same ordered `HILOS_ORIGINS`
+   list as the installation's sole source of public origins, with its first
+   entry as the primary public origin (not in the code yet — HIL-2811).
+2. Verify at startup that entries use `scheme://host[:port]` without a path,
+   and that production and staging entries use HTTPS
+   (not in the code yet — HIL-2812).
+3. Check default and non-default ports with the installation's shared
+   origin comparison (not in the code yet — HIL-2812).
+4. Compare the client's external `Host` with what the daemon receives through
+   the local, ordinary and cluster proxies, including the port
+   (not in the code yet — HIL-2817).
+
+## Which Requests Reach Site?
+
+Both [2026 Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+and [2025 Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+require HTTP 403 for an invalid `Origin` supplied to the MCP endpoint.
+The earlier check that the request addresses this installation, and its
+421 response, are Hilos policy (not in the code yet — HIL-2832).
+
+Check the shared HTTP policy against that one list using an ordinary
+address configuration mistake, and verify that the MCP exception applies
+only to a registered MCP endpoint, leaving every other route unchanged
+even if its path is `/mcp` (not in the code yet — HIL-2832).
+
+| External `Host` on registered `POST /mcp` | `Origin` | Expected result at the HTTP entry |
+|---|---|---|
+| Outside the installation | Absent | 421 before MCP (not in the code yet — HIL-2832) |
+| Outside the installation | Allowed | 421 before MCP (not in the code yet — HIL-2832) |
+| Outside the installation | Invalid | 421 even when both addresses are wrong (not in the code yet — HIL-2832) |
+| Allowed | Invalid | 403 before processing the RPC (not in the code yet — HIL-2832) |
+| Allowed | Absent | Continue to protocol checks (not in the code yet — HIL-2832) |
+| Allowed | Allowed | Continue to protocol checks (not in the code yet — HIL-2832) |
+
+Once the shared comparison from HIL-2812 is available, check all six
+decisions at the modern Site entry (not in the code yet — HIL-2724).
+For guest rights with a browser cookie in either exchange, see the
+[caller check](#from-a-tool-to-an-operation).
+
+## The Trip
+
+The client chooses and runs the model. Hilos is responsible for serving Site
+requests and executing operations.
+
+Follow one product read from the socket. The [existing HTTP trip](agent-http-routes.md#the-trip)
+reaches the agent that owns the address. Keep all product reads and writes
+[out of the master](../antipatterns/heavy-work-in-master.md).
+
+1. **Receive the bytes.** [`HttpClient::processReadBuffer()`](../../../framework/backend/Socket/Client/HttpClient.php#L234)
+   waits for the declared body before routing. The [split body test](../../../framework/tests/Unit/Socket/HttpClientRequestBodyTest.php#L98)
+   proves this for an ordinary handler. [Agent routes](agent-http-routes.md#declaring-an-address)
+   still [accept only GET](../../../framework/backend/Core/Topology/TopologyValidator.php#L3587).
+   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L177)
+   parks an agent request with just the [six request fields](../../../framework/backend/Socket/Http/DTO/HttpRequestDTO.php#L58)
+   `correlationId`, `method`, `path`, `query`, `sessionToken` and `originNodeId`
+   (null outside a cluster). The body and header map stop here.
+2. **Shared POST delivery.** Check that the agent answering HTTP receives
+   the original POST body byte for byte and only the selected headers
+   (not in the code yet — HIL-2722).
+   Test the size limits, check that logs omit the contents and repeat an existing
+   [GET download](../../../framework/backend/Files/Library/AbstractFilesLibraryAgent.php#L127)
+   unchanged (not in the code yet — HIL-2722).
+3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L407)
+   registers the hold by correlation ID before queuing `http_request`.
+   [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L3852)
+   selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4082)
+   calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L103)
+   and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
+4. **At the Site server agent.** Verify that an admitted `POST /mcp`
+   reaches the server agent for the [modern exchange](#2026-07-28)
+   (not in the code yet — HIL-2724).
+   Check the [legacy exchange](#2025-11-25) on that same address
+   (not in the code yet — HIL-2725).
+   Both checks use the [same operation catalog](#from-a-tool-to-an-operation)
+   for listing and calling tools (not in the code yet — HIL-2731).
+5. **From Site to the owner.** Verify that the Site agent passes the
+   admitted operation and trusted caller context to its declared executor
+   locally, in a different worker and on another node (not in the code yet — HIL-2728).
+6. **Back to the caller.** Complete two parallel calls with different results
+   in reverse order and verify that each reply matches its original JSON-RPC
+   ID, reaches the parked request on its origin node and releases just that
+   wait (not in the code yet — HIL-2728).
+
+### What The HTTP Return Already Proves
+
+[`replyToHttpRequest()`](../../../framework/backend/Core/Agent/AbstractAgent.php#L921)
+queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core/Router/SignalRouter.php#L3861)
+picks the local connection or the origin node. For a remote origin the
+[dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
+sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L8968)
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13258).
+[`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
+releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L434).
+The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L938)
+and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L129).
+
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14292)
+  with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L363).
+  When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13593)
+  if no link writer ever took the request.
+- **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
+  can wait across a cut within the same session. If the session ends after
+  handoff, the outcome can be `unknown` and the caller can time out even
+  though the work ran.
+- **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L645)
+  abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L338)
+  finds nobody to answer.
+
+For the separate call from Site to the operation owner, verify that the
+caller gets a definite non-delivery outcome when Site can establish that
+the call never reached the owner (not in the code yet — HIL-2728).
+If a link ends after possible handoff and execution cannot be established,
+verify that the caller observes an unknown outcome, which may be a timeout.
+For a write in this case, check for no automatic repeat
+(not in the code yet — HIL-2728).
+Check separately that the wait is released when the caller leaves
+(not in the code yet — HIL-2728).
+
+## Two POST Exchanges
+
+For both revisions the client sends each JSON-RPC message in its own POST
+and lists `application/json` and `text/event-stream` in `Accept`. For an RPC
+request the server can answer with one JSON object or a stream of server-sent
+events (SSE). See the [versioning guide](https://modelcontextprotocol.io/docs/2026-07-28/learn/versioning)
+and the two transport specifications above.
+
+### 2026-07-28
+
+The [version rules](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+apply independently to each request. Servers must implement
+[`server/discover`](https://modelcontextprotocol.io/specification/2026-07-28/server/discover).
+Clients may skip it. The [tools specification](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+requires a server offering tools to advertise `tools`. This revision has no
+standalone GET stream or protocol session.
+
+At `POST /mcp`, check discovery for the supported versions, server information
+and only implemented capabilities, then separately start with `tools/list`
+or `tools/call` without initializing or discovering first (not in the code yet — HIL-2724).
+
+The protocol requires the version and client capabilities in
+[`params._meta`](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#_meta).
+It recommends including `clientInfo` but permits its omission. Both client
+fields are self-reported and stay in the body.
+
+```json
+{
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": { "name": "Example", "version": "1.0" },
+  "io.modelcontextprotocol/clientCapabilities": {}
+}
+```
+
+Check the example above as the `params._meta` of a `tools/list` request
+with `MCP-Protocol-Version: 2026-07-28` and `Mcp-Method: tools/list`
+(not in the code yet — HIL-2724).
+
+| Check on each modern RPC at Site | Expected comparison or response |
+|---|---|
+| `MCP-Protocol-Version` | Match `params._meta["io.modelcontextprotocol/protocolVersion"]` (not in the code yet — HIL-2724) |
+| `Mcp-Method` | Match the JSON-RPC `method`, here `tools/list` (not in the code yet — HIL-2724) |
+| `Mcp-Name` for `tools/call` | Require an exact match to `params.name`, decoding the protocol's Base64 form first if present (not in the code yet — HIL-2724) |
+| Same valid request without `clientInfo` | Continue with the declared capabilities (not in the code yet — HIL-2724) |
+| Required body metadata omitted during serialization, such as `clientCapabilities` with valid headers and a matching version in the body | HTTP 400 with JSON-RPC Invalid params (`-32602`) (not in the code yet — HIL-2724) |
+| Required standard header missing, malformed or inconsistent with the body | HTTP 400 with JSON-RPC `HeaderMismatch` (`-32020`) (not in the code yet — HIL-2724) |
+| Header and body specify the same unsupported version | HTTP 400 with `UnsupportedProtocolVersionError` (`-32022`), `error.data.requested` and the list `error.data.supported` (not in the code yet — HIL-2724) |
+
+Under [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http),
+header names are case-insensitive and these values are case-sensitive.
+Neither `server/discover` nor `tools/list` requires `Mcp-Name`.
+Check the JSON-RPC error in each HTTP 400 response. For the unsupported
+version response, also check the
+[version error schema](https://modelcontextprotocol.io/specification/2026-07-28/schema#unsupportedprotocolversionerror)
+(not in the code yet — HIL-2724).
+
+### 2025-11-25
+
+The [lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+starts with initialization. The [transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+requires the version header on subsequent requests. The modern metadata
+and method and name headers are not prerequisites for this exchange.
+See [version negotiation](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#version-negotiation)
+and [compatibility with initialization-based versions](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#backward-compatibility-with-initialization-based-versions).
+
+1. On the same `POST /mcp`, start with `initialize` carrying the client's
+   version, capabilities and implementation information (not in the code yet — HIL-2725).
+2. Verify the server's information and actual capabilities in the reply.
+   The reply selects the requested revision if it is supported and uses
+   initialization, or another supported initialization-based revision.
+   Of the two revisions covered here, that is `2025-11-25`
+   (not in the code yet — HIL-2725).
+3. A client unable to use the selected version should disconnect. After a
+   successful negotiation, check the client's `notifications/initialized`
+   POST with the selected `MCP-Protocol-Version` and an empty HTTP 202
+   response on acceptance (not in the code yet — HIL-2725).
+4. Continue under the selected initialization-based revision with that
+   header on subsequent requests. Use only negotiated capabilities and
+   compare the guest tools listed and called with those in the modern
+   exchange (not in the code yet — HIL-2725).
+
+Check a separate ordinary GET asking for `text/event-stream` at this legacy
+endpoint for SSE or HTTP 405, as the transport requires (not in the code yet — HIL-2725).
+The choice of streaming, optional `MCP-Session-Id` and route registration
+remains with HIL-2725. The existing Hilos agent GET proves none of these.
+
+## From A Tool To An Operation
+
+1. **One catalog.** For each framework or project operation, declare the
+   name, description, source, address, access rule, level (read, change
+   or delete), parameter schema, whether it can be called directly,
+   its executor and optional widget information (not in the code yet — HIL-2723).
+   Verify that both sources load into one catalog and that startup refuses
+   a duplicate, a contradiction or an invalid schema, naming the offending
+   source (not in the code yet — HIL-2723).
+2. **Tools.** Check `tools/list` for the frequent operations plus four
+   service tools — `find_operation`, `run_read`, `run_change` and `run_delete`
+   (not in the code yet — HIL-2731).
+3. **Target.** Compare a direct `tools/call`, where the named tool is the
+   operation, with a call where `params.name` is `run_read` and the target
+   is the read operation found through `find_operation` (not in the code yet — HIL-2731).
+   Check that the search returns operation descriptions and that each
+   runner invokes the selected operation at its own level (not in the code yet — HIL-2731).
+4. **Caller.** Compare guest, signed-in and administrator permissions in
+   internal checks using a trusted context independent of client metadata
+   and tool arguments (not in the code yet — HIL-2727).
+   In both exchanges, verify that the public endpoint grants only guest
+   rights with or without a browser cookie (not in the code yet — HIL-2727).
+5. **Visibility.** Check that both the list and the search results reflect
+   current rights at the address (not in the code yet — HIL-2727).
+6. **Admission.** Even after a successful search, every direct call and
+   each of `run_read`, `run_change` and `run_delete` must recheck current
+   access at the target address, match the operation level and validate
+   arguments against the target schema before invoking the handler
+   (not in the code yet — HIL-2727).
+
+The MCP tools specification distinguishes JSON-RPC protocol errors from
+execution errors in a tool result (`isError`). The cases below give the
+application outcomes without fixing shop operation names, argument layouts
+or additional error codes.
+
+## The Change Receipt
+
+The [feed filter](../../../framework/backend/Database/ChangeLog/Section/ChangeLogFeedFilter.php#L13)
+recognizes `mcp`. [`JournalReceiptData`](../../../framework/backend/Database/ChangeLog/JournalReceiptData.php#L34)
+has no factory for it. With the journal configured,
+[`JournalReceiptScope::run()`](../../../framework/backend/Database/ChangeLog/JournalReceiptScope.php#L134)
+opens a receipt and [`join()`](../../../framework/backend/Database/ChangeLog/JournalReceiptScope.php#L307)
+continues an existing one on handover. The [change log](change-log.md#the-receipt)
+attributes a write to the agent active at the write.
+
+For each successful test change or deletion, find the resulting journal
+rows and verify that the operation has exactly one `mcp` receipt.
+Check that every journal row carries that receipt number and that the
+receipt identifies the person, actual operation, source and agent that
+performed the write. Repeat these checks when another agent writes after handover
+(not in the code yet — HIL-2729).
+Check for no change receipt on reads or refusals (not in the code yet — HIL-2729).
+
+## What Analytics Counts
+
+The [router](../../../framework/backend/API/Router/HttpRouter.php#L157) starts
+ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L585)
+ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L605)
+an [`api_request`](analytics.md#the-records) with status and duration. For a
+parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L443)
+or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L658).
+For an early HTTP refusal before any tool call is recognized, trace only the
+HTTP accounting reached. A parser refusal can precede the router altogether.
+
+- Count one fact sent to analytics per recognized tool call, including
+  each search and refusal, separately from HTTP accounting (not in the code yet — HIL-2730).
+- Compare direct calls with calls through a runner and across agents,
+  counting the target once with no extra fact for the runner or handover
+  (not in the code yet — HIL-2730).
+- Inspect the operation, level, outcome, duration, reported client and Site
+  address, plus visit and person when available (not in the code yet — HIL-2730).
+- Check that unknown details stay absent and that the fact contains no
+  product URL, arguments, reply, changes or secrets (not in the code yet — HIL-2730).
+
+A handoff alone cannot prove storage. The [analytics journal accounts for
+losses](analytics.md#the-ceiling-and-the-account-of-losses). Storage and
+reporting are outside this contract (HIL-2346).
+
+## Five Checks From Question To Evidence
+
+Use the storefront as the reference for product answers. Its tests exercise
+the shop, independently of MCP. For the public cases start with an admitted
+address and either [POST exchange](#two-post-exchanges). The last case has
+its own test identity.
+
+### 1. What Is At This Product Link?
+
+The [seeded clay pot](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L185)
+costs 9500 kopecks, or 95 ₴ ([100 kopecks per hryvnia](../../../demo/ecommerce-shop/frontend/src/money/money.ts#L20),
+[displayed as ₴95](../../../demo/ecommerce-shop/frontend/src/money/money.ts#L47)).
+[`ProductReading::atAddress()`](../../../demo/ecommerce-shop/backend/ShopFront/ProductReading.php#L53)
+looks up the exact current slug before consulting history. See the [page's
+move and card test](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1589)
+and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L293).
+
+1. Check that the shop connects `POST /mcp` and offers the guest a frequent
+   operation to open `/product/clay-pot-12-cm` directly by URL at each
+   entry point — [local](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70),
+   [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34) and
+   [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template#L62) (not in the code yet — HIL-2732).
+2. Check guest read access and validate the link against the target schema (not in the code yet — HIL-2727).
+3. Compare the executor's reply with the storefront for “Clay pot 12 cm”,
+   kind `stock`, price 95 ₴, description and current link (not in the code yet — HIL-2732).
+   Verify that a former link returns the current address and that an exact
+   current match takes precedence over history (not in the code yet — HIL-2732).
+   Check that the call creates no page subscription and adds no
+   [viewer](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L204)
+   (not in the code yet — HIL-2732).
+4. Expect unchanged product data and no change receipt (not in the code yet — HIL-2729).
+5. Count one successful read fact per direct call (not in the code yet — HIL-2730).
+
+### 2. How Many Are Left?
+
+[`storedUnitsOfProducts()`](../../../demo/ecommerce-shop/backend/Database/Object/Collection/ProductWarehouseStocks.php#L53)
+starts each sum at zero. The [warehouse rows](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L310)
+give the clay pot 3 units and the [sand ceramic pot](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L181)
+30 + 12 = 42. The [next reading](../../../demo/ecommerce-shop/tests/Integration/ProductAgentReadingTest.php#L166)
+picks up edits. On its [own product](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L69),
+the browser test [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L244)
+and [checks the return to zero without reloading](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L261).
+
+1. As a guest, search with `find_operation` for `остаток` (“stock”) and
+   expect a description of the stock operation, absent from the frequent
+   set (not in the code yet — HIL-2733).
+2. Expect a successful empty result when the search matches no operation
+   (not in the code yet — HIL-2731).
+3. Check current access, read level and parameters every time `run_read`
+   selects the stock operation (not in the code yet — HIL-2727).
+4. Ask the owner for the clay pot's stock through `run_read` with that
+   same URL and verify 3 → 0 on a fresh call without reconnecting after
+   another interface changes the test stock (not in the code yet — HIL-2733).
+   Restore the fixture and check `/product/ceramic-pot-18-cm-sand` for
+   42 units across two warehouses (not in the code yet — HIL-2733).
+5. Verify that search and reading leave the database and receipts unchanged
+   (not in the code yet — HIL-2729).
+6. Count two facts for a search followed by one read — one for the search
+   and one for the target — then one per further call (not in the code yet — HIL-2730).
+
+### 3. Is The Product Missing Or Out Of Stock?
+
+[`ProductAvailability::of()`](../../../demo/ecommerce-shop/backend/Constants/ProductAvailability.php#L41)
+distinguishes stock at zero from a unique piece without a warehouse.
+[`ProductPage::requireReading()`](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L326)
+rejects a missing or unplaced product before considering a move. Compare
+the [same page refusal](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1617)
+with [first placement](../../../demo/ecommerce-shop/tests/Integration/ProductAgentReadingTest.php#L248).
+The page subscription's 404 defines no MCP error code.
+
+1. Admit the guest to the read operation with a well-formed link in each
+   case (not in the code yet — HIL-2727).
+2. Expect the executor to return the same “product not found” for an
+   unknown link and an unplaced unique piece, while the zero-stock clay
+   pot still has a visible card (not in the code yet — HIL-2732).
+3. Check the same two missing results through the stock operation, a
+   successful 0 for the visible pot and availability for the
+   [unique orchid](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L165)
+   [placed in a warehouse](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L305)
+   (not in the code yet — HIL-2733).
+4. Check for no write and no change receipt in all four cases (not in the code yet — HIL-2729).
+5. Expect one read fact per call with the actual outcome, including a
+   missing product (not in the code yet — HIL-2730).
+
+### 4. Can A Caller Still Write After Finding A Tool?
+
+1. Exercise direct calls where offered and both `run_change` and
+   `run_delete` against isolated test operations (not in the code yet — HIL-2731).
+2. Refuse guest writes, returning “sign-in required” for a target requiring
+   a person and “forbidden” when the current rights deny the operation
+   (not in the code yet — HIL-2727).
+   Verify that an internal test user whose right was withdrawn after
+   search receives “forbidden” on the next call (not in the code yet — HIL-2727).
+   With access granted, distinguish a wrong operation level from invalid
+   parameters (not in the code yet — HIL-2727).
+   Verify zero calls to the target handler for each refusal (not in the code yet — HIL-2727).
+3. Compare the row before and after each refusal and verify no change
+   receipt (not in the code yet — HIL-2729).
+4. Count one refusal fact per recognized call, without inventing a target
+   or a person (not in the code yet — HIL-2730).
+
+### 5. Who Changed And Then Deleted The Test Row?
+
+1. Outside the public shop, configure the journal and prepare one isolated
+   journaled test record. Record its identifier and supply a trusted test
+   person and role independently of tool arguments
+   (not in the code yet — HIL-2726).
+2. Check permission, level and parameters separately for change and delete
+   (not in the code yet — HIL-2727).
+3. Have the declared executor perform each operation and match its reply
+   to its own call, including a handover to another agent (not in the code yet — HIL-2728).
+
+| Check | Evidence before proceeding |
+|---|---|
+| `run_change` | Expect success and read back the changed value from the database before deletion (not in the code yet — HIL-2726) |
+| Change receipt | Every journal row for the change references the single `mcp` receipt for that operation. Verify person, actual operation, source and actual writer as in [The Change Receipt](#the-change-receipt) (not in the code yet — HIL-2729) |
+| Change fact | One successful change fact for the target, including after handover (not in the code yet — HIL-2730) |
+| `run_delete` | Expect a separate successful reply and verify the row is absent from the database (not in the code yet — HIL-2726) |
+| Deletion receipt | Every journal row for the deletion references its own single new `mcp` receipt. Verify person, actual operation, source and actual writer as in [The Change Receipt](#the-change-receipt) (not in the code yet — HIL-2729) |
+| Deletion fact | One successful delete fact for the target (not in the code yet — HIL-2730) |
+
+Check cleanup after a normal run and after a run that fails after creating
+the test record. After each run, query the database by that run's original
+record identifier and verify absence before preparing the next test record
+(not in the code yet — HIL-2726).
+
+## Scope And Verification
+
+This chapter covers HIL-2681 requirements 1–8, 15 and 16. The following
+claims need separate evidence.
+
+- Client compatibility requires a live exchange recording the client,
+  its version, the protocol revision and the result (not in the code yet — HIL-2734).
+- Verify the shop reads and correlated replies across nodes on the shop
+  cluster (not in the code yet — HIL-2735).
+- Check endpoint availability and a guest read after updating an existing
+  shop installation (not in the code yet — HIL-2739).
+
+Personal keys (HIL-2682), visits, subscriptions and `wait_for_change`
+(HIL-2683), product search (HIL-246) and general roles (HIL-306) are outside
+this phase. So are administration, browser sign-in, widgets, the cart,
+Tasks, CLI, sampling and product Skills.
+
+Before changing routes, signals, DTOs or persisted or runtime data shapes,
+follow the [contract approval gate](../../../agents.md#contract-approval-gate-hard-stop).
+In the commit that implements a marked behavior, [search all of `docs/` by
+ticket key](../rule-authoring.md#a-rule-written-ahead-of-its-code), check
+each claim against the implementation, link its tests, clear only the
+fulfilled markers and assign each remainder to its implementing ticket.

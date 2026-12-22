@@ -119,6 +119,7 @@ browser's — whose close is the event above.
   The files library and the data export never send their own body to a browser on another node:
   without X-Accel such a request is a 500 whose line names the node and the env
   ([files-registry.md](files-registry.md), "Serving A File").
-- Request bodies and headers other than the session token — a webhook's POST
-  body among them: no address that needs them is built yet. Until then an agent
-  declares only `GET` (HIL-204).
+- An agent can declare only `GET` and receives neither the request body nor
+  the header map. See [Site MCP](site-mcp.md#the-trip) for the shared delivery
+  of a `POST` body and selected headers (not in the code yet — HIL-2722).
+  Incoming webhook notifications are a separate consumer (not in the code yet — HIL-204).

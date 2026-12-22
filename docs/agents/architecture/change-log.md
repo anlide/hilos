@@ -171,7 +171,7 @@ answer: `Session::userAtKeyboard()` in
 | `agent` | Empty, shown as “System” | The initiating agent; the actual writer after handover | The initiating agent's id | Explicit `JournalReceiptScope::run()` around one autonomous operation |
 | `cli` | Empty | The executing agent | The command's name and its declared address fields; never a value it was given | `WorkerManager` around the agent's `onSignalCommand()` |
 | `cron` | Empty | The initiating agent; the actual writer after handover | The rule name and its schedule expression | Worker CRON dispatch and explicit scopes around local scheduled work |
-| `mcp` | The person | — | The tool | Outside phase 1; when the MCP server arrives, HIL-356 |
+| `mcp` | The person | The writing agent | The tool | Outside phase 1 of the journal. See [Site MCP](site-mcp.md#the-change-receipt) (not in the code yet — HIL-2729) |
 
 The CLI command channel has no person by design; see
 [Who may call a command — nobody is asked](command-server.md#who-may-call-a-command--nobody-is-asked).
@@ -2258,7 +2258,7 @@ the live cross-node observation is in [The Demo Triggers](#the-demo-triggers).
 - Archive, retention, and the Archive screen — phase 2, [The Archive](#the-archive).
 - Custom project triggers, their column mode and the demo triggers — phase 2,
   [Custom Project Triggers](#custom-project-triggers).
-- The MCP channel — HIL-356, when the MCP server exists.
+- The [Site MCP change receipt](site-mcp.md#the-change-receipt) (not in the code yet — HIL-2729).
 - A field's history in the edit modal and “what this person changed” on the
   account card — later, separate work.
 - The account access log — [access-log.md](access-log.md).
