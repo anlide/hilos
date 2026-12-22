@@ -37,6 +37,7 @@ final class HilosWebsiteSignalRouter extends SignalRouter
         return [
             AgentType::WEBSITE,
             AgentType::HILOS_INDEX,
+            AgentType::HILOS_LOGS,
         ];
     }
 

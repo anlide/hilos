@@ -14,8 +14,10 @@ use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Feature\Definition\AnalyticsFeature;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
 use Hilos\Core\Feature\Definition\ContactsFeature;
+use Hilos\Core\Feature\Definition\LogsFeature;
 use Hilos\Core\Feature\Definition\NotificationDeliveryFeature;
 use Hilos\Database\Settings\SettingsCatalogConstants;
+use Hilos\Log\LogSettingsCatalog;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\ChannelSettingsCatalog;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
@@ -29,10 +31,11 @@ use Hilos\Notification\Delivery\NotificationDispatcher;
  * through Hilos::$setting->catalog(). Keys present in the DB but absent here are treated as
  * orphans.
  *
- * The catalog carries what an activated feature requires and nothing more: Analytics, the auth
- * throttle and notification delivery refuse to start without their fragments. The site has no spec
- * that writes a setting, so the framework example keys are left out, and so are the theme keys -
- * the site has no Appearance section, and the theme falls back to its declared defaults.
+ * The catalog carries what an activated feature requires and nothing more: Analytics, Logs,
+ * the auth throttle, notification delivery and Contacts refuse to start without their fragments.
+ * The site has no spec that writes a setting, so the framework example keys are left out, and so
+ * are the theme keys - the site has no Appearance section, and the theme falls back to its
+ * declared defaults.
  *
  * The email channel is switched on by default, as in every demo. The switch gates only the
  * notifications {@see NotificationDispatcher} sends - the site sends none, and its codes leave past
@@ -44,6 +47,7 @@ use Hilos\Notification\Delivery\NotificationDispatcher;
  * @see SettingsCatalogConstants
  * @see AnalyticsFeature The feature whose required fragment the Analytics keys are
  * @see AuthThrottleFeature The feature whose required fragment the throttle grace key is
+ * @see LogsFeature The feature whose required fragment the Logs keys are
  * @see NotificationDeliveryFeature The feature whose required fragments the channel and journal keys are
  * @see ContactsFeature The feature whose required fragment the intro-line key is
  */
@@ -66,6 +70,7 @@ final class HilosWebsiteSettingsCatalog implements CatalogProviderInterface
                 ],
             ],
             DeliveryLogSettingsCatalog::getCatalog(),
+            LogSettingsCatalog::getCatalog(),
             AnalyticsSettingsCatalog::getCatalog(),
             AuthThrottleSettingsCatalog::getCatalog(),
             ContactsSettingsCatalog::getCatalog(),

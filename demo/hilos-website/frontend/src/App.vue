@@ -68,7 +68,7 @@ const props = defineProps<{ authGate: AuthGate }>()
 // history page, the demo catalog, the video and the four pages of its factory
 // section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
-// backend serves (Hilos.php PAGES): the Analytics, Settings and Contacts
+// backend serves (Hilos.php PAGES): the Analytics, Settings, Logs and Contacts
 // sections and the delivery journal — mapped by the site itself, because those
 // pages need the project's context and hilosAdminViews leaves them out — the
 // profile pages, the public Contacts page the header links to, and the footer
@@ -87,6 +87,24 @@ const pages: Record<string, PageView<Component>> = {
   ...hilosAdminViews(),
   [HilosPages.SETTINGS]: lazyPage(() =>
     import('./views/Hilos/Settings/Settings.vue').then((m) => m.default),
+  ),
+  [HilosPages.LOGS]: lazyPage(() =>
+    import('./views/Hilos/Logs/Overview.vue').then((m) => m.default),
+  ),
+  [HilosPages.LOGS_KEYS]: lazyPage(() =>
+    import('./views/Hilos/Logs/Keys.vue').then((m) => m.default),
+  ),
+  [HilosPages.LOGS_WORKERS]: lazyPage(() =>
+    import('./views/Hilos/Logs/Workers.vue').then((m) => m.default),
+  ),
+  [HilosPages.LOGS_ROTATIONS]: lazyPage(() =>
+    import('./views/Hilos/Logs/Rotations.vue').then((m) => m.default),
+  ),
+  [HilosPages.LOGS_SETTINGS]: lazyPage(() =>
+    import('./views/Hilos/Logs/Settings.vue').then((m) => m.default),
+  ),
+  [HilosPages.LOGS_VIEW]: lazyPage(() =>
+    import('./views/Hilos/Logs/View.vue').then((m) => m.default),
   ),
   [HilosPages.CONTACTS]: lazyPage(() =>
     import('./views/Hilos/Contacts/Contacts.vue').then((m) => m.default),

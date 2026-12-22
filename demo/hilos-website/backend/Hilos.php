@@ -8,6 +8,7 @@ use Demo\HilosWebsite\Agents\HilosWebsiteAgent;
 use Demo\HilosWebsite\Agents\Hilos\DataExportAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAnalyticsAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\HilosWebsite\Agents\Hilos\NotificationsLibraryAgent;
 use Demo\HilosWebsite\Agents\Hilos\SessionsLibraryAgent;
 use Demo\HilosWebsite\Agents\Hilos\UserAgent;
@@ -17,6 +18,7 @@ use Demo\HilosWebsite\Browser\HilosWebsiteBrowserContext;
 use Demo\HilosWebsite\Core\Agent\Daemon\HilosWebsiteAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\NotificationsLibraryAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\SessionsLibraryAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\UserAgentDaemon;
@@ -45,6 +47,12 @@ use Demo\HilosWebsite\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\HilosWebsite\Pages\Hilos\Contacts\ContactsPage;
 use Demo\HilosWebsite\Pages\Hilos\LicensePage;
 use Demo\HilosWebsite\Pages\Hilos\LicenseDependenciesPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsKeysPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsOverviewPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsRotationsPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsSettingsPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsViewPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsWorkersPage;
 use Demo\HilosWebsite\Pages\Hilos\PrivacyPage;
 use Demo\HilosWebsite\Pages\Hilos\PrivacyHistoryPage;
 use Demo\HilosWebsite\Pages\Hilos\ProfileDataPage;
@@ -83,6 +91,12 @@ use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Hilos as HilosFacade;
+use Hilos\Log\LogAggregatorAgent;
+use Hilos\Log\LogAggregatorAgentDaemon;
+use Hilos\Log\LogCarrierAgent;
+use Hilos\Log\LogCarrierAgentDaemon;
+use Hilos\Log\LogStoreAgent;
+use Hilos\Log\LogStoreAgentDaemon;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgent;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgentDaemon;
 use Hilos\Runtime\View\Context\RtContext;
@@ -93,6 +107,10 @@ use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
+use Hilos\Tables\Logs\HilosLogKeysTable;
+use Hilos\Tables\Logs\HilosLogNodesTable;
+use Hilos\Tables\Logs\HilosLogRotationsTable;
+use Hilos\Tables\Logs\HilosLogWorkersTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Pages\Contacts\HilosAdminContactsBrowserList;
 use Hilos\Pages\Contacts\HilosContactBlocksBrowserList;
@@ -103,7 +121,7 @@ use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
  * Hilos - Main app facade for data access.
  *
  * The official Hilos site: a public home page and the author's contacts, and behind /hilos
- * the owner's account with the profile, settings, Contacts, Analytics and the delivery
+ * the owner's account with the profile, settings, Contacts, Analytics, Logs and the delivery
  * journal of its email channel.
  * Registration is closed - the one account is handed out by admin:create.
  *
@@ -136,6 +154,12 @@ final class Hilos extends HilosFacade
         BrowserSessionPage::PAGE => BrowserSessionPage::class,
         PeoplePage::PAGE => PeoplePage::class,
         PersonPage::PAGE => PersonPage::class,
+        LogsOverviewPage::PAGE => LogsOverviewPage::class,
+        LogsKeysPage::PAGE => LogsKeysPage::class,
+        LogsWorkersPage::PAGE => LogsWorkersPage::class,
+        LogsRotationsPage::PAGE => LogsRotationsPage::class,
+        LogsSettingsPage::PAGE => LogsSettingsPage::class,
+        LogsViewPage::PAGE => LogsViewPage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         SettingsPage::PAGE => SettingsPage::class,
         ContactsPage::PAGE => ContactsPage::class,
@@ -168,6 +192,25 @@ final class Hilos extends HilosFacade
         DemoHilosAnalyticsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosAnalyticsAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosAnalyticsAgentDaemon::class,
+        ],
+        DemoHilosLogsAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosLogsAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosLogsAgentDaemon::class,
+        ],
+        LogStoreAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => LogStoreAgent::class,
+            AgentRegistryKey::DAEMON => LogStoreAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
+        LogCarrierAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => LogCarrierAgent::class,
+            AgentRegistryKey::DAEMON => LogCarrierAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
+        LogAggregatorAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => LogAggregatorAgent::class,
+            AgentRegistryKey::DAEMON => LogAggregatorAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         AnalyticsJournalAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => AnalyticsJournalAgent::class,
@@ -238,6 +281,10 @@ final class Hilos extends HilosFacade
         HilosWebsiteTableContext::hilosAnalyticsBrowserSessions => HilosAnalyticsBrowserSessionsTable::class,
         HilosWebsiteTableContext::hilosAnalyticsPeople => HilosAnalyticsPeopleTable::class,
         HilosWebsiteTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        HilosWebsiteTableContext::hilosLogNodes => HilosLogNodesTable::class,
+        HilosWebsiteTableContext::hilosLogKeys => HilosLogKeysTable::class,
+        HilosWebsiteTableContext::hilosLogWorkers => HilosLogWorkersTable::class,
+        HilosWebsiteTableContext::hilosLogRotations => HilosLogRotationsTable::class,
     ];
 
     public const array BROWSER_LISTS = [
@@ -279,6 +326,18 @@ final class Hilos extends HilosFacade
         PersonPage::PAGE => [
             HilosWebsiteTableContext::hilosAnalyticsBrowserSessions => [],
         ],
+        LogsOverviewPage::PAGE => [
+            HilosWebsiteTableContext::hilosLogNodes => [],
+        ],
+        LogsKeysPage::PAGE => [
+            HilosWebsiteTableContext::hilosLogKeys => [],
+        ],
+        LogsWorkersPage::PAGE => [
+            HilosWebsiteTableContext::hilosLogWorkers => [],
+        ],
+        LogsRotationsPage::PAGE => [
+            HilosWebsiteTableContext::hilosLogRotations => [],
+        ],
         CommunicationsDeliveriesPage::PAGE => [
             HilosWebsiteTableContext::hilosNotificationDeliveries => [],
         ],
@@ -310,6 +369,7 @@ final class Hilos extends HilosFacade
         HilosFeature::AUTH,
         HilosFeature::AUTH_THROTTLE,
         HilosFeature::ANALYTICS,
+        HilosFeature::LOGS,
         HilosFeature::NOTIFICATIONS,
         HilosFeature::NOTIFICATION_DELIVERY,
         HilosFeature::CONTACTS,

@@ -26,12 +26,20 @@ use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Runtime\State\Item\HilosProfileNameChange;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAnalyticsAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\HilosWebsite\Pages\Hilos\AnalyticsPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PeoplePage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PersonPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsKeysPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsOverviewPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsRotationsPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsSettingsPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsViewPage;
+use Demo\HilosWebsite\Pages\Hilos\Logs\LogsWorkersPage;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
@@ -116,6 +124,13 @@ use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Contacts\Validation\ContactsIntroLineRule;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Copyright\CopyrightSettingsCatalog;
+use Hilos\Log\LogAggregatorAgent;
+use Hilos\Log\LogAggregatorAgentDaemon;
+use Hilos\Log\LogCarrierAgent;
+use Hilos\Log\LogCarrierAgentDaemon;
+use Hilos\Log\LogSettingsCatalog;
+use Hilos\Log\LogStoreAgent;
+use Hilos\Log\LogStoreAgentDaemon;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgent;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgentDaemon;
@@ -153,8 +168,18 @@ use Hilos\Notification\NotificationPreferenceAction;
 use Hilos\Push\PushSubscriptionAction;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
+use Hilos\Tables\Logs\HilosLogKeysTable;
+use Hilos\Tables\Logs\HilosLogNodesTable;
+use Hilos\Tables\Logs\HilosLogRotationsTable;
+use Hilos\Tables\Logs\HilosLogWorkersTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Core\Page\PageAccessLevel;
+use Hilos\Pages\DTO\SettingPresetApplyActionDTO;
+use Hilos\Pages\Logs\DTO\LogsFollowStartActionDTO;
+use Hilos\Pages\Logs\DTO\LogsFollowStopActionDTO;
+use Hilos\Pages\Logs\DTO\LogsReadLinesActionDTO;
+use Hilos\Pages\Logs\DTO\LogsTakeoutConfirmActionDTO;
+use Hilos\Pages\Logs\DTO\LogsTakeoutUndoActionDTO;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
 use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
@@ -180,9 +205,9 @@ use ReflectionProperty;
 /**
  * Guards the project-level hilos-website topology registry.
  *
- * Guards the home, the admin sections and the sign-in registry of the site: Settings, Contacts
- * and Analytics, password sign-in with registration closed, and the mail that carries the codes
- * with the notifications and the delivery journal it stands on.
+ * Guards the home, the admin sections and the sign-in registry of the site: Settings, Contacts,
+ * Analytics and Logs, password sign-in with registration closed, and the mail that carries the
+ * codes with the notifications and the delivery journal it stands on.
  * Snapshots intentionally name every page and agent; a later activation must update them.
  */
 final class HilosWebsiteTopologyRegistryTest extends TestCase
@@ -514,6 +539,12 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             BrowserSessionPage::PAGE => BrowserSessionPage::class,
             PeoplePage::PAGE => PeoplePage::class,
             PersonPage::PAGE => PersonPage::class,
+            LogsOverviewPage::PAGE => LogsOverviewPage::class,
+            LogsKeysPage::PAGE => LogsKeysPage::class,
+            LogsWorkersPage::PAGE => LogsWorkersPage::class,
+            LogsRotationsPage::PAGE => LogsRotationsPage::class,
+            LogsSettingsPage::PAGE => LogsSettingsPage::class,
+            LogsViewPage::PAGE => LogsViewPage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
             SettingsPage::PAGE => SettingsPage::class,
             ContactsPage::PAGE => ContactsPage::class,
@@ -580,6 +611,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             AgentType::WEBSITE,
             AgentType::HILOS_INDEX,
             AgentType::HILOS_ANALYTICS,
+            AgentType::HILOS_LOGS,
+            HilosAgentType::HILOS_LOG_STORE,
+            HilosAgentType::HILOS_LOG_CARRIER,
+            HilosAgentType::HILOS_LOG_AGGREGATOR,
             HilosAgentType::HILOS_ANALYTICS_JOURNAL,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
             HilosAgentType::HILOS_DATA_EXPORT,
@@ -721,6 +756,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosFeature::AUTH,
             HilosFeature::AUTH_THROTTLE,
             HilosFeature::ANALYTICS,
+            HilosFeature::LOGS,
             HilosFeature::NOTIFICATIONS,
             HilosFeature::NOTIFICATION_DELIVERY,
             HilosFeature::CONTACTS,
@@ -793,6 +829,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosWebsiteTableContext::hilosAnalyticsBrowserSessions => HilosAnalyticsBrowserSessionsTable::class,
             HilosWebsiteTableContext::hilosAnalyticsPeople => HilosAnalyticsPeopleTable::class,
             HilosWebsiteTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+            HilosWebsiteTableContext::hilosLogNodes => HilosLogNodesTable::class,
+            HilosWebsiteTableContext::hilosLogKeys => HilosLogKeysTable::class,
+            HilosWebsiteTableContext::hilosLogWorkers => HilosLogWorkersTable::class,
+            HilosWebsiteTableContext::hilosLogRotations => HilosLogRotationsTable::class,
         ], Hilos::TABLES);
         $this->assertSame([], Hilos::BROWSER_TABLES);
         $this->assertSame([], Hilos::BROWSER_DATA);
@@ -803,6 +843,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             BrowserSessionPage::PAGE,
             PeoplePage::PAGE,
             PersonPage::PAGE,
+            LogsOverviewPage::PAGE,
+            LogsKeysPage::PAGE,
+            LogsWorkersPage::PAGE,
+            LogsRotationsPage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
             SettingsPage::PAGE,
             TermsHistoryPage::PAGE,
@@ -827,6 +871,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
                     ],
                 ],
                 DeliveryLogSettingsCatalog::getCatalog(),
+                LogSettingsCatalog::getCatalog(),
                 AnalyticsSettingsCatalog::getCatalog(),
                 AuthThrottleSettingsCatalog::getCatalog(),
                 ContactsSettingsCatalog::getCatalog(),
@@ -1078,6 +1123,111 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         self::assertSame(PersonPage::class, Hilos::PAGES[PersonPage::PAGE]);
         self::assertSame(AgentType::HILOS_ANALYTICS, Hilos::getPageRoutes()[PersonPage::PAGE]);
         self::assertSame([HilosWebsiteTableContext::hilosAnalyticsBrowserSessions => []], Hilos::PAGE_TABLES[PersonPage::PAGE]);
+    }
+
+    /** The six ADMIN Logs pages on the section agent, its page head, four agent pairs and four tables. */
+    public function testLogsAdminFeatureIsActivated(): void
+    {
+        self::assertContains(HilosFeature::LOGS, Hilos::features());
+
+        $logPages = [
+            LogsOverviewPage::PAGE => LogsOverviewPage::class,
+            LogsKeysPage::PAGE => LogsKeysPage::class,
+            LogsWorkersPage::PAGE => LogsWorkersPage::class,
+            LogsRotationsPage::PAGE => LogsRotationsPage::class,
+            LogsSettingsPage::PAGE => LogsSettingsPage::class,
+            LogsViewPage::PAGE => LogsViewPage::class,
+        ];
+        self::assertSame($logPages, array_intersect_key(Hilos::PAGES, $logPages));
+        $pageRoutes = Hilos::getPageRoutes();
+        foreach ($logPages as $page => $pageClass) {
+            self::assertSame(PageAccessLevel::ADMIN, $pageClass::ACCESS_LEVEL);
+            self::assertSame(AgentType::HILOS_LOGS, $pageClass::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(AgentType::HILOS_LOGS, $pageRoutes[$page]);
+        }
+
+        $catalogPages = PageCatalog::pages();
+        self::assertArrayHasKey(HilosPageConstants::HILOS_LOGS, $catalogPages);
+        self::assertTrue($catalogPages[HilosPageConstants::HILOS_LOGS][PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD]);
+        self::assertSame(
+            array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_LOGS],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+            $catalogPages[HilosPageConstants::HILOS_LOGS],
+        );
+
+        $section = Hilos::AGENTS[AgentType::HILOS_LOGS];
+        self::assertSame(DemoHilosLogsAgent::class, AgentRegistry::workerClass($section));
+        self::assertSame(DemoHilosLogsAgentDaemon::class, AgentRegistry::daemonClass($section));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($section));
+        self::assertSame(AgentPlacement::LEADER, AgentRegistry::placement($section));
+        self::assertTrue((new DemoHilosLogsAgentDaemon())->requiresMonopolisticProcess());
+
+        $store = Hilos::AGENTS[HilosAgentType::HILOS_LOG_STORE];
+        self::assertSame(LogStoreAgent::class, AgentRegistry::workerClass($store));
+        self::assertSame(LogStoreAgentDaemon::class, AgentRegistry::daemonClass($store));
+        self::assertSame(AgentScope::NODE, AgentRegistry::scope($store));
+        self::assertTrue((new LogStoreAgentDaemon())->requiresMonopolisticProcess());
+
+        $carrier = Hilos::AGENTS[HilosAgentType::HILOS_LOG_CARRIER];
+        self::assertSame(LogCarrierAgent::class, AgentRegistry::workerClass($carrier));
+        self::assertSame(LogCarrierAgentDaemon::class, AgentRegistry::daemonClass($carrier));
+        self::assertSame(AgentScope::NODE, AgentRegistry::scope($carrier));
+        self::assertTrue((new LogCarrierAgentDaemon())->requiresMonopolisticProcess());
+
+        $aggregator = Hilos::AGENTS[HilosAgentType::HILOS_LOG_AGGREGATOR];
+        self::assertSame(LogAggregatorAgent::class, AgentRegistry::workerClass($aggregator));
+        self::assertSame(LogAggregatorAgentDaemon::class, AgentRegistry::daemonClass($aggregator));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($aggregator));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($aggregator));
+        self::assertFalse((new LogAggregatorAgentDaemon())->requiresMonopolisticProcess());
+
+        foreach ([
+            LogsOverviewPage::PAGE => [HilosWebsiteTableContext::hilosLogNodes, HilosLogNodesTable::class],
+            LogsKeysPage::PAGE => [HilosWebsiteTableContext::hilosLogKeys, HilosLogKeysTable::class],
+            LogsWorkersPage::PAGE => [HilosWebsiteTableContext::hilosLogWorkers, HilosLogWorkersTable::class],
+            LogsRotationsPage::PAGE => [HilosWebsiteTableContext::hilosLogRotations, HilosLogRotationsTable::class],
+        ] as $page => [$table, $tableClass]) {
+            self::assertSame($tableClass, Hilos::TABLES[$table]);
+            self::assertSame([$table => []], Hilos::PAGE_TABLES[$page]);
+        }
+        self::assertArrayNotHasKey(LogsViewPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertArrayNotHasKey(LogsSettingsPage::PAGE, Hilos::PAGE_TABLES);
+    }
+
+    /** Computed action and preset-reply routes bind Logs operations to website pages and the logs agent. */
+    public function testLogsActionAndPresetSignalRoutesResolveToWebsitePagesAndLogsAgent(): void
+    {
+        $pageActionRoutes = Hilos::getPageActionRoutes();
+        $actionDtoRoutes = Hilos::getActionDtoRoutes();
+        $actionAgentRoutes = Hilos::getActionAgentRoutes();
+
+        foreach ([
+            HilosSignalConstants::LOGS_READ_LINES => [LogsViewPage::PAGE, LogsReadLinesActionDTO::class],
+            HilosSignalConstants::LOGS_FOLLOW_START => [LogsViewPage::PAGE, LogsFollowStartActionDTO::class],
+            HilosSignalConstants::LOGS_FOLLOW_STOP => [LogsViewPage::PAGE, LogsFollowStopActionDTO::class],
+            HilosSignalConstants::LOGS_TAKEOUT_CONFIRM => [LogsRotationsPage::PAGE, LogsTakeoutConfirmActionDTO::class],
+            HilosSignalConstants::LOGS_TAKEOUT_UNDO => [LogsRotationsPage::PAGE, LogsTakeoutUndoActionDTO::class],
+            HilosSignalConstants::SETTING_PRESET_APPLY => [LogsSettingsPage::PAGE, SettingPresetApplyActionDTO::class],
+        ] as $action => [$page, $dtoClass]) {
+            self::assertSame($page, $pageActionRoutes[$action]);
+            self::assertSame($dtoClass, $actionDtoRoutes[$action]);
+            self::assertSame(AgentType::HILOS_LOGS, $actionAgentRoutes[$action]);
+        }
+
+        self::assertSame(
+            LogsSettingsPage::PAGE,
+            Hilos::getPageSignalRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::HILOS_LOGS_SETTINGS_PRESET_APPLY_DONE],
+        );
+        self::assertSame(
+            HandoverAnswerSignalData::class,
+            Hilos::getPageSignalDtoRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::HILOS_LOGS_SETTINGS_PRESET_APPLY_DONE],
+        );
+        self::assertSame(
+            AgentType::HILOS_LOGS,
+            Hilos::getPageSignalAgentRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::HILOS_LOGS_SETTINGS_PRESET_APPLY_DONE],
+        );
     }
 
     public function testDeclaredFeaturesAreFullyActivated(): void

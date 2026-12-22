@@ -13,6 +13,10 @@ use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
+use Hilos\Tables\Logs\HilosLogKeysTable;
+use Hilos\Tables\Logs\HilosLogNodesTable;
+use Hilos\Tables\Logs\HilosLogRotationsTable;
+use Hilos\Tables\Logs\HilosLogWorkersTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 
 /**
@@ -26,6 +30,10 @@ use Hilos\Tables\Settings\HilosSettingsTable;
  * @property-read HilosTermsHistoryTable $hilosTermsHistory
  * @property-read HilosPrivacyHistoryTable $hilosPrivacyHistory
  * @property-read HilosNotificationDeliveriesTable $hilosNotificationDeliveries
+ * @property-read HilosLogNodesTable $hilosLogNodes
+ * @property-read HilosLogKeysTable $hilosLogKeys
+ * @property-read HilosLogWorkersTable $hilosLogWorkers
+ * @property-read HilosLogRotationsTable $hilosLogRotations
  */
 final class HilosWebsiteTableContext extends TableContext
 {
@@ -37,6 +45,10 @@ final class HilosWebsiteTableContext extends TableContext
     public const string hilosTermsHistory = HilosTermsHistoryTable::TABLE;
     public const string hilosPrivacyHistory = HilosPrivacyHistoryTable::TABLE;
     public const string hilosNotificationDeliveries = HilosNotificationDeliveriesTable::TABLE;
+    public const string hilosLogNodes = HilosLogNodesTable::TABLE;
+    public const string hilosLogKeys = HilosLogKeysTable::TABLE;
+    public const string hilosLogWorkers = HilosLogWorkersTable::TABLE;
+    public const string hilosLogRotations = HilosLogRotationsTable::TABLE;
 
     /**
      * Registers table definitions from the project topology registry.

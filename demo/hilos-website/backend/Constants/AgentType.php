@@ -17,6 +17,9 @@ final class AgentType
     /** Analytics section agent type. */
     public const string HILOS_ANALYTICS = HilosAgentType::HILOS_ANALYTICS;
 
+    /** Logs section agent type. */
+    public const string HILOS_LOGS = HilosAgentType::HILOS_LOGS;
+
     /** @var string HilosWebsite app agent type (monopolistic) */
     public const string WEBSITE = 'website';
 

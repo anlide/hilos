@@ -1,10 +1,27 @@
-import { createSignal, type AuthGate } from '@hilos/core/base'
+import {
+  HilosPages,
+  createSignal,
+  type AuthGate,
+  type LazyPageView,
+  type PageView,
+} from '@hilos/core/base'
+import {
+  HilosLogsKeysPage,
+  HilosLogsPage,
+  HilosLogsRotationsPage,
+  HilosLogsSettingsPage,
+  HilosLogsViewPage,
+  HilosLogsWorkersPage,
+} from '@hilos/vue/admin/logs'
 import { hilosRouterKey } from '@hilos/vue/base'
-import { enableAutoUnmount, mount } from '@vue/test-utils'
+import { enableAutoUnmount, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
-import { nextTick } from 'vue'
+import { defineComponent, nextTick, type Component, type PropType } from 'vue'
 
 import App from './App.vue'
+import { actions, connection } from './bootstrap/connection.js'
+import { scopes } from './bootstrap/session.js'
+import { router } from './pages/routes.js'
 
 enableAutoUnmount(afterEach)
 
@@ -12,6 +29,45 @@ const authGate: AuthGate = {
   modalOpen: createSignal(false),
   requireAuth() {},
   dismiss() {},
+}
+
+const HilosViewStub = defineComponent({
+  name: 'HilosViewStub',
+  props: {
+    pages: {
+      type: Object as PropType<Record<string, PageView<Component>>>,
+      required: true,
+    },
+  },
+  template: '<div />',
+})
+
+function isLazyPageView(
+  entry: PageView<Component> | undefined,
+): entry is LazyPageView<Component> {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'kind' in entry &&
+    entry.kind === 'lazy-page'
+  )
+}
+
+function mountAppPages(): Record<string, PageView<Component>> {
+  const wrapper = mount(App, {
+    props: { authGate },
+    global: {
+      provide: {
+        [hilosRouterKey]: { currentPath: createSignal('/'), navigate() {} },
+      },
+      stubs: {
+        HilosLayout: { template: '<div><slot /></div>' },
+        HilosView: HilosViewStub,
+      },
+    },
+  })
+
+  return wrapper.getComponent(HilosViewStub).props('pages')
 }
 
 function mountMenu(path: string) {
@@ -41,6 +97,40 @@ const menuLinks = [
   ['Video', '/video'],
   ['History', '/history'],
   ['Contacts', '/contacts'],
+] as const
+
+const logsAdminViews = [
+  ['/hilos/logs', HilosPages.LOGS, HilosLogsPage, { connection, scopes }],
+  [
+    '/hilos/logs/keys',
+    HilosPages.LOGS_KEYS,
+    HilosLogsKeysPage,
+    { connection, scopes },
+  ],
+  [
+    '/hilos/logs/workers',
+    HilosPages.LOGS_WORKERS,
+    HilosLogsWorkersPage,
+    { connection, scopes },
+  ],
+  [
+    '/hilos/logs/rotations/due',
+    HilosPages.LOGS_ROTATIONS,
+    HilosLogsRotationsPage,
+    { connection, scopes, actions },
+  ],
+  [
+    '/hilos/logs/settings',
+    HilosPages.LOGS_SETTINGS,
+    HilosLogsSettingsPage,
+    { connection, actions },
+  ],
+  [
+    '/hilos/logs/view/self/live/daemon',
+    HilosPages.LOGS_VIEW,
+    HilosLogsViewPage,
+    { connection, actions },
+  ],
 ] as const
 
 describe('App header menu', () => {
@@ -83,4 +173,34 @@ describe('App header menu', () => {
     await nextTick()
     expect(currentLinks()).toEqual([])
   })
+})
+
+describe('App Logs admin views', () => {
+  it.each(logsAdminViews)(
+    'lazily mounts %s (%s) with its SDK page component and site context',
+    async (path, pageKey, expectedComponent, expectedContext) => {
+      const match = router.match(path)
+      expect(match.page).toBe(pageKey)
+      expect(match.admin).toBe(true)
+
+      const pages = mountAppPages()
+      const entry = pages[pageKey]
+      expect(isLazyPageView(entry)).toBe(true)
+      if (!isLazyPageView(entry)) {
+        return
+      }
+
+      const loaded = await entry.load()
+      const pageWrapper = shallowMount(loaded)
+      const sdkPage = pageWrapper.getComponent(expectedComponent)
+      const context: Record<string, unknown> = { ...sdkPage.props('context') }
+
+      expect(Object.keys(context).sort()).toEqual(
+        Object.keys(expectedContext).sort(),
+      )
+      for (const [key, dependency] of Object.entries(expectedContext)) {
+        expect(context[key]).toBe(dependency)
+      }
+    },
+  )
 })
