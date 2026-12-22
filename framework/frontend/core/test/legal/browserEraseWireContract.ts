@@ -61,14 +61,16 @@ export function proveBrowserErase(
       await view.update(() =>
         socket.emit('message', { data: contractCase.text }),
       )
-      expect(view.find('privacy-erase-confirm')).toBeNull()
-      const done = view.find('privacy-erase-done')
-      expect(done?.textContent).toContain('Nothing about your account changed.')
       if (kind === 'success') {
         await expect(handle.done).resolves.toStrictEqual({
           message: undefined,
           reply: undefined,
         })
+        expect(view.find('privacy-erase-confirm')).toBeNull()
+        const done = view.find('privacy-erase-done')
+        expect(done?.textContent).toContain(
+          'Nothing about your account changed.',
+        )
         expect(done?.textContent).toContain('a new one begun')
         expect(view.find('privacy-erase-partial')).toBeNull()
       } else {
@@ -80,6 +82,21 @@ export function proveBrowserErase(
           message: data.reason,
           errorCode: undefined,
         })
+        expect(
+          view.find('privacy-erase-confirm')?.closest('[role="dialog"]'),
+        ).toBeInstanceOf(HTMLElement)
+        expect(view.find('privacy-erase-error')?.textContent).toContain(
+          data.reason,
+        )
+        expect(view.find('privacy-erase-done')).toBeNull()
+
+        await view.update(() => view.find('privacy-erase-cancel')!.click())
+
+        expect(view.find('privacy-erase-confirm')).toBeNull()
+        const done = view.find('privacy-erase-done')
+        expect(done?.textContent).toContain(
+          'Nothing about your account changed.',
+        )
         expect(view.find('privacy-erase-partial')?.textContent).toContain(
           data.reason,
         )

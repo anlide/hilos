@@ -375,6 +375,13 @@ export {
   HILOS_BROWSER_VALUES,
 } from '../browser/browserValues.js'
 export {
+  createHilosBrowserEraseWindow,
+  HILOS_BROWSER_ERASE_COPY,
+  type HilosBrowserEraseTarget,
+  type HilosBrowserEraseWindow,
+  type HilosBrowserEraseWindowOptions,
+} from '../browser/browserEraseWindow.js'
+export {
   formatHilosThemeLabel,
   resolveThemeChoice,
   THEME_COPY,
@@ -670,7 +677,10 @@ export {
 export {
   ADD_AUTHENTICATOR_APP_OPERATION,
   createHilosSecondFactorActions,
+  createHilosSecondFactorRemoveWindow,
+  createHilosSecondFactorResetRequestWindow,
   createHilosSecondFactorStore,
+  HILOS_SECOND_FACTOR_DELETE_COPY,
   readHilosSecondFactorState,
   PROFILE_SECOND_FACTOR_SECTION,
   SECOND_FACTOR_SIGNAL_SCHEMAS,
@@ -681,7 +691,13 @@ export {
   type HilosSecondFactorContext,
   type HilosSecondFactorEnrollment,
   type HilosSecondFactorProof,
+  type HilosSecondFactorRemoveTarget,
+  type HilosSecondFactorRemoveWindow,
+  type HilosSecondFactorRemoveWindowOptions,
   type HilosSecondFactorReset,
+  type HilosSecondFactorResetRequestTarget,
+  type HilosSecondFactorResetRequestWindow,
+  type HilosSecondFactorResetRequestWindowOptions,
   type HilosSecondFactorResetWait,
   type HilosSecondFactorState,
   type HilosSecondFactorStore,
@@ -741,6 +757,8 @@ export {
 } from '../profile/profileSessions.js'
 export {
   createHilosProfileDeviceActions,
+  createHilosProfileDeviceRemove,
+  HILOS_PROFILE_DEVICE_REMOVE_COPY,
   hilosProfileDeviceKind,
   profilePushChannel,
   PROFILE_DEVICE_CREATED_AT_FIELD,
@@ -754,6 +772,9 @@ export {
   type HilosProfileDeviceActionContext,
   type HilosProfileDeviceActions,
   type HilosProfileDeviceKind,
+  type HilosProfileDeviceRemove,
+  type HilosProfileDeviceRemoveOptions,
+  type HilosProfileDeviceRemoveTarget,
   type HilosProfilePushChannel,
 } from '../profile/profileDevices.js'
 export {
@@ -761,6 +782,8 @@ export {
   HILOS_PROFILE_IDENTITIES_LIST,
 } from '../profile/profileIdentities.js'
 export {
+  createHilosProfileSignInUnlink,
+  HILOS_PROFILE_SIGN_IN_UNLINK_COPY,
   resolveHilosProfileSignInMethods,
   hilosProfilePasswordState,
   hilosProfileLinkableProviders,
@@ -774,6 +797,9 @@ export {
   type HilosProfileAddableWay,
   type HilosProfileSignInIdentitySource,
   type HilosProfileSignInPasskeySource,
+  type HilosProfileSignInUnlink,
+  type HilosProfileSignInUnlinkOptions,
+  type HilosProfileSignInUnlinkTarget,
 } from '../profile/profileSignInMethods.js'
 export {
   createHilosProfileRootStore,

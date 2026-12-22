@@ -16,6 +16,7 @@ import {
   CODE_SEND_STATE_QUEUED,
   CODE_SEND_STATE_SENT,
   createSignal,
+  HILOS_ACCOUNT_DELETION_COPY as COPY,
   ScopeManager,
   SIGNAL_CODE_SEND_PROGRESS,
   type ActionHandle,
@@ -134,15 +135,16 @@ function zoneWorld(answers: Record<string, unknown>, hold: string[] = []) {
           ),
         } as unknown as ActionHandle
       }
-      tell()
-
       return {
         requestId: action,
         loading: createSignal(false),
-        done:
-          typeof answer === 'string'
-            ? Promise.reject(new ActionError(action, 'fail', answer))
-            : Promise.resolve({ reply: answer }),
+        done: Promise.resolve().then(() => {
+          if (typeof answer === 'string') {
+            throw new ActionError(action, 'fail', answer)
+          }
+          tell()
+          return { reply: answer }
+        }),
       } as unknown as ActionHandle
     },
   } as unknown as ActionLifecycle
@@ -371,6 +373,67 @@ describe('HilosAccountDeletion', () => {
     expect(find('account-deletion-open')).not.toBeNull()
   })
 
+  it.each([
+    [true, 'account-deletion-confirm'],
+    [false, 'account-deletion-continue'],
+  ])(
+    'disables the open step after scheduling elsewhere (step-up asked: %s)',
+    async (required, actionId) => {
+      const world = zoneWorld({
+        hilos_step_up_start: {
+          required,
+          purpose: 'delete your account',
+          method: 'password',
+        },
+        hilos_account_deletion_open: {
+          graceDays: 30,
+          channel: 'email',
+          destination: 'me@example.test',
+        },
+      })
+      world.state({ deletion: null })
+      await nextTick()
+      byId('account-deletion-open').click()
+      await flushPromises()
+      expect(byId(actionId).matches(':disabled')).toBe(false)
+
+      const requestedAt = Date.now()
+      world.state({
+        deletion: { requestedAt, effectiveAt: requestedAt + 30 * DAY },
+      })
+      await nextTick()
+      expect(byId(actionId).matches(':disabled')).toBe(true)
+      expect(byId('account-deletion-notice').textContent).toContain(
+        COPY.alreadyScheduled,
+      )
+      expect(byId('account-deletion-cancel').matches(':disabled')).toBe(false)
+    },
+  )
+
+  it('keeps the dates visible and disables Keep my account after cancellation elsewhere', async () => {
+    const world = zoneWorld({})
+    const requestedAt = Date.now()
+    const deletion = { requestedAt, effectiveAt: requestedAt + 30 * DAY }
+    world.state({ deletion })
+    await nextTick()
+    byId('account-deletion-manage').click()
+    await flushPromises()
+
+    const modal = byId('account-deletion-modal')
+    const progress = modal.textContent?.trim()
+    expect(progress).toContain('30 days')
+    expect(progress).toContain('Requested on')
+    world.state({ deletion: null })
+    await nextTick()
+    expect(byId('account-deletion-notice').textContent).toContain(
+      COPY.alreadyCanceled,
+    )
+    expect(modal.textContent).toContain(progress)
+    expect(byId('account-deletion-keep').matches(':disabled')).toBe(true)
+    expect(byId('account-deletion-close').matches(':disabled')).toBe(false)
+    expect(byId('account-deletion-open')).not.toBeNull()
+  })
+
   it('draws a refusal above the buttons and keeps the step', async () => {
     const world = zoneWorld({
       hilos_step_up_start: { required: false, purpose: 'delete your account' },
@@ -422,6 +485,31 @@ describe('HilosAccountDeletion', () => {
     expect(find('account-deletion-scheduled')).not.toBeNull()
   })
 
+  it('focuses the dialog and leaves Start deletion idle on Enter when there is no code channel', async () => {
+    const world = zoneWorld({
+      hilos_step_up_start: { required: false, purpose: 'delete your account' },
+      hilos_account_deletion_open: {
+        graceDays: 30,
+        channel: null,
+        destination: null,
+      },
+    })
+    world.state({ deletion: null })
+    await nextTick()
+    byId('account-deletion-open').click()
+    await flushPromises()
+    expect(byId('account-deletion-continue').textContent).toContain(COPY.start)
+    expect(document.activeElement).toBe(byId('modal'))
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    )
+    await flushPromises()
+    expect(world.sent).toEqual([
+      'hilos_step_up_start',
+      'hilos_account_deletion_open',
+    ])
+  })
+
   it('puts the focus on the code field on step 2', async () => {
     const world = zoneWorld({
       hilos_step_up_start: { required: false, purpose: 'delete your account' },
@@ -471,6 +559,18 @@ describe('HilosAccountDeletion', () => {
     expect(
       world.sent.filter((action) => action === 'hilos_account_deletion_code'),
     ).toHaveLength(2)
+
+    const requestedAt = Date.now()
+    const deletion = { requestedAt, effectiveAt: requestedAt + 30 * DAY }
+    world.state({ deletion })
+    await nextTick()
+    expect(byId('account-deletion-notice').textContent).toContain(
+      COPY.alreadyScheduled,
+    )
+    expect(byId('account-deletion-start').matches(':disabled')).toBe(true)
+    expect(byId('account-deletion-start').textContent).toContain(COPY.start)
+    expect(byId('account-deletion-send-again').matches(':disabled')).toBe(true)
+    expect(byId('account-deletion-cancel').matches(':disabled')).toBe(false)
   })
 
   it('holds the window and locks its body while a step is out, and frees it after a refusal', async () => {

@@ -1,17 +1,21 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   computed,
   effect,
+  inject,
   input,
   signal,
 } from '@angular/core'
 import {
+  computedSignal,
+  createHilosProfileDeviceRemove,
+  createSignal,
   formatProfileDateTime,
   hilosProfileDeviceKind,
   hilosPushSubscription,
   hilosReaderDisplay,
-  subscribeSignal,
   type HilosConnection,
   type HilosProfileDevice,
   type HilosProfileDeviceActions,
@@ -21,11 +25,15 @@ import {
 } from '@hilos/core/base'
 
 import { hilosSignal } from '../hilosSignal.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosPushDeviceToggle } from '../HilosPushDeviceToggle.js'
 import { LoadingButton } from '../LoadingButton.js'
-import { createHilosTrackedAction } from '../hilosTrackedAction.js'
+import {
+  createHilosTrackedAction,
+  type HilosTrackedAction,
+} from '../hilosTrackedAction.js'
 
 const DEVICE_KIND_ICONS: Record<HilosProfileDeviceKind, string> = {
   phone: 'bi bi-phone',
@@ -38,7 +46,13 @@ const DEVICE_KIND_ICONS: Record<HilosProfileDeviceKind, string> = {
 @Component({
   selector: 'hilos-profile-devices',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [HilosPushDeviceToggle, LoadingButton, HilosFormError, HilosModal],
+  imports: [
+    HilosPushDeviceToggle,
+    LoadingButton,
+    HilosFormError,
+    HilosEditNotice,
+    HilosModal,
+  ],
   template: `
     <section aria-label="Devices" data-id="profile-devices">
       <p>
@@ -97,7 +111,7 @@ const DEVICE_KIND_ICONS: Record<HilosProfileDeviceKind, string> = {
                 [disabled]="!refreshed()"
                 [opensWindow]="true"
                 data-id="profile-device-remove"
-                (click)="openRemove(device)"
+                (click)="openRemove(device.id)"
               >
                 Remove
               </button>
@@ -123,26 +137,31 @@ const DEVICE_KIND_ICONS: Record<HilosProfileDeviceKind, string> = {
       }
 
       <hilos-modal
-        [open]="target() !== null"
-        (openChange)="$event ? null : target.set(null)"
+        [open]="open()"
+        (openChange)="closeRemove($event)"
         [title]="removeTitle()"
         initialFocus="dialog"
-        [busy]="removeAction.busy()"
+        [busy]="saving()"
       >
         <p>
           This device will stop receiving notifications. To receive them again,
           subscribe from that device.
         </p>
         <hilos-form-error
-          [message]="removeError()"
+          [message]="removeAction()?.error() ?? null"
           dataId="profile-device-remove-error"
           [announce]="true"
+        />
+        <hilos-edit-notice
+          [kind]="notice()?.kind ?? null"
+          [text]="notice()?.text ?? ''"
+          dataId="profile-device-remove-notice"
         />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="removeAction.busy()"
+            [disabled]="saving()"
             (click)="requestClose()"
           >
             Cancel
@@ -150,8 +169,8 @@ const DEVICE_KIND_ICONS: Record<HilosProfileDeviceKind, string> = {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="removeAction.busy()"
-            [disabled]="!refreshed() || !targetInDevices()"
+            [loading]="saving()"
+            [disabled]="!submitAvailable()"
             data-id="profile-device-remove-confirm"
             (click)="confirmRemove()"
           >
@@ -169,26 +188,36 @@ export class HilosProfileDevices {
   readonly pushChannel = input.required<HilosProfilePushChannel | null>()
   readonly store = input<HilosPushSubscriptionStore>(hilosPushSubscription)
 
-  protected get boundStore(): HilosPushSubscriptionStore {
-    return this.store()
-  }
-
-  protected readonly supported = signal(this.boundStore.supported.get())
-  protected readonly refreshed = signal(this.boundStore.refreshed.get())
-  protected readonly removeAction = createHilosTrackedAction()
-  protected readonly target = signal<{
-    id: number
-    deviceName: string | null
-  } | null>(null)
-  protected readonly targetInDevices = computed(() => {
-    const t = this.target()
-    return t !== null && this.devices().some((device) => device.id === t.id)
+  private readonly source = createSignal<{
+    devices: readonly HilosProfileDevice[]
+    hasPushChannel: boolean
+    pushStore: HilosPushSubscriptionStore
+  }>({
+    devices: [],
+    hasPushChannel: false,
+    pushStore: hilosPushSubscription,
   })
-  protected readonly removeError = computed(() =>
-    this.targetInDevices()
-      ? this.removeAction.error()
-      : 'This device has already been removed.',
+  private readonly pushRefreshed = computedSignal(() =>
+    this.source.get().pushStore.refreshed.get(),
   )
+  private readonly remove = createHilosProfileDeviceRemove(
+    { removeDevice: (id) => this.actions().removeDevice(id) },
+    {
+      devices: computedSignal(() => this.source.get().devices),
+      hasPushChannel: computedSignal(() => this.source.get().hasPushChannel),
+      refreshed: this.pushRefreshed,
+    },
+  )
+  private readonly supported = hilosSignal(
+    computedSignal(() => this.source.get().pushStore.supported.get()),
+  )
+  private readonly target = hilosSignal(this.remove.target)
+  protected readonly refreshed = hilosSignal(this.pushRefreshed)
+  protected readonly open = hilosSignal(this.remove.openState)
+  protected readonly saving = hilosSignal(this.remove.saving)
+  protected readonly submitAvailable = hilosSignal(this.remove.submitAvailable)
+  protected readonly notice = hilosSignal(this.remove.notice)
+  protected readonly removeAction = signal<HilosTrackedAction | null>(null)
   protected readonly removeTitle = computed(
     () => `Remove ${this.target()?.deviceName ?? 'Unknown device'}?`,
   )
@@ -202,25 +231,23 @@ export class HilosProfileDevices {
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
 
   constructor() {
+    this.remove.start()
+    inject(DestroyRef).onDestroy(this.remove.dispose)
+    effect(() => {
+      this.source.set({
+        devices: this.devices(),
+        hasPushChannel: this.pushChannel() !== null,
+        pushStore: this.store(),
+      })
+    })
     effect((onCleanup) => {
-      const store = this.boundStore
-      this.supported.set(store.supported.get())
-      this.refreshed.set(store.refreshed.get())
-      const unsubSupported = subscribeSignal(store.supported, (value) =>
-        this.supported.set(value),
-      )
-      const unsubRefreshed = subscribeSignal(store.refreshed, (value) =>
-        this.refreshed.set(value),
-      )
+      const store = this.store()
       const releasePermission = store.observePermission?.()
       if (releasePermission === undefined) {
         void store.refresh()
+      } else {
+        onCleanup(releasePermission)
       }
-      onCleanup(() => {
-        releasePermission?.()
-        unsubSupported()
-        unsubRefreshed()
-      })
     })
   }
 
@@ -233,26 +260,21 @@ export class HilosProfileDevices {
     return formatProfileDateTime(value)
   }
 
-  protected openRemove(device: HilosProfileDevice): void {
-    if (!this.refreshed() || this.removeAction.busy()) {
-      return
-    }
-    this.removeAction.clearError()
-    this.target.set({ id: device.id, deviceName: device.deviceName })
+  protected openRemove(id: number): void {
+    if (!this.remove.open(id)) return
+    const action = createHilosTrackedAction({
+      isCurrent: () =>
+        this.removeAction() === action && this.remove.openState.get(),
+    })
+    this.removeAction.set(action)
   }
 
-  protected async confirmRemove(): Promise<void> {
-    const t = this.target()
-    if (
-      this.removeAction.busy() ||
-      !this.refreshed() ||
-      !this.targetInDevices() ||
-      t === null
-    ) {
-      return
-    }
-    if (await this.removeAction.run(this.actions().removeDevice(t.id))) {
-      this.target.set(null)
-    }
+  protected closeRemove(open: boolean): void {
+    if (!open) this.remove.close()
+  }
+
+  protected confirmRemove(): void {
+    const action = this.removeAction()
+    if (action !== null) void this.remove.submit(action.run)
   }
 }

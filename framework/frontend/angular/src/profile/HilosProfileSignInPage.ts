@@ -13,8 +13,8 @@ import {
   computedSignal,
   createHilosProfileAddSignInFlow,
   createHilosProfilePasswordChangeFlow,
+  createHilosProfileSignInUnlink,
   createHilosProfileSignInMethods,
-  createHilosProfileSignInActions,
   focusInitial,
   hilosProfileAddableWays,
   hilosProfileSignInSubtitle,
@@ -37,6 +37,8 @@ import {
   type HilosProfileAddSignInStep,
   type HilosProfileAddableWay,
   type HilosProfilePasswordChangeStep,
+  type HilosProfileSignInUnlink,
+  type HilosProfileSignInUnlinkTarget,
   type HilosProfileSignInMethod,
   type HilosStepUpOpening,
   type CodeSendProgress,
@@ -48,12 +50,14 @@ import {
   hilosProfileSignInIcon,
 } from '../auth/authMethodIcons.js'
 import { HilosActionError } from '../HilosActionError.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosSendProgress } from '../HilosSendProgress.js'
 import { HilosProfileHead } from './HilosProfileHead.js'
 import { LoadingButton } from '../LoadingButton.js'
 import { createHilosTrackedAction } from '../hilosTrackedAction.js'
+import { mirrorHilosSignal } from '../hilosSignal.js'
 
 const PASSWORD_MIN = 8
 const emptyDraft = () => ({
@@ -71,6 +75,7 @@ let signInSequence = 0
   imports: [
     HilosProfilePasswordChange,
     HilosActionError,
+    HilosEditNotice,
     HilosFormError,
     HilosModal,
     HilosSendProgress,
@@ -200,29 +205,36 @@ let signInSequence = 0
         Add a way to sign in
       </button>
       <hilos-modal
-        [open]="unlinkKey() !== null"
+        [open]="unlinkOpen()"
         (openChange)="closeUnlink($event)"
         [title]="unlinkTitle()"
         initialFocus="dialog"
-        [busy]="unlinkAction.busy()"
+        [busy]="unlinkSaving()"
       >
-        <div data-id="profile-unlink-modal">
-          <p>
-            You will no longer be able to sign in with {{ unlinkName() }}. You
-            can still use: {{ remaining() }}.
-          </p>
-          <div data-id="profile-unlink-error">
-            <hilos-action-error
-              [action]="unlinkAction"
-              detailsTitle="Couldn't remove the sign-in method"
+        @if (unlinkTarget(); as target) {
+          <div data-id="profile-unlink-modal">
+            <p>
+              You will no longer be able to sign in with {{ target.title }}. You
+              can still use: {{ target.remaining }}.
+            </p>
+            <hilos-edit-notice
+              [kind]="unlinkNotice()?.kind ?? null"
+              [text]="unlinkNotice()?.text ?? ''"
+              dataId="profile-unlink-notice"
             />
+            <div data-id="profile-unlink-error">
+              <hilos-action-error
+                [action]="unlinkAction()"
+                detailsTitle="Couldn't remove the sign-in method"
+              />
+            </div>
           </div>
-        </div>
+        }
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="unlinkAction.busy()"
+            [disabled]="unlinkSaving()"
             data-id="identity-unlink-cancel"
             (click)="requestClose()"
           >
@@ -231,7 +243,8 @@ let signInSequence = 0
           <button
             hilosLoadingButton
             class="btn btn-danger"
-            [loading]="unlinkAction.busy()"
+            [loading]="unlinkSaving()"
+            [disabled]="!unlinkSubmitAvailable()"
             data-id="identity-unlink-yes"
             (click)="remove()"
           >
@@ -602,9 +615,11 @@ let signInSequence = 0
 })
 export class HilosProfileSignInPage {
   readonly context = input.required<HilosAuthContext>()
+  private readonly scopes = computed(() => this.context().scopes)
+  private readonly actionLifecycle = computed(() => this.context().actions)
   protected readonly methods = signal<readonly HilosProfileSignInMethod[]>([])
   private readonly methodsSignal = computed(() =>
-    createHilosProfileSignInMethods(this.context().scopes),
+    createHilosProfileSignInMethods(this.scopes()),
   )
   private readonly subtitlesSignal = computed(() => {
     const methods = this.methodsSignal()
@@ -639,9 +654,6 @@ export class HilosProfileSignInPage {
   )
   /** The button that asked for the dialog; it alone spins while it opens. */
   protected readonly addPressed = signal<string | null>(null)
-  private readonly actions = computed(() =>
-    createHilosProfileSignInActions(this.context()),
-  )
   protected readonly baseId = `hilos-profile-sign-in-${signInSequence++}`
   protected readonly copy = HILOS_PROFILE_SIGN_IN_COPY
   protected readonly stepUpCopy = HILOS_STEP_UP_COPY
@@ -650,24 +662,27 @@ export class HilosProfileSignInPage {
   protected readonly sendAgainLabel = SEND_AGAIN_LABEL
   protected readonly authMethodIcon = hilosAuthMethodIcon
   protected readonly profileSignInIcon = hilosProfileSignInIcon
-  protected readonly unlinkKey = signal<string | null>(null)
-  protected readonly unlinkMethod = computed(() =>
-    this.methods().find((method) => method.key === this.unlinkKey()),
+  private readonly offeredSignal = computed(() =>
+    sessionAuthMethods(this.scopes()),
   )
-  protected readonly unlinkName = computed(() => {
-    const method = this.unlinkMethod()
-    return method ? this.title(method) : 'this method'
+  protected readonly unlink = computed<HilosProfileSignInUnlink>(() =>
+    createHilosProfileSignInUnlink(
+      { actions: this.actionLifecycle(), scopes: this.scopes() },
+      { methods: this.methodsSignal(), offered: this.offeredSignal() },
+    ),
+  )
+  protected readonly unlinkOpen = signal(false)
+  protected readonly unlinkTarget =
+    signal<HilosProfileSignInUnlinkTarget | null>(null)
+  protected readonly unlinkSaving = signal(false)
+  protected readonly unlinkSubmitAvailable = signal(false)
+  protected readonly unlinkNotice =
+    signal<ReturnType<HilosProfileSignInUnlink['notice']['get']>>(null)
+  protected readonly unlinkTitle = computed(() => {
+    const target = this.unlinkTarget()
+    return target ? `Remove ${target.title}?` : ''
   })
-  protected readonly unlinkTitle = computed(
-    () => `Remove ${this.unlinkName()}?`,
-  )
-  protected readonly remaining = computed(() =>
-    this.methods()
-      .filter((method) => method.key !== this.unlinkKey())
-      .map((method) => this.title(method))
-      .join(', '),
-  )
-  protected readonly unlinkAction = createHilosTrackedAction()
+  protected readonly unlinkAction = signal(createHilosTrackedAction())
   protected readonly passwordFlow = computed(() =>
     createHilosProfilePasswordChangeFlow(this.context()),
   )
@@ -829,14 +844,25 @@ export class HilosProfileSignInPage {
         subscribeSignal(subtitles, (value) => this.subtitles.set(value)),
       )
     })
-    effect(() => {
-      if (this.unlinkKey() !== null && !this.unlinkMethod())
-        this.unlinkKey.set(null)
-    })
     effect((onCleanup) => {
-      const offered = sessionAuthMethods(this.context().scopes)
+      const offered = this.offeredSignal()
       this.offered.set(offered.get())
       onCleanup(subscribeSignal(offered, (value) => this.offered.set(value)))
+    })
+    effect((onCleanup) => {
+      const unlink = this.unlink()
+      unlink.start()
+      const stop = [
+        mirrorHilosSignal(unlink.openState, this.unlinkOpen),
+        mirrorHilosSignal(unlink.target, this.unlinkTarget),
+        mirrorHilosSignal(unlink.saving, this.unlinkSaving),
+        mirrorHilosSignal(unlink.submitAvailable, this.unlinkSubmitAvailable),
+        mirrorHilosSignal(unlink.notice, this.unlinkNotice),
+      ]
+      onCleanup(() => {
+        stop.forEach((release) => release())
+        unlink.dispose()
+      })
     })
     effect((onCleanup) => {
       const flow = this.flow()
@@ -929,20 +955,24 @@ export class HilosProfileSignInPage {
     this.draft.update((draft) => ({ ...draft, [key]: value }))
   }
   protected askUnlink(method: HilosProfileSignInMethod): void {
-    if (!method.canUnlink || this.unlinkAction.busy()) return
-    this.unlinkAction.clearError()
-    this.unlinkKey.set(method.key)
+    if (!method.canUnlink || this.unlinkSaving()) return
+    const unlink = this.unlink()
+    if (!unlink.open(method.key)) return
+    const target = unlink.target.get()
+    if (target === null) return
+    const action = createHilosTrackedAction({
+      isCurrent: () =>
+        unlink.target.get() === target && this.unlinkAction() === action,
+    })
+    this.unlinkAction.set(action)
   }
   protected closeUnlink(open: boolean): void {
-    // An unlink in flight does not hold the window: a page change closes it,
-    // and askUnlink waits for the reply before the window opens again.
-    if (!open) this.unlinkKey.set(null)
+    if (!open) this.unlink().close()
   }
-  protected async remove(): Promise<void> {
-    const key = this.unlinkKey()
-    if (key === null || this.unlinkAction.busy()) return
-    if (await this.unlinkAction.run(this.actions().unlinkIdentity(Number(key))))
-      this.unlinkKey.set(null)
+  protected remove(): void {
+    const unlink = this.unlink()
+    if (unlink.saving.get() || !unlink.submitAvailable.get()) return
+    void unlink.submit(this.unlinkAction().run)
   }
   protected openAdd(way?: HilosProfileAddableWay): void {
     this.addPressed.set(way === undefined ? 'add' : this.wayKey(way))

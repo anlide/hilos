@@ -1,4 +1,7 @@
 import {
+  computedSignal,
+  createHilosProfileDeviceRemove,
+  createSignal,
   formatProfileDateTime,
   hilosProfileDeviceKind,
   hilosPushSubscription,
@@ -6,12 +9,15 @@ import {
   type HilosProfileDevice,
   type HilosProfileDeviceActions,
   type HilosProfileDeviceKind,
+  type HilosProfileDeviceRemove,
+  type HilosProfileDeviceRemoveTarget,
   type HilosProfilePushChannel,
   type HilosPushSubscriptionStore,
   hilosReaderDisplay,
 } from '@hilos/core/base'
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosPushDeviceToggle } from '../HilosPushDeviceToggle.js'
@@ -24,11 +30,6 @@ const DEVICE_KIND_ICONS: Record<HilosProfileDeviceKind, string> = {
   tablet: 'bi bi-tablet',
   laptop: 'bi bi-laptop',
   display: 'bi bi-display',
-}
-
-interface RemoveTarget {
-  readonly id: number
-  readonly deviceName: string | null
 }
 
 /** Props for {@link HilosProfileDevices}. */
@@ -49,18 +50,46 @@ export function HilosProfileDevices({
   pushStore = hilosPushSubscription,
 }: HilosProfileDevicesProps) {
   useSignal(hilosReaderDisplay)
-  const [target, setTarget] = useState<RemoveTarget | null>(null)
   const supported = useSignal(pushStore.supported)
   const refreshed = useSignal(pushStore.refreshed)
-  const removeAction = useTrackedAction()
-  const targetInDevices =
-    target !== null && devices.some((device) => device.id === target.id)
-  const removeError = targetInDevices
-    ? removeAction.error
-    : 'This device has already been removed.'
+  const [source] = useState(() =>
+    createSignal({
+      devices,
+      actions,
+      hasPushChannel: pushChannel !== null,
+      pushStore,
+    }),
+  )
+  const [remove] = useState(() =>
+    createHilosProfileDeviceRemove(
+      { removeDevice: (id) => source.get().actions.removeDevice(id) },
+      {
+        devices: computedSignal(() => source.get().devices),
+        hasPushChannel: computedSignal(() => source.get().hasPushChannel),
+        refreshed: computedSignal(() => source.get().pushStore.refreshed.get()),
+      },
+    ),
+  )
+  const [opening, setOpening] = useState(0)
+  const open = useSignal(remove.openState)
+  const target = useSignal(remove.target)
   const hasCurrent = devices.some((device) => device.current)
   const showUnsubscribedCurrent =
     !hasCurrent && refreshed && pushChannel !== null && supported
+
+  useLayoutEffect(() => {
+    source.set({
+      devices,
+      actions,
+      hasPushChannel: pushChannel !== null,
+      pushStore,
+    })
+  }, [source, devices, actions, pushChannel, pushStore])
+
+  useEffect(() => {
+    remove.start()
+    return remove.dispose
+  }, [remove])
 
   useEffect(() => {
     if (pushStore.observePermission) {
@@ -69,28 +98,6 @@ export function HilosProfileDevices({
 
     void pushStore.refresh()
   }, [pushStore])
-
-  function openRemove(device: HilosProfileDevice): void {
-    if (!refreshed || removeAction.busy) {
-      return
-    }
-    removeAction.clearError()
-    setTarget({ id: device.id, deviceName: device.deviceName })
-  }
-
-  async function confirmRemove(): Promise<void> {
-    if (
-      target === null ||
-      removeAction.busy ||
-      !refreshed ||
-      !targetInDevices
-    ) {
-      return
-    }
-    if (await removeAction.run(actions.removeDevice(target.id))) {
-      setTarget(null)
-    }
-  }
 
   return (
     <section aria-label="Devices" data-id="profile-devices">
@@ -148,7 +155,10 @@ export function HilosProfileDevices({
                 disabled={!refreshed}
                 opensWindow={true}
                 data-id="profile-device-remove"
-                onClick={() => openRemove(device)}
+                onClick={() => {
+                  if (remove.open(device.id))
+                    setOpening((previous) => previous + 1)
+                }}
               >
                 Remove
               </LoadingButton>
@@ -171,44 +181,74 @@ export function HilosProfileDevices({
         </article>
       ) : null}
 
-      <HilosModal
-        open={target !== null}
-        title={`Remove ${target?.deviceName ?? 'Unknown device'}?`}
-        initialFocus="dialog"
-        onClose={() => setTarget(null)}
-        busy={removeAction.busy}
-        actions={(args) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={removeAction.busy}
-              onClick={args.requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={removeAction.busy}
-              disabled={!refreshed || !targetInDevices}
-              data-id="profile-device-remove-confirm"
-              onClick={() => void confirmRemove()}
-            >
-              Remove
-            </LoadingButton>
-          </>
-        )}
-      >
-        <p>
-          This device will stop receiving notifications. To receive them again,
-          subscribe from that device.
-        </p>
-        <HilosFormError
-          message={removeError}
-          dataId="profile-device-remove-error"
-          announce
+      {open && target !== null && (
+        <ProfileDeviceRemoveDialog
+          key={opening}
+          remove={remove}
+          target={target}
         />
-      </HilosModal>
+      )}
     </section>
+  )
+}
+
+function ProfileDeviceRemoveDialog({
+  remove,
+  target,
+}: {
+  remove: HilosProfileDeviceRemove
+  target: HilosProfileDeviceRemoveTarget
+}) {
+  const saving = useSignal(remove.saving)
+  const submitAvailable = useSignal(remove.submitAvailable)
+  const notice = useSignal(remove.notice)
+  const removeAction = useTrackedAction({
+    isCurrent: () => remove.target.get() === target,
+  })
+
+  return (
+    <HilosModal
+      open
+      title={`Remove ${target.deviceName ?? 'Unknown device'}?`}
+      initialFocus="dialog"
+      onClose={remove.close}
+      busy={saving}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            data-id="profile-device-remove-confirm"
+            onClick={() => void remove.submit(removeAction.run)}
+          >
+            Remove
+          </LoadingButton>
+        </>
+      )}
+    >
+      <p>
+        This device will stop receiving notifications. To receive them again,
+        subscribe from that device.
+      </p>
+      <HilosFormError
+        message={removeAction.error}
+        dataId="profile-device-remove-error"
+        announce
+      />
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="profile-device-remove-notice"
+      />
+    </HilosModal>
   )
 }

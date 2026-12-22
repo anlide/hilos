@@ -1,5 +1,12 @@
-import { type ActionHandle } from '../connection/actionLifecycle.js'
-import { type ActionLifecycle } from '../connection/actionLifecycle.js'
+import {
+  type ActionHandle,
+  type ActionLifecycle,
+} from '../connection/actionLifecycle.js'
+import {
+  createHilosRowDelete,
+  type HilosRowDelete,
+} from '../conflict/rowDelete.js'
+import { type HilosActionRun } from '../conflict/rowEditSession.js'
 import { type HilosNotificationChannelState } from '../notifications/notificationPreferences.js'
 import {
   readNumber,
@@ -7,6 +14,11 @@ import {
   readString,
   readStringOrNull,
 } from '../state/fieldReaders.js'
+import {
+  computedSignal,
+  createSignal,
+  type ReadonlySignal,
+} from '../state/signal.js'
 
 /** Client→server action removing one owned push subscription. */
 export const PROFILE_DEVICE_REMOVE_ACTION = 'push_remove'
@@ -137,5 +149,82 @@ export function createHilosProfileDeviceActions(
         subscriptionId,
       })
     },
+  }
+}
+
+/** Notices for a device that can no longer be removed as confirmed. */
+export const HILOS_PROFILE_DEVICE_REMOVE_COPY = {
+  deleted: 'This device has already been removed.',
+  changed: 'This device changed. Close this window and confirm again.',
+} as const
+
+/** The device named by a removal confirmation. */
+export interface HilosProfileDeviceRemoveTarget {
+  readonly id: number
+  readonly deviceName: string | null
+}
+
+/** Live inputs to the device removal confirmation. */
+export interface HilosProfileDeviceRemoveOptions {
+  readonly devices: ReadonlySignal<readonly HilosProfileDevice[]>
+  readonly hasPushChannel: ReadonlySignal<boolean>
+  readonly refreshed: ReadonlySignal<boolean>
+}
+
+/** The delete window for a push destination. */
+export interface HilosProfileDeviceRemove extends Omit<
+  HilosRowDelete<HilosProfileDeviceRemoveTarget>,
+  'open' | 'submit'
+> {
+  open(deviceId: number): boolean
+  submit(run: HilosActionRun): Promise<void>
+}
+
+/**
+ * Confirm removal of a device from the live profile list.
+ *
+ * @param actions The profile device commands supplied to the view.
+ * @param options The devices, push channel availability and push refresh state.
+ */
+export function createHilosProfileDeviceRemove(
+  actions: HilosProfileDeviceActions,
+  options: HilosProfileDeviceRemoveOptions,
+): HilosProfileDeviceRemove {
+  const { devices, hasPushChannel, refreshed } = options
+  const heldId = createSignal<number | null>(null)
+  const withPushChannel = (device: HilosProfileDevice) => ({
+    device,
+    hasPushChannel: hasPushChannel.get(),
+  })
+  const remove = createHilosRowDelete<
+    ReturnType<typeof withPushChannel>,
+    HilosProfileDeviceRemoveTarget
+  >({
+    source: {
+      open(key) {
+        const fresh = devices.get().find((device) => device.id === Number(key))
+        if (fresh === undefined) return null
+        heldId.set(fresh.id)
+        return withPushChannel(fresh)
+      },
+      live: computedSignal(() => {
+        const id = heldId.get()
+        const device = devices.get().find((candidate) => candidate.id === id)
+        return device === undefined ? undefined : withPushChannel(device)
+      }),
+      close: () => heldId.set(null),
+    },
+    capture: ({ device: { id, deviceName } }) => ({ id, deviceName }),
+    sameTarget: (opened, live) => live.device.id === opened.id,
+    offered: (live) => !(live.device.current && live.hasPushChannel),
+    unchanged: (opened, live) => live.device.deviceName === opened.deviceName,
+    ready: refreshed,
+    words: HILOS_PROFILE_DEVICE_REMOVE_COPY,
+  })
+
+  return {
+    ...remove,
+    open: (id) => remove.open(String(id)),
+    submit: (run) => remove.submit(({ id }) => actions.removeDevice(id), run),
   }
 }

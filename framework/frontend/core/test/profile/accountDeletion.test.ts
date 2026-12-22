@@ -3,7 +3,7 @@
 // from the person's group, the four actions under the names and keys the server
 // reads, the window's steps — the confirmation asked or skipped, step 1 without
 // a code, a deletion scheduled or called off in another tab — and the days left.
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   CODE_SEND_STATE_SENT,
   CODE_SEND_STATE_QUEUED,
@@ -18,6 +18,7 @@ import {
   createHilosAccountDeletionFlow,
   createHilosAccountDeletionStore,
   formatAccountDeletionDays,
+  HILOS_ACCOUNT_DELETION_COPY as COPY,
   readHilosAccountDeletionState,
   SIGNAL_ACCOUNT_DELETION_STATE,
   type HilosAccountDeletionActions,
@@ -28,6 +29,7 @@ import {
   type ActionLifecycle,
 } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { createModalController } from '../../src/primitives/modal.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
@@ -38,6 +40,7 @@ import {
   SIGNAL_PROFILE_FLOWS,
 } from '../../src/profile/profileFlows.js'
 import { type Socket } from '../status/fixtures.js'
+import { turnThePage } from '../routing/turnThePage.js'
 import {
   readWireContract,
   type WireContract,
@@ -157,25 +160,23 @@ function scriptedLifecycle(answers: Record<string, unknown>) {
         return { done: answer.then((value) => ({ reply: value })) }
       }
 
-      if (
-        name === 'hilos_account_deletion_code' &&
-        (answer as { expiresAt?: number | null }).expiresAt != null
-      ) {
-        tell([record()])
-      }
-      if (
-        name === 'hilos_account_deletion_start' ||
-        name === 'hilos_profile_flow_cancel'
-      ) {
-        tell([])
-      }
-
       return {
-        done: Promise.resolve({
-          reply:
-            options.replySchema === undefined
-              ? answer
-              : options.replySchema.parse(answer),
+        done: Promise.resolve().then(() => {
+          if (
+            name === 'hilos_account_deletion_code' &&
+            (answer as { expiresAt?: number | null }).expiresAt != null
+          ) {
+            tell([record()])
+          }
+          if (
+            name === 'hilos_account_deletion_start' ||
+            name === 'hilos_profile_flow_cancel'
+          ) {
+            tell([])
+          }
+          return {
+            reply: options.replySchema?.parse(answer) ?? answer,
+          }
         }),
       }
     },
@@ -185,7 +186,7 @@ function scriptedLifecycle(answers: Record<string, unknown>) {
 }
 
 /** A window over a scripted lifecycle and a store fed by hand. */
-function flowSetup(answers: Record<string, unknown>) {
+function flowSetup(answers: Record<string, unknown>, follow = true) {
   const connection = fakeConnection()
   const scopes = new ScopeManager()
   const { actions, sent } = scriptedLifecycle(answers)
@@ -195,10 +196,14 @@ function flowSetup(answers: Record<string, unknown>) {
   })
   store.start()
   store.applyState({ deletion: null })
-  const flow = createHilosAccountDeletionFlow({ actions }, store)
-  flow.follow()
+  const flow = createHilosAccountDeletionFlow({ actions, scopes }, store)
+  if (follow) flow.follow()
+  onTestFinished(() => {
+    flow.dispose()
+    store.dispose()
+  })
 
-  return { connection, flow, sent, store }
+  return { connection, flow, scopes, sent, store }
 }
 
 const OPENING = {
@@ -442,15 +447,56 @@ describe('the window', () => {
     expect(flow.code.get()).toBe('123456')
   })
 
-  it('closes the code step when its session record disappears', async () => {
+  it.each(['timeout', 'fail'] as const)(
+    'follows a live code step received before Continue settles with %s',
+    async (outcome) => {
+      const request = pendingSend()
+      const { flow } = flowSetup({
+        hilos_step_up_start: SKIP,
+        hilos_account_deletion_open: OPENING,
+        hilos_account_deletion_code: request.done.then(({ reply }) => reply),
+      })
+      await flow.open()
+      const sending = flow.next()
+      tell([record()])
+      expect(flow.busy.get()).toBe(true)
+
+      request.reject(
+        new ActionError('hilos_account_deletion_code', outcome, 'Send refused'),
+      )
+      await sending
+
+      expect(flow.step.get()).toBe('code')
+      expect(flow.refusal.get()).toBeNull()
+      expect(flow.submitAvailable.get()).toBe(true)
+      expect(flow.busy.get()).toBe(false)
+    },
+  )
+
+  it('holds the code step when its record disappears and stays disabled when it returns', async () => {
     tell([record()])
-    const { flow } = flowSetup({
+    const { flow, sent } = flowSetup({
       hilos_step_up_start: SKIP,
       hilos_account_deletion_open: OPENING,
     })
     await flow.open()
+    flow.code.set('302302')
     tell([])
+    expect(flow.step.get()).toBe('code')
+    expect(flow.notice.get()).toEqual({
+      kind: 'deleted',
+      text: COPY.stepCanceled,
+    })
+    expect(flow.submitAvailable.get()).toBe(false)
+    expect(flow.code.get()).toBe('302302')
+
+    tell([record()])
+    expect(flow.submitAvailable.get()).toBe(false)
+    await flow.start()
+    await flow.sendAgain()
+    flow.close()
     expect(flow.step.get()).toBe('closed')
+    expect(sent).toHaveLength(2)
   })
 
   it('waits for its own pending action when its record disappears', async () => {
@@ -468,24 +514,86 @@ describe('the window', () => {
     const sending = flow.sendAgain()
     tell([])
     expect(flow.step.get()).toBe('code')
+    expect(flow.notice.get()).toBeNull()
+    expect(flow.submitAvailable.get()).toBe(true)
     release({ sent: false, resendAt: LOCAL_NOW, expiresAt: null })
     await sending
     expect(flow.step.get()).toBe('code')
+    expect(flow.notice.get()?.text).toBe(COPY.stepCanceled)
+    expect(flow.submitAvailable.get()).toBe(false)
   })
 
   it('cancels the session flow from the code step and closes on the answer', async () => {
     tell([record()])
+    const request = pendingSend()
     const { flow, sent } = flowSetup({
       hilos_step_up_start: SKIP,
       hilos_account_deletion_open: OPENING,
+      hilos_profile_flow_cancel: request.done.then(({ reply }) => reply),
     })
     await flow.open()
     flow.close()
-    await vi.waitFor(() => expect(flow.step.get()).toBe('closed'))
+    tell([])
+    expect(flow.step.get()).toBe('code')
+    expect(flow.notice.get()).toBeNull()
     expect(sent.at(-1)).toStrictEqual({
       name: 'hilos_profile_flow_cancel',
       payload: { operation: 'delete_account' },
     })
+    request.answer({ reply: undefined })
+    await vi.waitFor(() => expect(flow.step.get()).toBe('closed'))
+  })
+
+  it.each([true, false])(
+    'closes on a page turn without discarding the code when the modal hears first: %s',
+    async (modalFirst) => {
+      tell([record()])
+      const { flow, sent } = flowSetup(
+        {
+          hilos_step_up_start: SKIP,
+          hilos_account_deletion_open: OPENING,
+        },
+        !modalFirst,
+      )
+      const modal = createModalController({ onClose: () => flow.close() })
+      modal.reset()
+      onTestFinished(modal.release)
+      if (modalFirst) flow.follow()
+      await flow.open()
+      expect(flow.step.get()).toBe('code')
+      turnThePage()
+      expect(flow.step.get()).toBe('closed')
+      expect(sent).toHaveLength(2)
+      await flow.open()
+      expect(flow.step.get()).toBe('code')
+    },
+  )
+
+  it.each(['person', 'session'] as const)(
+    'closes on a change of %s without discarding the code',
+    async (reason) => {
+      tell([record()])
+      const { flow, sent } = flowSetup({
+        hilos_step_up_start: SKIP,
+        hilos_account_deletion_open: OPENING,
+      })
+      await flow.open()
+      turnThePage(reason)
+      expect(flow.step.get()).toBe('closed')
+      expect(sent).toHaveLength(2)
+    },
+  )
+
+  it('closes on a replacement page scope without discarding the code', async () => {
+    tell([record()])
+    const { flow, scopes, sent } = flowSetup({
+      hilos_step_up_start: SKIP,
+      hilos_account_deletion_open: OPENING,
+    })
+    await flow.open()
+    scopes.openPage('profile')
+    expect(flow.step.get()).toBe('closed')
+    expect(sent).toHaveLength(2)
   })
 
   it('keeps the code window open when canceling its flow is refused', async () => {
@@ -513,7 +621,7 @@ describe('the window', () => {
     tell([record()])
     flow.dispose()
     tell([])
-    expect(flow.step.get()).toBe('code')
+    expect(flow.step.get()).toBe('closed')
     expect(
       sent.every((entry) => entry.name !== 'hilos_profile_flow_cancel'),
     ).toBe(true)
@@ -637,6 +745,37 @@ describe('the window', () => {
     expect(flow.step.get()).toBe('code')
     expect(flow.refusal.get()).toBe('Invalid or expired code')
     expect(flow.code.get()).toBe('000000')
+    expect(flow.submitAvailable.get()).toBe(true)
+    tell([])
+    expect(flow.notice.get()?.text).toBe(COPY.stepCanceled)
+  })
+
+  it('observes state and record changes after a refused start', async () => {
+    tell([record()])
+    const request = pendingSend()
+    const { flow, store } = flowSetup({
+      hilos_step_up_start: SKIP,
+      hilos_account_deletion_open: OPENING,
+      hilos_account_deletion_start: request.done.then(({ reply }) => reply),
+    })
+    await flow.open()
+    const starting = flow.start()
+    tell([])
+    expect(flow.notice.get()).toBeNull()
+    request.reject(
+      new ActionError(
+        'hilos_account_deletion_start',
+        'fail',
+        'Invalid or expired code',
+      ),
+    )
+    await starting
+    expect(flow.step.get()).toBe('code')
+    expect(flow.refusal.get()).toBe('Invalid or expired code')
+    expect(flow.notice.get()?.text).toBe(COPY.stepCanceled)
+    expect(flow.submitAvailable.get()).toBe(false)
+    store.applyState(wireScheduled())
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyScheduled)
   })
 
   it('toasts the late refusal of a start whose window closed (HIL-2657)', async () => {
@@ -653,7 +792,7 @@ describe('the window', () => {
     await flow.next()
     flow.code.set('000000')
     const starting = flow.start()
-    flow.close()
+    turnThePage()
     refuse(
       new ActionError(
         'hilos_account_deletion_start',
@@ -672,7 +811,7 @@ describe('the window', () => {
     hilosToasts.clear()
   })
 
-  it('closes a window on step 1 when another tab schedules deletion', async () => {
+  it('holds the explanation when another tab schedules deletion', async () => {
     const { flow, store } = flowSetup({
       hilos_step_up_start: SKIP,
       hilos_account_deletion_open: OPENING,
@@ -681,39 +820,113 @@ describe('the window', () => {
 
     store.applyState(wireScheduled())
 
+    expect(flow.step.get()).toBe('explain')
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyScheduled)
+    expect(flow.submitAvailable.get()).toBe(false)
+  })
+
+  it('keeps an opening hidden when another tab schedules while it waits', async () => {
+    const request = pendingSend()
+    const { flow, store } = flowSetup({
+      hilos_step_up_start: request.done.then(({ reply }) => reply),
+    })
+    const opening = flow.open()
+    expect(flow.step.get()).toBe('opening')
+    store.applyState(wireScheduled())
+    request.answer({ reply: SKIP })
+    await opening
     expect(flow.step.get()).toBe('closed')
   })
 
-  it('closes a window on the code step when another browser schedules deletion', async () => {
+  it('does not advance from confirmation when deletion was scheduled while confirming', async () => {
+    const request = pendingSend()
+    const { flow, store, sent } = flowSetup({
+      hilos_step_up_start: ASK,
+      hilos_step_up_confirm: request.done.then(({ reply }) => reply),
+    })
+    await flow.open()
+    flow.stepUp.password.set('secret')
+    const confirming = flow.confirmStepUp()
+    store.applyState(wireScheduled())
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyScheduled)
+    expect(flow.submitAvailable.get()).toBe(false)
+    request.answer({ reply: undefined })
+    await confirming
+    await flow.confirmStepUp()
+    expect(flow.step.get()).toBe('step-up')
+    expect(sent.map(({ name }) => name)).toEqual([
+      'hilos_step_up_start',
+      'hilos_step_up_confirm',
+    ])
+  })
+
+  it('does not advance from the explanation when deletion was scheduled while sending a code', async () => {
+    const request = pendingSend()
+    const { flow, store, sent } = flowSetup({
+      hilos_step_up_start: SKIP,
+      hilos_account_deletion_open: OPENING,
+      hilos_account_deletion_code: request.done.then(({ reply }) => reply),
+    })
+    await flow.open()
+    const sending = flow.next()
+    store.applyState(wireScheduled())
+    tell([record()])
+    request.answer({ reply: undefined })
+    await sending
+    await flow.next()
+    expect(flow.step.get()).toBe('explain')
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyScheduled)
+    expect(sent).toHaveLength(3)
+  })
+
+  it('prefers the scheduling notice after the code step disappears and stays disabled', async () => {
     tell([record()])
     const { flow, store } = flowSetup({
       hilos_step_up_start: SKIP,
       hilos_account_deletion_open: OPENING,
     })
     await flow.open()
+    tell([])
+    expect(flow.notice.get()?.text).toBe(COPY.stepCanceled)
     store.applyState(wireScheduled())
-    expect(flow.step.get()).toBe('closed')
+    expect(flow.step.get()).toBe('code')
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyScheduled)
+    store.applyState({ deletion: null })
+    tell([record()])
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyScheduled)
+    expect(flow.submitAvailable.get()).toBe(false)
   })
 
-  it("shows in progress when state arrives during this window's start", async () => {
-    tell([record()])
-    let release!: (value: unknown) => void
-    const waiting = new Promise<unknown>((resolve) => {
-      release = resolve
-    })
-    const { flow, store } = flowSetup({
-      hilos_step_up_start: SKIP,
-      hilos_account_deletion_open: OPENING,
-      hilos_account_deletion_start: waiting,
-    })
-    await flow.open()
-    const starting = flow.start()
-    store.applyState(wireScheduled())
-    expect(flow.step.get()).toBe('in-progress')
-    release([])
-    await starting
-    expect(flow.step.get()).toBe('in-progress')
-  })
+  it.each([true, false])(
+    'waits for its start reply with group echo first: %s',
+    async (groupFirst) => {
+      tell([record()])
+      let release!: (value: unknown) => void
+      const waiting = new Promise<unknown>((resolve) => {
+        release = resolve
+      })
+      const { flow, store } = flowSetup({
+        hilos_step_up_start: SKIP,
+        hilos_account_deletion_open: OPENING,
+        hilos_account_deletion_start: waiting,
+      })
+      await flow.open()
+      const starting = flow.start()
+      const echo = [() => store.applyState(wireScheduled()), () => tell([])]
+      if (!groupFirst) echo.reverse()
+      for (const deliver of echo) {
+        deliver()
+        expect(flow.step.get()).toBe('code')
+        expect(flow.notice.get()).toBeNull()
+        expect(flow.submitAvailable.get()).toBe(true)
+      }
+      release([])
+      await starting
+      expect(flow.step.get()).toBe('in-progress')
+      expect(flow.scheduledDeletion.get()).toEqual(wireScheduled().deletion)
+      expect(flow.submitAvailable.get()).toBe(true)
+    },
+  )
 
   it('shows in progress on its start answer without waiting for state', async () => {
     tell([record()])
@@ -721,7 +934,7 @@ describe('the window', () => {
     const waiting = new Promise<unknown>((resolve) => {
       release = resolve
     })
-    const { flow } = flowSetup({
+    const { flow, store } = flowSetup({
       hilos_step_up_start: SKIP,
       hilos_account_deletion_open: OPENING,
       hilos_account_deletion_start: waiting,
@@ -733,17 +946,96 @@ describe('the window', () => {
     release([])
     await starting
     expect(flow.step.get()).toBe('in-progress')
+    expect(flow.scheduledDeletion.get()).toBeNull()
+    expect(flow.submitAvailable.get()).toBe(true)
+    store.applyState(wireScheduled())
+    store.applyState({ deletion: null })
+    expect(flow.scheduledDeletion.get()).toEqual(wireScheduled().deletion)
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyCanceled)
+    expect(flow.submitAvailable.get()).toBe(false)
   })
 
-  it('closes "in progress" when the deletion is called off in another tab', async () => {
-    const { flow, store } = flowSetup({})
+  it.each(['success', 'refusal', 'echo then refusal', 'leave'] as const)(
+    'cancels its acknowledged start before the dates arrive: %s',
+    async (outcome) => {
+      tell([record()])
+      const request = pendingSend()
+      const { flow, sent, store } = flowSetup({
+        hilos_step_up_start: SKIP,
+        hilos_account_deletion_open: OPENING,
+        hilos_account_deletion_cancel: request.done.then(({ reply }) => reply),
+      })
+      await flow.open()
+      await flow.start()
+      expect(flow.submitAvailable.get()).toBe(true)
+      expect(flow.scheduledDeletion.get()).toBeNull()
+
+      const canceling = flow.cancel()
+      await flow.cancel()
+      expect(flow.busy.get()).toBe(true)
+      expect(
+        sent.filter(({ name }) => name === 'hilos_account_deletion_cancel'),
+      ).toHaveLength(1)
+
+      if (outcome === 'leave') turnThePage('session')
+      if (outcome === 'echo then refusal') {
+        store.applyState(wireScheduled())
+        store.applyState({ deletion: null })
+        expect(flow.scheduledDeletion.get()).toEqual(wireScheduled().deletion)
+        expect(flow.notice.get()).toBeNull()
+      }
+
+      if (outcome === 'refusal' || outcome === 'echo then refusal') {
+        request.reject(
+          new ActionError(
+            'hilos_account_deletion_cancel',
+            'fail',
+            'This account is being deleted.',
+          ),
+        )
+        await canceling
+        expect(flow.step.get()).toBe('in-progress')
+        expect(flow.refusal.get()).toBe('This account is being deleted.')
+        expect(flow.busy.get()).toBe(false)
+        if (outcome === 'refusal') {
+          store.applyState(wireScheduled())
+          expect(flow.scheduledDeletion.get()).toEqual(wireScheduled().deletion)
+          expect(flow.submitAvailable.get()).toBe(true)
+          expect(flow.notice.get()).toBeNull()
+        } else {
+          expect(flow.scheduledDeletion.get()).toEqual(wireScheduled().deletion)
+          expect(flow.notice.get()?.text).toBe(COPY.alreadyCanceled)
+          expect(flow.submitAvailable.get()).toBe(false)
+        }
+      } else {
+        request.answer({ reply: undefined })
+        await canceling
+        expect(flow.step.get()).toBe('closed')
+        store.applyState(wireScheduled())
+        expect(flow.step.get()).toBe('closed')
+      }
+    },
+  )
+
+  it('holds the scheduled dates when the deletion is called off in another tab', async () => {
+    const { flow, sent, store } = flowSetup({})
     store.applyState(wireScheduled())
     await flow.open()
     expect(flow.step.get()).toBe('in-progress')
 
     store.applyState({ deletion: null })
 
-    expect(flow.step.get()).toBe('closed')
+    expect(flow.step.get()).toBe('in-progress')
+    expect(flow.scheduledDeletion.get()).toEqual(wireScheduled().deletion)
+    expect(flow.notice.get()?.text).toBe(COPY.alreadyCanceled)
+    expect(flow.submitAvailable.get()).toBe(false)
+    store.applyState(wireScheduled())
+    await flow.cancel()
+    expect(sent).toHaveLength(0)
+    flow.close()
+    await flow.open()
+    expect(flow.notice.get()).toBeNull()
+    expect(flow.submitAvailable.get()).toBe(true)
   })
 
   it('calls it off with one press and closes', async () => {
@@ -758,6 +1050,42 @@ describe('the window', () => {
     ])
     expect(flow.step.get()).toBe('closed')
   })
+
+  it.each([true, false])(
+    'holds its cancellation echo through the reply (accepted: %s)',
+    async (accepted) => {
+      const request = pendingSend()
+      const { flow, store } = flowSetup({
+        hilos_account_deletion_cancel: request.done.then(({ reply }) => reply),
+      })
+      store.applyState(wireScheduled())
+      await flow.open()
+      const canceling = flow.cancel()
+      store.applyState({ deletion: null })
+      expect(flow.step.get()).toBe('in-progress')
+      expect(flow.scheduledDeletion.get()).toEqual(wireScheduled().deletion)
+      expect(flow.notice.get()).toBeNull()
+      expect(flow.submitAvailable.get()).toBe(true)
+      if (accepted) {
+        request.answer({ reply: undefined })
+        await canceling
+        expect(flow.step.get()).toBe('closed')
+      } else {
+        request.reject(
+          new ActionError(
+            'hilos_account_deletion_cancel',
+            'fail',
+            'This account is being deleted.',
+          ),
+        )
+        await canceling
+        expect(flow.step.get()).toBe('in-progress')
+        expect(flow.refusal.get()).toBe('This account is being deleted.')
+        expect(flow.notice.get()?.text).toBe(COPY.alreadyCanceled)
+        expect(flow.submitAvailable.get()).toBe(false)
+      }
+    },
+  )
 
   it('keeps "in progress" and says the refusal when Keep my account is refused', async () => {
     const { flow, sent, store } = flowSetup({
@@ -802,7 +1130,7 @@ describe('the window', () => {
 
     store.applyState(wireScheduled())
 
-    expect(flow.step.get()).toBe('explain')
+    expect(flow.step.get()).toBe('closed')
   })
 
   it('lands on the refusal when the window cannot open', async () => {

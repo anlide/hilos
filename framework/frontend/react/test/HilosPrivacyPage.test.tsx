@@ -151,7 +151,12 @@ describe('HilosPrivacyPage', () => {
         const { unmount } = render(
           <HilosPrivacyPage context={eraseContext(connection, actions)} />,
         )
-        return { confirm: erase, update: policyUpdate, find: byId, unmount }
+        return {
+          confirm: erase,
+          update: policyUpdate,
+          find: byId,
+          unmount,
+        }
       },
     ))
 
@@ -304,11 +309,91 @@ describe('HilosPrivacyPage', () => {
     )
     await erase()
 
+    expect(
+      byId('privacy-erase-error')?.querySelector('[role="alert"]')?.textContent,
+    ).toContain('Session is gone')
+    expect(byId('privacy-erase-done')).toBeNull()
+    expect(byId('privacy-erase-partial')).toBeNull()
+    await act(async () => {
+      fireEvent.click(byId('privacy-erase-cancel')!)
+    })
+
     expect(byId('privacy-erase-partial')?.textContent).toContain(
       'Session is gone',
     )
     // What the browser half did stands: the outcome still names it.
     expect(byId('privacy-erase-done')?.textContent).toContain('were erased')
+  })
+
+  it('retries in the same confirmation and reports swept labels in opening order', async () => {
+    const theme = browserValue({
+      store: 'local',
+      key: 'demo.theme',
+      label: 'Theme',
+    })
+    const filter = browserValue({
+      store: 'local',
+      key: 'demo.filter',
+      label: 'Filter',
+    })
+    let blockedKey = theme.key
+    const storage = localStorage
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.getItem(key),
+      setItem: (key: string, value: string) => storage.setItem(key, value),
+      removeItem(key: string) {
+        if (key === blockedKey) throw new Error('Storage unavailable')
+        storage.removeItem(key)
+      },
+    })
+    try {
+      const actions = fakeActions(Promise.resolve({}))
+      vi.mocked(actions.dispatch).mockImplementationOnce(() =>
+        handle(
+          Promise.reject(
+            new ActionError('hilos_browser_erase', 'fail', 'Session is gone'),
+          ),
+        ),
+      )
+      const connection = fakeConnection()
+      const context = eraseContext(connection, actions)
+      const { rerender } = render(
+        <HilosPrivacyPage context={context} values={[theme, filter]} />,
+      )
+      localStorage.setItem('demo.filter', 'active')
+      localStorage.setItem('demo.theme', 'dark')
+      await erase()
+
+      expect(localStorage.getItem('demo.filter')).toBeNull()
+      expect(localStorage.getItem('demo.theme')).toBe('dark')
+      expect(byId('privacy-erase-done')).toBeNull()
+      rerender(<HilosPrivacyPage context={context} values={[]} />)
+      expect(byId('privacy-erase-list')?.textContent).toContain('Theme')
+      expect(byId('privacy-erase-list')?.textContent).toContain('Filter')
+      blockedKey = filter.key
+      await act(async () => {
+        fireEvent.click(byId('privacy-erase-confirm')!)
+      })
+
+      expect(actions.dispatch).toHaveBeenCalledTimes(2)
+      expect(localStorage.getItem('demo.theme')).toBeNull()
+      expect(byId('privacy-erase-confirm')).toBeNull()
+      expect(byId('privacy-erase-done')?.textContent).toContain(
+        'a new one begun',
+      )
+      expect(byId('privacy-erase-partial')).toBeNull()
+      expect(
+        [...document.querySelectorAll('[data-id="privacy-erase-done"] li')].map(
+          (item) => item.textContent,
+        ),
+      ).toEqual([
+        ...HILOS_BROWSER_VALUES.map(({ label }) => label),
+        'Theme',
+        'Filter',
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 
@@ -812,6 +897,10 @@ it.each([
           new ActionError('hilos_browser_erase', 'fail', 'Session is gone'),
         )
     })
+    if (outcome === 'partial') {
+      expect(policyNode('privacy-erase-done')).toBeNull()
+      await policyUpdate(() => policyNode('privacy-erase-cancel')!.click())
+    }
     const done = policyNode('privacy-erase-done')!
     expect(live.contains(done)).toBe(true)
     expect(done.classList.contains(color)).toBe(true)

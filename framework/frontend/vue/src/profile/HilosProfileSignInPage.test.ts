@@ -703,7 +703,7 @@ describe('profile sign-in page dialogs', () => {
     },
   )
 
-  it('announces a refused unlink inside the dialog and closes if another tab removes its method', async () => {
+  it('announces a refused unlink and disables Remove if another tab removes its method', async () => {
     const world = setup()
     world.dispatch.mockImplementationOnce(() => ({
       loading: createSignal(false),
@@ -727,13 +727,88 @@ describe('profile sign-in page dialogs', () => {
     expect(
       byId('profile-unlink-modal').querySelector('[aria-live="assertive"]'),
     ).not.toBeNull()
+    const modal = byId('profile-unlink-modal')
     world.setMethods(methods.slice(1))
+    await flushPromises()
+    expect(byId('profile-unlink-modal')).toBe(modal)
+    const notice = byId('profile-unlink-notice')
+    expect(notice.closest('[role="status"]')).not.toBeNull()
+    expect(notice.textContent).toContain(
+      'This sign-in method is no longer available to remove.',
+    )
+    expect((byId('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+    expect((byId('identity-unlink-cancel') as HTMLButtonElement).disabled).toBe(
+      false,
+    )
+  })
+
+  it('keeps the title and remaining ways from the opening when those names change', async () => {
+    const passkey = {
+      ...passkeyOnly[0]!,
+      deviceName: 'Laptop key',
+      addedAt: 1767227400000,
+    }
+    const world = setup(NO_STEP, [passkey, ...methods])
+    await world.wrapper
+      .get('[data-identity-key="3"] [data-id="identity-unlink"]')
+      .trigger('click')
+
+    world.setMethods([
+      { ...passkey, deviceName: 'Renamed key' },
+      methods[0]!,
+      magicLink[0]!,
+    ])
+    await flushPromises()
+
+    expect(document.querySelector('.modal-title')?.textContent).toBe(
+      'Remove Laptop key?',
+    )
+    expect(byId('profile-unlink-modal').textContent).toContain(
+      'You can still use: Password, Phone.',
+    )
+    expect(byId('profile-unlink-notice').textContent).toContain(
+      'Your ways to sign in changed. Close this window and confirm again.',
+    )
+    const confirm = byId('identity-unlink-yes') as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    confirm.click()
+    expect(world.dispatch).not.toHaveBeenCalled()
+  })
+
+  it('holds the unlink snapshot through its own removal echo until success', async () => {
+    const world = setup()
+    let succeed!: () => void
+    world.dispatch.mockImplementationOnce(() => ({
+      loading: createSignal(false),
+      done: new Promise((resolve) => {
+        succeed = () => resolve({})
+      }),
+    }))
+    await world.wrapper.get('[data-id="identity-unlink"]').trigger('click')
+    const modal = byId('profile-unlink-modal')
+    byId('identity-unlink-yes').click()
+    world.setMethods(methods.slice(1))
+    await flushPromises()
+
+    expect(byId('profile-unlink-modal')).toBe(modal)
+    expect(modal.textContent).toContain('You can still use: Phone.')
+    expect(
+      document.querySelector('[data-id="profile-unlink-notice"]'),
+    ).toBeNull()
+    const confirm = byId('identity-unlink-yes') as HTMLButtonElement
+    expect(confirm.getAttribute('aria-busy')).toBe('true')
+    expect(confirm.disabled).toBe(false)
+
+    succeed()
     await flushPromises()
     expect(
       document.querySelector('[data-id="profile-unlink-modal"]'),
     ).toBeNull()
   })
-  it('closes the unlink window on a page turn with its unlink in flight, and opens it again only after the reply', async () => {
+
+  it('opens a fresh unlink after a page turn and toasts the earlier opening’s late refusal', async () => {
     const world = setup()
     let reject!: (reason: unknown) => void
     world.dispatch.mockImplementationOnce(() => ({
@@ -752,22 +827,19 @@ describe('profile sign-in page dialogs', () => {
       document.querySelector('[data-id="profile-unlink-modal"]'),
     ).toBeNull()
     await world.wrapper.find('[data-id="identity-unlink"]').trigger('click')
-    expect(
-      document.querySelector('[data-id="profile-unlink-modal"]'),
-    ).toBeNull()
+    const reopened = byId('profile-unlink-modal')
+    expect((byId('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(
+      false,
+    )
+    expect(byId('identity-unlink-yes').getAttribute('aria-busy')).toBeNull()
     reject(new ActionError('unlink', 'fail', 'Refused late.'))
     await flushPromises()
-    expect(
-      document.querySelector('[data-id="profile-unlink-modal"]'),
-    ).toBeNull()
+    expect(byId('profile-unlink-modal')).toBe(reopened)
+    expect(reopened.textContent).not.toContain('Refused late.')
     expect(hilosToasts.toasts.get()).toMatchObject([
       { message: 'Refused late.', severity: 'error' },
     ])
     hilosToasts.clear()
-    await world.wrapper.find('[data-id="identity-unlink"]').trigger('click')
-    expect(byId('profile-unlink-modal').textContent).not.toContain(
-      'Refused late.',
-    )
   })
   it('opens the confirmed password flow and leaves it open on another tab’s update', async () => {
     const world = setup()

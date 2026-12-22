@@ -237,9 +237,20 @@ function setMethods(
     upsertIdentity(scopes, method)
     return ref
   })
+  const passkeyCredentials = current.flatMap((method) => {
+    if (method.type !== 'passkey' || method.addedAt === null) return []
+    const id = Number(method.key)
+    const ref = { type: 'passkeyCredentials', id }
+    page.entities.upsert(ref, {
+      identityId: id,
+      label: method.deviceName,
+      createdAt: method.addedAt,
+    })
+    return [ref]
+  })
   page.lists.upsert(HILOS_PROFILE_IDENTITIES_LIST, 1, {
     identities,
-    passkeyCredentials: [],
+    passkeyCredentials,
   })
 }
 
@@ -570,16 +581,16 @@ function setup(
   context.scopes.session.data.set('authMethods', offered)
   setMethods(context.scopes, methods)
   const router = profileSectionFixture(context.scopes, 'hilos_profile_sign_in')
-  const page = (
+  const page = (next: HilosAuthContext) => (
     <StrictMode>
       <HilosConnectionInteractionContext.Provider value={interaction}>
         <HilosRouterContext.Provider value={router}>
-          <HilosProfileSignInPage context={context} />
+          <HilosProfileSignInPage context={next} />
         </HilosRouterContext.Provider>
       </HilosConnectionInteractionContext.Provider>
     </StrictMode>
   )
-  const { unmount: unmountPage } = render(page)
+  const { unmount: unmountPage, rerender } = render(page(context))
   const node = (id: string) =>
     document.querySelector(`[data-id="${id}"]`) as HTMLElement
   return {
@@ -587,6 +598,7 @@ function setup(
     listeners,
     emit,
     node,
+    refreshContext: () => rerender(page({ ...context })),
     identityList: () =>
       context.scopes.pageListSignal(HILOS_PROFILE_IDENTITIES_LIST).get(),
     updateIdentity: (method: HilosProfileSignInMethod) =>
@@ -721,6 +733,125 @@ it('warns a passkey-only account with a button per offered way and drops it when
   expect(node('profile-sign-in-passkey-only-none')).toBeNull()
   setMethods([...PASSKEY_ONLY, ...MAGIC_LINK])
   expect(node('profile-sign-in-passkey-only')).toBeNull()
+})
+
+it('keeps a refused unlink open and disables Remove when another tab removes its method', async () => {
+  const { dispatch, node, setMethods } = setup(NO_STEP, LINK_AND_PASSKEY)
+  fireEvent.click(
+    document.querySelector('[data-id="identity-unlink"]') as HTMLElement,
+  )
+  dispatch.mockImplementationOnce(
+    () =>
+      ({
+        loading: createSignal(false),
+        done: Promise.reject(
+          new ActionError(
+            PROFILE_UNLINK_IDENTITY_ACTION,
+            'fail',
+            'You cannot remove your only login method',
+          ),
+        ),
+      }) as never,
+  )
+
+  await act(async () => {
+    fireEvent.click(node('identity-unlink-yes'))
+  })
+  const modal = node('profile-unlink-modal')
+  setMethods(LINK_AND_PASSKEY.slice(1))
+
+  expect(node('profile-unlink-modal')).toBe(modal)
+  expect(modal.textContent).toContain(
+    'You cannot remove your only login method',
+  )
+  expect(
+    node('profile-unlink-notice')?.closest('[role="status"]'),
+  ).not.toBeNull()
+  expect(node('profile-unlink-notice')?.textContent).toContain(
+    'This sign-in method is no longer available to remove.',
+  )
+  expect((node('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(true)
+  expect((node('identity-unlink-cancel') as HTMLButtonElement).disabled).toBe(
+    false,
+  )
+})
+
+it('keeps the unlink title and remaining ways from the opening when they change', () => {
+  const passkey = {
+    ...PASSKEY_ONLY[0]!,
+    deviceName: 'Laptop key',
+    addedAt: 1767227400000,
+  }
+  const { node, refreshContext, setMethods } = setup(NO_STEP, [
+    passkey,
+    ...PROFILE_METHODS.slice(0, 2),
+  ])
+  fireEvent.click(
+    document.querySelector(
+      '[data-identity-key="3"] [data-id="identity-unlink"]',
+    ) as HTMLElement,
+  )
+  const body = node('profile-unlink-modal')
+  const remaining = body.textContent!.split('You can still use: ')[1]!.trim()
+
+  refreshContext()
+  expect(node('profile-unlink-modal')).toBe(body)
+  expect((node('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(
+    false,
+  )
+
+  setMethods([
+    { ...passkey, deviceName: 'Renamed key' },
+    PROFILE_METHODS[0]!,
+    { ...PROFILE_METHODS[1]!, identifier: '+15559999999' },
+  ])
+
+  expect(document.querySelector('.modal-title')?.textContent).toBe(
+    'Remove Laptop key?',
+  )
+  expect(node('profile-unlink-modal').textContent).toContain(
+    `You can still use: ${remaining}`,
+  )
+  expect(node('profile-unlink-notice')?.textContent).toContain(
+    'Your ways to sign in changed. Close this window and confirm again.',
+  )
+  expect(
+    node('profile-unlink-notice')?.closest('[role="status"]'),
+  ).not.toBeNull()
+  expect((node('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(true)
+})
+
+it('holds the unlink snapshot through its own removal echo until success', async () => {
+  const { dispatch, node, setMethods } = setup(NO_STEP, LINK_AND_PASSKEY)
+  fireEvent.click(
+    document.querySelector('[data-id="identity-unlink"]') as HTMLElement,
+  )
+  let succeed!: () => void
+  dispatch.mockImplementationOnce(
+    () =>
+      ({
+        loading: createSignal(false),
+        done: new Promise((resolve) => {
+          succeed = () => resolve({})
+        }),
+      }) as never,
+  )
+  const modal = node('profile-unlink-modal')
+  const body = modal.textContent
+
+  await act(async () => {
+    fireEvent.click(node('identity-unlink-yes'))
+  })
+  setMethods(LINK_AND_PASSKEY.slice(1))
+
+  expect(node('profile-unlink-modal')).toBe(modal)
+  expect(modal.textContent).toBe(body)
+  expect(node('profile-unlink-notice')).toBeNull()
+  expect(node('identity-unlink-yes').getAttribute('aria-busy')).toBe('true')
+  await act(async () => {
+    succeed()
+  })
+  expect(node('profile-unlink-modal')).toBeNull()
 })
 
 it('keeps the warning without buttons when nothing but a passkey is on', () => {
@@ -1015,7 +1146,7 @@ describe('profile sign-in page locks a pressed button at once and the others by 
     expect(node('profile-unlink-modal')).toBeNull()
   })
 
-  it('closes the unlink window on a page turn with its unlink in flight, and opens it again only after the reply', async () => {
+  it('opens a fresh unlink after a page turn and toasts the earlier opening’s late refusal', async () => {
     const { dispatch, node } = setup(NO_STEP, LINK_AND_PASSKEY)
     const unlink = () =>
       fireEvent.click(
@@ -1031,7 +1162,9 @@ describe('profile sign-in page locks a pressed button at once and the others by 
     act(() => turnThePage())
     expect(node('profile-unlink-modal')).toBeNull()
     unlink()
-    expect(node('profile-unlink-modal')).toBeNull()
+    const fresh = node('profile-unlink-modal')
+    expect(fresh).not.toBeNull()
+    expect(fresh?.textContent).not.toContain('Refused late.')
     await act(async () => {
       removal.reject(
         new ActionError(
@@ -1041,15 +1174,11 @@ describe('profile sign-in page locks a pressed button at once and the others by 
         ),
       )
     })
-    expect(node('profile-unlink-modal')).toBeNull()
+    expect(node('profile-unlink-modal')).toBe(fresh)
+    expect(fresh?.textContent).not.toContain('Refused late.')
     expect(hilosToasts.toasts.get()).toMatchObject([
       { message: 'Refused late.', severity: 'error' },
     ])
-    unlink()
-    expect(node('profile-unlink-modal')).not.toBeNull()
-    expect(node('profile-unlink-modal')?.textContent).not.toContain(
-      'Refused late.',
-    )
   })
 
   it('locks the confirmation of the step by its own flight, not natively', async () => {

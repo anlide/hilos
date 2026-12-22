@@ -12,7 +12,15 @@ import {
   type HilosConnection,
   type HilosStaticPageNavigation,
 } from '@hilos/core/base'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
 
 import {
   legalContext,
@@ -23,6 +31,7 @@ import {
 } from '../../../core/test/legal/fixtures.js'
 import { proveBrowserErase } from '../../../core/test/legal/browserEraseWireContract.js'
 import { readWireContract } from '../../../core/test/wireContract/wireContract.js'
+import { turnThePage } from '../../../test-support/pageTurnFixtures.js'
 
 import HilosPrivacyPage from './HilosPrivacyPage.vue'
 
@@ -316,7 +325,7 @@ describe('HilosPrivacyPage', () => {
     )
   })
 
-  it('tells the truth in parts when the server half refused', async () => {
+  it('shows the refusal in the open confirmation and reports the partial erase on Cancel', async () => {
     const wrapper = mountPage(
       fakeConnection(),
       fakeActions(
@@ -327,6 +336,19 @@ describe('HilosPrivacyPage', () => {
     )
     await erase(wrapper)
 
+    const error = policyNode('privacy-erase-error')?.querySelector(
+      '[role="alert"]',
+    )
+    expect(error?.textContent).toContain('Session is gone')
+    const confirm = policyNode('privacy-erase-confirm') as HTMLButtonElement
+    expect(confirm.disabled).toBe(false)
+    expect(wrapper.find('[data-id="privacy-erase-done"]').exists()).toBe(false)
+    expect(wrapper.find('[data-id="privacy-erase-partial"]').exists()).toBe(
+      false,
+    )
+    await policyUpdate(() => policyNode('privacy-erase-cancel')!.click())
+
+    expect(policyNode('privacy-erase-confirm')).toBeNull()
     const partial = wrapper.find('[data-id="privacy-erase-partial"]')
     expect(partial.exists()).toBe(true)
     expect(partial.text()).toContain('Session is gone')
@@ -334,6 +356,75 @@ describe('HilosPrivacyPage', () => {
     expect(wrapper.find('[data-id="privacy-erase-done"]').text()).toContain(
       'were erased',
     )
+  })
+
+  it('retries in the same confirmation and reports all swept labels in opening order', async () => {
+    const theme = browserValue({
+      store: 'local',
+      key: 'demo.theme',
+      label: 'Theme',
+    })
+    const filter = browserValue({
+      store: 'local',
+      key: 'demo.filter',
+      label: 'Filter',
+    })
+    let blockedKey = theme.key
+    const storage = localStorage
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.getItem(key),
+      setItem: (key: string, value: string) => storage.setItem(key, value),
+      removeItem(key: string) {
+        if (key === blockedKey) throw new Error('Storage unavailable')
+        storage.removeItem(key)
+      },
+    })
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+
+    const actions = fakeActions(Promise.resolve({}))
+    vi.mocked(actions.dispatch).mockImplementationOnce(() =>
+      handle(
+        Promise.reject(
+          new ActionError('hilos_browser_erase', 'fail', 'Session is gone'),
+        ),
+      ),
+    )
+    const wrapper = mountPage(fakeConnection(), actions)
+    await wrapper.setProps({ values: [theme, filter] })
+    localStorage.setItem('demo.filter', 'active')
+    localStorage.setItem('demo.theme', 'dark')
+    await erase(wrapper)
+    expect(localStorage.getItem('demo.filter')).toBeNull()
+    expect(localStorage.getItem('demo.theme')).toBe('dark')
+    expect(wrapper.find('[data-id="privacy-erase-done"]').exists()).toBe(false)
+    const confirm = policyNode('privacy-erase-confirm')!
+
+    await wrapper.setProps({ values: [] })
+    expect(policyNode('privacy-erase-list')?.textContent).toContain('Theme')
+    expect(policyNode('privacy-erase-list')?.textContent).toContain('Filter')
+    blockedKey = filter.key
+    await policyUpdate(() => confirm.click())
+
+    expect(actions.dispatch).toHaveBeenCalledTimes(2)
+    expect(localStorage.getItem('demo.theme')).toBeNull()
+    expect(policyNode('privacy-erase-confirm')).toBeNull()
+    expect(wrapper.get('[data-id="privacy-erase-done"]').text()).toContain(
+      'a new one begun',
+    )
+    expect(wrapper.find('[data-id="privacy-erase-partial"]').exists()).toBe(
+      false,
+    )
+    expect(
+      wrapper
+        .findAll('[data-id="privacy-erase-done"] li')
+        .map((item) => item.text()),
+    ).toEqual([
+      ...HILOS_BROWSER_VALUES.map(({ label }) => label),
+      'Theme',
+      'Filter',
+    ])
   })
 })
 
@@ -765,6 +856,8 @@ it.each([
     expect(live.textContent?.trim()).toBe('')
     await policyUpdate(() => policyNode('privacy-erase')!.click())
     await policyUpdate(() => policyNode('privacy-erase-confirm')!.click())
+    await policyUpdate(() => turnThePage('session'))
+    expect(policyNode('privacy-erase-confirm')).toBeNull()
     expect(policyNode('privacy-erase-done')).toBeNull()
     await policyUpdate(() => {
       if (outcome === 'success') resolve({})

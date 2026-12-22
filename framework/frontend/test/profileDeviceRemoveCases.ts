@@ -8,6 +8,7 @@
 import {
   ActionError,
   createSignal,
+  hilosToasts,
   PROFILE_DEVICE_REMOVE_ACTION,
   type HilosConnection,
   type HilosProfileDevice,
@@ -17,6 +18,9 @@ import {
   type HilosPushSubscriptionStore,
 } from '@hilos/core/base'
 import type { expect, it, vi } from 'vitest'
+
+import { deferred } from '../core/test/status/fixtures.js'
+import { turnThePage } from '../test-support/pageTurnFixtures.js'
 
 /** Mount options accepted by the view framework adapter. */
 export interface ProfileDeviceMountProps {
@@ -472,8 +476,25 @@ export function registerProfileDeviceRemoveCases(
           )
           .toHaveLength(1)
 
+        await view.update({ devices: [] })
+        runner
+          .expect(view.container.querySelector('[role="dialog"]'))
+          .not.toBeNull()
+        runner.expect(dialog?.textContent).toContain('Remove Desktop Display?')
+        runner.expect(confirmButton?.getAttribute('aria-busy')).toBe('true')
+        runner
+          .expect(
+            view.container.querySelector(
+              '[data-id="profile-device-remove-notice"]',
+            ),
+          )
+          .toBeNull()
+
         resolveAction({ reply: null })
         await view.flush()
+        runner
+          .expect(view.container.querySelector('[role="dialog"]'))
+          .toBeNull()
       } finally {
         await view.unmount()
       }
@@ -690,20 +711,19 @@ export function registerProfileDeviceRemoveCases(
     },
   )
 
-  runner.it(
-    'disables confirm and shows already removed message if target disappears from props before confirmation',
-    async () => {
+  runner.it.each(['removed', 'renamed'] as const)(
+    'keeps the confirmation blocked until reopened when the device is %s',
+    async (change) => {
       const removeDevice = runner.vi?.fn()
+      const device = {
+        id: 99,
+        deviceName: 'Office Computer',
+        createdAt: 1767227400000,
+        current: false,
+        expired: false,
+      }
       const view = await mount({
-        devices: [
-          {
-            id: 99,
-            deviceName: 'Vanishing Device',
-            createdAt: 1767227400000,
-            current: false,
-            expired: false,
-          },
-        ],
+        devices: [device],
         actions: {
           removeDevice: (removeDevice ??
             (() => {})) as unknown as HilosProfileDeviceActions['removeDevice'],
@@ -719,16 +739,24 @@ export function registerProfileDeviceRemoveCases(
         const dialog =
           view.container.querySelector<HTMLElement>('[role="dialog"]')
         runner.expect(dialog).not.toBeNull()
-        runner.expect(dialog?.textContent).toContain('Remove Vanishing Device?')
+        runner.expect(dialog?.textContent).toContain('Remove Office Computer?')
+        const noticeSlot = dialog?.querySelector(
+          '[data-id="profile-device-remove-notice-slot"]',
+        )
+        runner.expect(noticeSlot?.getAttribute('aria-live')).toBe('polite')
+        runner.expect(noticeSlot?.textContent?.trim()).toBe('')
 
-        // Target disappears from props
-        await view.update({ devices: [] })
-        await view.flush()
+        await view.update({
+          devices:
+            change === 'removed'
+              ? []
+              : [{ ...device, deviceName: 'Home Computer' }],
+        })
 
-        // Modal stays open with the device name
-        runner.expect(dialog?.textContent).toContain('Remove Vanishing Device?')
-
-        // Confirm button is disabled
+        runner
+          .expect(view.container.querySelector('[role="dialog"]'))
+          .toBe(dialog)
+        runner.expect(dialog?.textContent).toContain('Remove Office Computer?')
         const confirmButton = view.container.querySelector<HTMLButtonElement>(
           '[data-id="profile-device-remove-confirm"]',
         )
@@ -737,21 +765,250 @@ export function registerProfileDeviceRemoveCases(
             confirmButton?.disabled || confirmButton?.hasAttribute('disabled'),
           )
           .toBe(true)
-
-        // Error slot displays "This device has already been removed."
-        const errorSlot = view.container.querySelector<HTMLElement>(
-          '[data-id="profile-device-remove-error"]',
-        )
+        runner.expect(confirmButton?.textContent?.trim()).toBe('Remove')
+        const message =
+          change === 'removed'
+            ? 'This device has already been removed.'
+            : 'This device changed. Close this window and confirm again.'
         runner
-          .expect(errorSlot?.textContent)
-          .toContain('This device has already been removed.')
+          .expect(
+            noticeSlot?.querySelector(
+              '[data-id="profile-device-remove-notice"]',
+            )?.textContent,
+          )
+          .toContain(message)
+        runner
+          .expect(
+            dialog?.querySelector('[data-id="profile-device-remove-error"]'),
+          )
+          .toBeNull()
+        runner
+          .expect(
+            dialog
+              ?.querySelector('[data-id="profile-device-remove-error-slot"]')
+              ?.textContent?.trim(),
+          )
+          .toBe('')
+
+        await view.update({ devices: [device] })
+        runner.expect(noticeSlot?.textContent).toContain(message)
+        runner.expect(confirmButton?.disabled).toBe(true)
 
         confirmButton?.click()
         await view.flush()
         if (removeDevice) {
           runner.expect(removeDevice).not.toHaveBeenCalled()
         }
+
+        const cancel = dialog?.querySelector<HTMLButtonElement>(
+          '.modal-footer .btn-secondary',
+        )
+        runner.expect(cancel?.disabled).toBe(false)
+        cancel?.click()
+        await view.flush()
+        runner
+          .expect(view.container.querySelector('[role="dialog"]'))
+          .toBeNull()
+
+        view.container
+          .querySelector<HTMLButtonElement>('[data-id="profile-device-remove"]')
+          ?.click()
+        await view.flush()
+        runner
+          .expect(
+            view.container.querySelector<HTMLButtonElement>(
+              '[data-id="profile-device-remove-confirm"]',
+            )?.disabled,
+          )
+          .toBe(false)
+        runner
+          .expect(
+            view.container.querySelector(
+              '[data-id="profile-device-remove-notice"]',
+            ),
+          )
+          .toBeNull()
       } finally {
+        await view.unmount()
+      }
+    },
+  )
+
+  runner.it(
+    'waits for the replacement push store and sends with the current commands',
+    async () => {
+      const refreshed = createSignal(true)
+      const pushStore: HilosPushSubscriptionStore = {
+        supported: createSignal(false),
+        permission: createSignal<HilosPushPermission>('denied'),
+        subscribed: createSignal(false),
+        endpointHash: createSignal(null),
+        refreshed,
+        busy: createSignal(false),
+        refresh: async () => {},
+        enable: async () => true,
+        disable: async () => true,
+        clear: () => {},
+      }
+      const nextRefreshed = createSignal(false)
+      const oldRemove =
+        runner.vi!.fn<HilosProfileDeviceActions['removeDevice']>()
+      const removeDevice = runner.vi!.fn(() => ({
+        requestId: 'remove',
+        loading: createSignal(false),
+        done: Promise.resolve({}),
+      }))
+      const device = {
+        id: 33,
+        deviceName: 'Laptop',
+        createdAt: 0,
+        current: false,
+        expired: false,
+      }
+      const view = await mount({
+        devices: [device],
+        pushStore,
+        actions: { removeDevice: oldRemove },
+      })
+      try {
+        view.container
+          .querySelector<HTMLButtonElement>(
+            '[data-id="profile-device-remove"]',
+          )!
+          .click()
+        await view.flush()
+        const confirm = view.container.querySelector<HTMLButtonElement>(
+          '[data-id="profile-device-remove-confirm"]',
+        )!
+        runner.expect(confirm.disabled).toBe(false)
+
+        await view.update({
+          pushStore: { ...pushStore, refreshed: nextRefreshed },
+        })
+        await view.update({ devices: [], actions: { removeDevice } })
+        refreshed.set(false)
+        refreshed.set(true)
+        await view.flush()
+        runner.expect(confirm.disabled).toBe(true)
+        runner
+          .expect(
+            view.container.querySelector(
+              '[data-id="profile-device-remove-notice"]',
+            ),
+          )
+          .toBeNull()
+
+        await view.update({ devices: [device] })
+        nextRefreshed.set(true)
+        await view.flush()
+        runner.expect(confirm.disabled).toBe(false)
+        confirm.click()
+        await view.flush()
+        runner.expect(oldRemove).not.toHaveBeenCalled()
+        runner.expect(removeDevice).toHaveBeenCalledExactlyOnceWith(device.id)
+        runner
+          .expect(view.container.querySelector('[role="dialog"]'))
+          .toBeNull()
+      } finally {
+        await view.unmount()
+      }
+    },
+  )
+
+  runner.it.each(['echo and refusal', 'late refusal', 'late success'] as const)(
+    'keeps the removal result with its opening for %s',
+    async (outcome) => {
+      const answer = deferred<boolean>()
+      const device = {
+        id: 65,
+        deviceName: 'Home Laptop',
+        createdAt: 0,
+        current: false,
+        expired: false,
+      }
+      const refusal = 'The destination could not be removed.'
+      const removeDevice = runner.vi!.fn(() => ({
+        requestId: 'remove',
+        loading: createSignal(false),
+        done: answer.promise.then((success) => {
+          if (!success)
+            throw new ActionError(PROFILE_DEVICE_REMOVE_ACTION, 'fail', refusal)
+          return {}
+        }),
+      }))
+      const view = await mount({ devices: [device], actions: { removeDevice } })
+      const open = () =>
+        view.container
+          .querySelector<HTMLButtonElement>(
+            '[data-id="profile-device-remove"]',
+          )!
+          .click()
+      const confirm = () =>
+        view.container.querySelector<HTMLButtonElement>(
+          '[data-id="profile-device-remove-confirm"]',
+        )
+      hilosToasts.clear()
+      try {
+        open()
+        await view.flush()
+        confirm()!.click()
+        await view.flush()
+        runner.expect(removeDevice).toHaveBeenCalledExactlyOnceWith(device.id)
+
+        if (outcome === 'echo and refusal') {
+          await view.update({ devices: [] })
+          runner.expect(confirm()?.getAttribute('aria-busy')).toBe('true')
+          runner
+            .expect(
+              view.container.querySelector(
+                '[data-id="profile-device-remove-notice"]',
+              ),
+            )
+            .toBeNull()
+        } else {
+          turnThePage()
+          await view.flush()
+          runner.expect(confirm()).toBeNull()
+          open()
+          await view.flush()
+          runner.expect(confirm()?.disabled).toBe(false)
+          runner.expect(confirm()?.getAttribute('aria-busy')).toBeNull()
+        }
+
+        const dialog = view.container.querySelector('[role="dialog"]')
+        runner.expect(dialog).not.toBeNull()
+        answer.resolve(outcome === 'late success')
+        await view.flush()
+
+        runner
+          .expect(view.container.querySelector('[role="dialog"]'))
+          .toBe(dialog)
+        runner.expect(confirm()?.getAttribute('aria-busy')).toBeNull()
+        const error = dialog?.querySelector(
+          '[data-id="profile-device-remove-error"]',
+        )
+        if (outcome === 'echo and refusal') {
+          runner.expect(confirm()?.disabled).toBe(true)
+          runner.expect(error?.textContent).toContain(refusal)
+          runner
+            .expect(
+              dialog?.querySelector('[data-id="profile-device-remove-notice"]')
+                ?.textContent,
+            )
+            .toContain('This device has already been removed.')
+        } else {
+          runner.expect(error).toBeNull()
+          runner.expect(confirm()?.disabled).toBe(false)
+          runner
+            .expect(hilosToasts.toasts.get())
+            .toMatchObject(
+              outcome === 'late refusal'
+                ? [{ message: refusal, severity: 'error' }]
+                : [],
+            )
+        }
+      } finally {
+        hilosToasts.clear()
         await view.unmount()
       }
     },

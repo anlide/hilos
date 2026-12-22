@@ -82,8 +82,13 @@ same from the session's standing: a strip under the navigation with the date and
 the days left, whose "Keep my account" is this cancel, and a mark by the header
 avatar ([account-standing.md](account-standing.md), *Who Draws What*).
 The window's code-sent step lives in the session ([step-up.md](step-up.md),
-*A window's step lives in the session*); its "Deletion in progress" view follows
-the person's scheduled deletion state.
+*A window's step lives in the session*). An open confirmation stays on its step
+with a notice and a disabled submit button when the code step is discarded
+elsewhere or a deletion is scheduled elsewhere. If another tab cancels the
+deletion, "Deletion in progress" keeps its original dates and disables "Keep
+my account". The profile zone still follows the live deletion state. A start
+made here moves the window to "Deletion in progress" on success, and a
+cancellation made here closes it on success.
 
 The grace period is the setting `auth.account_deletion.grace_days` — 30 by
 default, 1 to 365 (`AccountDeletionSettingsCatalog`, folded into the project's

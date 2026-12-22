@@ -5,8 +5,9 @@
 // closes. Connecting an app is a protected operation (HIL-1138): the
 // modal opens on the server's word, at the confirmation step or at the name.
 // Turned off by the administrator (HIL-1303), the page is one plate, beside a
-// removal that stands, and an open window closes when it turns off. Every
-// window is held with its body locked while its request is out (HIL-1763).
+// removal that stands. Remove app and Request removal keep their confirmation
+// open when the section turns off. The other windows close. Every window is
+// held with its body locked while its request is out (HIL-1763).
 import {
   ActionError,
   bindCodeSendProgress,
@@ -15,6 +16,7 @@ import {
   CODE_SEND_STATE_QUEUED,
   CODE_SEND_STATE_SENT,
   createSignal,
+  formatCalendarDate,
   ScopeManager,
   SIGNAL_CODE_SEND_PROGRESS,
   type ActionHandle,
@@ -28,7 +30,7 @@ import {
   mount,
   type VueWrapper,
 } from '@vue/test-utils'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
 import { profileSectionFixture } from '../../../core/test/profile/profileSectionFixture.js'
@@ -40,6 +42,7 @@ afterEach(() => {
   document.body.innerHTML = ''
   document.body.classList.remove('modal-open')
   tellSend({ state: null })
+  vi.useRealTimers()
 })
 
 enableAutoUnmount(afterEach)
@@ -856,6 +859,76 @@ describe('HilosProfileSecurityPage with a request out', () => {
   )
 })
 
+describe('HilosProfileSecurityPage removal confirmations', () => {
+  it('keeps the app name and last-app warning from the opening', async () => {
+    const { dispatched, push } = pageWorld(REPLIES, SECTION_ON)
+    await nextTick()
+    byId('profile-2fa-remove-1').click()
+    await nextTick()
+    const warning = byId('profile-2fa-remove-last')
+    typeInto('profile-2fa-proof', '123456')
+    await nextTick()
+    expect(
+      (byId('profile-2fa-remove-submit') as HTMLButtonElement).disabled,
+    ).toBe(false)
+
+    push({
+      ...SECTION_ON,
+      authenticators: [
+        { ...SECTION_ON.authenticators[0], label: 'Renamed phone' },
+        { id: 2, label: 'Tablet', createdAt: 0, lastUsedAt: null },
+      ],
+    })
+    await nextTick()
+
+    expect(document.querySelector('.modal-title')?.textContent).toBe(
+      'Remove Phone',
+    )
+    expect(byId('profile-2fa-remove-last')).toBe(warning)
+    expect(byId('profile-2fa-remove-notice').textContent).toContain(
+      'Your authenticator apps changed. Close this window and confirm again.',
+    )
+    expect(
+      (byId('profile-2fa-remove-submit') as HTMLButtonElement).disabled,
+    ).toBe(true)
+    submit('profile-2fa-remove')
+    expect(dispatched).toEqual([])
+  })
+
+  it('keeps the delayed removal date from the opening when the wait changes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const openedAt = Date.parse('2026-06-15T12:00:00Z')
+    const dayMs = 86_400_000
+    vi.setSystemTime(openedAt)
+    const { dispatched, push } = pageWorld(REPLIES, SECTION_ON)
+    await nextTick()
+    byId('profile-2fa-reset-request').click()
+    await nextTick()
+    const date = byId('profile-2fa-reset-date').querySelector('strong')
+    expect(date?.textContent).toBe(formatCalendarDate(openedAt + 8 * dayMs))
+
+    vi.setSystemTime(openedAt + dayMs)
+    push({ ...SECTION_ON, resetWait: { ...SECTION_ON.resetWait, days: 12 } })
+    await nextTick()
+
+    expect(date?.textContent).toBe(formatCalendarDate(openedAt + 8 * dayMs))
+    expect(byId('profile-2fa-reset-notice').textContent).toContain(
+      'The wait before removal changed. Close this window and confirm again.',
+    )
+    const confirm = byId('profile-2fa-reset-submit') as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    confirm.click()
+    expect(dispatched).toEqual([])
+    cancelButton().click()
+    await nextTick()
+    byId('profile-2fa-reset-request').click()
+    await nextTick()
+    expect(
+      byId('profile-2fa-reset-date').querySelector('strong')?.textContent,
+    ).toBe(formatCalendarDate(openedAt + 13 * dayMs))
+  })
+})
+
 describe('HilosProfileSecurityPage turned off by the administrator', () => {
   it('is one plate saying the apps are kept, with no apps, codes, wait or buttons', async () => {
     const { wrapper } = pageWorld(REPLIES, { ...SECTION_ON, enabled: false })
@@ -912,25 +985,104 @@ describe('HilosProfileSecurityPage turned off by the administrator', () => {
     )
   })
 
-  it('closes an open window when it turns off, and is the whole page again when it turns back on', async () => {
-    const { wrapper, push } = pageWorld(REPLIES, SECTION_ON)
-    await nextTick()
-    await wrapper.find('[data-id="profile-2fa-codes-show"]').trigger('click')
-    await nextTick()
-    expect(byId('profile-2fa-proof')).toBeTruthy()
+  it.each([
+    ['backup codes', 'profile-2fa-codes-show', 'profile-2fa-proof'],
+    ['enrollment', 'profile-2fa-add', 'profile-2fa-enroll-label'],
+    ['removal wait', 'profile-2fa-wait-edit', 'profile-2fa-wait-days'],
+  ])(
+    'closes the %s window when it turns off and restores the section when it turns back on',
+    async (_window, open, field) => {
+      const { wrapper, push } = pageWorld(REPLIES, SECTION_ON)
+      await nextTick()
+      await wrapper.get(`[data-id="${open}"]`).trigger('click')
+      await flushPromises()
+      expect(byId(field)).toBeTruthy()
 
-    push({ ...SECTION_ON, enabled: false })
-    await nextTick()
-    await nextTick()
+      push({ ...SECTION_ON, enabled: false })
+      await nextTick()
+      await nextTick()
 
-    expect(document.querySelector('[data-id="modal"]')).toBeNull()
-    expect(wrapper.find('[data-id="hilos-2fa-turned-off"]').exists()).toBe(true)
+      expect(document.querySelector('[data-id="modal"]')).toBeNull()
+      expect(wrapper.find('[data-id="hilos-2fa-turned-off"]').exists()).toBe(
+        true,
+      )
 
-    push(SECTION_ON)
-    await nextTick()
-    expect(wrapper.find('[data-id="hilos-2fa-turned-off"]').exists()).toBe(
-      false,
-    )
-    expect(wrapper.find('[data-id="profile-2fa-apps"]').exists()).toBe(true)
-  })
+      push(SECTION_ON)
+      await nextTick()
+      expect(wrapper.find('[data-id="hilos-2fa-turned-off"]').exists()).toBe(
+        false,
+      )
+      expect(wrapper.find('[data-id="profile-2fa-apps"]').exists()).toBe(true)
+    },
+  )
+
+  it.each([
+    {
+      window: 'Remove app',
+      open: 'profile-2fa-remove-1',
+      send: 'profile-2fa-remove-submit',
+      action: 'profile_second_factor_remove',
+      notice: 'profile-2fa-remove-notice',
+      message: 'This authenticator app can no longer be removed.',
+    },
+    {
+      window: 'Request removal',
+      open: 'profile-2fa-reset-request',
+      send: 'profile-2fa-reset-submit',
+      action: 'profile_second_factor_reset_request',
+      notice: 'profile-2fa-reset-notice',
+      message: 'Two-step verification removal can no longer be requested.',
+    },
+  ])(
+    'keeps $window open on turn-off before submission and during a request',
+    async ({ open, send, action, notice, message }) => {
+      const replies = { ...REPLIES }
+      const { dispatched, push } = pageWorld(replies, SECTION_ON)
+      const turnedOff = { ...SECTION_ON, enabled: false }
+      await nextTick()
+      byId(open).click()
+      await nextTick()
+      const first = byId('modal')
+      push(turnedOff)
+      await nextTick()
+
+      expect(byId('modal')).toBe(first)
+      expect(byId(notice).textContent).toContain(message)
+      expect((byId(send) as HTMLButtonElement).disabled).toBe(true)
+      expect(cancelButton().disabled).toBe(false)
+      expect(dispatched).toEqual([])
+
+      cancelButton().click()
+      push(SECTION_ON)
+      await nextTick()
+      byId(open).click()
+      await nextTick()
+      if (action === 'profile_second_factor_remove') {
+        typeInto('profile-2fa-proof', '123456')
+        await nextTick()
+      }
+      const second = byId('modal')
+      const held = holdReply(replies, action)
+      const confirm = byId(send) as HTMLButtonElement
+      confirm.click()
+      push(turnedOff)
+      await flushPromises()
+
+      expect(dispatched).toEqual([action])
+      expect(byId('modal')).toBe(second)
+      expect(confirm.getAttribute('aria-busy')).toBe('true')
+      expect(confirm.disabled).toBe(false)
+      expect(document.querySelector(`[data-id="${notice}"]`)).toBeNull()
+
+      held.refuse('Two-step verification was turned off')
+      await flushPromises()
+      expect(byId('modal')).toBe(second)
+      expect(byId(notice).textContent).toContain(message)
+      expect(byId('hilos-action-error').textContent).toContain(
+        'Two-step verification was turned off',
+      )
+      expect(confirm.disabled).toBe(true)
+      expect(cancelButton().disabled).toBe(false)
+    },
+  )
 })

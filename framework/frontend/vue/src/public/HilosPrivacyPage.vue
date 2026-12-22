@@ -7,14 +7,14 @@ protected-mode pass and dispatching the server erase. Nothing starts on render. 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
-  BROWSER_ERASE_ACTION,
-  eraseBrowserValues,
-  HILOS_BROWSER_VALUES,
+  createHilosBrowserEraseWindow,
   createHilosLegalPrivacyStore,
+  createSignal,
   describeHilosLegalPrivacyReader,
   formatHilosLegalDate,
   hilosLegalReconsentPerson,
   hilosReaderDisplay,
+  HILOS_BROWSER_VALUES,
   LEGAL_PRIVACY_COPY,
   LEGAL_RECONSENT_COPY,
   sessionAccountStanding,
@@ -36,7 +36,7 @@ import HilosLegalChanges from '../legal/HilosLegalChanges.vue'
 import HilosLegalDocumentReader from '../legal/HilosLegalDocumentReader.vue'
 import HilosLegalRevisionText from '../legal/HilosLegalRevisionText.vue'
 import { useSignal } from '../useSignal.js'
-import { useTrackedAction } from '../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../useTrackedAction.js'
 import HilosPrivacyEraseModal from './HilosPrivacyEraseModal.vue'
 
 const props = withDefaults(
@@ -53,17 +53,42 @@ const props = withDefaults(
 
 /** Everything this browser is declared to hold: the framework's list plus the project's. */
 const registry = computed(() => [...HILOS_BROWSER_VALUES, ...props.values])
+const registrySignal = createSignal(registry.value)
+watch(registry, registrySignal.set, { flush: 'sync' })
 
-/** One line per registry entry, in declaration order, as the confirmation shows them. */
-const labels = computed(() => registry.value.map((value) => value.label))
+// Keep the report with the mounted page and use the current context at dispatch.
+const eraseWindow = createHilosBrowserEraseWindow({
+  values: registrySignal,
+  actions: {
+    dispatch: (action, data, options) =>
+      props.context.actions.dispatch(action, data, options),
+  },
+  connection: {
+    get sessionCookieName() {
+      return props.context.connection.sessionCookieName
+    },
+    get sessionCookieDomain() {
+      return props.context.connection.sessionCookieDomain
+    },
+    forgetProtectedModePass: () =>
+      props.context.connection.forgetProtectedModePass(),
+  },
+})
+const eraseOpenState = useSignal(eraseWindow.openState)
+const eraseTarget = useSignal(eraseWindow.target)
+const eraseSaving = useSignal(eraseWindow.saving)
+const swept = useSignal(eraseWindow.swept)
+const eraseRefusal = useSignal(eraseWindow.refusal)
+const eraseAction = shallowRef(useTrackedAction())
+const confirming = computed({
+  get: () => eraseOpenState.value,
+  set: (open: boolean) => {
+    if (!open) eraseWindow.close()
+  },
+})
 
-const erase = useTrackedAction()
-const { busy, error } = erase
-
-const confirming = ref(false)
-
-/** What the erase did, once it has run; null while the block is still an offer. */
-const swept = ref<string[] | null>(null)
+onMounted(eraseWindow.start)
+onUnmounted(eraseWindow.dispose)
 
 const copy = LEGAL_PRIVACY_COPY
 const reconsentCopy = LEGAL_RECONSENT_COPY
@@ -154,31 +179,17 @@ async function onAccept(): Promise<void> {
   if (line.value.canAccept && (await store?.accept())) comparing.value = false
 }
 
-async function onConfirm(): Promise<void> {
-  if (busy.value) {
-    return
-  }
-
-  // 1. The browser half, first and synchronous. It cannot fail: a storage that is
-  // absent or refuses is reported as nothing swept rather than as an error.
-  const erased = eraseBrowserValues(registry.value, {
-    sessionCookieName: props.context.connection.sessionCookieName,
-    sessionCookieDomain: props.context.connection.sessionCookieDomain,
+function openErase(): void {
+  if (!eraseWindow.open()) return
+  const runner: TrackedAction = useTrackedAction({
+    isCurrent: () =>
+      eraseAction.value === runner && eraseWindow.openState.get(),
   })
+  eraseAction.value = runner
+}
 
-  // 2. The pass the connection also holds IN MEMORY and re-presents on every
-  // reconnect. Erasing only its mirror in storage would buy the admission back on
-  // the socket that comes next.
-  props.context.connection.forgetProtectedModePass()
-
-  // 3. The server half. The confirmation stays open with its button loading until
-  // this settles, and only then does the block become the outcome — either way,
-  // success or refusal. Drawing the outcome before the reply would state that this
-  // browser's session was ended while the question was still on the wire, and on a
-  // timeout it would state it wrongly for thirty seconds.
-  await erase.run(props.context.actions.dispatch(BROWSER_ERASE_ACTION, {}))
-  confirming.value = false
-  swept.value = erased
+function onConfirm(): Promise<void> {
+  return eraseWindow.submit(eraseAction.value.run)
 }
 </script>
 
@@ -242,7 +253,7 @@ async function onConfirm(): Promise<void> {
           type="button"
           class="btn btn-outline-danger btn-sm"
           data-id="privacy-erase"
-          @click="confirming = true"
+          @click="openErase"
         >
           <i class="bi bi-eraser me-1" aria-hidden="true"></i>
           Erase and sign out
@@ -254,7 +265,7 @@ async function onConfirm(): Promise<void> {
           v-if="swept !== null"
           data-id="privacy-erase-done"
           class="alert mb-0"
-          :class="error === null ? 'alert-success' : 'alert-warning'"
+          :class="eraseRefusal === null ? 'alert-success' : 'alert-warning'"
         >
           <p class="small mb-2">
             {{ swept.length }} of the things this browser kept were erased.
@@ -262,14 +273,14 @@ async function onConfirm(): Promise<void> {
           <ul class="small mb-2 ps-3">
             <li v-for="label in swept" :key="label">{{ label }}</li>
           </ul>
-          <p v-if="error === null" class="small mb-2">
+          <p v-if="eraseRefusal === null" class="small mb-2">
             This browser's session was ended and a new one begun, so the sign-in
             cookie is not the one it arrived with. Other tabs come back on the
             new one, signed out.
           </p>
           <p v-else class="small mb-2" data-id="privacy-erase-partial">
             The values above are gone, but this browser's session could not be
-            ended: {{ error }}
+            ended: {{ eraseRefusal }}
           </p>
           <p class="small mb-0">
             Nothing about your account changed. This is not account deletion.
@@ -280,8 +291,9 @@ async function onConfirm(): Promise<void> {
 
     <HilosPrivacyEraseModal
       v-model="confirming"
-      :labels="labels"
-      :busy="busy"
+      :labels="eraseTarget?.labels ?? []"
+      :busy="eraseSaving"
+      :action="eraseAction"
       @confirm="onConfirm"
     />
     <HilosModal

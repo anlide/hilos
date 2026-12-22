@@ -11,8 +11,8 @@ modal opens on the server's word, at the confirmation step or straight at the
 name.
 While the administrator has turned the factor off for everyone (HIL-1303) the
 page is one plate saying so — and, beside it, a removal that stands with its
-date and Cancel; it turns back and forth live with the policy, and a window open
-when it turns off closes.
+date and Cancel. Enroll, codes and wait close when it turns off. The two
+removal confirmations keep their snapshots and show why the action is unavailable.
 The section, its live copy and the actions are the core's
 (createHilosSecondFactorStore / createHilosSecondFactorActions); this view owns
 only the markup. The page is drawn from text — the mockup's node is a debt
@@ -21,6 +21,8 @@ only the markup. The page is drawn from text — the mockup's node is a debt
 import {
   ADD_AUTHENTICATOR_APP_OPERATION,
   createHilosSecondFactorActions,
+  createHilosSecondFactorRemoveWindow,
+  createHilosSecondFactorResetRequestWindow,
   createHilosSecondFactorStore,
   createHilosStepUpActions,
   createHilosStepUpStep,
@@ -30,7 +32,6 @@ import {
   HILOS_STEP_UP_COPY,
   sendProgressLine,
   type HilosBackupCodeEntry,
-  type HilosSecondFactorAuthenticator,
   type HilosSecondFactorContext,
   type HilosSecondFactorEnrollment,
   type HilosSecondFactorProof,
@@ -41,6 +42,7 @@ import {
   onMounted,
   onUnmounted,
   ref,
+  shallowRef,
   watch,
   type Ref,
 } from 'vue'
@@ -48,12 +50,13 @@ import {
 import HilosStepUpStep from '../auth/HilosStepUpStep.vue'
 import HilosActionError from '../HilosActionError.vue'
 import HilosBackupCodes from '../HilosBackupCodes.vue'
+import HilosEditNotice from '../HilosEditNotice.vue'
 import HilosModal from '../HilosModal.vue'
 import HilosProfileHead from './HilosProfileHead.vue'
 import HilosQrCode from '../HilosQrCode.vue'
 import LoadingButton from '../LoadingButton.vue'
 import { useSignal } from '../useSignal.js'
-import { useTrackedAction } from '../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../useTrackedAction.js'
 
 defineOptions({ name: 'HilosProfileSecurityPage' })
 
@@ -398,31 +401,39 @@ const codesSubmitDisabled = computed(() =>
 )
 
 // ---- Remove an app. ----
-const removeOpen = ref(false)
-const removeTarget = ref<HilosSecondFactorAuthenticator | null>(null)
-const removeAction = useTrackedAction()
-const removingLast = computed(() => apps.value.length === 1)
-const removeSubmitDisabled = computed(() => proofCode.value.trim() === '')
+const removeWindow = createHilosSecondFactorRemoveWindow(props.context, store)
+const removeOpenState = useSignal(removeWindow.openState)
+const removeTarget = useSignal(removeWindow.target)
+const removeSaving = useSignal(removeWindow.saving)
+const removeSubmitAvailable = useSignal(removeWindow.submitAvailable)
+const removeNotice = useSignal(removeWindow.notice)
+const removeAction = shallowRef(useTrackedAction())
+const removeOpen = computed({
+  get: () => removeOpenState.value,
+  set: (open: boolean) => {
+    if (!open) removeWindow.close()
+  },
+})
+const removeSubmitDisabled = computed(
+  () => !removeSubmitAvailable.value || proofCode.value.trim() === '',
+)
 
-function openRemove(app: HilosSecondFactorAuthenticator): void {
-  removeAction.clearError()
+onMounted(removeWindow.start)
+onUnmounted(removeWindow.dispose)
+
+function openRemove(id: number): void {
+  if (!removeWindow.open(id)) return
   resetProof()
-  removeTarget.value = app
-  removeOpen.value = true
+  const runner: TrackedAction = useTrackedAction({
+    isCurrent: () =>
+      removeAction.value === runner && removeWindow.openState.get(),
+  })
+  removeAction.value = runner
 }
 
 async function removeSubmit(): Promise<void> {
-  const target = removeTarget.value
-  if (
-    target === null ||
-    removeAction.busy.value ||
-    removeSubmitDisabled.value
-  ) {
-    return
-  }
-  if (await removeAction.run(actions.remove(target.id, proof()))) {
-    removeOpen.value = false
-  }
+  if (removeSubmitDisabled.value) return
+  await removeWindow.submit(proof(), removeAction.value.run)
 }
 
 // ---- The removal wait. ----
@@ -464,33 +475,50 @@ async function waitSubmit(): Promise<void> {
 }
 
 // ---- The delayed removal. ----
-const resetOpen = ref(false)
-const resetAction = useTrackedAction()
-const resetCancelAction = useTrackedAction()
-const resetDate = computed(() =>
-  day(Date.now() + (state.value?.resetWait.days ?? 0) * DAY_MS),
+const resetWindow = createHilosSecondFactorResetRequestWindow(
+  props.context,
+  store,
 )
+const resetOpenState = useSignal(resetWindow.openState)
+const resetTarget = useSignal(resetWindow.target)
+const resetSaving = useSignal(resetWindow.saving)
+const resetSubmitAvailable = useSignal(resetWindow.submitAvailable)
+const resetNotice = useSignal(resetWindow.notice)
+const resetAction = shallowRef(useTrackedAction())
+const resetCancelAction = useTrackedAction()
+const resetOpen = computed({
+  get: () => resetOpenState.value,
+  set: (open: boolean) => {
+    if (!open) resetWindow.close()
+  },
+})
+const resetDate = computed(() => {
+  const target = resetTarget.value
+  return target === null ? '' : day(target.openedAt + target.waitDays * DAY_MS)
+})
+
+onMounted(resetWindow.start)
+onUnmounted(resetWindow.dispose)
 
 function openReset(): void {
-  resetAction.clearError()
-  resetOpen.value = true
+  if (!resetWindow.open()) return
+  const runner: TrackedAction = useTrackedAction({
+    isCurrent: () =>
+      resetAction.value === runner && resetWindow.openState.get(),
+  })
+  resetAction.value = runner
 }
 
-async function resetSubmit(): Promise<void> {
-  if (resetAction.busy.value) {
-    return
-  }
-  if (await resetAction.run(actions.requestReset())) {
-    resetOpen.value = false
-  }
+function resetSubmit(): Promise<void> {
+  return resetWindow.submit(resetAction.value.run)
 }
 
 function cancelReset(): void {
   void resetCancelAction.run(actions.cancelReset())
 }
 
-// Turned off, the section has none of the windows' actions any more: every
-// window closes, and an opening still out drops its answer when it comes.
+// Turn-off dismisses enroll, codes and wait. The removal confirmations
+// explain the change inside the window.
 watch(view, (current) => {
   if (current !== 'turnedOff') {
     return
@@ -498,9 +526,7 @@ watch(view, (current) => {
   if (enrollStep.value === 'opening') enrollStep.value = 'name'
   enrollOpen.value = false
   codesOpen.value = false
-  removeOpen.value = false
   waitOpen.value = false
-  resetOpen.value = false
 })
 </script>
 
@@ -562,7 +588,7 @@ watch(view, (current) => {
               class="btn btn-sm btn-outline-danger"
               :disabled="removalLocked"
               :data-id="`profile-2fa-remove-${app.id}`"
-              @click="openRemove(app)"
+              @click="openRemove(app.id)"
             >
               Remove
             </button>
@@ -928,14 +954,23 @@ watch(view, (current) => {
     <HilosModal
       v-model="removeOpen"
       :title="removeTarget ? `Remove ${removeTarget.label}` : 'Remove app'"
-      :busy="removeAction.busy.value"
+      :busy="removeSaving"
     >
       <HilosActionError
         :action="removeAction"
         details-title="Couldn't remove the app"
       />
+      <HilosEditNotice
+        :kind="removeNotice?.kind ?? null"
+        :text="removeNotice?.text ?? ''"
+        data-id="profile-2fa-remove-notice"
+      />
       <form data-id="profile-2fa-remove" @submit.prevent="removeSubmit()">
-        <p v-if="removingLast" class="small" data-id="profile-2fa-remove-last">
+        <p
+          v-if="removeTarget?.removingLast"
+          class="small"
+          data-id="profile-2fa-remove-last"
+        >
           This is your last app: two-step verification turns off, your backup
           codes and trusted devices stop working, and a removal that waits is
           dropped.
@@ -966,14 +1001,14 @@ watch(view, (current) => {
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="removeAction.busy.value"
+          :disabled="removeSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="removeAction.busy.value"
+          :loading="removeSaving"
           :disabled="removeSubmitDisabled"
           data-id="profile-2fa-remove-submit"
           @click="removeSubmit()"
@@ -1039,12 +1074,17 @@ watch(view, (current) => {
     <HilosModal
       v-model="resetOpen"
       title="Request removal"
-      :busy="resetAction.busy.value"
+      :busy="resetSaving"
       initial-focus="dialog"
     >
       <HilosActionError
         :action="resetAction"
         details-title="Couldn't request the removal"
+      />
+      <HilosEditNotice
+        :kind="resetNotice?.kind ?? null"
+        :text="resetNotice?.text ?? ''"
+        data-id="profile-2fa-reset-notice"
       />
       <p class="small" data-id="profile-2fa-reset-date">
         Two-step verification will be removed on <strong>{{ resetDate }}</strong
@@ -1059,14 +1099,15 @@ watch(view, (current) => {
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="resetAction.busy.value"
+          :disabled="resetSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="resetAction.busy.value"
+          :loading="resetSaving"
+          :disabled="!resetSubmitAvailable"
           data-id="profile-2fa-reset-submit"
           @click="resetSubmit()"
         >

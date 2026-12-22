@@ -5,7 +5,25 @@
 // once the factor is turned off for everyone (HIL-1303), and the profile
 // actions with the replies they read — including the empty reply a PHP array
 // with nothing in it becomes.
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
+import {
+  ActionError,
+  createHilosSecondFactorRemoveWindow,
+  createHilosSecondFactorResetRequestWindow,
+  createSignal,
+  HILOS_SECOND_FACTOR_DELETE_COPY,
+  type ActionHandle,
+  type HilosSecondFactorState,
+  type HilosSecondFactorView,
+} from '../../src/base/index.js'
 import {
   createHilosSecondFactorActions,
   createHilosSecondFactorStore,
@@ -14,7 +32,7 @@ import {
 } from '../../src/profile/secondFactor.js'
 import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
 import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
-import { Socket } from '../status/fixtures.js'
+import { deferred, Socket } from '../status/fixtures.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
@@ -621,4 +639,235 @@ describe('profile reset wire contracts', () => {
       connection.close()
     }
   })
+})
+
+describe('second-factor deletion confirmations', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  function setup() {
+    const initial = readHilosSecondFactorState(wireSection({ reset: null }))!
+    const [app] = initial.authenticators
+    const state = createSignal<HilosSecondFactorState | null>(initial)
+    const view = createSignal<HilosSecondFactorView | null>('full')
+    const { actions } = createHilosConnection({ url: 'ws://test/ws' })
+    const dispatch = vi.spyOn(actions, 'dispatch')
+    const context = { actions, scopes: new ScopeManager() }
+    const remove = createHilosSecondFactorRemoveWindow(context, { state, view })
+    const reset = createHilosSecondFactorResetRequestWindow(context, {
+      state,
+      view,
+    })
+    remove.start()
+    reset.start()
+    onTestFinished(() => {
+      remove.dispose()
+      reset.dispose()
+    })
+    return { initial, app, state, view, remove, reset, dispatch }
+  }
+
+  it('pauses both confirmations while the section is unknown', () => {
+    const { initial, app, state, remove, reset } = setup()
+    state.set(null)
+    expect(remove.open(app.id)).toBe(false)
+    expect(reset.open()).toBe(false)
+    state.set(initial)
+    expect(remove.open(app.id)).toBe(true)
+    expect(reset.open()).toBe(true)
+    state.set(null)
+    for (const window of [remove, reset]) {
+      expect(window.openState.get()).toBe(true)
+      expect(window.submitAvailable.get()).toBe(false)
+      expect(window.notice.get()).toBeNull()
+    }
+    state.set(initial)
+    expect(remove.submitAvailable.get()).toBe(true)
+    expect(reset.submitAvailable.get()).toBe(true)
+  })
+
+  it('keeps confirmations open and withdraws both offers when two-step verification is turned off', () => {
+    const { app, view, remove, reset } = setup()
+    remove.open(app.id)
+    reset.open()
+    view.set('turnedOff')
+    expect(remove.openState.get()).toBe(true)
+    expect(remove.notice.get()).toEqual({
+      kind: 'deleted',
+      text: HILOS_SECOND_FACTOR_DELETE_COPY.removeDeleted,
+    })
+    expect(reset.openState.get()).toBe(true)
+    expect(reset.notice.get()).toEqual({
+      kind: 'deleted',
+      text: HILOS_SECOND_FACTOR_DELETE_COPY.resetDeleted,
+    })
+    expect(remove.open(app.id)).toBe(false)
+    expect(reset.open()).toBe(false)
+  })
+
+  it('withdraws removal of a required last app, and of a missing app', () => {
+    const { initial, app, state, remove } = setup()
+    remove.open(app.id)
+    state.set({ ...initial, required: true })
+    expect(remove.notice.get()?.kind).toBe('deleted')
+    expect(remove.open(app.id)).toBe(false)
+    state.set({
+      ...initial,
+      required: true,
+      authenticators: [app, { ...app, id: app.id + 1 }],
+    })
+    expect(remove.open(app.id)).toBe(true)
+    state.set({ ...initial, authenticators: [] })
+    expect(remove.openState.get()).toBe(true)
+    expect(remove.notice.get()?.kind).toBe('deleted')
+    expect(remove.submitAvailable.get()).toBe(false)
+  })
+
+  it.each(['label', 'removingLast'] as const)(
+    'holds the app snapshot when %s changes',
+    (field) => {
+      const { initial, app, state, remove } = setup()
+      remove.open(app.id)
+      state.set({
+        ...initial,
+        authenticators:
+          field === 'label'
+            ? [{ ...app, label: 'New phone' }]
+            : [app, { ...app, id: app.id + 1 }],
+      })
+      expect(remove.target.get()).toEqual({
+        id: app.id,
+        label: app.label,
+        removingLast: true,
+      })
+      expect(remove.notice.get()).toEqual({
+        kind: 'conflict',
+        text: HILOS_SECOND_FACTOR_DELETE_COPY.removeChanged,
+      })
+      state.set(initial)
+      expect(remove.submitAvailable.get()).toBe(false)
+      expect(remove.open(app.id)).toBe(true)
+      expect(remove.submitAvailable.get()).toBe(true)
+    },
+  )
+
+  it('withdraws a delayed removal request when a reset stands or when no apps remain', () => {
+    const { initial, state, reset } = setup()
+    reset.open()
+    state.set({
+      ...initial,
+      reset: {
+        requestedAt: LOCAL_NOW,
+        effectiveAt: LOCAL_NOW + SERVER_DRIFT_MS,
+      },
+    })
+    expect(reset.openState.get()).toBe(true)
+    expect(reset.notice.get()?.kind).toBe('deleted')
+    expect(reset.open()).toBe(false)
+    state.set(initial)
+    reset.open()
+    state.set({ ...initial, authenticators: [] })
+    expect(reset.openState.get()).toBe(true)
+    expect(reset.notice.get()?.kind).toBe('deleted')
+    expect(reset.open()).toBe(false)
+  })
+
+  it('keeps the original wait and opening time once the wait changes', () => {
+    const { initial, state, reset } = setup()
+    vi.spyOn(Date, 'now').mockReturnValue(LOCAL_NOW)
+    reset.open()
+    vi.mocked(Date.now).mockReturnValue(LOCAL_NOW + SERVER_DRIFT_MS)
+    state.set({
+      ...initial,
+      resetWait: { ...initial.resetWait, days: initial.resetWait.days + 1 },
+    })
+    expect(reset.target.get()).toEqual({
+      waitDays: initial.resetWait.days,
+      openedAt: LOCAL_NOW,
+    })
+    expect(reset.notice.get()).toEqual({
+      kind: 'conflict',
+      text: HILOS_SECOND_FACTOR_DELETE_COPY.resetChanged,
+    })
+    state.set(initial)
+    expect(reset.submitAvailable.get()).toBe(false)
+    expect(reset.open()).toBe(true)
+    expect(reset.target.get()?.openedAt).toBe(LOCAL_NOW + SERVER_DRIFT_MS)
+    expect(reset.submitAvailable.get()).toBe(true)
+  })
+
+  it.each([
+    { kind: 'remove', success: true },
+    { kind: 'remove', success: false },
+    { kind: 'reset', success: true },
+    { kind: 'reset', success: false },
+  ])(
+    'holds the $kind echo through success=$success',
+    async ({ kind, success }) => {
+      const { initial, app, state, remove, reset, dispatch } = setup()
+      const removing = kind === 'remove'
+      const window = removing ? remove : reset
+      const action = removing
+        ? 'profile_second_factor_remove'
+        : 'profile_second_factor_reset_request'
+      const proof = { code: '123456', backupCode: false }
+      const answer = deferred<boolean>()
+      const refusal = new ActionError(
+        action,
+        'fail',
+        'The second factor could not be changed.',
+      )
+      dispatch.mockReturnValue({
+        requestId: kind,
+        loading: createSignal(false),
+        done: answer.promise.then((accepted) => {
+          if (!accepted) throw refusal
+          return {}
+        }),
+      })
+      const run = (handle: ActionHandle) =>
+        handle.done.then(
+          () => true,
+          (error: unknown) => {
+            expect(error).toBe(refusal)
+            return false
+          },
+        )
+      window.open(app.id)
+      const submission = removing
+        ? remove.submit(proof, run)
+        : reset.submit(run)
+
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+        action,
+        removing
+          ? {
+              authenticatorId: app.id,
+              proofCode: proof.code,
+              proofBackup: proof.backupCode,
+            }
+          : {},
+      )
+      state.set(
+        removing
+          ? { ...initial, authenticators: [] }
+          : {
+              ...initial,
+              reset: {
+                requestedAt: LOCAL_NOW,
+                effectiveAt: LOCAL_NOW + SERVER_DRIFT_MS,
+              },
+            },
+      )
+      expect(window.openState.get()).toBe(true)
+      expect(window.saving.get()).toBe(true)
+      expect(window.submitAvailable.get()).toBe(true)
+      expect(window.notice.get()).toBeNull()
+
+      answer.resolve(success)
+      await submission
+      expect(window.saving.get()).toBe(false)
+      expect(window.openState.get()).toBe(!success)
+      expect(window.notice.get()?.kind).toBe(success ? undefined : 'deleted')
+    },
+  )
 })

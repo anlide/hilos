@@ -35,29 +35,32 @@ import {
   HilosPages,
   hilosReaderDisplay,
   sendProgressLine,
-  subscribeSignal,
 } from '@hilos/core/base'
 import type {
   HilosAccountDeletionOpening,
   HilosAccountDeletionState,
   HilosAccountDeletionStep,
+  HilosRowDeleteNotice,
+  HilosScheduledDeletion,
   HilosSecondFactorContext,
   HilosStepUpOpening,
   CodeSendProgress,
 } from '@hilos/core/base'
 
 import { HilosLink } from '../HilosLink.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosSendProgress } from '../HilosSendProgress.js'
 import { LoadingButton } from '../LoadingButton.js'
 import { HilosStepUpStep } from '../auth/HilosStepUpStep.js'
-import { hilosSignal } from '../hilosSignal.js'
+import { hilosSignal, mirrorHilosSignal } from '../hilosSignal.js'
 
 @Component({
   selector: 'hilos-account-deletion',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    HilosEditNotice,
     HilosFormError,
     HilosModal,
     HilosSendProgress,
@@ -139,15 +142,17 @@ import { hilosSignal } from '../hilosSignal.js'
             >
               <hilos-step-up-step [controller]="flow().stepUp" />
             </form>
-          } @else if (step() === 'in-progress' && deletion()) {
+          } @else if (step() === 'in-progress' && scheduledDeletion()) {
             <div class="text-center py-2">
               <i
                 class="bi bi-hourglass-split text-danger d-block mb-2 fs-2"
                 aria-hidden="true"
               ></i>
-              <div class="fw-semibold mb-1">{{ fill(copy.progressLead) }}</div>
+              <div class="fw-semibold mb-1">
+                {{ fill(copy.progressLead, scheduledDeletion()) }}
+              </div>
               <p class="small text-body-secondary mb-0">
-                {{ fill(copy.progressText) }}
+                {{ fill(copy.progressText, scheduledDeletion()) }}
               </p>
             </div>
           } @else if (step() === 'explain' || step() === 'code') {
@@ -208,7 +213,7 @@ import { hilosSignal } from '../hilosSignal.js'
                   [progress]="sendProgress()"
                   [to]="opening()?.destination ?? ''"
                   [resendAt]="resendAt()"
-                  [busy]="busy()"
+                  [busy]="busy() || !submitAvailable()"
                   dataId="account-deletion-send"
                   (sendAgain)="flow().sendAgain()"
                 />
@@ -228,6 +233,11 @@ import { hilosSignal } from '../hilosSignal.js'
               </form>
             }
           }
+          <hilos-edit-notice
+            [kind]="notice()?.kind ?? null"
+            [text]="notice()?.text ?? ''"
+            dataId="account-deletion-notice"
+          />
           @if (step() !== 'step-up') {
             <hilos-form-error
               [message]="refusal()"
@@ -250,6 +260,7 @@ import { hilosSignal } from '../hilosSignal.js'
               hilosLoadingButton
               class="btn-primary"
               [loading]="busy()"
+              [disabled]="!submitAvailable()"
               data-id="account-deletion-keep"
               (click)="flow().cancel()"
             >
@@ -272,6 +283,7 @@ import { hilosSignal } from '../hilosSignal.js'
                 form="hilos-account-deletion-step-up"
                 class="btn-primary"
                 [loading]="busy()"
+                [disabled]="!submitAvailable()"
                 data-id="account-deletion-confirm"
               >
                 {{ stepUpCopy.confirm }}
@@ -281,7 +293,7 @@ import { hilosSignal } from '../hilosSignal.js'
                 hilosLoadingButton
                 class="btn-danger"
                 [loading]="busy()"
-                data-autofocus
+                [disabled]="!submitAvailable()"
                 data-id="account-deletion-continue"
                 (click)="flow().next()"
               >
@@ -292,6 +304,7 @@ import { hilosSignal } from '../hilosSignal.js'
                 hilosLoadingButton
                 class="btn-danger"
                 [loading]="busy()"
+                [disabled]="!submitAvailable()"
                 data-id="account-deletion-start"
                 (click)="flow().start()"
               >
@@ -324,6 +337,11 @@ export class HilosAccountDeletion {
   protected readonly code = signal('')
   protected readonly busy = signal(false)
   protected readonly refusal = signal<string | null>(null)
+  protected readonly notice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly submitAvailable = signal(false)
+  protected readonly scheduledDeletion = signal<HilosScheduledDeletion | null>(
+    null,
+  )
   protected readonly sendProgress = signal<CodeSendProgress | null>(null)
   protected readonly resendAt = signal<number | null>(null)
   protected readonly stepUpOpening = signal<HilosStepUpOpening | null>(null)
@@ -365,22 +383,6 @@ export class HilosAccountDeletion {
         )?.text ?? '')
       : ''
   })
-  private readonly daysLeft = computed(() => {
-    this.readerDisplay()
-    const deletion = this.deletion()
-    return deletion === null
-      ? ''
-      : formatAccountDeletionDays(
-          accountDeletionDaysLeft(
-            deletion.effectiveAt,
-            this.now(),
-            accountDeletionGraceDays(
-              deletion.requestedAt,
-              deletion.effectiveAt,
-            ),
-          ),
-        )
-  })
 
   constructor() {
     // Follow the state and the window once the context is bound; let them go on destroy.
@@ -389,28 +391,21 @@ export class HilosAccountDeletion {
       const flow = this.flow()
       store.start()
       flow.follow()
-      this.state.set(store.state.get())
-      this.stepUpSendProgress.set(flow.stepUp.sendProgress.get())
       const off = [
-        subscribeSignal(store.state, (value) => this.state.set(value)),
-        subscribeSignal(flow.step, (value) => this.step.set(value)),
-        subscribeSignal(flow.opening, (value) => this.opening.set(value)),
-        subscribeSignal(flow.code, (value) => this.code.set(value)),
-        subscribeSignal(flow.busy, (value) => this.busy.set(value)),
-        subscribeSignal(flow.refusal, (value) => this.refusal.set(value)),
-        subscribeSignal(flow.sendProgress, (value) =>
-          this.sendProgress.set(value),
-        ),
-        subscribeSignal(flow.resendAt, (value) => this.resendAt.set(value)),
-        subscribeSignal(flow.stepUp.opening, (value) =>
-          this.stepUpOpening.set(value),
-        ),
-        subscribeSignal(flow.stepUp.refusal, (value) =>
-          this.stepUpRefusal.set(value),
-        ),
-        subscribeSignal(flow.stepUp.sendProgress, (value) =>
-          this.stepUpSendProgress.set(value),
-        ),
+        mirrorHilosSignal(store.state, this.state),
+        mirrorHilosSignal(flow.step, this.step),
+        mirrorHilosSignal(flow.opening, this.opening),
+        mirrorHilosSignal(flow.code, this.code),
+        mirrorHilosSignal(flow.busy, this.busy),
+        mirrorHilosSignal(flow.refusal, this.refusal),
+        mirrorHilosSignal(flow.notice, this.notice),
+        mirrorHilosSignal(flow.submitAvailable, this.submitAvailable),
+        mirrorHilosSignal(flow.scheduledDeletion, this.scheduledDeletion),
+        mirrorHilosSignal(flow.sendProgress, this.sendProgress),
+        mirrorHilosSignal(flow.resendAt, this.resendAt),
+        mirrorHilosSignal(flow.stepUp.opening, this.stepUpOpening),
+        mirrorHilosSignal(flow.stepUp.refusal, this.stepUpRefusal),
+        mirrorHilosSignal(flow.stepUp.sendProgress, this.stepUpSendProgress),
       ]
       onCleanup(() => {
         off.forEach((unsubscribe) => unsubscribe())
@@ -419,7 +414,7 @@ export class HilosAccountDeletion {
       })
     })
     effect((onCleanup) => {
-      const effectiveAt = this.deletion()?.effectiveAt ?? null
+      const effectiveAt = this.scheduledDeletion()?.effectiveAt ?? null
       untracked(() => this.now.set(Date.now()))
       if (effectiveAt === null) return
       const tick = setInterval(
@@ -479,10 +474,10 @@ export class HilosAccountDeletion {
    * A copy line with its places filled.
    *
    * @param template The line, with its `{…}` places.
+   * @param deletion The dates shown by the banner or held by the window.
    */
-  protected fill(template: string): string {
+  protected fill(template: string, deletion = this.deletion()): string {
     this.readerDisplay()
-    const deletion = this.deletion()
     const opening = this.opening()
     return template
       .replace(
@@ -490,7 +485,21 @@ export class HilosAccountDeletion {
         formatAccountDeletionDays(opening?.graceDays ?? 0),
       )
       .replace('{destination}', opening?.destination ?? '')
-      .replace('{days}', this.daysLeft())
+      .replace(
+        '{days}',
+        deletion === null
+          ? ''
+          : formatAccountDeletionDays(
+              accountDeletionDaysLeft(
+                deletion.effectiveAt,
+                this.now(),
+                accountDeletionGraceDays(
+                  deletion.requestedAt,
+                  deletion.effectiveAt,
+                ),
+              ),
+            ),
+      )
       .replace(
         '{date}',
         deletion === null ? '' : formatCalendarDate(deletion.effectiveAt),

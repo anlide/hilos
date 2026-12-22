@@ -2,27 +2,31 @@
 question, two answers, no fields, the dangerous answer in red, the shape the
 component mockup draws for a destructive confirmation.
 
-Its body is the LIST of what goes, one line per registry entry, taken from each
-entry's own label — that is what makes the click worth asking for: the person
-agrees to a list rather than to an adjective, and the list is right by
-construction because it IS the registry. Under it the three sentences of the
-boundary: this device only, irreversible, and the account untouched.
+Its body names the browser values captured by the erase window, one label per
+registry entry. Under it the three sentences of the boundary: this device only,
+irreversible, and the account untouched.
 
 Not exported from the package. It is this page's own confirmation and has no
 second caller; a modal in the public surface of the SDK would be a component
 projects are invited to reuse, and this one answers for one button.
 Bootstrap classes only (styling-rules.md). -->
 <script setup lang="ts">
+import { HILOS_BROWSER_ERASE_COPY } from '@hilos/core/base'
+
+import HilosActionError from '../HilosActionError.vue'
 import HilosModal from '../HilosModal.vue'
 import LoadingButton from '../LoadingButton.vue'
+import type { TrackedAction } from '../useTrackedAction.js'
 
 defineProps<{
   /** Whether the confirmation is open (v-model). */
   modelValue: boolean
-  /** One line per registry entry: what this erase would take. */
+  /** One line per registry entry captured when this window opened. */
   labels: readonly string[]
   /** The erase is in flight: the answers are held and the dialog cannot be dismissed. */
   busy: boolean
+  /** The tracked action for this opening's refusal. */
+  action: TrackedAction
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +43,12 @@ const emit = defineEmits<{
     initial-focus="dialog"
     @update:model-value="emit('update:modelValue', $event)"
   >
+    <div data-id="privacy-erase-error">
+      <HilosActionError
+        :action="action"
+        :details-title="HILOS_BROWSER_ERASE_COPY.refusalTitle"
+      />
+    </div>
     <p class="mb-2">This will remove from this browser:</p>
     <ul class="mb-3 ps-3" data-id="privacy-erase-list">
       <li v-for="label in labels" :key="label" class="small">{{ label }}</li>

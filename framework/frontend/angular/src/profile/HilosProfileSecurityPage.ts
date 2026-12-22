@@ -31,6 +31,8 @@ import {
 } from '@angular/core'
 import {
   ADD_AUTHENTICATOR_APP_OPERATION,
+  createHilosSecondFactorRemoveWindow,
+  createHilosSecondFactorResetRequestWindow,
   createHilosSecondFactorActions,
   createHilosSecondFactorStore,
   createHilosStepUpActions,
@@ -49,6 +51,10 @@ import type {
   HilosSecondFactorContext,
   HilosSecondFactorEnrollment,
   HilosSecondFactorProof,
+  HilosSecondFactorRemoveTarget,
+  HilosSecondFactorRemoveWindow,
+  HilosSecondFactorResetRequestTarget,
+  HilosSecondFactorResetRequestWindow,
   HilosSecondFactorState,
   HilosSecondFactorView,
   HilosStepUpOpening,
@@ -56,13 +62,14 @@ import type {
 
 import { HilosStepUpStep } from '../auth/HilosStepUpStep.js'
 import { HilosActionError } from '../HilosActionError.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosBackupCodes } from '../HilosBackupCodes.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosProfileHead } from './HilosProfileHead.js'
 import { HilosQrCode } from '../HilosQrCode.js'
 import { LoadingButton } from '../LoadingButton.js'
 import { createHilosTrackedAction } from '../hilosTrackedAction.js'
-import { hilosSignal } from '../hilosSignal.js'
+import { hilosSignal, mirrorHilosSignal } from '../hilosSignal.js'
 
 /** One day in ms — the unit of the removal wait. */
 const DAY_MS = 86_400_000
@@ -116,6 +123,7 @@ function focusStep(form: HTMLFormElement | undefined): void {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     HilosActionError,
+    HilosEditNotice,
     HilosBackupCodes,
     HilosModal,
     HilosProfileHead,
@@ -552,36 +560,43 @@ function focusStep(form: HTMLFormElement | undefined): void {
 
       <hilos-modal
         [open]="removeOpen()"
-        (openChange)="removeOpen.set($event)"
+        (openChange)="closeRemove($event)"
         [title]="removeTitle()"
         initialFocus="inner"
-        [busy]="removeAction.busy()"
+        [busy]="removeSaving()"
       >
-        <hilos-action-error
-          [action]="removeAction"
-          detailsTitle="Couldn't remove the app"
-        />
-        <form data-id="profile-2fa-remove" (submit)="removeSubmit($event)">
-          @if (apps().length === 1) {
-            <p class="small" data-id="profile-2fa-remove-last">
-              This is your last app: two-step verification turns off, your
-              backup codes and trusted devices stop working, and a removal that
-              waits is dropped.
-            </p>
-          }
-          <p class="small">Enter a code from your app, or a backup code.</p>
-          <ng-container
-            [ngTemplateOutlet]="proofField"
-            [ngTemplateOutletContext]="{
-              checkboxId: 'profile-2fa-remove-backup',
-            }"
+        @if (removeTarget(); as target) {
+          <hilos-action-error
+            [action]="removeAction()"
+            detailsTitle="Couldn't remove the app"
           />
-        </form>
+          <hilos-edit-notice
+            [kind]="removeNotice()?.kind ?? null"
+            [text]="removeNotice()?.text ?? ''"
+            dataId="profile-2fa-remove-notice"
+          />
+          <form data-id="profile-2fa-remove" (submit)="removeSubmit($event)">
+            @if (target.removingLast) {
+              <p class="small" data-id="profile-2fa-remove-last">
+                This is your last app: two-step verification turns off, your
+                backup codes and trusted devices stop working, and a removal
+                that waits is dropped.
+              </p>
+            }
+            <p class="small">Enter a code from your app, or a backup code.</p>
+            <ng-container
+              [ngTemplateOutlet]="proofField"
+              [ngTemplateOutletContext]="{
+                checkboxId: 'profile-2fa-remove-backup',
+              }"
+            />
+          </form>
+        }
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="removeAction.busy()"
+            [disabled]="removeSaving()"
             (click)="requestClose()"
           >
             Cancel
@@ -589,7 +604,7 @@ function focusStep(form: HTMLFormElement | undefined): void {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="removeAction.busy()"
+            [loading]="removeSaving()"
             [disabled]="removeDisabled()"
             data-id="profile-2fa-remove-submit"
             (click)="removeSubmit()"
@@ -655,30 +670,37 @@ function focusStep(form: HTMLFormElement | undefined): void {
 
       <hilos-modal
         [open]="resetOpen()"
-        (openChange)="resetOpen.set($event)"
+        (openChange)="closeReset($event)"
         title="Request removal"
         initialFocus="dialog"
-        [busy]="resetAction.busy()"
+        [busy]="resetSaving()"
       >
-        <hilos-action-error
-          [action]="resetAction"
-          detailsTitle="Couldn't request the removal"
-        />
-        <p class="small" data-id="profile-2fa-reset-date">
-          Two-step verification will be removed on
-          <strong>{{ resetDate() }}</strong
-          >.
-        </p>
-        <p class="small mb-0">
-          We tell you at once and then every day, on every channel you have —
-          email, text message, push and the bell in the app — and each message
-          lets you cancel.
-        </p>
+        @if (resetTarget() !== null) {
+          <hilos-action-error
+            [action]="resetAction()"
+            detailsTitle="Couldn't request the removal"
+          />
+          <hilos-edit-notice
+            [kind]="resetNotice()?.kind ?? null"
+            [text]="resetNotice()?.text ?? ''"
+            dataId="profile-2fa-reset-notice"
+          />
+          <p class="small" data-id="profile-2fa-reset-date">
+            Two-step verification will be removed on
+            <strong>{{ resetDate() }}</strong
+            >.
+          </p>
+          <p class="small mb-0">
+            We tell you at once and then every day, on every channel you have —
+            email, text message, push and the bell in the app — and each message
+            lets you cancel.
+          </p>
+        }
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="resetAction.busy()"
+            [disabled]="resetSaving()"
             (click)="requestClose()"
           >
             Cancel
@@ -686,7 +708,8 @@ function focusStep(form: HTMLFormElement | undefined): void {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="resetAction.busy()"
+            [loading]="resetSaving()"
+            [disabled]="!resetSubmitAvailable()"
             data-id="profile-2fa-reset-submit"
             (click)="resetSubmit()"
           >
@@ -701,11 +724,31 @@ export class HilosProfileSecurityPage {
   /** The project context: connection, scope stores, and the action lifecycle. */
   readonly context = input.required<HilosSecondFactorContext>()
 
+  private readonly connection = computed(() => this.context().connection)
+  private readonly scopes = computed(() => this.context().scopes)
+  private readonly actionLifecycle = computed(() => this.context().actions)
   private readonly store = computed(() =>
-    createHilosSecondFactorStore(this.context()),
+    createHilosSecondFactorStore({
+      connection: this.connection(),
+      scopes: this.scopes(),
+      actions: this.actionLifecycle(),
+    }),
   )
   private readonly actions = computed(() =>
-    createHilosSecondFactorActions(this.context()),
+    createHilosSecondFactorActions({ actions: this.actionLifecycle() }),
+  )
+  private readonly removeWindow = computed<HilosSecondFactorRemoveWindow>(() =>
+    createHilosSecondFactorRemoveWindow(
+      { actions: this.actionLifecycle(), scopes: this.scopes() },
+      this.store(),
+    ),
+  )
+  private readonly resetWindow = computed<HilosSecondFactorResetRequestWindow>(
+    () =>
+      createHilosSecondFactorResetRequestWindow(
+        { actions: this.actionLifecycle(), scopes: this.scopes() },
+        this.store(),
+      ),
   )
 
   protected readonly state = signal<HilosSecondFactorState | null>(null)
@@ -823,15 +866,19 @@ export class HilosProfileSecurityPage {
   // Remove an app.
   protected readonly removeOpen = signal(false)
   protected readonly removeTarget =
-    signal<HilosSecondFactorAuthenticator | null>(null)
-  protected readonly removeAction = createHilosTrackedAction()
+    signal<HilosSecondFactorRemoveTarget | null>(null)
+  protected readonly removeSaving = signal(false)
+  protected readonly removeSubmitAvailable = signal(false)
+  protected readonly removeNotice =
+    signal<ReturnType<HilosSecondFactorRemoveWindow['notice']['get']>>(null)
+  protected readonly removeAction = signal(createHilosTrackedAction())
   protected readonly removeDisabled = computed(
-    () => this.proofCode().trim() === '',
+    () => !this.removeSubmitAvailable() || this.proofCode().trim() === '',
   )
   protected readonly removeTitle = computed(() => {
     const target = this.removeTarget()
 
-    return target ? `Remove ${target.label}` : 'Remove app'
+    return target ? `Remove ${target.label}` : ''
   })
 
   // The removal wait.
@@ -863,14 +910,22 @@ export class HilosProfileSecurityPage {
 
   // The delayed removal.
   protected readonly resetOpen = signal(false)
-  protected readonly resetAction = createHilosTrackedAction()
+  protected readonly resetTarget =
+    signal<HilosSecondFactorResetRequestTarget | null>(null)
+  protected readonly resetSaving = signal(false)
+  protected readonly resetSubmitAvailable = signal(false)
+  protected readonly resetNotice =
+    signal<ReturnType<HilosSecondFactorResetRequestWindow['notice']['get']>>(
+      null,
+    )
+  protected readonly resetAction = signal(createHilosTrackedAction())
   protected readonly resetCancelAction = createHilosTrackedAction()
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
   protected readonly resetDate = computed(() => {
     this.readerDisplay()
-    return formatCalendarDate(
-      Date.now() + (this.state()?.resetWait.days ?? 0) * DAY_MS,
-    )
+    const target = this.resetTarget()
+    if (target === null) return ''
+    return formatCalendarDate(target.openedAt + target.waitDays * DAY_MS)
   })
 
   constructor() {
@@ -889,8 +944,37 @@ export class HilosProfileSecurityPage {
         store.dispose()
       })
     })
-    // Turned off, the section has none of the windows' actions any more: every
-    // window closes, and an opening still out drops its answer when it comes.
+    effect((onCleanup) => {
+      const remove = this.removeWindow()
+      remove.start()
+      const stop = [
+        mirrorHilosSignal(remove.openState, this.removeOpen),
+        mirrorHilosSignal(remove.target, this.removeTarget),
+        mirrorHilosSignal(remove.saving, this.removeSaving),
+        mirrorHilosSignal(remove.submitAvailable, this.removeSubmitAvailable),
+        mirrorHilosSignal(remove.notice, this.removeNotice),
+      ]
+      onCleanup(() => {
+        stop.forEach((release) => release())
+        remove.dispose()
+      })
+    })
+    effect((onCleanup) => {
+      const reset = this.resetWindow()
+      reset.start()
+      const stop = [
+        mirrorHilosSignal(reset.openState, this.resetOpen),
+        mirrorHilosSignal(reset.target, this.resetTarget),
+        mirrorHilosSignal(reset.saving, this.resetSaving),
+        mirrorHilosSignal(reset.submitAvailable, this.resetSubmitAvailable),
+        mirrorHilosSignal(reset.notice, this.resetNotice),
+      ]
+      onCleanup(() => {
+        stop.forEach((release) => release())
+        reset.dispose()
+      })
+    })
+    // Turn-off closes enrollment, backup codes and the wait editor.
     effect(() => {
       if (this.view() !== 'turnedOff') {
         return
@@ -899,9 +983,7 @@ export class HilosProfileSecurityPage {
         if (this.enrollStep() === 'opening') this.enrollStep.set('name')
         this.enrollOpen.set(false)
         this.codesOpen.set(false)
-        this.removeOpen.set(false)
         this.waitOpen.set(false)
-        this.resetOpen.set(false)
       })
     })
     effect((onCleanup) => {
@@ -1142,25 +1224,26 @@ export class HilosProfileSecurityPage {
   }
 
   protected openRemove(app: HilosSecondFactorAuthenticator): void {
-    this.removeAction.clearError()
     this.resetProof()
-    this.removeTarget.set(app)
-    this.removeOpen.set(true)
+    const remove = this.removeWindow()
+    if (!remove.open(app.id)) return
+    const target = remove.target.get()
+    if (target === null) return
+    const action = createHilosTrackedAction({
+      isCurrent: () =>
+        remove.target.get() === target && this.removeAction() === action,
+    })
+    this.removeAction.set(action)
   }
 
-  protected async removeSubmit(event?: Event): Promise<void> {
+  protected closeRemove(open: boolean): void {
+    if (!open) this.removeWindow().close()
+  }
+
+  protected removeSubmit(event?: Event): void {
     event?.preventDefault()
-    const target = this.removeTarget()
-    if (target === null || this.removeAction.busy() || this.removeDisabled()) {
-      return
-    }
-    if (
-      await this.removeAction.run(
-        this.actions().remove(target.id, this.proof()),
-      )
-    ) {
-      this.removeOpen.set(false)
-    }
+    if (this.removeDisabled()) return
+    void this.removeWindow().submit(this.proof(), this.removeAction().run)
   }
 
   protected openWait(): void {
@@ -1181,17 +1264,24 @@ export class HilosProfileSecurityPage {
   }
 
   protected openReset(): void {
-    this.resetAction.clearError()
-    this.resetOpen.set(true)
+    const reset = this.resetWindow()
+    if (!reset.open()) return
+    const target = reset.target.get()
+    if (target === null) return
+    const action = createHilosTrackedAction({
+      isCurrent: () =>
+        reset.target.get() === target && this.resetAction() === action,
+    })
+    this.resetAction.set(action)
   }
 
-  protected async resetSubmit(): Promise<void> {
-    if (this.resetAction.busy()) {
-      return
-    }
-    if (await this.resetAction.run(this.actions().requestReset())) {
-      this.resetOpen.set(false)
-    }
+  protected closeReset(open: boolean): void {
+    if (!open) this.resetWindow().close()
+  }
+
+  protected resetSubmit(): void {
+    if (!this.resetSubmitAvailable() || this.resetSaving()) return
+    void this.resetWindow().submit(this.resetAction().run)
   }
 
   protected cancelReset(): void {

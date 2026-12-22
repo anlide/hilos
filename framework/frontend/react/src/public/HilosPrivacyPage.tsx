@@ -4,12 +4,15 @@
 // independently of legal refreshes and of the new guest session.
 // The browser values are erased synchronously before forgetting the in-memory
 // protected-mode pass and dispatching the server erase. Nothing starts on render.
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
-  BROWSER_ERASE_ACTION,
-  eraseBrowserValues,
+  createHilosBrowserEraseWindow,
+  createSignal,
   HILOS_BROWSER_VALUES,
+  type ActionLifecycle,
+  type HilosBrowserEraseTarget,
+  type HilosBrowserEraseWindow,
   createHilosLegalPrivacyStore,
   describeHilosLegalPrivacyReader,
   formatHilosLegalDate,
@@ -30,11 +33,11 @@ import { LoadingButton } from '../LoadingButton.js'
 import { HilosLegalChanges } from '../legal/HilosLegalChanges.js'
 import { HilosLegalDocumentReader } from '../legal/HilosLegalDocumentReader.js'
 import { HilosLegalRevisionText } from '../legal/HilosLegalRevisionText.js'
+import { useTrackedAction } from '../useTrackedAction.js'
 import { useSignal } from '../useSignal.js'
+import { HilosPrivacyEraseModal } from './HilosPrivacyEraseModal.js'
 
 const COPY = LEGAL_PRIVACY_COPY
-import { useTrackedAction } from '../useTrackedAction.js'
-import { HilosPrivacyEraseModal } from './HilosPrivacyEraseModal.js'
 
 /** Props for {@link HilosPrivacyPage}. */
 export interface HilosPrivacyPageProps {
@@ -111,40 +114,53 @@ export function HilosPrivacyPage({
 
   /** Everything this browser is declared to hold: the framework's list plus the project's. */
   const registry = useMemo(() => [...HILOS_BROWSER_VALUES, ...values], [values])
-  /** One line per registry entry, in declaration order, as the confirmation shows them. */
-  const labels = useMemo(() => registry.map((value) => value.label), [registry])
-
-  const erase = useTrackedAction()
-  const [confirming, setConfirming] = useState(false)
-  /** What the erase did, once it has run; null while the block is still an offer. */
-  const [swept, setSwept] = useState<string[] | null>(null)
-
-  async function onConfirm(): Promise<void> {
-    if (erase.busy) {
-      return
-    }
-
-    // 1. The browser half, first and synchronous. It cannot fail: a storage that
-    // is absent or refuses is reported as nothing swept rather than as an error.
-    const erased = eraseBrowserValues(registry, {
-      sessionCookieName: context.connection.sessionCookieName,
-      sessionCookieDomain: context.connection.sessionCookieDomain,
-    })
-
-    // 2. The pass the connection also holds IN MEMORY and re-presents on every
-    // reconnect. Erasing only its mirror in storage would buy the admission back
-    // on the socket that comes next.
-    context.connection.forgetProtectedModePass()
-
-    // 3. The server half. The confirmation stays open with its button loading
-    // until this settles, and only then does the block become the outcome —
-    // either way, success or refusal. Drawing the outcome before the reply would
-    // state that this browser's session was ended while the question was still on
-    // the wire, and on a timeout it would state it wrongly for thirty seconds.
-    await erase.run(context.actions.dispatch(BROWSER_ERASE_ACTION, {}))
-    setConfirming(false)
-    setSwept(erased)
-  }
+  const contextRef = useRef(context)
+  contextRef.current = context
+  const valuesSignal = useMemo(
+    () => createSignal<readonly HilosBrowserValue[]>(registry),
+    [],
+  )
+  useEffect(() => {
+    valuesSignal.set(registry)
+  }, [registry, valuesSignal])
+  const eraseActions = useMemo(
+    () =>
+      ({
+        dispatch: (...args: Parameters<ActionLifecycle['dispatch']>) =>
+          contextRef.current.actions.dispatch(...args),
+      }) as Pick<ActionLifecycle, 'dispatch'>,
+    [],
+  )
+  const eraseConnection = useMemo(
+    () => ({
+      get sessionCookieName() {
+        return contextRef.current.connection.sessionCookieName
+      },
+      get sessionCookieDomain() {
+        return contextRef.current.connection.sessionCookieDomain
+      },
+      forgetProtectedModePass: () =>
+        contextRef.current.connection.forgetProtectedModePass(),
+    }),
+    [],
+  )
+  const eraseWindow = useMemo(
+    () =>
+      createHilosBrowserEraseWindow({
+        actions: eraseActions,
+        connection: eraseConnection,
+        values: valuesSignal,
+      }),
+    [eraseActions, eraseConnection, valuesSignal],
+  )
+  useEffect(() => {
+    eraseWindow.start()
+    return () => eraseWindow.dispose()
+  }, [eraseWindow])
+  const confirming = useSignal(eraseWindow.openState)
+  const eraseTarget = useSignal(eraseWindow.target)
+  const swept = useSignal(eraseWindow.swept)
+  const eraseRefusal = useSignal(eraseWindow.refusal)
 
   return (
     <HilosStaticPage
@@ -200,7 +216,7 @@ export function HilosPrivacyPage({
               type="button"
               className="btn btn-outline-danger btn-sm"
               data-id="privacy-erase"
-              onClick={() => setConfirming(true)}
+              onClick={() => eraseWindow.open()}
             >
               <i className="bi bi-eraser me-1" aria-hidden="true" />
               Erase and sign out
@@ -211,7 +227,7 @@ export function HilosPrivacyPage({
           {swept !== null && (
             <div
               data-id="privacy-erase-done"
-              className={`alert mb-0 ${erase.error === null ? 'alert-success' : 'alert-warning'}`}
+              className={`alert mb-0 ${eraseRefusal === null ? 'alert-success' : 'alert-warning'}`}
             >
               <p className="small mb-2">
                 {swept.length} of the things this browser kept were erased.
@@ -221,7 +237,7 @@ export function HilosPrivacyPage({
                   <li key={label}>{label}</li>
                 ))}
               </ul>
-              {erase.error === null ? (
+              {eraseRefusal === null ? (
                 <p className="small mb-2">
                   This browser&apos;s session was ended and a new one begun, so
                   the sign-in cookie is not the one it arrived with. Other tabs
@@ -230,7 +246,7 @@ export function HilosPrivacyPage({
               ) : (
                 <p className="small mb-2" data-id="privacy-erase-partial">
                   The values above are gone, but this browser&apos;s session
-                  could not be ended: {erase.error}
+                  could not be ended: {eraseRefusal}
                 </p>
               )}
               <p className="small mb-0">
@@ -242,13 +258,9 @@ export function HilosPrivacyPage({
         </div>
       </section>
 
-      <HilosPrivacyEraseModal
-        open={confirming}
-        labels={labels}
-        busy={erase.busy}
-        onClose={() => setConfirming(false)}
-        onConfirm={onConfirm}
-      />
+      {confirming && eraseTarget !== null ? (
+        <PrivacyEraseOpening window={eraseWindow} target={eraseTarget} />
+      ) : null}
       <HilosModal
         open={changes !== null}
         busy={accepting}
@@ -306,5 +318,28 @@ export function HilosPrivacyPage({
         )}
       </HilosModal>
     </HilosStaticPage>
+  )
+}
+
+function PrivacyEraseOpening({
+  window,
+  target,
+}: {
+  window: HilosBrowserEraseWindow
+  target: HilosBrowserEraseTarget
+}) {
+  const saving = useSignal(window.saving)
+  const action = useTrackedAction({
+    isCurrent: () => window.target.get() === target,
+  })
+
+  return (
+    <HilosPrivacyEraseModal
+      target={target}
+      busy={saving}
+      action={action}
+      onClose={window.close}
+      onConfirm={() => void window.submit(action.run)}
+    />
   )
 }

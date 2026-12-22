@@ -3,8 +3,8 @@ import {
   computedSignal,
   createHilosProfileAddSignInFlow,
   createHilosProfilePasswordChangeFlow,
+  createHilosProfileSignInUnlink,
   createHilosProfileSignInMethods,
-  createHilosProfileSignInActions,
   focusInitial,
   hilosProfileAddableWays,
   hilosProfileSignInSubtitle,
@@ -24,6 +24,8 @@ import {
   type HilosAuthContext,
   type HilosProfileAddableWay,
   type HilosProfileSignInMethod,
+  type HilosProfileSignInUnlink,
+  type HilosProfileSignInUnlinkTarget,
 } from '@hilos/core/base'
 import { HilosProfilePasswordChange } from './HilosProfilePasswordChange.js'
 import { HilosStepUpStep } from '../auth/HilosStepUpStep.js'
@@ -32,6 +34,7 @@ import {
   hilosProfileSignInIcon,
 } from '../auth/authMethodIcons.js'
 import { HilosActionError } from '../HilosActionError.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosSendProgress } from '../HilosSendProgress.js'
@@ -103,45 +106,32 @@ export function HilosProfileSignInPage({
     [context.scopes],
   )
   const offered = useSignal(offeredSignal)
+  const { actions, scopes } = context
+  const unlink = useMemo(
+    () =>
+      createHilosProfileSignInUnlink(
+        { actions, scopes },
+        { methods: methodsSignal, offered: offeredSignal },
+      ),
+    [actions, scopes, methodsSignal, offeredSignal],
+  )
+  const unlinkOpen = useSignal(unlink.openState)
+  const unlinkTarget = useSignal(unlink.target)
+  useEffect(() => {
+    unlink.start()
+    return () => unlink.dispose()
+  }, [unlink])
   const passkeySupported = isPasskeySupported()
   // What the account can still add: the chooser's buttons and the warning's.
   const ways = hilosProfileAddableWays(methods, offered, passkeySupported)
   const passkeyOnly = isHilosProfilePasskeyOnly(methods)
   const passkeyOnlyWays = ways.filter((way) => way.kind !== 'passkey')
-  const actions = useMemo(
-    () => createHilosProfileSignInActions(context),
-    [context],
-  )
   const baseId = useId()
   const title = (method: HilosProfileSignInMethod) =>
     hilosProfileSignInTitle(method, offered)
 
-  const [unlinkKey, setUnlinkKey] = useState<string | null>(null)
-  const unlinkMethod = methods.find((method) => method.key === unlinkKey)
-  const remaining = methods
-    .filter((method) => method.key !== unlinkKey)
-    .map(title)
-    .join(', ')
-  const unlinkAction = useTrackedAction()
-  const removing = useRef(false)
-  useEffect(() => {
-    if (
-      unlinkKey !== null &&
-      !methods.some((method) => method.key === unlinkKey)
-    )
-      setUnlinkKey(null)
-  }, [methods, unlinkKey])
   function askUnlink(method: HilosProfileSignInMethod): void {
-    if (!method.canUnlink || removing.current) return
-    unlinkAction.clearError()
-    setUnlinkKey(method.key)
-  }
-  async function remove(): Promise<void> {
-    if (unlinkKey === null || removing.current) return
-    removing.current = true
-    if (await unlinkAction.run(actions.unlinkIdentity(Number(unlinkKey))))
-      setUnlinkKey(null)
-    removing.current = false
+    if (method.canUnlink) unlink.open(method.key)
   }
 
   const passwordFlow = useMemo(
@@ -433,50 +423,13 @@ export function HilosProfileSignInPage({
         <i className="bi bi-plus-lg me-1" aria-hidden="true"></i>
         Add a way to sign in
       </LoadingButton>
-      <HilosModal
-        open={unlinkKey !== null}
-        // An unlink in flight does not hold the window: a page change closes
-        // it, and askUnlink waits for the reply before it opens again.
-        onClose={() => setUnlinkKey(null)}
-        title={`Remove ${unlinkMethod ? title(unlinkMethod) : 'sign-in method'}?`}
-        initialFocus="dialog"
-        busy={unlinkAction.busy}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={unlinkAction.busy}
-              data-id="identity-unlink-cancel"
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn btn-danger"
-              loading={unlinkAction.busy}
-              data-id="identity-unlink-yes"
-              onClick={() => void remove()}
-            >
-              Remove
-            </LoadingButton>
-          </>
-        )}
-      >
-        <div data-id="profile-unlink-modal">
-          <p>
-            You will no longer be able to sign in with{' '}
-            {unlinkMethod ? title(unlinkMethod) : 'this method'}. You can still
-            use: {remaining}.
-          </p>
-          <div data-id="profile-unlink-error">
-            <HilosActionError
-              action={unlinkAction}
-              detailsTitle="Couldn't remove the sign-in method"
-            />
-          </div>
-        </div>
-      </HilosModal>
+      {unlinkOpen && unlinkTarget !== null ? (
+        <ProfileSignInUnlinkDialog
+          key={unlinkTarget.key}
+          unlink={unlink}
+          target={unlinkTarget}
+        />
+      ) : null}
       <HilosProfilePasswordChange flow={passwordFlow} />
 
       <HilosModal
@@ -841,5 +794,70 @@ export function HilosProfileSignInPage({
         )}
       />
     </section>
+  )
+}
+
+function ProfileSignInUnlinkDialog({
+  unlink,
+  target,
+}: {
+  unlink: HilosProfileSignInUnlink
+  target: HilosProfileSignInUnlinkTarget
+}) {
+  const saving = useSignal(unlink.saving)
+  const submitAvailable = useSignal(unlink.submitAvailable)
+  const notice = useSignal(unlink.notice)
+  const action = useTrackedAction({
+    isCurrent: () => unlink.target.get() === target,
+  })
+
+  return (
+    <HilosModal
+      open
+      onClose={unlink.close}
+      title={`Remove ${target.title}?`}
+      initialFocus="dialog"
+      busy={saving}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            data-id="identity-unlink-cancel"
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            data-id="identity-unlink-yes"
+            onClick={() => void unlink.submit(action.run)}
+          >
+            Remove
+          </LoadingButton>
+        </>
+      )}
+    >
+      <div data-id="profile-unlink-modal">
+        <p>
+          You will no longer be able to sign in with {target.title}. You can
+          still use: {target.remaining}.
+        </p>
+        <HilosEditNotice
+          kind={notice?.kind ?? null}
+          text={notice?.text ?? ''}
+          dataId="profile-unlink-notice"
+        />
+        <div data-id="profile-unlink-error">
+          <HilosActionError
+            action={action}
+            detailsTitle="Couldn't remove the sign-in method"
+          />
+        </div>
+      </div>
+    </HilosModal>
   )
 }

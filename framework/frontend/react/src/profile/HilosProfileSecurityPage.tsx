@@ -11,8 +11,8 @@
 // straight at the name.
 // While the administrator has turned the factor off for everyone (HIL-1303) the
 // page is one plate saying so — and, beside it, a removal that stands with its
-// date and Cancel; it turns back and forth live with the policy, and a window
-// open when it turns off closes.
+// date and Cancel; it turns back and forth live with the policy. Enroll, codes
+// and wait close when the section turns off; Remove app and Request removal stay.
 // The section, its live copy and the actions are the core's; this view owns only
 // the markup. The page is drawn from text — the mockup's node is a debt (D-113).
 // Bootstrap classes only (styling-rules.md).
@@ -20,6 +20,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ADD_AUTHENTICATOR_APP_OPERATION,
   createHilosSecondFactorActions,
+  createHilosSecondFactorRemoveWindow,
+  createHilosSecondFactorResetRequestWindow,
   createHilosSecondFactorStore,
   createHilosStepUpActions,
   createHilosStepUpStep,
@@ -35,11 +37,16 @@ import type {
   HilosSecondFactorContext,
   HilosSecondFactorEnrollment,
   HilosSecondFactorProof,
+  HilosSecondFactorRemoveTarget,
+  HilosSecondFactorRemoveWindow,
+  HilosSecondFactorResetRequestTarget,
+  HilosSecondFactorResetRequestWindow,
 } from '@hilos/core/base'
 
 import { HilosStepUpStep } from '../auth/HilosStepUpStep.js'
 import { HilosActionError } from '../HilosActionError.js'
 import { HilosBackupCodes } from '../HilosBackupCodes.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosProfileHead } from './HilosProfileHead.js'
 import { HilosQrCode } from '../HilosQrCode.js'
@@ -162,19 +169,52 @@ export function HilosProfileSecurityPage({
   context,
 }: HilosProfileSecurityPageProps) {
   useSignal(hilosReaderDisplay)
-  const store = useMemo(() => createHilosSecondFactorStore(context), [context])
+  const { connection, scopes, actions: lifecycle } = context
+  const store = useMemo(
+    () =>
+      createHilosSecondFactorStore({ connection, scopes, actions: lifecycle }),
+    [connection, scopes, lifecycle],
+  )
   const actions = useMemo(
-    () => createHilosSecondFactorActions(context),
-    [context],
+    () => createHilosSecondFactorActions({ actions: lifecycle }),
+    [lifecycle],
+  )
+  const removeWindow = useMemo(
+    () =>
+      createHilosSecondFactorRemoveWindow(
+        { actions: lifecycle, scopes },
+        store,
+      ),
+    [lifecycle, scopes, store],
+  )
+  const resetWindow = useMemo(
+    () =>
+      createHilosSecondFactorResetRequestWindow(
+        { actions: lifecycle, scopes },
+        store,
+      ),
+    [lifecycle, scopes, store],
   )
   useEffect(() => {
     store.start()
 
     return () => store.dispose()
   }, [store])
+  useEffect(() => {
+    removeWindow.start()
+    return () => removeWindow.dispose()
+  }, [removeWindow])
+  useEffect(() => {
+    resetWindow.start()
+    return () => resetWindow.dispose()
+  }, [resetWindow])
 
   const state = useSignal(store.state)
   const view = useSignal(store.view)
+  const removeOpen = useSignal(removeWindow.openState)
+  const removeTarget = useSignal(removeWindow.target)
+  const resetOpen = useSignal(resetWindow.openState)
+  const resetTarget = useSignal(resetWindow.target)
   const apps = state?.authenticators ?? []
   const factorOn = apps.length > 0
   const removalLocked = (state?.required ?? false) && apps.length === 1
@@ -408,27 +448,9 @@ export function HilosProfileSecurityPage({
       : codesStep !== 'list' && proofCode.trim() === ''
 
   // Remove an app.
-  const [removeOpen, setRemoveOpen] = useState(false)
-  const [removeTarget, setRemoveTarget] =
-    useState<HilosSecondFactorAuthenticator | null>(null)
-  const removeAction = useTrackedAction()
-
   function openRemove(app: HilosSecondFactorAuthenticator): void {
-    removeAction.clearError()
+    if (!removeWindow.open(app.id)) return
     resetProof()
-    setRemoveTarget(app)
-    setRemoveOpen(true)
-  }
-
-  const removeDisabled = proofCode.trim() === ''
-
-  async function removeSubmit(): Promise<void> {
-    if (removeTarget === null || removeAction.busy || removeDisabled) {
-      return
-    }
-    if (await removeAction.run(actions.remove(removeTarget.id, proof()))) {
-      setRemoveOpen(false)
-    }
   }
 
   // The removal wait.
@@ -463,21 +485,9 @@ export function HilosProfileSecurityPage({
   }
 
   // The delayed removal.
-  const [resetOpen, setResetOpen] = useState(false)
-  const resetAction = useTrackedAction()
   const resetCancelAction = useTrackedAction()
 
-  async function resetSubmit(): Promise<void> {
-    if (resetAction.busy) {
-      return
-    }
-    if (await resetAction.run(actions.requestReset())) {
-      setResetOpen(false)
-    }
-  }
-
-  // Turned off, the section has none of the windows' actions any more: every
-  // window closes, and an opening still out drops its answer when it comes.
+  // Turn-off closes enrollment, backup codes and the wait editor.
   useEffect(() => {
     if (view !== 'turnedOff') {
       return
@@ -488,9 +498,7 @@ export function HilosProfileSecurityPage({
     }
     setEnrollOpen(false)
     setCodesOpen(false)
-    setRemoveOpen(false)
     setWaitOpen(false)
-    setResetOpen(false)
   }, [view])
 
   return (
@@ -659,10 +667,7 @@ export function HilosProfileSecurityPage({
               type="button"
               className="btn btn-sm btn-outline-danger mb-3"
               data-id="profile-2fa-reset-request"
-              onClick={() => {
-                resetAction.clearError()
-                setResetOpen(true)
-              }}
+              onClick={() => resetWindow.open()}
             >
               Request removal
             </button>
@@ -925,62 +930,18 @@ export function HilosProfileSecurityPage({
         </form>
       </HilosModal>
 
-      <HilosModal
-        open={removeOpen}
-        busy={removeAction.busy}
-        title={removeTarget ? `Remove ${removeTarget.label}` : 'Remove app'}
-        initialFocus="inner"
-        onClose={() => setRemoveOpen(false)}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={removeAction.busy}
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={removeAction.busy}
-              disabled={removeDisabled}
-              data-id="profile-2fa-remove-submit"
-              onClick={() => void removeSubmit()}
-            >
-              Remove
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={removeAction}
-          detailsTitle="Couldn't remove the app"
+      {removeOpen && removeTarget !== null ? (
+        <SecondFactorRemoveDialog
+          key={removeTarget.id}
+          window={removeWindow}
+          target={removeTarget}
+          proofCode={proofCode}
+          proofBackup={proofBackup}
+          onCode={setProofCode}
+          onBackup={setProofBackup}
+          proof={proof}
         />
-        <form
-          data-id="profile-2fa-remove"
-          onSubmit={(event) => {
-            event.preventDefault()
-            void removeSubmit()
-          }}
-        >
-          {apps.length === 1 ? (
-            <p className="small" data-id="profile-2fa-remove-last">
-              This is your last app: two-step verification turns off, your
-              backup codes and trusted devices stop working, and a removal that
-              waits is dropped.
-            </p>
-          ) : null}
-          <p className="small">Enter a code from your app, or a backup code.</p>
-          <ProofField
-            code={proofCode}
-            backup={proofBackup}
-            checkboxId="profile-2fa-remove-backup"
-            onCode={setProofCode}
-            onBackup={setProofBackup}
-          />
-        </form>
-      </HilosModal>
+      ) : null}
 
       <HilosModal
         open={waitOpen}
@@ -1044,52 +1005,176 @@ export function HilosProfileSecurityPage({
         </form>
       </HilosModal>
 
-      <HilosModal
-        open={resetOpen}
-        busy={resetAction.busy}
-        title="Request removal"
-        initialFocus="dialog"
-        onClose={() => setResetOpen(false)}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={resetAction.busy}
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={resetAction.busy}
-              data-id="profile-2fa-reset-submit"
-              onClick={() => void resetSubmit()}
-            >
-              Request removal
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={resetAction}
-          detailsTitle="Couldn't request the removal"
+      {resetOpen && resetTarget !== null ? (
+        <SecondFactorResetRequestDialog
+          key={resetTarget.openedAt}
+          window={resetWindow}
+          target={resetTarget}
         />
-        <p className="small" data-id="profile-2fa-reset-date">
-          Two-step verification will be removed on{' '}
-          <strong>
-            {formatCalendarDate(
-              Date.now() + (state?.resetWait.days ?? 0) * DAY_MS,
-            )}
-          </strong>
-          .
-        </p>
-        <p className="small mb-0">
-          We tell you at once and then every day, on every channel you have —
-          email, text message, push and the bell in the app — and each message
-          lets you cancel.
-        </p>
-      </HilosModal>
+      ) : null}
     </section>
+  )
+}
+
+function SecondFactorRemoveDialog({
+  window,
+  target,
+  proofCode,
+  proofBackup,
+  onCode,
+  onBackup,
+  proof,
+}: {
+  window: HilosSecondFactorRemoveWindow
+  target: HilosSecondFactorRemoveTarget
+  proofCode: string
+  proofBackup: boolean
+  onCode: (code: string) => void
+  onBackup: (backup: boolean) => void
+  proof: () => HilosSecondFactorProof
+}) {
+  const saving = useSignal(window.saving)
+  const submitAvailable = useSignal(window.submitAvailable)
+  const notice = useSignal(window.notice)
+  const action = useTrackedAction({
+    isCurrent: () => window.target.get() === target,
+  })
+
+  function submit(): void {
+    const sentProof = proof()
+    if (!submitAvailable || sentProof.code === '') return
+    void window.submit(sentProof, action.run)
+  }
+
+  return (
+    <HilosModal
+      open
+      busy={saving}
+      title={`Remove ${target.label}`}
+      initialFocus="inner"
+      onClose={window.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable || proofCode.trim() === ''}
+            data-id="profile-2fa-remove-submit"
+            onClick={submit}
+          >
+            Remove
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={action}
+        detailsTitle="Couldn't remove the app"
+      />
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="profile-2fa-remove-notice"
+      />
+      <form
+        data-id="profile-2fa-remove"
+        onSubmit={(event) => {
+          event.preventDefault()
+          submit()
+        }}
+      >
+        {target.removingLast ? (
+          <p className="small" data-id="profile-2fa-remove-last">
+            This is your last app: two-step verification turns off, your backup
+            codes and trusted devices stop working, and a removal that waits is
+            dropped.
+          </p>
+        ) : null}
+        <p className="small">Enter a code from your app, or a backup code.</p>
+        <ProofField
+          code={proofCode}
+          backup={proofBackup}
+          checkboxId="profile-2fa-remove-backup"
+          onCode={onCode}
+          onBackup={onBackup}
+        />
+      </form>
+    </HilosModal>
+  )
+}
+
+function SecondFactorResetRequestDialog({
+  window,
+  target,
+}: {
+  window: HilosSecondFactorResetRequestWindow
+  target: HilosSecondFactorResetRequestTarget
+}) {
+  const saving = useSignal(window.saving)
+  const submitAvailable = useSignal(window.submitAvailable)
+  const notice = useSignal(window.notice)
+  const action = useTrackedAction({
+    isCurrent: () => window.target.get() === target,
+  })
+
+  return (
+    <HilosModal
+      open
+      busy={saving}
+      title="Request removal"
+      initialFocus="dialog"
+      onClose={window.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            data-id="profile-2fa-reset-submit"
+            onClick={() => void window.submit(action.run)}
+          >
+            Request removal
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={action}
+        detailsTitle="Couldn't request the removal"
+      />
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="profile-2fa-reset-notice"
+      />
+      <p className="small" data-id="profile-2fa-reset-date">
+        Two-step verification will be removed on{' '}
+        <strong>
+          {formatCalendarDate(target.openedAt + target.waitDays * DAY_MS)}
+        </strong>
+        .
+      </p>
+      <p className="small mb-0">
+        We tell you at once and then every day, on every channel you have —
+        email, text message, push and the bell in the app — and each message
+        lets you cancel.
+      </p>
+    </HilosModal>
   )
 }

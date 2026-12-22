@@ -10,17 +10,24 @@
 //
 // Not exported from the package. It is this page's own confirmation and has no
 // second caller. Bootstrap classes only (styling-rules.md).
+import {
+  HILOS_BROWSER_ERASE_COPY,
+  type HilosBrowserEraseTarget,
+} from '@hilos/core/base'
+
+import { HilosActionError } from '../HilosActionError.js'
 import { HilosModal } from '../HilosModal.js'
 import { LoadingButton } from '../LoadingButton.js'
+import type { TrackedAction } from '../useTrackedAction.js'
 
 /** Props for {@link HilosPrivacyEraseModal}. */
 export interface HilosPrivacyEraseModalProps {
-  /** Whether the confirmation is open (controlled). */
-  open: boolean
-  /** One line per registry entry: what this erase would take. */
-  labels: readonly string[]
+  /** The browser values named by the opening's snapshot. */
+  target: HilosBrowserEraseTarget
   /** The erase is in flight: the answers are held and the dialog cannot be dismissed. */
   busy: boolean
+  /** The tracked action that reports this opening's refusal. */
+  action: TrackedAction
   /** Called when the dialog is dismissed. */
   onClose: () => void
   /** Called when the dangerous answer is taken. */
@@ -30,19 +37,19 @@ export interface HilosPrivacyEraseModalProps {
 /**
  * The destructive confirmation of the erase block.
  *
- * @param props The open state, the list of what goes, the in-flight state, and
+ * @param props The opening's snapshot, tracked action, in-flight state, and
  *   the two answers.
  */
 export function HilosPrivacyEraseModal({
-  open,
-  labels,
+  target,
   busy,
+  action,
   onClose,
   onConfirm,
 }: HilosPrivacyEraseModalProps) {
   return (
     <HilosModal
-      open={open}
+      open
       title="Erase everything this browser keeps?"
       busy={busy}
       initialFocus="dialog"
@@ -69,9 +76,15 @@ export function HilosPrivacyEraseModal({
         </>
       )}
     >
+      <div data-id="privacy-erase-error">
+        <HilosActionError
+          action={action}
+          detailsTitle={HILOS_BROWSER_ERASE_COPY.refusalTitle}
+        />
+      </div>
       <p className="mb-2">This will remove from this browser:</p>
       <ul className="mb-3 ps-3" data-id="privacy-erase-list">
-        {labels.map((label) => (
+        {target.labels.map((label) => (
           <li key={label} className="small">
             {label}
           </li>

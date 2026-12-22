@@ -31,6 +31,7 @@ import {
 } from '../../core/test/legal/fixtures.js'
 import { proveBrowserErase } from '../../core/test/legal/browserEraseWireContract.js'
 import { readWireContract } from '../../core/test/wireContract/wireContract.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 
 import { HilosPrivacyPage } from '../src/public/HilosPrivacyPage.js'
 
@@ -253,7 +254,7 @@ describe('HilosPrivacyPage', () => {
     expect(byId(fixture, 'privacy-erase-partial')).toBeNull()
   })
 
-  it('tells the truth in parts when the server half refused', async () => {
+  it('keeps a refusal in the open confirmation and reports the partial erase on Cancel', async () => {
     const fixture = mountPage(
       fakeConnection(),
       fakeActions(
@@ -264,13 +265,60 @@ describe('HilosPrivacyPage', () => {
     )
     await erase(fixture)
 
+    expect(
+      byId(fixture, 'privacy-erase-error')?.querySelector('[role="alert"]')
+        ?.textContent,
+    ).toContain('Session is gone')
+    expect(
+      (byId(fixture, 'privacy-erase-confirm') as HTMLButtonElement).disabled,
+    ).toBe(false)
+    expect(byId(fixture, 'privacy-erase-done')).toBeNull()
+    expect(byId(fixture, 'privacy-erase-partial')).toBeNull()
+
+    byId(fixture, 'privacy-erase-cancel')?.click()
+    await flush(fixture)
+
+    expect(byId(fixture, 'privacy-erase-confirm')).toBeNull()
     expect(byId(fixture, 'privacy-erase-partial')?.textContent).toContain(
       'Session is gone',
     )
-    // What the browser half did stands: the outcome still names it.
     expect(byId(fixture, 'privacy-erase-done')?.textContent).toContain(
       'were erased',
     )
+    fixture.destroy()
+  })
+
+  it('retries an open refused erase and reports the successful repeat', async () => {
+    const actions = {
+      dispatch: vi
+        .fn()
+        .mockImplementationOnce(() =>
+          handle(
+            Promise.reject(
+              new ActionError('hilos_browser_erase', 'fail', 'Session is gone'),
+            ),
+          ),
+        )
+        .mockImplementationOnce(() => handle(Promise.resolve({}))),
+    } as unknown as ActionLifecycle
+    const fixture = mountPage(fakeConnection(), actions)
+    await erase(fixture)
+
+    expect(byId(fixture, 'privacy-erase-error')?.textContent).toContain(
+      'Session is gone',
+    )
+    expect(byId(fixture, 'privacy-erase-done')).toBeNull()
+
+    byId(fixture, 'privacy-erase-confirm')?.click()
+    await flush(fixture)
+
+    expect(actions.dispatch).toHaveBeenCalledTimes(2)
+    expect(byId(fixture, 'privacy-erase-confirm')).toBeNull()
+    expect(byId(fixture, 'privacy-erase-done')?.textContent).toContain(
+      'a new one begun',
+    )
+    expect(byId(fixture, 'privacy-erase-partial')).toBeNull()
+    fixture.destroy()
   })
 
   it('holds the confirmation from the first moment of the erase, keeps Erase looking live until its spinner, and sends once (HIL-1768)', async () => {
@@ -810,14 +858,17 @@ it.each([
         }),
       })),
     )
-    const live = policyNode('privacy-erase')!
+    const root = policyFixture!.nativeElement as HTMLElement
+    const find = (id: string) =>
+      root.querySelector<HTMLElement>(`[data-id="${id}"]`)
+    const live = find('privacy-erase')!
       .closest('section')!
       .querySelector('[role="status"]')!
     expect(live.getAttribute('aria-live')).toBe('polite')
     expect(live.textContent?.trim()).toBe('')
-    await policyUpdate(() => policyNode('privacy-erase')!.click())
-    await policyUpdate(() => policyNode('privacy-erase-confirm')!.click())
-    expect(policyNode('privacy-erase-done')).toBeNull()
+    await policyUpdate(() => find('privacy-erase')!.click())
+    await policyUpdate(() => find('privacy-erase-confirm')!.click())
+    expect(find('privacy-erase-done')).toBeNull()
     await policyUpdate(() => {
       if (outcome === 'success') resolve({})
       else
@@ -825,12 +876,18 @@ it.each([
           new ActionError('hilos_browser_erase', 'fail', 'Session is gone'),
         )
     })
-    const done = policyNode('privacy-erase-done')!
+    await flush(policyFixture!)
+    if (outcome === 'partial') {
+      expect(find('privacy-erase-done')).toBeNull()
+      await policyUpdate(() => find('privacy-erase-cancel')!.click())
+      await flush(policyFixture!)
+    }
+    const done = find('privacy-erase-done')!
     expect(live.contains(done)).toBe(true)
     expect(done.classList.contains(color)).toBe(true)
     expect(done.textContent).toContain('Nothing about your account changed.')
     if (outcome === 'partial') {
-      expect(policyNode('privacy-erase-partial')!.textContent).toContain(
+      expect(find('privacy-erase-partial')!.textContent).toContain(
         'Session is gone',
       )
       expect(done.textContent).not.toContain('a new one begun')
@@ -841,8 +898,61 @@ it.each([
     )
     await policyUpdate(() => world.answer({ legalPrivacy: null }))
     expect(policyNode('privacy-reader')).toBeNull()
-    expect(policyNode('privacy-erase-done')).toBe(done)
+    expect(find('privacy-erase-done')).toBe(done)
     expect(done.classList.contains(color)).toBe(true)
     expect(done.textContent).toBe(content)
+  },
+)
+
+it.each(['success', 'partial'] as const)(
+  'keeps the %s report through context replacement and a rotation before the erase reply',
+  async (outcome) => {
+    const { world, replace } = await drawPolicy(POLICY_COVERED, {})
+    let resolve!: (value: ActionResult) => void
+    let reject!: (reason: unknown) => void
+    const reply = new Promise<ActionResult>((done, fail) => {
+      resolve = done
+      reject = fail
+    })
+    const dispatch = vi.fn(() => handle(reply))
+    const connection = fakeConnection()
+    const next = legalContext({ dispatch } as unknown as ActionLifecycle, {
+      page: 'hilos_privacy',
+      data: { legalPrivacy: null },
+    })
+    const fixture = policyFixture!
+    const find = (id: string) => byId(fixture, id)
+    await policyUpdate(() => replace({ ...next.context, connection }))
+    expect(policyNode('privacy-none')).not.toBeNull()
+    await policyUpdate(() => find('privacy-erase')!.click())
+    await policyUpdate(() => find('privacy-erase-confirm')!.click())
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith('hilos_browser_erase', {})
+    expect(connection.forgetProtectedModePass).toHaveBeenCalledOnce()
+
+    await policyUpdate(() => replace({ ...world.context }))
+    expect(find('privacy-erase-confirm')).not.toBeNull()
+    await policyUpdate(() => turnThePage('session'))
+    expect(find('privacy-erase-confirm')).toBeNull()
+    expect(find('privacy-erase-done')).toBeNull()
+
+    await policyUpdate(() => {
+      if (outcome === 'success') resolve({})
+      else
+        reject(
+          new ActionError('hilos_browser_erase', 'fail', 'Session is gone'),
+        )
+    })
+    await flush(fixture)
+    const done = find('privacy-erase-done')
+    expect(done?.textContent).toContain('Nothing about your account changed.')
+    if (outcome === 'partial')
+      expect(find('privacy-erase-partial')?.textContent).toContain(
+        'Session is gone',
+      )
+    else expect(find('privacy-erase-partial')).toBeNull()
+
+    await policyUpdate(() => replace({ ...next.context, connection }))
+    expect(find('privacy-erase-done')).toBe(done)
+    expect(policyNode('privacy-none')).not.toBeNull()
   },
 )

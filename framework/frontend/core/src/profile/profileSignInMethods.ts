@@ -6,13 +6,26 @@ import {
   PASSWORD_METHOD_KEY,
   SMS_METHOD_KEY,
 } from '../auth/authFlow.js'
+import {
+  createHilosRowDelete,
+  type HilosRowDelete,
+} from '../conflict/rowDelete.js'
+import { type HilosActionRun } from '../conflict/rowEditSession.js'
 import { type HilosConnection } from '../connection/HilosConnection.js'
 import { formatMoment } from '../format/moment.js'
 import { formatPhoneNumber } from '../format/phoneNumber.js'
 import { type AuthMethodEntry } from '../session/sessionScope.js'
+import { type ScopeManager } from '../state/ScopeManager.js'
 import {
+  computedSignal,
+  createSignal,
+  type ReadonlySignal,
+} from '../state/signal.js'
+import {
+  createHilosProfileSignInActions,
   SIGNAL_PROFILE_PASSWORD_UPDATED,
   type HilosProfilePasswordUpdated,
+  type HilosProfileSignInActionContext,
 } from './signInMethods.js'
 
 /** The public half of an identity supplied by the framework's normalized store. */
@@ -280,4 +293,97 @@ export function watchHilosProfilePasswordUpdated(
       handler(signal.data as HilosProfilePasswordUpdated)
     }
   })
+}
+
+/** Notices for a sign-in method that can no longer be unlinked as confirmed. */
+export const HILOS_PROFILE_SIGN_IN_UNLINK_COPY = {
+  deleted: 'This sign-in method is no longer available to remove.',
+  changed: 'Your ways to sign in changed. Close this window and confirm again.',
+} as const
+
+/** The method to unlink and the list of ways to sign in that will remain. */
+export interface HilosProfileSignInUnlinkTarget {
+  readonly id: number
+  readonly key: string
+  readonly type: string
+  readonly title: string
+  readonly remaining: string
+}
+
+/** Live inputs to the sign-in unlink confirmation. */
+export interface HilosProfileSignInUnlinkOptions {
+  readonly methods: ReadonlySignal<readonly HilosProfileSignInMethod[]>
+  readonly offered: ReadonlySignal<readonly AuthMethodEntry[]>
+}
+
+/** The delete window for a sign-in method. */
+export interface HilosProfileSignInUnlink extends Omit<
+  HilosRowDelete<HilosProfileSignInUnlinkTarget>,
+  'open' | 'submit'
+> {
+  open(key: string): boolean
+  submit(run: HilosActionRun): Promise<void>
+}
+
+/**
+ * Confirm unlinking a method from the live profile list.
+ *
+ * @param context The profile action lifecycle and page scope.
+ * @param options The projected methods and the session's provider names.
+ */
+export function createHilosProfileSignInUnlink(
+  context: HilosProfileSignInActionContext & { readonly scopes: ScopeManager },
+  { methods, offered }: HilosProfileSignInUnlinkOptions,
+): HilosProfileSignInUnlink {
+  const actions = createHilosProfileSignInActions(context)
+  const heldKey = createSignal<string | undefined>(undefined)
+  const find = (key: string | undefined) => {
+    const list = methods.get()
+    const method = list.find((entry) => entry.key === key)
+    if (method === undefined) return undefined
+    const providers = offered.get()
+    return {
+      method,
+      title: hilosProfileSignInTitle(method, providers),
+      remaining: list
+        .filter((entry) => entry.key !== method.key)
+        .map((entry) => hilosProfileSignInTitle(entry, providers))
+        .join(', '),
+    }
+  }
+  const remove = createHilosRowDelete<
+    NonNullable<ReturnType<typeof find>>,
+    HilosProfileSignInUnlinkTarget
+  >({
+    source: {
+      open(key) {
+        const fresh = find(key)
+        if (fresh === undefined) return null
+        heldKey.set(key)
+        return fresh
+      },
+      live: computedSignal(() => find(heldKey.get())),
+      close: () => heldKey.set(undefined),
+    },
+    capture: ({ method, title, remaining }) => ({
+      id: Number(method.key),
+      key: method.key,
+      type: method.type,
+      title,
+      remaining,
+    }),
+    sameTarget: (opened, live) =>
+      live.method.key === opened.key && live.method.type === opened.type,
+    offered: (live) => live.method.canUnlink,
+    unchanged: (opened, live) =>
+      live.title === opened.title && live.remaining === opened.remaining,
+    page: { get: () => context.scopes.page() },
+    words: HILOS_PROFILE_SIGN_IN_UNLINK_COPY,
+  })
+
+  return {
+    ...remove,
+    open: (key) => remove.open(key),
+    submit: (run) => remove.submit(({ id }) => actions.unlinkIdentity(id), run),
+  }
 }

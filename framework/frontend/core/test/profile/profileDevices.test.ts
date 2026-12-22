@@ -1,18 +1,22 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   ActionError,
   createHilosConnection,
   createHilosProfileDeviceActions,
+  createHilosProfileDeviceRemove,
+  createSignal,
+  HILOS_PROFILE_DEVICE_REMOVE_COPY,
   hilosProfileDeviceKind,
   profilePushChannel,
   PROFILE_DEVICE_REMOVE_ACTION,
   resolveHilosProfileDevices,
+  type ActionHandle,
   type HilosProfileDevice,
   type HilosProfileDeviceKind,
 } from '../../src/base/index.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
-import { Socket } from '../status/fixtures.js'
+import { deferred, Socket } from '../status/fixtures.js'
 import { readWireContract } from '../wireContract/wireContract.js'
 import { profilePageWireProof } from './profilePageWireProof.js'
 
@@ -266,4 +270,125 @@ describe('profile devices', () => {
     expect(hilosProfileDeviceKind(frozenDevice.deviceName)).toBe('phone')
     expect(frozenDevice.deviceName).toBe(originalLabel)
   })
+})
+
+describe('device removal confirmation', () => {
+  function setup() {
+    const device = {
+      id: 2,
+      deviceName: 'Laptop',
+      createdAt: 0,
+      expired: false,
+      current: false,
+    }
+    const devices = createSignal([device])
+    const hasPushChannel = createSignal(false)
+    const refreshed = createSignal(true)
+    const removeDevice = vi.fn<(id: number) => ActionHandle>()
+    const remove = createHilosProfileDeviceRemove(
+      { removeDevice },
+      { devices, hasPushChannel, refreshed },
+    )
+    remove.start()
+    onTestFinished(remove.dispose)
+    return { device, devices, hasPushChannel, refreshed, removeDevice, remove }
+  }
+
+  it('holds the opening name and keeps a change sticky until reopened', async () => {
+    const { device, devices, removeDevice, remove } = setup()
+
+    expect(remove.open(device.id)).toBe(true)
+    devices.set([{ ...device, deviceName: 'Desktop' }])
+    expect(remove.target.get()).toEqual({ id: device.id, deviceName: 'Laptop' })
+    expect(remove.notice.get()).toEqual({
+      kind: 'conflict',
+      text: HILOS_PROFILE_DEVICE_REMOVE_COPY.changed,
+    })
+    devices.set([device])
+    expect(remove.submitAvailable.get()).toBe(false)
+    await remove.submit(vi.fn())
+    expect(removeDevice).not.toHaveBeenCalled()
+    remove.close()
+    expect(remove.open(device.id)).toBe(true)
+    expect(remove.submitAvailable.get()).toBe(true)
+  })
+
+  it('waits for the push refresh before judging a missing device', () => {
+    const { device, devices, refreshed, remove } = setup()
+
+    refreshed.set(false)
+    expect(remove.open(device.id)).toBe(false)
+    refreshed.set(true)
+    expect(remove.open(device.id)).toBe(true)
+    refreshed.set(false)
+    devices.set([])
+    expect(remove.submitAvailable.get()).toBe(false)
+    expect(remove.notice.get()).toBeNull()
+    refreshed.set(true)
+    expect(remove.openState.get()).toBe(true)
+    expect(remove.notice.get()).toEqual({
+      kind: 'deleted',
+      text: HILOS_PROFILE_DEVICE_REMOVE_COPY.deleted,
+    })
+  })
+
+  it('withdraws removal of the current device when a push channel becomes available', () => {
+    const { device, devices, hasPushChannel, remove } = setup()
+
+    devices.set([{ ...device, current: true }])
+    expect(remove.open(device.id)).toBe(true)
+    hasPushChannel.set(true)
+    expect(remove.notice.get()?.kind).toBe('deleted')
+    hasPushChannel.set(false)
+    expect(remove.submitAvailable.get()).toBe(false)
+    hasPushChannel.set(true)
+    expect(remove.open(device.id)).toBe(false)
+    devices.set([device])
+    expect(remove.open(device.id)).toBe(true)
+  })
+
+  it.each([true, false])(
+    'holds its own removal echo through success=%s',
+    async (success) => {
+      const { device, devices, removeDevice, remove } = setup()
+      const answer = deferred<boolean>()
+      const refusal = new ActionError(
+        PROFILE_DEVICE_REMOVE_ACTION,
+        'fail',
+        'The device could not be removed.',
+      )
+      removeDevice.mockReturnValue({
+        requestId: 'remove',
+        loading: createSignal(false),
+        done: answer.promise.then((accepted) => {
+          if (!accepted) throw refusal
+          return {}
+        }),
+      })
+      const run = (handle: ActionHandle) =>
+        handle.done.then(
+          () => true,
+          (error: unknown) => {
+            expect(error).toBe(refusal)
+            return false
+          },
+        )
+
+      remove.open(device.id)
+      const submission = remove.submit(run)
+      expect(removeDevice).toHaveBeenCalledExactlyOnceWith(device.id)
+      devices.set([])
+      remove.close()
+      expect(remove.openState.get()).toBe(true)
+      expect(remove.saving.get()).toBe(true)
+      expect(remove.submitAvailable.get()).toBe(true)
+      expect(remove.notice.get()).toBeNull()
+
+      answer.resolve(success)
+      await submission
+      expect(remove.saving.get()).toBe(false)
+      expect(remove.openState.get()).toBe(!success)
+      expect(remove.notice.get()?.kind).toBe(success ? undefined : 'deleted')
+    },
+  )
 })

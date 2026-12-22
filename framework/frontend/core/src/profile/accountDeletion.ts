@@ -9,8 +9,8 @@
 // cancel, from whichever tab made it. A scheduled deletion turns the zone into
 // a warning. The window's code-sent step lives in the session (HIL-1183), so
 // its tabs and a reloaded tab open on that step and follow it live. Cancel there
-// ends the flow for the session. A deletion scheduled outside this window
-// closes its steps; the tab that started it shows "Deletion in progress".
+// ends the flow for the session. A change elsewhere leaves a notice in the
+// open window; the tab that started deletion shows "Deletion in progress".
 //
 // Starting asks three things of the server in turn — the operation's own
 // confirmation (delete_account, the step-up), the window's opening, the code —
@@ -35,8 +35,14 @@ import {
   createHilosStepUpStep,
   type HilosStepUpStep,
 } from '../auth/stepUp.js'
+import {
+  createHilosRowDelete,
+  type HilosRowDeleteNotice,
+} from '../conflict/rowDelete.js'
+import { hilosSignalRowEditSource } from '../conflict/rowEditSession.js'
 import { formatDurationInWords } from '../format/duration.js'
 import { type ProjectSignal } from '../protocol/parseSignal.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
 import { toLocal } from '../session/serverClock.js'
 import { type ScopeManager } from '../state/ScopeManager.js'
 import {
@@ -376,6 +382,12 @@ export interface HilosAccountDeletionFlow {
   readonly busy: ReadonlySignal<boolean>
   /** The server's sentence above the buttons, or `null`. */
   readonly refusal: ReadonlySignal<string | null>
+  /** Why the current step can no longer be submitted. */
+  readonly notice: ReadonlySignal<HilosRowDeleteNotice | null>
+  /** Whether the current step still offers its action. */
+  readonly submitAvailable: ReadonlySignal<boolean>
+  /** The scheduled deletion as shown in the window, with its dates held on open. */
+  readonly scheduledDeletion: ReadonlySignal<HilosScheduledDeletion | null>
   /** This window's send line, hidden while another code is ordered. */
   readonly sendProgress: ReadonlySignal<CodeSendProgress | null>
   /** Local-scale moment another send is allowed. */
@@ -413,22 +425,25 @@ function actionMessage(error: unknown): string {
  * Create the window of one danger zone.
  *
  * The window follows the session's code-sent step while its own steps are open.
- * A deletion scheduled elsewhere closes them; the window that started it shows
- * "Deletion in progress" by its own answer. Calling off a scheduled deletion
- * closes that view. A late reply cannot reopen a closed window.
+ * Changes elsewhere disable the affected step and leave its body and a notice.
+ * The window shows the outcome of its own start or cancellation on the reply.
+ * A late reply cannot reopen a closed window.
  *
  * @param context The project context (the action lifecycle the submits dispatch over).
  * @param store The state store of the same page.
  */
 export function createHilosAccountDeletionFlow(
-  context: Pick<HilosAccountDeletionContext, 'actions'>,
+  context: Pick<HilosAccountDeletionContext, 'actions'> &
+    Partial<Pick<HilosAccountDeletionContext, 'scopes'>>,
   store: Pick<HilosAccountDeletionStore, 'state'>,
 ): HilosAccountDeletionFlow {
   const actions = createHilosAccountDeletionActions(context)
   const stepUp = createHilosStepUpStep(
     createHilosStepUpActions(context.actions),
     async () => {
-      if (step.get() === 'step-up') await openSteps(round)
+      if (step.get() === 'step-up' && submitAvailable.get()) {
+        await openSteps(round)
+      }
     },
   )
   const step = createSignal<HilosAccountDeletionStep>('closed')
@@ -437,6 +452,76 @@ export function createHilosAccountDeletionFlow(
   const busy = createSignal(false)
   const refusal = createSignal<string | null>(null)
   const record = hilosProfileFlowFor(ACCOUNT_DELETION_OPERATION)
+  const deletion = computedSignal(() => store.state.get()?.deletion ?? null)
+  const awaitingScheduledEcho = createSignal(false)
+  const page = computedSignal(() => context.scopes?.page())
+  const pageIdentity = computedSignal(() => ({
+    scope: page.get(),
+    turn: hilosPageTurn.get().count,
+  }))
+  const words = HILOS_ACCOUNT_DELETION_COPY
+  const startGuard = createHilosRowDelete({
+    source: hilosSignalRowEditSource(
+      computedSignal(() => ({ deletion: deletion.get() })),
+    ),
+    capture: () => true,
+    offered: (live) => live.deletion === null,
+    page,
+    words: { deleted: words.alreadyScheduled },
+  })
+  const codeRecordGuard = createHilosRowDelete({
+    source: hilosSignalRowEditSource(
+      computedSignal(() => record.get() ?? undefined),
+    ),
+    capture: () => true,
+    offered: (live) => stepOfRecord(live, opening.get()) === 'code',
+    page,
+    words: { deleted: words.stepCanceled },
+  })
+  const cancelGuard = createHilosRowDelete({
+    source: hilosSignalRowEditSource(
+      computedSignal(() => deletion.get() ?? undefined),
+    ),
+    capture: ({ requestedAt, effectiveAt }) => ({ requestedAt, effectiveAt }),
+    sameTarget: (opened, live) =>
+      opened.requestedAt === live.requestedAt &&
+      opened.effectiveAt === live.effectiveAt,
+    page,
+    words: { deleted: words.alreadyCanceled },
+  })
+  const notice = computedSignal(() => {
+    switch (step.get()) {
+      case 'in-progress':
+        return cancelGuard.notice.get()
+      case 'step-up':
+      case 'explain':
+      case 'code':
+        return startGuard.notice.get() ?? codeRecordGuard.notice.get()
+      default:
+        return null
+    }
+  })
+  const submitAvailable = computedSignal(() => {
+    switch (step.get()) {
+      case 'in-progress':
+        return cancelGuard.openState.get()
+          ? cancelGuard.submitAvailable.get()
+          : awaitingScheduledEcho.get()
+      case 'step-up':
+      case 'explain':
+        return startGuard.submitAvailable.get()
+      case 'code':
+        return (
+          startGuard.submitAvailable.get() &&
+          codeRecordGuard.submitAvailable.get()
+        )
+      default:
+        return false
+    }
+  })
+  const scheduledDeletion = computedSignal(
+    () => cancelGuard.target.get() ?? deletion.get(),
+  )
   const reportedProgress = hilosCodeSendProgressFor(ACCOUNT_DELETION_OPERATION)
   const hiddenTicket = createSignal<string | null>(null)
   const replyResendAt = createSignal<number | null>(null)
@@ -452,29 +537,29 @@ export function createHilosAccountDeletionFlow(
   // Counts the closes: a submit remembers the round it was sent in, and its
   // reply moves the window only while that round is still the current one.
   let round = 0
-  let pending = 0
-  let starting = false
-  let stop: (() => void) | null = null
+  let openedPage = pageIdentity.get()
+  let stop: Unsubscribe[] = []
   let following: Unsubscribe | null = null
-
-  function scheduled(): boolean {
-    return store.state.get()?.deletion != null
-  }
+  let earlyCancel: {
+    handle: ActionHandle
+    result: Promise<boolean>
+    holding?: Promise<void>
+  } | null = null
 
   function onState(): void {
-    const current = step.get()
-    if (scheduled()) {
-      if (current !== 'closed' && current !== 'in-progress') {
-        if (starting) {
-          busy.set(false)
-          refusal.set(null)
-          step.set('in-progress')
-        } else {
-          finish()
-        }
-      }
-    } else if (current === 'in-progress') {
+    if (deletion.get() === null) return
+    if (step.get() === 'opening') {
       finish()
+    } else if (awaitingScheduledEcho.get() && cancelGuard.open()) {
+      awaitingScheduledEcho.set(false)
+      if (earlyCancel !== null) {
+        // Capture the dates and hold them through the cancellation already sent.
+        const { handle, result } = earlyCancel
+        earlyCancel.holding = cancelGuard.submit(
+          () => handle,
+          () => result,
+        )
+      }
     }
   }
 
@@ -492,7 +577,6 @@ export function createHilosAccountDeletionFlow(
     const started = round
     busy.set(true)
     refusal.set(null)
-    pending += 1
     try {
       await submit()
       return round === started
@@ -506,7 +590,6 @@ export function createHilosAccountDeletionFlow(
       }
       return false
     } finally {
-      pending -= 1
       if (round === started) busy.set(false)
     }
   }
@@ -515,11 +598,17 @@ export function createHilosAccountDeletionFlow(
   function stepOfRecord(
     flow: HilosProfileFlowState | null,
     opened: HilosAccountDeletionOpening | null,
-  ): HilosAccountDeletionStep {
+  ): 'code' | 'explain' {
     return flow?.step === PROFILE_FLOW_STEP_CODE_SENT &&
       flow.address === opened?.destination
       ? 'code'
       : 'explain'
+  }
+
+  function showStartStep(next: 'step-up' | 'explain' | 'code'): void {
+    if (!startGuard.openState.get()) startGuard.open()
+    if (next === 'code') codeRecordGuard.open()
+    step.set(next)
   }
 
   /** Follow a live session step without replacing code already typed on that step. */
@@ -527,17 +616,15 @@ export function createHilosAccountDeletionFlow(
     const current = step.get()
     if (
       opening.get()?.channel == null ||
-      (current !== 'explain' && current !== 'code')
+      current !== 'explain' ||
+      busy.get() ||
+      !submitAvailable.get()
     )
       return
     if (stepOfRecord(flow, opening.get()) === 'code') {
-      if (current === 'explain') {
-        refusal.set(null)
-        code.set('')
-        step.set('code')
-      }
-    } else if (current === 'code' && pending === 0) {
-      finish()
+      refusal.set(null)
+      code.set('')
+      showStartStep('code')
     }
   }
 
@@ -552,7 +639,10 @@ export function createHilosAccountDeletionFlow(
       if (round === started)
         opening.set(result.reply as HilosAccountDeletionOpening)
     })
-    if (round !== started || scheduled()) {
+    if (
+      round !== started ||
+      (step.get() === 'step-up' && !submitAvailable.get())
+    ) {
       return
     }
     if (!opened) {
@@ -560,10 +650,10 @@ export function createHilosAccountDeletionFlow(
       return
     }
     if (opening.get()?.channel == null) {
-      step.set('explain')
+      showStartStep('explain')
       return
     }
-    step.set(stepOfRecord(record.get(), opening.get()))
+    showStartStep(stepOfRecord(record.get(), opening.get()))
     following ??= subscribeSignal(record, follow)
   }
 
@@ -577,38 +667,71 @@ export function createHilosAccountDeletionFlow(
     refusal.set(null)
     hiddenTicket.set(null)
     replyResendAt.set(null)
+    awaitingScheduledEcho.set(false)
+    earlyCancel = null
+    stepUp.dispose()
+    startGuard.dispose()
+    codeRecordGuard.dispose()
+    cancelGuard.dispose()
     following?.()
     following = null
   }
 
   /** End the session's flow, then close this window on the server's answer. */
   async function discard(): Promise<void> {
-    round += 1
-    if (
-      await run(async () => {
-        await context.actions.dispatch(PROFILE_FLOW_CANCEL_ACTION, {
+    await codeRecordGuard.submit(
+      () =>
+        context.actions.dispatch(PROFILE_FLOW_CANCEL_ACTION, {
           operation: ACCOUNT_DELETION_OPERATION,
-        }).done
-      })
+        }),
+      finishOnSuccess,
     )
-      finish()
+  }
+
+  function runAction(handle: ActionHandle): Promise<boolean> {
+    return run(async () => {
+      await handle.done
+    })
+  }
+
+  async function finishOnSuccess(handle: ActionHandle): Promise<boolean> {
+    const started = round
+    const accepted = await runAction(handle)
+    if (accepted && round === started) finish()
+    return accepted
   }
 
   /** The same success path serves a code and an account with no reachable address. */
   async function startDeletion(value: string): Promise<void> {
-    starting = true
-    try {
-      if (
-        await run(async () => {
-          await actions.start(value).done
-        })
-      ) {
-        refusal.set(null)
-        step.set('in-progress')
-      }
-    } finally {
-      starting = false
+    const started = round
+    let scheduled = false
+    const accept = async (handle: ActionHandle): Promise<boolean> => {
+      scheduled = await runAction(handle)
+      return scheduled
     }
+    await startGuard.submit(
+      () => actions.start(value),
+      async (handle) => {
+        if (step.get() !== 'code') return accept(handle)
+        await codeRecordGuard.submit(() => handle, accept)
+        return scheduled
+      },
+    )
+    if (!scheduled || round !== started) return
+    awaitingScheduledEcho.set(!cancelGuard.open())
+    step.set('in-progress')
+  }
+
+  function sendCode(
+    handle: ActionHandle<HilosCodeSendReply>,
+  ): Promise<boolean> {
+    const started = round
+    return run(async () => {
+      const { reply } = await handle.done
+      if (round === started && reply !== undefined) {
+        replyResendAt.set(toLocal(reply.resendAt))
+      }
+    }, true)
   }
 
   return {
@@ -618,14 +741,18 @@ export function createHilosAccountDeletionFlow(
     code,
     busy,
     refusal,
+    notice,
+    submitAvailable,
+    scheduledDeletion,
     sendProgress,
     resendAt,
     async open() {
-      if (busy.get()) {
-        return
-      }
-      if (scheduled()) {
-        refusal.set(null)
+      if (step.get() !== 'closed') return
+      openedPage = pageIdentity.get()
+      startGuard.start()
+      codeRecordGuard.start()
+      cancelGuard.start()
+      if (cancelGuard.open()) {
         step.set('in-progress')
         return
       }
@@ -638,28 +765,29 @@ export function createHilosAccountDeletionFlow(
       busy.set(true)
       const started = round
       const verdict = await stepUp.open(ACCOUNT_DELETION_OPERATION)
-      busy.set(false)
       if (round !== started) return
+      busy.set(false)
       if (verdict === 'skip') {
         await openSteps(started)
-      } else if (round === started && step.get() === 'opening') {
-        step.set('step-up')
+      } else {
+        showStartStep('step-up')
       }
     },
     async confirmStepUp() {
-      if (busy.get()) {
+      if (busy.get() || step.get() !== 'step-up' || !submitAvailable.get()) {
         return
       }
       busy.set(true)
       const started = round
       const confirmed = await stepUp.confirm()
+      if (round !== started) return
       busy.set(false)
-      if (confirmed && round === started) {
+      if (confirmed && submitAvailable.get()) {
         await openSteps(started)
       }
     },
     async next() {
-      if (busy.get() || step.get() !== 'explain') {
+      if (busy.get() || step.get() !== 'explain' || !submitAvailable.get()) {
         return
       }
       if (opening.get()?.channel == null) {
@@ -669,58 +797,78 @@ export function createHilosAccountDeletionFlow(
       const started = round
       // A line of an earlier deletion window stays hidden until this send's own replaces it.
       hiddenTicket.set(reportedProgress.get()?.ticket ?? null)
-      if (
-        (await run(async () => {
-          const reply = (await actions.sendCode().done).reply
-          if (reply !== undefined) replyResendAt.set(toLocal(reply.resendAt))
-        }, true)) &&
-        round === started
-      ) {
-        step.set(stepOfRecord(record.get(), opening.get()))
-      }
+      await sendCode(actions.sendCode())
+      if (round === started) follow(record.get())
     },
     async sendAgain() {
-      if (busy.get() || step.get() !== 'code') return
+      if (busy.get() || step.get() !== 'code' || !submitAvailable.get()) return
       code.set('')
       refusal.set(null)
       hiddenTicket.set(reportedProgress.get()?.ticket ?? null)
-      await run(async () => {
-        const reply = (await actions.sendCode().done).reply
-        if (reply !== undefined) replyResendAt.set(toLocal(reply.resendAt))
-      }, true)
+      await codeRecordGuard.submit(
+        () => actions.sendCode(),
+        async (handle) => {
+          await sendCode(handle as ActionHandle<HilosCodeSendReply>)
+          return false
+        },
+      )
     },
     async start() {
-      if (busy.get() || step.get() !== 'code') {
+      if (busy.get() || step.get() !== 'code' || !submitAvailable.get()) {
         return
       }
       await startDeletion(code.get())
     },
     async cancel() {
-      if (busy.get()) {
+      if (
+        busy.get() ||
+        step.get() !== 'in-progress' ||
+        openedPage !== pageIdentity.get()
+      ) {
         return
       }
-      if (
-        await run(async () => {
-          await actions.cancel().done
-        })
-      ) {
-        finish()
+      if (!awaitingScheduledEcho.get()) {
+        await cancelGuard.submit(() => actions.cancel(), finishOnSuccess)
+        return
+      }
+
+      // An acknowledged start belongs to this opening before its dates arrive.
+      const handle = actions.cancel()
+      earlyCancel = { handle, result: finishOnSuccess(handle) }
+      const pending = earlyCancel
+      await pending.result
+      if (earlyCancel === pending) {
+        earlyCancel = null
+        await pending.holding
       }
     },
     close() {
-      if (step.get() === 'code' && record.get() !== null) void discard()
-      else finish()
+      if (step.get() === 'closed') return
+      // The modal also calls close on a page turn. Its listener may run first.
+      if (
+        openedPage === pageIdentity.get() &&
+        step.get() === 'code' &&
+        record.get() !== null &&
+        notice.get() === null
+      ) {
+        void discard()
+      } else {
+        finish()
+      }
     },
     follow() {
-      stop?.()
-      stop = subscribeSignal(store.state, onState)
+      if (stop.length > 0) return
+      stop = [
+        subscribeSignal(pageIdentity, () => {
+          if (step.get() !== 'closed') finish()
+        }),
+        subscribeSignal(deletion, onState),
+      ]
       onState()
     },
     dispose() {
-      stop?.()
-      stop = null
-      following?.()
-      following = null
+      for (const off of stop.splice(0)) off()
+      finish()
     },
   }
 }
@@ -756,4 +904,7 @@ export const HILOS_ACCOUNT_DELETION_COPY = {
     'On {date}. Requested on {requestedDate}. Until then everything works as usual.',
   close: 'Close',
   keep: 'Keep my account',
+  alreadyScheduled: 'Account deletion is already scheduled.',
+  alreadyCanceled: 'Account deletion was already canceled.',
+  stepCanceled: 'This confirmation step was canceled elsewhere.',
 } as const

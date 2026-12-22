@@ -21,6 +21,7 @@
   "src/auth/stepUpConfirmed.ts",
   "src/base/index.ts",
   "src/bootstrap/bootHilos.ts",
+  "src/browser/browserEraseWindow.ts",
   "src/browser/browserStorage.ts",
   "src/browser/browserValue.ts",
   "src/browser/browserValueChanges.ts",

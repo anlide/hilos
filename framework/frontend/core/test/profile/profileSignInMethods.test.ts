@@ -1,4 +1,16 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import {
+  ActionError,
+  createHilosConnection,
+  createHilosProfileSignInUnlink,
+  createSignal,
+  HILOS_PROFILE_SIGN_IN_UNLINK_COPY,
+  type ActionHandle,
+} from '../../src/base/index.js'
+import { PROFILE_UNLINK_IDENTITY_ACTION } from '../../src/profile/signInMethods.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
+import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { deferred } from '../status/fixtures.js'
 import { hilosTimeZone } from '../../src/timeZone/timeZoneState.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
 import {
@@ -294,5 +306,136 @@ describe('profile sign-in projection', () => {
         true,
       ),
     ).toEqual([{ kind: 'phone' }, { kind: 'passkey' }])
+  })
+})
+
+describe('sign-in unlink confirmation', () => {
+  function setup() {
+    const [passwordMethod, passkey] = resolveHilosProfileSignInMethods(
+      [password, key],
+      [{ identityId: key.id, label: 'Laptop', createdAt: 0 }],
+    )
+    const methods = createSignal([passwordMethod, passkey])
+    const { actions } = createHilosConnection({ url: 'ws://test/ws' })
+    const dispatch = vi.spyOn(actions, 'dispatch')
+    const scopes = new ScopeManager()
+    scopes.openPage(HilosPages.PROFILE_SIGN_IN)
+    const unlink = createHilosProfileSignInUnlink(
+      { actions, scopes },
+      { methods, offered: createSignal(offered) },
+    )
+    unlink.start()
+    onTestFinished(unlink.dispose)
+    return { unlink, methods, passwordMethod, passkey, dispatch, scopes }
+  }
+
+  it('keeps the window open when the method disappears or ceases to offer unlinking', () => {
+    const { unlink, methods, passwordMethod, passkey } = setup()
+
+    expect(unlink.open('missing')).toBe(false)
+    expect(unlink.open(passkey.key)).toBe(true)
+    methods.set([{ ...passkey, canUnlink: false }])
+    expect(unlink.openState.get()).toBe(true)
+    expect(unlink.notice.get()).toEqual({
+      kind: 'deleted',
+      text: HILOS_PROFILE_SIGN_IN_UNLINK_COPY.deleted,
+    })
+    expect(unlink.open(passkey.key)).toBe(false)
+    methods.set([passwordMethod, passkey])
+    unlink.open(passkey.key)
+    methods.set([passwordMethod])
+    expect(unlink.openState.get()).toBe(true)
+    expect(unlink.submitAvailable.get()).toBe(false)
+    expect(unlink.notice.get()?.kind).toBe('deleted')
+  })
+
+  it('treats a different type under the same key as a gone target', () => {
+    const { unlink, methods, passwordMethod, passkey } = setup()
+    unlink.open(passkey.key)
+    methods.set([passwordMethod, { ...passkey, type: passwordMethod.type }])
+    expect(unlink.notice.get()?.kind).toBe('deleted')
+  })
+
+  it.each(['title', 'remaining'] as const)(
+    'freezes %s when it changes',
+    async (field) => {
+      const { unlink, methods, passwordMethod, passkey, dispatch } = setup()
+      const target = field === 'title' ? passkey : passwordMethod
+
+      unlink.open(target.key)
+      const snapshot = unlink.target.get()
+      expect(snapshot).toEqual({
+        id: Number(target.key),
+        key: target.key,
+        type: target.type,
+        title: field === 'title' ? 'Laptop' : 'Password',
+        remaining: field === 'title' ? 'Password' : 'Laptop',
+      })
+      methods.set([passwordMethod, { ...passkey, deviceName: 'Desktop' }])
+      expect(unlink.target.get()?.[field]).toBe(snapshot?.[field])
+      expect(unlink.notice.get()).toEqual({
+        kind: 'conflict',
+        text: HILOS_PROFILE_SIGN_IN_UNLINK_COPY.changed,
+      })
+      methods.set([passwordMethod, passkey])
+      await unlink.submit(vi.fn())
+      expect(dispatch).not.toHaveBeenCalled()
+      expect(unlink.submitAvailable.get()).toBe(false)
+      expect(unlink.open(target.key)).toBe(true)
+      expect(unlink.submitAvailable.get()).toBe(true)
+    },
+  )
+
+  it.each([true, false])(
+    'holds its own unlink echo through success=%s',
+    async (success) => {
+      const { unlink, methods, passwordMethod, passkey, dispatch } = setup()
+      const answer = deferred<boolean>()
+      const refusal = new ActionError(
+        PROFILE_UNLINK_IDENTITY_ACTION,
+        'fail',
+        'The method could not be removed.',
+      )
+      dispatch.mockReturnValue({
+        requestId: 'unlink',
+        loading: createSignal(false),
+        done: answer.promise.then((accepted) => {
+          if (!accepted) throw refusal
+          return {}
+        }),
+      })
+      const run = (handle: ActionHandle) =>
+        handle.done.then(
+          () => true,
+          (error: unknown) => {
+            expect(error).toBe(refusal)
+            return false
+          },
+        )
+      unlink.open(passkey.key)
+      const submission = unlink.submit(run)
+
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+        PROFILE_UNLINK_IDENTITY_ACTION,
+        { identityId: key.id },
+      )
+      methods.set([passwordMethod])
+      expect(unlink.target.get()?.title).toBe('Laptop')
+      expect(unlink.saving.get()).toBe(true)
+      expect(unlink.submitAvailable.get()).toBe(true)
+      expect(unlink.notice.get()).toBeNull()
+      answer.resolve(success)
+      await submission
+      expect(unlink.saving.get()).toBe(false)
+      expect(unlink.openState.get()).toBe(!success)
+      expect(unlink.notice.get()?.kind).toBe(success ? undefined : 'deleted')
+    },
+  )
+
+  it('closes on a new page scope', () => {
+    const { unlink, passkey, scopes } = setup()
+    unlink.open(passkey.key)
+    scopes.openPage(HilosPages.PROFILE_DEVICES)
+    expect(unlink.openState.get()).toBe(false)
   })
 })

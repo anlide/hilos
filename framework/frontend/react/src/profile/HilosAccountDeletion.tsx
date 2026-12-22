@@ -29,6 +29,7 @@ import type { HilosSecondFactorContext } from '@hilos/core/base'
 
 import { HilosLink } from '../HilosLink.js'
 import { HilosFormError } from '../HilosFormError.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosModal } from '../HilosModal.js'
 import { HilosSendProgress } from '../HilosSendProgress.js'
 import { LoadingButton } from '../LoadingButton.js'
@@ -62,6 +63,9 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
   const code = useSignal(flow.code)
   const busy = useSignal(flow.busy)
   const refusal = useSignal(flow.refusal)
+  const notice = useSignal(flow.notice)
+  const submitAvailable = useSignal(flow.submitAvailable)
+  const scheduledDeletion = useSignal(flow.scheduledDeletion)
   const sendProgress = useSignal(flow.sendProgress)
   const resendAt = useSignal(flow.resendAt)
   const stepUpOpening = useSignal(flow.stepUp.opening)
@@ -90,12 +94,13 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
   }, [step])
 
   const deletion = state?.deletion ?? null
+  const scheduledEffectiveAt = scheduledDeletion?.effectiveAt ?? null
   useEffect(() => {
     setNow(Date.now())
-    if (deletion === null) return
+    if (scheduledEffectiveAt === null) return
     const tick = setInterval(() => setNow(Date.now()), ACCOUNT_DELETION_TICK_MS)
     return () => clearInterval(tick)
-  }, [deletion?.effectiveAt ?? null])
+  }, [scheduledEffectiveAt])
   const open = step !== 'closed' && step !== 'opening'
   const stepNumber = step === 'code' ? 2 : 1
   // What the calm region says: the send line of the code step on screen, to the
@@ -112,35 +117,35 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
         ? (sendProgressLine(sendProgress, opening?.destination ?? '')?.text ??
           '')
         : ''
-  const daysLeft =
-    deletion === null
-      ? ''
-      : formatAccountDeletionDays(
-          accountDeletionDaysLeft(
-            deletion.effectiveAt,
-            now,
-            accountDeletionGraceDays(
-              deletion.requestedAt,
-              deletion.effectiveAt,
-            ),
-          ),
-        )
-
-  function fill(template: string): string {
+  function fill(template: string, current = deletion): string {
     return template
       .replace(
         '{graceDays}',
         formatAccountDeletionDays(opening?.graceDays ?? 0),
       )
       .replace('{destination}', opening?.destination ?? '')
-      .replace('{days}', daysLeft)
+      .replace(
+        '{days}',
+        current === null
+          ? ''
+          : formatAccountDeletionDays(
+              accountDeletionDaysLeft(
+                current.effectiveAt,
+                now,
+                accountDeletionGraceDays(
+                  current.requestedAt,
+                  current.effectiveAt,
+                ),
+              ),
+            ),
+      )
       .replace(
         '{date}',
-        deletion === null ? '' : formatCalendarDate(deletion.effectiveAt),
+        current === null ? '' : formatCalendarDate(current.effectiveAt),
       )
       .replace(
         '{requestedDate}',
-        deletion === null ? '' : formatCalendarDate(deletion.requestedAt),
+        current === null ? '' : formatCalendarDate(current.requestedAt),
       )
   }
 
@@ -215,6 +220,7 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
               <LoadingButton
                 className="btn-primary"
                 loading={busy}
+                disabled={!submitAvailable}
                 data-id="account-deletion-keep"
                 onClick={() => void flow.cancel()}
               >
@@ -238,6 +244,7 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
                   form="hilos-account-deletion-step-up"
                   className="btn-primary"
                   loading={busy}
+                  disabled={!submitAvailable}
                   data-id="account-deletion-confirm"
                 >
                   {HILOS_STEP_UP_COPY.confirm}
@@ -246,7 +253,7 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
                 <LoadingButton
                   className="btn-danger"
                   loading={busy}
-                  data-autofocus
+                  disabled={!submitAvailable}
                   data-id="account-deletion-continue"
                   onClick={() => void flow.next()}
                 >
@@ -256,6 +263,7 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
                 <LoadingButton
                   className="btn-danger"
                   loading={busy}
+                  disabled={!submitAvailable}
                   data-id="account-deletion-start"
                   onClick={() => void flow.start()}
                 >
@@ -295,15 +303,17 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
               <HilosStepUpStep controller={flow.stepUp} />
             </form>
           ) : null}
-          {step === 'in-progress' && deletion !== null ? (
+          {step === 'in-progress' && scheduledDeletion !== null ? (
             <div className="text-center py-2">
               <i
                 className="bi bi-hourglass-split text-danger d-block mb-2 fs-2"
                 aria-hidden="true"
               ></i>
-              <div className="fw-semibold mb-1">{fill(COPY.progressLead)}</div>
+              <div className="fw-semibold mb-1">
+                {fill(COPY.progressLead, scheduledDeletion)}
+              </div>
               <p className="small text-body-secondary mb-0">
-                {fill(COPY.progressText)}
+                {fill(COPY.progressText, scheduledDeletion)}
               </p>
             </div>
           ) : null}
@@ -379,7 +389,7 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
                     progress={sendProgress}
                     to={opening?.destination ?? ''}
                     resendAt={resendAt}
-                    busy={busy}
+                    busy={busy || !submitAvailable}
                     dataId="account-deletion-send"
                     onSendAgain={() => void flow.sendAgain()}
                   />
@@ -403,6 +413,11 @@ export function HilosAccountDeletion({ context }: HilosAccountDeletionProps) {
               )}
             </>
           ) : null}
+          <HilosEditNotice
+            kind={notice?.kind ?? null}
+            text={notice?.text ?? ''}
+            dataId="account-deletion-notice"
+          />
           {step !== 'step-up' ? (
             <HilosFormError message={refusal} dataId="account-deletion-error" />
           ) : null}

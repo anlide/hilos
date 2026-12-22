@@ -188,9 +188,21 @@ function setMethods(
     upsertIdentity(scopes, method)
     return ref
   })
+  const passkeyCredentials = current.flatMap((method) => {
+    if (method.type !== 'passkey' || method.addedAt === null) return []
+    const id = Number(method.key)
+    const ref = { type: 'passkeyCredentials', id }
+    const page = scopes.page() ?? scopes.openPage('hilos_profile_sign_in')
+    page.entities.upsert(ref, {
+      identityId: id,
+      label: method.deviceName,
+      createdAt: method.addedAt,
+    })
+    return [ref]
+  })
   page.lists.upsert(HILOS_PROFILE_IDENTITIES_LIST, 1, {
     identities,
-    passkeyCredentials: [],
+    passkeyCredentials,
   })
 }
 
@@ -1084,7 +1096,125 @@ describe('profile sign-in page locks a pressed button at once and the others by 
     fixture.destroy()
   })
 
-  it('closes the unlink window on a page turn with its unlink in flight, and opens it again only after the reply', async () => {
+  it('keeps the unlink title and remaining ways from the opening when those names change', () => {
+    const passkey = {
+      ...PASSKEY_ONLY[0]!,
+      deviceName: 'Laptop key',
+      addedAt: 1767227400000,
+    }
+    const { context, dispatch, fixture, node, setMethods } = setup(NO_STEP, [
+      MAGIC_LINK[0]!,
+      passkey,
+    ])
+    fixtureRow(node, '3')
+      .querySelector<HTMLElement>('[data-id="identity-unlink"]')!
+      .click()
+    fixture.detectChanges()
+
+    const body = node('profile-unlink-modal')
+    expect(body.textContent).toContain('You can still use: Email link.')
+    fixture.componentRef.setInput('context', { ...context })
+    fixture.detectChanges()
+    expect(node('profile-unlink-modal')).toBe(body)
+    expect((node('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(
+      false,
+    )
+
+    setMethods([
+      { ...passkey, deviceName: 'Renamed key' },
+      PROFILE_METHODS[0]!,
+      PROFILE_METHODS[1]!,
+    ])
+
+    expect(node('modal')?.querySelector('.modal-title')?.textContent).toBe(
+      'Remove Laptop key?',
+    )
+    expect(node('profile-unlink-modal')?.textContent).toContain(
+      'You can still use: Email link.',
+    )
+    expect(node('profile-unlink-notice')?.textContent).toContain(
+      'Your ways to sign in changed. Close this window and confirm again.',
+    )
+    expect(
+      node('profile-unlink-notice')?.closest('[role="status"]'),
+    ).not.toBeNull()
+    expect((node('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+    expect(dispatch).not.toHaveBeenCalled()
+    fixture.destroy()
+  })
+
+  it('keeps the unlink open with a refusal and a disabled Remove when its method disappears', async () => {
+    const { dispatch, fixture, node, setMethods } = setup(
+      NO_STEP,
+      LINK_AND_PASSKEY,
+    )
+    const removal = held()
+    dispatch.mockImplementationOnce(() => removal.answer)
+    node('identity-unlink').click()
+    fixture.detectChanges()
+    const modal = node('profile-unlink-modal')
+    node('identity-unlink-yes')!.click()
+    await flush(fixture)
+
+    removal.reject(
+      new ActionError(
+        PROFILE_UNLINK_IDENTITY_ACTION,
+        'fail',
+        'You cannot remove your only login method',
+      ),
+    )
+    await flush(fixture)
+    setMethods(LINK_AND_PASSKEY.slice(1))
+
+    expect(node('profile-unlink-modal')).toBe(modal)
+    expect(modal?.textContent).toContain(
+      'You cannot remove your only login method',
+    )
+    expect(
+      node('profile-unlink-notice')?.closest('[role="status"]'),
+    ).not.toBeNull()
+    expect(node('profile-unlink-notice')?.textContent).toContain(
+      'This sign-in method is no longer available to remove.',
+    )
+    expect((node('identity-unlink-yes') as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+    expect((node('identity-unlink-cancel') as HTMLButtonElement).disabled).toBe(
+      false,
+    )
+    fixture.destroy()
+  })
+
+  it('holds the unlink snapshot through its own removal echo until success', async () => {
+    const { dispatch, fixture, node, setMethods } = setup(
+      NO_STEP,
+      LINK_AND_PASSKEY,
+    )
+    const removal = held()
+    dispatch.mockImplementationOnce(() => removal.answer)
+    node('identity-unlink').click()
+    fixture.detectChanges()
+    const modal = node('profile-unlink-modal')
+    node('identity-unlink-yes')!.click()
+    await flush(fixture)
+    setMethods(LINK_AND_PASSKEY.slice(1))
+
+    expect(node('profile-unlink-modal')).toBe(modal)
+    expect(modal?.textContent).toContain('You can still use: Passkey.')
+    expect(node('profile-unlink-notice')).toBeNull()
+    const confirm = node('identity-unlink-yes') as HTMLButtonElement
+    expect(confirm.getAttribute('aria-busy')).toBe('true')
+    expect(confirm.disabled).toBe(false)
+
+    removal.resolve({ reply: {} })
+    await flush(fixture)
+    expect(node('profile-unlink-modal')).toBeNull()
+    fixture.destroy()
+  })
+
+  it('opens a fresh unlink after a page turn and toasts the earlier opening’s late refusal', async () => {
     const { dispatch, fixture, node } = setup(NO_STEP, LINK_AND_PASSKEY)
     const unlink = () => {
       node('identity-unlink').click()
@@ -1100,20 +1230,17 @@ describe('profile sign-in page locks a pressed button at once and the others by 
     fixture.detectChanges()
     expect(node('profile-unlink-modal')).toBeNull()
     unlink()
-    expect(node('profile-unlink-modal')).toBeNull()
+    const next = node('profile-unlink-modal')
+    expect(next).not.toBeNull()
     removal.reject(
       new ActionError(PROFILE_UNLINK_IDENTITY_ACTION, 'fail', 'Refused late.'),
     )
     await flush(fixture)
-    expect(node('profile-unlink-modal')).toBeNull()
+    expect(node('profile-unlink-modal')).toBe(next)
+    expect(next?.textContent).not.toContain('Refused late.')
     expect(hilosToasts.toasts.get()).toMatchObject([
       { message: 'Refused late.', severity: 'error' },
     ])
-    unlink()
-    expect(node('profile-unlink-modal')).not.toBeNull()
-    expect(node('profile-unlink-modal')?.textContent).not.toContain(
-      'Refused late.',
-    )
     fixture.destroy()
   })
 

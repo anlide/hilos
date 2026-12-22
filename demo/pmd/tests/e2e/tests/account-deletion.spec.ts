@@ -98,7 +98,7 @@ test('starts, cancels and shares two passwordless deletion cycles', async ({
   await endResendPause(page, email)
   await gotoPage(expect, other, '/profile')
 
-  await test.step('shares the deletion code step and closes other open windows on start and cancellation', async () => {
+  await test.step('shares the deletion code step and explains start and cancellation in the other window', async () => {
     await clickSubmit(expect, page.getByTestId('account-deletion-open'))
     await clickSubmit(expect, other.getByTestId('account-deletion-open'))
     await expect(page.getByTestId('account-deletion-continue')).toBeVisible()
@@ -106,16 +106,36 @@ test('starts, cancels and shares two passwordless deletion cycles', async ({
 
     await clickSubmit(expect, other.getByTestId('account-deletion-continue'))
     await expect(page.getByTestId('account-deletion-code')).toBeVisible()
+    await expect(other.getByTestId('account-deletion-code')).toBeVisible()
     const code = await waitForMailCode(email, SUBJECT, 2)
     await typeInto(page.getByTestId('account-deletion-code'), code)
     await clickSubmit(expect, page.getByTestId('account-deletion-start'))
     await expect(page.getByTestId('account-deletion-keep')).toBeVisible()
+    const progressDates = page
+      .getByTestId('account-deletion-modal')
+      .getByText(/^On .+\. Requested on .+\./)
+    await expect(progressDates).toBeVisible()
+    const dates = await progressDates.innerText()
+    await expect(other.getByTestId('account-deletion-modal')).toBeVisible()
+    await expect(other.getByTestId('account-deletion-notice')).toContainText(
+      'Account deletion is already scheduled.',
+    )
+    await expect(other.getByTestId('account-deletion-start')).toBeDisabled()
+    await clickSubmit(expect, other.getByTestId('account-deletion-cancel'))
     await expect(other.getByTestId('account-deletion-modal')).toHaveCount(0)
     await expect(other.getByTestId('account-deletion-scheduled')).toBeVisible()
 
     await clickSubmit(expect, other.getByTestId('account-deletion-manage'))
     await expect(other.getByTestId('account-deletion-keep')).toBeVisible()
     await clickSubmit(expect, other.getByTestId('account-deletion-keep'))
+    await expect(other.getByTestId('account-deletion-modal')).toHaveCount(0)
+    await expect(page.getByTestId('account-deletion-modal')).toBeVisible()
+    await expect(page.getByTestId('account-deletion-notice')).toContainText(
+      'Account deletion was already canceled.',
+    )
+    await expect(progressDates).toHaveText(dates)
+    await expect(page.getByTestId('account-deletion-keep')).toBeDisabled()
+    await clickSubmit(expect, page.getByTestId('account-deletion-close'))
     await expect(page.getByTestId('account-deletion-modal')).toHaveCount(0)
     await expect(page.getByTestId('account-deletion-open')).toBeVisible()
     await expect(other.getByTestId('account-deletion-open')).toBeVisible()

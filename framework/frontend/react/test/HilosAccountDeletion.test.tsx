@@ -11,6 +11,7 @@ import {
   CODE_SEND_STATE_QUEUED,
   CODE_SEND_STATE_SENT,
   createSignal,
+  HILOS_ACCOUNT_DELETION_COPY as COPY,
   bindProfileFlows,
   ScopeManager,
   SIGNAL_CODE_SEND_PROGRESS,
@@ -229,6 +230,30 @@ function setup() {
 }
 
 describe('HilosAccountDeletion', () => {
+  it('focuses the dialog and leaves Start deletion idle on Enter when there is no code channel', async () => {
+    const { answers, node, dispatched, state } = setup()
+    answers.hilos_step_up_start = {
+      required: false,
+      purpose: 'delete your account',
+    }
+    answers.hilos_account_deletion_open = {
+      graceDays: 30,
+      channel: null,
+      destination: null,
+    }
+    state({ deletion: null })
+    await act(async () => fireEvent.click(node('account-deletion-open')))
+    expect(node('account-deletion-continue').textContent).toBe('Start deletion')
+    expect(document.activeElement).toBe(node('modal'))
+    await act(async () =>
+      fireEvent.keyDown(document.activeElement!, { key: 'Enter' }),
+    )
+    expect(dispatched.map(({ action }) => action)).toEqual([
+      'hilos_step_up_start',
+      'hilos_account_deletion_open',
+    ])
+  })
+
   it('locks step-up and every exit until confirmation settles and keeps the credential after refusal', async () => {
     const { node, dispatched, state, hold } = setup()
     state({ deletion: null })
@@ -582,6 +607,57 @@ describe('HilosAccountDeletion', () => {
     }
   })
 
+  it.each([
+    [true, 'account-deletion-confirm'],
+    [false, 'account-deletion-continue'],
+  ])(
+    'disables the open step after scheduling elsewhere (step-up asked: %s)',
+    async (required, actionId) => {
+      const { answers, node, state } = setup()
+      answers.hilos_step_up_start = {
+        required,
+        purpose: 'delete your account',
+        method: 'password',
+      }
+      state({ deletion: null })
+      await act(async () => {
+        fireEvent.click(node('account-deletion-open'))
+      })
+      expect(node(actionId).matches(':disabled')).toBe(false)
+
+      const requestedAt = Date.now()
+      state({ deletion: { requestedAt, effectiveAt: requestedAt + 30 * DAY } })
+      expect(node(actionId).matches(':disabled')).toBe(true)
+      expect(node('account-deletion-notice').textContent).toContain(
+        COPY.alreadyScheduled,
+      )
+      expect(node('account-deletion-cancel').matches(':disabled')).toBe(false)
+    },
+  )
+
+  it('keeps the dates visible and disables Keep my account after cancellation elsewhere', async () => {
+    const { node, state } = setup()
+    const requestedAt = Date.now()
+    const deletion = { requestedAt, effectiveAt: requestedAt + 30 * DAY }
+    state({ deletion })
+    await act(async () => {
+      fireEvent.click(node('account-deletion-manage'))
+    })
+
+    const modal = node('account-deletion-modal')
+    const progress = modal.textContent?.trim()
+    expect(progress).toContain('30 days')
+    expect(progress).toContain('Requested on')
+    state({ deletion: null })
+    expect(node('account-deletion-notice').textContent).toContain(
+      COPY.alreadyCanceled,
+    )
+    expect(modal.textContent).toContain(progress)
+    expect(node('account-deletion-keep').matches(':disabled')).toBe(true)
+    expect(node('account-deletion-close').matches(':disabled')).toBe(false)
+    expect(node('account-deletion-open')).not.toBeNull()
+  })
+
   it('starts the zone clock when a deletion appears', () => {
     let now = 1_700_000_000_000
     vi.spyOn(Date, 'now').mockImplementation(() => now)
@@ -655,6 +731,17 @@ describe('HilosAccountDeletion', () => {
       dispatched.filter((d) => d.action === 'hilos_account_deletion_code'),
     ).toHaveLength(2)
     expect((node('account-deletion-code') as HTMLInputElement).value).toBe('')
+
+    const requestedAt = Date.now()
+    const deletion = { requestedAt, effectiveAt: requestedAt + 30 * DAY }
+    state({ deletion })
+    expect(node('account-deletion-notice').textContent).toContain(
+      COPY.alreadyScheduled,
+    )
+    expect(node('account-deletion-start').matches(':disabled')).toBe(true)
+    expect(node('account-deletion-start').textContent).toContain(COPY.start)
+    expect(node('account-deletion-send-again').matches(':disabled')).toBe(true)
+    expect(node('account-deletion-cancel').matches(':disabled')).toBe(false)
   })
 
   it('says the step 2 line to the opening destination and leaves it behind with the window', async () => {

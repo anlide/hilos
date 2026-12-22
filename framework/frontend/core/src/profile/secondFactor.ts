@@ -18,6 +18,14 @@
 import { z } from 'zod'
 
 import {
+  createHilosRowDelete,
+  type HilosRowDelete,
+} from '../conflict/rowDelete.js'
+import {
+  hilosSignalRowEditSource,
+  type HilosActionRun,
+} from '../conflict/rowEditSession.js'
+import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../connection/actionLifecycle.js'
@@ -555,5 +563,166 @@ export function createHilosSecondFactorActions(
     cancelReset() {
       return actions.dispatch(ACTION_RESET_CANCEL, {})
     },
+  }
+}
+
+/** Notices for changes that invalidate a second-factor deletion confirmation. */
+export const HILOS_SECOND_FACTOR_DELETE_COPY = {
+  removeDeleted: 'This authenticator app can no longer be removed.',
+  removeChanged:
+    'Your authenticator apps changed. Close this window and confirm again.',
+  resetDeleted: 'Two-step verification removal can no longer be requested.',
+  resetChanged:
+    'The wait before removal changed. Close this window and confirm again.',
+} as const
+
+/** The app named at opening and whether removing it would turn the factor off. */
+export interface HilosSecondFactorRemoveTarget {
+  readonly id: number
+  readonly label: string
+  readonly removingLast: boolean
+}
+
+/** The section and its current view feed the app removal confirmation. */
+export type HilosSecondFactorRemoveWindowOptions = Pick<
+  HilosSecondFactorStore,
+  'state' | 'view'
+>
+
+/** The delete window for an authenticator app. */
+export interface HilosSecondFactorRemoveWindow extends Omit<
+  HilosRowDelete<HilosSecondFactorRemoveTarget>,
+  'open' | 'submit'
+> {
+  open(authenticatorId: number): boolean
+  submit(proof: HilosSecondFactorProof, run: HilosActionRun): Promise<void>
+}
+
+/** The wait named at opening and the time it is measured from. */
+export interface HilosSecondFactorResetRequestTarget {
+  readonly waitDays: number
+  readonly openedAt: number
+}
+
+/** The section and its current view feed the delayed removal confirmation. */
+export type HilosSecondFactorResetRequestWindowOptions = Pick<
+  HilosSecondFactorStore,
+  'state' | 'view'
+>
+
+/** The confirmation window for a request to remove the second factor. */
+export interface HilosSecondFactorResetRequestWindow extends Omit<
+  HilosRowDelete<HilosSecondFactorResetRequestTarget>,
+  'open' | 'submit'
+> {
+  open(): boolean
+  submit(run: HilosActionRun): Promise<void>
+}
+
+/**
+ * Confirm removal of one authenticator app from the live section.
+ *
+ * @param context The profile action lifecycle and page scope.
+ * @param options The live section and its current view.
+ */
+export function createHilosSecondFactorRemoveWindow(
+  context: Pick<HilosSecondFactorContext, 'actions' | 'scopes'>,
+  { state, view }: HilosSecondFactorRemoveWindowOptions,
+): HilosSecondFactorRemoveWindow {
+  const actions = createHilosSecondFactorActions(context)
+  const heldId = createSignal<number | null>(null)
+  const find = (id: number | null) => {
+    const section = state.get()
+    const app = section?.authenticators.find((entry) => entry.id === id)
+    if (section === null || app === undefined) return undefined
+    return {
+      app,
+      required: section.required,
+      removingLast: section.authenticators.length === 1,
+      view: view.get(),
+    }
+  }
+  const remove = createHilosRowDelete<
+    NonNullable<ReturnType<typeof find>>,
+    HilosSecondFactorRemoveTarget
+  >({
+    source: {
+      open(key) {
+        const fresh = find(Number(key))
+        if (fresh === undefined) return null
+        heldId.set(fresh.app.id)
+        return fresh
+      },
+      live: computedSignal(() => find(heldId.get())),
+      close: () => heldId.set(null),
+    },
+    capture: ({ app, removingLast }) => ({
+      id: app.id,
+      label: app.label,
+      removingLast,
+    }),
+    ready: computedSignal(() => state.get() !== null),
+    sameTarget: (opened, live) => live.app.id === opened.id,
+    offered: (live) =>
+      live.view === 'full' && !(live.required && live.removingLast),
+    unchanged: (opened, live) =>
+      live.app.label === opened.label &&
+      live.removingLast === opened.removingLast,
+    page: { get: () => context.scopes.page() },
+    words: {
+      deleted: HILOS_SECOND_FACTOR_DELETE_COPY.removeDeleted,
+      changed: HILOS_SECOND_FACTOR_DELETE_COPY.removeChanged,
+    },
+  })
+
+  return {
+    ...remove,
+    open: (id) => remove.open(String(id)),
+    submit: (proof, run) =>
+      remove.submit(({ id }) => actions.remove(id, proof), run),
+  }
+}
+
+/**
+ * Confirm requesting delayed removal of the second factor.
+ *
+ * @param context The profile action lifecycle and page scope.
+ * @param options The live section and its current view.
+ */
+export function createHilosSecondFactorResetRequestWindow(
+  context: Pick<HilosSecondFactorContext, 'actions' | 'scopes'>,
+  { state, view }: HilosSecondFactorResetRequestWindowOptions,
+): HilosSecondFactorResetRequestWindow {
+  const actions = createHilosSecondFactorActions(context)
+  const source = hilosSignalRowEditSource(
+    computedSignal(() => {
+      const section = state.get()
+      return section === null ? undefined : { section, view: view.get() }
+    }),
+  )
+  const remove = createHilosRowDelete({
+    source,
+    capture: ({ section }) => ({
+      waitDays: section.resetWait.days,
+      openedAt: Date.now(),
+    }),
+    ready: computedSignal(() => state.get() !== null),
+    offered: ({ section, view: currentView }) =>
+      currentView === 'full' &&
+      section.authenticators.length > 0 &&
+      section.reset === null,
+    unchanged: (opened, live) =>
+      live.section.resetWait.days === opened.waitDays,
+    page: { get: () => context.scopes.page() },
+    words: {
+      deleted: HILOS_SECOND_FACTOR_DELETE_COPY.resetDeleted,
+      changed: HILOS_SECOND_FACTOR_DELETE_COPY.resetChanged,
+    },
+  })
+
+  return {
+    ...remove,
+    open: () => remove.open(),
+    submit: (run) => remove.submit(() => actions.requestReset(), run),
   }
 }

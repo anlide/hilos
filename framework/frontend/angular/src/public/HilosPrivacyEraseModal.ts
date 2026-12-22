@@ -17,6 +17,10 @@ import {
   output,
 } from '@angular/core'
 
+import { HILOS_BROWSER_ERASE_COPY } from '@hilos/core/base'
+import type { HilosTrackedAction } from '../hilosTrackedAction.js'
+
+import { HilosActionError } from '../HilosActionError.js'
 import { HilosModal } from '../HilosModal.js'
 import { LoadingButton } from '../LoadingButton.js'
 
@@ -24,7 +28,7 @@ import { LoadingButton } from '../LoadingButton.js'
 @Component({
   selector: 'hilos-privacy-erase-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [HilosModal, LoadingButton],
+  imports: [HilosModal, HilosActionError, LoadingButton],
   template: `
     <hilos-modal
       [open]="open()"
@@ -33,6 +37,12 @@ import { LoadingButton } from '../LoadingButton.js'
       [busy]="busy()"
       initialFocus="dialog"
     >
+      <div data-id="privacy-erase-error">
+        <hilos-action-error
+          [action]="action()"
+          [detailsTitle]="copy.refusalTitle"
+        />
+      </div>
       <p class="mb-2">This will remove from this browser:</p>
       <ul class="mb-3 ps-3" data-id="privacy-erase-list">
         @for (label of labels(); track label) {
@@ -74,11 +84,16 @@ import { LoadingButton } from '../LoadingButton.js'
   `,
 })
 export class HilosPrivacyEraseModal {
+  /** The refusal for this opening. */
+  readonly action = input.required<HilosTrackedAction>()
+
+  /** The labels captured when the confirmation opened. */
+  readonly labels = input<readonly string[]>([])
+
+  protected readonly copy = HILOS_BROWSER_ERASE_COPY
+
   /** Whether the confirmation is open. */
   readonly open = input(false)
-
-  /** One line per registry entry: what this erase would take. */
-  readonly labels = input<readonly string[]>([])
 
   /** The erase is in flight: the answers are held and the dialog cannot be dismissed. */
   readonly busy = input(false)

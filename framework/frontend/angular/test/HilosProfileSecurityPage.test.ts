@@ -7,7 +7,8 @@
 // repeat sends nothing; an empty code or codes not marked saved turn the submit
 // off at once (HIL-1768).
 // Turned off by the administrator (HIL-1303), the page is one plate, beside a
-// removal that stands, and an open window closes when it turns off.
+// removal that stands. Enrollment, codes and wait close when it turns off;
+// Remove app and Request removal stay open with their invalidation notice.
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import { By } from '@angular/platform-browser'
 import {
@@ -27,6 +28,7 @@ import {
 import { type ModalController } from '@hilos/core/base'
 import { afterEach, expect, it, vi } from 'vitest'
 import { profileSectionFixture } from '../../core/test/profile/profileSectionFixture.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 import { HilosProfileSecurityPage } from '../src/profile/HilosProfileSecurityPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 import { HilosModal } from '../src/HilosModal.js'
@@ -127,7 +129,11 @@ function setup(
     input.dispatchEvent(new Event('input', { bubbles: true }))
     fixture.detectChanges()
   }
-  return { dispatch, fill, fixture, node, push }
+  const refreshContext = () => {
+    fixture.componentRef.setInput('context', { ...context })
+    fixture.detectChanges()
+  }
+  return { dispatch, fill, fixture, node, push, refreshContext }
 }
 
 /**
@@ -628,7 +634,7 @@ it('keeps a removal that stands beside the plate, with its date and Cancel', () 
   expect(node('profile-2fa-reset-cancel')).not.toBeNull()
 })
 
-it('closes an open window when it turns off, and is the whole page again when it turns back on', () => {
+it('closes an open codes window when it turns off, and is the whole page again when it turns back on', () => {
   const { fixture, node, push } = setup(REPLIES, SECTION_ON)
   node('profile-2fa-codes-show')!.click()
   fixture.detectChanges()
@@ -642,6 +648,178 @@ it('closes an open window when it turns off, and is the whole page again when it
   push(SECTION_ON)
   expect(node('hilos-2fa-turned-off')).toBeNull()
   expect(node('profile-2fa-apps')).not.toBeNull()
+})
+
+it('closes enrollment when it turns off', async () => {
+  const { fixture, node, push } = setup(REPLIES, SECTION_ON)
+  node('profile-2fa-add')!.click()
+  await settle(fixture)
+  expect(node('modal')).not.toBeNull()
+
+  push({ ...SECTION_ON, enabled: false })
+
+  expect(node('modal')).toBeNull()
+  fixture.destroy()
+})
+
+it('closes the wait window when it turns off', () => {
+  const { fixture, node, push } = setup(REPLIES, SECTION_ON)
+  node('profile-2fa-wait-edit')!.click()
+  fixture.detectChanges()
+  expect(node('modal')).not.toBeNull()
+
+  push({ ...SECTION_ON, enabled: false })
+
+  expect(node('modal')).toBeNull()
+  fixture.destroy()
+})
+
+it('keeps the last-app warning and proof through a context refresh and a live app change', () => {
+  const { fill, fixture, node, push, refreshContext } = setup(
+    REPLIES,
+    SECTION_ON,
+  )
+  node('profile-2fa-remove-1')!.click()
+  fixture.detectChanges()
+  fill('profile-2fa-proof', '654321')
+  const modal = node('modal')
+
+  refreshContext()
+  expect(node('modal')).toBe(modal)
+  expect((node('profile-2fa-proof') as HTMLInputElement).value).toBe('654321')
+  expect(
+    (node('profile-2fa-remove-submit') as HTMLButtonElement).disabled,
+  ).toBe(false)
+
+  push({
+    ...SECTION_ON,
+    authenticators: [
+      ...SECTION_ON.authenticators,
+      { id: 2, label: 'Tablet', createdAt: 0, lastUsedAt: null },
+    ],
+  })
+
+  expect(node('modal')).toBe(modal)
+  expect(node('profile-2fa-remove-last')?.textContent).toContain(
+    'This is your last app',
+  )
+  expect(node('profile-2fa-remove-notice')?.textContent).toContain(
+    'Your authenticator apps changed. Close this window and confirm again.',
+  )
+  expect(
+    (node('profile-2fa-remove-submit') as HTMLButtonElement).disabled,
+  ).toBe(true)
+  turnThePage()
+  fixture.detectChanges()
+  expect(node('modal')).toBeNull()
+  fixture.destroy()
+})
+
+it('keeps the removal date through a context refresh and a live wait change', () => {
+  const { fixture, node, push, refreshContext } = setup(REPLIES, SECTION_ON)
+  node('profile-2fa-reset-request')!.click()
+  fixture.detectChanges()
+  const modal = node('modal')
+  const date = node('profile-2fa-reset-date')?.textContent
+  expect(date).toBeTruthy()
+
+  refreshContext()
+  expect(node('modal')).toBe(modal)
+  expect(node('profile-2fa-reset-date')?.textContent).toBe(date)
+  expect((node('profile-2fa-reset-submit') as HTMLButtonElement).disabled).toBe(
+    false,
+  )
+
+  push({
+    ...SECTION_ON,
+    resetWait: { ...SECTION_ON.resetWait, days: 12 },
+  })
+
+  expect(node('modal')).toBe(modal)
+  expect(node('profile-2fa-reset-date')?.textContent).toBe(date)
+  expect(node('profile-2fa-reset-notice')?.textContent).toContain(
+    'The wait before removal changed. Close this window and confirm again.',
+  )
+  expect((node('profile-2fa-reset-submit') as HTMLButtonElement).disabled).toBe(
+    true,
+  )
+  turnThePage('session')
+  fixture.detectChanges()
+  expect(node('modal')).toBeNull()
+  fixture.destroy()
+})
+
+it('keeps app removal open when the factor turns off in flight and reports the refusal', async () => {
+  const answer = held()
+  const replies: Record<string, unknown> = {
+    ...REPLIES,
+    profile_second_factor_remove: answer.reply,
+  }
+  const { fill, fixture, node, push } = setup(replies, SECTION_ON)
+  node('profile-2fa-remove-1')!.click()
+  await settle(fixture)
+  fill('profile-2fa-proof', '654321')
+  node('profile-2fa-remove-submit')!.click()
+  await flush(fixture)
+  const modal = node('modal')
+
+  push({ ...SECTION_ON, enabled: false })
+
+  expect(node('modal')).toBe(modal)
+  expect(node('profile-2fa-remove-notice')).toBeNull()
+  answer.reject(
+    new ActionError(
+      'profile_second_factor_remove',
+      'fail',
+      'The app could not be removed',
+    ),
+  )
+  await flush(fixture)
+
+  expect(node('modal')).toBe(modal)
+  expect(node('profile-2fa-remove-notice')?.textContent).toContain(
+    'This authenticator app can no longer be removed.',
+  )
+  expect(
+    (node('profile-2fa-remove-submit') as HTMLButtonElement).disabled,
+  ).toBe(true)
+  fixture.destroy()
+})
+
+it('keeps Request removal open when the factor turns off in flight and reports the refusal', async () => {
+  const answer = held()
+  const replies: Record<string, unknown> = {
+    ...REPLIES,
+    profile_second_factor_reset_request: answer.reply,
+  }
+  const { fixture, node, push } = setup(replies, SECTION_ON)
+  node('profile-2fa-reset-request')!.click()
+  await settle(fixture)
+  node('profile-2fa-reset-submit')!.click()
+  await flush(fixture)
+  const modal = node('modal')
+
+  push({ ...SECTION_ON, enabled: false })
+
+  expect(node('modal')).toBe(modal)
+  expect(node('profile-2fa-reset-notice')).toBeNull()
+  answer.reject(
+    new ActionError(
+      'profile_second_factor_reset_request',
+      'fail',
+      'The removal could not be requested',
+    ),
+  )
+  await flush(fixture)
+
+  expect(node('modal')).toBe(modal)
+  expect(node('profile-2fa-reset-notice')?.textContent).toContain(
+    'Two-step verification removal can no longer be requested.',
+  )
+  expect((node('profile-2fa-reset-submit') as HTMLButtonElement).disabled).toBe(
+    true,
+  )
+  fixture.destroy()
 })
 
 it('locks enrollment during separate step-up and the primary request, preserving the label after refusal', async () => {

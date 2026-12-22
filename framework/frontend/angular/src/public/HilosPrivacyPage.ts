@@ -16,8 +16,8 @@ import {
 } from '@angular/core'
 import { isPlatformBrowser } from '@angular/common'
 import {
-  BROWSER_ERASE_ACTION,
-  eraseBrowserValues,
+  createHilosBrowserEraseWindow,
+  createSignal,
   HILOS_BROWSER_VALUES,
   createHilosLegalPrivacyStore,
   describeHilosLegalPrivacyReader,
@@ -33,6 +33,8 @@ import {
   type HilosLegalPrivacyStore,
   type HilosLegalAgreement,
   type HilosAccountStanding,
+  type HilosBrowserEraseTarget,
+  type HilosBrowserEraseWindow,
   type HilosBrowserValue,
   type HilosStaticPageNavigation,
 } from '@hilos/core/base'
@@ -44,7 +46,7 @@ import { LoadingButton } from '../LoadingButton.js'
 import { HilosLegalChanges } from '../legal/HilosLegalChanges.js'
 import { HilosLegalDocumentReader } from '../legal/HilosLegalDocumentReader.js'
 import { HilosLegalRevisionText } from '../legal/HilosLegalRevisionText.js'
-import { hilosSignal } from '../hilosSignal.js'
+import { hilosSignal, mirrorHilosSignal } from '../hilosSignal.js'
 import { createHilosTrackedAction } from '../hilosTrackedAction.js'
 import { HilosPrivacyEraseModal } from './HilosPrivacyEraseModal.js'
 
@@ -121,7 +123,7 @@ import { HilosPrivacyEraseModal } from './HilosPrivacyEraseModal.js'
             type="button"
             class="btn btn-outline-danger btn-sm"
             data-id="privacy-erase"
-            (click)="confirming.set(true)"
+            (click)="openErase()"
           >
             <i class="bi bi-eraser me-1" aria-hidden="true"></i>
             Erase and sign out
@@ -132,8 +134,8 @@ import { HilosPrivacyEraseModal } from './HilosPrivacyEraseModal.js'
             <div
               data-id="privacy-erase-done"
               class="alert mb-0"
-              [class.alert-success]="erase.error() === null"
-              [class.alert-warning]="erase.error() !== null"
+              [class.alert-success]="eraseRefusal() === null"
+              [class.alert-warning]="eraseRefusal() !== null"
             >
               <p class="small mb-2">
                 {{ done.length }} of the things this browser kept were erased.
@@ -143,10 +145,10 @@ import { HilosPrivacyEraseModal } from './HilosPrivacyEraseModal.js'
                   <li>{{ label }}</li>
                 }
               </ul>
-              @if (erase.error(); as reason) {
+              @if (eraseRefusal() !== null) {
                 <p class="small mb-2" data-id="privacy-erase-partial">
                   The values above are gone, but this browser's session could
-                  not be ended: {{ reason }}
+                  not be ended: {{ eraseRefusal() }}
                 </p>
               } @else {
                 <p class="small mb-2">
@@ -166,9 +168,10 @@ import { HilosPrivacyEraseModal } from './HilosPrivacyEraseModal.js'
 
       <hilos-privacy-erase-modal
         [open]="confirming()"
-        (openChange)="confirming.set($event)"
-        [labels]="labels()"
-        [busy]="erase.busy()"
+        (openChange)="closeErase($event)"
+        [labels]="eraseTarget()?.labels ?? []"
+        [busy]="eraseSaving()"
+        [action]="eraseAction()"
         (confirm)="onConfirm()"
       />
       <hilos-modal
@@ -272,6 +275,22 @@ export class HilosPrivacyPage {
           .replace('{to}', this.publishedOf(changes.toRevisionId))
   })
   constructor() {
+    const context = this.context
+    this.eraseWindow = createHilosBrowserEraseWindow({
+      actions: { dispatch: (...args) => context().actions.dispatch(...args) },
+      connection: {
+        get sessionCookieName() {
+          return context().connection.sessionCookieName
+        },
+        get sessionCookieDomain() {
+          return context().connection.sessionCookieDomain
+        },
+        forgetProtectedModePass: () =>
+          context().connection.forgetProtectedModePass(),
+      },
+      values: this.eraseValues,
+    })
+
     effect((onCleanup) => {
       if (!isPlatformBrowser(this.platformId)) return
       this.comparing.set(false)
@@ -293,6 +312,22 @@ export class HilosPrivacyPage {
       onCleanup(() => {
         for (const unsubscribe of off) unsubscribe()
         stop()
+      })
+    })
+    effect((onCleanup) => {
+      if (!isPlatformBrowser(this.platformId)) return
+      const erase = this.eraseWindow
+      erase.start()
+      const off = [
+        mirrorHilosSignal(erase.openState, this.confirming),
+        mirrorHilosSignal(erase.target, this.eraseTarget),
+        mirrorHilosSignal(erase.saving, this.eraseSaving),
+        mirrorHilosSignal(erase.swept, this.swept),
+        mirrorHilosSignal(erase.refusal, this.eraseRefusal),
+      ]
+      onCleanup(() => {
+        off.forEach((release) => release())
+        erase.dispose()
       })
     })
     // A comparison that has nothing left to show - accepted, or the revision moved - is closed, not parked.
@@ -332,49 +367,40 @@ export class HilosPrivacyPage {
     ...HILOS_BROWSER_VALUES,
     ...this.values(),
   ])
-
-  /** One line per registry entry, in declaration order, as the confirmation shows them. */
-  protected readonly labels = computed(() =>
-    this.registry().map((value) => value.label),
-  )
+  private readonly eraseValues = createSignal<readonly HilosBrowserValue[]>([])
+  private readonly eraseWindow: HilosBrowserEraseWindow
 
   /** Whether the confirmation is open. */
   protected readonly confirming = signal(false)
+  protected readonly eraseTarget = signal<HilosBrowserEraseTarget | null>(null)
+  protected readonly eraseSaving = signal(false)
 
   /** What the erase did, once it has run; null while the block is still an offer. */
-  protected readonly swept = signal<string[] | null>(null)
+  protected readonly swept = signal<readonly string[] | null>(null)
+  protected readonly eraseRefusal = signal<string | null>(null)
 
-  protected readonly erase = createHilosTrackedAction()
+  protected readonly eraseAction = signal(createHilosTrackedAction())
 
-  /** Runs the erase: the browser half first, the server half second. */
-  protected async onConfirm(): Promise<void> {
-    if (this.erase.busy()) {
-      return
-    }
-
-    const connection = this.context().connection
-
-    // 1. The browser half, first and synchronous. It cannot fail: a storage that
-    // is absent or refuses is reported as nothing swept rather than as an error.
-    const erased = eraseBrowserValues(this.registry(), {
-      sessionCookieName: connection.sessionCookieName,
-      sessionCookieDomain: connection.sessionCookieDomain,
+  protected openErase(): void {
+    this.eraseValues.set(this.registry())
+    const erase = this.eraseWindow
+    if (!erase.open()) return
+    const target = erase.target.get()
+    if (target === null) return
+    const action = createHilosTrackedAction({
+      isCurrent: () =>
+        erase.target.get() === target && this.eraseAction() === action,
     })
+    this.eraseAction.set(action)
+  }
 
-    // 2. The pass the connection also holds IN MEMORY and re-presents on every
-    // reconnect. Erasing only its mirror in storage would buy the admission back
-    // on the socket that comes next.
-    connection.forgetProtectedModePass()
+  protected closeErase(open: boolean): void {
+    if (!open) this.eraseWindow.close()
+  }
 
-    // 3. The server half. The confirmation stays open with its button loading
-    // until this settles, and only then does the block become the outcome —
-    // either way, success or refusal. Drawing the outcome before the reply would
-    // state that this browser's session was ended while the question was still on
-    // the wire, and on a timeout it would state it wrongly for thirty seconds.
-    await this.erase.run(
-      this.context().actions.dispatch(BROWSER_ERASE_ACTION, {}),
-    )
-    this.confirming.set(false)
-    this.swept.set(erased)
+  protected onConfirm(): Promise<void> {
+    const erase = this.eraseWindow
+    if (erase.saving.get()) return Promise.resolve()
+    return erase.submit(this.eraseAction().run)
   }
 }

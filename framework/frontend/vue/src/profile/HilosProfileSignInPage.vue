@@ -5,7 +5,7 @@ import {
   createHilosProfileAddSignInFlow,
   createHilosProfilePasswordChangeFlow,
   createHilosProfileSignInMethods,
-  createHilosProfileSignInActions,
+  createHilosProfileSignInUnlink,
   focusInitial,
   hilosProfileAddableWays,
   hilosProfileSignInSubtitle,
@@ -26,7 +26,16 @@ import {
   type HilosProfileAddableWay,
   type HilosProfileSignInMethod,
 } from '@hilos/core/base'
-import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  useId,
+  watch,
+} from 'vue'
 
 import HilosProfilePasswordChange from './HilosProfilePasswordChange.vue'
 import HilosStepUpStep from '../auth/HilosStepUpStep.vue'
@@ -35,13 +44,14 @@ import {
   hilosProfileSignInIcon,
 } from '../auth/authMethodIcons.js'
 import HilosActionError from '../HilosActionError.vue'
+import HilosEditNotice from '../HilosEditNotice.vue'
 import HilosFormError from '../HilosFormError.vue'
 import HilosModal from '../HilosModal.vue'
 import HilosSendProgress from '../HilosSendProgress.vue'
 import HilosProfileHead from './HilosProfileHead.vue'
 import LoadingButton from '../LoadingButton.vue'
 import { useSignal } from '../useSignal.js'
-import { useTrackedAction } from '../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../useTrackedAction.js'
 
 const props = defineProps<{
   context: HilosAuthContext
@@ -58,7 +68,8 @@ const subtitles = useSignal(
       ),
   ),
 )
-const offered = useSignal(sessionAuthMethods(props.context.scopes))
+const offeredSignal = sessionAuthMethods(props.context.scopes)
+const offered = useSignal(offeredSignal)
 const passkeySupported = isPasskeySupported()
 /** What the account can still add: the chooser's buttons and the warning's. */
 const ways = computed(() =>
@@ -68,7 +79,6 @@ const passkeyOnly = computed(() => isHilosProfilePasskeyOnly(methods.value))
 const passkeyOnlyWays = computed(() =>
   ways.value.filter((way) => way.kind !== 'passkey'),
 )
-const actions = createHilosProfileSignInActions(props.context)
 const baseId = useId()
 const PASSWORD_MIN = 8
 
@@ -99,42 +109,37 @@ function passkeyOnlyWayLabel(way: HilosProfileAddableWay): string {
   }
 }
 
-const unlinkKey = ref<string | null>(null)
-const unlinkMethod = computed(() =>
-  methods.value.find((method) => method.key === unlinkKey.value),
-)
-const remaining = computed(() =>
-  methods.value
-    .filter((method) => method.key !== unlinkKey.value)
-    .map(title)
-    .join(', '),
-)
-const unlinkAction = useTrackedAction()
-// An unlink in flight does not hold the window: a page change closes it, and
-// askUnlink waits for the reply before the window opens again.
+const unlink = createHilosProfileSignInUnlink(props.context, {
+  methods: methodsSignal,
+  offered: offeredSignal,
+})
+const unlinkOpenState = useSignal(unlink.openState)
+const unlinkTarget = useSignal(unlink.target)
+const unlinkSaving = useSignal(unlink.saving)
+const unlinkSubmitAvailable = useSignal(unlink.submitAvailable)
+const unlinkNotice = useSignal(unlink.notice)
+const unlinkAction = shallowRef(useTrackedAction())
 const unlinkOpen = computed({
-  get: () => unlinkKey.value !== null,
-  set: (open) => {
-    if (!open) unlinkKey.value = null
+  get: () => unlinkOpenState.value,
+  set: (open: boolean) => {
+    if (!open) unlink.close()
   },
 })
-function askUnlink(method: HilosProfileSignInMethod): void {
-  if (!method.canUnlink || unlinkAction.busy.value) return
-  unlinkAction.clearError()
-  unlinkKey.value = method.key
+
+onMounted(unlink.start)
+onUnmounted(unlink.dispose)
+
+function askUnlink(key: string): void {
+  if (!unlink.open(key)) return
+  const runner: TrackedAction = useTrackedAction({
+    isCurrent: () => unlinkAction.value === runner && unlink.openState.get(),
+  })
+  unlinkAction.value = runner
 }
-async function remove(): Promise<void> {
-  if (unlinkKey.value === null || unlinkAction.busy.value) return
-  if (await unlinkAction.run(actions.unlinkIdentity(Number(unlinkKey.value))))
-    unlinkKey.value = null
+
+function remove(): Promise<void> {
+  return unlink.submit(unlinkAction.value.run)
 }
-watch(methods, (current) => {
-  if (
-    unlinkKey.value !== null &&
-    !current.some((method) => method.key === unlinkKey.value)
-  )
-    unlinkKey.value = null
-})
 
 const passwordFlow = createHilosProfilePasswordChangeFlow(props.context)
 const passwordStep = useSignal(passwordFlow.step)
@@ -450,7 +455,7 @@ onUnmounted(() => {
             type="button"
             :disabled="!method.canUnlink"
             data-id="identity-unlink"
-            @click="askUnlink(method)"
+            @click="askUnlink(method.key)"
           >
             {{ method.type === 'oauth' ? 'Unlink' : 'Remove' }}
           </button>
@@ -469,16 +474,20 @@ onUnmounted(() => {
 
     <HilosModal
       v-model="unlinkOpen"
-      :title="`Remove ${unlinkMethod ? title(unlinkMethod) : 'sign-in method'}?`"
+      :title="`Remove ${unlinkTarget?.title ?? 'sign-in method'}?`"
       initial-focus="dialog"
-      :busy="unlinkAction.busy.value"
+      :busy="unlinkSaving"
     >
-      <div data-id="profile-unlink-modal">
+      <div v-if="unlinkTarget" data-id="profile-unlink-modal">
         <p>
-          You will no longer be able to sign in with
-          {{ unlinkMethod ? title(unlinkMethod) : 'this method' }}. You can
-          still use: {{ remaining }}.
+          You will no longer be able to sign in with {{ unlinkTarget.title }}.
+          You can still use: {{ unlinkTarget.remaining }}.
         </p>
+        <HilosEditNotice
+          :kind="unlinkNotice?.kind ?? null"
+          :text="unlinkNotice?.text ?? ''"
+          data-id="profile-unlink-notice"
+        />
         <HilosActionError
           :action="unlinkAction"
           details-title="Couldn't remove the sign-in method"
@@ -489,7 +498,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="unlinkAction.busy.value"
+          :disabled="unlinkSaving"
           data-id="identity-unlink-cancel"
           @click="requestClose"
         >
@@ -497,7 +506,8 @@ onUnmounted(() => {
         </button>
         <LoadingButton
           class="btn btn-danger"
-          :loading="unlinkAction.busy.value"
+          :loading="unlinkSaving"
+          :disabled="!unlinkSubmitAvailable"
           data-id="identity-unlink-yes"
           @click="remove"
           >Remove</LoadingButton

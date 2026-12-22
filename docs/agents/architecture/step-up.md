@@ -155,9 +155,12 @@ deletion records only that a code was sent.
 
 - **One writer.** The users library runs a step and spends the codes exactly
   where it did before; it reports the step on `hilos_profile_flow_step`, and the
-  sessions library writes the row, sends the session's whole list on
-  `hilos_profile_flows` to every tab of it, and answers the submitting tab LAST,
-  so that tab moves on the same frame its neighbours move on.
+  sessions library writes the row and publishes the session's whole list on
+  `hilos_profile_flows` to its tabs before queuing the submitter's reply.
+  While Continue is pending, the account deletion window waits for the send to
+  settle, then reads the live step again even after a refusal or a timeout. It
+  offers code entry if the record still matches the open window's address and
+  the window still offers starting deletion.
 - **The tab carries no code.** "The code matched" is the row; a later step
   stands on it only while it is this person's, on the right step, on the
   account's current address, and while the live code of that address dies at
@@ -171,9 +174,11 @@ deletion records only that a code was sent.
 - **Discard ends the flow for the session.** `hilos_profile_flow_cancel` is the
   window's Discard, and it always answers the session with the list, even when
   nothing was left to drop: a tab can still hold a flow the tick reclaimed
-  without a frame. Closing without the question, leaving the page and a reload
-  leave the flow alone. A flow finished or discarded in one tab closes the open
-  window of the others, and the tab that finished it shows the outcome.
+  without a frame. Closing locally, leaving the page and reloading
+  leave the flow alone. For account deletion, an open code step in another tab
+  stays open with a notice and a disabled submit button. Other flows finished
+  or discarded in one tab close their open windows in the other tabs, and the
+  tab that finished a flow shows its outcome.
 - **A change of person ends it.** Signing out and a takeover starting or ending
   take the session's rows away, where its toast stack is forgotten; signing in
   moves the session onto a new token, which leaves them unreachable.
@@ -181,14 +186,18 @@ deletion records only that a code was sent.
 Another browser of the same person sees nothing. The account-deletion window
 (HIL-1183) writes one `code_sent` step under `delete_account`: the code went to
 the account's address, and the code itself is still checked and spent at the
-start. Cancel on that step discards the session's flow without a question. A
-deletion scheduled by another tab, browser or administrator closes an open
-window of steps; the tab that started it shows "Deletion in progress". "Add a
-way to sign in" (HIL-1184) records `phone_sent` or `email_sent` under
-`add_sign_in_method`: `address` and `target` are both the phone number or email
-address the code went to. The code is still checked at the final step; that step
-reads only the destination from the row. Back moves only this tab's window and
-leaves the session's flow alive.
+start. Cancel on a live code step discards the session's flow without a
+question. The window follows the
+[delete window rule](../frontend/conflict-resolution.md#the-delete-window):
+scheduling or canceling deletion elsewhere keeps the window open with a notice
+and a disabled submit button. After a successful start, the submitting tab
+shows "Deletion in progress".
+
+"Add a way to sign in" (HIL-1184) records `phone_sent` or `email_sent` under
+`add_sign_in_method`. The `address` and `target` are both the phone number or
+email address the code went to. The final step reads only the destination from
+the row and still checks the code. Back moves only this tab's window and leaves
+the session's flow alive.
 
 A code request held by the resend cooldown after its earlier code was spent
 returns `expiresAt: null` (HIL-1186). The email/password window still stands on

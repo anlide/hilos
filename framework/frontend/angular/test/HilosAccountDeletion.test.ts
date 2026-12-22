@@ -10,6 +10,7 @@ import {
   CODE_SEND_STATE_QUEUED,
   CODE_SEND_STATE_SENT,
   createSignal,
+  HILOS_ACCOUNT_DELETION_COPY as COPY,
   bindProfileFlows,
   ScopeManager,
   SIGNAL_CODE_SEND_PROGRESS,
@@ -263,6 +264,34 @@ function setup() {
 }
 
 describe('HilosAccountDeletion', () => {
+  it('focuses the dialog and leaves Start deletion idle on Enter when there is no code channel', async () => {
+    const { answers, node, dispatched, state, fixture } = setup()
+    answers.hilos_step_up_start = {
+      required: false,
+      purpose: 'delete your account',
+    }
+    answers.hilos_account_deletion_open = {
+      graceDays: 30,
+      channel: null,
+      destination: null,
+    }
+    state({ deletion: null })
+    node('account-deletion-open').click()
+    await settle(fixture)
+    expect(node('account-deletion-continue').textContent?.trim()).toBe(
+      'Start deletion',
+    )
+    expect(document.activeElement).toBe(node('modal'))
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    )
+    await settle(fixture)
+    expect(dispatched.map(({ action }) => action)).toEqual([
+      'hilos_step_up_start',
+      'hilos_account_deletion_open',
+    ])
+  })
+
   it('bounds the countdown by the delivered request and keeps ticking through new state', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
     const requestedAt = 1_800_000_000_000
@@ -321,6 +350,61 @@ describe('HilosAccountDeletion', () => {
       vi.useRealTimers()
       expect(timersLeft).toBe(0)
     }
+  })
+
+  it.each([
+    [true, 'account-deletion-confirm'],
+    [false, 'account-deletion-continue'],
+  ])(
+    'disables the open step after scheduling elsewhere (step-up asked: %s)',
+    async (required, actionId) => {
+      const { answers, fixture, node, state } = setup()
+      answers.hilos_step_up_start = {
+        required,
+        purpose: 'delete your account',
+        method: 'password',
+      }
+      state({ deletion: null })
+      await settle(fixture)
+      node('account-deletion-open').click()
+      await settle(fixture)
+      expect(node(actionId).matches(':disabled')).toBe(false)
+
+      const requestedAt = Date.now()
+      state({ deletion: { requestedAt, effectiveAt: requestedAt + 30 * DAY } })
+      await settle(fixture)
+      expect(node(actionId).matches(':disabled')).toBe(true)
+      expect(node('account-deletion-notice').textContent).toContain(
+        COPY.alreadyScheduled,
+      )
+      expect(node('account-deletion-cancel').matches(':disabled')).toBe(false)
+      fixture.destroy()
+    },
+  )
+
+  it('keeps the dates visible and disables Keep my account after cancellation elsewhere', async () => {
+    const { fixture, node, state } = setup()
+    const requestedAt = Date.now()
+    const deletion = { requestedAt, effectiveAt: requestedAt + 30 * DAY }
+    state({ deletion })
+    await settle(fixture)
+    node('account-deletion-manage').click()
+    await settle(fixture)
+
+    const modal = node('account-deletion-modal')
+    const progress = modal.textContent?.trim()
+    expect(progress).toContain('30 days')
+    expect(progress).toContain('Requested on')
+    state({ deletion: null })
+    await settle(fixture)
+    expect(node('account-deletion-notice').textContent).toContain(
+      COPY.alreadyCanceled,
+    )
+    expect(modal.textContent).toContain(progress)
+    expect(node('account-deletion-keep').matches(':disabled')).toBe(true)
+    expect(node('account-deletion-close').matches(':disabled')).toBe(false)
+    expect(node('account-deletion-open')).not.toBeNull()
+    fixture.destroy()
   })
 
   it('starts the zone clock when a deletion appears', async () => {
@@ -404,6 +488,18 @@ describe('HilosAccountDeletion', () => {
     expect(
       dispatched.filter((d) => d.action === 'hilos_account_deletion_code'),
     ).toHaveLength(2)
+
+    const requestedAt = Date.now()
+    const deletion = { requestedAt, effectiveAt: requestedAt + 30 * DAY }
+    state({ deletion })
+    await settle(fixture)
+    expect(node('account-deletion-notice').textContent).toContain(
+      COPY.alreadyScheduled,
+    )
+    expect(node('account-deletion-start').matches(':disabled')).toBe(true)
+    expect(node('account-deletion-start').textContent).toContain(COPY.start)
+    expect(node('account-deletion-send-again').matches(':disabled')).toBe(true)
+    expect(node('account-deletion-cancel').matches(':disabled')).toBe(false)
 
     fixture.destroy()
   })

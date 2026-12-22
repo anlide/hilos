@@ -30,6 +30,7 @@ import {
 } from '@hilos/core/base'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
+import HilosEditNotice from '../HilosEditNotice.vue'
 import HilosFormError from '../HilosFormError.vue'
 import HilosLink from '../HilosLink.vue'
 import HilosModal from '../HilosModal.vue'
@@ -54,6 +55,9 @@ const opening = useSignal(flow.opening)
 const code = useSignal(flow.code)
 const busy = useSignal(flow.busy)
 const refusal = useSignal(flow.refusal)
+const notice = useSignal(flow.notice)
+const submitAvailable = useSignal(flow.submitAvailable)
+const scheduledDeletion = useSignal(flow.scheduledDeletion)
 const sendProgress = useSignal(flow.sendProgress)
 const resendAt = useSignal(flow.resendAt)
 const stepUpOpening = useSignal(flow.stepUp.opening)
@@ -79,7 +83,7 @@ onMounted(() => {
   flow.follow()
 })
 watch(
-  () => state.value?.deletion?.effectiveAt ?? null,
+  () => scheduledDeletion.value?.effectiveAt ?? null,
   (effectiveAt) => {
     if (tick !== null) clearInterval(tick)
     tick = null
@@ -110,20 +114,6 @@ const open = computed({
   },
 })
 const stepNumber = computed(() => (step.value === 'code' ? 2 : 1))
-const daysLeft = computed(() =>
-  deletion.value === null
-    ? ''
-    : formatAccountDeletionDays(
-        accountDeletionDaysLeft(
-          deletion.value.effectiveAt,
-          now.value,
-          accountDeletionGraceDays(
-            deletion.value.requestedAt,
-            deletion.value.effectiveAt,
-          ),
-        ),
-      ),
-)
 const voice = computed(() =>
   step.value === 'step-up' ? stepUpRefusal.value : refusal.value,
 )
@@ -162,9 +152,8 @@ function holdDataLink(event: MouseEvent): void {
   }
 }
 
-function fill(template: string): string {
+function fill(template: string, current = deletion.value): string {
   void readerDisplay.value
-  const current = deletion.value
 
   return template
     .replace(
@@ -172,7 +161,21 @@ function fill(template: string): string {
       formatAccountDeletionDays(opening.value?.graceDays ?? 0),
     )
     .replace('{destination}', opening.value?.destination ?? '')
-    .replace('{days}', daysLeft.value)
+    .replace(
+      '{days}',
+      current === null
+        ? ''
+        : formatAccountDeletionDays(
+            accountDeletionDaysLeft(
+              current.effectiveAt,
+              now.value,
+              accountDeletionGraceDays(
+                current.requestedAt,
+                current.effectiveAt,
+              ),
+            ),
+          ),
+    )
     .replace(
       '{date}',
       current === null ? '' : formatCalendarDate(current.effectiveAt),
@@ -259,16 +262,18 @@ function fill(template: string): string {
         </form>
 
         <div
-          v-else-if="step === 'in-progress' && deletion !== null"
+          v-else-if="step === 'in-progress' && scheduledDeletion !== null"
           class="text-center py-2"
         >
           <i
             class="bi bi-hourglass-split text-danger d-block mb-2 fs-2"
             aria-hidden="true"
           ></i>
-          <div class="fw-semibold mb-1">{{ fill(COPY.progressLead) }}</div>
+          <div class="fw-semibold mb-1">
+            {{ fill(COPY.progressLead, scheduledDeletion) }}
+          </div>
           <p class="small text-body-secondary mb-0">
-            {{ fill(COPY.progressText) }}
+            {{ fill(COPY.progressText, scheduledDeletion) }}
           </p>
         </div>
 
@@ -332,7 +337,7 @@ function fill(template: string): string {
               :progress="sendProgress"
               :to="opening?.destination ?? ''"
               :resend-at="resendAt"
-              :busy="busy"
+              :busy="busy || !submitAvailable"
               data-id="account-deletion-send"
               @send-again="void flow.sendAgain()"
             />
@@ -352,6 +357,11 @@ function fill(template: string): string {
           </form>
         </template>
 
+        <HilosEditNotice
+          :kind="notice?.kind ?? null"
+          :text="notice?.text ?? ''"
+          data-id="account-deletion-notice"
+        />
         <HilosFormError
           v-if="step !== 'step-up'"
           :message="refusal"
@@ -373,6 +383,7 @@ function fill(template: string): string {
           <LoadingButton
             class="btn-primary"
             :loading="busy"
+            :disabled="!submitAvailable"
             data-id="account-deletion-keep"
             @click="flow.cancel()"
           >
@@ -395,6 +406,7 @@ function fill(template: string): string {
             form="hilos-account-deletion-step-up"
             class="btn-primary"
             :loading="busy"
+            :disabled="!submitAvailable"
             data-id="account-deletion-confirm"
           >
             {{ HILOS_STEP_UP_COPY.confirm }}
@@ -403,7 +415,7 @@ function fill(template: string): string {
             v-else-if="step === 'explain'"
             class="btn-danger"
             :loading="busy"
-            data-autofocus
+            :disabled="!submitAvailable"
             data-id="account-deletion-continue"
             @click="flow.next()"
           >
@@ -413,6 +425,7 @@ function fill(template: string): string {
             v-else-if="step === 'code'"
             class="btn-danger"
             :loading="busy"
+            :disabled="!submitAvailable"
             data-id="account-deletion-start"
             @click="flow.start()"
           >

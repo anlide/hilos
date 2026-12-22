@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import {
+  computedSignal,
+  createHilosProfileDeviceRemove,
+  createSignal,
   formatProfileDateTime,
   hilosProfileDeviceKind,
   hilosPushSubscription,
@@ -11,23 +14,15 @@ import {
   type HilosProfilePushChannel,
   type HilosPushSubscriptionStore,
 } from '@hilos/core/base'
-import {
-  computed,
-  effectScope,
-  onBeforeUnmount,
-  onMounted,
-  onScopeDispose,
-  ref,
-  shallowRef,
-  watch,
-} from 'vue'
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 
+import HilosEditNotice from '../HilosEditNotice.vue'
 import HilosFormError from '../HilosFormError.vue'
 import HilosModal from '../HilosModal.vue'
 import HilosPushDeviceToggle from '../HilosPushDeviceToggle.vue'
 import LoadingButton from '../LoadingButton.vue'
 import { useSignal } from '../useSignal.js'
-import { useTrackedAction } from '../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../useTrackedAction.js'
 
 const DEVICE_KIND_ICONS: Record<HilosProfileDeviceKind, string> = {
   phone: 'bi bi-phone',
@@ -53,29 +48,34 @@ const props = withDefaults(
 )
 
 const readerDisplay = useSignal(hilosReaderDisplay)
-function mirrors() {
-  const store = props.pushStore
-  return {
-    supported: useSignal(store.supported),
-    refreshed: useSignal(store.refreshed),
-  }
-}
-let mirrorScope = effectScope()
-const current = shallowRef(mirrorScope.run(mirrors)!)
-watch(
-  () => props.pushStore,
-  () => {
-    mirrorScope.stop()
-    mirrorScope = effectScope()
-    current.value = mirrorScope.run(mirrors)!
-  },
-  { flush: 'sync' },
+const readSource = () => ({
+  devices: props.devices,
+  hasPushChannel: props.pushChannel !== null,
+  pushStore: props.pushStore,
+})
+const source = createSignal(readSource())
+watch(readSource, (next) => source.set(next))
+const pushRefreshed = computedSignal(() =>
+  source.get().pushStore.refreshed.get(),
 )
-onScopeDispose(() => mirrorScope.stop())
-const supported = computed(() => current.value.supported.value)
-const refreshed = computed(() => current.value.refreshed.value)
-const removeAction = useTrackedAction()
-const removeBusy = computed(() => removeAction.busy.value)
+const refreshed = useSignal(pushRefreshed)
+const supported = useSignal(
+  computedSignal(() => source.get().pushStore.supported.get()),
+)
+const remove = createHilosProfileDeviceRemove(
+  { removeDevice: (id) => props.actions.removeDevice(id) },
+  {
+    devices: computedSignal(() => source.get().devices),
+    hasPushChannel: computedSignal(() => source.get().hasPushChannel),
+    refreshed: pushRefreshed,
+  },
+)
+const open = useSignal(remove.openState)
+const target = useSignal(remove.target)
+const saving = useSignal(remove.saving)
+const submitAvailable = useSignal(remove.submitAvailable)
+const notice = useSignal(remove.notice)
+const removeAction = shallowRef<TrackedAction | null>(null)
 const hasCurrent = computed(() =>
   props.devices.some((device) => device.current),
 )
@@ -87,29 +87,13 @@ const showUnsubscribedCurrent = computed(
     supported.value,
 )
 
-interface RemoveTarget {
-  readonly id: number
-  readonly deviceName: string | null
-}
-
-const target = ref<RemoveTarget | null>(null)
-const targetInDevices = computed(
-  () =>
-    target.value !== null &&
-    props.devices.some((device) => device.id === target.value?.id),
-)
 const modalTitle = computed(
   () => `Remove ${target.value?.deviceName ?? 'Unknown device'}?`,
 )
-const removeError = computed(() => {
-  if (target.value !== null && !targetInDevices.value) {
-    return 'This device has already been removed.'
-  }
-  return removeAction.error.value
-})
 
 let stopPermission: (() => void) | undefined
 onMounted(() => {
+  remove.start()
   stopPermission = watch(
     () => props.pushStore,
     (store, _previous, onCleanup) => {
@@ -122,7 +106,10 @@ onMounted(() => {
     { immediate: true },
   )
 })
-onBeforeUnmount(() => stopPermission?.())
+onBeforeUnmount(() => {
+  remove.dispose()
+  stopPermission?.()
+})
 
 /** Format a device moment again when the reader's zone or formats change. */
 function dateTime(moment: number): string {
@@ -130,30 +117,17 @@ function dateTime(moment: number): string {
   return formatProfileDateTime(moment)
 }
 
-function openRemove(device: HilosProfileDevice): void {
-  if (!refreshed.value || removeBusy.value) {
-    return
-  }
-  removeAction.clearError()
-  target.value = {
-    id: device.id,
-    deviceName: device.deviceName,
-  }
+function openRemove(id: number): void {
+  if (!remove.open(id)) return
+  const action = useTrackedAction({
+    isCurrent: () => removeAction.value === action && remove.openState.get(),
+  })
+  removeAction.value = action
 }
 
-async function confirmRemove(): Promise<void> {
-  const currentTarget = target.value
-  if (
-    currentTarget === null ||
-    removeBusy.value ||
-    !refreshed.value ||
-    !targetInDevices.value
-  ) {
-    return
-  }
-  if (await removeAction.run(props.actions.removeDevice(currentTarget.id))) {
-    target.value = null
-  }
+function confirmRemove(): void {
+  const action = removeAction.value
+  if (action !== null) void remove.submit(action.run)
 }
 </script>
 
@@ -212,7 +186,7 @@ async function confirmRemove(): Promise<void> {
         :disabled="!refreshed"
         :opens-window="true"
         data-id="profile-device-remove"
-        @click="openRemove(device)"
+        @click="openRemove(device.id)"
       >
         Remove
       </LoadingButton>
@@ -237,34 +211,39 @@ async function confirmRemove(): Promise<void> {
     </article>
 
     <HilosModal
-      :model-value="target !== null"
+      :model-value="open"
       :title="modalTitle"
-      :busy="removeBusy"
+      :busy="saving"
       initial-focus="dialog"
-      @update:model-value="target = $event ? target : null"
+      @update:model-value="$event || remove.close()"
     >
       <p>
         This device will stop receiving notifications. To receive them again,
         subscribe from that device.
       </p>
       <HilosFormError
-        :message="removeError"
+        :message="removeAction?.error.value ?? null"
         data-id="profile-device-remove-error"
         announce
+      />
+      <HilosEditNotice
+        :kind="notice?.kind ?? null"
+        :text="notice?.text ?? ''"
+        data-id="profile-device-remove-notice"
       />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="removeBusy"
+          :disabled="saving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="removeBusy"
-          :disabled="!refreshed || !targetInDevices"
+          :loading="saving"
+          :disabled="!submitAvailable"
           data-id="profile-device-remove-confirm"
           @click="confirmRemove"
         >
