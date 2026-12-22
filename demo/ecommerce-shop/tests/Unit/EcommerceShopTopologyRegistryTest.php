@@ -793,6 +793,12 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         ], EcommerceShopSettingsCatalog::getCatalog()[StatusSettingsCatalog::PUBLISH_DELAY_SECONDS]);
     }
 
+    /** Neither the shop nor the framework declares a Site MCP operation, so the shop's catalog is empty. */
+    public function testMcpOperationCatalogIsEmpty(): void
+    {
+        self::assertSame([], iterator_to_array(Hilos::mcpOperationsOf(Hilos::class)));
+    }
+
     /** Status requires its storage and all project-bound admin pages. */
     public function testStatusRequirementsAndSchemaSelectionAreComplete(): void
     {

@@ -17,15 +17,10 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Testing\BreaksOrmState;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\OrmResetTarget;
-use PHPUnit\Event\Facade;
-use PHPUnit\Framework\Assert;
+use Hilos\Tests\Fixtures\IsolatedCaseRun;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use PHPUnit\Runner\ErrorHandler;
-use PHPUnit\TestRunner\IssueFilter;
-use PHPUnit\TestRunner\TestResult\Collector;
 use PHPUnit\TestRunner\TestResult\TestResult;
-use PHPUnit\TextUI\Configuration\Registry;
 use ReflectionProperty;
 use RuntimeException;
 
@@ -67,8 +62,8 @@ final class RollbackHarnessIntegrationTest extends TestCase
         $case->outcome = $outcome;
         $result = $this->runFixture($case);
         self::assertSame(1, $result->numberOfTestsRun());
-        self::assertSame($failed, $result->numberOfTestFailedEvents(), $this->messages($result));
-        self::assertSame($errored, $result->numberOfTestErroredEvents(), $this->messages($result));
+        self::assertSame($failed, $result->numberOfTestFailedEvents(), IsolatedCaseRun::messages($result));
+        self::assertSame($errored, $result->numberOfTestErroredEvents(), IsolatedCaseRun::messages($result));
         self::assertSame($skipped, $result->numberOfTestSkippedEvents());
         self::assertFalse($result->hasTestConsideredRiskyEvents());
 
@@ -88,21 +83,21 @@ final class RollbackHarnessIntegrationTest extends TestCase
         self::assertSame([], $case->trace->usersAfterRollback);
         self::assertSame([], $case->trace->settingsAfterRollback);
         if (str_contains($outcome, 'reset')) {
-            self::assertStringContainsString('reset refusal', $this->messages($result));
+            self::assertStringContainsString('reset refusal', IsolatedCaseRun::messages($result));
         }
         if (str_contains($outcome, 'rollback')) {
-            self::assertStringContainsString('rollback refusal', $this->messages($result));
+            self::assertStringContainsString('rollback refusal', IsolatedCaseRun::messages($result));
         }
         foreach (['assertion', 'exception', 'setup'] as $primary) {
             if (str_starts_with($outcome, $primary)) {
-                self::assertStringContainsString('primary ' . $primary, $this->messages($result));
+                self::assertStringContainsString('primary ' . $primary, IsolatedCaseRun::messages($result));
             }
         }
 
         $next = new RollbackHarnessCase('exercise');
         $nextResult = $this->runFixture($next);
-        self::assertSame(0, $nextResult->numberOfTestFailedEvents(), $this->messages($nextResult));
-        self::assertSame(0, $nextResult->numberOfTestErroredEvents(), $this->messages($nextResult));
+        self::assertSame(0, $nextResult->numberOfTestFailedEvents(), IsolatedCaseRun::messages($nextResult));
+        self::assertSame(0, $nextResult->numberOfTestErroredEvents(), IsolatedCaseRun::messages($nextResult));
         self::assertSame([], $next->trace->usersAfterRollback);
         self::assertSame([], $next->trace->settingsAfterRollback);
     }
@@ -112,14 +107,14 @@ final class RollbackHarnessIntegrationTest extends TestCase
     {
         $plain = new RollbackHarnessPlainCase('plain');
         $plainResult = $this->runFixture($plain);
-        self::assertSame(0, $plainResult->numberOfTestFailedEvents(), $this->messages($plainResult));
-        self::assertSame(0, $plainResult->numberOfTestErroredEvents(), $this->messages($plainResult));
+        self::assertSame(0, $plainResult->numberOfTestFailedEvents(), IsolatedCaseRun::messages($plainResult));
+        self::assertSame(0, $plainResult->numberOfTestErroredEvents(), IsolatedCaseRun::messages($plainResult));
         self::assertSame(['prepare', 'setup', 'body', 'rollback:0', 'rollback:1', 'release'], $plain->trace->events);
 
         $marked = new RollbackHarnessMarkedCase('marked');
         $markedResult = $this->runFixture($marked);
-        self::assertSame(0, $markedResult->numberOfTestFailedEvents(), $this->messages($markedResult));
-        self::assertSame(0, $markedResult->numberOfTestErroredEvents(), $this->messages($markedResult));
+        self::assertSame(0, $markedResult->numberOfTestFailedEvents(), IsolatedCaseRun::messages($markedResult));
+        self::assertSame(0, $markedResult->numberOfTestErroredEvents(), IsolatedCaseRun::messages($markedResult));
         self::assertSame(['prepare', 'setup', 'body', 'rollback:0', 'rollback:1', 'targets', 'reset', 'release'], $marked->trace->events);
     }
 
@@ -157,17 +152,13 @@ final class RollbackHarnessIntegrationTest extends TestCase
     }
 
     /**
-     * PHPUnit 11 replaced the old mutable TestResult argument with an event collector.
-     * Isolate those events so deliberate red fixture cases cannot fail the enclosing suite.
+     * Runs the case apart from this suite, then requires the facades, claims and frame it found, and no connection of its own.
      *
      * @param RollbackHarnessEnvironment $case Actual test case to run
      * @return TestResult Result collected from its ordinary run() lifecycle
      */
     private function runFixture(RollbackHarnessEnvironment $case): TestResult
     {
-        $facadeProperty = new ReflectionProperty(Facade::class, 'instance');
-        $previousFacade = $facadeProperty->getValue();
-        $previousAssertions = Assert::getCount();
         $previousDb = Hilos::$db;
         $previousRt = Hilos::$rt;
         $previousSr = Hilos::$sr;
@@ -175,23 +166,8 @@ final class RollbackHarnessIntegrationTest extends TestCase
         $previousAgent = ExecutionContext::currentAgentId();
         $sources = new ReflectionProperty(TruthSourceRegistry::class, 'sources');
         $previousSources = $sources->getValue();
-        $handler = ErrorHandler::instance();
-        $handlerWasEnabled = new ReflectionProperty($handler, 'enabled')->getValue($handler);
-        $handler->disable();
-        $facade = new Facade();
-        $facadeProperty->setValue(null, $facade);
-        $collector = new Collector($facade, new IssueFilter(Registry::get()->source()));
-        $facade->seal();
         $case->trace = new RollbackHarnessTrace();
-        try {
-            $case->run();
-        } finally {
-            $facadeProperty->setValue(null, $previousFacade);
-            new ReflectionProperty(Assert::class, 'count')->setValue(null, $previousAssertions);
-            if ($handlerWasEnabled) {
-                $handler->enable();
-            }
-        }
+        $result = IsolatedCaseRun::run($case);
         self::assertSame($previousDb, Hilos::$db);
         self::assertSame($previousRt, Hilos::$rt);
         self::assertSame($previousSr, Hilos::$sr);
@@ -202,21 +178,7 @@ final class RollbackHarnessIntegrationTest extends TestCase
         self::assertFalse(new ReflectionProperty(Database::class, 'handlerOpen')->getValue());
         self::assertSame([], Database::getConfiguredIndices());
 
-        return $collector->result();
-    }
-
-    /**
-     * @param TestResult $result Collected fixture result
-     * @return string Every error/failure message, including simultaneous primary and cleanup failures
-     */
-    private function messages(TestResult $result): string
-    {
-        $messages = [];
-        foreach ([...$result->testFailedEvents(), ...$result->testErroredEvents()] as $event) {
-            $messages[] = $event->throwable()->asString();
-        }
-
-        return implode("\n", $messages);
+        return $result;
     }
 }
 

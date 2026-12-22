@@ -1,0 +1,72 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Fixtures\Mcp;
+
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Hilos;
+use Hilos\Mcp\McpAccess;
+use Hilos\Mcp\McpAddress;
+use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\McpOperationKey;
+use Hilos\Mcp\McpParameterType;
+
+/**
+ * Test project with one record that a signed-in person's operations change and delete.
+ *
+ * The two operations differ in direct on purpose: one may be called by its own name, the other only
+ * through the common tool.
+ */
+final class McpWriteFixtureHilos extends Hilos
+{
+    public const string CHANGE = 'fixture_record_change';
+    public const string DELETE = 'fixture_record_delete';
+
+    public const array AGENTS = [
+        McpWriteFixtureAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => McpWriteFixtureAgent::class,
+            AgentRegistryKey::DAEMON => McpWriteFixtureAgentDaemon::class,
+        ],
+    ];
+
+    protected const array FEATURES = [HilosFeature::CHANGE_LOG];
+
+    protected const array MCP_OPERATIONS = [
+        [
+            McpOperationKey::NAME => self::CHANGE,
+            McpOperationKey::TITLE => 'Change a record',
+            McpOperationKey::DESCRIPTION => 'Replace the label of one record.',
+            McpOperationKey::ADDRESS => McpAddress::SITE->value,
+            McpOperationKey::ACCESS => McpAccess::USER->value,
+            McpOperationKey::LEVEL => McpLevel::CHANGE->value,
+            McpOperationKey::PARAMETERS => [
+                [McpOperationKey::NAME => 'id', McpOperationKey::TYPE => McpParameterType::INTEGER->value, McpOperationKey::REQUIRED => true],
+                [McpOperationKey::NAME => 'label', McpOperationKey::TYPE => McpParameterType::STRING->value, McpOperationKey::REQUIRED => true],
+            ],
+            McpOperationKey::DIRECT => true,
+            McpOperationKey::AGENT_TYPE => McpWriteFixtureAgent::AGENT_TYPE,
+        ],
+        [
+            McpOperationKey::NAME => self::DELETE,
+            McpOperationKey::TITLE => 'Delete a record',
+            McpOperationKey::DESCRIPTION => 'Delete one record.',
+            McpOperationKey::ADDRESS => McpAddress::SITE->value,
+            McpOperationKey::ACCESS => McpAccess::USER->value,
+            McpOperationKey::LEVEL => McpLevel::DELETE->value,
+            McpOperationKey::PARAMETERS => [
+                [McpOperationKey::NAME => 'id', McpOperationKey::TYPE => McpParameterType::INTEGER->value, McpOperationKey::REQUIRED => true],
+            ],
+            McpOperationKey::DIRECT => false,
+            McpOperationKey::AGENT_TYPE => McpWriteFixtureAgent::AGENT_TYPE,
+        ],
+    ];
+
+    /** @return HilosDbContext Context that also mounts the fixture record */
+    protected static function createDb(): HilosDbContext
+    {
+        return new McpWriteFixtureDb();
+    }
+}

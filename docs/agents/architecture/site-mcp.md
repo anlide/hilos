@@ -517,8 +517,11 @@ The page subscription's 404 defines no MCP error code.
 
 1. Outside the public shop, configure the journal and prepare one isolated
    journaled test record. Record its identifier and supply a trusted test
-   person and role independently of tool arguments
-   (not in the code yet — HIL-2726).
+   person and role independently of tool arguments. The
+   [write fixture](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureEnvironment.php#L37)
+   prepares all of this for each case. Its tests read back
+   [the record](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20) and
+   [the two people with their roles](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L40).
 2. Check permission, level and parameters separately for change and delete
    (not in the code yet — HIL-2727).
 3. Have the declared executor perform each operation and match its reply
@@ -526,17 +529,18 @@ The page subscription's 404 defines no MCP error code.
 
 | Check | Evidence before proceeding |
 |---|---|
-| `run_change` | Expect success and read back the changed value from the database before deletion (not in the code yet — HIL-2726) |
+| `run_change` | Called directly, the declared executor [stores the changed value](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20). Through `run_change`, expect success and read back the changed value from the database before deletion (not in the code yet — HIL-2731) |
 | Change receipt | Every journal row for the change references the single `mcp` receipt for that operation. Verify person, actual operation, source and actual writer as in [The Change Receipt](#the-change-receipt) (not in the code yet — HIL-2729) |
 | Change fact | One successful change fact for the target, including after handover (not in the code yet — HIL-2730) |
-| `run_delete` | Expect a separate successful reply and verify the row is absent from the database (not in the code yet — HIL-2726) |
+| `run_delete` | Called directly, the declared executor [removes the row](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L30). Through `run_delete`, expect a separate successful reply and verify the row is absent from the database (not in the code yet — HIL-2731) |
 | Deletion receipt | Every journal row for the deletion references its own single new `mcp` receipt. Verify person, actual operation, source and actual writer as in [The Change Receipt](#the-change-receipt) (not in the code yet — HIL-2729) |
 | Deletion fact | One successful delete fact for the target (not in the code yet — HIL-2730) |
 
 Check cleanup after a normal run and after a run that fails after creating
 the test record. After each run, query the database by that run's original
-record identifier and verify absence before preparing the next test record
-(not in the code yet — HIL-2726).
+record identifier and verify absence before preparing the next test record.
+The [lifecycle test](../../../framework/tests/Integration/McpWriteFixtureLifecycleIntegrationTest.php#L28)
+does this over three runs in a row, the middle one failing.
 
 ## Scope And Verification
 
