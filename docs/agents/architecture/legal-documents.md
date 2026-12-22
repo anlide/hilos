@@ -287,14 +287,14 @@ The authenticated revision-history page supplies `legalAgreements` plus
 replies when a person opens a dialog. All three SDK layers use the same core
 schemas and reader; a closed or superseded dialog ignores a late reply.
 
-The profile root (`AbstractHilosProfilePage`) includes the same lightweight
-agreement state for its summary. Each personal surface joins the server-addressed group after its
-subscription answer; the state signal updates the person's open views. On the
-agreements page, a changed held or current revision asks for a fresh answer of
-that same page subscription. The previous state/text pair stays together until
-that complete answer arrives, so a lightweight group frame cannot relabel old
-clauses as the text of a newly accepted revision. The profile summary and the
-history need only lightweight state and update directly from the group.
+The Agreements and Revision history page subscriptions join the
+server-addressed group after their answers; its state signal updates those open
+views. On the agreements page, a changed held or current revision asks for a
+fresh answer of that same page subscription. The previous state/text pair stays
+together until that complete answer arrives, so a lightweight group frame
+cannot relabel old clauses as the text of a newly accepted revision. The
+history page's lightweight `legalAgreements` state updates from the group;
+revision text and comparison remain on-demand replies.
 Records naming undeclared revisions are omitted from the public projection.
 A project with no catalog receives `documents: []`.
 

@@ -127,10 +127,11 @@ table contexts when they can read the project registry.
 - A framework page may name framework browser lists it reads in
   `AbstractPage::REQUIRED_LISTS`; a project registering such a page registers each
   list in `Hilos::BROWSER_LISTS` under its `::LIST` and binds it in
-  `Hilos::PAGE_LISTS` (the list carries its binding as `::BINDING`). The first is
-  `HilosProfileIdentitiesBrowserList` — the person's ways in, read by the profile
-  root and its sign-in section; it anchors on the connections collection under
-  the key `connections`.
+  `Hilos::PAGE_LISTS` (the list carries its binding as `::BINDING`). Every
+  framework profile page inherits `HilosProfileIdentitiesBrowserList` from
+  `AbstractHilosProfileSectionPage::REQUIRED_LISTS`: it selects the subscribing
+  connection by accept key from the `connections` source, then joins that
+  person's identity and passkey credential rows by user id.
 - `Hilos::UPLOAD_TARGETS` names the upload targets of a project that declares
   `HilosFeature::UPLOADS` ([architecture/uploads.md](architecture/uploads.md)).
 - `Hilos::DATABASE_GUARANTEES` states what the project's database promises every
@@ -147,6 +148,39 @@ Each project pins this check with its own unit test,
 `testProjectTopologyPassesStartupValidation` in its `*TopologyRegistryTest`,
 because the framework's `TopologyValidatorTest` only judges invented fixture
 facades.
+
+### Profile Page Registrations
+
+The framework profile has nine page types. Every current page subscription uses
+its demo's shared agent type and has no per-person `SUBSCRIPTION_AGENT_INDEX`.
+Each demo registers its personal `UserAgent` separately; the counts below cover
+only registered profile page subscriptions. The table counts only profile-page
+`SelfConnectionBrowserData` bindings, even where a demo uses that data on other
+pages. These 13 demo registrations total 61 profile page subscriptions.
+
+| Demo | Registered profile pages | Count | `SelfConnectionBrowserData` pages | Planned move to the person's agent |
+|---|---|---:|---|---|
+| chat | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Revision history; Your data | 9 | Overview; Sessions | Overview (not in the code yet — HIL-2701)<br>Ways to sign in (not in the code yet — HIL-2702)<br>Security (not in the code yet — HIL-2703)<br>Sessions (not in the code yet — HIL-2704)<br>Notifications (not in the code yet — HIL-2705)<br>Devices (not in the code yet — HIL-2706)<br>Agreements (not in the code yet — HIL-2707)<br>Revision history (not in the code yet — HIL-2708)<br>Your data (not in the code yet — HIL-2709) |
+| pmd | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Your data | 8 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
+| concert-tickets | Overview; Ways to sign in; Notifications; Sessions; Security; Agreements; Your data | 7 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
+| polls | Overview; Ways to sign in; Sessions; Security; Agreements; Revision history; Your data | 7 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
+| roblox-game-server | Overview; Notifications; Sessions; Your data | 4 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
+| binance-btc-tracker | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| ecommerce-shop | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| file-gallery-manager | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| online-testing | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| preferans | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| hilos-website | Overview; Ways to sign in (no project sign-in providers); Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| solar-system-model | Overview; Ways to sign in; Security; Your data | 4 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| tasks | Overview; Ways to sign in; Security; Your data | 4 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+
+All 61 current profile subscriptions have the required list registered in
+`BROWSER_LISTS` and bound in `PAGE_LISTS`. In chat, pmd and roblox-game-server,
+`SelfConnectionBrowserData` also carries `User::name`; concert-tickets and polls
+bind only its RT connection data. The full move of all 61 profile subscriptions
+lands with HIL-2714 (not in the code yet — HIL-2714). The read, update and
+release rule and the per-page chat actions remain in
+[instance-owner memory](architecture/instance-owners.md#memory).
 
 ## Page Catalog And Head
 

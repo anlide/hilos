@@ -152,7 +152,8 @@ declaration; the two shapes, the reason and the price of each are in
 
 The person's agent declares the index, idle window, row claim and child-set
 claims (HIL-630), and takes the frames of the edits that have moved to it
-(HIL-1404). Pages addressed to it remain later work:
+(HIL-1404). The shop's `CheckoutPage` already addresses the person's agent.
+The [profile](#memory) still goes to the project's shared agent.
 
 - The agent index is the instance id. The first frame addressed to it raises
   it, and `AgentRegistryKey::IDLE_TIMEOUT` lets it stop when idle. Follow
@@ -297,13 +298,136 @@ An edit that moved travels in one shape, and the next ones follow it (HIL-1404):
 
 ## Memory
 
-In phase 2 the person's agent does not keep its set in memory: it reads on
-demand. Its row and set claims are built (HIL-630).
+**A write claim proves neither that the set is loaded nor that it is
+complete.** The agent indexed by person id already owns its row and child
+sets for the [declared operations](truth-source.md#a-claim-over-a-set).
+It reads on demand and keeps no complete profile in memory. A process
+may have seen only some rows of a
+[lazy collection](entity-libraries.md#reading-without-the-owner).
+Keep durable facts in `Hilos::$db` and live connection state in
+[`Hilos::$rt`](../runtime/rt-context.md#rtcontext-vs-dbcontext).
+Serving a profile confers no write rights. Creation, ordinary edits,
+executors' working rows and [merge and erasure](#operations-over-many-instances)
+keep their existing writers.
 
-The target is for the owner to hold the set in memory and serve as the reader's
-source of truth, with the profile served by its owner's agent. That memory and
-profile move belong to a separate leaf
-(not in the code yet — HIL-1281).
+### Reading one person's profile
+
+- Defer loading the profile until the first request for it, even if other
+  work has already started the agent
+  (not in the code yet — HIL-2697).
+- Use `Hilos::$db` to read the person's row and only the personal sets the
+  request needs, each in full on first use
+  (not in the code yet — HIL-2697).
+- Track each set as **unread**, **loaded and empty** or **loaded with rows**
+  (not in the code yet — HIL-2697).
+- Reuse the row and sets while their completeness is known, keeping this
+  [rebuildable state](../framework-first.md) private to one owner instance
+  without a shared static, an RT replica or a whole-table load
+  (not in the code yet — HIL-2697).
+
+`SourceChangeBus` delivers writes and rollback repairs to mirrors immediately.
+Reactions run after commit, or immediately outside a transaction. A rollback
+discards the pending reactions.
+
+- Keep the row and sets in sync with committed inserts, updates and deletes
+  by the owner and other writers, covering both ends of a transfer and
+  publishing no rolled-back changes (not in the code yet — HIL-2698).
+- After a missed change, a new node session, sleep, relocation or restart,
+  confirm completeness again and rebuild lost state through `Hilos::$db`
+  before answering (not in the code yet — HIL-2698).
+- While completeness is uncertain, use the normal refusal and recovery path
+  without serving a partial list, substituting an empty list or reusing stale data
+  (not in the code yet — HIL-2698).
+- Refuse profile reads for the losing account after a merge and for an
+  erased account, even if the agent wakes to finish an operation
+  (not in the code yet — HIL-2698).
+
+### What a subscription reads
+
+Today the project's shared agent serves the registered profile pages.
+[`AbstractHilosProfileSectionPage`](page-head.md#profile-subscription-and-head-api)
+requires `AUTHENTICATED` and adds the project's `profilePhoto` flag and
+`secondFactor` to the section's own data. `AbstractPage` combines these with
+the separately built browser snapshot in
+[one `page_response`](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders).
+The first render needs no second request.
+
+Every section requires `profileIdentities`. The browser list starts at the
+RT connection selected by accept key and joins DB identities and passkey
+credentials by user id. The credential's `identityId` links it to its sign-in
+method. Some projects also join the DB name to `selfConnection` on Overview
+and Sessions. Keep the same fields, joins and connection scope on changes
+and full resends.
+
+`SecondFactorStateProjector` reads the person's DB facts, current policy and
+time. After the answer each section joins the person's `SecondFactorGroup`
+for updates.
+
+- Use the owner's memory for the name where bound and for sign-in methods,
+  passkeys and labels in the separately assembled browser list
+  (not in the code yet — HIL-2699).
+- Supply personal second-factor facts from that memory for every section,
+  recomputing state with current settings and time without caching an access
+  verdict (not in the code yet — HIL-2700).
+
+Changing a read source does not reroute a page. The last column names the
+leaf for moving each chat subscription to the person's agent. See
+[app topology](../app-topology.md) for project bindings. The
+[release rule](#releasing-one-connection) applies to every row.
+
+| Section | Source today | Updates today | Planned move in chat |
+|---|---|---|---|
+| Overview | Name where bound, `accountDeletions`, shared time zone list | `selfConnection` for name changes, `AccountDeletionGroup` for deletion state | Read name and deletion state from memory, keeping tabs distinct (not in the code yet — HIL-2701). |
+| Ways to sign in | Common `profileIdentities` list, project providers | List follows identity and credential changes, including labels | Use the owner's sign-in data (not in the code yet — HIL-2702). |
+| Security | Common `secondFactor` snapshot | `SecondFactorGroup` | Reuse the common state without a second copy or moving commands (not in the code yet — HIL-2703). |
+| Sessions | Name where bound, DB sessions, RT tabs, current session by connection | `selfConnection` and DB/RT changes to `profileSessions` | Take only the person's name from memory here, keeping session and tab sources intact (not in the code yet — HIL-2704). |
+| Notifications | DB preferences and addresses, project channels, settings and optional sign-in link | `address` and `hasAddress` in the section snapshot; `allowed` updates through the per-person preference map and `NotificationGroup` | Read preferences and addresses from memory, checking channel availability and the link against the project. Refresh an open section's displayed address and `hasAddress` after a confirmed address change in another tab (not in the code yet — HIL-2705). |
+| Devices | DB push subscriptions including expired rows, notification channel state | `profileDevices` list changes and `NotificationGroup` preference updates | Read personal subscriptions from memory alongside channel state (not in the code yet — HIL-2706). |
+| Agreements | DB acceptances, catalog and date at reply time | `LegalAgreementsGroup` updates state. A change of held or current revision triggers a full refresh of state and texts together. | Apply the current catalog and date to acceptances in memory (not in the code yet — HIL-2707). |
+| Revision history | Personal DB acceptance marks on shared published revisions | `LegalAgreementsGroup` updates marks. Text and comparison are on demand. | Read marks from memory against the shared history (not in the code yet — HIL-2708). |
+| Your data | Export agent's `dataExports` row for this person or its absence | `DataExportGroup` reports readiness and other changes for that person | Serve the page with the export agent still supplying copy state and updates (not in the code yet — HIL-2709). |
+
+### Releasing one connection
+
+[Per-instance routing](../signals/routing.md#per-instance-page-subscriptions)
+already supports `SESSION_USER` (HIL-627). It uses the confirmed person on
+the connection, independent of route params. The registered unindexed fallback
+handles a guest's ordinary 401. On a change of person the master requests
+release of the old destination, then asks the new one to reassess access and
+answer. For a remote serving node, the master does not wait for the worker's
+cleanup result; if that node has no usable peer session, the send can be refused.
+Completing remote cleanup after loss of the connection is (not in the code yet —
+HIL-2631). The socket checks the current page delivery, its live registration
+and the connection's page-handoff identity before writing an ordinary scoped
+answer. This limits late answers from the previous opening but does not confirm
+cleanup at the remote worker. Checking continued updates in an open profile
+during a move is (not in the code yet — HIL-2716). An indexed page action has
+no destination without a live subscription to that page. Apply this route first
+to chat's Overview
+(not in the code yet — HIL-2701).
+
+When the release reaches the serving worker, release only the old page's
+resources for this connection. Leave other tabs subscribed.
+
+- On replacement, [departure or disconnect](../signals/subscriptions.md#unsubscribe),
+  stop the page's work for this connection in `onUnsubscribe`.
+- A [domain refusal](page-access-control.md#a-refusal-releases-what-the-page-holds)
+  runs the same cleanup but keeps the registration for reassessment.
+  A 401 resumes through the auth gate.
+- A temporary 500 on a resend or reassessment with unchanged params uses
+  `onDeliveryFailure` and keeps the subscription mirror and last resource
+  link for a full retry. An initial failure uses `onUnsubscribe`.
+
+Navigation does not imply leaving all groups. A change of person ends the
+connection's old memberships. Closing one tab does not stop the personal
+agent on the spot. Its [idle rule](agent-lifecycle.md#idle-stop-an-agent-that-lives-as-long-as-it-is-spoken-to)
+still applies.
+
+Preserve [access while frozen](account-standing.md#exits-are-declared-at-their-place)
+to Agreements, Revision history and Your data, and the restrictions on
+impersonation. Keep page actions on their declaring pages, library commands
+and session confirmations with their existing handlers. Address each page
+action's result only to the requesting tab.
 
 ## Operations Over Many Instances
 
@@ -412,13 +536,18 @@ foreign writer under the name of a set operation or sweep.
   rejected on 2026-10-04.
 - **A reader warms a projection from the database before each snapshot instead
   of asking the owner.** Avoid making that the ownership model. This workaround
-  was accepted but discouraged on HIL-410 (2026-08-20); the profile gets the
-  owner-held memory in HIL-1281 (not in the code yet — HIL-1281).
+  was accepted but discouraged on HIL-410 (2026-08-20). Reuse the owner's
+  [complete sets](#memory) for repeat profile reads
+  (not in the code yet — HIL-2697).
 - **One monolithic library holds all entities.** Keep the idea of a library,
   not hleb's monolithic `Library` shape. Follow
   [One Entity, One Library](entity-libraries.md#the-unit-one-entity-one-library).
 
 ## Where The Pieces Land
+
+When implementing a step, [search all of `docs/` by its key](../rule-authoring.md#a-rule-written-ahead-of-its-code).
+In the same commit, correct each affected statement, clear the marker for
+what landed and point any remaining promise at its implementing leaf.
 
 | Leaf | Piece |
 |---|---|
@@ -434,7 +563,18 @@ foreign writer under the name of a set operation or sweep.
 | HIL-1412 | Cluster behavior of the person's agent (built). |
 | HIL-1989 | Owner-guarded atomic creation of enrollments, backup-code sets and reset requests; trust grant-or-renew with no holder fallback (built). |
 | HIL-1403 | A session has no instance owner today: standalone, written by the sessions holder; an agent per session keyed by its stable id is acceptable later (decided 2026-10-11, [Session Ownership](entity-libraries.md#session-ownership)). |
-| HIL-1281 | Profile on the owner's agent and memory as the reader's truth (not in the code yet — HIL-1281). |
+| HIL-2697 | [Owner memory](#memory) on the first profile read (not in the code yet — HIL-2697). |
+| HIL-2698 | Committed changes and recovery of complete sets (not in the code yet — HIL-2698). |
+| HIL-2699 | Name and sign-in list sources (not in the code yet — HIL-2699). |
+| HIL-2700 | Shared second-factor source (not in the code yet — HIL-2700). |
+| HIL-2701 | Move the first [chat subscription](#what-a-subscription-reads), Overview, to the person's agent (not in the code yet — HIL-2701). |
+| HIL-2710 | Route `hilos_link_oauth_start` through the tab's live Ways to sign in subscription in chat to start a provider link (not in the code yet — HIL-2710). |
+| HIL-2711 | Route `hilos_legal_revision_text` through the tab's live Revision history subscription in chat to read the selected text (not in the code yet — HIL-2711). |
+| HIL-2712 | Route `hilos_legal_revision_changes` through the tab's live Revision history subscription in chat to compare with the previous revision (not in the code yet — HIL-2712). |
+| HIL-2713 | Move the registered profile pages in pmd, concert-tickets, polls and roblox-game-server (not in the code yet — HIL-2713). |
+| HIL-2714 | Complete the move in the remaining demos (not in the code yet — HIL-2714). |
+| HIL-2715 | Browser checks for the profile move (not in the code yet — HIL-2715). |
+| HIL-2716 | Check that an open profile keeps receiving updates after moving between nodes (not in the code yet — HIL-2716). |
 
 The verification attempt guard is a separate decision after HIL-1411; no leaf
 removes it yet. See [verification-codes.md](verification-codes.md). There is no
