@@ -587,7 +587,7 @@ brought to the rule.
 | iteration without a declared complete set | `CollectionNotFullyLoadedException`, naming the collection |
 | no holder — quorum lost, or the library is between nodes | the list answers `SignalConstants::SUBSCRIPTION_PAGE_ERROR`; reads by key keep working, because they never needed the holder |
 | the holder's node dies | the existing failover re-places it (HIL-183); the new instance calls `preloadAll()` again |
-| rebalance | a library is not moved: a truth source is not relocatable (HIL-1244) |
+| rebalance | a library is not moved: a truth source is not relocatable (HIL-1244). See [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance) for placement and recovery. |
 
 **An empty list where the holder is missing is forbidden.** `[]` is a statement
 about the data — "there are no rows" — and a caller cannot tell it from "nobody

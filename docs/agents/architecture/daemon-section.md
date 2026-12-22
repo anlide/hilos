@@ -549,6 +549,8 @@ agent, node silent, or start refused by the freeze or leadership gate. A caller'
 wait can end while a slow restart continues; the master's restart record stays
 open until the agent starts or the restart fails.
 
+For draining a whole node, see [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance).
+
 `WorkerServer::stopAgent()` already stops one agent without stopping its worker
 neighbors. Do not offer a worker restart: it takes down every agent on that worker.
 

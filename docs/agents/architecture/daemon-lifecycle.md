@@ -1400,8 +1400,8 @@ Placement is resource accounting, not a pick by labels and head count.
   binance-btc-tracker checks complete replicas before leader death,
   inheritance through re-election and quorum loss, and automatic start
   when slots return. Both restore the original full stand.
-- **Not here.** Moving running agents when a node appears or capacity
-  frees, and draining a node — HIL-1244.
+- **When capacity returns.** See [Live cluster maintenance](#live-cluster-maintenance)
+  for the distinction between retrying waiting work and draining a node.
 
 ## Why placed work does not run (HIL-447)
 
@@ -1488,6 +1488,213 @@ node that does take it and has no slot free, or declares other capacities and no
   ecommerce-shop stand, scenario 18 reads this refusal of the ballast its full slaves cannot
   take, and scenario 37 recreates the slaves with 20 slots and asks a slave for fleet
   members until one is refused for want of a slot on each.
+
+## Live cluster maintenance
+
+### What the cluster can prove today
+
+**Identity and authority.** A node introduced by a neighbour enters the
+registry offline. Its own [handshake](transport.md#the-node-session) puts it
+online and identifies the process by `(nodeId, start)`. Display names may
+repeat. A master must belong to its startup `CLUSTER_MASTER_SET`. For a set
+of size `n` the coordinator needs `floor(n/2) + 1` online masters from that
+set, including itself. Fewer visible members cannot lower the threshold.
+Reloading node configuration neither changes the startup role nor grants
+a vote. Check [browser readiness](#websocket-readiness-gate) separately.
+A master can open its WebSocket in degraded mode and a slave has no browser
+entrance.
+
+**Placement and retry.** A master can carry `POLICY` work. Best fit ranks
+eligible online nodes by load after placement, with head count only a
+tie-breaker. Even a named target must have the required tags, declared
+capacity and enough free resources for the cost including one slot. The
+leader subtracts other `Placing` and `Started` reservations. The receiving
+node checks again against its own hosted and pending starts, counting each
+once and excluding the order's own agent.
+
+- For `Unplaced`, check [why no node took the work](#why-placed-work-does-not-run-hil-447).
+  There may be no online candidate, missing tags, no declared capacity or
+  too little free capacity. A project policy can also decline a node that fits.
+- `Failed` records an error during selection or a failed attempt on a host,
+  including a refusal at the receiving node's capacity check.
+- The leader retries both waiting states periodically at five-second
+  intervals or longer. A join, return or released reservation can advance
+  an `Unplaced` retry. It leaves `Failed` on its timer and `Started` where
+  it runs, even with a 9/1 split.
+- A conflicting RT ownership claim can produce `Refused`, which excludes
+  the agent from automatic retry for that term.
+
+**Evidence for one move.** On a [single-agent restart](daemon-section.md#restarting-one-agent)
+the leader checks best fit for a running `POLICY` agent before stopping it.
+If no node fits, the agent keeps running. The policy can select the current
+host for an in-place restart. For a move, trace the separate
+[Stop and Place requests](transport.md#addressed-placement-and-stop).
+
+1. Match the agent, host and `placementId` (issuing leader, term and sequence).
+   Check current authority separately, since a successor can adopt an older
+   order. A peer reply belongs to the request on its exact node session.
+2. On the old host wait for the stop report on the instance's worker
+   connection or the loss of that connection. Local dispatch settles the RT
+   writes already received before releasing the stop. The Stop reply also
+   waits for live peer sessions to answer through that point. A refusal or
+   session end can settle a wait without the peer accepting a write.
+3. For a remote stop the leader needs the matching `stopped` reply
+   (`stopId` and `placementId`) or evidence from `hosted_agents` that the
+   exact instance is gone. A removal must match the instance last seen
+   on the current session and leave its address absent. On rejoin, a fresh
+   snapshot can prove absence if the new session covers the earlier Place
+   and Stop requests and the host took the snapshot after settling the old
+   stops and writes. An unrelated version increase proves nothing about
+   this instance. The leader can replay an outstanding Stop on the new
+   session with the same two ids in a new request.
+4. Before a replacement order is accepted, the restart can try best fit
+   again. For Place, `not_delivered`, `expired` and pre-admission `not_leader`
+   mean the order was never admitted. The leader restores any prior
+   reservation. A handler failure counts against the target. An `unknown`
+   outcome leaves the pending order `Placing`. Withhold a second launch
+   until fresh hosting evidence resolves that order or session-loss
+   recovery permits replacement.
+5. A target address and even a preliminary `Started` can precede the worker
+   report. Count a start only for the current target and exact order with
+   `Started` **and** `workerStarted` true. A caller's wait can expire while
+   the restart continues. A late reply cannot replace a newer assignment.
+
+**Leadership and isolation.** When leadership changes with a majority
+intact, the former leader stops its `LEADER` agents. The successor can
+adopt surviving `POLICY` instances after reconciling fresh hosting facts
+with the recovered placement view. An inherited reservation alone cannot
+prove a live worker. On quorum loss the minority loses authority and its
+masters immediately call `onClusterWorkStop()` to tell the project to halt
+business work. The hook does not attest that workers have stopped.
+
+The [timers](transport.md#timer-ladder) have different starting points.
+None proves a stop or sets a drain deadline. These are the defaults.
+
+- A cut peer link can be replaced within the same session. Silence across
+  all eligible links of the same start ends the session **5 s** after the
+  last input.
+- A host with placed work arms a **6 s** self-fence on losing its placing
+  leader's session or receiving that leader's release. A master also arms
+  it on quorum loss. Unless authority is re-established in time, expiry
+  initiates stops.
+- The majority's leader waits **8 s** from observing the host's departure,
+  then rechecks the loss and assignment before failover. A return can cancel
+  that wait. Lost work with no suitable survivor becomes `Unplaced`.
+
+Before [graceful shutdown](#graceful-shutdown), check outstanding duties,
+continued browser access and whether the remaining online voters can
+sustain a majority.
+
+### R4 operations
+
+The following tables describe the R4 design. Each marker identifies the
+implementation responsible for that rule.
+
+| Operation | Requester → decision maker and conditions | Completion, refusal and safe retry |
+|---|---|---|
+| **Block new placements** | Operator → current leader with quorum, for a known node (not in the code yet — HIL-2777) | Read back that node's confirmed mode before retrying, expecting a block on success and the prior mode on refusal (not in the code yet — HIL-2777) |
+| **Drain** | Operator → current leader with quorum, even for a first request on a node that still allows new placements (not in the code yet — HIL-2780). The leader allows at most one active drain per node, and an accepted drain establishes or keeps the placement block before any moves (not in the code yet — HIL-2780). Administrator → same operation after confirmation (not in the code yet — HIL-2798) | After a lost reply or a leader change, repeat the same request with the current leader to check the original drain for completion with no moves left, partial progress, refusal to begin or a still unknown outcome (not in the code yet — HIL-2780). The repeat returns the original drain's confirmed outcome once known, even after completion, without starting a second drain (not in the code yet — HIL-2780) |
+| **Lift the block** | Operator → current leader with quorum, without silently cancelling an active drain (not in the code yet — HIL-2789) | Verify the block is lifted on the same node and confirm a previously drained master's return to the shared browser entrance separately (not in the code yet — HIL-2789). On conflict with an active drain, read back both the placement mode and the drain outcome before retrying (not in the code yet — HIL-2789) |
+| **Admit a node** | Operator → current leader with quorum after successful normal startup, topology validation and peer handshake (not in the code yet — HIL-2782) | Check for acceptance of the current start before retrying and correct any failed prerequisite on refusal (not in the code yet — HIL-2782) |
+| **Change one vote** | Operator → current leader with a majority at each step, adding one ready candidate or removing one voter (not in the code yet — HIL-2784) | Reject competing changes (not in the code yet — HIL-2784). Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum (not in the code yet — HIL-2784). A refusal leaves the previously accepted voter set in force (not in the code yet — HIL-2784) |
+
+**Placement block.** Keep the confirmed block through restart and leadership
+change until explicitly lifted (not in the code yet — HIL-2777). The block
+alone leaves running agents, existing browser connections and the node's
+vote intact (not in the code yet — HIL-2777). Exclude blocked nodes both
+when choosing a host and when accepting new work, including named targets,
+queued requests, ordinary retries, failover and orders already in flight
+(not in the code yet — HIL-2778). Refuse new work while the mode is unknown
+(not in the code yet — HIL-2778). Once unblocked, a node that passes the
+placement checks can take new and waiting work without pulling running
+agents back, even at 9/1 (not in the code yet — HIL-2789).
+
+Once the block is lifted on a previously drained master, restore routing of
+new browser connections through the shared entrance to that master when it
+is ready (not in the code yet — HIL-2789). Confirm separately from the
+placement mode that a new browser connection through the shared entrance is
+served by that master (not in the code yet — HIL-2789).
+
+**Draining a master.** Before making any change, verify that another ready
+master will still accept browsers through the shared entrance after all
+concurrent drains, refusing a drain that would take the last one
+(not in the code yet — HIL-2781). Route new connections away from the draining
+master and reconnect open tabs through that entrance under the same account,
+checking [page access](page-access-control.md) afresh on subscription
+(not in the code yet — HIL-2781). Do not infer a continuous visit from a
+reconnection or an unchanged account, or use the gap threshold from
+[Browser Visits](analytics.md#browser-visits) to decide a drain
+(not in the code yet — HIL-2781).
+
+**Draining work.** On an explicit request, establish or keep the block and
+move one agent at a time for that node (not in the code yet — HIL-2780).
+Account separately for `NODE` duties that stay local and `LEADER` duties
+that follow leadership (not in the code yet — HIL-2775). Before each
+`POLICY` move, recheck whether the agent is pinned or busy and whether
+the transfer preserves a single writer, leaving unsafe moves pending
+(not in the code yet — HIL-2775).
+
+Find an eligible destination before stopping the agent on its old host,
+counting its reservation once and leaving it running if no destination fits
+(not in the code yet — HIL-2779). Wait for the old instance and its RT writes
+to settle before starting the replacement, then count the move only on
+exact worker confirmation at the destination (not in the code yet — HIL-2779).
+Even a complete drain leaves the server running with its vote intact and
+cannot by itself authorize shutdown (not in the code yet — HIL-2780).
+
+**Admission and votes.** Admit a prepared node without restarting peers,
+checking its id, name and current start separately from readiness to host
+work or browsers, and grant no vote on admission (not in the code yet — HIL-2782).
+Use the initial voter list for bootstrap and recover the accepted set on
+restart so an old list cannot restore a removed vote (not in the code yet — HIL-2783).
+Confirm a successor with a majority before removing the leader's vote
+(not in the code yet — HIL-2784). Removing a vote neither drains work nor
+removes the node (not in the code yet — HIL-2784).
+HIL-2774 covers the transition protocol, including correlation, the effective
+point and intermediate thresholds.
+
+### R4 examples and safe retries
+
+| Observation | Next step and evidence |
+|---|---|
+| 17 of 20 `POLICY` agents moved | Keep the drain open and report partial progress with each remaining agent and reason, for example `A` pinned to this host, `B` busy and `C` waiting for a slot (not in the code yet — HIL-2780) |
+| A slot opens while the drain and block still hold | Let the same drain resume without a second request and verify that `C` started on its target before counting the eighteenth move (not in the code yet — HIL-2780) |
+| A slot opens with only a block | Verify that no drain is active (not in the code yet — HIL-2780). With the block still in force, let ordinary retries for pending placements use eligible hosts, leaving running agents in place even at 9/1 or when a new or returning node offers room (not in the code yet — HIL-2778) |
+| Source instance stopped, target reports failure | Verify the failure covers the exact order and rules out a live copy before recovering just that agent on the blocked source, leaving it in ordinary retry with a reason if recovery is impossible (not in the code yet — HIL-2779) |
+| Start reply lost | Launch no second copy anywhere, including the source, while awaiting a matching worker confirmation, proof of failure or ordinary recovery after session loss (not in the code yet — HIL-2779) |
+| Leader changes with a majority | Read the same drain's progress from the successor and reconcile confirmed moves and any outstanding order before continuing, ignoring superseded replies (not in the code yet — HIL-2780) |
+| Majority lost between moves | Issue no further move until a leader has a majority again and has reconciled the drain and actual hosts (not in the code yet — HIL-2780) |
+| Admission retried, first answer arrives late | Compare the accepted id and current start, ignoring a stale answer and reusing the entry on retry or return without clearing its block (not in the code yet — HIL-2782) |
+| Vote change retried, first answer arrives late | If the leader reports the prior voter set and threshold while the outcome of this transition is still unknown, keep reconciling and start no further change (not in the code yet — HIL-2784). Apply the retried change at most once and discard a late reply from an earlier transition even if the voter or threshold matches (not in the code yet — HIL-2784) |
+
+### R4 operator and administrator actions
+
+On a test stand, [`test:cluster:inspect`](../../../framework/backend/Core/CLI/Commands/ClusterTestInspectCommand.php)
+reports the queried node's local view of membership, leadership and quorum,
+lifecycle phase and placement. The command refuses on production-like
+environments.
+
+- Inspect the placement mode, drain progress and remaining work with reasons
+  (not in the code yet — HIL-2785).
+- Inspect whether the node is ready to accept new browser connections through
+  the shared entrance (not in the code yet — HIL-2781).
+- Inspect the accepted voter set and its required majority threshold
+  (not in the code yet — HIL-2783).
+
+**Operator commands**
+
+- Block new placements (not in the code yet — HIL-2788).
+- Lift the block (not in the code yet — HIL-2789).
+- Drain a node (not in the code yet — HIL-2790).
+- Admit a prepared node (not in the code yet — HIL-2791).
+- Add one vote (not in the code yet — HIL-2792).
+- Remove one vote (not in the code yet — HIL-2793).
+
+**Administration.** Show status and progress in Vue (not in the code yet — HIL-2797).
+Offer only the same drain operation and require the administrator's
+confirmation before requesting it (not in the code yet — HIL-2798).
+Provide the same behaviour in React (not in the code yet — HIL-2799).
+Provide it in Angular (not in the code yet — HIL-2800).
 
 ## Quorum-loss reaction and graceful-leave (HIL-341)
 
