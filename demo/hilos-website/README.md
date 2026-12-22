@@ -224,6 +224,24 @@ change them — compose reads them from the shell environment or from
 run daemon-start`). A port written into `.env` is silently ignored: that file is
 the container `env_file`.
 
+**Companion Change Log database provisioning.** Fresh `local`, `test`, and
+`prod` MariaDB volumes run `docker/mysql/init-change-log.sh` (which calls
+`/usr/local/bin/provision-change-log.sh`) on first initialization to create
+`<main-db>-change-log` (`utf8mb4` / `utf8mb4_0900_ai_ci`) and grant
+`MYSQL_USER` privileges on it alongside the primary database. Before updating an
+existing local volume where MariaDB initialization scripts do not re-run,
+provision the companion database once (or repeat safely without clearing or
+resetting existing data) from `demo/hilos-website`:
+
+```bash
+docker compose -f docker/docker-compose.local.yml exec hilos-website-mysql-local \
+  /usr/local/bin/provision-change-log.sh
+```
+
+The application continues to open only the primary database connection (index
+`0` in `backend/Database/Database.php`) until Change Log is activated
+(`HIL-2691`).
+
 ## Stack commands
 
 Local development shortcuts from `composer.json` (every script below targets
@@ -287,8 +305,16 @@ What already runs on the single node today:
   Terms/Privacy/License with their revision histories and Dependencies)
   prerendered with `HILOS_SITE_ORIGIN`, read-only `/media/` assets, and live
   `/contacts`.
-- One MariaDB database (`ONE_LOGICAL_DATABASE` in `backend/Hilos.php`), with
-  schema migrations applied automatically on daemon startup.
+- One primary MariaDB database (`ONE_LOGICAL_DATABASE` in `backend/Hilos.php`),
+  with schema migrations applied automatically on daemon startup.
+- **Companion Change Log database provisioning**: fresh `local`, `test`, and
+  `prod` MariaDB volumes run `docker/mysql/init-change-log.sh` (calling
+  `/usr/local/bin/provision-change-log.sh`) to create `<main-db>-change-log`
+  (`utf8mb4` / `utf8mb4_0900_ai_ci`) on the same server and grant `MYSQL_USER`
+  privileges on it, and `/usr/local/bin/provision-change-log.sh` provisions
+  existing data volumes idempotently without clearing data; the application
+  continues to open only the primary database connection (index `0`) until
+  Change Log is activated (`HIL-2691`).
 - Sign-in only at `/hilos` with registration closed, one owner administrator
   account bootstrapped with `admin:create <sessionToken>` and email-confirmed
   password setup on `/profile/sign-in`, and the active admin surfaces: `/hilos`
@@ -314,10 +340,6 @@ Target single-node additions, split by the task that builds each step:
   `/hilos/daemon` and `/hilos/daemon/node/{nodeId}` with worker, agent, cron,
   WebSocket, HTTP, and environment tabs, plus jumps from a running node or
   worker into its log stream in `Logs` (not built yet: HIL-2686).
-- **Companion Change Log database**: prepare the `<main-db>-change-log`
-  MariaDB database on the same server and grant the application user access to
-  both databases for clean installs and existing data volumes alike before
-  Change Log starts (not built yet: HIL-2687).
 - **Service status and publisher (`Status`)**: register and mount
   `/hilos/status` and its child views for one `Website` component observed from
   the public-pages agent, publishing static status and heartbeat files and
@@ -559,18 +581,22 @@ Run all commands from `demo/hilos-website`:
    project migrations are separate steps: `/docker-entrypoint-initdb.d/` runs
    once on an empty `${HILOS_DATA_ROOT}/mysql` volume to create empty database
    catalogs and user grants, and creates no tables.
-   - **Active today**: `docker/mysql/init.sql` creates only the primary
-     database (`hilos-demo-hilos-website`) and grants privileges on it to
-     `'hilos'@'%'`, matching `Database::openConnections()` in
-     `backend/Database/Database.php` (index `0` only). If `MYSQL_DATABASE` or
+   - On an empty `${HILOS_DATA_ROOT}/mysql` volume, `docker/mysql/init.sql` and
+     `docker/mysql/init-change-log.sh` (which calls
+     `/usr/local/bin/provision-change-log.sh`) create the primary database
+     (`hilos-demo-hilos-website` by default) and `<actual-primary-db>-change-log`
+     (`utf8mb4` / `utf8mb4_0900_ai_ci`) on the same MariaDB server and grant
+     `MYSQL_USER` privileges on both databases. If `MYSQL_DATABASE` or
      `MYSQL_USER` in `docker/.env` differs from `docker/mysql/init.sql`, ensure
-     matching database creation and grants exist for the configured names.
-   - **Target companion Change Log database**: first-boot initialization on
-     empty storage also creates `<actual-primary-db>-change-log`
-     (`utf8mb4` / `utf8mb4_0900_ai_ci`) on the same MariaDB server and grants
-     the application user privileges on both databases (with
-     `log_bin_trust_function_creators=1` when binary logging is enabled) before
-     the application opens connection index `1` (not built yet: HIL-2687).
+     matching primary-database creation and grants exist for the configured
+     names; `init-change-log.sh` reads `MYSQL_DATABASE`, `MYSQL_USER`, and
+     `MYSQL_ROOT_PASSWORD` from the container environment.
+   - If binary logging is enabled on the MariaDB server, configure
+     `log_bin_trust_function_creators=1` before Change Log is activated in
+     `HIL-2691` (otherwise MariaDB refuses `CREATE TRIGGER` with error 1419).
+   - The application continues to open only the primary database
+     (`Database::openConnections()` in `backend/Database/Database.php`,
+     connection index `0`) until Change Log is activated (`HIL-2691`).
 5. **Start the application daemon (automatic migrations) and nginx:**
    ```bash
    docker compose -p <environment> -f docker/docker-compose.prod.yml \
@@ -637,21 +663,49 @@ rehearsal passes.
    the first Change Log startup.** Because `${HILOS_DATA_ROOT}/mysql` is
    already populated, MariaDB will **not** re-run `/docker-entrypoint-initdb.d/`
    initialization scripts on restart (`docs/agents/architecture/change-log.md`).
-   - Before starting a release that opens the Change Log connection for the
-     first time, run the repeatable companion-database provisioning step
-     against `hilos-website-mysql-prod` so `<actual-primary-db>-change-log`
-     (`utf8mb4` / `utf8mb4_0900_ai_ci`) exists on the same MariaDB server and
-     the site's application user holds privileges on
-     `<escaped-actual-primary-db>-change-log.*` (escaping `_` and `%` in the
-     `GRANT` database identifier, and ensuring
-     `log_bin_trust_function_creators=1` when binary logging is enabled),
-     without clearing or resetting existing data (not built yet: HIL-2687).
-   - Confirm with the site's application database credentials (`DB_USERNAME` /
-     `DB_PASSWORD`) that the application account can connect to and access
-     **both** the primary database and `<actual-primary-db>-change-log` before
-     starting `hilos-website-prod` with Change Log enabled — without the
-     companion schema or grant, connection index `1` refuses startup naming the
-     missing database (not built yet: HIL-2687).
+   - Run the repeatable companion-database provisioning script on
+     `hilos-website-mysql-prod` from `demo/hilos-website`:
+     ```bash
+     docker compose -p <environment> -f docker/docker-compose.prod.yml \
+       exec hilos-website-mysql-prod /usr/local/bin/provision-change-log.sh
+     ```
+     This script is idempotent and creates `<actual-primary-db>-change-log`
+     (`utf8mb4` / `utf8mb4_0900_ai_ci`) and grants `MYSQL_USER` privileges
+     without clearing or resetting existing data in the primary database.
+     For an external or custom MariaDB server, the operator runs the same two
+     statements with the actual primary database name, application user, and
+     host — escaping `_` and `%` in the `GRANT` database identifier because
+     MariaDB treats them as wildcards there even inside backticks — and ensures
+     `log_bin_trust_function_creators=1` when binary logging is enabled (required
+     before Change Log activation in `HIL-2691`, otherwise `CREATE TRIGGER`
+     fails with error 1419; see `docs/agents/architecture/change-log.md`):
+     ```sql
+     CREATE DATABASE IF NOT EXISTS `<main>-change-log`
+       CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+     GRANT ALL PRIVILEGES ON `<escaped-main>-change-log`.* TO '<app-user>'@'<app-host>';
+     ```
+   - Verify with the application account (`MYSQL_USER` / `MYSQL_PASSWORD` inside
+     the container, passing the password via `MYSQL_PWD` rather than CLI
+     arguments) that it can connect to **both** `$MYSQL_DATABASE` and
+     `${MYSQL_DATABASE}-change-log`, that `INFORMATION_SCHEMA.SCHEMATA` reports
+     `utf8mb4` / `utf8mb4_0900_ai_ci` for both databases, and that repeating
+     provisioning leaves existing control rows intact (without the companion
+     schema or grant, connection index `1` will refuse startup naming the
+     missing database once Change Log is enabled in `HIL-2691`):
+     ```bash
+     docker compose -p <environment> -f docker/docker-compose.prod.yml \
+       exec hilos-website-mysql-prod sh -c '
+         export MYSQL_PWD="$MYSQL_PASSWORD"
+         mariadb -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "SELECT 1;"
+         mariadb -u"$MYSQL_USER" "${MYSQL_DATABASE}-change-log" -e "SELECT 1;"
+         mariadb -u"$MYSQL_USER" -e "
+           SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
+           FROM INFORMATION_SCHEMA.SCHEMATA
+           WHERE SCHEMA_NAME IN ('\''${MYSQL_DATABASE}'\'', '\''${MYSQL_DATABASE}-change-log'\'')
+           ORDER BY SCHEMA_NAME;
+         "
+       '
+     ```
 4. **Restart the application and web server, verify startup and control data,
    and confirm persistence across a second restart:**
    ```bash
@@ -762,10 +816,12 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
   Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections
   now` count, and working jumps from the node, workers, and agents into `Logs`
   (`/hilos/logs/view/...`) (not built yet: HIL-2686).
-- **Companion Change Log database**: the application database account connects
-  to both `<actual-primary-db>` and `<actual-primary-db>-change-log` cleanly on
-  fresh and upgraded volumes alike without altering existing primary rows
-  (not built yet: HIL-2687).
+- **Companion Change Log database**: both `<actual-primary-db>` and
+  `<actual-primary-db>-change-log` exist with `utf8mb4` / `utf8mb4_0900_ai_ci`,
+  and the application database account (`MYSQL_USER`) connects to and accesses
+  both cleanly on fresh and upgraded volumes alike without altering existing
+  primary rows (while the application continues opening only index `0` until
+  Change Log is activated in `HIL-2691`).
 - **`Status` (`/hilos/status`) and status notification mail**: `/hilos/status`
   and its child tabs report one `Website` component observed internally from
   `HilosWebsiteAgent`, `/hilos/status/works` announces a scheduled window
