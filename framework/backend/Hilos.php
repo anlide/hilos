@@ -93,6 +93,8 @@ use Hilos\I18n\AvailableLanguagesAudience;
 use Hilos\I18n\TabLanguageReassessment;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalogStub;
 use Hilos\Mail\HilosMailer;
+use Hilos\Mcp\Exception\McpDeclarationException;
+use Hilos\Mcp\McpOperationCatalog;
 use Hilos\Moderation\ModerationKind;
 use Hilos\Moderation\ModerationKindDirectory;
 use Hilos\Status\Exception\StatusComponentDeclarationException;
@@ -364,6 +366,9 @@ abstract class Hilos implements TruthSourceOwner
 
     /** @var array<string, array{name: string, description: ?string, agentType: string}> Ordered permanent Status components */
     protected const array STATUS_COMPONENTS = [];
+
+    /** @var list<array<string, mixed>> This project's Site MCP operation declarations in order */
+    protected const array MCP_OPERATIONS = [];
 
     /**
      * What this project promises about its database, so that every node may rely on it (HIL-1206).
@@ -853,6 +858,31 @@ abstract class Hilos implements TruthSourceOwner
     public static function statusComponentsOf(string $hilosClass): StatusComponentCatalog
     {
         return StatusComponentCatalog::fromDeclaration($hilosClass::STATUS_COMPONENTS, $hilosClass::AGENTS);
+    }
+
+    /**
+     * @return McpOperationCatalog Active project's validated operation catalog
+     * @throws McpDeclarationException When an operation declaration or executor registration is invalid
+     */
+    public static function mcpOperations(): McpOperationCatalog
+    {
+        return static::mcpOperationsOf(static::appClass());
+    }
+
+    /**
+     * Reads both declaration lists and the executor registry from the named facade.
+     *
+     * @param class-string<Hilos> $hilosClass Facade whose declarations are being read
+     * @return McpOperationCatalog Validated operations in declaration order
+     * @throws McpDeclarationException When an operation declaration or executor registration is invalid
+     */
+    public static function mcpOperationsOf(string $hilosClass): McpOperationCatalog
+    {
+        return McpOperationCatalog::fromDeclarations(
+            $hilosClass::frameworkMcpOperations(),
+            $hilosClass::MCP_OPERATIONS,
+            $hilosClass::AGENTS,
+        );
     }
 
     /**
@@ -2048,6 +2078,16 @@ abstract class Hilos implements TruthSourceOwner
     protected static function createTopologyValidator(): TopologyValidator
     {
         return new TopologyValidator();
+    }
+
+    /**
+     * Supplies permanent framework declarations without reading application state.
+     *
+     * @return list<array<string, mixed>> Framework Site MCP operation declarations in order
+     */
+    protected static function frameworkMcpOperations(): array
+    {
+        return [];
     }
 
     /**

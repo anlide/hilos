@@ -80,6 +80,7 @@ use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Database\Schema\SetTree;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalogValidator;
+use Hilos\Mcp\Exception\McpDeclarationException;
 use Hilos\Notification\Delivery\AbstractDeliveryChannel;
 use Hilos\Notification\Delivery\AbstractDeliveryChannelAgent;
 use Hilos\Notification\Delivery\DeliveryChannelRegistry;
@@ -251,6 +252,11 @@ final class TopologyValidator
             $errors,
         );
         $errors = [...$errors, ...new ServiceKeyCatalogValidator()->errors($hilosClass)];
+        try {
+            Hilos::mcpOperationsOf($hilosClass);
+        } catch (McpDeclarationException $exception) {
+            $errors = [...$errors, ...$exception->errors];
+        }
 
         if ($errors !== []) {
             throw InvalidTopologyException::forErrors($hilosClass, $errors);

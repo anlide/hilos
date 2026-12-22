@@ -228,13 +228,12 @@ remains with HIL-2725. The existing Hilos agent GET proves none of these.
 
 ## From A Tool To An Operation
 
-1. **One catalog.** For each framework or project operation, declare the
-   name, description, source, address, access rule, level (read, change
-   or delete), parameter schema, whether it can be called directly,
-   its executor and optional widget information (not in the code yet — HIL-2723).
-   Verify that both sources load into one catalog and that startup refuses
-   a duplicate, a contradiction or an invalid schema, naming the offending
-   source (not in the code yet — HIL-2723).
+1. **One catalog.** [Operation declarations](#operation-declaration) from Hilos
+   and the project build one catalog with exact name lookup. The catalog assigns
+   each entry its source and rejects malformed declarations and duplicate names.
+   The catalog checks each parsed `agentType` against the selected facade's
+   `AGENTS` registry for a single executor addressable by type. Startup reports
+   catalog failures with the other topology errors before mounting DB and RT.
 2. **Tools.** Check `tools/list` for the frequent operations plus four
    service tools — `find_operation`, `run_read`, `run_change` and `run_delete`
    (not in the code yet — HIL-2731).
@@ -260,6 +259,118 @@ The MCP tools specification distinguishes JSON-RPC protocol errors from
 execution errors in a tool result (`isError`). The cases below give the
 application outcomes without fixing shop operation names, argument layouts
 or additional error codes.
+
+### Operation Declaration
+
+The project facade declares its own entries in `protected const array MCP_OPERATIONS`.
+Hilos supplies framework entries through `protected static function frameworkMcpOperations(): array`,
+which returns permanent declarations from code. Both
+sources default to empty lists. Keep project declarations in `MCP_OPERATIONS` and
+leave framework names to Hilos.
+
+`Hilos::mcpOperations()` reads the active facade selected by `Hilos::appClass()`.
+`Hilos::mcpOperationsOf($hilosClass)` reads both declaration lists and `AGENTS`
+from the named facade, even if a different project is active. Each call builds
+a fresh catalog from those declarations. [Hilos facade](../../../framework/backend/Hilos.php)
+
+`McpOperationCatalog::fromDeclarations($framework, $project, $agents)` takes two
+PHP lists with consecutive keys starting at zero and the project's `AGENTS`
+registry. Either list may be empty.
+The catalog is readonly. Iteration yields definitions in Hilos-then-project
+order and preserves declaration order within each source. `find($name)`
+looks up the exact, case-sensitive name and returns the definition or `null`.
+Numeric strings retain their spelling, so `0` and `00` identify different
+operations. [Catalog](../../../framework/backend/Mcp/McpOperationCatalog.php)
+
+The catalog passes each entry and its typed `McpSource` (`hilos` or `project`)
+to `McpOperationDefinition::fromDeclaration()`. The entry supplies `name`, `title`,
+`description`, `address`, `access`, `level`, `parameters`, `direct` and
+`agentType`. Only `widgets` is optional and defaults to an empty list.
+The parser returns a readonly definition with typed fields and rejects unknown
+keys, including `source`.
+[Definition](../../../framework/backend/Mcp/McpOperationDefinition.php)
+
+`name` preserves case and accepts 1–128 characters from `[A-Za-z0-9_.-]`.
+`title` is the human label and `description` is text for the AI. Both must
+be valid UTF-8 and non-empty after `trim()`, and the definition preserves
+their original text. `direct` is a boolean, `agentType` is a non-empty
+string, and `level` is `read`, `change` or `delete`.
+
+A `site` operation declares `guest` or `user` access. An `admin` operation
+declares `admin` access. The four names `find_operation`, `run_read`,
+`run_change` and `run_delete` are reserved for Hilos declarations with
+`both`, `guest` and `direct: true`, at levels `read`, `read`, `change`
+and `delete` respectively. All other names use `site` or `admin`.
+
+`parameters` is an ordered list of entries with exactly `name`, `type`
+and boolean `required`. A name must be non-empty UTF-8 with no surrounding
+whitespace or exact duplicate in the list. The types are `string`, `integer`,
+`number`, `boolean` and `object`. An empty list declares zero arguments.
+`widgets` is an ordered list of distinct values from `confirm`, `status`,
+`cards` and `table`. A `read` operation cannot declare `confirm`.
+
+Both sources use the same supplied registry. The entry for `agentType`
+must name both a worker class and a daemon class and describe a non-indexed
+cluster agent with `LEADER` or `POLICY` placement. An indexed agent requires an
+instance index and a node replica requires a node. The
+[registry reader](../../../framework/backend/Core/Agent/AgentRegistry.php)
+provides the cluster and leader defaults. The
+[topology validator](../../../framework/backend/Core/Topology/TopologyValidator.php)
+checks the registered classes and raw registry configuration.
+
+For a project with an existing non-indexed cluster agent registered as
+`inventory`, declare the operation on the project facade.
+
+```php
+protected const array MCP_OPERATIONS = [[
+    'name' => 'inventory.find',
+    'title' => 'Find inventory',
+    'description' => 'Find an inventory item by its code.',
+    'address' => 'site',
+    'access' => 'user',
+    'level' => 'read',
+    'parameters' => [
+        ['name' => 'code', 'type' => 'string', 'required' => true],
+    ],
+    'direct' => false,
+    'agentType' => 'inventory',
+    'widgets' => ['cards'],
+]];
+```
+
+Read the operation through the active facade.
+
+```php
+use Hilos\Hilos;
+
+$definition = Hilos::mcpOperations()->find('inventory.find');
+```
+
+The entry parser supplies the first structural diagnostic. The catalog
+checks both sources and raises one `McpDeclarationException` containing the
+collected errors. A malformed list names its source. An entry error gives its
+source, zero-based position, name when readable as a string, and the field
+and reason, such as
+`project[0] ("inventory.find"): agentType "inventory" is not registered in AGENTS.`
+The catalog tracks names with valid syntax even when an entry fails another
+field check. A duplicate diagnostic gives the name and the positions of the
+first and repeated declarations, including their sources, alongside the
+field or executor errors. The factory returns a catalog only when the checks pass.
+
+During `Hilos::validateTopology()`, the topology validator calls the same
+catalog reader for the selected facade. It combines the reasons from
+`McpDeclarationException` with independent topology errors in one
+`InvalidTopologyException` before the facade mounts its database and runtime contexts.
+
+The unit tests cover order and exact lookup, malformed lists, duplicates
+within and across sources even when either entry has a field error, executor
+registration for both sources, and declaration rules for fields, placement,
+parameters and widgets.
+[McpOperationCatalogTest](../../../framework/tests/Unit/Mcp/McpOperationCatalogTest.php)
+
+The facade tests cover an empty catalog, selection of active and named
+facades, and startup diagnostics for invalid executors and declarations.
+[McpOperationTopologyTest](../../../framework/tests/Unit/Mcp/McpOperationTopologyTest.php)
 
 ## The Change Receipt
 
@@ -444,7 +555,7 @@ claims need separate evidence.
 
 Personal keys (HIL-2682), visits, subscriptions and `wait_for_change`
 (HIL-2683), product search (HIL-246) and general roles (HIL-306) are outside
-this phase. So are administration, browser sign-in, widgets, the cart,
+this phase. So are administration, browser sign-in, widget presentation, the cart,
 Tasks, CLI, sampling and product Skills.
 
 Before changing routes, signals, DTOs or persisted or runtime data shapes,
