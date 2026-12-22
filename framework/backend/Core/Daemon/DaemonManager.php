@@ -175,6 +175,7 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\Interest\SourceReaderMap;
+use Hilos\Core\Topology\AgentHttpRouteRegistry;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
@@ -1540,6 +1541,7 @@ abstract class DaemonManager extends BaseManager implements
      * @throws BackupScheduleException When the project backup schedule is malformed
      * @throws ClusterConfigurationException When a cluster policy is registered after the transport took it
      * @throws EnvException When a backup env value or the daemon log path cannot be read
+     * @throws InvalidArgumentException When an agent route's header list is invalid
      * @throws HilosException When a daemon module fails its activation check or its registration
      * @throws ProtectedModeFreezeUnreadableException When a freeze was left on disk and cannot be read
      * @throws RtActionsCollectionNameNullException When the freeze row has no collection name to sync under
@@ -1572,9 +1574,13 @@ abstract class DaemonManager extends BaseManager implements
         // The addresses agents answer, from what the registered agents declare: after /status and
         // ahead of the project's own routes, so a project route on the same address replaces the
         // agent's the way it replaces /status (docs/agents/architecture/agent-http-routes.md).
-        foreach (Hilos::appClass()::getHttpAgentRoutes() as $method => $paths) {
+        $appClass = Hilos::appClass();
+        foreach ($appClass::getHttpAgentRoutes() as $method => $paths) {
             foreach ($paths as $path => $agentType) {
-                $router->addAgentRoute($method, $path, $agentType);
+                $headers = $method === HttpConstants::METHOD_POST
+                    ? AgentHttpRouteRegistry::postHeaders($appClass::AGENTS, $agentType, $path)
+                    : [];
+                $router->addAgentRoute($method, $path, $agentType, $headers);
             }
         }
         foreach ($this->httpRoutes($context) as [$method, $path, $handler]) {
@@ -13592,8 +13598,9 @@ abstract class DaemonManager extends BaseManager implements
         }
         if ($data instanceof HttpRequestDTO && $data->correlationId !== '') {
             $reply = HttpReplyDTO::refusal($data, HttpConstants::HTTP_SERVICE_UNAVAILABLE);
-            $address = "{$data->method} {$data->path}";
-            return fn () => $this->queueHttpRefusal($reply, $address, self::AGENT_UNREACHABLE_REASON, $local);
+            $method = $data->method;
+            $path = $data->path;
+            return fn () => $this->queueHttpRefusal($reply, $method, $path, self::AGENT_UNREACHABLE_REASON, $local);
         }
         return $this->preparePeerPageRefusal($signal, $frame->placementRecoveryRelay);
     }
@@ -14297,7 +14304,8 @@ abstract class DaemonManager extends BaseManager implements
 
         $this->queueHttpRefusal(
             HttpReplyDTO::refusal($request, HttpConstants::HTTP_SERVICE_UNAVAILABLE),
-            "{$request->method} {$request->path}",
+            $request->method,
+            $request->path,
             $reason,
             $local,
         );
@@ -14305,13 +14313,18 @@ abstract class DaemonManager extends BaseManager implements
 
     /**
      * @param HttpReplyDTO $reply Ordinary 503 addressed to the parked connection
-     * @param string $address Request method and path for the journal
+     * @param string $method Request method for the journal
+     * @param string $path Registered request path for the journal
      * @param string $reason Why the request was refused
      * @param ?LocalRequestSource $local Return address captured when the connection parked
      * @throws InvalidArgumentException When the reply signal cannot be named
      */
-    private function queueHttpRefusal(HttpReplyDTO $reply, string $address, string $reason, ?LocalRequestSource $local): void
+    private function queueHttpRefusal(HttpReplyDTO $reply, string $method, string $path, string $reason, ?LocalRequestSource $local): void
     {
+        $address = "{$method} {$path}";
+        if ($method === HttpConstants::METHOD_POST) {
+            $address .= " #{$reply->correlationId}";
+        }
         Logger::warning("HTTP {$address} refused: {$reason}");
         Hilos::$sr->queueSignal(
             signalSource: $local ?? new SignalSource(SignalSource::DAEMON),

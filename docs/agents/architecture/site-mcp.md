@@ -14,7 +14,7 @@ host](../../../framework/backend/Constants/EnvConstants.php#L357) and
 Neither supplies a general list of origins. The [MCP entries in the page
 catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
-agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1575).
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1578).
 The shop has no Site MCP endpoint in its current entry configuration.
 See the [local proxy map](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70)
 and the [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34)
@@ -70,24 +70,21 @@ reaches the agent that owns the address. Keep all product reads and writes
 [out of the master](../antipatterns/heavy-work-in-master.md).
 
 1. **Receive the bytes.** [`HttpClient::processReadBuffer()`](../../../framework/backend/Socket/Client/HttpClient.php#L234)
-   waits for the declared body before routing. The [split body test](../../../framework/tests/Unit/Socket/HttpClientRequestBodyTest.php#L98)
-   proves this for an ordinary handler. [Agent routes](agent-http-routes.md#declaring-an-address)
-   still [accept only GET](../../../framework/backend/Core/Topology/TopologyValidator.php#L3587).
-   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L177)
-   parks an agent request with just the [six request fields](../../../framework/backend/Socket/Http/DTO/HttpRequestDTO.php#L58)
-   `correlationId`, `method`, `path`, `query`, `sessionToken` and `originNodeId`
-   (null outside a cluster). The body and header map stop here.
-2. **Shared POST delivery.** Check that the agent answering HTTP receives
-   the original POST body byte for byte and only the selected headers
-   (not in the code yet — HIL-2722).
-   Test the size limits, check that logs omit the contents and repeat an existing
-   [GET download](../../../framework/backend/Files/Library/AbstractFilesLibraryAgent.php#L127)
-   unchanged (not in the code yet — HIL-2722).
+   waits for the declared body before routing. The [request bounds](agent-http-routes.md#what-the-request-carries)
+   apply before the router selects a handler.
+2. **Shared POST delivery.** The agent declares a POST path with its own
+   [list of header names](agent-http-routes.md#declaring-an-address).
+   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L157)
+   parks the original body bytes and the selected headers with a null session token.
+   The [DTO roundtrip](../../../framework/tests/Unit/Socket/HttpAgentRouteDtoTest.php#L209)
+   checks the bytes and header map across worker messages and the peer DTO.
+   The [GET download](../../../framework/backend/Files/Library/AbstractFilesLibraryAgent.php#L127)
+   uses the GET request fields and the same return path.
 3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L407)
    registers the hold by correlation ID before queuing `http_request`.
    [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L3852)
-   selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4082)
-   calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L103)
+   selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4084)
+   calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L106)
    and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
 4. **At the Site server agent.** Verify that an admitted `POST /mcp`
    reaches the server agent for the [modern exchange](#2026-07-28)
@@ -111,23 +108,23 @@ queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
 sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L8968)
-back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13258).
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13264).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
 releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L434).
 The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L938)
-and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L129).
+and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L132).
 
-- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14292)
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14298)
   with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L363).
   When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
-  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13593)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13602)
   if no link writer ever took the request.
 - **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
   can wait across a cut within the same session. If the session ends after
   handoff, the outcome can be `unknown` and the caller can time out even
   though the work ran.
 - **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L645)
-  abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L338)
+  abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L341)
   finds nobody to answer.
 
 For the separate call from Site to the operation owner, verify that the

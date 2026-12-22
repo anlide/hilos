@@ -5,13 +5,16 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket;
 
 use Hilos\API\Router\HttpRouter;
+use Hilos\API\Router\ParkedHttpRequest;
 use Hilos\Constants\HttpConstants;
+use Hilos\Constants\HilosHttpHeaders;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Daemon\AbandonedCommandSink;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
@@ -26,6 +29,7 @@ use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Transport\SocketTransportInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use LogicException;
 use Socket;
@@ -50,6 +54,8 @@ final class HttpClientParkTest extends TestCase
 
     /** Agent type the fixture address is declared by */
     private const string AGENT_TYPE = 'test_files_agent';
+
+    private const int POST_BODY_LIMIT = 1_048_576;
 
     /** Most bytes read off the peer's end in one call */
     private const int PEER_READ_BYTES = 65536;
@@ -179,17 +185,26 @@ final class HttpClientParkTest extends TestCase
         $this->assertSame(1, $tally->serverErrors);
     }
 
+    /** @return iterable<string, array{string}> Methods answering at the shared path */
+    public static function agentMethods(): iterable
+    {
+        yield 'GET' => [HttpConstants::METHOD_GET];
+        yield 'POST' => [HttpConstants::METHOD_POST];
+    }
+
     /**
      * @throws EnvException When the client or the router cannot read their env values
      * @throws SocketException When a socket of the pair refuses a read or a write
      * @throws HilosException When the client refuses to turn the request into a response
      */
-    public function testARequestBehindAParkedOneWaitsForTheReplyAndIsAnsweredAfterIt(): void
+    #[DataProvider('agentMethods')]
+    public function testARequestBehindAParkedOneWaitsForTheReplyAndIsAnsweredAfterIt(string $method): void
     {
         $server = new HttpServer('127.0.0.1', 0);
         [$client, $peer] = $this->connect($server);
 
-        $this->send($peer, $this->get(self::AGENT_PATH . '?id=1') . $this->get(self::HANDLER_PATH));
+        $first = $method === HttpConstants::METHOD_POST ? $this->postHead(3) . 'one' : $this->get(self::AGENT_PATH . '?id=1');
+        $this->send($peer, $first . $this->get(self::HANDLER_PATH));
         $client->read();
         $client->write();
 
@@ -202,6 +217,48 @@ final class HttpClientParkTest extends TestCase
         $client->read();
 
         $this->assertSame([HttpConstants::HTTP_NOT_FOUND, HttpConstants::HTTP_OK], $this->statuses($this->receive($peer)));
+    }
+
+    public function testAPostAtTheBodyLimitParksOnlyAfterTheLastByteArrives(): void
+    {
+        $server = new HttpServer('127.0.0.1', 0);
+        $body = str_repeat("\x00\xff", intdiv(self::POST_BODY_LIMIT, 2));
+        $incoming = $this->postHead(strlen($body)) . substr($body, 0, -1);
+        $written = '';
+        $client = $this->connectBuffered($server, $incoming, $written);
+        $client->read();
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame('', $written);
+
+        $incoming = substr($body, -1);
+        $client->read();
+        $request = $this->takeRequest();
+        self::assertSame($body, $request->body);
+        self::assertMatchesRegularExpression('/^[a-f0-9]{32}$/', $request->correlationId);
+        self::assertNotNull($server->heldRequestSource($request->correlationId));
+        $client->read();
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame('', $written);
+
+        $server->deliver($request->correlationId, HttpReplyDTO::response($request, HttpConstants::HTTP_OK, [], 'report accepted'));
+        $client->write();
+        self::assertSame([HttpConstants::HTTP_OK], $this->statuses($written));
+        self::assertNull($server->heldRequestSource($request->correlationId));
+    }
+
+    public function testAPostOneByteAboveTheBodyLimitGets413BeforeParking(): void
+    {
+        $server = new HttpServer('127.0.0.1', 0);
+        [$client, $peer] = $this->connect($server);
+
+        $this->send($peer, $this->postHead(self::POST_BODY_LIMIT + 1));
+        $client->read();
+        $client->write();
+
+        self::assertSame($this->retainedInputRefusal(), $this->receive($peer));
+        self::assertTrue($client->shouldClose());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame([], $this->analyticsRecords());
     }
 
     public function testParkedRequestKeepsInputAtTheLimitAndRefusesOneExtraByteAfterItsAnswer(): void
@@ -361,6 +418,91 @@ final class HttpClientParkTest extends TestCase
         $this->assertSame(0, $tally->serverErrors);
     }
 
+    #[TestWith([false], 'reversed replies')]
+    #[TestWith([true], 'first client leaves')]
+    public function testTwoParkedPostsCompleteOnlyOnTheirOwnConnection(bool $firstLeaves): void
+    {
+        $server = new HttpServer('127.0.0.1', 0);
+        $sink = new HttpClientParkTestAbandonedSink();
+        $server->setAbandonedCommandSink($sink);
+        $router = $this->router();
+        [$first, $firstPeer] = $this->connect($server, $router);
+        [$second, $secondPeer] = $this->connect($server, $router);
+        $firstBody = 'first report contents';
+        $secondBody = 'second report contents';
+        $firstLabel = 'first report label';
+        $secondLabel = 'second report label';
+        $token = str_repeat('a', 32);
+        $firstHeaders = "x-label: Earlier\r\nX-Label: {$firstLabel}\r\nX-Empty:\r\nHilos-Session-Token: {$token}\r\n";
+
+        $this->send($firstPeer, $this->postHead(strlen($firstBody), $firstHeaders) . $firstBody);
+        $first->read();
+        $firstRequest = $this->takeRequest();
+        $this->send($secondPeer, $this->postHead(strlen($secondBody), "X-Label: {$secondLabel}\r\n0: Numbered\r\n") . $secondBody);
+        $second->read();
+        $secondRequest = $this->takeRequest();
+
+        self::assertSame($firstBody, $firstRequest->body);
+        self::assertSame($secondBody, $secondRequest->body);
+        self::assertNull($firstRequest->sessionToken);
+        self::assertSame(['x-label' => $firstLabel, 'x-empty' => ''], $firstRequest->headers);
+        self::assertSame(['x-label' => $secondLabel, 0 => 'Numbered'], $secondRequest->headers);
+        self::assertNotSame($firstRequest->correlationId, $secondRequest->correlationId);
+        $firstHold = $server->heldRequestSource($firstRequest->correlationId);
+        self::assertNotNull($firstHold);
+        $secondHold = $server->heldRequestSource($secondRequest->correlationId);
+        self::assertNotNull($secondHold);
+        self::assertSame([], $this->analyticsRecords());
+
+        $headers = [HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_TEXT];
+        $firstReply = HttpReplyDTO::response($firstRequest, HttpConstants::HTTP_NOT_FOUND, $headers, 'first report missing');
+        if ($firstLeaves) {
+            $first->close();
+            unset($this->sockets[0]);
+            self::assertSame([$firstRequest->correlationId], $sink->abandoned);
+            self::assertNull($server->heldRequestSource($firstRequest->correlationId));
+            $server->deliver($firstRequest->correlationId, $firstReply);
+            $second->write();
+            self::assertSame('', $this->receive($secondPeer));
+            self::assertSame($secondHold, $server->heldRequestSource($secondRequest->correlationId));
+        }
+
+        $server->deliver(
+            $secondRequest->correlationId,
+            HttpReplyDTO::response($secondRequest, HttpConstants::HTTP_OK, $headers, 'second receipt'),
+        );
+        $second->write();
+        self::assertSame(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 14\r\n\r\nsecond receipt",
+            $this->receive($secondPeer),
+        );
+        self::assertSame('', $this->receive($firstPeer));
+        self::assertNull($server->heldRequestSource($secondRequest->correlationId));
+        if (!$firstLeaves) {
+            self::assertSame($firstHold, $server->heldRequestSource($firstRequest->correlationId));
+            $server->deliver($firstRequest->correlationId, $firstReply);
+            $first->write();
+            self::assertSame(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 20\r\n\r\nfirst report missing",
+                $this->receive($firstPeer),
+            );
+            self::assertSame([], $sink->abandoned);
+        }
+        self::assertSame('', $this->receive($secondPeer));
+        self::assertNull($server->heldRequestSource($firstRequest->correlationId));
+        $records = $this->analyticsRecords([$firstBody, $secondBody, $firstLabel, $secondLabel, 'Numbered']);
+        self::assertSame(
+            $firstLeaves ? [null, HttpConstants::HTTP_OK] : [HttpConstants::HTTP_OK, HttpConstants::HTTP_NOT_FOUND],
+            array_column($records, 'status'),
+        );
+        self::assertSame(
+            $firstLeaves ? [$token, null] : [null, $token],
+            array_column($records, AnalyticsJournalRecord::KEY_SESSION_TOKEN),
+        );
+        self::assertSame([HttpConstants::METHOD_POST, HttpConstants::METHOD_POST], array_column($records, AnalyticsJournalRecord::KEY_METHOD));
+        self::assertSame(2, $router->traffic()->tally(HttpConstants::METHOD_POST, self::AGENT_PATH, time())->requests);
+    }
+
     /**
      * @throws EnvException When the client or the router cannot read their env values
      * @throws SocketException When a socket of the pair refuses a read or a write
@@ -445,10 +587,116 @@ final class HttpClientParkTest extends TestCase
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
+    public function testTheRouterSelectsPostHeadersPerAddressAndKeepsTheGetToken(): void
+    {
+        $router = $this->router();
+        $router->addAgentRoute(HttpConstants::METHOD_POST, self::AGENT_PATH, self::AGENT_TYPE, ['X-Label', 'X-Empty', 'X-Optional']);
+        $router->addAgentRoute(HttpConstants::METHOD_POST, self::HANDLER_PATH, self::AGENT_TYPE, ['X-Other']);
+        $token = str_repeat('a', 32);
+        $body = "Import\x00\xff";
+        $request = [
+            HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_POST,
+            HttpConstants::REQUEST_KEY_PATH => self::AGENT_PATH,
+            HttpConstants::REQUEST_KEY_HEADERS => [
+                'x-label' => 'First',
+                'X-Label' => 'Last Value',
+                'X-Empty' => '',
+                'X-Other' => 'Second address',
+                HilosHttpHeaders::HILOS_SESSION_TOKEN => $token,
+            ],
+            HttpConstants::REQUEST_KEY_BODY => $body,
+        ];
+
+        $post = $router->route($request);
+        self::assertInstanceOf(ParkedHttpRequest::class, $post);
+        self::assertSame($body, $post->request->body);
+        self::assertSame(['x-label' => 'Last Value', 'x-empty' => ''], $post->request->headers);
+        self::assertNull($post->request->sessionToken);
+
+        $other = $router->route(array_replace($request, [HttpConstants::REQUEST_KEY_PATH => self::HANDLER_PATH]));
+        self::assertInstanceOf(ParkedHttpRequest::class, $other);
+        self::assertSame(['x-other' => 'Second address'], $other->request->headers);
+
+        $get = $router->route(array_replace($request, [HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_GET]));
+        self::assertInstanceOf(ParkedHttpRequest::class, $get);
+        self::assertSame($token, $get->request->sessionToken);
+        self::assertSame('', $get->request->body);
+        self::assertSame([], $get->request->headers);
+    }
+
+    public function testTheRouterRefusesAProjectPathTemplateAsAnAgentPostAddress(): void
+    {
+        $router = new HttpRouter();
+        $path = '/_test/items/{item}';
+        try {
+            $router->addAgentRoute(HttpConstants::METHOD_POST, $path, self::AGENT_TYPE);
+            self::fail('Expected the agent route to reject a project path template');
+        } catch (InvalidArgumentException $exception) {
+            self::assertStringContainsString(
+                "HTTP route POST {$path} (" . self::AGENT_TYPE . ') must be an exact absolute path',
+                $exception->getMessage(),
+            );
+        }
+
+        self::assertNull($router->agentTypeAt(HttpConstants::METHOD_POST, $path));
+        $response = $router->route([HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_POST, HttpConstants::REQUEST_KEY_PATH => $path]);
+        self::assertIsArray($response);
+        self::assertSame(HttpConstants::HTTP_NOT_FOUND, $response[HttpConstants::RESPONSE_KEY_STATUS]);
+    }
+
+    public function testTheRouterMatchesAPostAgentPathLiterallyAndKeepsProjectRoutes(): void
+    {
+        $router = new HttpRouter();
+        $path = '/_test/import.json';
+        $router->addAgentRoute(HttpConstants::METHOD_POST, $path, self::AGENT_TYPE);
+        $router->addRoute(HttpConstants::METHOD_POST, '/_test/items/{item}', static fn (array $args): string => $args['params'][1]);
+        $request = [HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_POST, HttpConstants::REQUEST_KEY_PATH => $path];
+
+        $parked = $router->route($request);
+        self::assertInstanceOf(ParkedHttpRequest::class, $parked);
+        self::assertSame('', $parked->request->body);
+        self::assertSame(self::AGENT_TYPE, $router->agentTypeAt(HttpConstants::METHOD_POST, $path));
+        $similar = $router->route(array_replace($request, [HttpConstants::REQUEST_KEY_PATH => '/_test/import-json']));
+        self::assertIsArray($similar);
+        self::assertSame(HttpConstants::HTTP_NOT_FOUND, $similar[HttpConstants::RESPONSE_KEY_STATUS]);
+        $templated = $router->route(array_replace($request, [HttpConstants::REQUEST_KEY_PATH => '/_test/items/42']));
+        self::assertIsArray($templated);
+        self::assertSame('42', $templated[HttpConstants::RESPONSE_KEY_BODY]);
+
+        $router->addRoute(HttpConstants::METHOD_POST, $path, static fn (): string => 'Project handler');
+        $replaced = $router->route($request);
+        self::assertIsArray($replaced);
+        self::assertSame('Project handler', $replaced[HttpConstants::RESPONSE_KEY_BODY]);
+        self::assertNull($router->agentTypeAt(HttpConstants::METHOD_POST, $path));
+    }
+
+    #[DataProvider('invalidAgentHeaderLists')]
+    public function testTheRouterRefusesAnInvalidAgentHeaderList(string $method, array $headers): void
+    {
+        $router = new HttpRouter();
+        $this->expectException(InvalidArgumentException::class);
+        $router->addAgentRoute($method, self::AGENT_PATH, self::AGENT_TYPE, $headers);
+    }
+
+    public static function invalidAgentHeaderLists(): array
+    {
+        return [
+            'map instead of list' => [HttpConstants::METHOD_POST, ['label' => 'X-Label']],
+            'integer instead of name' => [HttpConstants::METHOD_POST, [42]],
+            'name with a space' => [HttpConstants::METHOD_POST, ['X Label']],
+            'wildcard' => [HttpConstants::METHOD_POST, ['X-*']],
+            'duplicate under case folding' => [HttpConstants::METHOD_POST, ['X-Label', 'x-label']],
+            'cookie' => [HttpConstants::METHOD_POST, [HttpConstants::HEADER_COOKIE]],
+            'session token' => [HttpConstants::METHOD_POST, [HilosHttpHeaders::HILOS_SESSION_TOKEN]],
+            'GET with a header list' => [HttpConstants::METHOD_GET, ['X-Label']],
+        ];
+    }
+
     /**
-     * @return list<array<string, mixed>> Journal records emitted for the completed request
+     * @param list<string> $privateValues Request values that must stay out of the journal
+     * @return list<array<string, mixed>> Journal records emitted for completed requests
      */
-    private function analyticsRecords(): array
+    private function analyticsRecords(array $privateValues = []): array
     {
         Hilos::$ac?->flush();
         $records = [];
@@ -458,6 +706,10 @@ final class HttpClientParkTest extends TestCase
             $batch = $signal->data->data;
             $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $batch);
             foreach ($batch->lines as $line) {
+                foreach ($privateValues as $value) {
+                    self::assertStringNotContainsString($value, $line);
+                    self::assertStringNotContainsString(base64_encode($value), $line);
+                }
                 $records[] = (array)json_decode($line, true);
             }
         }
@@ -566,6 +818,7 @@ final class HttpClientParkTest extends TestCase
     {
         $router = new HttpRouter();
         $router->addAgentRoute(HttpConstants::METHOD_GET, self::AGENT_PATH, self::AGENT_TYPE);
+        $router->addAgentRoute(HttpConstants::METHOD_POST, self::AGENT_PATH, self::AGENT_TYPE, ['X-Label', 'X-Empty', '0']);
         $router->addRoute(HttpConstants::METHOD_GET, self::HANDLER_PATH, static fn (): array => ['echo' => 'ok']);
 
         return $router;
@@ -598,6 +851,16 @@ final class HttpClientParkTest extends TestCase
     private function get(string $target, string $extraHeaders = ''): string
     {
         return "GET {$target} HTTP/1.1\r\nHost: daemon\r\n{$extraHeaders}\r\n";
+    }
+
+    /**
+     * @param int $bodyBytes Declared size of the POST body
+     * @param string $extraHeaders Header lines to add, each ending in CRLF
+     * @return string Raw head of a POST to the fixture agent
+     */
+    private function postHead(int $bodyBytes, string $extraHeaders = ''): string
+    {
+        return 'POST ' . self::AGENT_PATH . " HTTP/1.1\r\nHost: daemon\r\nContent-Length: {$bodyBytes}\r\n{$extraHeaders}\r\n";
     }
 
     /**

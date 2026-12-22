@@ -495,27 +495,20 @@ final class TopologyValidatorTest extends TestCase
         }
     }
 
-    /**
-     * Each of the four keys is refused on its own - the three methods with a body the HTTP server
-
-     * routes and one it does not know - because a request an agent answers carries neither.
-     */
-    public function testAgentHttpRoutesMustBeKeyedByGet(): void
+    public function testAgentHttpRoutesRefuseUnsupportedMethodsAndAPostPathList(): void
     {
         try {
             TopologyInvalidAgentHttpRouteHilos::validateTopology();
-            $this->fail('An agent HTTP address not keyed by GET must refuse the topology');
+            $this->fail('Expected topology validation to reject the HTTP declarations');
         } catch (InvalidTopologyException $e) {
             $message = $e->getMessage();
-            $this->assertSame(4, substr_count(
-                $message,
-                'must be keyed by GET: a request an agent answers carries neither a body nor headers',
-            ));
             $this->assertStringContainsString('AGENTS[invalid_agent_http_route_agent] class', $message);
-            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST]', $message);
-            $this->assertStringContainsString('AGENT_HTTP_ROUTES[PUT]', $message);
-            $this->assertStringContainsString('AGENT_HTTP_ROUTES[DELETE]', $message);
-            $this->assertStringContainsString('AGENT_HTTP_ROUTES[FETCH]', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[GET] path /_test/list must be a list of paths', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST] path /_test/file must be a map of exact paths to header lists', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[PUT] path /_test/replacement declares an unsupported HTTP method', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[DELETE] path /_test/removal declares an unsupported HTTP method', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[FETCH] path /_test/read declares an unsupported HTTP method', $message);
+            $this->assertSame(3, substr_count($message, 'declares an unsupported HTTP method'));
         }
     }
 
@@ -539,11 +532,43 @@ final class TopologyValidatorTest extends TestCase
 
     public function testAgentHttpRouteMustHaveSingleOwner(): void
     {
-        $this->expectException(InvalidTopologyException::class);
-        $this->expectExceptionMessage('AGENTS[second_agent_http_route_agent] class');
-        $this->expectExceptionMessage('AGENT_HTTP_ROUTES[GET] path /_test/file is already declared by first_agent_http_route_agent');
+        try {
+            TopologyDuplicateAgentHttpRouteHilos::validateTopology();
+            $this->fail('Expected topology validation to reject both conflicting addresses');
+        } catch (InvalidTopologyException $e) {
+            $message = $e->getMessage();
+            $this->assertStringContainsString('AGENTS[second_agent_http_route_agent] class', $message);
+            $this->assertStringContainsString(
+                'AGENT_HTTP_ROUTES[GET] path /_test/file is already declared by first_agent_http_route_agent',
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENT_HTTP_ROUTES[POST] path /_test/file is already declared by first_agent_http_route_agent',
+                $message,
+            );
+        }
+    }
 
-        TopologyDuplicateAgentHttpRouteHilos::validateTopology();
+    public function testAgentPostRoutesRefuseInexactPathsAndInvalidHeaderLists(): void
+    {
+        try {
+            TopologyInvalidAgentHttpPathHilos::validateTopology();
+            $this->fail('Expected topology validation to reject the POST declarations');
+        } catch (InvalidTopologyException $e) {
+            $message = $e->getMessage();
+            $this->assertStringContainsString('AGENTS[invalid_agent_http_path_agent] class', $message);
+            $this->assertSame(2, substr_count($message, 'AGENT_HTTP_ROUTES[POST] must contain only paths that start with'));
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST] path /_test/scalar must declare a list of header names', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST] path /_test/map must declare a list of header names', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST] path /_test/field must contain only exact HTTP header names', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST] path /_test/wildcard must contain only exact HTTP header names', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST] path /_test/cookie must not select a browser session header', $message);
+            $this->assertStringContainsString('AGENT_HTTP_ROUTES[POST] path /_test/session must not select a browser session header', $message);
+            $this->assertStringContainsString(
+                'AGENT_HTTP_ROUTES[POST] path /_test/repeated must not repeat a header name after lowercasing',
+                $message,
+            );
+        }
     }
 
     public function testIndexedAgentSignalPassesValidation(): void
@@ -3373,10 +3398,11 @@ final class TopologyInvalidAgentHttpRouteAgent extends TopologyTestAgent
     public const string AGENT_TYPE = 'invalid_agent_http_route_agent';
 
     public const array AGENT_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['list' => '/_test/list'],
         HttpConstants::METHOD_POST => ['/_test/file'],
-        HttpConstants::METHOD_PUT => ['/_test/file'],
-        HttpConstants::METHOD_DELETE => ['/_test/file'],
-        'FETCH' => ['/_test/file'],
+        HttpConstants::METHOD_PUT => ['/_test/replacement' => []],
+        HttpConstants::METHOD_DELETE => ['/_test/removal'],
+        'FETCH' => '/_test/read',
     ];
 }
 
@@ -3386,6 +3412,17 @@ final class TopologyInvalidAgentHttpPathAgent extends TopologyTestAgent
 
     public const array AGENT_HTTP_ROUTES = [
         HttpConstants::METHOD_GET => ['_test/file', '/_test/file?id=1', '/_test/file/{id}', '/_test/(file)#'],
+        HttpConstants::METHOD_POST => [
+            '/_test/file/{id}' => [],
+            "/_test/file\n" => [],
+            '/_test/scalar' => 'X-Label',
+            '/_test/map' => ['alias' => 'X-Label'],
+            '/_test/field' => ['X Label'],
+            '/_test/wildcard' => ['X-*'],
+            '/_test/cookie' => ['cOoKiE'],
+            '/_test/session' => ['hilos-session-token'],
+            '/_test/repeated' => ['X-Label', 'x-label'],
+        ],
     ];
 }
 
@@ -3395,6 +3432,7 @@ final class TopologyFirstAgentHttpRouteAgent extends TopologyTestAgent
 
     public const array AGENT_HTTP_ROUTES = [
         HttpConstants::METHOD_GET => ['/_test/file'],
+        HttpConstants::METHOD_POST => ['/_test/file' => []],
     ];
 }
 
@@ -3404,6 +3442,7 @@ final class TopologySecondAgentHttpRouteAgent extends TopologyTestAgent
 
     public const array AGENT_HTTP_ROUTES = [
         HttpConstants::METHOD_GET => ['/_test/file'],
+        HttpConstants::METHOD_POST => ['/_test/file' => []],
     ];
 }
 

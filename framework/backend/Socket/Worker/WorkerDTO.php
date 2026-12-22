@@ -12,6 +12,7 @@ use Hilos\Core\Exception\NonArrayPayloadException;
 use Hilos\HilosException;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Socket\DeliveryClass;
+use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Transport\BrowserSignalJsonShape;
 use Hilos\Socket\Worker\Exception\UnknownWorkerMessageTypeException;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
@@ -100,11 +101,27 @@ abstract class WorkerDTO extends BaseDTO
     abstract public static function delivery(): DeliveryClass;
 
     /**
+     * Restores a concrete worker frame, preserving any POST request's header object.
+     *
+     * @param string $json JSON frame
+     * @return static Restored worker frame
+     * @throws InvalidJsonException When the frame does not decode as JSON
+     * @throws NonArrayPayloadException When the frame decodes into something other than an array
+     * @throws InvalidFormatException When the decoded payload is missing a required field
+     * @throws HilosException When the concrete DTO refuses to be restored
+     */
+    public static function fromJson(string $json): static
+    {
+        return static::fromArray(self::restoreHttpRequestHeaders(self::decodePayload($json), $json));
+    }
+
+    /**
      * Factory method to create WorkerDTO from JSON string.
      *
      * Parses JSON, determines message type, and creates appropriate DTO instance.
      * Restores nested filter shapes in typed page responses and route parameter maps
-     * in addressed Service keys rows before hydrating the signal.
+     * in addressed Service keys rows before hydrating the signal. Agent messages also
+     * preserve the header object of a POST request.
      *
      * Every way a frame can fail here is a way the input could not be parsed, so each
      * refusal is one that carries {@see MalformedInput}: the reader of the log asks the
@@ -135,6 +152,7 @@ abstract class WorkerDTO extends BaseDTO
         if ($type === WorkerAgentMessageDTO::MESSAGE_TYPE) {
             $data = BrowserSignalJsonShape::restore($data, $json, WorkerAgentMessageDTO::SIGNAL, restorePageFilters: true);
         }
+        $data = self::restoreHttpRequestHeaders($data, $json);
 
         return match ($type) {
             WorkerRegisterDTO::MESSAGE_TYPE => WorkerRegisterDTO::fromArray($data),
@@ -199,6 +217,20 @@ abstract class WorkerDTO extends BaseDTO
             WorkerProtectedModeCircleDTO::MESSAGE_TYPE => WorkerProtectedModeCircleDTO::fromArray($data),
             WorkerProtectedModeRefreezeDTO::MESSAGE_TYPE => WorkerProtectedModeRefreezeDTO::fromArray($data),
             default => throw new UnknownWorkerMessageTypeException($type),
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $data Associatively decoded worker frame
+     * @param string $json Original, already validated JSON frame
+     * @return array<string, mixed> Frame with any POST header object restored
+     */
+    private static function restoreHttpRequestHeaders(array $data, string $json): array
+    {
+        return match ($data[self::TYPE] ?? null) {
+            WorkerAgentMessageDTO::MESSAGE_TYPE => HttpRequestDTO::restoreSignalJsonHeaders($data, $json, WorkerAgentMessageDTO::SIGNAL),
+            WorkerConstants::MESSAGE_DAEMON_AGENT_MESSAGE => HttpRequestDTO::restoreSignalJsonHeaders($data, $json, DaemonAgentMessageDTO::SIGNAL),
+            default => $data,
         };
     }
 }

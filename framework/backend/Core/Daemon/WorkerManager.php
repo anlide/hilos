@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Daemon;
 
 use Closure;
+use ErrorException;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
@@ -82,6 +83,7 @@ use Hilos\Core\Action\HandoverAskInterface;
 use Hilos\Core\Agent\Exception\AgentCreationFailedException;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Daemon\Worker\WorkerTickUnit;
+use Hilos\Core\Daemon\Exception\HttpPostHandlerException;
 use Hilos\Core\Daemon\Exception\InvalidWorkerIdException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
@@ -3651,6 +3653,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *     agent that does not own the connection row it names
      * @throws HilosException When framework read-back or the write emptying a dropped collection fails
      * @throws RandomException When the worker cannot mint a handoff challenge
+     * @throws HttpPostHandlerException When a POST handler fails outside the ordinary 500 reply path
      */
     private function handleAgentMessage(DaemonAgentMessageDTO $data): ?DeliveryRefusalReason
     {
@@ -4084,12 +4087,41 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     // The hop the master cannot see, as for a command: whether a request that
                     // looked mute from the browser was late getting here or late being answered.
                     Logger::logAgentInfo($agentId, "HTTP: took {$name} #{$signalData->correlationId}");
+                    $post = $signalData->method === HttpConstants::METHOD_POST;
+                    $address = "{$signalData->method} {$signalData->path} #{$signalData->correlationId}";
+                    if ($post) {
+                        // The PHP handler logs before throwing, so give it the safe message at entry.
+                        set_error_handler(fn (int $severity, string $message, string $file, int $line): bool => $this->errorHandler(
+                            $severity,
+                            "HTTP handler failed: {$address} (" . ErrorException::class . ')',
+                            $file,
+                            $line,
+                        ));
+                    }
                     try {
-                        $agent->onSignalHttpRequest($signalData, $source, $name);
-                    } catch (AgentException $e) {
+                        try {
+                            $agent->onSignalHttpRequest($signalData, $source, $name);
+                        } finally {
+                            if ($post) {
+                                restore_error_handler();
+                            }
+                        }
+                    } catch (Throwable $failure) {
+                        if (!$post && !$failure instanceof AgentException) {
+                            throw $failure;
+                        }
+                        $detail = $post
+                            ? "{$address} (" . $failure::class . ')'
+                            : $failure->getMessage();
+                        $message = "HTTP handler failed: {$detail}";
+                        if (!$failure instanceof AgentException) {
+                            // The contained failure and its hook receive only the safe message.
+                            throw new HttpPostHandlerException($message);
+                        }
+
                         // A parked browser has no window of its own on the server side: left
                         // unanswered, it waits for its own timeout. The worker answers instead.
-                        Logger::logAgentError($agent->getId(), "HTTP handler failed: {$e->getMessage()}");
+                        Logger::logAgentError($agent->getId(), $message);
                         $agent->replyToHttpRequest(HttpReplyDTO::refusal($signalData, HttpConstants::HTTP_INTERNAL_ERROR));
                     }
                 } else {

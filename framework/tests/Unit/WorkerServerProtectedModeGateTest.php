@@ -413,6 +413,10 @@ final class WorkerServerProtectedModeGateTest extends TestCase
                 new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::HTTP_REQUEST), new SignalName('/room'),
                 new HttpRequestDTO('frozen-http', HttpConstants::METHOD_GET, '/room', [], null, null),
             )));
+            $server->sendSignalToAgent(self::OTHER_TYPE, null, new DaemonAgentMessageDTO(self::OTHER_TYPE, new SignalDTO(
+                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::HTTP_REQUEST), new SignalName('POST /room'),
+                new HttpRequestDTO('frozen-post', HttpConstants::METHOD_POST, '/room', [], null, null, 'room update'),
+            )));
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
             self::assertCount(1, $sender->frames());
             self::assertFalse($roster->hasAgent(self::OTHER_TYPE));

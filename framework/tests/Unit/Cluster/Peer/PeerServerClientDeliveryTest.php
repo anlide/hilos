@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Generator;
+use Hilos\API\Router\HttpRouter;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Socket\AbstractSocket;
@@ -53,8 +54,10 @@ use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecovery;
+use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\SocketConstants;
 use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\AgentDeliveryOutcome;
 use Hilos\Core\Daemon\DaemonManager;
@@ -80,6 +83,10 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Socket\Client\HttpClient;
+use Hilos\Socket\Http\DTO\HttpReplyDTO;
+use Hilos\Socket\Http\DTO\HttpRequestDTO;
+use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -911,6 +918,173 @@ final class PeerServerClientDeliveryTest extends TestCase
         } finally {
             $network->close();
         }
+    }
+
+    public function testParkedPostsCrossTheNumberedPeerSessionAndReturnToTheirOwnSockets(): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a', router: new SignalRouter());
+            $network->addNode('b');
+            $pipe = $network->link('a', 'b');
+            $network->run();
+
+            $agentType = 'report_agent';
+            $path = '/_test/report';
+            $body = str_repeat("\xff", 1_048_576);
+            $shortBody = "report\x00summary";
+            $http = new HttpServer('127.0.0.1', 0);
+            $router = new HttpRouter();
+            $router->addAgentRoute(HttpConstants::METHOD_POST, $path, $agentType, ['0', 'X-Label']);
+            $master = $network->within('a', static fn () => new DeliveryTestManager());
+            $network->within('a', static fn () => Hilos::$cluster->registerClientSignalSink($master));
+
+            $received = [];
+            $sink = $this->createMock(AgentSignalSink::class);
+            $sink->expects(self::exactly(2))->method('deliverSignalToAgent')->with($agentType, null)
+                ->willReturnCallback(static function (string $type, ?string $index, SignalDTO $signal) use (&$received): void {
+                    self::assertSame(SignalTypeConstants::HTTP_REQUEST, $signal->signalType->getType());
+                    self::assertInstanceOf(HttpRequestDTO::class, $signal->data);
+                    $received[] = $signal->data;
+                });
+            $network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+
+            // Read the same byte stream that the peer parser sees, including its LF delimiters.
+            $stream = '';
+            $pipe->acceptorEnd()->onReadBatch = static function (string $bytes) use (&$stream): void {
+                $stream .= $bytes;
+            };
+            $requests = $network->within('a', function () use ($http, $router, $path, $body, $shortBody): array {
+                return [
+                    $this->parkPeerPost($http, $router, $path, $body, "0: First report\r\n"),
+                    $this->parkPeerPost($http, $router, $path, $shortBody, "0: Second report\r\nX-Label: Summary\r\n"),
+                ];
+            });
+            $firstId = $requests[0][2]->data->correlationId;
+            $secondId = $requests[1][2]->data->correlationId;
+            self::assertNotSame($firstId, $secondId);
+            $network->within('a', static function () use ($network, $requests, $agentType): void {
+                foreach ($requests as [, , $signal]) {
+                    self::assertTrue($network->server('a')->sendSignalToNode('b', $agentType, null, $signal));
+                }
+            });
+            $network->run();
+            self::assertSame([$firstId, $secondId], array_column($received, 'correlationId'));
+            self::assertSame([$body, $shortBody], array_column($received, 'body'));
+            self::assertSame([[0 => 'First report'], [0 => 'Second report', 'x-label' => 'Summary']], array_column($received, 'headers'));
+            self::assertSame(['a', 'a'], array_column($received, 'originNodeId'));
+
+            $requestLines = $this->peerLinesOfType(preg_split('/(?<=\n)/', $stream, -1, PREG_SPLIT_NO_EMPTY), PeerSignalDTO::MESSAGE_TYPE);
+            self::assertCount(2, $requestLines);
+            foreach ($requestLines as $line) {
+                $wire = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                self::assertSame('a', $wire[PeerSignalDTO::FIELD_ORIGIN_NODE_ID]);
+                self::assertSame('b', $wire[PeerSignalDTO::FIELD_TARGET_NODE_ID]);
+                self::assertIsInt($wire[PeerSessionWire::FIELD_SEQUENCE]);
+                self::assertIsInt($wire[PeerSessionWire::FIELD_ACKNOWLEDGED]);
+                self::assertSame(0, $wire[PeerSessionWire::FIELD_AFTER]);
+                self::assertArrayNotHasKey(PeerRequestWire::FIELD_REQUEST_ID, $wire);
+            }
+            self::assertStringEndsWith("\n", $requestLines[0]);
+            self::assertStringContainsString(str_repeat('\\/', 8), $requestLines[0]);
+            // NodeMemoryCeilingsStartupGuard uses this value as the minimum JSON frame ceiling.
+            self::assertLessThan(SocketConstants::MAX_AGENT_SIGNAL_BYTES, strlen($requestLines[0]));
+
+            $firstHold = $http->heldRequestSource($firstId);
+            self::assertNotNull($firstHold);
+            $responses = [
+                1 => [HttpConstants::HTTP_OK, 'second receipt',
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 14\r\n\r\nsecond receipt"],
+                0 => [HttpConstants::HTTP_NOT_FOUND, 'first report missing',
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 20\r\n\r\nfirst report missing"],
+            ];
+            foreach ($responses as $index => [$status, $receipt, $expected]) {
+                $request = $received[$index];
+                $reply = new SignalDTO(
+                    new SignalSource(SignalSource::AGENT),
+                    new SignalType(SignalTypeConstants::HTTP_REPLY),
+                    new SignalName($request->correlationId),
+                    HttpReplyDTO::response($request, $status, [HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_TEXT], $receipt),
+                );
+                $network->within('b', static function () use ($network, $request, $reply): void {
+                    self::assertTrue($network->server('b')->sendHttpReplyToNode($request->originNodeId, $reply));
+                });
+                $network->run();
+
+                [$client, $reader] = $requests[$index];
+                $client->write();
+                $transport = new PlainSocketTransport($reader);
+                self::assertSame($expected, $transport->read(4096));
+                self::assertSame('', $transport->read(4096));
+                [$other, $otherReader] = $requests[1 - $index];
+                $other->write();
+                self::assertSame('', new PlainSocketTransport($otherReader)->read(4096));
+                self::assertNull($http->heldRequestSource($request->correlationId));
+                if ($index === 1) {
+                    self::assertSame($firstHold, $http->heldRequestSource($firstId));
+                }
+            }
+
+            $replyLines = $this->peerLinesOfType($pipe->deliveredFrames('b'), PeerHttpReplyDTO::MESSAGE_TYPE);
+            self::assertCount(2, $replyLines);
+            foreach ([$secondId, $firstId] as $index => $id) {
+                $wire = json_decode($replyLines[$index], true, flags: JSON_THROW_ON_ERROR);
+                self::assertIsInt($wire[PeerSessionWire::FIELD_SEQUENCE]);
+                self::assertIsInt($wire[PeerSessionWire::FIELD_ACKNOWLEDGED]);
+                self::assertArrayNotHasKey(PeerSessionWire::FIELD_AFTER, $wire);
+                $frame = PeerDTO::fromWire($replyLines[$index]);
+                self::assertInstanceOf(PeerHttpReplyDTO::class, $frame);
+                self::assertSame('b', $frame->originNodeId);
+                self::assertSame('a', $frame->targetNodeId);
+                self::assertInstanceOf(HttpReplyDTO::class, $frame->signal->data);
+                self::assertSame($id, $frame->signal->data->correlationId);
+                self::assertSame('a', $frame->signal->data->originNodeId);
+            }
+        } finally {
+            $network->close();
+        }
+    }
+
+    /**
+     * @param list<string> $lines Read lines, with the delimiter when captured from the raw stream
+     * @param string $type Peer frame type to keep
+     * @return list<string> Lines of that type, in delivery order
+     */
+    private function peerLinesOfType(array $lines, string $type): array
+    {
+        return array_values(array_filter($lines, static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === $type));
+    }
+
+    /**
+     * @param HttpServer $server Origin node's HTTP server
+     * @param HttpRouter $router Router mounted on the originating client
+     * @param string $path Declared fixture path
+     * @param string $body Request bytes
+     * @param string $headers Raw selected header lines with CRLF
+     * @return array{HttpClient, Socket, SignalDTO} Parked client, its reader, and the request queued by the client
+     */
+    private function parkPeerPost(HttpServer $server, HttpRouter $router, string $path, string $body, string $headers): array
+    {
+        $pair = [];
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        array_push($this->sockets, ...$pair);
+        self::assertTrue(socket_set_nonblock($pair[0]));
+        self::assertTrue(socket_set_nonblock($pair[1]));
+        $client = new HttpClient($pair[0], server: $server);
+        $client->setRouter($router);
+        $bytes = strlen($body);
+        $request = "POST {$path} HTTP/1.1\r\nHost: daemon\r\nContent-Length: {$bytes}\r\n{$headers}\r\n{$body}";
+        foreach (str_split($request, 8192) as $portion) {
+            self::assertSame(strlen($portion), socket_write($pair[1], $portion));
+            $client->read();
+        }
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $signal);
+        self::assertInstanceOf(HttpRequestDTO::class, $signal->data);
+        self::assertMatchesRegularExpression('/^[a-f0-9]{32}$/', $signal->data->correlationId);
+        self::assertNotNull($server->heldRequestSource($signal->data->correlationId));
+        return [$client, $pair[1], $signal];
     }
 
     /**

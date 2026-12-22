@@ -270,10 +270,10 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     public const array AGENT_COMMANDS = [];
 
     /**
-     * @var array<string, list<string>> HTTP addresses this agent answers, as exact paths keyed by
-     *     GET, the one method an agent may declare: the request carries neither a body nor headers,
-     *     so the start refuses any other key. The daemon mounts each of them on its HTTP server; a
-     *     request to one is parked in the master and reaches {@see self::onSignalHttpRequest()},
+     * @var array<string, list<string>|array<string, list<string>>> HTTP addresses this agent answers.
+     *     GET lists exact paths. POST maps each exact path to a list of selected header names,
+     *     with an empty list for body-only delivery. The daemon mounts each address on its HTTP
+     *     server. A request to it is parked in the master and reaches {@see self::onSignalHttpRequest()},
      *     which answers it through {@see self::replyToHttpRequest()}
      *     (docs/agents/architecture/agent-http-routes.md). The HTTP twin of
      *     {@see self::AGENT_COMMANDS}: one method and path, one agent.

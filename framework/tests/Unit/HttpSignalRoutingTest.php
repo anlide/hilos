@@ -32,12 +32,14 @@ final class HttpSignalRoutingTest extends TestCase
     /** Agent type the fixture address routes to */
     private const string AGENT_TYPE = 'test_files_agent';
 
-    public function testAnHttpRequestRoutesToTheAgentThatDeclaresItsAddress(): void
+    public function testGetAndPostAtTheSamePathRouteToTheAgentThatDeclaresEachMethod(): void
     {
         $router = new HttpRoutingTestRouter();
-        $signal = $this->requestSignal(self::AGENT_PATH);
 
-        $this->assertEquals([new AgentDestination(self::AGENT_TYPE)], $router->getDestinations($signal));
+        $get = $this->requestSignal(self::AGENT_PATH);
+        $post = $this->requestSignal(self::AGENT_PATH, HttpConstants::METHOD_POST);
+        self::assertEquals([new AgentDestination(self::AGENT_TYPE)], $router->getDestinations($get));
+        self::assertEquals([new AgentDestination('test_upload_agent')], $router->getDestinations($post));
     }
 
     public function testAnHttpRequestToAnUndeclaredAddressRoutesNowhereAndIsReportedAsMissing(): void
@@ -74,15 +76,16 @@ final class HttpSignalRoutingTest extends TestCase
      * An HTTP_REQUEST as the master queues it.
      *
      * @param string $path Requested path
+     * @param string $method Requested method
      * @return SignalDTO Request signal
      */
-    private function requestSignal(string $path): SignalDTO
+    private function requestSignal(string $path, string $method = HttpConstants::METHOD_GET): SignalDTO
     {
         return new SignalDTO(
             new SignalSource(SignalSource::DAEMON),
             new SignalType(SignalTypeConstants::HTTP_REQUEST),
-            new SignalName(HttpConstants::METHOD_GET . ' ' . $path),
-            new HttpRequestDTO('corr-0', HttpConstants::METHOD_GET, $path, ['id' => '1'], null, null),
+            new SignalName("{$method} {$path}"),
+            new HttpRequestDTO('corr-0', $method, $path, ['id' => '1'], null, null),
         );
     }
 
@@ -107,7 +110,7 @@ final class HttpSignalRoutingTest extends TestCase
 }
 
 /**
- * Test facade declaring one agent-answered address, for HTTP_REQUEST routing.
+ * Test facade declaring two methods at one agent-answered path.
  */
 final class HttpRoutingTestHilos extends Hilos
 {
@@ -116,7 +119,10 @@ final class HttpRoutingTestHilos extends Hilos
      */
     public static function getHttpAgentRoutes(): array
     {
-        return [HttpConstants::METHOD_GET => ['/_test/file' => 'test_files_agent']];
+        return [
+            HttpConstants::METHOD_GET => ['/_test/file' => 'test_files_agent'],
+            HttpConstants::METHOD_POST => ['/_test/file' => 'test_upload_agent'],
+        ];
     }
 
     protected static function createDb(): HilosDbContext
@@ -126,7 +132,7 @@ final class HttpRoutingTestHilos extends Hilos
 }
 
 /**
- * Test router pinning the facade to the one-address fixture.
+ * Test router pinning the facade to the declared addresses.
  */
 final class HttpRoutingTestRouter extends SignalRouter
 {

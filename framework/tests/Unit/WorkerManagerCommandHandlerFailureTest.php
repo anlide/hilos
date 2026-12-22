@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use ErrorException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
@@ -15,6 +16,8 @@ use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Agent\Exception\AgentException;
+use Hilos\Core\Daemon\ContainedFailure;
+use Hilos\Core\Daemon\Worker\WorkerTickUnit;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -29,7 +32,10 @@ use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Utils\Logger;
+use Hilos\Utils\WorkerTickFailureLog;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 /**
  * What an operator hears when the command handler they invoked threw (HIL-730).
@@ -49,6 +55,12 @@ final class WorkerManagerCommandHandlerFailureTest extends TestCase
     private const string ATTEMPT = 'attempt.origin';
 
     private const string COMMAND = 'protected-mode:open';
+
+    private const string POST_PATH = '/_test/import';
+
+    private const string POST_BODY = 'Example import contents';
+
+    private const array POST_HEADERS = ['x-import-label' => 'Example import label'];
 
     protected function tearDown(): void
     {
@@ -189,6 +201,143 @@ final class WorkerManagerCommandHandlerFailureTest extends TestCase
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
+    public function testPostAgentFailureReturns500AndLogsTheAddressNumberAndClass(): void
+    {
+        $manager = new WorkerManagerCommandFailureTestManager();
+        $log = $this->handleLoggedPost($manager);
+
+        self::assertSame(self::POST_BODY, $manager->agent->receivedPost?->body);
+        self::assertSame(self::POST_HEADERS, $manager->agent->receivedPost?->headers);
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertSame(SignalTypeConstants::HTTP_REPLY, $signal?->signalType->getType());
+        self::assertSame(self::CORRELATION_ID, $signal->signalName->getName());
+        self::assertInstanceOf(HttpReplyDTO::class, $signal->data);
+        self::assertSame(HttpConstants::HTTP_INTERNAL_ERROR, $signal->data->status);
+        self::assertSame('{"error":"Internal Server Error"}', $signal->data->body);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertNull($manager->containedFailure);
+        self::assertStringContainsString(
+            'HTTP handler failed: POST ' . self::POST_PATH . ' #' . self::CORRELATION_ID . ' (' . AgentException::class . ')',
+            $log,
+        );
+        $this->assertPostValuesAbsent($log);
+    }
+
+    public function testUnexpectedPostFailureReachesContainmentWithoutASecondReply(): void
+    {
+        $manager = new WorkerManagerCommandFailureTestManager();
+        $manager->agent->replyBeforePostFailure = true;
+        $log = $this->handleLoggedPost($manager);
+
+        self::assertSame(self::POST_BODY, $manager->agent->receivedPost?->body);
+        self::assertSame(self::POST_HEADERS, $manager->agent->receivedPost?->headers);
+        $reply = Hilos::$sr->getNextQueuedSignal()?->data;
+        self::assertInstanceOf(HttpReplyDTO::class, $reply);
+        self::assertSame(HttpConstants::HTTP_OK, $reply->status);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $diagnostic = 'HTTP handler failed: POST ' . self::POST_PATH . ' #' . self::CORRELATION_ID . ' (' . RuntimeException::class . ')';
+        self::assertSame($diagnostic, $manager->containedFailure?->failure->getMessage());
+        self::assertStringContainsString('contained a failure in', $log);
+        self::assertStringContainsString($diagnostic, $log);
+        $this->assertPostValuesAbsent($log);
+    }
+
+    public function testPostPhpWarningUsesTheWorkerErrorHandlerWithASafeMessage(): void
+    {
+        $manager = new WorkerManagerCommandFailureTestManager();
+        $manager->agent->warnOnPost = true;
+        $normalHandler = [$manager, 'errorHandler'];
+        $reporting = error_reporting();
+        error_reporting($reporting | E_USER_WARNING);
+        set_error_handler($normalHandler);
+
+        try {
+            $log = $this->handleLoggedPost($manager);
+            $restoredHandler = set_error_handler($normalHandler);
+            restore_error_handler();
+            self::assertSame($normalHandler, $restoredHandler);
+        } finally {
+            restore_error_handler();
+            error_reporting($reporting);
+        }
+
+        $diagnostic = 'HTTP handler failed: POST ' . self::POST_PATH . ' #' . self::CORRELATION_ID . ' (' . ErrorException::class . ')';
+        self::assertMatchesRegularExpression(
+            '/WARNING in WorkerManagerCommandHandlerFailureTest\.php:\d+ - ' . preg_quote($diagnostic, '/') . '\n/',
+            $log,
+        );
+        self::assertStringNotContainsString(WorkerManagerCommandFailureTestAgent::POST_WARNING, $log);
+        self::assertTrue($manager->isExiting());
+        self::assertSame(WorkerTickUnit::DAEMON_MESSAGE, $manager->containedFailure?->unit);
+        self::assertSame($diagnostic, $manager->containedFailure->failure->getMessage());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $this->assertPostValuesAbsent($log);
+    }
+
+    /**
+     * Restores a parked request from IPC and gives it the worker's regular containment.
+     *
+     * @param WorkerManager $manager Manager under test
+     * @return string Worker and agent journal lines produced by the delivery
+     */
+    private function handleLoggedPost(WorkerManager $manager): string
+    {
+        $logDirectory = tempnam(sys_get_temp_dir(), 'hilos-worker-post-');
+        self::assertNotFalse($logDirectory);
+        unlink($logDirectory);
+        mkdir($logDirectory);
+        Logger::setLogFile($logDirectory . '/worker.log');
+        WorkerTickFailureLog::reset();
+
+        try {
+            $request = new HttpRequestDTO(
+                self::CORRELATION_ID,
+                HttpConstants::METHOD_POST,
+                self::POST_PATH,
+                [],
+                null,
+                null,
+                self::POST_BODY,
+                self::POST_HEADERS,
+            );
+            $signal = new SignalDTO(
+                new SignalSource(SignalSource::DAEMON),
+                new SignalType(SignalTypeConstants::HTTP_REQUEST),
+                new SignalName("{$request->method} {$request->path}"),
+                $request,
+            );
+            $frame = new DaemonAgentMessageDTO(WorkerManagerCommandFailureTestManager::AGENT_ID, $signal);
+            $handle = Closure::bind(
+                static function (WorkerManager $manager, DaemonAgentMessageDTO $message): void {
+                    $manager->handleReleasedFrame($message);
+                },
+                null,
+                WorkerManager::class,
+            );
+            $handle($manager, DaemonAgentMessageDTO::fromJson($frame->toJson()));
+            $log = '';
+            foreach (glob($logDirectory . '/*') as $file) {
+                $log .= file_get_contents($file);
+            }
+            return $log;
+        } finally {
+            Logger::resetLogFile();
+            WorkerTickFailureLog::reset();
+            foreach (glob($logDirectory . '/*') as $file) {
+                unlink($file);
+            }
+            rmdir($logDirectory);
+        }
+    }
+
+    private function assertPostValuesAbsent(string $log): void
+    {
+        foreach ([self::POST_BODY, ...array_values(self::POST_HEADERS)] as $value) {
+            self::assertStringNotContainsString($value, $log);
+            self::assertStringNotContainsString(base64_encode($value), $log);
+        }
+    }
+
     /**
      * Delivers one parked HTTP request to the manager under test, the way the master does.
      *
@@ -259,13 +408,30 @@ final class WorkerManagerCommandFailureTestManager extends WorkerManager
 {
     public const string AGENT_ID = 'unit_command_failure_agent';
 
+    public readonly WorkerManagerCommandFailureTestAgent $agent;
+
+    public ?ContainedFailure $containedFailure = null;
+
     public function __construct()
     {
         parent::__construct(1);
         WorkerManagerCommandFailureTestAgent::$throwOnCommand = true;
         WorkerManagerCommandFailureTestAgent::$httpUsesDefault = false;
-        $this->agentManager->addAgent(self::AGENT_ID, new WorkerManagerCommandFailureTestAgent());
+        $this->agent = new WorkerManagerCommandFailureTestAgent();
+        $this->agentManager->addAgent(self::AGENT_ID, $this->agent);
         $this->agentManager->addAgent('delegate-agent', new WorkerManagerCommandFailureTestAgent());
+    }
+
+    /** @return bool Whether the worker was told to leave its loop */
+    public function isExiting(): bool
+    {
+        return $this->shouldExit;
+    }
+
+    /** @param ContainedFailure $failure Failure received by the project hook */
+    protected function onTickFailure(ContainedFailure $failure): void
+    {
+        $this->containedFailure = $failure;
     }
 
     /**
@@ -318,11 +484,19 @@ final class WorkerManagerCommandFailureTestAgent extends AbstractAgent
 {
     public const string AGENT_TYPE = 'unit_command_failure';
 
+    public const string POST_WARNING = 'Import fixture warning';
+
     /** @var bool Whether the handler throws instead of answering, set by the case under test */
     public static bool $throwOnCommand = true;
 
     /** @var bool Whether the HTTP handler falls back to the default instead of throwing */
     public static bool $httpUsesDefault = false;
+
+    public ?HttpRequestDTO $receivedPost = null;
+
+    public bool $replyBeforePostFailure = false;
+
+    public bool $warnOnPost = false;
 
     /**
      * @param CommandRequestDTO $data Command request payload
@@ -363,6 +537,19 @@ final class WorkerManagerCommandFailureTestAgent extends AbstractAgent
      */
     public function onSignalHttpRequest(HttpRequestDTO $data, string $source, string $name): void
     {
+        if ($data->method === HttpConstants::METHOD_POST) {
+            $this->receivedPost = $data;
+            if ($this->warnOnPost) {
+                trigger_error(self::POST_WARNING, E_USER_WARNING);
+            }
+            $message = 'Import failed for ' . $data->body . ' (' . implode(', ', $data->headers) . ')';
+            if ($this->replyBeforePostFailure) {
+                $this->replyToHttpRequest(HttpReplyDTO::response($data, HttpConstants::HTTP_OK, [], 'Import accepted'));
+                throw new RuntimeException($message);
+            }
+            throw new AgentException($message);
+        }
+
         if (self::$httpUsesDefault) {
             parent::onSignalHttpRequest($data, $source, $name);
 

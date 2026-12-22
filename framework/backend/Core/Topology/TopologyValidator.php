@@ -148,13 +148,6 @@ final class TopologyValidator
 
     private const array CLAIM_WIDTHS = [self::CLAIM_ROWS, self::CLAIM_SET, self::CLAIM_WHOLE];
 
-    /**
-     * @var string Shape of the path of an agent's HTTP address: '/' and then unreserved URL characters
-     *     only. No query string and no placeholder, and nothing the route registry would read as a
-     *     pattern: it compiles every path into a regex without escaping it.
-     */
-    private const string AGENT_HTTP_PATH_PATTERN = '#^/[A-Za-z0-9._~/-]*$#';
-
     /** @var string Tail of the refusal naming an action DTO that does not say which of its payload keys are secret */
     private const string UNDECLARED_SECRET_FIELDS = 'must declare ' . ActionPayloadDTO::META_SECRET_FIELDS
         . ': the payload keys analytics writes masked, [] when there are none';
@@ -3565,15 +3558,8 @@ final class TopologyValidator
     /**
      * Validates the HTTP addresses agents declare to answer.
      *
-     * AGENT_HTTP_ROUTES is a map of method to a list of exact paths. The one method is GET: a
-     * request an agent answers carries neither a body nor headers (HttpRequestDTO), so a POST
-     * address would start and read nothing, and any other key refuses the start. A path starts
-     * with '/' and is made of unreserved URL characters, so it carries neither a query string nor
-     * a '{' placeholder - the router matches an agent's address exactly, and a placeholder would
-     * reach the agent without a name - nor a character the route registry would compile into its
-     * pattern. One method and path is answered by exactly one agent: a second declaration would
-     * silently win or lose the address, which is a download answered by somebody nobody expected,
-     * so it refuses the start and names both.
+     * GET lists exact paths. POST maps each exact path to its header list. Each method and
+     * path can belong to one agent, with an independent owner for each method on that path.
      *
      * @param array $agents Agent registry
      * @param list<string> $errors Validation error accumulator
@@ -3588,24 +3574,39 @@ final class TopologyValidator
                 continue;
             }
 
-            foreach ($agentClass::AGENT_HTTP_ROUTES as $method => $paths) {
+            foreach ($agentClass::AGENT_HTTP_ROUTES as $method => $routes) {
                 $declaration = "AGENTS[{$agentType}] class {$agentClass} AGENT_HTTP_ROUTES[{$method}]";
-                if ($method !== HttpConstants::METHOD_GET) {
-                    $errors[] = "{$declaration} must be keyed by " . HttpConstants::METHOD_GET
-                        . ': a request an agent answers carries neither a body nor headers';
+                $post = $method === HttpConstants::METHOD_POST;
+                $reason = match (true) {
+                    !$post && $method !== HttpConstants::METHOD_GET => 'declares an unsupported HTTP method (expected GET or POST)',
+                    $post && (!is_array($routes) || ($routes !== [] && array_is_list($routes))) => 'must be a map of exact paths to header lists',
+                    !$post && (!is_array($routes) || !array_is_list($routes)) => 'must be a list of paths',
+                    default => null,
+                };
+                if ($reason !== null) {
+                    $paths = self::agentHttpDeclarationPaths($routes);
+                    if ($paths !== []) {
+                        $declaration .= ' path ' . implode(', ', $paths);
+                    }
+                    $errors[] = "{$declaration} {$reason}";
                     continue;
                 }
 
-                if (!is_array($paths) || !array_is_list($paths)) {
-                    $errors[] = "{$declaration} must be a list of paths";
-                    continue;
-                }
-
-                foreach ($paths as $path) {
-                    if (!is_string($path) || preg_match(self::AGENT_HTTP_PATH_PATTERN, $path) !== 1) {
+                foreach ($routes as $key => $value) {
+                    $path = $post ? $key : $value;
+                    if (!AgentHttpRouteRegistry::isExactPath($path)) {
                         $errors[] = "{$declaration} must contain only paths that start with '/'"
-                            . " and are made of letters, digits, '-', '.', '_', '~' and '/'";
+                            . " and are made of letters, digits, '-', '.', '_', '~' and '/'"
+                            . ' (got ' . (is_string($path) ? var_export($path, true) : get_debug_type($path)) . ')';
                         continue;
+                    }
+
+                    if ($post) {
+                        try {
+                            AgentHttpRouteRegistry::normalizePostHeaders($value);
+                        } catch (InvalidArgumentException $exception) {
+                            $errors[] = "{$declaration} path {$path} " . $exception->getMessage();
+                        }
                     }
 
                     $owner = $declaredRoutes[$method][$path] ?? null;
@@ -3618,6 +3619,20 @@ final class TopologyValidator
                 }
             }
         }
+    }
+
+    /**
+     * Finds recognizable absolute addresses on either side of a malformed declaration.
+     *
+     * @param mixed $routes Rejected method declaration
+     * @return list<string> Recognizable paths for the error
+     */
+    private static function agentHttpDeclarationPaths(mixed $routes): array
+    {
+        $entries = is_array($routes) ? [...array_keys($routes), ...array_values($routes)] : [$routes];
+        $paths = array_unique(array_filter($entries, static fn (mixed $entry): bool => is_string($entry) && str_starts_with($entry, '/')));
+
+        return array_values($paths);
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Mcp;
 
+use Hilos\Constants\HttpConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -32,6 +33,10 @@ final class McpOperationTopologyTest extends TestCase
     {
         McpTopologyProjectHilos::validateTopology();
 
+        self::assertSame(
+            [HttpConstants::METHOD_POST => ['/_test/stock' => McpTopologyStockAgent::AGENT_TYPE]],
+            McpTopologyProjectHilos::getHttpAgentRoutes(),
+        );
         $catalog = Hilos::mcpOperationsOf(McpTopologyProjectHilos::class);
         self::assertSame(['find_operation', 'fixture_stock'], array_column(iterator_to_array($catalog), 'name'));
         self::assertSame(McpSource::HILOS, $catalog->find('find_operation')?->source);
@@ -125,6 +130,10 @@ final class McpOperationTopologyTest extends TestCase
         } catch (InvalidTopologyException $exception) {
             self::assertStringContainsString('PAGES[fixture_page] class stdClass must extend', $exception->getMessage());
             self::assertStringContainsString(
+                'AGENT_HTTP_ROUTES[POST] path /_test/stock must declare a list of header names',
+                $exception->getMessage(),
+            );
+            self::assertStringContainsString(
                 'project[1] ("fixture_stock"): parameters[1].type must be string, integer, number, boolean or object.',
                 $exception->getMessage(),
             );
@@ -214,6 +223,13 @@ final class McpTopologyInvalidHilos extends McpTopologyProjectHilos
 {
     public const array PAGES = ['fixture_page' => stdClass::class];
 
+    public const array AGENTS = [
+        McpTopologyStockAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => McpTopologyInvalidHttpAgent::class,
+            AgentRegistryKey::DAEMON => McpTopologyAgentDaemon::class,
+        ],
+    ];
+
     protected const array MCP_OPERATIONS = [
         self::STOCK_OPERATION,
         [
@@ -230,6 +246,8 @@ class McpTopologyStockAgent extends AbstractAgent
 {
     public const string AGENT_TYPE = 'fixture_stock_agent';
 
+    public const array AGENT_HTTP_ROUTES = [HttpConstants::METHOD_POST => ['/_test/stock' => [HttpConstants::HEADER_CONTENT_TYPE]]];
+
     public function onStop(): void
     {
     }
@@ -238,6 +256,13 @@ class McpTopologyStockAgent extends AbstractAgent
 final class McpTopologyLocationAgent extends McpTopologyStockAgent
 {
     public const string AGENT_TYPE = 'fixture_location_agent';
+
+    public const array AGENT_HTTP_ROUTES = [];
+}
+
+final class McpTopologyInvalidHttpAgent extends McpTopologyStockAgent
+{
+    public const array AGENT_HTTP_ROUTES = [HttpConstants::METHOD_POST => ['/_test/stock' => ['alias' => 'X-Label']]];
 }
 
 final class McpTopologyAgentDaemon extends AbstractAgentDaemon

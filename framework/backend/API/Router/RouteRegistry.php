@@ -21,8 +21,9 @@ class RouteRegistry
      * @param string $method HTTP method
      * @param string $path URL path
      * @param callable $handler Handler function
+     * @param bool $exact Whether the path is matched literally
      */
-    public function register(string $method, string $path, callable $handler): void
+    public function register(string $method, string $path, callable $handler, bool $exact = false): void
     {
         $method = strtoupper($method);
 
@@ -34,7 +35,7 @@ class RouteRegistry
             'method' => $method,
             'path' => $path,
             'handler' => $handler,
-            'pattern' => $this->compilePattern($path),
+            'pattern' => $exact ? null : $this->compilePattern($path),
         ];
     }
 
@@ -60,7 +61,7 @@ class RouteRegistry
 
         // Try pattern matching
         foreach ($this->routes[$method] as $route) {
-            if (preg_match($route['pattern'], $path, $matches)) {
+            if ($route['pattern'] !== null && preg_match($route['pattern'], $path, $matches)) {
                 $route['params'] = $matches;
                 return $route;
             }

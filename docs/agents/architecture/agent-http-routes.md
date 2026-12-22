@@ -23,47 +23,62 @@ over HTTP).
 ## Declaring An Address
 
 ```php
-final class CatalogAgent extends AbstractAgent
-{
-    public const array AGENT_HTTP_ROUTES = [
-        HttpConstants::METHOD_GET => ['/_project/cover'],
-    ];
-
-    public function onSignalHttpRequest(HttpRequestDTO $data, string $source, string $name): void
-    {
-        $item = Hilos::$db->catalogItems[(int)($data->query['id'] ?? 0)] ?? null;
-        $this->replyToHttpRequest($item === null
-            ? HttpReplyDTO::refusal($data, HttpConstants::HTTP_NOT_FOUND)
-            : HttpReplyDTO::response($data, HttpConstants::HTTP_OK, [
-                HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON,
-            ], (string)json_encode(['cover' => $item->coverPath])));
-    }
-}
+public const array AGENT_HTTP_ROUTES = [
+    HttpConstants::METHOD_GET => ['/_project/cover'],
+    HttpConstants::METHOD_POST => [
+        '/_project/catalog-import' => [HttpConstants::HEADER_CONTENT_TYPE, 'X-Import-Format'],
+        '/_project/catalog-note' => [],
+    ],
+];
 ```
 
-The key is `GET`, the one method an agent may declare: the request carries
-neither a body nor headers ("What Is Not Here"), so a `POST` address would start
-and read nothing, and any other key refuses the start and names the key. The
-value is a list of exact paths: starting with `/`, no query string, no
-`{placeholder}` — parameters ride the query, which the agent reads by name. One
-method and path has exactly one agent; the topology refuses the start and names
-both when two declare it.
-`Hilos::getHttpAgentRoutes()` is the computed map, and a demo's topology
-snapshot pins it.
+`GET` takes a list of exact paths. `POST` maps each exact path to its own
+list of selected request header names. An empty list selects the body alone.
+A route path starts with `/` and uses letters, digits, `-`, `.`, `_`, `~` and
+`/`. The agent reads query parameters by name from the request DTO.
+
+Use exact ASCII header names without wildcards. The list is checked
+case-insensitively for duplicates and cannot select `Cookie` or
+`Hilos-Session-Token`. Startup reports invalid declarations and conflicts
+between agents as topology errors. Each method and path has one owner, so
+`GET` and `POST` can share a path. `Hilos::getHttpAgentRoutes()` gives the
+method-and-path map of owner types pinned by the topology snapshots.
 
 `DaemonManager::boot()` mounts every declared address after `/status` and
-before `httpRoutes()`, so a project route on the same method and path replaces
-the agent's, as it replaces `/status`. `HEAD` and undeclared methods get the
-router's ordinary 404.
+before `httpRoutes()`, taking each POST header list from its registered
+owner. Agent POST paths match literally, including dots. A project route
+on the same method and path replaces the agent route and its header
+selection. An unmatched method and path gets the ordinary 404, including
+`HEAD` when the project has no handler for it.
+
+## What The Request Carries
+
+The HTTP reader waits for the full declared body before routing. A missing
+`Content-Length` means an empty body. Invalid lengths get 400,
+`Transfer-Encoding` gets 411, and bodies above 1 MiB get 413. The head
+limits are 32 KiB total, 8 KiB per line and 100 field lines. Oversized heads
+get 431 before the router is called.
+
+Each `HttpRequestDTO` carries a correlation ID, method, path, query map,
+session token and the node holding the connection. The node ID is null
+outside a cluster. GET keeps the token from the header or cookie and has
+empty body and header properties. See the [query-string rule](../antipatterns/secret-in-query.md)
+for the token sources.
+
+POST carries the original body bytes and the selected headers, with a null
+session token. Header keys are lowercased. Missing fields are omitted and
+empty values are retained. The HTTP parser trims the values and keeps the
+last occurrence of a repeated field. IPC and peer JSON carry the body as a
+base64 string and the headers as an object of base64 strings, including
+`{}` for an empty selection. A numeric header name such as `0` remains
+the same name on the wire. The DTO rejects missing or malformed POST fields
+with fixed reasons.
 
 ## The Trip
 
 1. `HttpRouter::route()` matches an agent's address and, instead of a response,
-   returns a `ParkedHttpRequest`: an `HttpRequestDTO` with a fresh correlation
-   id, the method, the path, the query map, the session token the router
-   already took from the header or the cookie (never the url —
-   [../antipatterns/secret-in-query.md](../antipatterns/secret-in-query.md)), and
-   the node holding the connection (null off a cluster). No headers travel.
+   returns a `ParkedHttpRequest` carrying the request DTO with a fresh
+   correlation ID.
 2. `HttpClient` holds itself in its `HttpServer` under the correlation id,
    queues `http_request` (source DAEMON, name `"<METHOD> <path>"`) and parses no
    further request of that connection — a pipelined one waits in the buffer.
@@ -79,7 +94,7 @@ router's ordinary 404.
    it resumes. The origin writes the reply if the connection is still parked. The master writes status, headers and body, adds
    `Connection` by the keep-alive rule, records the completed request in the
    analytics journal with the reply's status and time since parking, counts it on
-   its registered route ([daemon-section.md](daemon-section.md), *The HTTP Counters*),
+   its registered route ([The HTTP Counters](daemon-section.md#the-http-counters)),
    and goes on parsing.
 
 The addressed agent may carry the held request onward in one of its own
@@ -98,7 +113,13 @@ stores and serves that copy without keeping a wait map of its own.
   a writer takes the request, the master queues one 503 on `HTTP_REPLY` for
   the original correlation and origin node. After a writer handoff the
   delivery is uncertain and the caller keeps its ordinary timeout.
-- **The handler threw** an `AgentException`: the worker answers 500.
+  When protected mode refuses to start the agent during a freeze, the HTTP
+  request stays parked without a response at that gate. See the
+  [master-worker channel](transport.md#the-master-worker-channel).
+- **The handler threw** an `AgentException`. The worker answers 500. For POST
+  the transport records the address, correlation ID and exception class.
+  Other exceptions in a POST handler reach the worker's failure path with
+  the same safe diagnostic.
 - **The agent declared the address and never overrode the handler**: the
   default answers 500 and says so in the journal.
 - **The browser left** while parked: the server drops the hold and tells the
@@ -119,7 +140,3 @@ browser's — whose close is the event above.
   The files library and the data export never send their own body to a browser on another node:
   without X-Accel such a request is a 500 whose line names the node and the env
   ([files-registry.md](files-registry.md), "Serving A File").
-- An agent can declare only `GET` and receives neither the request body nor
-  the header map. See [Site MCP](site-mcp.md#the-trip) for the shared delivery
-  of a `POST` body and selected headers (not in the code yet — HIL-2722).
-  Incoming webhook notifications are a separate consumer (not in the code yet — HIL-204).

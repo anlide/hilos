@@ -8,6 +8,7 @@ use Hilos\BaseDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Placement\PlacementRefusal;
+use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Transport\BrowserSignalJsonShape;
 
 /**
@@ -114,6 +115,8 @@ abstract class PeerDTO extends BaseDTO
 
         if ($type === PeerClientSignalDTO::MESSAGE_TYPE) {
             $data = BrowserSignalJsonShape::restore($data, $json, PeerClientSignalDTO::FIELD_SIGNAL);
+        } elseif ($type === PeerSignalDTO::MESSAGE_TYPE) {
+            $data = HttpRequestDTO::restoreSignalJsonHeaders($data, $json, PeerSignalDTO::FIELD_SIGNAL);
         }
 
         return match ($type) {

@@ -5,16 +5,27 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Hilos\API\Router\HttpRouter;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Client\HttpClient;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
+use Hilos\Socket\Server\HttpServer;
+use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
+use Socket;
 use WeakReference;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Daemon\SignalDispatch;
@@ -186,22 +197,27 @@ final class DaemonManagerAgentSignalPeerTest extends TestCase
         $this->assertSame([AgentDeliveryOutcome::Delivered], $manager->outcomes);
     }
 
-    #[TestWith([false, false])]
-    #[TestWith([false, true])]
-    #[TestWith([true, false])]
-    #[TestWith([true, true])]
-    public function testSessionRefusesOnlyTheUnwrittenCommandOrParkedRequest(bool $http, bool $overflow): void
+    #[TestWith([null, false], 'command, cut')]
+    #[TestWith([null, true], 'command, full window')]
+    #[TestWith([HttpConstants::METHOD_GET, false], 'GET, cut')]
+    #[TestWith([HttpConstants::METHOD_GET, true], 'GET, full window')]
+    public function testSessionRefusesOnlyTheUnwrittenCommandOrParkedRequest(?string $method, bool $overflow): void
     {
         $manager = new DaemonManagerAgentSignalPeerTestManager();
-        PeerWaiterScenario::run($manager, static function (PeerWaiterScenario $peer) use ($http, $overflow): void {
-            $send = static function (string $id) use ($peer, $http): WeakReference {
+        PeerWaiterScenario::run($manager, static function (PeerWaiterScenario $peer) use ($method, $overflow): void {
+            $http = $method !== null;
+            $expected = $http
+                ? HttpReplyDTO::refusal(new HttpRequestDTO('waiting', $method, '/copy', [], null, 'origin'), HttpConstants::HTTP_SERVICE_UNAVAILABLE)
+                : CommandReplyDTO::error('waiting', 'The node running the agent for read:copy is unreachable');
+            $send = static function (string $id) use ($peer, $method): WeakReference {
+                $http = $method !== null;
                 $data = $http
-                    ? new HttpRequestDTO($id, HttpConstants::METHOD_GET, '/copy', [], null, 'origin')
+                    ? new HttpRequestDTO($id, $method, '/copy', [], null, 'origin')
                     : new CommandRequestDTO($id, 'read:copy');
                 $peer->send(new SignalDTO(
                     new SignalSource(SignalSource::DAEMON),
                     new SignalType($http ? SignalTypeConstants::HTTP_REQUEST : SignalTypeConstants::COMMAND_REQUEST),
-                    new SignalName($http ? '/copy' : 'read:copy'),
+                    new SignalName($http ? "{$method} /copy" : 'read:copy'),
                     $data,
                 ));
                 return WeakReference::create($data);
@@ -209,26 +225,148 @@ final class DaemonManagerAgentSignalPeerTest extends TestCase
             if ($overflow) {
                 $peer->fillWindows();
             } else {
-                $send('written');
+                self::assertNull($send('written')->get());
                 self::assertSame($peer->session->counters()->sent, $peer->session->writtenThrough());
                 $peer->cut();
             }
             self::assertNull($send('waiting')->get());
+            $sent = $peer->session->counters()->sent;
             $peer->end($overflow);
             $peer->network->run();
             $reply = Hilos::$sr->getNextQueuedSignal();
-            self::assertSame('waiting', $reply?->signalName->getName());
+            self::assertInstanceOf(SignalDTO::class, $reply);
+            self::assertSame('waiting', $reply->signalName->getName());
             self::assertSame($http ? SignalTypeConstants::HTTP_REPLY : SignalTypeConstants::COMMAND_REPLY, $reply->signalType->getType());
-            if ($http) {
-                $expected = HttpReplyDTO::refusal(
-                    new HttpRequestDTO('waiting', HttpConstants::METHOD_GET, '/copy', [], null, 'origin'), HttpConstants::HTTP_SERVICE_UNAVAILABLE,
-                );
-            } else {
-                $expected = CommandReplyDTO::error('waiting', 'The node running the agent for read:copy is unreachable');
-            }
             self::assertEquals($expected, $reply->data);
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame($sent, $peer->session->counters()->sent);
         });
+    }
+
+    #[TestWith([false], 'cut after first writer handoff')]
+    #[TestWith([true], 'resend window full')]
+    public function testAnUnwrittenPostGetsOne503WhileAPossiblyDeliveredPostStaysParked(bool $overflow): void
+    {
+        $manager = new DaemonManagerAgentSignalPeerTestManager();
+        $previousCollector = Hilos::$ac;
+        $log = tempnam(sys_get_temp_dir(), 'hilos-peer-post-');
+        self::assertNotFalse($log);
+        Hilos::$ac = new AnalyticsCollector();
+        Logger::setLogFile($log);
+        $sockets = [];
+        $body = 'report contents for peer delivery';
+        $label = 'report label for peer delivery';
+
+        try {
+            PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $overflow, $body, $label, &$sockets, $log): void {
+                $server = new HttpServer('127.0.0.1', 0);
+                $router = new HttpRouter();
+                $router->addAgentRoute(HttpConstants::METHOD_POST, '/copy', 'reader', ['X-Label']);
+                if ($overflow) {
+                    $peer->fillWindows();
+                } else {
+                    [$written, $writtenReader, $writtenSignal] = $this->parkCopyPost($server, $router, $sockets, 'earlier report', 'Earlier');
+                    $writtenId = $writtenSignal->data->correlationId;
+                    $peer->send($writtenSignal);
+                    unset($writtenSignal);
+                    self::assertSame($peer->session->counters()->sent, $peer->session->writtenThrough());
+                    $peer->cut();
+                }
+
+                [$waiting, $waitingReader, $signal] = $this->parkCopyPost($server, $router, $sockets, $body, $label);
+                $request = $signal->data;
+                $id = $request->correlationId;
+                $reference = WeakReference::create($request);
+                self::assertSame('a', $request->originNodeId);
+                self::assertSame($server->heldRequestSource($id), $signal->signalSource);
+                $peer->send($signal);
+                unset($signal, $request);
+                $sent = $peer->session->counters()->sent;
+                $peer->end($overflow);
+                $peer->network->run();
+
+                $reply = Hilos::$sr->getNextQueuedSignal();
+                self::assertInstanceOf(SignalDTO::class, $reply);
+                self::assertSame($id, $reply->signalName->getName());
+                self::assertSame(SignalTypeConstants::HTTP_REPLY, $reply->signalType->getType());
+                self::assertSame($server->heldRequestSource($id), $reply->signalSource);
+                $manager->deliverHttpReply($reply);
+                $waiting->write();
+                $answer = new PlainSocketTransport($waitingReader)->read(4096);
+                self::assertStringStartsWith("HTTP/1.1 503 Service Unavailable\r\n", $answer);
+                self::assertSame(1, substr_count($answer, 'HTTP/1.1 '));
+                self::assertNull($server->heldRequestSource($id));
+                self::assertNull($reference->get());
+                self::assertSame($sent, $peer->session->counters()->sent);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+                if (!$overflow) {
+                    $written->write();
+                    self::assertSame('', new PlainSocketTransport($writtenReader)->read(4096));
+                    self::assertNotNull($server->heldRequestSource($writtenId));
+                }
+                $tally = $router->traffic()->tally(HttpConstants::METHOD_POST, '/copy', time());
+                self::assertSame(1, $tally->requests);
+                self::assertSame(1, $tally->serverErrors);
+                Hilos::$ac->flush();
+                $append = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(HilosSignalConstants::ANALYTICS_JOURNAL_APPEND, $append?->signalName->getName());
+                self::assertInstanceOf(AgentSignalData::class, $append->data);
+                self::assertInstanceOf(AnalyticsJournalAppendSignalData::class, $append->data->data);
+                self::assertCount(1, $append->data->data->lines);
+                $line = $append->data->data->lines[0];
+                $record = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                self::assertSame(AnalyticsJournalRecord::TYPE_API_REQUEST, $record['t']);
+                self::assertSame(HttpConstants::HTTP_SERVICE_UNAVAILABLE, $record['status']);
+                self::assertSame('/copy', $record['path']);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                foreach ([$body, $label] as $privateValue) {
+                    self::assertStringNotContainsString($privateValue, $line);
+                    self::assertStringNotContainsString(base64_encode($privateValue), $line);
+                }
+                $diagnostics = file_get_contents($log);
+                self::assertSame(1, substr_count($diagnostics, 'HTTP POST /copy '));
+                self::assertStringContainsString("HTTP POST /copy #{$id} refused: the agent that answers it could not be reached\n", $diagnostics);
+                foreach ([$body, $label] as $privateValue) {
+                    self::assertStringNotContainsString($privateValue, $diagnostics);
+                    self::assertStringNotContainsString(base64_encode($privateValue), $diagnostics);
+                }
+            });
+        } finally {
+            foreach ($sockets as $socket) {
+                socket_close($socket);
+            }
+            Logger::resetLogFile();
+            unlink($log);
+            Hilos::$ac = $previousCollector;
+        }
+    }
+
+    /**
+     * @param HttpServer $server Origin server retaining the request
+     * @param HttpRouter $router Router mounted on its client
+     * @param list<Socket> $sockets Open ends to close after the scenario
+     * @param string $body Original request body
+     * @param string $label Selected request header value
+     * @return array{HttpClient, Socket, SignalDTO} Client, its reader, and the signal queued at parking
+     */
+    private function parkCopyPost(HttpServer $server, HttpRouter $router, array &$sockets, string $body, string $label): array
+    {
+        $pair = [];
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        array_push($sockets, ...$pair);
+        self::assertTrue(socket_set_nonblock($pair[0]));
+        self::assertTrue(socket_set_nonblock($pair[1]));
+        $client = new HttpClient($pair[0], server: $server);
+        $client->setRouter($router);
+        $length = strlen($body);
+        $bytes = "POST /copy HTTP/1.1\r\nHost: daemon\r\nX-Label: {$label}\r\nContent-Length: {$length}\r\n\r\n{$body}";
+        self::assertSame(strlen($bytes), socket_write($pair[1], $bytes));
+        $client->read();
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $signal);
+        self::assertInstanceOf(HttpRequestDTO::class, $signal->data);
+        return [$client, $pair[1], $signal];
     }
 
     /**

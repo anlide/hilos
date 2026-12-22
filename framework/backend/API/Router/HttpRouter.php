@@ -12,9 +12,11 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Constants\HilosHttpHeaders;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Topology\AgentHttpRouteRegistry;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
@@ -49,7 +51,7 @@ class HttpRouter
     /** @var HttpRouteTraffic Hourly request counts for registered routes and unrouted requests */
     private HttpRouteTraffic $traffic;
 
-    /** @var array<string, array<string, string>> Agent type answering each agent-declared address, by method and path */
+    /** @var array<string, array<string, array{agentType: string, headers: array<int|string, true>}>> Agent addresses by method and path */
     private array $agentRoutes = [];
 
     /** @var RouteResolver Route resolver */
@@ -95,18 +97,34 @@ class HttpRouter
     /**
      * Registers an address the given agent answers instead of a handler.
      *
-     * The registry gets a marker in place of a handler, so the address matches like any other
-     * route and a later {@see addRoute()} on it still replaces it; {@see route()} never runs the
-     * marker, it parks the request for the agent.
+     * The registry gets a marker in place of a handler. An agent's POST address matches literally,
+     * and a later route on the same address still replaces it.
      *
      * @param string $method HTTP method
      * @param string $path Exact URL path, without placeholders
      * @param string $agentType Agent type that declares the address
+     * @param list<string> $headers Request header names the agent receives on POST
+     * @throws InvalidArgumentException When a POST path or header list is invalid or another method supplies headers
      */
-    public function addAgentRoute(string $method, string $path, string $agentType): void
+    public function addAgentRoute(string $method, string $path, string $agentType, array $headers = []): void
     {
-        $this->registry->register($method, $path, self::agentRouteMarker(...));
-        $this->agentRoutes[strtoupper($method)][$path] = $agentType;
+        $method = strtoupper($method);
+        $post = $method === HttpConstants::METHOD_POST;
+        if (!$post && $headers !== []) {
+            throw new InvalidArgumentException("Invalid HTTP header list for {$method} {$path} ({$agentType})");
+        }
+        if ($post && !AgentHttpRouteRegistry::isExactPath($path)) {
+            throw new InvalidArgumentException("HTTP route {$method} {$path} ({$agentType}) must be an exact absolute path");
+        }
+
+        try {
+            $allowedHeaders = $post ? AgentHttpRouteRegistry::normalizePostHeaders($headers) : [];
+        } catch (InvalidArgumentException $exception) {
+            throw new InvalidArgumentException("HTTP route {$method} {$path} ({$agentType}) " . $exception->getMessage());
+        }
+
+        $this->registry->register($method, $path, self::agentRouteMarker(...), exact: $post);
+        $this->agentRoutes[$method][$path] = ['agentType' => $agentType, 'headers' => $allowedHeaders];
     }
 
     /** @return HttpRouteTraffic Counts owned by this router */
@@ -122,7 +140,7 @@ class HttpRouter
      */
     public function agentTypeAt(string $method, string $path): ?string
     {
-        return $this->agentRoutes[strtoupper($method)][$path] ?? null;
+        return $this->agentRoutes[strtoupper($method)][$path]['agentType'] ?? null;
     }
 
     /**
@@ -174,15 +192,30 @@ class HttpRouter
             return $response;
         }
 
-        if (isset($this->agentRoutes[$route['method']][$route['path']])) {
+        $agentRoute = $this->agentRoutes[$route['method']][$route['path']] ?? null;
+        if ($agentRoute !== null) {
+            $post = $route['method'] === HttpConstants::METHOD_POST;
+            $selectedHeaders = [];
+            if ($post) {
+                foreach ($headers as $name => $value) {
+                    $lowerName = strtolower((string)$name);
+                    if (isset($agentRoute['headers'][$lowerName]) && is_string($value)) {
+                        $selectedHeaders[$lowerName] = $value;
+                    }
+                }
+            }
+
             return new ParkedHttpRequest(
                 new HttpRequestDTO(
                     correlationId: RandomHelper::hex(self::CORRELATION_ID_BYTES),
                     method: $route['method'],
                     path: $route['path'],
                     query: $queryParams->toArray(),
-                    sessionToken: $sessionToken,
+                    sessionToken: $post ? null : $sessionToken,
                     originNodeId: Hilos::$cluster?->isEnabled() === true ? Hilos::$cluster->localNodeId() : null,
+                    // external-boundary: a direct request without a body has zero bytes
+                    body: $post ? ($request[HttpConstants::REQUEST_KEY_BODY] ?? '') : '',
+                    headers: $selectedHeaders,
                 ),
                 $analytics,
                 hrtime(true),
