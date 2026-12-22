@@ -103,6 +103,7 @@ use Hilos\Database\Entity\Item\UserPhoto as EntityUserPhoto;
 use Hilos\Database\Exception\DbCollectionNotReadableException;
 use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Exception\SqlRuntime\DuplicateEntryException;
+use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Collection\Identities;
@@ -554,6 +555,8 @@ abstract class AbstractUserAgent extends AbstractAgent
 
     /** The writes of the person's second factor, built on first use. */
     private ?SecondFactorPersonEdits $secondFactorEdits = null;
+
+    private ?UserProfileMemory $profileMemory = null;
 
     /**
      * @param string $agentIndex Person id from the agent address
@@ -2695,6 +2698,20 @@ abstract class AbstractUserAgent extends AbstractAgent
     protected function secondFactorEdits(): SecondFactorPersonEdits
     {
         return $this->secondFactorEdits ??= new SecondFactorPersonEdits($this->userId);
+    }
+
+    /**
+     * SCAFFOLD: Production profile readers follow change delivery and recovery (HIL-2698).
+     *
+     * @return UserProfileMemory Profile memory for this agent's lifetime
+     * @throws ItemNotFoundException When this agent's person has no row
+     * @throws LogicException When the people collection's class links are missing
+     * @throws InvalidArgumentException When a loaded object has the wrong type
+     * @throws DatabaseException When the person's row cannot be loaded
+     */
+    protected function profileMemory(): UserProfileMemory
+    {
+        return $this->profileMemory ??= new UserProfileMemory($this->userId, Hilos::$db->users[$this->userId]);
     }
 
     /**

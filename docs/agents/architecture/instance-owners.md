@@ -301,9 +301,13 @@ An edit that moved travels in one shape, and the next ones follow it (HIL-1404):
 **A write claim proves neither that the set is loaded nor that it is
 complete.** The agent indexed by person id already owns its row and child
 sets for the [declared operations](truth-source.md#a-claim-over-a-set).
-It reads on demand and keeps no complete profile in memory. A process
-may have seen only some rows of a
-[lazy collection](entity-libraries.md#reading-without-the-owner).
+The first internal profile read retains the person's row for the life of that
+agent instance. The memory loads sign-in methods, passkey credentials,
+authenticator enrolments, backup code rows, the optional second-factor settings
+row, reset requests, account-deletion requests, notification preferences,
+push subscriptions and legal acceptances independently on first use.
+The agent remains eligible for ordinary idle stop. A process may have seen only
+some rows of a [lazy collection](entity-libraries.md#reading-without-the-owner).
 Keep durable facts in `Hilos::$db` and live connection state in
 [`Hilos::$rt`](../runtime/rt-context.md#rtcontext-vs-dbcontext).
 Serving a profile confers no write rights. Creation, ordinary edits,
@@ -312,18 +316,42 @@ keep their existing writers.
 
 ### Reading one person's profile
 
-- Defer loading the profile until the first request for it, even if other
-  work has already started the agent
-  (not in the code yet — HIL-2697).
-- Use `Hilos::$db` to read the person's row and only the personal sets the
-  request needs, each in full on first use
-  (not in the code yet — HIL-2697).
-- Track each set as **unread**, **loaded and empty** or **loaded with rows**
-  (not in the code yet — HIL-2697).
-- Reuse the row and sets while their completeness is known, keeping this
-  [rebuildable state](../framework-first.md) private to one owner instance
-  without a shared static, an RT replica or a whole-table load
-  (not in the code yet — HIL-2697).
+- Defer reading the person's row until the first call to the agent's internal
+  profile accessor. Construction, startup, commands, and idle checks leave
+  that accessor untouched.
+- Use `Hilos::$db` to read the required row by the person id in the agent's
+  address. A missing row raises `ItemNotFoundException` before any dependent
+  reads.
+- Read sign-in methods and passkey credentials independently with the typed
+  `Hilos::$db` column selection for the person id in the agent's address.
+- Read authenticators and backup code rows with their respective `listByUser()`
+  methods. Keep enrolment and issue order, including unfinished enrolments and
+  spent codes.
+- Read the second-factor settings row through its `user_id` key. A missing row
+  completes the read with `null`.
+- Read second-factor reset requests and account-deletion requests independently
+  with `whereColumnIs()` for the person id in the agent's address. Each list
+  includes standing and closed requests and has no guaranteed order. Keep the
+  choice of standing request with its existing readers.
+- Read notification preferences and push subscriptions with separate
+  `whereColumnIs()` selections for the same person id. Retain all matching
+  rows, including expired devices. These reads touch their respective tables
+  on demand, so the person row and legal acceptances can be read in projects
+  without those tables.
+- Read the full legal acceptance history with `ofUser()`. Keep its ascending
+  `accepted_at`, then `id` order, and leave revision text, catalog and
+  coverage calculations with their existing readers.
+- Track each list as **unread**, **loaded and empty** or **loaded with rows**.
+  Track completion of the settings read separately from its nullable result.
+  Retain a list of typed View items after the read succeeds and all returned rows
+  pass the ownership check. A lookup failure, including a missing table, or an
+  ownership mismatch raises an error and leaves that read unfinished for the
+  next attempt. Independently loaded results remain available.
+- Return retained results on repeat reads in the same instance, including an
+  empty list or a missing settings row, without another query. Keep this
+  [rebuildable state](../framework-first.md) private to the owner instance.
+  A new instance looks up the person row on its first internal profile read
+  and starts with all dependent sets unread.
 
 `SourceChangeBus` delivers writes and rollback repairs to mirrors immediately.
 Reactions run after commit, or immediately outside a transaction. A rollback
@@ -536,9 +564,9 @@ foreign writer under the name of a set operation or sweep.
   rejected on 2026-10-04.
 - **A reader warms a projection from the database before each snapshot instead
   of asking the owner.** Avoid making that the ownership model. This workaround
-  was accepted but discouraged on HIL-410 (2026-08-20). Reuse the owner's
-  [complete sets](#memory) for repeat profile reads
-  (not in the code yet — HIL-2697).
+  was accepted but discouraged on HIL-410 (2026-08-20). The owner's
+  [internal profile reads](#memory) retain complete results, including the
+  notification preferences, push subscriptions and legal acceptance history.
 - **One monolithic library holds all entities.** Keep the idea of a library,
   not hleb's monolithic `Library` shape. Follow
   [One Entity, One Library](entity-libraries.md#the-unit-one-entity-one-library).
@@ -563,7 +591,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-1412 | Cluster behavior of the person's agent (built). |
 | HIL-1989 | Owner-guarded atomic creation of enrollments, backup-code sets and reset requests; trust grant-or-renew with no holder fallback (built). |
 | HIL-1403 | A session has no instance owner today: standalone, written by the sessions holder; an agent per session keyed by its stable id is acceptable later (decided 2026-10-11, [Session Ownership](entity-libraries.md#session-ownership)). |
-| HIL-2697 | [Owner memory](#memory) on the first profile read (not in the code yet — HIL-2697). |
+| HIL-2697 | [Internal owner memory](#memory) for the person row, sign-in methods, passkey credentials, authenticator enrolments, backup code rows, optional second-factor settings, reset and account-deletion histories, notification preferences, push subscriptions and legal acceptances (built). |
 | HIL-2698 | Committed changes and recovery of complete sets (not in the code yet — HIL-2698). |
 | HIL-2699 | Name and sign-in list sources (not in the code yet — HIL-2699). |
 | HIL-2700 | Shared second-factor source (not in the code yet — HIL-2700). |
