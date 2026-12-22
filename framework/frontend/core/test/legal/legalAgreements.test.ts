@@ -7,6 +7,7 @@ import {
   describeHilosLegalAgreement,
   describeHilosLegalAgreements,
   formatHilosLegalAcceptanceDate,
+  formatHilosLegalClause,
   formatHilosLegalDate,
   legalAgreementsStateSchema,
   legalChangeSchema,
@@ -47,6 +48,66 @@ describe('legal agreement contracts', () => {
   it('formats calendar dates without moving them across time zones', () => {
     expect(formatHilosLegalDate('2026-09-17')).toBe('17.09.2026')
     expect(formatHilosLegalDate('2026-01-01')).toBe('01.01.2026')
+  })
+  it('formats a standard clause with one period, keeps a later repeated paragraph and leaves the input untouched', () => {
+    const input = {
+      ...clause,
+      source: 'standard' as const,
+      statement: 'You are told if your data leaks.',
+      text: 'You are told if your data leaks.\n\nYou are told if your data leaks.\n\nIf personal data is exposed, we notify you.',
+      direction: null,
+    }
+    const snapshot = { ...input }
+    expect(formatHilosLegalClause(input)).toEqual({
+      heading: 'You are told if your data leaks.',
+      paragraphs: [
+        'You are told if your data leaks.',
+        'If personal data is exposed, we notify you.',
+      ],
+    })
+    expect(input).toEqual(snapshot)
+  })
+  it('returns no paragraphs when a standard clause body only repeats its heading', () => {
+    const input = {
+      ...clause,
+      source: 'standard' as const,
+      statement: 'You are told if your data leaks.',
+      text: 'You are told if your data leaks.',
+      direction: null,
+    }
+    expect(formatHilosLegalClause(input)).toEqual({
+      heading: 'You are told if your data leaks.',
+      paragraphs: [],
+    })
+  })
+  it('keeps a longer standard opening paragraph that only starts with the heading', () => {
+    const input = {
+      ...clause,
+      source: 'standard' as const,
+      statement: 'You are told if your data leaks.',
+      text: 'You are told if your data leaks. Notifications go to your confirmed address.\n\nDetails follow.',
+      direction: null,
+    }
+    expect(formatHilosLegalClause(input)).toEqual({
+      heading: 'You are told if your data leaks.',
+      paragraphs: [
+        'You are told if your data leaks. Notifications go to your confirmed address.',
+        'Details follow.',
+      ],
+    })
+  })
+  it('adds a period to a deviation statement and keeps a paragraph matching the heading', () => {
+    const input = {
+      ...clause,
+      source: 'deviation' as const,
+      statement: 'Project retention',
+      text: 'Project retention.\n\nSecond paragraph.',
+      direction: 'stricter' as const,
+    }
+    expect(formatHilosLegalClause(input)).toEqual({
+      heading: 'Project retention.',
+      paragraphs: ['Project retention.', 'Second paragraph.'],
+    })
   })
   it("formats an acceptance moment on the reader's day, not the UTC one", () => {
     const zone = vi.spyOn(hilosTimeZone, 'get').mockReturnValue('Europe/Warsaw')

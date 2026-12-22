@@ -1656,6 +1656,7 @@ export {
   type HilosLegalAgreementTexts,
   type HilosLegalContext,
   createHilosLegalAgreementsStore,
+  formatHilosLegalClause,
   formatHilosLegalDate,
   formatHilosLegalAcceptanceDate,
   describeHilosLegalAgreements,

@@ -1,19 +1,26 @@
 <script setup lang="ts">
-import { type HilosLegalClause } from '@hilos/core/base'
-defineProps<{ clauses: HilosLegalClause[] }>()
+import { computed } from 'vue'
+import { formatHilosLegalClause, type HilosLegalClause } from '@hilos/core/base'
+const props = defineProps<{ clauses: HilosLegalClause[] }>()
+const formattedClauses = computed(() =>
+  props.clauses.map((clause) => ({
+    clause,
+    formatted: formatHilosLegalClause(clause),
+  })),
+)
 </script>
 
 <template>
   <ol class="ps-4 mb-0 text-break" data-id="legal-revision-text">
     <li
-      v-for="clause in clauses"
+      v-for="{ clause, formatted } in formattedClauses"
       :key="clause.clauseKey"
       class="mb-3"
       data-id="legal-revision-clause"
     >
-      <strong>{{ clause.statement }}.</strong>
+      <strong>{{ formatted.heading }}</strong>
       <p
-        v-for="(paragraph, index) in clause.text.split('\n\n')"
+        v-for="(paragraph, index) in formatted.paragraphs"
         :key="index"
         class="mb-2"
       >

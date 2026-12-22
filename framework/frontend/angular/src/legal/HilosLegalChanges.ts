@@ -1,6 +1,10 @@
 import { NgTemplateOutlet } from '@angular/common'
 import { ChangeDetectionStrategy, Component, input } from '@angular/core'
-import type { HilosLegalChange } from '@hilos/core/base'
+import {
+  formatHilosLegalClause,
+  type HilosLegalChange,
+  type HilosLegalSide,
+} from '@hilos/core/base'
 
 /** Responsive comparison retaining both sides inside each clause. */
 @Component({
@@ -10,6 +14,7 @@ import type { HilosLegalChange } from '@hilos/core/base'
   template: `
     <ng-template #clauseSide let-side>
       @if (side) {
+        @let formatted = formatSide(side);
         <div class="small text-body-secondary">
           {{
             side.source === 'standard'
@@ -17,8 +22,8 @@ import type { HilosLegalChange } from '@hilos/core/base'
               : 'Project deviation'
           }}
         </div>
-        <strong>{{ side.statement }}.</strong>
-        @for (paragraph of side.text.split('\\n\\n'); track $index) {
+        <strong>{{ formatted.heading }}</strong>
+        @for (paragraph of formatted.paragraphs; track $index) {
           <p class="mb-2">{{ paragraph }}</p>
         }
         @if (side.direction) {
@@ -107,4 +112,8 @@ export class HilosLegalChanges {
   readonly changes = input.required<HilosLegalChange[]>()
   readonly fromLabel = input.required<string>()
   readonly toLabel = input.required<string>()
+
+  protected formatSide(side: HilosLegalSide) {
+    return formatHilosLegalClause(side)
+  }
 }

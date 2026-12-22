@@ -303,6 +303,7 @@ const publicLegalValues = [
   'LEGAL_PUBLIC_DOCUMENT_COPY',
   'createHilosLegalPublicDocumentStore',
   'describeHilosLegalPublicDocumentReader',
+  'formatHilosLegalClause',
 ]
 const publicLegalTypes = [
   'HilosLegalPrivacy',
@@ -1589,6 +1590,9 @@ describe('core public entries', () => {
     expect(base.hilosLegalDocumentLabel('project-key')).toBe('project-key')
     expect(legalAgreements.hilosLegalDocumentLabel).toBe(
       legalDocumentLabel.hilosLegalDocumentLabel,
+    )
+    expect(base.formatHilosLegalClause).toBe(
+      legalAgreements.formatHilosLegalClause,
     )
     expect(base.hilosLegalDocumentLabel).toBe(
       legalDocumentLabel.hilosLegalDocumentLabel,

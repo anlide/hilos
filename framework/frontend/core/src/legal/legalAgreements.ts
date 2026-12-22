@@ -173,6 +173,24 @@ export function createHilosLegalAgreementsStore(context: HilosLegalContext) {
 
 export { hilosLegalDocumentLabel } from './legalDocumentLabel.js'
 
+/** Formats a legal clause heading and body paragraphs, dropping a standard opening paragraph that repeats the heading. */
+export function formatHilosLegalClause(side: HilosLegalSide): {
+  heading: string
+  paragraphs: string[]
+} {
+  const heading = side.statement.endsWith('.')
+    ? side.statement
+    : `${side.statement}.`
+  const paragraphs = side.text.split('\n\n')
+  return {
+    heading,
+    paragraphs:
+      side.source === 'standard' && paragraphs[0] === heading
+        ? paragraphs.slice(1)
+        : paragraphs,
+  }
+}
+
 /** Formats a revision's calendar date in the region's date template, without letting the reader's time zone move its day. */
 export function formatHilosLegalDate(date: string): string {
   return formatCalendarDay(date) ?? date

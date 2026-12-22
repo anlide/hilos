@@ -1,4 +1,8 @@
-import type { HilosLegalChange, HilosLegalSide } from '@hilos/core/base'
+import {
+  formatHilosLegalClause,
+  type HilosLegalChange,
+  type HilosLegalSide,
+} from '@hilos/core/base'
 
 export interface HilosLegalChangesProps {
   changes: HilosLegalChange[]
@@ -8,6 +12,7 @@ export interface HilosLegalChangesProps {
 
 function ClauseSide({ side }: { side: HilosLegalSide | null }) {
   if (!side) return <span className="text-body-secondary">Not present</span>
+  const formatted = formatHilosLegalClause(side)
   return (
     <>
       <div className="small text-body-secondary">
@@ -15,8 +20,8 @@ function ClauseSide({ side }: { side: HilosLegalSide | null }) {
           ? 'Hilos standard text'
           : 'Project deviation'}
       </div>
-      <strong>{side.statement}.</strong>
-      {side.text.split('\n\n').map((paragraph, index) => (
+      <strong>{formatted.heading}</strong>
+      {formatted.paragraphs.map((paragraph, index) => (
         <p key={index} className="mb-2">
           {paragraph}
         </p>

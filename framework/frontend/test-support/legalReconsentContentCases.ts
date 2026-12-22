@@ -74,6 +74,97 @@ export function registerLegalReconsentContentCases(
       )
     })
 
+    it('renders clause headings with one period and drops a repeated standard opening paragraph', async () => {
+      const standardClause = {
+        clauseKey: 'standard.data_breach',
+        standardStatement: 'You are told if your data leaks.',
+        source: 'standard' as const,
+        statement: 'You are told if your data leaks.',
+        text: 'You are told if your data leaks.\n\nIf personal data held by the service is exposed, you will be notified.',
+        direction: null,
+      }
+      const deviationBefore = {
+        source: 'deviation' as const,
+        statement: 'We notify you within 72 hours',
+        text: 'We notify you within 72 hours.\n\nNotices are sent to your account address.',
+        direction: 'stricter' as const,
+      }
+      const base = reconsentContent()
+      const content = {
+        ...base,
+        documents: base.documents.map((doc) =>
+          doc.document === 'terms'
+            ? {
+                ...doc,
+                clauses: [standardClause],
+                changes: [
+                  {
+                    clauseKey: standardClause.clauseKey,
+                    title: 'Data breach notice',
+                    kind: 'changed' as const,
+                    before: deviationBefore,
+                    after: {
+                      source: standardClause.source,
+                      statement: standardClause.statement,
+                      text: standardClause.text,
+                      direction: standardClause.direction,
+                    },
+                  },
+                ],
+              }
+            : doc,
+        ),
+      }
+      const readParagraphs = (container: Element) =>
+        Array.from(container.querySelectorAll('p'), (node) => node.textContent)
+
+      await withLegalReconsentView(
+        runner,
+        mount,
+        {
+          variant: 'window',
+          content,
+          view: { kind: 'text', document: 'terms' },
+          now: RECONSENT_NOW,
+        },
+        async ({ root, update }) => {
+          const clauses = root.querySelectorAll(
+            '[data-id="legal-revision-clause"]',
+          )
+          expect(clauses).toHaveLength(1)
+          expect(clauses[0]!.querySelector('strong')?.textContent).toBe(
+            'You are told if your data leaks.',
+          )
+          expect(readParagraphs(clauses[0]!)).toEqual([
+            'If personal data held by the service is exposed, you will be notified.',
+          ])
+
+          await update({ view: { kind: 'compare', document: 'terms' } })
+          for (const layout of ['legal-changes-wide', 'legal-changes-narrow']) {
+            const rows = get(root, layout).querySelectorAll(
+              '[data-id="legal-change-row"]',
+            )
+            expect(rows).toHaveLength(1)
+            const sides = Array.from(rows[0]!.children).slice(1)
+            expect(sides).toHaveLength(2)
+            expect(sides[0]!.querySelector('strong')?.textContent).toBe(
+              'We notify you within 72 hours.',
+            )
+            expect(readParagraphs(sides[0]!)).toEqual([
+              'We notify you within 72 hours.',
+              'Notices are sent to your account address.',
+            ])
+            expect(sides[1]!.querySelector('strong')?.textContent).toBe(
+              'You are told if your data leaks.',
+            )
+            expect(readParagraphs(sides[1]!)).toEqual([
+              'If personal data held by the service is exposed, you will be notified.',
+            ])
+          }
+        },
+      )
+    })
+
     it('words refusal by the current setting and closes it like Later', async () => {
       const shown: HilosLegalReconsentView[] = []
       const later: unknown[][] = []
