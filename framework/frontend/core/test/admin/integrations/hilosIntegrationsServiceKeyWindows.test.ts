@@ -25,7 +25,9 @@ import {
   serviceKeysPage,
   setAction,
 } from '../../../../test-support/integrationsServiceKeysFixtures.js'
+import { turnThePage } from '../../routing/turnThePage.js'
 
+const envKey = { ...providerKey, source: 'env' } satisfies HilosServiceKeyRow
 const releases: (() => void)[] = []
 afterEach(() => {
   for (const release of releases.splice(0).reverse()) release()
@@ -109,21 +111,25 @@ describe('Service key windows', () => {
 
     const old = windows.submitEdit()
     const oldRequest = backend.actionsSent().at(-1)
-    windows.close()
-    windows.openEditor(providerKey.code)
-    expect(windows.draft.get()).toBe('')
-    expect(windows.editError.get()).toBeNull()
+    windows.openReset(providerKey.code)
+    expect(windows.resetting.get()).toBeNull()
+    expect(windows.draft.get()).toBe('one sample value')
+    windows.dispose()
+    const { windows: replacement } = mountTable(backend)
+    replacement.openEditor(providerKey.code)
+    expect(replacement.draft.get()).toBe('')
+    expect(replacement.editError.get()).toBeNull()
     backend.reply({}, oldRequest)
     await old
-    expect(windows.editing.get()?.code).toBe(providerKey.code)
+    expect(replacement.editing.get()?.code).toBe(providerKey.code)
     expect(hilosToasts.toasts.get()).toEqual([])
 
-    windows.updateDraft('another sample value')
-    const current = windows.submitEdit()
+    replacement.updateDraft('another sample value')
+    const current = replacement.submitEdit()
     backend.reply({})
     await current
-    expect(windows.editing.get()).toBeNull()
-    expect(windows.draft.get()).toBe('')
+    expect(replacement.editing.get()).toBeNull()
+    expect(replacement.draft.get()).toBe('')
     expect(hilosToasts.toasts.get()).toMatchObject([
       { message: 'Google client secret replaced.', repeats: 1 },
     ])
@@ -135,15 +141,16 @@ describe('Service key windows', () => {
     windows.updateDraft('one sample value')
     const old = windows.submitEdit()
     const oldRequest = backend.actionsSent().at(-1)
-    windows.close()
-    windows.openEditor(providerKey.code)
+    windows.dispose()
+    const { windows: replacement } = mountTable(backend)
+    replacement.openEditor(providerKey.code)
 
     backend.reply('The service owner did not accept the value.', oldRequest)
     await old
 
-    expect(windows.editing.get()?.code).toBe(providerKey.code)
-    expect(windows.editError.get()).toBeNull()
-    expect(windows.busy.get()).toBe(false)
+    expect(replacement.editing.get()?.code).toBe(providerKey.code)
+    expect(replacement.editError.get()).toBeNull()
+    expect(replacement.busy.get()).toBe(false)
     expect(
       hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
         message,
@@ -284,7 +291,8 @@ describe('Service key windows', () => {
       },
     })
     backend.answerWindow([providerKey], null)
-    expect(windows.canConfirmReset.get()).toBe(false)
+    expect(windows.canConfirmReset.get()).toBe(true)
+    expect(windows.resetPreview.get()).toEqual(fresh)
     await windows.submitReset()
     expect(backend.actionsSent().at(-1)).toBe(activeWrite)
 
@@ -300,6 +308,127 @@ describe('Service key windows', () => {
     expect(windows.resetPreview.get()).toEqual(envPreview)
     expect(windows.canConfirmReset.get()).toBe(true)
   })
+
+  it('holds the confirmation through its own reset echo and judges the live row after refusal', async () => {
+    const explanationKey = { ...otherKey, source: 'env' } as const
+    const { backend, windows } = harness([providerKey, explanationKey])
+    windows.openReset(providerKey.code)
+    backend.reply({ reply: envPreview })
+    await Promise.resolve()
+
+    const pending = windows.submitReset()
+    backend.update(envKey)
+    const focus = backend.focusRequests()
+    windows.close()
+    windows.openEditor(providerKey.code)
+    windows.openReset(explanationKey.code)
+    windows.openExplanation(explanationKey.code)
+    expect(backend.focusRequests()).toEqual(focus)
+    expect(windows.editing.get()).toBeNull()
+    expect(windows.resetting.get()).toEqual(providerKey)
+    expect(windows.resetSource.get()).toBe('here')
+    expect(windows.resetInfo.get()).toEqual(envPreview)
+    expect(windows.resetPreview.get()).toEqual(envPreview)
+    expect(windows.resetUnavailable.get()).toBeNull()
+    expect(windows.canConfirmReset.get()).toBe(true)
+    expect(windows.readingReset.get()).toBe(false)
+
+    const refusal = 'The default changed. Review the reset again.'
+    backend.reply(refusal)
+    await pending
+    expect(windows.busy.get()).toBe(false)
+    expect(windows.resetting.get()).toEqual(envKey)
+    expect(windows.resetPreview.get()).toBeNull()
+    expect(windows.resetError.get()).toBe(refusal)
+    expect(windows.resetUnavailable.get()).toBe('Already reset elsewhere.')
+    expect(windows.canConfirmReset.get()).toBe(false)
+    expect(backend.actionsSent().map(({ action }) => action)).toEqual([
+      resetInfoAction,
+      resetAction,
+    ])
+  })
+
+  it.each([
+    ['source changed', 'Already reset elsewhere.'],
+    ['row removed', 'This key is no longer available.'],
+    ['no longer settable', 'This key is no longer available.'],
+  ] as const)(
+    'keeps the first reset notice after %s until reopening',
+    async (change, notice) => {
+      const { backend, windows } = harness()
+      windows.openReset(providerKey.code)
+      backend.reply({ reply: envPreview })
+      await Promise.resolve()
+      expect(windows.canConfirmReset.get()).toBe(true)
+
+      if (change === 'source changed') backend.update(envKey)
+      else if (change === 'no longer settable')
+        backend.update({ ...providerKey, settable: false })
+      else backend.remove(providerKey.code)
+      expect(windows.resetUnavailable.get()).toBe(notice)
+
+      backend.update(envKey)
+      backend.answerWindow([providerKey], null)
+      expect(windows.resetUnavailable.get()).toBe(notice)
+      expect(windows.canConfirmReset.get()).toBe(false)
+      await windows.submitReset()
+      expect(backend.actionsSent()).toHaveLength(1)
+
+      windows.close()
+      expect(windows.resetUnavailable.get()).toBeNull()
+      windows.openReset(providerKey.code)
+      expect(windows.resetUnavailable.get()).toBeNull()
+      expect(backend.actionsSent()).toHaveLength(2)
+      backend.reply({ reply: envPreview })
+      await Promise.resolve()
+      expect(windows.canConfirmReset.get()).toBe(true)
+    },
+  )
+
+  it.each(['success', 'refusal'] as const)(
+    'closes an in-flight reset on a page turn and isolates its late %s',
+    async (outcome) => {
+      const { backend, windows } = harness([providerKey, otherKey])
+      windows.openReset(providerKey.code)
+      backend.reply({ reply: envPreview })
+      await Promise.resolve()
+      const old = windows.submitReset()
+      const oldRequest = backend.actionsSent().at(-1)
+
+      turnThePage()
+      expect(windows.resetting.get()).toBeNull()
+      expect(windows.resetPreview.get()).toBeNull()
+      expect(windows.busy.get()).toBe(false)
+      expect(backend.focusRequests().at(-1)?.rowKey).toBe('')
+
+      windows.openReset(otherKey.code)
+      const otherPreview = { ...envPreview, afterSource: 'none' } as const
+      backend.reply({ reply: otherPreview })
+      await Promise.resolve()
+      const current = windows.submitReset()
+      const refusal = 'The default changed. Review the reset again.'
+      backend.reply(
+        outcome === 'success' ? { message: 'Old reset.' } : refusal,
+        oldRequest,
+      )
+      await old
+
+      expect(windows.resetting.get()).toEqual(otherKey)
+      expect(windows.resetPreview.get()).toEqual(otherPreview)
+      expect(windows.busy.get()).toBe(true)
+      expect(windows.resetError.get()).toBeNull()
+      expect(hilosToasts.toasts.get().map(({ message }) => message)).toEqual(
+        outcome === 'refusal' ? [refusal] : [],
+      )
+      expect(backend.actionsSent()).toHaveLength(4)
+      backend.reply({ message: 'Service key reset.' })
+      await current
+      expect(windows.resetting.get()).toBeNull()
+      expect(hilosToasts.toasts.get().at(-1)?.message).toBe(
+        'Service key reset.',
+      )
+    },
+  )
 
   it.each(['handoff', 'refusal', 'freeze'] as const)(
     'invalidates an in-flight forecast on %s and rereads only after the applicable window',
@@ -322,6 +451,7 @@ describe('Service key windows', () => {
       await Promise.resolve()
       expect(windows.resetting.get()?.code).toBe(providerKey.code)
       expect(windows.resetPreview.get()).toBeNull()
+      expect(windows.resetUnavailable.get()).toBeNull()
       expect(windows.canConfirmReset.get()).toBe(false)
       expect(backend.actionsSent()).toHaveLength(1)
 

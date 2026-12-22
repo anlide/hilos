@@ -29,6 +29,7 @@ import {
 } from '@hilos/core/base'
 import {
   createHilosOauthProviderFieldEdit,
+  createHilosOauthProviderFieldReset,
   createHilosOAuthProviderFields,
   createHilosOAuthProviderHead,
   createHilosOAuthProviderSummary,
@@ -39,7 +40,16 @@ import {
   type HilosOAuthProviderHead,
   type HilosSecurityOauthContext,
 } from '@hilos/core/admin/security'
-import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
+import {
+  computed,
+  effectScope,
+  inject,
+  onMounted,
+  onScopeDispose,
+  proxyRefs,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import ConflictActions from '../../ConflictActions.vue'
 import ConflictHeader from '../../ConflictHeader.vue'
@@ -80,64 +90,113 @@ const integrationsSecretsPath = computed(() =>
 
 // Both tables follow the full key restored from the route name. Navigation
 // sets their provider filter again and asks the server for its windows.
+const { currentRoute, pageLoading } = router
 const providerSignal = computedSignal(() =>
   hilosOAuthProviderKey(
-    (router.currentRoute.get().params.providerId as string | undefined) ?? '',
+    (currentRoute.get().params.providerId as string | undefined) ?? '',
   ),
 )
 const providerKey = useSignal(providerSignal)
 
-const summary = createHilosOAuthProviderSummary(props.context, providerSignal)
-const fields = createHilosOAuthProviderFields(props.context, providerSignal)
-const actions = createHilosSecurityOauthActions(props.context)
-const { sendProviderReset } = actions
+/** Bind the tables and their windows to one project context. */
+function bindContext(context: HilosSecurityOauthContext) {
+  const summary = createHilosOAuthProviderSummary(context, providerSignal)
+  const fields = createHilosOAuthProviderFields(context, providerSignal)
+  const actions = createHilosSecurityOauthActions(context)
+  const editor = createHilosOauthProviderFieldEdit(fields.controller, actions)
+  const resetter = createHilosOauthProviderFieldReset(
+    context,
+    fields.controller,
+    actions,
+    providerSignal,
+  )
+  const firstHead = createHilosOAuthProviderHead(context)
+  const headSignal = computedSignal<HilosOAuthProviderHead | null | undefined>(
+    () => {
+      if (
+        context.scopes.page()?.key !== HilosPages.SECURITY_OAUTH_PROVIDER ||
+        currentRoute.get().page !== HilosPages.SECURITY_OAUTH_PROVIDER ||
+        pageLoading.get()
+      ) {
+        return undefined
+      }
+      const snapshot = firstHead.get()
+      if (snapshot === null || snapshot === undefined) return snapshot
+      const key = providerSignal.get()
+      if (snapshot.providerKey !== key) return undefined
 
+      // A table window may still belong to the previous provider. Only this
+      // route's row can take over from its complete first-answer head.
+      return (
+        summary.controller.rows
+          .get()
+          .find(({ row }) => row?.providerKey === key)?.row ?? snapshot
+      )
+    },
+  )
+  const unbindName = bindPageInstanceName(
+    context.scopes,
+    HilosPages.SECURITY_OAUTH_PROVIDER,
+    computedSignal(() => headSignal.get()?.label),
+  )
+  onScopeDispose(unbindName)
+
+  onScopeDispose(() => {
+    editor.dispose()
+    resetter.dispose()
+    summary.dispose()
+    fields.dispose()
+  })
+  return proxyRefs({
+    fields,
+    editor,
+    resetter,
+    summaryRows: useSignal(summary.controller.rows),
+    head: useSignal(headSignal),
+    opened: useSignal(editor.opened),
+    editRow: useSignal(editor.row),
+    editForm: useSignal(editor.form),
+    live: useSignal(editor.state),
+    editNoticeText: useSignal(editor.noticeText),
+    editSaveLabel: useSignal(editor.saveLabel),
+    saveAvailable: useSignal(editor.saveAvailable),
+    editSaving: useSignal(editor.saving),
+    resetOpen: useSignal(resetter.openState),
+    resetRow: useSignal(resetter.target),
+    resetShown: useSignal(resetter.shown),
+    resetSaving: useSignal(resetter.saving),
+    resetAvailable: useSignal(resetter.submitAvailable),
+    resetNotice: useSignal(resetter.notice),
+    start() {
+      summary.start()
+      fields.start()
+      editor.start()
+      resetter.start()
+    },
+  })
+}
+
+let contextScope = effectScope()
+const page = shallowRef(contextScope.run(() => bindContext(props.context))!)
 onMounted(() => {
-  summary.start()
-  fields.start()
-  editor.start()
+  page.value.start()
+  watch(
+    () => props.context,
+    (context) => {
+      contextScope.stop()
+      contextScope = effectScope()
+      page.value = contextScope.run(() => bindContext(context))!
+      page.value.start()
+    },
+    { flush: 'sync' },
+  )
 })
-onUnmounted(() => {
-  editor.dispose()
-  summary.dispose()
-  fields.dispose()
-})
+onScopeDispose(() => contextScope.stop())
 
-const summaryRows = useSignal(summary.controller.rows)
 /** The route provider's own row, or null until it arrives (or when it is not declared). */
-const provider = computed(() => summaryRows.value[0]?.row ?? null)
-const firstHead = createHilosOAuthProviderHead(props.context)
-const headSignal = computedSignal<HilosOAuthProviderHead | null | undefined>(
-  () => {
-    if (
-      props.context.scopes.page()?.key !== HilosPages.SECURITY_OAUTH_PROVIDER ||
-      router.currentRoute.get().page !== HilosPages.SECURITY_OAUTH_PROVIDER ||
-      router.pageLoading.get()
-    ) {
-      return undefined
-    }
-    const snapshot = firstHead.get()
-    if (snapshot === null || snapshot === undefined) return snapshot
-    const key = providerSignal.get()
-    if (snapshot.providerKey !== key) return undefined
-
-    // A table window may still belong to the previous provider. Only this
-    // route's row can take over from its complete first-answer head.
-    return (
-      summary.controller.rows.get().find(({ row }) => row?.providerKey === key)
-        ?.row ?? snapshot
-    )
-  },
-)
-const head = useSignal(headSignal)
-const unbindName = bindPageInstanceName(
-  props.context.scopes,
-  HilosPages.SECURITY_OAUTH_PROVIDER,
-  computedSignal(() => headSignal.get()?.label),
-)
-onUnmounted(unbindName)
+const provider = computed(() => page.value.summaryRows[0]?.row ?? null)
 /** Only an explicit first-answer null declares an unknown provider. */
-const notFound = computed(() => head.value === null)
+const notFound = computed(() => page.value.head === null)
 
 /** The source badge label: where a value comes from. */
 const SOURCE_LABEL: Record<string, string> = {
@@ -146,66 +205,35 @@ const SOURCE_LABEL: Record<string, string> = {
   default: 'Default',
 }
 
-// Edit dialog: one field of the provider, as the core window has it; this view
-// binds the input.
-const editor = createHilosOauthProviderFieldEdit(fields.controller, actions)
-const opened = useSignal(editor.opened)
+const editor = computed(() => page.value.editor)
 const editOpen = computed({
-  get: () => opened.value,
+  get: () => page.value.opened,
   set: (next: boolean) => {
-    if (!next) editor.close()
+    if (!next) editor.value.close()
   },
 })
-const editRow = useSignal(editor.row)
-const editForm = useSignal(editor.form)
-const live = useSignal(editor.state)
-const editNoticeText = useSignal(editor.noticeText)
-const editSaveLabel = useSignal(editor.saveLabel)
-const saveAvailable = useSignal(editor.saveAvailable)
-// The session's save in flight: nothing closes the dialog and its body stays
-// locked until the reply, and Cancel waits with it.
-const editSaving = useSignal(editor.saving)
 const editValue = computed({
-  get: () => editForm.value.value,
-  set: (typed: string) => editor.setForm({ value: typed }),
+  get: () => page.value.editForm.value,
+  set: (typed: string) => editor.value.setForm({ value: typed }),
 })
-const editAction = useTrackedAction()
-const {
-  busy: editBusy,
-  run: runEditAction,
-  clearError: clearEditError,
-} = editAction
-const editNotice = computed(() => live.value.notice?.kind ?? null)
+const editAction = shallowRef(useTrackedAction())
+const editBusy = computed(() => editAction.value.busy.value)
+const editNotice = computed(() => page.value.live.notice?.kind ?? null)
 const editTitle = computed(() =>
-  editRow.value ? `Edit · ${editRow.value.label}` : 'Edit field',
+  page.value.editRow ? `Edit · ${page.value.editRow.label}` : 'Edit field',
 )
-// The live row the open reset dialog is about: the row the table holds in
-// focus, which the server follows wherever it goes; undefined once the row is
-// gone.
-const liveRow = useSignal(fields.controller.focusedRow)
+const resetter = computed(() => page.value.resetter)
+const resetAction = shallowRef(useTrackedAction())
 
-// Reset dialog: one field back to env / the recipe, only on confirm. It reads the
-// same live row the edit dialog does — one dialog is open at a time, and the
-// focus is one.
-const resetOpen = ref(false)
-const resetRow = ref<HilosOAuthFieldRow | null>(null)
-const resetAction = useTrackedAction()
-const {
-  busy: resetBusy,
-  run: runResetAction,
-  clearError: clearResetError,
-} = resetAction
-const resetShown = computed(() => liveRow.value ?? resetRow.value)
-const resetGone = computed(
-  () => liveRow.value === undefined || liveRow.value.source !== 'db',
-)
-// Warn only when this reset removes a required value from a ready provider.
-const resetStopsSignIn = computed(
-  () =>
-    !resetGone.value &&
-    provider.value?.configured === true &&
-    resetShown.value?.field === 'client_id' &&
-    !resetShown.value.defaultSetState,
+// Resetting the client id may take a configured provider off the sign-in page.
+const heldResetStopsSignIn = shallowRef(false)
+const resetStopsSignIn = computed(() =>
+  page.value.resetSaving
+    ? heldResetStopsSignIn.value
+    : page.value.resetNotice === null &&
+      provider.value?.configured === true &&
+      page.value.resetShown?.field === 'client_id' &&
+      !page.value.resetShown.defaultSetState,
 )
 
 /** What the reset dialog shows as the value now. */
@@ -214,29 +242,36 @@ function resetNowText(row: HilosOAuthFieldRow): string {
 }
 
 function openEdit(row: HilosOAuthFieldRow): void {
+  if (resetter.value.saving.get()) return
+  resetter.value.close()
   // The window takes the row into focus, so the dialog edits the latest
   // committed row and follows it from here; a row that is gone declines to open.
-  clearEditError()
-  editor.open(row.key)
+  const window = editor.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => editAction.value === action && window.opened.get(),
+    })
+    editAction.value = action
+  }
 }
 
 function closeEdit(): void {
-  editor.close()
+  editor.value.close()
 }
 
 function acceptMine(): void {
-  editor.keepMine()
+  editor.value.keepMine()
 }
 
 function acceptTheirs(): void {
-  editor.takeTheirs()
+  editor.value.takeTheirs()
 }
 
 // Save and Enter go through the window's one door: it refuses, closes an
 // unchanged draft, or dispatches the tracked action and closes on its
 // `::success` reply; a refusal stays in the dialog.
 function submitEdit(): void {
-  void editor.save(runEditAction)
+  void editor.value.save(editAction.value.run)
 }
 
 /** Whether a stored value is in force — the only one a reset removes. */
@@ -254,30 +289,25 @@ function resetReason(row: HilosOAuthFieldRow): Hideable<string | null> {
 }
 
 function openReset(row: HilosOAuthFieldRow): void {
-  // Flush pending and take the row into focus; a row that is gone declines to
-  // open.
-  const fresh = fields.controller.focusRow(row.key)
-  if (!fresh) {
-    return
+  if (editor.value.saving.get()) return
+  editor.value.close()
+  const window = resetter.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => resetAction.value === action && window.openState.get(),
+    })
+    resetAction.value = action
   }
-  clearResetError()
-  resetRow.value = fresh
-  resetOpen.value = true
 }
 
 function closeReset(): void {
-  resetOpen.value = false
-  fields.controller.releaseFocus()
+  resetter.value.close()
 }
 
-async function submitReset(): Promise<void> {
-  const row = resetRow.value
-  if (!row || resetBusy.value || resetGone.value) {
-    return
-  }
-  if (await runResetAction(sendProviderReset(row.providerKey, row.field))) {
-    closeReset()
-  }
+function submitReset(): void {
+  if (!resetter.value.canSubmit.get()) return
+  heldResetStopsSignIn.value = resetStopsSignIn.value
+  void resetter.value.submit(resetAction.value.run)
 }
 </script>
 
@@ -285,12 +315,12 @@ async function submitReset(): Promise<void> {
   <HilosAdminPage :page="HilosPages.SECURITY_OAUTH_PROVIDER" head-kind="entity">
     <template #head-visual>
       <span
-        v-if="head"
+        v-if="page.head"
         class="bg-body-secondary rounded-circle d-inline-flex align-items-center justify-content-center flex-shrink-0 p-3 fs-3 lh-1"
         aria-hidden="true"
       >
         <i
-          :class="hilosAuthMethodIcon(head.providerKey)"
+          :class="hilosAuthMethodIcon(page.head.providerKey)"
           aria-hidden="true"
           data-id="oauth-provider-head-icon"
         ></i>
@@ -298,10 +328,10 @@ async function submitReset(): Promise<void> {
     </template>
     <template #head-badges>
       <span
-        v-if="head"
+        v-if="page.head"
         class="badge"
         :class="
-          head.configured
+          page.head.configured
             ? 'text-bg-success-subtle text-success-emphasis'
             : 'text-bg-warning-subtle text-warning-emphasis'
         "
@@ -309,19 +339,25 @@ async function submitReset(): Promise<void> {
       >
         <i
           :class="
-            head.configured
+            page.head.configured
               ? 'bi bi-check-circle me-1'
               : 'bi bi-exclamation-triangle me-1'
           "
           aria-hidden="true"
         ></i>
-        {{ head.configured ? 'Configured' : `${head.missingFields} missing` }}
+        {{
+          page.head.configured
+            ? 'Configured'
+            : `${page.head.missingFields} missing`
+        }}
       </span>
     </template>
     <template #head-description>
-      <p v-if="head" class="text-body-secondary mb-0">
+      <p v-if="page.head" class="text-body-secondary mb-0">
         Provider
-        <code data-id="oauth-provider-head-key">{{ head.providerKey }}</code>
+        <code data-id="oauth-provider-head-key">{{
+          page.head.providerKey
+        }}</code>
       </p>
     </template>
     <div
@@ -334,9 +370,9 @@ async function submitReset(): Promise<void> {
       <code>{{ providerKey }}</code
       >.
     </div>
-    <HilosSkeleton v-else-if="head === undefined" />
+    <HilosSkeleton v-else-if="page.head === undefined" />
     <template v-else>
-      <HilosViewportTable :controller="fields.controller">
+      <HilosViewportTable :controller="page.fields.controller">
         <template #cell-field="{ row }">
           <div class="fw-semibold">{{ row.label }}</div>
           <code class="small text-body-secondary">{{ row.field }}</code>
@@ -449,18 +485,18 @@ async function submitReset(): Promise<void> {
 
     <HilosModal
       v-model="editOpen"
-      :confirm-on-close="live.dirty"
-      :busy="editSaving"
+      :confirm-on-close="page.live.dirty"
+      :busy="page.editSaving"
       :aria-label="editTitle"
       @cancel="closeEdit"
     >
       <template #header>
-        <ConflictHeader :title="editTitle" :conflict="live.conflict" />
+        <ConflictHeader :title="editTitle" :conflict="page.live.conflict" />
       </template>
       <HilosActionError :action="editAction" details-title="Couldn't save" />
-      <form v-if="editRow" @submit.prevent="submitEdit">
+      <form v-if="page.editRow" @submit.prevent="submitEdit">
         <label class="form-label" for="hilos-oauth-field-input">
-          {{ editRow.label }}
+          {{ page.editRow.label }}
         </label>
         <input
           id="hilos-oauth-field-input"
@@ -473,15 +509,15 @@ async function submitReset(): Promise<void> {
         />
         <HilosEditNotice
           :kind="editNotice"
-          :text="editNoticeText"
+          :text="page.editNoticeText"
           data-id="hilos-oauth-field-edit-notice"
         />
       </form>
       <template #actions="{ requestClose }">
         <ConflictActions
-          :conflict="live.conflict"
-          :disable-save="!saveAvailable"
-          :save-label="editSaveLabel"
+          :conflict="page.live.conflict"
+          :disable-save="!page.saveAvailable"
+          :save-label="page.editSaveLabel"
           @save="submitEdit"
           @accept-mine="acceptMine"
           @accept-theirs="acceptTheirs"
@@ -490,7 +526,7 @@ async function submitReset(): Promise<void> {
             <button
               type="button"
               class="btn btn-secondary"
-              :disabled="editSaving"
+              :disabled="page.editSaving"
               @click="requestClose"
             >
               Cancel
@@ -504,7 +540,7 @@ async function submitReset(): Promise<void> {
               data-id="hilos-oauth-field-save"
               @click="onSave"
             >
-              {{ editSaveLabel }}
+              {{ page.editSaveLabel }}
             </LoadingButton>
           </template>
         </ConflictActions>
@@ -512,24 +548,24 @@ async function submitReset(): Promise<void> {
     </HilosModal>
 
     <HilosModal
-      v-model="resetOpen"
-      :title="resetRow ? `Reset · ${resetRow.label}` : 'Reset field'"
-      :busy="resetBusy"
+      :model-value="page.resetOpen"
+      :title="page.resetRow ? `Reset · ${page.resetRow.label}` : 'Reset field'"
+      :busy="page.resetSaving"
       initial-focus="dialog"
-      @cancel="closeReset"
+      @update:model-value="closeReset"
     >
       <HilosActionError
         :action="resetAction"
         details-title="Couldn't reset the field"
       />
-      <dl v-if="resetShown" class="row mb-0">
+      <dl v-if="page.resetShown" class="row mb-0">
         <dt class="col-4">Now</dt>
         <dd class="col-8 text-break" data-id="hilos-oauth-field-reset-now">
-          {{ resetNowText(resetShown) }}
+          {{ resetNowText(page.resetShown) }}
         </dd>
         <dt class="col-4">Back to</dt>
         <dd class="col-8 text-break" data-id="hilos-oauth-field-reset-default">
-          <HilosHideable :value="resetShown.defaultValue">
+          <HilosHideable :value="page.resetShown.defaultValue">
             <template #default="{ value }">
               {{ hilosOauthFieldDisplayValue(value) }}
             </template>
@@ -538,7 +574,7 @@ async function submitReset(): Promise<void> {
           <span
             class="badge text-bg-secondary-subtle text-secondary-emphasis ms-2"
           >
-            {{ SOURCE_LABEL[resetShown.defaultSource] }}
+            {{ SOURCE_LABEL[page.resetShown.defaultSource] }}
           </span>
         </dd>
       </dl>
@@ -556,26 +592,24 @@ async function submitReset(): Promise<void> {
           offered.
         </p>
       </div>
-      <p
-        v-if="resetGone"
-        class="mb-0 mt-2 text-body-secondary"
+      <HilosEditNotice
+        :kind="page.resetNotice?.kind ?? null"
+        :text="page.resetNotice?.text ?? ''"
         data-id="hilos-oauth-field-reset-gone"
-      >
-        Already reset elsewhere.
-      </p>
+      />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="resetBusy"
+          :disabled="page.resetSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="resetBusy"
-          :disabled="resetGone"
+          :loading="page.resetSaving"
+          :disabled="!page.resetAvailable"
           data-id="hilos-oauth-field-reset-confirm"
           @click="submitReset"
         >

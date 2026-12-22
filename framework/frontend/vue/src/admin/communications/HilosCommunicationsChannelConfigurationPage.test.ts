@@ -11,6 +11,7 @@ import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
+  hilosToasts,
   lazyPage,
   ScopeManager,
   bindAdminAccess,
@@ -30,7 +31,9 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
+  TableViewportDescriptor,
 } from '@hilos/core/base'
+import { registerCommunicationsFieldResetCases } from '../../../../test-support/communicationsResetConfirmationCases.js'
 
 import HilosCommunicationsChannelConfigurationPage from './HilosCommunicationsChannelConfigurationPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
@@ -105,7 +108,11 @@ function seededContext(initial: FieldSlot[]): {
   pushUpdate: (next: FieldSlot) => void
   pushRemove: () => void
   pushLeave: (next: FieldSlot) => void
-  answer: (outcome: 'success' | 'fail', errorCode?: string) => void
+  answer: (
+    outcome: 'success' | 'fail',
+    errorCode?: string,
+    requestIndex?: number,
+  ) => void
   sent: Array<{
     action: string
     payload: Record<string, unknown>
@@ -119,10 +126,15 @@ function seededContext(initial: FieldSlot[]): {
   scopes.openPage(HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION)
   const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (): void => {
+  const serveWindow = (
+    page: string = HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
+    tableKey: string = TABLE,
+    descriptor?: TableViewportDescriptor,
+  ): void => {
     const data = {
-      page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
-      tableKey: TABLE,
+      page,
+      tableKey,
+      requestId: descriptor?.requestId,
       rows: rows.map((field) => ({
         rowKey: `notifications.channel.${field.channel}.${field.field}`,
         slots: { field },
@@ -145,8 +157,12 @@ function seededContext(initial: FieldSlot[]): {
     },
     unregisterTableWindow(): void {},
     tableWindowDescriptors: () => ({}),
-    sendTableViewport(): boolean {
-      serveWindow()
+    sendTableViewport(
+      page: string,
+      tableKey: string,
+      descriptor: TableViewportDescriptor,
+    ): boolean {
+      serveWindow(page, tableKey, descriptor)
 
       return true
     },
@@ -260,8 +276,12 @@ function seededContext(initial: FieldSlot[]): {
       }
     },
     // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail', errorCode?: string): void {
-      const last = sent[sent.length - 1]
+    answer(
+      outcome: 'success' | 'fail',
+      errorCode?: string,
+      requestIndex = sent.length - 1,
+    ): void {
+      const last = sent[requestIndex]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
@@ -588,6 +608,39 @@ describe('HilosCommunicationsChannelConfigurationPage edit modal', () => {
   })
 })
 
+it('leaves a late edit refusal with its original context', async () => {
+  const old = seededContext([fromField('+1000')])
+  const next = seededContext([fromField('+2000')])
+  await openModal(old.context)
+  await typeDraft('+mine')
+  saveButton().click()
+  await nextTick()
+  expect(old.sent).toHaveLength(1)
+
+  await mounted.at(-1)!.setProps({ context: markRaw(next.context) })
+  expect(modalEl('modal')).toBeNull()
+  expect(old.focus).toEqual([ROW_KEY, ''])
+  const nextEdit = editButton()
+  expect(nextEdit).not.toBeNull()
+  nextEdit.click()
+  await nextTick()
+  expect(next.focus).toEqual([ROW_KEY])
+
+  const toast = vi.spyOn(hilosToasts, 'push')
+  try {
+    old.answer('fail')
+    await flushPromises()
+    expect(modalEl('modal')).not.toBeNull()
+    expect(modalEl('hilos-action-error')).toBeNull()
+    expect(toast).toHaveBeenCalledWith('The channel refused the reset.', {
+      severity: 'error',
+    })
+  } finally {
+    toast.mockRestore()
+    hilosToasts.clear()
+  }
+})
+
 describe('HilosCommunicationsChannelConfigurationPage surface', () => {
   it('keeps the real shared channel head above the fields and leaves test sending to Overview', async () => {
     const { context } = seededContext([fromField('+1000')])
@@ -776,6 +829,45 @@ describe('HilosCommunicationsChannelConfigurationPage surface', () => {
 })
 
 describe('HilosCommunicationsChannelConfigurationPage reset dialog', () => {
+  registerCommunicationsFieldResetCases({ expect, it, vi }, async () => {
+    const h = seededContext([fromField('+1000')])
+    const nav = router(h.context.scopes)
+    const view = await mountPage(h.context, nav)
+    async function run(operation: () => void) {
+      operation()
+      await settle()
+    }
+    const replaceContext = async () => {
+      const next = seededContext([fromField('+2000')])
+      await view.setProps({ context: markRaw(next.context) })
+      await settle()
+    }
+    const currentRoute = nav.currentRoute as ReturnType<
+      typeof createSignal<PageRouteMatch>
+    >
+    const original = currentRoute.get()
+    return {
+      sent: h.sent,
+      focus: h.focus,
+      run,
+      resetElsewhere: () => h.pushUpdate(fromField('+env', 'env')),
+      restoreOverride: () => h.pushUpdate(fromField('+1000')),
+      typeDraft: (value) =>
+        run(() => {
+          const input = valueInput()
+          input.value = value
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        }),
+      leave: () =>
+        currentRoute.set({ ...original, params: { channelId: 'email' } }),
+      revisit: () => currentRoute.set(original),
+      replaceContext,
+      answer: (success, requestIndex) =>
+        run(() =>
+          h.answer(success ? 'success' : 'fail', undefined, requestIndex),
+        ),
+    }
+  })
   function resetButton(): HTMLButtonElement {
     return document.querySelector(
       'table [data-id="hilos-channel-field-reset-from"]',

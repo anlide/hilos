@@ -5,12 +5,20 @@ import { HilosPages } from '@hilos/core/base'
 import {
   createHilosChannelFrame,
   createHilosChannelFrameEdit,
+  createHilosChannelFrameReset,
   createHilosChannelSummary,
   createHilosCommunicationsActions,
-  LETTER_FRAME_FIELD,
   type HilosCommunicationsContext,
 } from '@hilos/core/admin/communications'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import {
+  computed,
+  effectScope,
+  onMounted,
+  onScopeDispose,
+  proxyRefs,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import ConflictActions from '../../ConflictActions.vue'
 import ConflictHeader from '../../ConflictHeader.vue'
@@ -25,57 +33,122 @@ import { useTrackedAction } from '../../useTrackedAction.js'
 import HilosCommunicationsChannelHead from './HilosCommunicationsChannelHead.vue'
 
 const props = defineProps<{ context: HilosCommunicationsContext }>()
-const summary = createHilosChannelSummary(props.context)
-const source = createHilosChannelFrame(props.context)
-const frame = useSignal(source)
-const actions = createHilosCommunicationsActions(props.context)
-const editor = createHilosChannelFrameEdit(source, actions)
-onMounted(editor.start)
-onUnmounted(editor.dispose)
-const opened = useSignal(editor.opened)
+function bindContext(context: HilosCommunicationsContext) {
+  const summary = createHilosChannelSummary(context)
+  const source = createHilosChannelFrame(context)
+  const actions = createHilosCommunicationsActions(context)
+  const editor = createHilosChannelFrameEdit(source, actions)
+  const resetter = createHilosChannelFrameReset(context, source, actions)
+
+  onScopeDispose(() => {
+    editor.dispose()
+    resetter.dispose()
+  })
+
+  return proxyRefs({
+    summary,
+    frame: useSignal(source),
+    editor,
+    resetter,
+    opened: useSignal(editor.opened),
+    form: useSignal(editor.form),
+    live: useSignal(editor.state),
+    notice: useSignal(editor.noticeText),
+    saveLabel: useSignal(editor.saveLabel),
+    canSave: useSignal(editor.saveAvailable),
+    saving: useSignal(editor.saving),
+    resetOpen: useSignal(resetter.openState),
+    resetShown: useSignal(resetter.shown),
+    resetSaving: useSignal(resetter.saving),
+    resetAvailable: useSignal(resetter.submitAvailable),
+    resetNotice: useSignal(resetter.notice),
+    start() {
+      editor.start()
+      resetter.start()
+    },
+  })
+}
+
+let contextScope = effectScope()
+const page = shallowRef(contextScope.run(() => bindContext(props.context))!)
+onMounted(() => {
+  page.value.start()
+  watch(
+    () => props.context,
+    (context) => {
+      contextScope.stop()
+      contextScope = effectScope()
+      page.value = contextScope.run(() => bindContext(context))!
+      page.value.start()
+    },
+    { flush: 'sync' },
+  )
+})
+onScopeDispose(() => contextScope.stop())
+
+const editor = computed(() => page.value.editor)
 const editOpen = computed({
-  get: () => opened.value,
+  get: () => page.value.opened,
   set: (next: boolean) => {
-    if (!next) editor.close()
+    if (!next) editor.value.close()
   },
 })
-const form = useSignal(editor.form)
-const live = useSignal(editor.state)
-const notice = useSignal(editor.noticeText)
-const saveLabel = useSignal(editor.saveLabel)
-const canSave = useSignal(editor.saveAvailable)
-const saving = useSignal(editor.saving)
-const html = computed({
-  get: () => form.value.html,
-  set: (value: string) => editor.patchForm({ html: value }),
+const resetter = computed(() => page.value.resetter)
+const resetOpen = computed({
+  get: () => page.value.resetOpen,
+  set: (next: boolean) => {
+    if (!next) resetter.value.close()
+  },
 })
-const edit = useTrackedAction()
-const reset = useTrackedAction()
-const resetOpen = ref(false)
-const resetGone = computed(() => frame.value?.source !== 'settings')
-const sourceLabel = computed(() =>
-  frame.value
-    ? { settings: 'Override', project: 'Project', default: 'Default' }[
-        frame.value.source
-      ]
-    : '',
-)
-const incomingHtml = computed(() => live.value.fields.html.incoming)
+const resetAction = shallowRef(useTrackedAction())
+
+const frame = computed(() => page.value.frame)
+const html = computed({
+  get: () => page.value.form.html,
+  set: (value: string) => editor.value.patchForm({ html: value }),
+})
+const edit = shallowRef(useTrackedAction())
+const SOURCE_LABEL = {
+  settings: 'Override',
+  project: 'Project',
+  default: 'Default',
+}
+const resetSourceLabel = computed(() => {
+  const shown = page.value.resetShown
+  return shown ? SOURCE_LABEL[shown.source] : ''
+})
+const incomingHtml = computed(() => page.value.live.fields.html.incoming)
+
 function openEdit(): void {
-  edit.clearError()
-  editor.open()
+  if (resetter.value.saving.get()) return
+  resetter.value.close()
+  const window = editor.value
+  if (window.open()) {
+    const action = useTrackedAction({
+      isCurrent: () => edit.value === action && window.opened.get(),
+    })
+    edit.value = action
+  }
 }
+
 function submitEdit(): void {
-  void editor.save(edit.run)
+  void editor.value.save(edit.value.run)
 }
+
 function openReset(): void {
-  reset.clearError()
-  resetOpen.value = true
+  if (editor.value.saving.get()) return
+  editor.value.close()
+  const window = resetter.value
+  if (window.open()) {
+    const action = useTrackedAction({
+      isCurrent: () => resetAction.value === action && window.openState.get(),
+    })
+    resetAction.value = action
+  }
 }
-async function submitReset(): Promise<void> {
-  if (reset.busy.value || resetGone.value) return
-  if (await reset.run(actions.sendChannelReset('email', LETTER_FRAME_FIELD)))
-    resetOpen.value = false
+
+function submitReset(): void {
+  void resetter.value.submit(resetAction.value.run)
 }
 </script>
 
@@ -83,7 +156,7 @@ async function submitReset(): Promise<void> {
   <HilosCommunicationsChannelHead
     :page="HilosPages.COMMUNICATIONS_CHANNEL_FRAME"
     :scopes="context.scopes"
-    :summary="summary"
+    :summary="page.summary"
   >
     <section v-if="frame" class="card" data-id="hilos-channel-frame">
       <div class="card-header d-flex flex-wrap align-items-center gap-2">
@@ -96,7 +169,7 @@ async function submitReset(): Promise<void> {
         <span
           class="badge text-bg-secondary-subtle text-secondary-emphasis"
           data-id="hilos-channel-frame-source"
-          >{{ sourceLabel }}</span
+          >{{ SOURCE_LABEL[frame.source] }}</span
         >
         <div class="d-flex gap-1">
           <button
@@ -114,7 +187,7 @@ async function submitReset(): Promise<void> {
             class="btn btn-sm btn-outline-secondary"
             title="Reset frame"
             aria-label="Reset frame"
-            :disabled="resetGone"
+            :disabled="frame.source !== 'settings'"
             data-id="hilos-channel-frame-reset"
             @click="openReset"
           >
@@ -146,13 +219,15 @@ async function submitReset(): Promise<void> {
       v-model="editOpen"
       size="wide"
       aria-label="Edit · Letter frame"
-      :copy-text="form.html"
-      :confirm-on-close="live.dirty"
-      :busy="saving"
+      :copy-text="page.form.html"
+      :confirm-on-close="page.live.dirty"
+      :busy="page.saving"
       @cancel="editor.close()"
     >
       <template #header
-        ><ConflictHeader title="Edit · Letter frame" :conflict="live.conflict"
+        ><ConflictHeader
+          title="Edit · Letter frame"
+          :conflict="page.live.conflict"
       /></template>
       <HilosActionError
         :action="edit"
@@ -167,19 +242,19 @@ async function submitReset(): Promise<void> {
           v-else
           id="hilos-channel-frame-html"
           v-model="html"
-          :disabled="saving"
+          :disabled="page.saving"
           class="form-control font-monospace small"
           rows="14"
           data-id="hilos-channel-frame-html"
           data-autofocus
         ></textarea>
         <HilosEditNotice
-          :kind="live.notice?.kind ?? null"
-          :text="notice"
+          :kind="page.live.notice?.kind ?? null"
+          :text="page.notice"
           data-id="hilos-channel-frame-notice"
         />
         <div
-          v-if="live.conflict"
+          v-if="page.live.conflict"
           class="mt-2"
           data-id="hilos-channel-frame-incoming"
         >
@@ -210,9 +285,9 @@ async function submitReset(): Promise<void> {
       </form>
       <template #actions="{ requestClose }">
         <ConflictActions
-          :conflict="live.conflict"
-          :disable-save="!canSave"
-          :save-label="saveLabel"
+          :conflict="page.live.conflict"
+          :disable-save="!page.canSave"
+          :save-label="page.saveLabel"
           @save="submitEdit"
           @accept-mine="editor.keepMine()"
           @accept-theirs="editor.takeTheirs()"
@@ -221,7 +296,7 @@ async function submitReset(): Promise<void> {
             ><button
               type="button"
               class="btn btn-secondary"
-              :disabled="saving"
+              :disabled="page.saving"
               data-id="hilos-channel-frame-edit-cancel"
               @click="requestClose"
             >
@@ -235,7 +310,7 @@ async function submitReset(): Promise<void> {
               :disabled="disabled"
               data-id="hilos-channel-frame-save"
               @click="onSave"
-              >{{ saveLabel }}</LoadingButton
+              >{{ page.saveLabel }}</LoadingButton
             ></template
           >
         </ConflictActions>
@@ -244,11 +319,11 @@ async function submitReset(): Promise<void> {
     <HilosModal
       v-model="resetOpen"
       title="Reset · Letter frame"
-      :busy="reset.busy.value"
+      :busy="page.resetSaving"
       initial-focus="dialog"
     >
       <HilosActionError
-        :action="reset"
+        :action="resetAction"
         details-title="Couldn't reset the frame"
       />
       <dl class="row mb-0">
@@ -256,7 +331,7 @@ async function submitReset(): Promise<void> {
         <dd class="col-8 text-break" data-id="hilos-channel-frame-reset-now">
           <span
             class="badge text-bg-secondary-subtle text-secondary-emphasis"
-            >{{ sourceLabel }}</span
+            >{{ resetSourceLabel }}</span
           >
         </dd>
         <dt class="col-4">Back to</dt>
@@ -265,23 +340,23 @@ async function submitReset(): Promise<void> {
         </dd>
       </dl>
       <HilosEditNotice
-        :kind="resetGone ? 'updated' : null"
-        text="Already reset elsewhere."
+        :kind="page.resetNotice?.kind ?? null"
+        :text="page.resetNotice?.text ?? ''"
         data-id="hilos-channel-frame-reset-state"
       />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="reset.busy.value"
+          :disabled="page.resetSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="reset.busy.value"
-          :disabled="resetGone"
+          :loading="page.resetSaving"
+          :disabled="!page.resetAvailable"
           data-id="hilos-channel-frame-reset-confirm"
           @click="submitReset"
           >Reset</LoadingButton

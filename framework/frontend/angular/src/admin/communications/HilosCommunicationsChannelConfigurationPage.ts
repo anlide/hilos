@@ -18,6 +18,7 @@ import {
   hilosRoutedPages,
   resolveMountedHilosPath,
   hilosRowEditIdle,
+  type HilosRowDeleteNotice,
 } from '@hilos/core/base'
 import type { Hideable } from '@hilos/core/base'
 import {
@@ -25,6 +26,7 @@ import {
   createHilosChannelSummary,
   createHilosCommunicationsActions,
   createHilosChannelFieldEdit,
+  createHilosChannelFieldReset,
   hilosChannelDisplayValue,
 } from '@hilos/core/admin/communications'
 import type {
@@ -285,13 +287,13 @@ const SOURCE_LABEL: Record<ChannelValueSource, string> = {
 
       <hilos-modal
         [open]="resetOpen()"
-        (openChange)="$event ? resetOpen.set(true) : closeReset()"
+        (openChange)="!$event && closeReset()"
         [title]="resetTitle()"
-        [busy]="reset.busy()"
+        [busy]="resetSaving()"
         initialFocus="dialog"
       >
         <hilos-action-error
-          [action]="reset"
+          [action]="resetAction()"
           detailsTitle="Couldn't reset the field"
         />
         @if (resetShown(); as row) {
@@ -315,19 +317,16 @@ const SOURCE_LABEL: Record<ChannelValueSource, string> = {
             </dd>
           </dl>
         }
-        @if (resetGone()) {
-          <p
-            class="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-channel-reset-gone"
-          >
-            Already reset elsewhere.
-          </p>
-        }
+        <hilos-edit-notice
+          [kind]="resetNotice()?.kind ?? null"
+          [text]="resetNotice()?.text ?? ''"
+          dataId="hilos-channel-reset-gone"
+        />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="reset.busy()"
+            [disabled]="resetSaving()"
             (click)="requestClose()"
           >
             Cancel
@@ -335,8 +334,8 @@ const SOURCE_LABEL: Record<ChannelValueSource, string> = {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="reset.busy()"
-            [disabled]="resetGone()"
+            [loading]="resetSaving()"
+            [disabled]="!resetAvailable()"
             data-id="hilos-channel-reset-confirm"
             (click)="submitReset()"
           >
@@ -418,12 +417,6 @@ export class HilosCommunicationsChannelConfigurationPage {
   protected readonly editSaving = signal(false)
   protected readonly editHidden = computed(() => this.editForm().hidden)
   protected readonly editValue = computed(() => this.editForm().text)
-  // The live row the open reset dialog is about: the row the table holds in
-  // focus, which the server follows wherever it goes; undefined once the row is
-  // gone. Mirrored the way the viewport table mirrors its rows.
-  protected readonly liveRow = signal<HilosChannelFieldRow | undefined>(
-    undefined,
-  )
   protected readonly editInputType = computed(() =>
     inputType(this.editRow()?.type),
   )
@@ -439,19 +432,21 @@ export class HilosCommunicationsChannelConfigurationPage {
     () => this.live().notice?.kind ?? null,
   )
 
-  // Reset dialog: back to env/default, only on confirm. It reads the same live
-  // row the edit dialog does — one dialog is open at a time, and the focus is one.
+  private readonly resetter = computed(() =>
+    createHilosChannelFieldReset(
+      this.context(),
+      this.fields().controller,
+      this.actions(),
+      this.channelSignal,
+    ),
+  )
   protected readonly resetOpen = signal(false)
   protected readonly resetRow = signal<HilosChannelFieldRow | null>(null)
-  protected readonly reset = createHilosTrackedAction()
-  protected readonly resetShown = computed(
-    () => this.liveRow() ?? this.resetRow(),
-  )
-  protected readonly resetGone = computed(() => {
-    const row = this.liveRow()
-
-    return row === undefined || row.valueSource !== 'settings'
-  })
+  protected readonly resetShown = signal<HilosChannelFieldRow | null>(null)
+  protected readonly resetSaving = signal(false)
+  protected readonly resetAvailable = signal(false)
+  protected readonly resetNotice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly resetAction = signal(createHilosTrackedAction())
   protected canReset(row: HilosChannelFieldRow): boolean {
     return row.valueSource === 'settings'
   }
@@ -466,12 +461,11 @@ export class HilosCommunicationsChannelConfigurationPage {
 
   constructor() {
     // Bind the fields table to the connection and request its window once the
-    // context input is bound; unbind on destroy / swap. Mirror the row in focus
-    // the same way the viewport table mirrors its rows: the controller arrives
-    // through a computed, so hilosSignal cannot take it at field init.
+    // context input is bound; unbind its table, windows and mirrors together.
     effect((onCleanup) => {
       const fields = this.fields()
       const editor = this.editor()
+      const resetter = this.resetter()
       const context = this.context()
       const channelSummary = createHilosChannelSummary(context)
       const currentSummary = computedSignal(() => {
@@ -495,9 +489,9 @@ export class HilosCommunicationsChannelConfigurationPage {
       )
       fields.start()
       editor.start()
+      resetter.start()
       const off = [
         mirrorHilosSignal(currentSummary, this.summary),
-        mirrorHilosSignal(fields.controller.focusedRow, this.liveRow),
         mirrorHilosSignal(editor.opened, this.editOpen),
         mirrorHilosSignal(editor.row, this.editRow),
         mirrorHilosSignal(editor.form, this.editForm),
@@ -506,17 +500,26 @@ export class HilosCommunicationsChannelConfigurationPage {
         mirrorHilosSignal(editor.saveLabel, this.editSaveLabel),
         mirrorHilosSignal(editor.saveAvailable, this.saveAvailable),
         mirrorHilosSignal(editor.saving, this.editSaving),
+        mirrorHilosSignal(resetter.openState, this.resetOpen),
+        mirrorHilosSignal(resetter.target, this.resetRow),
+        mirrorHilosSignal(resetter.shown, this.resetShown),
+        mirrorHilosSignal(resetter.saving, this.resetSaving),
+        mirrorHilosSignal(resetter.submitAvailable, this.resetAvailable),
+        mirrorHilosSignal(resetter.notice, this.resetNotice),
       ]
       onCleanup(() => {
         unbindName()
         for (const stop of off) stop()
         editor.dispose()
+        resetter.dispose()
         fields.dispose()
       })
     })
   }
 
   protected openEdit(row: HilosChannelFieldRow): void {
+    if (this.resetter().saving.get()) return
+    this.resetter().close()
     // The window takes the row into focus, so the dialog edits the latest
     // committed row and follows it from here; a row that is gone declines to open.
     this.edit.clearError()
@@ -544,34 +547,25 @@ export class HilosCommunicationsChannelConfigurationPage {
   }
 
   protected openReset(row: HilosChannelFieldRow): void {
-    // Flush pending and take the row into focus; a row already removed by someone
-    // else does not open a reset.
-    const fresh = this.fields().controller.focusRow(row.key)
-    if (!fresh) {
-      return
+    const editor = this.editor()
+    if (editor.saving.get()) return
+    editor.close()
+    const window = this.resetter()
+    if (window.open(row.key)) {
+      const action = createHilosTrackedAction({
+        isCurrent: () =>
+          this.resetAction() === action && window.openState.get(),
+      })
+      this.resetAction.set(action)
     }
-    this.reset.clearError()
-    this.resetRow.set(fresh)
-    this.resetOpen.set(true)
   }
 
   protected closeReset(): void {
-    this.resetOpen.set(false)
-    this.fields().controller.releaseFocus()
+    this.resetter().close()
   }
 
-  protected async submitReset(): Promise<void> {
-    const row = this.resetRow()
-    if (!row || this.reset.busy() || this.resetGone()) {
-      return
-    }
-    if (
-      await this.reset.run(
-        this.actions().sendChannelReset(row.channel, row.field),
-      )
-    ) {
-      this.closeReset()
-    }
+  protected submitReset(): void {
+    void this.resetter().submit(this.resetAction().run)
   }
 
   protected onValueCheckbox(event: Event): void {

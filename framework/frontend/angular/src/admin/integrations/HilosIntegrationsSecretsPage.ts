@@ -33,6 +33,7 @@ import {
 import {
   HILOS_ROUTER,
   HilosAdminPage,
+  HilosEditNotice,
   HilosFormError,
   HilosLink,
   HilosModal,
@@ -58,6 +59,7 @@ interface ServiceKeysBinding {
   selector: 'hilos-integrations-service-keys',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    HilosEditNotice,
     HilosFormError,
     HilosLink,
     HilosModal,
@@ -226,6 +228,9 @@ interface ServiceKeysBinding {
     >
       @if (resetting(); as row) {
         <div data-id="integrations-service-key-reset-dialog">
+          @let resetConfirmationOpen =
+            resetTitle().startsWith(copy.resetToDefault + ' · ');
+          @let unavailable = resetUnavailable();
           <div class="text-body-secondary text-truncate" role="status">
             @if (readingReset()) {
               {{ copy.loadingReset }}
@@ -234,7 +239,6 @@ interface ServiceKeysBinding {
             }
           </div>
           @if (!readingReset()) {
-            @let unavailable = resetUnavailable();
             @let preview = resetPreview();
             @let info = resetInfo();
             @if (unavailable || info?.source === 'here') {
@@ -271,7 +275,7 @@ interface ServiceKeysBinding {
                   </dd>
                 }
               </dl>
-              @if (unavailable) {
+              @if (unavailable && !resetConfirmationOpen) {
                 <p class="mb-2">{{ unavailable }}</p>
               }
               @if (preview?.warning; as warning) {
@@ -285,6 +289,13 @@ interface ServiceKeysBinding {
             } @else if (info) {
               <p class="mb-2">{{ info.reason }}</p>
             }
+          }
+          @if (resetConfirmationOpen) {
+            <hilos-edit-notice
+              [kind]="unavailable ? 'deleted' : null"
+              [text]="unavailable ?? ''"
+              dataId="integrations-service-key-reset-notice"
+            />
           }
           <hilos-form-error
             [message]="resetError()"

@@ -7,16 +7,19 @@ import {
   hilosRoutedPages,
   resolveMountedHilosPath,
   computedSignal,
+  createSignal,
   type Hideable,
 } from '@hilos/core/base'
 import {
   createHilosChannelFieldEdit,
+  createHilosChannelFieldReset,
   createHilosChannelFields,
   createHilosCommunicationsActions,
   hilosChannelDisplayValue,
 } from '@hilos/core/admin/communications'
 import type {
   HilosChannelFieldRow,
+  HilosChannelFieldReset,
   HilosCommunicationsContext,
 } from '@hilos/core/admin/communications'
 
@@ -33,6 +36,7 @@ import { HilosModal } from '../../HilosModal.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { HilosRouterContext } from '../../hilosRouterContext.js'
 import { LoadingButton } from '../../LoadingButton.js'
+import { useLookOnly } from '../../hilosLookOnly.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
 import { useHilosCommunicationsChannelHead } from './hilosCommunicationsChannelHead.js'
@@ -138,19 +142,31 @@ function ChannelConfiguration({
     [fields, actions],
   )
 
+  const resetter = useMemo(
+    () =>
+      createHilosChannelFieldReset(
+        context,
+        fields.controller,
+        actions,
+        channelSignal,
+      ),
+    [context, fields, actions, channelSignal],
+  )
+
   useEffect(() => {
     fields.start()
     editor.start()
+    resetter.start()
 
     return () => {
       editor.dispose()
+      resetter.dispose()
       fields.dispose()
     }
-  }, [fields, editor])
+  }, [fields, editor, resetter])
 
-  // Showing the backend's own phrase on a rejected write is the driver's default
-  // since HIL-779; this page used to be the one screen that asked for it.
-  const reset = useTrackedAction()
+  const [resetOpenings] = useState(() => createSignal(0))
+  const resetOpening = useSignal(resetOpenings)
   const edit = useTrackedAction()
 
   const editOpen = useSignal(editor.opened)
@@ -169,19 +185,9 @@ function ChannelConfiguration({
   const setEditValue = (text: string) => editor.patchForm({ text })
   const editNotice = live.notice?.kind ?? null
 
-  // The live row the open reset dialog is about: the row the table holds in
-  // focus, which the server follows wherever it goes; undefined once the row is
-  // gone.
-  const liveRow = useSignal(fields.controller.focusedRow)
-
-  // Reset dialog: back to env/default, only on confirm. It reads the same live
-  // row the edit dialog does — one dialog is open at a time, and the focus is one.
-  const [resetOpen, setResetOpen] = useState(false)
-  const [resetRow, setResetRow] = useState<HilosChannelFieldRow | null>(null)
-  const resetShown = liveRow ?? resetRow
-  const resetGone = liveRow === undefined || liveRow.valueSource !== 'settings'
-
   function openEdit(row: HilosChannelFieldRow): void {
+    if (resetter.saving.get()) return
+    resetter.close()
     // The window takes the row into focus, so the dialog edits the latest
     // committed row and follows it from here; a row removed by someone else (now
     // a placeholder) declines to open.
@@ -209,32 +215,10 @@ function ChannelConfiguration({
   }
 
   function openReset(row: HilosChannelFieldRow): void {
-    // Flush pending and take the row into focus; a row already removed by someone
-    // else does not open a reset.
-    const fresh = fields.controller.focusRow(row.key)
-    if (!fresh) {
-      return
-    }
-    reset.clearError()
-    setResetRow(fresh)
-    setResetOpen(true)
-  }
-
-  function closeReset(): void {
-    setResetOpen(false)
-    fields.controller.releaseFocus()
-  }
-
-  async function submitReset(): Promise<void> {
-    if (!resetRow || reset.busy || resetGone) {
-      return
-    }
-    if (
-      await reset.run(
-        actions.sendChannelReset(resetRow.channel, resetRow.field),
-      )
-    ) {
-      closeReset()
+    if (editor.saving.get()) return
+    editor.close()
+    if (resetter.open(row.key)) {
+      resetOpenings.set(resetOpenings.get() + 1)
     }
   }
 
@@ -420,70 +404,99 @@ function ChannelConfiguration({
         ) : null}
       </HilosModal>
 
-      <HilosModal
-        open={resetOpen}
-        title={resetRow ? `Reset · ${resetRow.label}` : 'Reset field'}
-        busy={reset.busy}
-        initialFocus="dialog"
-        onClose={closeReset}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={reset.busy}
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={reset.busy}
-              disabled={resetGone}
-              data-id="hilos-channel-reset-confirm"
-              onClick={() => void submitReset()}
-            >
-              Reset
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={reset}
-          detailsTitle="Couldn't reset the field"
-        />
-        {resetShown ? (
-          <dl className="row mb-0">
-            <dt className="col-4">Now</dt>
-            <dd className="col-8" data-id="hilos-channel-reset-now">
-              <HilosHideable value={resetShown.value}>
-                {(value) => hilosChannelDisplayValue(value)}
-              </HilosHideable>
-            </dd>
-            <dt className="col-4">Back to</dt>
-            <dd
-              className="col-8 text-break"
-              data-id="hilos-channel-reset-default"
-            >
-              <HilosHideable value={resetShown.defaultValue}>
-                {(value) => hilosChannelDisplayValue(value)}
-              </HilosHideable>{' '}
-              <span className="badge text-bg-secondary-subtle text-secondary-emphasis ms-2">
-                {SOURCE_LABEL[resetShown.defaultValueSource] ??
-                  resetShown.defaultValueSource}
-              </span>
-            </dd>
-          </dl>
-        ) : null}
-        {resetGone ? (
-          <p
-            className="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-channel-reset-gone"
-          >
-            Already reset elsewhere.
-          </p>
-        ) : null}
-      </HilosModal>
+      <ChannelFieldResetDialog
+        key={resetOpening}
+        window={resetter}
+        isCurrent={() => resetOpenings.get() === resetOpening}
+      />
     </HilosAdminPage>
+  )
+}
+
+function ChannelFieldResetDialog({
+  window,
+  isCurrent,
+}: {
+  window: HilosChannelFieldReset
+  isCurrent: () => boolean
+}) {
+  const resetOpen = useSignal(window.openState)
+  const resetRow = useSignal(window.target)
+  const resetShown = useSignal(window.shown)
+  const resetSaving = useSignal(window.saving)
+  const resetAvailable = useSignal(window.submitAvailable)
+  const resetNotice = useSignal(window.notice)
+  const reset = useTrackedAction({
+    isCurrent: () => isCurrent() && window.openState.get(),
+  })
+  const { locked } = useLookOnly()
+
+  function submitReset(): void {
+    if (locked) return
+    void window.submit(reset.run)
+  }
+
+  return (
+    <HilosModal
+      open={resetOpen}
+      title={resetRow ? `Reset · ${resetRow.label}` : 'Reset field'}
+      busy={resetSaving}
+      initialFocus="dialog"
+      onClose={window.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={resetSaving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={resetSaving}
+            disabled={!resetAvailable}
+            data-id="hilos-channel-reset-confirm"
+            onClick={submitReset}
+          >
+            Reset
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={reset}
+        detailsTitle="Couldn't reset the field"
+      />
+      {resetShown ? (
+        <dl className="row mb-0">
+          <dt className="col-4">Now</dt>
+          <dd className="col-8" data-id="hilos-channel-reset-now">
+            <HilosHideable value={resetShown.value}>
+              {(value) => hilosChannelDisplayValue(value)}
+            </HilosHideable>
+          </dd>
+          <dt className="col-4">Back to</dt>
+          <dd
+            className="col-8 text-break"
+            data-id="hilos-channel-reset-default"
+          >
+            <HilosHideable value={resetShown.defaultValue}>
+              {(value) => hilosChannelDisplayValue(value)}
+            </HilosHideable>{' '}
+            <span className="badge text-bg-secondary-subtle text-secondary-emphasis ms-2">
+              {SOURCE_LABEL[resetShown.defaultValueSource] ??
+                resetShown.defaultValueSource}
+            </span>
+          </dd>
+        </dl>
+      ) : null}
+      <HilosEditNotice
+        kind={resetNotice?.kind ?? null}
+        text={resetNotice?.text ?? ''}
+        dataId="hilos-channel-reset-gone"
+      />
+    </HilosModal>
   )
 }

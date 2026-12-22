@@ -29,6 +29,7 @@ import type {
 import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerOauthRedirectResetCases } from '../../test-support/oauthResetConfirmationCases.js'
 
 import { HilosSecurityOauthPage } from '../src/admin/security/HilosSecurityOauthPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -94,7 +95,7 @@ function seededContext(initial: unknown): {
     defaultSetState?: boolean,
   ) => void
   pushRemove: () => void
-  answer: (outcome: 'success' | 'fail') => void
+  answer: (outcome: 'success' | 'fail', requestId?: string) => void
   sent: Array<{
     action: string
     payload: Record<string, unknown>
@@ -279,15 +280,15 @@ function seededContext(initial: unknown): {
       rows = []
       pushDelta({ kind: 'row_removed', rowKey: ROW_KEY, reason: 'deleted' })
     },
-    // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail'): void {
+    // Answer the named action (or the latest), the way the server replies to it.
+    answer(outcome: 'success' | 'fail', requestId?: string): void {
       const last = sent[sent.length - 1]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
           kind: event,
           action: last?.action,
-          requestId: last?.requestId,
+          requestId: requestId ?? last?.requestId,
           reason: 'The address refused the reset.',
         })
       }
@@ -574,6 +575,33 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     fixture.detectChanges()
   }
+
+  registerOauthRedirectResetCases({ expect, it, vi }, async (initial) => {
+    const backend = seededContext(initial)
+    const fixture = mountPage(backend.context)
+    return {
+      root: fixture.nativeElement as HTMLElement,
+      async run(operation) {
+        operation()
+        await Promise.resolve()
+        await Promise.resolve()
+        fixture.detectChanges()
+      },
+      typeDraft: (value) => typeDraft(fixture, value),
+      async replaceContext(value) {
+        const next = seededContext(value)
+        fixture.componentRef.setInput('context', next.context)
+        fixture.detectChanges()
+        return next.focus
+      },
+      focus: backend.focus,
+      sent: backend.sent,
+      pushUpdate: backend.pushUpdate,
+      answer: (outcome, requestId) => backend.answer(outcome, requestId),
+      leave: () => backend.context.scopes.openPage(HilosPages.SECURITY),
+      revisit: () => backend.context.scopes.openPage(HilosPages.SECURITY_OAUTH),
+    }
+  })
 
   it('opens on ↺ with the row in focus and sends nothing', () => {
     const { context, sent, focus } = seededContext('https://a.example/cb')

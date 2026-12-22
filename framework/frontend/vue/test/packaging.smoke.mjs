@@ -387,6 +387,8 @@ try {
             import { HilosStatusPage as PublicStatusPage } from '@hilos/vue/status'
             import * as coreBase from '@hilos/core/base'
             import * as coreSettings from '@hilos/core/admin/settings'
+            import * as coreSecurity from '@hilos/core/admin/security'
+            import * as coreCommunications from '@hilos/core/admin/communications'
             import * as coreBackup from '@hilos/core/admin/backup'
             import * as adminStatus from '@hilos/vue/admin/status'
             import { HilosPages } from '@hilos/core/base'
@@ -415,12 +417,25 @@ try {
               .map((key) => `coreBase.${key} !== undefined`)
               .join(' && ')}
             export const sectionValues = ${[
-              'createHilosSettingsTable',
-              'createHilosSettingsActions',
-              'SETTING_KEY_FIELD',
-            ]
-              .map((key) => `coreSettings.${key} !== undefined`)
-              .join(' && ')}
+              ...[
+                'createHilosSettingsTable',
+                'createHilosSettingsActions',
+                'SETTING_KEY_FIELD',
+                'HILOS_SETTING_DELETE_COPY',
+                'createHilosSettingDelete',
+                'createHilosSettingReset',
+              ].map((key) => `coreSettings.${key} !== undefined`),
+              ...[
+                'HILOS_OAUTH_RESET_COPY',
+                'createHilosOauthRedirectReset',
+                'createHilosOauthProviderFieldReset',
+              ].map((key) => `coreSecurity.${key} !== undefined`),
+              ...[
+                'HILOS_COMMUNICATIONS_RESET_COPY',
+                'createHilosChannelFieldReset',
+                'createHilosChannelFrameReset',
+              ].map((key) => `coreCommunications.${key} !== undefined`),
+            ].join(' && ')}
             export const tokenValues = ${[
               'hilosRouterKey',
               'hilosAuthGateKey',

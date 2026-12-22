@@ -26,11 +26,17 @@ import {
   untracked,
   type Signal,
 } from '@angular/core'
-import { HilosPages, hilosRowEditIdle } from '@hilos/core/base'
+import {
+  HilosPages,
+  hilosRowEditIdle,
+  type HilosRowDeleteNotice,
+} from '@hilos/core/base'
 import type { Hideable } from '@hilos/core/base'
 import {
-  createHilosSettingsActions,
+  createHilosSettingDelete,
   createHilosSettingEdit,
+  createHilosSettingReset,
+  createHilosSettingsActions,
   createHilosSettingsTable,
   hasCustomValue,
   isOrphanSetting,
@@ -369,13 +375,13 @@ function inputStep(type: string | undefined): 'any' | undefined {
 
       <hilos-modal
         [open]="deleteOpen()"
-        (openChange)="$event ? deleteOpen.set(true) : closeDelete()"
+        (openChange)="!$event && closeDelete()"
         [title]="deleteTitle()"
-        [busy]="del.busy()"
+        [busy]="deleteSaving()"
         initialFocus="dialog"
       >
         <hilos-action-error
-          [action]="del"
+          [action]="deleteAction()"
           detailsTitle="Couldn't delete the setting"
         />
         <p class="mb-0 text-body-secondary">
@@ -387,19 +393,16 @@ function inputStep(type: string | undefined): 'any' | undefined {
             <code class="text-break">{{ row.key }}</code>
           </p>
         }
-        @if (deleteGone()) {
-          <p
-            class="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-settings-delete-gone"
-          >
-            This setting was already deleted elsewhere.
-          </p>
-        }
+        <hilos-edit-notice
+          [kind]="deleteNotice()?.kind ?? null"
+          [text]="deleteNotice()?.text ?? ''"
+          dataId="hilos-settings-delete-gone"
+        />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="del.busy()"
+            [disabled]="deleteSaving()"
             (click)="requestClose()"
           >
             Cancel
@@ -407,8 +410,8 @@ function inputStep(type: string | undefined): 'any' | undefined {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="del.busy()"
-            [disabled]="deleteGone()"
+            [loading]="deleteSaving()"
+            [disabled]="!deleteAvailable()"
             data-id="hilos-settings-delete-confirm"
             (click)="submitDelete()"
           >
@@ -419,13 +422,13 @@ function inputStep(type: string | undefined): 'any' | undefined {
 
       <hilos-modal
         [open]="resetOpen()"
-        (openChange)="$event ? resetOpen.set(true) : closeReset()"
+        (openChange)="!$event && closeReset()"
         [title]="resetTitle()"
-        [busy]="reset.busy()"
+        [busy]="resetSaving()"
         initialFocus="dialog"
       >
         <hilos-action-error
-          [action]="reset"
+          [action]="resetAction()"
           detailsTitle="Couldn't reset the setting"
         />
         @if (resetShown(); as row) {
@@ -452,19 +455,16 @@ function inputStep(type: string | undefined): 'any' | undefined {
             </dd>
           </dl>
         }
-        @if (resetGone()) {
-          <p
-            class="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-settings-reset-gone"
-          >
-            Already reset elsewhere.
-          </p>
-        }
+        <hilos-edit-notice
+          [kind]="resetNotice()?.kind ?? null"
+          [text]="resetNotice()?.text ?? ''"
+          dataId="hilos-settings-reset-gone"
+        />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="reset.busy()"
+            [disabled]="resetSaving()"
             (click)="requestClose()"
           >
             Cancel
@@ -472,8 +472,8 @@ function inputStep(type: string | undefined): 'any' | undefined {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="reset.busy()"
-            [disabled]="resetGone()"
+            [loading]="resetSaving()"
+            [disabled]="!resetAvailable()"
             data-id="hilos-settings-reset-confirm"
             (click)="submitReset()"
           >
@@ -524,21 +524,35 @@ export class HilosSettingsPage {
   protected readonly saveAvailable = signal(false)
   protected readonly editSaving = signal(false)
   protected readonly edit = createHilosTrackedAction()
-  // The live row the open delete or reset dialog is about: the row the table
-  // holds in focus, which the server follows wherever it goes; undefined once the
-  // row is gone. Mirrored the way the viewport table mirrors its rows.
-  protected readonly liveRow = signal<HilosSettingRow | undefined>(undefined)
 
-  // Delete dialog: orphan keys only (not in the catalog).
+  private readonly deleter = computed(() =>
+    createHilosSettingDelete(
+      this.context(),
+      this.settings().controller,
+      this.actions(),
+    ),
+  )
   protected readonly deleteOpen = signal(false)
   protected readonly deleteRow = signal<HilosSettingRow | null>(null)
-  protected readonly del = createHilosTrackedAction()
+  protected readonly deleteSaving = signal(false)
+  protected readonly deleteAvailable = signal(false)
+  protected readonly deleteNotice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly deleteAction = signal(createHilosTrackedAction())
 
-  // Reset dialog: back to the catalog default, only on confirm. It reads the live
-  // row it holds in focus, so what it shows follows the other tabs.
+  private readonly resetter = computed(() =>
+    createHilosSettingReset(
+      this.context(),
+      this.settings().controller,
+      this.actions(),
+    ),
+  )
   protected readonly resetOpen = signal(false)
   protected readonly resetRow = signal<HilosSettingRow | null>(null)
-  protected readonly reset = createHilosTrackedAction()
+  protected readonly resetShown = signal<HilosSettingRow | null>(null)
+  protected readonly resetSaving = signal(false)
+  protected readonly resetAvailable = signal(false)
+  protected readonly resetNotice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly resetAction = signal(createHilosTrackedAction())
 
   protected readonly editInputType = computed(() =>
     inputType(this.editRow()?.type),
@@ -562,15 +576,6 @@ export class HilosSettingsPage {
       this.editUseCustom() &&
       this.edit.failure()?.outcome === 'fail',
   )
-  protected readonly deleteGone = computed(() => this.liveRow() === undefined)
-  protected readonly resetShown = computed(
-    () => this.liveRow() ?? this.resetRow(),
-  )
-  protected readonly resetGone = computed(() => {
-    const row = this.liveRow()
-
-    return row === undefined || !hasCustomValue(row)
-  })
   protected readonly editDirty = computed(() => this.live().dirty)
   protected readonly editNotice = computed(
     () => this.live().notice?.kind ?? null,
@@ -594,16 +599,16 @@ export class HilosSettingsPage {
   constructor() {
     // Bind the server-windowed table to the connection and request the first
     // window once the context input is bound; unbind on destroy or context swap.
-    // Mirror the row in focus the same way the viewport table mirrors its rows:
-    // the controller arrives through a computed, so hilosSignal cannot take it at
-    // field init.
     effect((onCleanup) => {
       const settings = this.settings()
       const editor = this.editor()
+      const deleter = this.deleter()
+      const resetter = this.resetter()
       settings.start()
       editor.start()
+      deleter.start()
+      resetter.start()
       const off = [
-        mirrorHilosSignal(settings.controller.focusedRow, this.liveRow),
         mirrorHilosSignal(editor.opened, this.editOpen),
         mirrorHilosSignal(editor.row, this.editRow),
         mirrorHilosSignal(editor.form, this.editForm),
@@ -612,10 +617,23 @@ export class HilosSettingsPage {
         mirrorHilosSignal(editor.saveLabel, this.editSaveLabel),
         mirrorHilosSignal(editor.saveAvailable, this.saveAvailable),
         mirrorHilosSignal(editor.saving, this.editSaving),
+        mirrorHilosSignal(deleter.openState, this.deleteOpen),
+        mirrorHilosSignal(deleter.target, this.deleteRow),
+        mirrorHilosSignal(deleter.saving, this.deleteSaving),
+        mirrorHilosSignal(deleter.submitAvailable, this.deleteAvailable),
+        mirrorHilosSignal(deleter.notice, this.deleteNotice),
+        mirrorHilosSignal(resetter.openState, this.resetOpen),
+        mirrorHilosSignal(resetter.target, this.resetRow),
+        mirrorHilosSignal(resetter.shown, this.resetShown),
+        mirrorHilosSignal(resetter.saving, this.resetSaving),
+        mirrorHilosSignal(resetter.submitAvailable, this.resetAvailable),
+        mirrorHilosSignal(resetter.notice, this.resetNotice),
       ]
       onCleanup(() => {
         for (const stop of off) stop()
         editor.dispose()
+        deleter.dispose()
+        resetter.dispose()
         settings.dispose()
       })
     })
@@ -627,7 +645,18 @@ export class HilosSettingsPage {
     })
   }
 
+  private windowSaving(): boolean {
+    return (
+      this.editor().saving.get() ||
+      this.deleter().saving.get() ||
+      this.resetter().saving.get()
+    )
+  }
+
   protected openEdit(row: HilosSettingRow): void {
+    if (this.windowSaving()) return
+    this.deleter().close()
+    this.resetter().close()
     // The window takes the row into focus, so the dialog edits the latest
     // committed row and follows it from here; a row that is gone declines to open.
     this.edit.clearError()
@@ -655,57 +684,48 @@ export class HilosSettingsPage {
   }
 
   protected openDelete(row: HilosSettingRow): void {
-    // Flush pending and take the row into focus; a row already removed by someone
-    // else does not open a delete.
-    const fresh = this.settings().controller.focusRow(row.key)
-    if (!fresh) {
-      return
+    if (this.windowSaving()) return
+    this.editor().close()
+    this.resetter().close()
+    // Each opening owns its refusal and its in-flight action.
+    const window = this.deleter()
+    if (window.open(row.key)) {
+      const action = createHilosTrackedAction({
+        isCurrent: () =>
+          this.deleteAction() === action && window.openState.get(),
+      })
+      this.deleteAction.set(action)
     }
-    this.del.clearError()
-    this.deleteRow.set(fresh)
-    this.deleteOpen.set(true)
   }
 
   protected closeDelete(): void {
-    this.deleteOpen.set(false)
-    this.settings().controller.releaseFocus()
+    this.deleter().close()
   }
 
-  protected async submitDelete(): Promise<void> {
-    const row = this.deleteRow()
-    if (!row || this.del.busy() || this.deleteGone()) {
-      return
-    }
-    if (await this.del.run(this.actions().sendSettingDelete(row.key))) {
-      this.closeDelete()
-    }
+  protected submitDelete(): void {
+    void this.deleter().submit(this.deleteAction().run)
   }
 
   protected openReset(row: HilosSettingRow): void {
-    // Flush pending and take the row into focus; a row already removed by someone
-    // else does not open a reset.
-    const fresh = this.settings().controller.focusRow(row.key)
-    if (!fresh) {
-      return
+    if (this.windowSaving()) return
+    this.editor().close()
+    this.deleter().close()
+    const window = this.resetter()
+    if (window.open(row.key)) {
+      const action = createHilosTrackedAction({
+        isCurrent: () =>
+          this.resetAction() === action && window.openState.get(),
+      })
+      this.resetAction.set(action)
     }
-    this.reset.clearError()
-    this.resetRow.set(fresh)
-    this.resetOpen.set(true)
   }
 
   protected closeReset(): void {
-    this.resetOpen.set(false)
-    this.settings().controller.releaseFocus()
+    this.resetter().close()
   }
 
-  protected async submitReset(): Promise<void> {
-    const row = this.resetRow()
-    if (!row || this.reset.busy() || this.resetGone()) {
-      return
-    }
-    if (await this.reset.run(this.actions().sendSettingReset(row.key))) {
-      this.closeReset()
-    }
+  protected submitReset(): void {
+    void this.resetter().submit(this.resetAction().run)
   }
 
   protected onUseCustom(event: Event): void {

@@ -29,6 +29,7 @@ import type {
 } from '@hilos/core/base'
 import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerOauthProviderResetCases } from '../../test-support/oauthResetConfirmationCases.js'
 
 import { HilosSecurityOauthProviderPage } from '../src/admin/security/HilosSecurityOauthProviderPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -146,6 +147,7 @@ function seededContext(
     outcome: 'success' | 'fail',
     errorCode?: string,
     reason?: string,
+    requestId?: string,
   ) => void
   sent: Array<{
     action: string
@@ -316,11 +318,12 @@ function seededContext(
       fields.delete(rowKey)
       pushDelta({ kind: 'row_removed', rowKey, reason: 'deleted' })
     },
-    // Answer the last action sent, the way the server replies to it.
+    // Answer the named action (or the latest), the way the server replies to it.
     answer(
       outcome: 'success' | 'fail',
       errorCode?: string,
       reason = 'The provider refused the reset.',
+      requestId?: string,
     ): void {
       const last = sent[sent.length - 1]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
@@ -328,7 +331,7 @@ function seededContext(
         listener({
           kind: event,
           action: last?.action,
-          requestId: last?.requestId,
+          requestId: requestId ?? last?.requestId,
           reason,
           ...(errorCode !== undefined ? { errorCode } : {}),
         })
@@ -640,6 +643,40 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     fixture.detectChanges()
   }
+
+  registerOauthProviderResetCases({ expect, it, vi }, async (initial) => {
+    const backend = seededContext(initial)
+    const nav = router()
+    const route = createSignal(nav.currentRoute.get())
+    const navigation = { ...nav, currentRoute: route }
+    const fixture = mountPage(backend.context, navigation)
+    return {
+      root: fixture.nativeElement as HTMLElement,
+      async run(operation) {
+        operation()
+        await Promise.resolve()
+        await Promise.resolve()
+        fixture.detectChanges()
+      },
+      typeDraft: (value) => typeDraft(fixture, value),
+      async replaceContext(value) {
+        const next = seededContext(value)
+        fixture.componentRef.setInput('context', next.context)
+        fixture.detectChanges()
+        return next.focus
+      },
+      focus: backend.focus,
+      sent: backend.sent,
+      pushUpdate: backend.pushUpdate,
+      answer: (outcome, requestId) =>
+        backend.answer(outcome, undefined, undefined, requestId),
+      leave: () =>
+        route.set({ ...route.get(), params: { providerId: 'google' } }),
+      revisit: () =>
+        route.set({ ...route.get(), params: { providerId: PROVIDER_NAME } }),
+      setConfigured: backend.pushProviderConfigured,
+    }
+  })
 
   it('opens on ↺ with the row in focus and sends nothing', () => {
     const { context, sent, focus } = seededContext('Iv1.a')

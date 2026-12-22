@@ -15,6 +15,13 @@ export {
   type HilosSettingsActions,
 } from './hilosSettings.js'
 export {
+  HILOS_SETTING_DELETE_COPY,
+  createHilosSettingDelete,
+  createHilosSettingReset,
+  type HilosSettingDelete,
+  type HilosSettingReset,
+} from './hilosSettingDelete.js'
+export {
   createHilosSettingEdit,
   type HilosSettingEditFields,
   type HilosSettingEditForm,

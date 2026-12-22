@@ -3,7 +3,7 @@
 // shared row-edit helper — reload and "Updated just now", conflict with Keep mine
 // / Take theirs and no Merge, "Deleted" under a gone row, the discard question;
 // and the ↺ that resets only through a confirm dialog (HIL-1147).
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { type TableViewportController, HIDDEN_VALUE } from '@hilos/core/base'
 import {
@@ -23,7 +23,9 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
+  TableViewportDescriptor,
 } from '@hilos/core/base'
+import { registerCommunicationsFieldResetCases } from '../../test-support/communicationsResetConfirmationCases.js'
 
 import { HilosCommunicationsChannelConfigurationPage } from '../src/admin/communications/HilosCommunicationsChannelConfigurationPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -110,7 +112,7 @@ function seededContext(initial: FieldSlot[]): {
   pushUpdate: (next: FieldSlot) => void
   pushRemove: () => void
   pushLeave: (next: FieldSlot) => void
-  answer: (outcome: 'success' | 'fail') => void
+  answer: (outcome: 'success' | 'fail', requestIndex?: number) => void
   sent: Array<{
     action: string
     payload: Record<string, unknown>
@@ -124,10 +126,15 @@ function seededContext(initial: FieldSlot[]): {
   scopes.openPage(HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION)
   const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (): void => {
+  const serveWindow = (
+    page: string = HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
+    tableKey: string = TABLE,
+    descriptor?: TableViewportDescriptor,
+  ): void => {
     const data = {
-      page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
-      tableKey: TABLE,
+      page,
+      tableKey,
+      requestId: descriptor?.requestId,
       rows: rows.map((field) => ({ rowKey: ROW_KEY, slots: { field } })),
       totalCount: rows.length,
       totalExact: true,
@@ -161,8 +168,12 @@ function seededContext(initial: FieldSlot[]): {
     },
     unregisterTableWindow(): void {},
     tableWindowDescriptors: () => ({}),
-    sendTableViewport(): boolean {
-      serveWindow()
+    sendTableViewport(
+      page: string,
+      tableKey: string,
+      descriptor: TableViewportDescriptor,
+    ): boolean {
+      serveWindow(page, tableKey, descriptor)
 
       return true
     },
@@ -276,8 +287,8 @@ function seededContext(initial: FieldSlot[]): {
       }
     },
     // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail'): void {
-      const last = sent[sent.length - 1]
+    answer(outcome: 'success' | 'fail', requestIndex = sent.length - 1): void {
+      const last = sent[requestIndex]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
@@ -545,6 +556,46 @@ describe('HilosCommunicationsChannelConfigurationPage edit modal', () => {
 })
 
 describe('HilosCommunicationsChannelConfigurationPage reset dialog', () => {
+  registerCommunicationsFieldResetCases({ expect, it, vi }, async () => {
+    const h = seededContext([fromField('+1000')])
+    const nav = router()
+    function page(context: HilosCommunicationsContext) {
+      return (
+        <HilosRouterContext.Provider value={nav}>
+          <HilosCommunicationsChannelConfigurationPage context={context} />
+        </HilosRouterContext.Provider>
+      )
+    }
+    const view = render(page(h.context))
+    async function run(operation: () => void) {
+      await act(async () => {
+        operation()
+      })
+    }
+    const replaceContext = async () => {
+      const next = seededContext([fromField('+2000')])
+      await run(() => view.rerender(page(next.context)))
+    }
+    const currentRoute = nav.currentRoute as ReturnType<
+      typeof createSignal<PageRouteMatch>
+    >
+    const original = currentRoute.get()
+    return {
+      sent: h.sent,
+      focus: h.focus,
+      run,
+      resetElsewhere: () => h.pushUpdate(fromField('+env', 'env')),
+      restoreOverride: () => h.pushUpdate(fromField('+1000')),
+      typeDraft: (value) =>
+        run(() => fireEvent.change(valueInput(), { target: { value } })),
+      leave: () =>
+        currentRoute.set({ ...original, params: { channelId: 'email' } }),
+      revisit: () => currentRoute.set(original),
+      replaceContext,
+      answer: (success, requestIndex) =>
+        run(() => h.answer(success ? 'success' : 'fail', requestIndex)),
+    }
+  })
   afterEach(() => {
     cleanup()
     document.body.classList.remove('modal-open')
@@ -560,7 +611,7 @@ describe('HilosCommunicationsChannelConfigurationPage reset dialog', () => {
 
   function resetButton(): HTMLButtonElement {
     return document.querySelector(
-      'table [data-id="hilos-channel-field-reset-from"]',
+      `table [data-id="hilos-table-row-${ROW_KEY}"] [data-id="hilos-channel-field-reset-from"]`,
     ) as HTMLButtonElement
   }
 
@@ -590,6 +641,40 @@ describe('HilosCommunicationsChannelConfigurationPage reset dialog', () => {
     renderPage(context)
     fireEvent.click(resetButton())
   }
+
+  it('keeps the sender row after the initial viewport request is answered', async () => {
+    vi.useFakeTimers()
+    try {
+      const { context } = seededContext([fromField('+1000')])
+      const registrations = vi.spyOn(context.connection, 'registerTableWindow')
+      const viewport = vi.spyOn(context.connection, 'sendTableViewport')
+      renderPage(context)
+      const reset = resetButton()
+      expect(reset).not.toBeNull()
+
+      expect(viewport).toHaveBeenCalledExactlyOnceWith(
+        HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
+        TABLE,
+        expect.objectContaining({
+          filter: { channel: 'sms' },
+          requestId: expect.stringMatching(/.+/),
+        }),
+      )
+      const requestId = viewport.mock.calls[0][2].requestId
+      const controller = registrations.mock.calls.find(
+        ([tableKey]) => tableKey === TABLE,
+      )?.[1] as TableViewportController<unknown> | undefined
+      expect(controller?.lastAppliedWindowRequestId.get()).toBe(requestId)
+
+      // An unanswered viewport request would replace the row at this deadline.
+      await act(async () => {
+        vi.advanceTimersByTime(400)
+      })
+      expect(resetButton()).toBe(reset)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('opens on ↺ with the row in focus and sends nothing', () => {
     const { context, sent, focus } = seededContext([fromField('+1000')])

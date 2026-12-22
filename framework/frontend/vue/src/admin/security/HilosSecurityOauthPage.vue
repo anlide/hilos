@@ -20,12 +20,12 @@ delete, holding the same row in focus. Bootstrap classes only (styling-rules.md)
 <script setup lang="ts">
 import {
   createHilosOauthRedirectEdit,
+  createHilosOauthRedirectReset,
   createHilosOAuthProvidersTable,
   createHilosOAuthRedirect,
   createHilosSecurityOauthActions,
   hilosOAuthProviderName,
   type HilosOAuthProviderRow,
-  type HilosOAuthRedirectRow,
   type HilosSecurityOauthContext,
 } from '@hilos/core/admin/security'
 import {
@@ -34,7 +34,16 @@ import {
   resolveHilosPath,
   resolveMountedHilosPath,
 } from '@hilos/core/base'
-import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
+import {
+  computed,
+  effectScope,
+  inject,
+  onMounted,
+  onScopeDispose,
+  proxyRefs,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import ConflictActions from '../../ConflictActions.vue'
 import ConflictHeader from '../../ConflictHeader.vue'
@@ -72,25 +81,69 @@ const integrationsSecretsPath = computed(() =>
   ),
 )
 
-const providers = createHilosOAuthProvidersTable(props.context)
-const redirect = createHilosOAuthRedirect(props.context)
-const actions = createHilosSecurityOauthActions(props.context)
-const { sendRedirectReset } = actions
+/** Bind the tables and their windows to one project context. */
+function bindContext(context: HilosSecurityOauthContext) {
+  const providers = createHilosOAuthProvidersTable(context)
+  const redirect = createHilosOAuthRedirect(context)
+  const actions = createHilosSecurityOauthActions(context)
+  const editor = createHilosOauthRedirectEdit(redirect.controller, actions)
+  const resetter = createHilosOauthRedirectReset(
+    context,
+    redirect.controller,
+    actions,
+  )
 
+  onScopeDispose(() => {
+    editor.dispose()
+    resetter.dispose()
+    providers.dispose()
+    redirect.dispose()
+  })
+  return proxyRefs({
+    providers,
+    editor,
+    resetter,
+    redirectRows: useSignal(redirect.controller.rows),
+    opened: useSignal(editor.opened),
+    editForm: useSignal(editor.form),
+    live: useSignal(editor.state),
+    editNoticeText: useSignal(editor.noticeText),
+    editSaveLabel: useSignal(editor.saveLabel),
+    saveAvailable: useSignal(editor.saveAvailable),
+    editSaving: useSignal(editor.saving),
+    resetOpen: useSignal(resetter.openState),
+    resetShown: useSignal(resetter.shown),
+    resetSaving: useSignal(resetter.saving),
+    resetAvailable: useSignal(resetter.submitAvailable),
+    resetNotice: useSignal(resetter.notice),
+    start() {
+      providers.start()
+      redirect.start()
+      editor.start()
+      resetter.start()
+    },
+  })
+}
+
+let contextScope = effectScope()
+const page = shallowRef(contextScope.run(() => bindContext(props.context))!)
 onMounted(() => {
-  providers.start()
-  redirect.start()
-  editor.start()
+  page.value.start()
+  watch(
+    () => props.context,
+    (context) => {
+      contextScope.stop()
+      contextScope = effectScope()
+      page.value = contextScope.run(() => bindContext(context))!
+      page.value.start()
+    },
+    { flush: 'sync' },
+  )
 })
-onUnmounted(() => {
-  editor.dispose()
-  providers.dispose()
-  redirect.dispose()
-})
+onScopeDispose(() => contextScope.stop())
 
-const redirectRows = useSignal(redirect.controller.rows)
 /** The one return-address row, once its window has arrived. */
-const redirectRow = computed(() => redirectRows.value[0]?.row ?? null)
+const redirectRow = computed(() => page.value.redirectRows[0]?.row ?? null)
 
 /** The source badge label: where a value comes from. */
 const SOURCE_LABEL: Record<string, string> = {
@@ -106,114 +159,77 @@ function providerPath(row: HilosOAuthProviderRow): string {
   })
 }
 
-// Edit dialog: the return address, as the core window has it; this view binds
-// the input.
-const editor = createHilosOauthRedirectEdit(redirect.controller, actions)
-const opened = useSignal(editor.opened)
+const editor = computed(() => page.value.editor)
 const editOpen = computed({
-  get: () => opened.value,
+  get: () => page.value.opened,
   set: (next: boolean) => {
-    if (!next) editor.close()
+    if (!next) editor.value.close()
   },
 })
-const editForm = useSignal(editor.form)
-const live = useSignal(editor.state)
-const editNoticeText = useSignal(editor.noticeText)
-const editSaveLabel = useSignal(editor.saveLabel)
-const saveAvailable = useSignal(editor.saveAvailable)
-// The session's save in flight: nothing closes the dialog and its body stays
-// locked until the reply, and Cancel waits with it.
-const editSaving = useSignal(editor.saving)
-const editHidden = computed(() => editForm.value.hidden)
+const editHidden = computed(() => page.value.editForm.hidden)
 const editValue = computed({
-  get: () => editForm.value.text,
-  set: (typed: string) => editor.patchForm({ text: typed }),
+  get: () => page.value.editForm.text,
+  set: (typed: string) => editor.value.patchForm({ text: typed }),
 })
-const editAction = useTrackedAction()
-const {
-  busy: editBusy,
-  run: runEditAction,
-  clearError: clearEditError,
-} = editAction
-const editNotice = computed(() => live.value.notice?.kind ?? null)
-// The live row the open reset dialog is about: the row the table holds in
-// focus, which the server follows wherever it goes; undefined once the row is
-// gone.
-const liveRow = useSignal(redirect.controller.focusedRow)
-
-// Reset dialog: the address back to env, only on confirm. It reads the same live
-// row the edit dialog does — one dialog is open at a time, and the focus is one.
-const resetOpen = ref(false)
-const resetRow = ref<HilosOAuthRedirectRow | null>(null)
-const resetAction = useTrackedAction()
-const {
-  busy: resetBusy,
-  run: runResetAction,
-  clearError: clearResetError,
-} = resetAction
-const resetShown = computed(() => liveRow.value ?? resetRow.value)
-const resetGone = computed(
-  () => liveRow.value === undefined || liveRow.value.source !== 'db',
-)
+const editAction = shallowRef(useTrackedAction())
+const editBusy = computed(() => editAction.value.busy.value)
+const editNotice = computed(() => page.value.live.notice?.kind ?? null)
+const resetter = computed(() => page.value.resetter)
+const resetAction = shallowRef(useTrackedAction())
 
 function openEdit(): void {
   const row = redirectRow.value
-  if (!row) {
-    return
-  }
+  if (!row || resetter.value.saving.get()) return
+  resetter.value.close()
   // The window takes the row into focus, so the dialog edits the latest
   // committed row and follows it from here; a row that is gone declines to open.
-  clearEditError()
-  editor.open(row.key)
+  const window = editor.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => editAction.value === action && window.opened.get(),
+    })
+    editAction.value = action
+  }
 }
 
 function closeEdit(): void {
-  editor.close()
+  editor.value.close()
 }
 
 function acceptMine(): void {
-  editor.keepMine()
+  editor.value.keepMine()
 }
 
 function acceptTheirs(): void {
-  editor.takeTheirs()
+  editor.value.takeTheirs()
 }
 
 // Save and Enter go through the window's one door: it refuses, closes an
 // unchanged draft, or dispatches the tracked action with the address trimmed
 // and closes on its `::success` reply; a refusal stays in the dialog.
 function submitEdit(): void {
-  void editor.save(runEditAction)
+  void editor.value.save(editAction.value.run)
 }
 
 function openReset(): void {
   const row = redirectRow.value
-  if (!row) {
-    return
+  if (!row || editor.value.saving.get()) return
+  editor.value.close()
+  const window = resetter.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => resetAction.value === action && window.openState.get(),
+    })
+    resetAction.value = action
   }
-  // Flush pending and take the row into focus; a row that is gone declines to
-  // open.
-  const fresh = redirect.controller.focusRow(row.key)
-  if (!fresh) {
-    return
-  }
-  clearResetError()
-  resetRow.value = fresh
-  resetOpen.value = true
 }
 
 function closeReset(): void {
-  resetOpen.value = false
-  redirect.controller.releaseFocus()
+  resetter.value.close()
 }
 
-async function submitReset(): Promise<void> {
-  if (!resetRow.value || resetBusy.value || resetGone.value) {
-    return
-  }
-  if (await runResetAction(sendRedirectReset())) {
-    closeReset()
-  }
+function submitReset(): void {
+  void resetter.value.submit(resetAction.value.run)
 }
 </script>
 
@@ -277,7 +293,7 @@ async function submitReset(): Promise<void> {
       </div>
     </section>
 
-    <HilosViewportTable :controller="providers.controller">
+    <HilosViewportTable :controller="page.providers.controller">
       <template #cell-label="{ row }">
         <div class="fw-semibold">{{ row.label }}</div>
         <code class="small text-body-secondary">{{ row.providerKey }}</code>
@@ -330,15 +346,15 @@ async function submitReset(): Promise<void> {
 
     <HilosModal
       v-model="editOpen"
-      :confirm-on-close="live.dirty"
-      :busy="editSaving"
+      :confirm-on-close="page.live.dirty"
+      :busy="page.editSaving"
       aria-label="Edit · Return address"
       @cancel="closeEdit"
     >
       <template #header>
         <ConflictHeader
           title="Edit · Return address"
-          :conflict="live.conflict"
+          :conflict="page.live.conflict"
         />
       </template>
       <HilosActionError :action="editAction" details-title="Couldn't save" />
@@ -363,15 +379,15 @@ async function submitReset(): Promise<void> {
         </template>
         <HilosEditNotice
           :kind="editNotice"
-          :text="editNoticeText"
+          :text="page.editNoticeText"
           data-id="hilos-oauth-redirect-edit-notice"
         />
       </form>
       <template #actions="{ requestClose }">
         <ConflictActions
-          :conflict="live.conflict"
-          :disable-save="!saveAvailable"
-          :save-label="editSaveLabel"
+          :conflict="page.live.conflict"
+          :disable-save="!page.saveAvailable"
+          :save-label="page.editSaveLabel"
           @save="submitEdit"
           @accept-mine="acceptMine"
           @accept-theirs="acceptTheirs"
@@ -380,7 +396,7 @@ async function submitReset(): Promise<void> {
             <button
               type="button"
               class="btn btn-secondary"
-              :disabled="editSaving"
+              :disabled="page.editSaving"
               @click="requestClose"
             >
               Cancel
@@ -394,7 +410,7 @@ async function submitReset(): Promise<void> {
               data-id="hilos-oauth-redirect-save"
               @click="onSave"
             >
-              {{ editSaveLabel }}
+              {{ page.editSaveLabel }}
             </LoadingButton>
           </template>
         </ConflictActions>
@@ -402,20 +418,23 @@ async function submitReset(): Promise<void> {
     </HilosModal>
 
     <HilosModal
-      v-model="resetOpen"
+      :model-value="page.resetOpen"
       title="Reset · Return address"
-      :busy="resetBusy"
+      :busy="page.resetSaving"
       initial-focus="dialog"
-      @cancel="closeReset"
+      @update:model-value="closeReset"
     >
       <HilosActionError
         :action="resetAction"
         details-title="Couldn't reset the return address"
       />
-      <dl v-if="resetShown" class="row mb-0">
+      <dl v-if="page.resetShown" class="row mb-0">
         <dt class="col-4">Now</dt>
         <dd class="col-8 text-break" data-id="hilos-oauth-redirect-reset-now">
-          <HilosHideable v-if="resetShown.setState" :value="resetShown.value" />
+          <HilosHideable
+            v-if="page.resetShown.setState"
+            :value="page.resetShown.value"
+          />
           <template v-else>Not set</template>
         </dd>
         <dt class="col-4">Back to</dt>
@@ -423,39 +442,37 @@ async function submitReset(): Promise<void> {
           class="col-8 text-break"
           data-id="hilos-oauth-redirect-reset-default"
         >
-          <HilosHideable :value="resetShown.defaultValue">
+          <HilosHideable :value="page.resetShown.defaultValue">
             <template #default="{ value }">
-              {{ resetShown.defaultSetState ? value : '—' }}
+              {{ page.resetShown.defaultSetState ? value : '—' }}
             </template>
           </HilosHideable>
           {{ ' ' }}
           <span
             class="badge text-bg-secondary-subtle text-secondary-emphasis ms-2"
           >
-            {{ SOURCE_LABEL[resetShown.defaultSource] }}
+            {{ SOURCE_LABEL[page.resetShown.defaultSource] }}
           </span>
         </dd>
       </dl>
-      <p
-        v-if="resetGone"
-        class="mb-0 mt-2 text-body-secondary"
+      <HilosEditNotice
+        :kind="page.resetNotice?.kind ?? null"
+        :text="page.resetNotice?.text ?? ''"
         data-id="hilos-oauth-redirect-reset-gone"
-      >
-        Already reset elsewhere.
-      </p>
+      />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="resetBusy"
+          :disabled="page.resetSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="resetBusy"
-          :disabled="resetGone"
+          :loading="page.resetSaving"
+          :disabled="!page.resetAvailable"
           data-id="hilos-oauth-redirect-reset-confirm"
           @click="submitReset"
         >

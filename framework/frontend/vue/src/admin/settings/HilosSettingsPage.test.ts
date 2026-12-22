@@ -10,6 +10,7 @@ import {
   createAppPageRouter,
   createSignal,
   HilosPages,
+  hilosToasts,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   ScopeManager,
 } from '@hilos/core/base'
@@ -24,6 +25,7 @@ import type {
 } from '@hilos/core/base'
 import type { HilosSettingsContext } from '@hilos/core/admin/settings'
 
+import { registerSettingsConfirmationCases } from '../../../../test-support/settingsConfirmationCases.js'
 import HilosSettingsPage from './HilosSettingsPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 
@@ -99,7 +101,7 @@ function seededContext(initial: SettingSlot[]): {
   pushUpdate: (next: SettingSlot) => void
   pushRemove: (key: string) => void
   pushLeave: (next: SettingSlot) => void
-  answer: (outcome: 'success' | 'fail') => void
+  answer: (outcome: 'success' | 'fail', requestId?: string) => void
   disconnect: () => void
   sent: Array<{
     action: string
@@ -284,15 +286,18 @@ function seededContext(initial: SettingSlot[]): {
         })
       }
     },
-    // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail'): void {
-      const last = sent[sent.length - 1]
+    // Answer the chosen request, defaulting to the last action sent.
+    answer(outcome: 'success' | 'fail', requestId?: string): void {
+      const request =
+        requestId === undefined
+          ? sent[sent.length - 1]
+          : sent.find((entry) => entry.requestId === requestId)
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
           kind: event,
-          action: last?.action,
-          requestId: last?.requestId,
+          action: request?.action,
+          requestId: request?.requestId,
           reason: 'The setting refused the reset.',
         })
       }
@@ -1890,6 +1895,108 @@ describe('HilosSettingsPage reset dialog', () => {
       'Already reset elsewhere.',
     )
     expect(confirmButton().disabled).toBe(true)
+  })
+
+  it.each([
+    {
+      kind: 'delete',
+      row: slot({ key: 'legacy', valueSource: 'orphan', defaultValue: null }),
+    },
+    { kind: 'reset', row: CUSTOM },
+  ])(
+    'releases the $kind confirmation when its context changes',
+    async ({ kind, row }) => {
+      const old = seededContext([row])
+      const next = seededContext([row])
+      const last = seededContext([row])
+      const view = await mountPage(old.context)
+      const open = async () => {
+        await view
+          .get(`table [data-id="hilos-settings-${kind}-${row.key}"]`)
+          .trigger('click')
+        expect(modalEl(`hilos-settings-${kind}-confirm`)).not.toBeNull()
+      }
+
+      await open()
+      await view.setProps({ context: markRaw(next.context) })
+      expect(modalEl('modal')).toBeNull()
+      expect(old.focus).toEqual([row.key, ''])
+      expect(old.sent).toEqual([])
+
+      await open()
+      modalEl(`hilos-settings-${kind}-confirm`)!.click()
+      await settle()
+      expect(next.sent).toHaveLength(1)
+      await view.setProps({ context: markRaw(last.context) })
+      expect(modalEl('modal')).toBeNull()
+      expect(next.focus).toEqual([row.key, ''])
+      await open()
+      expect(last.focus).toEqual([row.key])
+
+      const toast = vi.spyOn(hilosToasts, 'push')
+      try {
+        next.answer('fail')
+        await settle()
+        expect(modalEl(`hilos-settings-${kind}-confirm`)).not.toBeNull()
+        expect(modalEl('hilos-action-error')).toBeNull()
+        expect(toast).toHaveBeenCalledWith('The setting refused the reset.', {
+          severity: 'error',
+        })
+      } finally {
+        toast.mockRestore()
+        hilosToasts.clear()
+      }
+    },
+  )
+
+  it('keeps a late edit refusal with its original context', async () => {
+    const old = seededContext([CUSTOM])
+    const next = seededContext([CUSTOM])
+    const view = await mountPage(old.context)
+
+    editButton(CUSTOM.key).click()
+    await settle()
+    await type('Another site name')
+    modalEl('hilos-settings-edit-save')!.click()
+    await settle()
+    expect(old.sent).toHaveLength(1)
+
+    await view.setProps({ context: markRaw(next.context) })
+    expect(modalEl('modal')).toBeNull()
+    expect(old.focus).toEqual([CUSTOM.key, ''])
+    editButton(CUSTOM.key).click()
+    await settle()
+    expect(next.focus).toEqual([CUSTOM.key])
+
+    const toast = vi.spyOn(hilosToasts, 'push')
+    try {
+      old.answer('fail')
+      await settle()
+      expect(modalEl('hilos-settings-edit-save')).not.toBeNull()
+      expect(modalEl('hilos-action-error')).toBeNull()
+      expect(toast).toHaveBeenCalledWith('The setting refused the reset.', {
+        severity: 'error',
+      })
+    } finally {
+      toast.mockRestore()
+      hilosToasts.clear()
+    }
+  })
+
+  registerSettingsConfirmationCases({ expect, it, vi }, async (rows) => {
+    const backend = seededContext(rows.map((row) => slot(row)))
+    const view = await mountPage(backend.context)
+
+    return {
+      ...backend,
+      root: view.element as HTMLElement,
+      dialogRoot: document.body,
+      pushUpdate: (row) => backend.pushUpdate(slot(row)),
+      async run(operation) {
+        operation()
+        await settle()
+      },
+    }
   })
 })
 

@@ -32,6 +32,7 @@ import {
   hilosRoutedPages,
   resolveHilosPath,
   hilosRowEditIdle,
+  type HilosRowDeleteNotice,
   resolveMountedHilosPath,
 } from '@hilos/core/base'
 import {
@@ -40,6 +41,7 @@ import {
   createHilosSecurityOauthActions,
   hilosOAuthProviderName,
   createHilosOauthRedirectEdit,
+  createHilosOauthRedirectReset,
 } from '@hilos/core/admin/security'
 import type {
   HilosOauthRedirectEditFields,
@@ -292,13 +294,13 @@ const SOURCE_LABEL: Record<OAuthValueSource, string> = {
 
       <hilos-modal
         [open]="resetOpen()"
-        (openChange)="$event ? resetOpen.set(true) : closeReset()"
+        (openChange)="!$event && closeReset()"
         title="Reset · Return address"
-        [busy]="reset.busy()"
+        [busy]="resetSaving()"
         initialFocus="dialog"
       >
         <hilos-action-error
-          [action]="reset"
+          [action]="resetAction()"
           detailsTitle="Couldn't reset the return address"
         />
         @if (resetShown(); as row) {
@@ -332,19 +334,16 @@ const SOURCE_LABEL: Record<OAuthValueSource, string> = {
             </dd>
           </dl>
         }
-        @if (resetGone()) {
-          <p
-            class="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-oauth-redirect-reset-gone"
-          >
-            Already reset elsewhere.
-          </p>
-        }
+        <hilos-edit-notice
+          [kind]="resetNotice()?.kind ?? null"
+          [text]="resetNotice()?.text ?? ''"
+          dataId="hilos-oauth-redirect-reset-gone"
+        />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="reset.busy()"
+            [disabled]="resetSaving()"
             (click)="requestClose()"
           >
             Cancel
@@ -352,8 +351,8 @@ const SOURCE_LABEL: Record<OAuthValueSource, string> = {
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="reset.busy()"
-            [disabled]="resetGone()"
+            [loading]="resetSaving()"
+            [disabled]="!resetAvailable()"
             data-id="hilos-oauth-redirect-reset-confirm"
             (click)="submitReset()"
           >
@@ -426,26 +425,19 @@ export class HilosSecurityOauthPage {
   protected readonly editNotice = computed(
     () => this.live().notice?.kind ?? null,
   )
-  // The live row the open reset dialog is about: the row the table holds in
-  // focus, which the server follows wherever it goes; undefined once the row is
-  // gone. Mirrored the way the rows are.
-  protected readonly liveRow = signal<HilosOAuthRedirectRow | undefined>(
-    undefined,
+  private readonly resetter = computed(() =>
+    createHilosOauthRedirectReset(
+      this.context(),
+      this.redirect().controller,
+      this.actions(),
+    ),
   )
-
-  // Reset dialog: the address back to env, only on confirm. It reads the same live
-  // row the edit dialog does — one dialog is open at a time, and the focus is one.
   protected readonly resetOpen = signal(false)
-  protected readonly resetRow = signal<HilosOAuthRedirectRow | null>(null)
-  protected readonly reset = createHilosTrackedAction()
-  protected readonly resetShown = computed(
-    () => this.liveRow() ?? this.resetRow(),
-  )
-  protected readonly resetGone = computed(() => {
-    const row = this.liveRow()
-
-    return row === undefined || row.source !== 'db'
-  })
+  protected readonly resetShown = signal<HilosOAuthRedirectRow | null>(null)
+  protected readonly resetSaving = signal(false)
+  protected readonly resetAvailable = signal(false)
+  protected readonly resetNotice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly resetAction = signal(createHilosTrackedAction())
 
   constructor() {
     // Bind both server-windowed tables to the connection and request their first
@@ -454,12 +446,13 @@ export class HilosSecurityOauthPage {
       const providers = this.providers()
       const redirect = this.redirect()
       const editor = this.editor()
+      const resetter = this.resetter()
       providers.start()
       redirect.start()
       editor.start()
+      resetter.start()
       const off = [
         mirrorHilosSignal(redirect.controller.rows, this.redirectRows),
-        mirrorHilosSignal(redirect.controller.focusedRow, this.liveRow),
         mirrorHilosSignal(editor.opened, this.editOpen),
         mirrorHilosSignal(editor.row, this.editRow),
         mirrorHilosSignal(editor.form, this.editForm),
@@ -468,10 +461,16 @@ export class HilosSecurityOauthPage {
         mirrorHilosSignal(editor.saveLabel, this.editSaveLabel),
         mirrorHilosSignal(editor.saveAvailable, this.saveAvailable),
         mirrorHilosSignal(editor.saving, this.editSaving),
+        mirrorHilosSignal(resetter.openState, this.resetOpen),
+        mirrorHilosSignal(resetter.shown, this.resetShown),
+        mirrorHilosSignal(resetter.saving, this.resetSaving),
+        mirrorHilosSignal(resetter.submitAvailable, this.resetAvailable),
+        mirrorHilosSignal(resetter.notice, this.resetNotice),
       ]
       onCleanup(() => {
         for (const stop of off) stop()
         editor.dispose()
+        resetter.dispose()
         providers.dispose()
         redirect.dispose()
       })
@@ -502,9 +501,8 @@ export class HilosSecurityOauthPage {
 
   protected openEdit(): void {
     const row = this.redirectRow()
-    if (!row) {
-      return
-    }
+    if (!row || this.resetter().saving.get()) return
+    this.resetter().close()
     // The window takes the row into focus, so the dialog edits the latest
     // committed row and follows it from here; a row that is gone declines to open.
     this.edit.clearError()
@@ -533,32 +531,24 @@ export class HilosSecurityOauthPage {
 
   protected openReset(): void {
     const row = this.redirectRow()
-    if (!row) {
-      return
+    if (!row || this.editor().saving.get()) return
+    this.editor().close()
+    const resetter = this.resetter()
+    if (resetter.open(row.key)) {
+      const action = createHilosTrackedAction({
+        isCurrent: () =>
+          this.resetAction() === action && resetter.openState.get(),
+      })
+      this.resetAction.set(action)
     }
-    // Flush pending and take the row into focus; a row that is gone declines to
-    // open.
-    const fresh = this.redirect().controller.focusRow(row.key)
-    if (!fresh) {
-      return
-    }
-    this.reset.clearError()
-    this.resetRow.set(fresh)
-    this.resetOpen.set(true)
   }
 
   protected closeReset(): void {
-    this.resetOpen.set(false)
-    this.redirect().controller.releaseFocus()
+    this.resetter().close()
   }
 
-  protected async submitReset(): Promise<void> {
-    if (!this.resetRow() || this.reset.busy() || this.resetGone()) {
-      return
-    }
-    if (await this.reset.run(this.actions().sendRedirectReset())) {
-      this.closeReset()
-    }
+  protected submitReset(): void {
+    void this.resetter().submit(this.resetAction().run)
   }
 
   protected onValueInput(event: Event): void {

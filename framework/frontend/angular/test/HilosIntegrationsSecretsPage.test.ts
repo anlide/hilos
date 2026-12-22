@@ -1,3 +1,5 @@
+import { setImmediate } from 'node:timers/promises'
+
 import { TestBed } from '@angular/core/testing'
 import { HilosIntegrationsSecretsPage } from '@hilos/angular/admin/integrations'
 import { HILOS_ROUTER } from '@hilos/angular/base'
@@ -23,6 +25,8 @@ registerIntegrationsServiceKeysCases(
       async run(operation) {
         operation()
         fixture.detectChanges()
+        // The core action settles outside Angular's pending render tasks.
+        await setImmediate()
         await fixture.whenStable()
         fixture.detectChanges()
       },

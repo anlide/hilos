@@ -153,6 +153,8 @@ for (const name of [
 }
 const coreBase = await import('@hilos/core/base')
 const coreSettings = await import('@hilos/core/admin/settings')
+const coreSecurity = await import('@hilos/core/admin/security')
+const coreCommunications = await import('@hilos/core/admin/communications')
 for (const name of [
   'HilosConnection',
   'ScopeManager',
@@ -173,12 +175,38 @@ for (const name of [
 ]) {
   assert.notEqual(coreBase[name], undefined, name)
 }
-for (const name of [
-  'createHilosSettingsTable',
-  'createHilosSettingsActions',
-  'SETTING_KEY_FIELD',
+for (const [section, names] of [
+  [
+    coreSettings,
+    [
+      'createHilosSettingsTable',
+      'createHilosSettingsActions',
+      'SETTING_KEY_FIELD',
+      'HILOS_SETTING_DELETE_COPY',
+      'createHilosSettingDelete',
+      'createHilosSettingReset',
+    ],
+  ],
+  [
+    coreSecurity,
+    [
+      'HILOS_OAUTH_RESET_COPY',
+      'createHilosOauthRedirectReset',
+      'createHilosOauthProviderFieldReset',
+    ],
+  ],
+  [
+    coreCommunications,
+    [
+      'HILOS_COMMUNICATIONS_RESET_COPY',
+      'createHilosChannelFieldReset',
+      'createHilosChannelFrameReset',
+    ],
+  ],
 ]) {
-  assert.notEqual(coreSettings[name], undefined, name)
+  for (const name of names) {
+    assert.notEqual(section[name], undefined, name)
+  }
 }
 // Follow actual compiled externals into core, including shared APF chunks.
 // A clean Angular source list alone cannot prove a clean common closure.

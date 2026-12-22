@@ -8,10 +8,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { h, markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerOauthProviderResetCases } from '../../../../test-support/oauthResetConfirmationCases.js'
 import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
+  hilosToasts,
   lazyPage,
   PROTECTED_MODE_INACTIVE,
   RT_STALENESS_FRESH,
@@ -146,6 +148,7 @@ function seededContext(
     outcome: 'success' | 'fail',
     errorCode?: string,
     reason?: string,
+    requestId?: string,
   ) => void
   sent: Array<{
     action: string
@@ -357,11 +360,12 @@ function seededContext(
       fields.delete(rowKey)
       pushDelta({ kind: 'row_removed', rowKey, reason: 'deleted' })
     },
-    // Answer the last action sent, the way the server replies to it.
+    // Answer the named action (or the latest), the way the server replies to it.
     answer(
       outcome: 'success' | 'fail',
       errorCode?: string,
       reason = 'The provider refused the reset.',
+      requestId?: string,
     ): void {
       const last = sent[sent.length - 1]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
@@ -369,7 +373,7 @@ function seededContext(
         listener({
           kind: event,
           action: last?.action,
-          requestId: last?.requestId,
+          requestId: requestId ?? last?.requestId,
           reason,
           ...(errorCode !== undefined ? { errorCode } : {}),
         })
@@ -1103,6 +1107,41 @@ describe('HilosSecurityOauthProviderPage field modal', () => {
   })
 })
 
+it('leaves a late edit refusal with its original context', async () => {
+  const old = seededContext('Iv1.a')
+  const next = seededContext('Iv1.b')
+  await openModal(old.context, 'client_id')
+  await typeDraft('Iv1.mine')
+  saveButton().click()
+  await nextTick()
+  expect(old.sent).toHaveLength(1)
+
+  await mounted.at(-1)!.setProps({ context: markRaw(next.context) })
+  expect(modalEl('modal')).toBeNull()
+  expect(old.focus).toEqual([CLIENT_ID_KEY, ''])
+  document
+    .querySelector<HTMLElement>(
+      'table [data-id="hilos-oauth-field-edit-client_id"]',
+    )!
+    .click()
+  await nextTick()
+  expect(next.focus).toEqual([CLIENT_ID_KEY])
+
+  const toast = vi.spyOn(hilosToasts, 'push')
+  try {
+    old.answer('fail')
+    await flushPromises()
+    expect(modalEl('modal')).not.toBeNull()
+    expect(modalEl('hilos-action-error')).toBeNull()
+    expect(toast).toHaveBeenCalledWith('The provider refused the reset.', {
+      severity: 'error',
+    })
+  } finally {
+    toast.mockRestore()
+    hilosToasts.clear()
+  }
+})
+
 describe('HilosSecurityOauthProviderPage secret row', () => {
   it.each([
     {
@@ -1295,6 +1334,39 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
     resetButton(field).click()
     await nextTick()
   }
+
+  registerOauthProviderResetCases({ expect, it, vi }, async (initial) => {
+    const backend = seededContext(initial)
+    const nav = router()
+    const route = createSignal(nav.currentRoute.get())
+    const navigation = { ...nav, currentRoute: route }
+    const wrapper = await mountPage(backend.context, navigation)
+    return {
+      root: document.body,
+      async run(operation) {
+        operation()
+        await settle()
+        await nextTick()
+      },
+      typeDraft,
+      async replaceContext(value) {
+        const next = seededContext(value)
+        await wrapper.setProps({ context: markRaw(next.context) })
+        await settle()
+        return next.focus
+      },
+      focus: backend.focus,
+      sent: backend.sent,
+      pushUpdate: backend.pushUpdate,
+      answer: (outcome, requestId) =>
+        backend.answer(outcome, undefined, undefined, requestId),
+      leave: () =>
+        route.set({ ...route.get(), params: { providerId: 'google' } }),
+      revisit: () =>
+        route.set({ ...route.get(), params: { providerId: PROVIDER_NAME } }),
+      setConfigured: backend.pushProviderUpdate,
+    }
+  })
 
   it('opens on ↺ with the row in focus and sends nothing', async () => {
     const { context, sent, focus } = seededContext('Iv1.a')

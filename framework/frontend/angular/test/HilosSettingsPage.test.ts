@@ -5,6 +5,8 @@
 // the ↺ that resets only through a confirm dialog (HIL-1147); and what a viewer
 // of the admin view mode finds there — the hidden mark in place of a value, and
 // nothing to send it with (HIL-1272).
+import { setImmediate } from 'node:timers/promises'
+
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import {
   type TableViewportController,
@@ -27,6 +29,7 @@ import type {
   TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosSettingsContext } from '@hilos/core/admin/settings'
+import { registerSettingsConfirmationCases } from '../../test-support/settingsConfirmationCases.js'
 import { HIDDEN_VALUE } from '@hilos/core/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
@@ -107,7 +110,7 @@ function seededContext(initial: SettingSlot[]): {
   pushUpdate: (next: SettingSlot) => void
   pushRemove: (key: string) => void
   pushLeave: (next: SettingSlot) => void
-  answer: (outcome: 'success' | 'fail') => void
+  answer: (outcome: 'success' | 'fail', requestId?: string) => void
   disconnect: () => void
   sent: Array<{
     action: string
@@ -290,15 +293,18 @@ function seededContext(initial: SettingSlot[]): {
         })
       }
     },
-    // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail'): void {
-      const last = sent[sent.length - 1]
+    // Answer the chosen request, defaulting to the last action sent.
+    answer(outcome: 'success' | 'fail', requestId?: string): void {
+      const request =
+        requestId === undefined
+          ? sent[sent.length - 1]
+          : sent.find((entry) => entry.requestId === requestId)
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
           kind: event,
-          action: last?.action,
-          requestId: last?.requestId,
+          action: request?.action,
+          requestId: request?.requestId,
           reason: 'The setting refused the reset.',
         })
       }
@@ -1567,6 +1573,28 @@ describe('HilosSettingsPage reset dialog', () => {
     defaultValue: 'Hilos',
   })
 
+  const ORPHAN = slot({
+    key: 'legacy',
+    valueSource: 'orphan',
+    value: 'Old value',
+    overrideValue: 'Old value',
+    defaultValue: null,
+  })
+
+  function rowControl(
+    root: HTMLElement,
+    kind: 'delete' | 'edit' | 'reset',
+    key: string,
+  ): HTMLButtonElement {
+    return root.querySelector<HTMLButtonElement>(
+      `table [data-id="hilos-settings-${kind}-${key}"]`,
+    )!
+  }
+
+  function button(root: HTMLElement, id: string): HTMLButtonElement {
+    return el(root, id) as HTMLButtonElement
+  }
+
   function resetButton(
     root: HTMLElement,
     key: string,
@@ -1876,6 +1904,61 @@ describe('HilosSettingsPage reset dialog', () => {
       (el(root, 'hilos-settings-reset-confirm') as HTMLButtonElement).disabled,
     ).toBe(true)
   })
+
+  registerSettingsConfirmationCases({ expect, it, vi }, async (rows) => {
+    const backend = seededContext(rows.map((row) => slot(row)))
+    const fixture = mountPage(backend.context)
+    const root = fixture.nativeElement as HTMLElement
+
+    return {
+      ...backend,
+      root,
+      dialogRoot: root,
+      pushUpdate: (row) => backend.pushUpdate(slot(row)),
+      async run(operation) {
+        operation()
+        fixture.detectChanges()
+        // The core action settles outside Angular's pending render tasks.
+        await setImmediate()
+        await fixture.whenStable()
+        fixture.detectChanges()
+      },
+    }
+  })
+
+  it.each(['delete', 'reset'] as const)(
+    'closes the %s on context replacement and releases the previous table focus',
+    async (kind) => {
+      const row = kind === 'delete' ? ORPHAN : CUSTOM
+      const previous = seededContext([row])
+      const next = seededContext([row])
+      const fixture = mountPage(previous.context)
+      const root = fixture.nativeElement as HTMLElement
+      rowControl(root, kind, row.key).click()
+      fixture.detectChanges()
+      button(root, `hilos-settings-${kind}-confirm`).click()
+      fixture.detectChanges()
+      expect(previous.focus).toEqual([row.key])
+
+      fixture.componentRef.setInput('context', next.context)
+      fixture.detectChanges()
+      expect(el(root, 'modal')).toBeNull()
+      expect(previous.focus).toEqual([row.key, ''])
+      expect(next.focus).toEqual([])
+
+      rowControl(root, kind, row.key).click()
+      fixture.detectChanges()
+      await reply(fixture, previous.answer, 'fail')
+      expect(button(root, `hilos-settings-${kind}-confirm`).disabled).toBe(
+        false,
+      )
+      expect(el(root, 'hilos-action-error')).toBeNull()
+      expect(next.focus).toEqual([row.key])
+      cancelButton(root).click()
+      fixture.detectChanges()
+      expect(next.focus).toEqual([row.key, ''])
+    },
+  )
 })
 
 describe('HilosSettingsPage in the admin view mode', () => {

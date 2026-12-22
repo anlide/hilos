@@ -4,6 +4,8 @@
 // the ↺ that resets only through a confirm dialog (HIL-1147), and the page in the
 // admin view mode (HIL-1261): hidden values stay hidden while the field editor
 // and reset retain their existing permissions and merge behavior.
+import { setImmediate } from 'node:timers/promises'
+
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import {
   ActionLifecycle,
@@ -24,10 +26,12 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
+  TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosCommunicationsContext } from '@hilos/core/admin/communications'
 import { HIDDEN_VALUE } from '@hilos/core/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerCommunicationsFieldResetCases } from '../../test-support/communicationsResetConfirmationCases.js'
 
 import { HilosCommunicationsChannelConfigurationPage } from '../src/admin/communications/HilosCommunicationsChannelConfigurationPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -105,7 +109,7 @@ function seededContext(initial: FieldSlot[]): {
   pushUpdate: (next: FieldSlot) => void
   pushRemove: () => void
   pushLeave: (next: FieldSlot) => void
-  answer: (outcome: 'success' | 'fail') => void
+  answer: (outcome: 'success' | 'fail', requestIndex?: number) => void
   sent: Array<{
     action: string
     payload: Record<string, unknown>
@@ -158,10 +162,15 @@ function seededContext(initial: FieldSlot[]): {
   }
   const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (): void => {
+  const serveWindow = (
+    page: string = HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
+    tableKey: string = TABLE,
+    descriptor?: TableViewportDescriptor,
+  ): void => {
     const data = {
-      page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
-      tableKey: TABLE,
+      page,
+      tableKey,
+      requestId: descriptor?.requestId,
       rows: rows.map((field) => ({
         rowKey: `notifications.channel.${field.channel}.${field.field}`,
         slots: { field },
@@ -184,8 +193,12 @@ function seededContext(initial: FieldSlot[]): {
     },
     unregisterTableWindow(): void {},
     tableWindowDescriptors: () => ({}),
-    sendTableViewport(): boolean {
-      serveWindow()
+    sendTableViewport(
+      page: string,
+      tableKey: string,
+      descriptor: TableViewportDescriptor,
+    ): boolean {
+      serveWindow(page, tableKey, descriptor)
 
       return true
     },
@@ -299,8 +312,8 @@ function seededContext(initial: FieldSlot[]): {
       }
     },
     // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail'): void {
-      const last = sent[sent.length - 1]
+    answer(outcome: 'success' | 'fail', requestIndex = sent.length - 1): void {
+      const last = sent[requestIndex]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
@@ -652,6 +665,48 @@ describe('HilosCommunicationsChannelConfigurationPage edit modal', () => {
 })
 
 describe('HilosCommunicationsChannelConfigurationPage reset dialog', () => {
+  registerCommunicationsFieldResetCases({ expect, it, vi }, async () => {
+    const h = seededContext([fromField('+1000')])
+    const nav = router(h.context.scopes)
+    const fixture = mountPage(h.context, nav)
+    async function run(operation: () => void | Promise<void>) {
+      await operation()
+      fixture.detectChanges()
+      await fixture.whenStable()
+      fixture.detectChanges()
+    }
+    const replaceContext = async () => {
+      const next = seededContext([fromField('+2000')])
+      await run(() => fixture.componentRef.setInput('context', next.context))
+    }
+    const currentRoute = nav.currentRoute as ReturnType<
+      typeof createSignal<PageRouteMatch>
+    >
+    const original = currentRoute.get()
+    return {
+      sent: h.sent,
+      focus: h.focus,
+      run,
+      resetElsewhere: () => h.pushUpdate(fromField('+env', 'env')),
+      restoreOverride: () => h.pushUpdate(fromField('+1000')),
+      typeDraft: (value) =>
+        run(() => {
+          const input = valueInput(fixture)
+          input.value = value
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        }),
+      leave: () =>
+        currentRoute.set({ ...original, params: { channelId: 'email' } }),
+      revisit: () => currentRoute.set(original),
+      replaceContext,
+      answer: (success, requestIndex) =>
+        run(async () => {
+          h.answer(success ? 'success' : 'fail', requestIndex)
+          // The core action reply settles outside Angular's render tasks.
+          await setImmediate()
+        }),
+    }
+  })
   function openReset(
     context: HilosCommunicationsContext,
   ): ComponentFixture<HilosCommunicationsChannelConfigurationPage> {

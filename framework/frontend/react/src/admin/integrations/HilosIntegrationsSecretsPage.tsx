@@ -19,6 +19,7 @@ import {
 } from '@hilos/core/base'
 
 import { HilosAdminPage } from '../../HilosAdminPage.js'
+import { HilosEditNotice } from '../../HilosEditNotice.js'
 import { HilosFormError } from '../../HilosFormError.js'
 import { HilosLink } from '../../HilosLink.js'
 import { HilosModal } from '../../HilosModal.js'
@@ -344,6 +345,7 @@ function ServiceKeyReset({
 }) {
   const busy = useSignal(windows.busy)
   const title = useSignal(windows.resetTitle)
+  const resetConfirmationOpen = title.startsWith(`${copy.resetToDefault} · `)
   const liveSource = useSignal(windows.resetSource)
   const info = useSignal(windows.resetInfo)
   const preview = useSignal(windows.resetPreview)
@@ -404,7 +406,9 @@ function ServiceKeyReset({
                 )}
               </dl>
             )}
-            {unavailable && <p className="mb-2">{unavailable}</p>}
+            {unavailable && !resetConfirmationOpen && (
+              <p className="mb-2">{unavailable}</p>
+            )}
             {preview?.warning !== null && preview?.warning !== undefined && (
               <p className="alert alert-warning small py-2 mb-2">
                 {preview.warning}
@@ -414,6 +418,13 @@ function ServiceKeyReset({
         ) : info ? (
           <p className="mb-2">{info.reason}</p>
         ) : null}
+        {resetConfirmationOpen && (
+          <HilosEditNotice
+            kind={unavailable ? 'deleted' : null}
+            text={unavailable ?? ''}
+            dataId="integrations-service-key-reset-notice"
+          />
+        )}
         <HilosFormError
           message={error}
           dataId="integrations-service-key-reset-error"

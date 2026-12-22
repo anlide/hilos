@@ -12,6 +12,7 @@ import {
 } from '@hilos/core/base'
 import {
   createHilosChannelFieldEdit,
+  createHilosChannelFieldReset,
   createHilosChannelFields,
   createHilosChannelSummary,
   createHilosCommunicationsActions,
@@ -19,7 +20,16 @@ import {
   type HilosChannelFieldRow,
   type HilosCommunicationsContext,
 } from '@hilos/core/admin/communications'
-import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
+import {
+  computed,
+  effectScope,
+  inject,
+  onMounted,
+  onScopeDispose,
+  proxyRefs,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import ConflictActions from '../../ConflictActions.vue'
 import ConflictHeader from '../../ConflictHeader.vue'
@@ -64,23 +74,87 @@ const channelSignal = computedSignal(
   () =>
     (router.currentRoute.get().params.channelId as string | undefined) ?? '',
 )
-const summary = createHilosChannelSummary(props.context)
-const fields = createHilosChannelFields(
-  props.context,
-  channelSignal,
-  HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
-)
-const actions = createHilosCommunicationsActions(props.context)
-const { sendChannelReset } = actions
+function bindContext(context: HilosCommunicationsContext) {
+  const summary = createHilosChannelSummary(context)
+  const fields = createHilosChannelFields(
+    context,
+    channelSignal,
+    HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
+  )
+  const actions = createHilosCommunicationsActions(context)
+  const editor = createHilosChannelFieldEdit(fields.controller, actions)
+  const resetter = createHilosChannelFieldReset(
+    context,
+    fields.controller,
+    actions,
+    channelSignal,
+  )
 
+  onScopeDispose(() => {
+    editor.dispose()
+    resetter.dispose()
+    fields.dispose()
+  })
+
+  return proxyRefs({
+    summary,
+    fields,
+    editor,
+    resetter,
+    opened: useSignal(editor.opened),
+    editRow: useSignal(editor.row),
+    editForm: useSignal(editor.form),
+    live: useSignal(editor.state),
+    editNoticeText: useSignal(editor.noticeText),
+    editSaveLabel: useSignal(editor.saveLabel),
+    saveAvailable: useSignal(editor.saveAvailable),
+    editSaving: useSignal(editor.saving),
+    resetOpen: useSignal(resetter.openState),
+    resetRow: useSignal(resetter.target),
+    resetShown: useSignal(resetter.shown),
+    resetSaving: useSignal(resetter.saving),
+    resetAvailable: useSignal(resetter.submitAvailable),
+    resetNotice: useSignal(resetter.notice),
+    start() {
+      fields.start()
+      editor.start()
+      resetter.start()
+    },
+  })
+}
+
+let contextScope = effectScope()
+const page = shallowRef(contextScope.run(() => bindContext(props.context))!)
 onMounted(() => {
-  fields.start()
-  editor.start()
+  page.value.start()
+  watch(
+    () => props.context,
+    (context) => {
+      contextScope.stop()
+      contextScope = effectScope()
+      page.value = contextScope.run(() => bindContext(context))!
+      page.value.start()
+    },
+    { flush: 'sync' },
+  )
 })
-onUnmounted(() => {
-  editor.dispose()
-  fields.dispose()
+onScopeDispose(() => contextScope.stop())
+
+const editor = computed(() => page.value.editor)
+const editOpen = computed({
+  get: () => page.value.opened,
+  set: (next: boolean) => {
+    if (!next) editor.value.close()
+  },
 })
+const resetter = computed(() => page.value.resetter)
+const resetOpen = computed({
+  get: () => page.value.resetOpen,
+  set: (next: boolean) => {
+    if (!next) resetter.value.close()
+  },
+})
+const resetAction = shallowRef(useTrackedAction())
 
 /** Map a field type to the value input it edits with. */
 function inputType(type: string | undefined): 'text' | 'number' | 'checkbox' {
@@ -101,94 +175,59 @@ const SOURCE_LABEL: Record<string, string> = {
   default: 'Default',
 }
 
-// Edit dialog: one field's override value, as the core window has it; this
-// view binds the input.
-const editor = createHilosChannelFieldEdit(fields.controller, actions)
-const opened = useSignal(editor.opened)
-const editOpen = computed({
-  get: () => opened.value,
-  set: (next: boolean) => {
-    if (!next) editor.close()
-  },
-})
-const editRow = useSignal(editor.row)
-const editForm = useSignal(editor.form)
-const live = useSignal(editor.state)
-const editNoticeText = useSignal(editor.noticeText)
-const editSaveLabel = useSignal(editor.saveLabel)
-const saveAvailable = useSignal(editor.saveAvailable)
-// The session's save in flight: nothing closes the dialog and its body stays
-// locked until the reply, and Cancel waits with it.
-const editSaving = useSignal(editor.saving)
-const editAction = useTrackedAction()
-const {
-  busy: editBusy,
-  run: runEditAction,
-  clearError: clearEditError,
-} = editAction
-const editInputType = computed(() => inputType(editRow.value?.type))
+const editAction = shallowRef(useTrackedAction())
+const editBusy = computed(() => editAction.value.busy.value)
+const editInputType = computed(() => inputType(page.value.editRow?.type))
 const editStep = computed(() =>
-  editRow.value?.type === 'float' ? 'any' : undefined,
+  page.value.editRow?.type === 'float' ? 'any' : undefined,
 )
-const editHidden = computed(() => editForm.value.hidden)
+const editHidden = computed(() => page.value.editForm.hidden)
 // A number input hands back a number, while the form and the wire hold text.
 const editValue = computed({
-  get: () => editForm.value.text,
-  set: (typed: string | number) => editor.patchForm({ text: String(typed) }),
+  get: () => page.value.editForm.text,
+  set: (typed: string | number) =>
+    editor.value.patchForm({ text: String(typed) }),
 })
 const editValueBool = computed({
-  get: () => editForm.value.text === '1',
-  set: (on: boolean) => editor.patchForm({ text: on ? '1' : '0' }),
+  get: () => page.value.editForm.text === '1',
+  set: (on: boolean) => editor.value.patchForm({ text: on ? '1' : '0' }),
 })
 const editTitle = computed(() =>
-  editRow.value ? `Edit · ${editRow.value.label}` : 'Edit field',
+  page.value.editRow ? `Edit · ${page.value.editRow.label}` : 'Edit field',
 )
-const editNotice = computed(() => live.value.notice?.kind ?? null)
-// The live row the open reset dialog is about: the row the table holds in
-// focus, which the server follows wherever it goes; undefined once the row is
-// gone.
-const liveRow = useSignal(fields.controller.focusedRow)
-
-// Reset dialog: back to env/default, only on confirm. It reads the same live row
-// the edit dialog does — one dialog is open at a time, and the focus is one.
-const resetOpen = ref(false)
-const resetRow = ref<HilosChannelFieldRow | null>(null)
-const resetAction = useTrackedAction()
-const {
-  busy: resetBusy,
-  run: runResetAction,
-  clearError: clearResetError,
-} = resetAction
-const resetShown = computed(() => liveRow.value ?? resetRow.value)
-const resetGone = computed(
-  () => liveRow.value === undefined || liveRow.value.valueSource !== 'settings',
-)
-
+const editNotice = computed(() => page.value.live.notice?.kind ?? null)
 function openEdit(row: HilosChannelFieldRow): void {
+  if (resetter.value.saving.get()) return
+  resetter.value.close()
   // The window takes the row into focus, so the dialog edits the latest
   // committed row and follows it from here; a row removed by someone else (now
   // a placeholder) declines to open.
-  clearEditError()
-  editor.open(row.key)
+  const window = editor.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => editAction.value === action && window.opened.get(),
+    })
+    editAction.value = action
+  }
 }
 
 function closeEdit(): void {
-  editor.close()
+  editor.value.close()
 }
 
 function acceptMine(): void {
-  editor.keepMine()
+  editor.value.keepMine()
 }
 
 function acceptTheirs(): void {
-  editor.takeTheirs()
+  editor.value.takeTheirs()
 }
 
 // Save and Enter go through the window's one door: it refuses, closes an
 // unchanged draft, or dispatches the tracked action and closes on its
 // `::success` reply; a failure stays open with the entered value.
 function submitEdit(): void {
-  void editor.save(runEditAction)
+  void editor.value.save(editAction.value.run)
 }
 
 /** Whether the field holds a value of its own in settings — the only one a reset removes. */
@@ -206,30 +245,19 @@ function resetReason(row: HilosChannelFieldRow): Hideable<string | null> {
 }
 
 function openReset(row: HilosChannelFieldRow): void {
-  // Flush pending and take the row into focus; a row already removed by someone
-  // else does not open a reset.
-  const fresh = fields.controller.focusRow(row.key)
-  if (!fresh) {
-    return
+  if (editor.value.saving.get()) return
+  editor.value.close()
+  const window = resetter.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => resetAction.value === action && window.openState.get(),
+    })
+    resetAction.value = action
   }
-  clearResetError()
-  resetRow.value = fresh
-  resetOpen.value = true
 }
 
-function closeReset(): void {
-  resetOpen.value = false
-  fields.controller.releaseFocus()
-}
-
-async function submitReset(): Promise<void> {
-  const row = resetRow.value
-  if (!row || resetBusy.value || resetGone.value) {
-    return
-  }
-  if (await runResetAction(sendChannelReset(row.channel, row.field))) {
-    closeReset()
-  }
+function submitReset(): void {
+  void resetter.value.submit(resetAction.value.run)
 }
 </script>
 
@@ -237,9 +265,9 @@ async function submitReset(): Promise<void> {
   <HilosCommunicationsChannelHead
     :page="HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION"
     :scopes="context.scopes"
-    :summary="summary"
+    :summary="page.summary"
   >
-    <HilosViewportTable :controller="fields.controller">
+    <HilosViewportTable :controller="page.fields.controller">
       <template #cell-field="{ row }">
         <div class="fw-semibold">{{ row.label }}</div>
         <code class="small text-body-secondary">{{ row.field }}</code>
@@ -306,17 +334,17 @@ async function submitReset(): Promise<void> {
 
     <HilosModal
       v-model="editOpen"
-      :confirm-on-close="live.dirty"
-      :busy="editSaving"
+      :confirm-on-close="page.live.dirty"
+      :busy="page.editSaving"
       @cancel="closeEdit"
     >
       <template #header>
-        <ConflictHeader :title="editTitle" :conflict="live.conflict" />
+        <ConflictHeader :title="editTitle" :conflict="page.live.conflict" />
       </template>
       <HilosActionError :action="editAction" details-title="Couldn't save" />
-      <form v-if="editRow" @submit.prevent="submitEdit">
+      <form v-if="page.editRow" @submit.prevent="submitEdit">
         <template v-if="editHidden">
-          <div class="form-label">{{ editRow.label }}</div>
+          <div class="form-label">{{ page.editRow.label }}</div>
           <HilosHiddenMark />
         </template>
         <template v-else>
@@ -334,12 +362,12 @@ async function submitReset(): Promise<void> {
               data-autofocus
             />
             <label class="form-check-label" for="hilos-channel-edit-value">
-              {{ editRow.label }}
+              {{ page.editRow.label }}
             </label>
           </div>
           <template v-else>
             <label class="form-label" for="hilos-channel-edit-value">
-              {{ editRow.label }}
+              {{ page.editRow.label }}
             </label>
             <input
               id="hilos-channel-edit-value"
@@ -354,15 +382,15 @@ async function submitReset(): Promise<void> {
         </template>
         <HilosEditNotice
           :kind="editNotice"
-          :text="editNoticeText"
+          :text="page.editNoticeText"
           data-id="hilos-channel-edit-notice"
         />
       </form>
       <template #actions="{ requestClose }">
         <ConflictActions
-          :conflict="live.conflict"
-          :disable-save="!saveAvailable"
-          :save-label="editSaveLabel"
+          :conflict="page.live.conflict"
+          :disable-save="!page.saveAvailable"
+          :save-label="page.editSaveLabel"
           @save="submitEdit"
           @accept-mine="acceptMine"
           @accept-theirs="acceptTheirs"
@@ -371,7 +399,7 @@ async function submitReset(): Promise<void> {
             <button
               type="button"
               class="btn btn-secondary"
-              :disabled="editSaving"
+              :disabled="page.editSaving"
               @click="requestClose"
             >
               Cancel
@@ -385,7 +413,7 @@ async function submitReset(): Promise<void> {
               data-id="hilos-channel-edit-save"
               @click="onSave"
             >
-              {{ editSaveLabel }}
+              {{ page.editSaveLabel }}
             </LoadingButton>
           </template>
         </ConflictActions>
@@ -394,19 +422,18 @@ async function submitReset(): Promise<void> {
 
     <HilosModal
       v-model="resetOpen"
-      :title="resetRow ? `Reset · ${resetRow.label}` : 'Reset field'"
-      :busy="resetBusy"
+      :title="page.resetRow ? `Reset · ${page.resetRow.label}` : 'Reset field'"
+      :busy="page.resetSaving"
       initial-focus="dialog"
-      @cancel="closeReset"
     >
       <HilosActionError
         :action="resetAction"
         details-title="Couldn't reset the field"
       />
-      <dl v-if="resetShown" class="row mb-0">
+      <dl v-if="page.resetShown" class="row mb-0">
         <dt class="col-4">Now</dt>
         <dd class="col-8" data-id="hilos-channel-reset-now">
-          <HilosHideable :value="resetShown.value">
+          <HilosHideable :value="page.resetShown.value">
             <template #default="{ value }">
               {{ hilosChannelDisplayValue(value) }}
             </template>
@@ -414,7 +441,7 @@ async function submitReset(): Promise<void> {
         </dd>
         <dt class="col-4">Back to</dt>
         <dd class="col-8 text-break" data-id="hilos-channel-reset-default">
-          <HilosHideable :value="resetShown.defaultValue">
+          <HilosHideable :value="page.resetShown.defaultValue">
             <template #default="{ value }">
               {{ hilosChannelDisplayValue(value) }}
             </template>
@@ -423,30 +450,28 @@ async function submitReset(): Promise<void> {
           <span
             class="badge text-bg-secondary-subtle text-secondary-emphasis ms-2"
           >
-            {{ SOURCE_LABEL[resetShown.defaultValueSource] }}
+            {{ SOURCE_LABEL[page.resetShown.defaultValueSource] }}
           </span>
         </dd>
       </dl>
-      <p
-        v-if="resetGone"
-        class="mb-0 mt-2 text-body-secondary"
+      <HilosEditNotice
+        :kind="page.resetNotice?.kind ?? null"
+        :text="page.resetNotice?.text ?? ''"
         data-id="hilos-channel-reset-gone"
-      >
-        Already reset elsewhere.
-      </p>
+      />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="resetBusy"
+          :disabled="page.resetSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="resetBusy"
-          :disabled="resetGone"
+          :loading="page.resetSaving"
+          :disabled="!page.resetAvailable"
           data-id="hilos-channel-reset-confirm"
           @click="submitReset"
         >

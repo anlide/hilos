@@ -231,59 +231,56 @@ Topic documents are referenced by filename; several are still being authored.
   [A row an open dialog holds in focus](table-subscription.md#a-row-an-open-dialog-holds-in-focus).
 - **A deletion's target goes away while its confirmation is open.** The shared
   implementation is `createHilosRowDelete` (`@hilos/core/base`).
-  This leaf has brought Status subscriber removal and work cancellation,
-  maintenance-circle removal, user lifecycle confirmations and single-backup
-  deletion onto it. HIL-2656 has brought the chat/shop bot, category, warehouse,
-  cart-line and voucher confirmations onto it. The five confirmation actions
-  tracked separately in P-1885 remain outside this coverage:
+  It covers Status subscriber removal and work cancellation, maintenance-circle
+  removal, user lifecycle confirmations, single-backup deletion, and chat/shop
+  bot, category, warehouse, cart-line and voucher confirmations. It also covers
+  profile and privacy confirmations for account deletion, sign-in method and
+  device removal, two-step verification actions and clearing this browser.
+  Settings uses it for orphan deletion and value resets, OAuth for return
+  address and provider field resets, Communications for channel field and email
+  frame resets, and Integrations for service key resets. The five confirmation
+  actions tracked separately in P-1885 remain outside this coverage:
   `HilosStatusIncidentModal` cancel-publication; `HilosUserSessionsPage` end
   session and end all sessions; `HilosProfileSessions` end session and sign out
-  everywhere else. The clauses below describe the machine and windows already
-  using it; their markers name the remaining in-scope window migrations.
+  everywhere else.
   When another tab deletes the target, or another row now stands under its key,
   the modal stays open: the red button is disabled, a calm notice says that the
   target is gone, Cancel stays live, no deletion is sent for the row that
   replaced it, and the modal does not close by itself — the click the person
-  was about to make would fall through to the page under it. The remaining
-  windows have not adopted this behavior yet (not in the code yet — HIL-2654).
+  was about to make would fall through to the page under it.
   When the target is edited in place and what the body named it by on open —
   its name, its text — has changed, the button is disabled the same way, and
   the notice says that the target changed and asks to close the window and
-  confirm again: the person was confirming the thing the body named. The
-  remaining windows have not adopted this behavior yet
-  (not in the code yet — HIL-2654). That case alone has an exception, a reset —
-  the arrow that drops a saved value: it confirms where the field returns to,
-  not what it erases, so its body follows the live value and an edit does not
-  disable its button. "Gone" outranks "changed" when both happened. Once a
+  confirm again: the person was confirming the thing the body named.
+  That case alone has an exception, a reset — the arrow that drops a saved
+  value: it confirms where the field returns to, not what it erases, so its
+  body follows the live value and an edit does not disable its button.
+  "Gone" outranks "changed" when both happened. Once a
   `deleted` or `conflict` notice is set, its button stays disabled until the
   modal is closed and opened again, even when the target comes back. A
   temporarily unreadable source (`ready` is false) or a separate, temporary
   availability check can turn the button off without setting that notice; the
   button can become available again when that condition clears. A target that
-  stops satisfying the machine's `offered` check is instead `deleted`. The
-  remaining windows have not adopted these outcomes yet
-  (not in the code yet — HIL-2654). While the modal's own deletion is in
-  flight, it holds the target it opened with: the echo of that deletion arrives
-  before the action's `::success`, and the modal neither reports it as a
-  deletion made elsewhere nor closes on it; only the success closes the modal,
-  and after a refusal it watches the target again. The remaining windows have
-  not adopted this behavior yet (not in the code yet — HIL-2654). The notice is
-  `HilosEditNotice`, of the kind `deleted` when the target is gone and
-  `conflict` when it changed, in room held from the opening as in an edit
-  modal; its words are the window's own, because what is gone differs — a
+  stops satisfying the machine's `offered` check is instead `deleted`.
+  While the modal's own deletion is in flight, it holds the target it opened
+  with: the echo of that deletion arrives before the action's `::success`, and
+  the modal neither reports it as a deletion made elsewhere nor closes on it;
+  only the success closes the modal, and after a refusal it watches the target
+  again.
+  The notice is `HilosEditNotice`, of the kind `deleted` when the target is
+  gone and `conflict` when it changed, in room held from the opening as in an
+  edit modal; its words are the window's own, because what is gone differs — a
   contact no longer exists, a person is off the circle, a key is already reset
   — and the refusal plate of the previous rule carries only the server's words.
-  The remaining windows have not adopted this behavior yet
-  (not in the code yet — HIL-2654). The rule is about the window: it asks for
-  no new check on the server, and an action that already sends the value it
-  expects — an `expected…` field such as `expectedRule`, `expectedName` or
-  `expectedAfterSource` — keeps sending it. A new delete window uses the
-  machine and writes no watch over its target by hand: a framework window goes
-  through a factory of its own beside its module, a project window takes the
-  machine directly. The remaining window migrations have not adopted this
-  shape yet (not in the code yet — HIL-2654). The machine is shared, the look is
-  not: there is no common component of a delete window. What the machine takes
-  and what stays with the view:
+  The rule is about the window: it asks for no new check on the server, and an
+  action that already sends the value it expects — an `expected…` field such as
+  `expectedRule`, `expectedName` or `expectedAfterSource` — keeps sending it.
+  A new delete window uses the machine and writes no watch over its target by
+  hand: a framework window goes through a factory of its own beside its module,
+  a project window takes the machine directly.
+  The machine is shared, the look is not: there is no common
+  component of a delete window. What the machine takes and what stays with the
+  view:
   [The delete window](conflict-resolution.md#the-delete-window). The worked
   example of this rule is the contact delete: `HilosContactDelete` in all three
   frameworks, over `createHilosContactDelete` in `@hilos/core`, with its words

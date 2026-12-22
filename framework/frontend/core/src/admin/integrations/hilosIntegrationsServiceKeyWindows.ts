@@ -6,6 +6,8 @@ import {
   ActionError,
   type ActionHandle,
 } from '../../connection/actionLifecycle.js'
+import { createHilosRowDelete } from '../../conflict/rowDelete.js'
+import { hilosTableRowEditSource } from '../../conflict/rowEditSession.js'
 import { HilosPages } from '../../routing/hilosPages.js'
 import { hilosAdminAccess } from '../../session/adminAccess.js'
 import { hilosTakeoverViewOnly } from '../../session/impersonation.js'
@@ -29,7 +31,7 @@ import {
 } from './hilosIntegrationsServiceKeys.js'
 
 type Dialog = Readonly<{
-  kind: 'edit' | 'reset' | 'explain'
+  kind: 'edit' | 'explain'
   rowKey: string
   row: HilosServiceKeyRow
 }>
@@ -101,9 +103,14 @@ export function createHilosIntegrationsServiceKeyWindows(
 
   const dialog = createSignal<Dialog | null>(null)
   const draft = createSignal('')
-  const busy = createSignal(false)
+  const editBusy = createSignal(false)
   const writeError = createSignal<string | null>(null)
   const windowReady = createSignal(false)
+  const resetDeleteReason = createSignal<string | null>(null)
+  const heldReset = createSignal<{
+    preview: ResetPreview
+    row: HilosServiceKeyRow
+  } | null>(null)
   const resetReadResult = createSignal<{
     info: ServiceKeyResetInfo
     revision: number
@@ -111,16 +118,46 @@ export function createHilosIntegrationsServiceKeyWindows(
   const resetInfoError = createSignal<string | null>(null)
   const readingReset = createSignal(false)
   let resetRead = 0
-  let observedResetOpening: Dialog | null = null
+  let observedResetOpening: HilosServiceKeyRow | null = null
+
+  const resetFocus = hilosTableRowEditSource(controller, (row) => row.code)
+  const resetSourceAdapter = {
+    ...resetFocus,
+    live: computedSignal(() => {
+      const live = resetFocus.live.get()
+      return live?.settable ? live : undefined
+    }),
+  }
+  const openingReset = createSignal(false)
+  const resetReady = computedSignal(
+    () => windowReady.get() || openingReset.get(),
+  )
+  const resetDelete = createHilosRowDelete<
+    HilosServiceKeyRow,
+    HilosServiceKeyRow
+  >({
+    source: resetSourceAdapter,
+    capture: (row) => row,
+    sameTarget: (opened, live) => live.code === opened.code,
+    offered: (live) => live.settable && live.source === 'here',
+    ready: resetReady,
+    page: { get: () => scopes.page() },
+    words: { deleted: copy.alreadyReset },
+  })
+  resetDelete.start()
+  const busy = computedSignal(() => editBusy.get() || resetDelete.saving.get())
 
   const edit = computedSignal(() => {
     const current = dialog.get()
     return current?.kind === 'edit' ? current : null
   })
-  const reset = computedSignal(() => {
+  const explanation = computedSignal(() => {
     const current = dialog.get()
-    return current && current.kind !== 'edit' ? current : null
+    return current?.kind === 'explain' ? current : null
   })
+  const reset = computedSignal(
+    () => resetDelete.target.get() ?? explanation.get()?.row ?? null,
+  )
   const editing = computedSignal(() => edit.get()?.row ?? null)
   const focused = computedSignal(() => {
     const live = controller.focusedRow.get()
@@ -164,59 +201,59 @@ export function createHilosIntegrationsServiceKeyWindows(
   const resetTitle = computedSignal(() => {
     const current = reset.get()
     if (!current) return ''
-    const title =
-      current.kind === 'reset' ? copy.resetToDefault : copy.whyResetUnavailable
+    const title = resetDelete.target.get()
+      ? copy.resetToDefault
+      : copy.whyResetUnavailable
 
-    return `${title} · ${current.row.label}`
+    return `${title} · ${current.label}`
   })
-  const resetSource = computedSignal(() =>
-    reset.get() ? focused.get()?.source : undefined,
-  )
+  const resetSource = computedSignal(() => {
+    if (resetDelete.saving.get()) return heldReset.get()?.row.source
+    if (resetDelete.target.get()) return resetSourceAdapter.live.get()?.source
+    return explanation.get() ? focused.get()?.source : undefined
+  })
   const resetInfo = computedSignal(() => {
+    if (resetDelete.saving.get()) return heldReset.get()?.preview ?? null
     const result = resetReadResult.get()
     return result?.revision === controller.appliedWindowRevision.get()
       ? result.info
       : null
   })
   const resetting = computedSignal(() => {
+    if (resetDelete.saving.get()) return heldReset.get()?.row ?? null
     const opening = reset.get()
     if (!opening) return null
 
     const liveSource = resetSource.get()
     const source =
-      opening.kind === 'explain' && liveSource !== undefined
+      explanation.get() && liveSource !== undefined
         ? (resetInfo.get()?.source ?? liveSource)
         : liveSource
-    return source === undefined || source === opening.row.source
-      ? opening.row
-      : { ...opening.row, source }
+    return source === undefined || source === opening.source
+      ? opening
+      : { ...opening, source }
   })
   const resetUnavailable = computedSignal(() => {
-    if (!reset.get()) return null
-    const source = resetSource.get()
-    if (source === undefined) return copy.keyUnavailable
-    if (reset.get()?.kind === 'reset' && source !== 'here')
-      return copy.alreadyReset
-
-    return null
+    if (resetDelete.target.get()) return resetDeleteReason.get()
+    return explanation.get() && focused.get() === undefined
+      ? copy.keyUnavailable
+      : null
   })
   const resetPreview = computedSignal(() => {
     const info = resetInfo.get()
-    return reset.get()?.kind === 'reset' && info?.source === 'here'
-      ? info
-      : null
+    return resetDelete.target.get() && info?.source === 'here' ? info : null
   })
   const showResetConfirmation = computedSignal(
     () =>
-      reset.get()?.kind === 'reset' &&
+      resetDelete.target.get() !== null &&
       (resetInfo.get() === null || resetPreview.get() !== null),
   )
   const canConfirmReset = computedSignal(
     () =>
-      windowReady.get() &&
-      resetUnavailable.get() === null &&
-      resetPreview.get() !== null &&
-      canWrite(),
+      resetDelete.saving.get() ||
+      (resetDelete.submitAvailable.get() &&
+        resetPreview.get() !== null &&
+        canWrite()),
   )
   const resetError = computedSignal(
     () => writeError.get() ?? resetInfoError.get(),
@@ -231,38 +268,64 @@ export function createHilosIntegrationsServiceKeyWindows(
 
   function suspendWindow(): void {
     windowReady.set(false)
+    if (!resetDelete.saving.get()) clearResetInfo()
+  }
+
+  function clearWindow(): void {
+    observedResetOpening = null
+    draft.set('')
+    writeError.set(null)
+    heldReset.set(null)
+    resetDeleteReason.set(null)
     clearResetInfo()
   }
 
-  function close(): void {
-    observedResetOpening = null
+  function closeDialog(): void {
+    if (dialog.get() === null) return
     dialog.set(null)
-    draft.set('')
-    busy.set(false)
-    writeError.set(null)
-    clearResetInfo()
+    editBusy.set(false)
+    clearWindow()
     controller.releaseFocus()
   }
 
-  function open(kind: Dialog['kind'], rowKey: string): void {
-    if (!isCurrent() || (kind !== 'explain' && !canWrite())) return
+  function close(): void {
+    // The modal guards user gestures while busy and still closes on a page turn.
+    if (resetDelete.openState.get()) resetDelete.close()
+    else closeDialog()
+  }
+
+  function open(kind: Dialog['kind'] | 'reset', rowKey: string): void {
+    if (busy.get() || !isCurrent() || (kind !== 'explain' && !canWrite()))
+      return
     close()
-    controller.focusRow(rowKey)
-    const row = controller.focusedRow.get()
+    if (kind === 'reset') {
+      const fresh = controller.applyAndResolve(rowKey)
+      if (!fresh?.settable || !isCurrent()) return
+      if (fresh.source === 'here') {
+        // Rows can be available before the window revision is confirmed.
+        // The opening can take focus then, and reads still wait for windowReady.
+        openingReset.set(true)
+        try {
+          resetDelete.open(rowKey)
+        } finally {
+          openingReset.set(false)
+        }
+        return
+      }
+      kind = 'explain'
+    }
+
+    const row = controller.focusRow(rowKey)
     if (
       !isCurrent() ||
       !row?.settable ||
       (kind === 'explain' && row.source === 'here')
     ) {
-      controller.releaseFocus()
+      if (row !== null) controller.releaseFocus()
       return
     }
 
-    dialog.set({
-      kind: kind === 'reset' && row.source !== 'here' ? 'explain' : kind,
-      rowKey,
-      row,
-    })
+    dialog.set({ kind, rowKey, row })
   }
 
   function currentResetWindowRevision(): number | undefined {
@@ -280,6 +343,7 @@ export function createHilosIntegrationsServiceKeyWindows(
   }
 
   async function readResetInfo(sourceChanged = false): Promise<void> {
+    if (resetDelete.saving.get()) return
     clearResetInfo()
     const opening = reset.get()
     const revision = currentResetWindowRevision()
@@ -304,7 +368,7 @@ export function createHilosIntegrationsServiceKeyWindows(
 
     readingReset.set(true)
     try {
-      const { reply } = await sendResetInfo(opening.row.code).done
+      const { reply } = await sendResetInfo(opening.code).done
       if (!acceptsReply()) return
       if (reply === undefined) resetInfoError.set(copy.resetReadFailed)
       else resetReadResult.set({ info: reply, revision })
@@ -321,22 +385,21 @@ export function createHilosIntegrationsServiceKeyWindows(
     }
   }
 
-  async function write(
+  async function writeEdit(
     opening: Dialog,
     send: () => ActionHandle,
-    successText?: string,
+    successText: string,
   ): Promise<void> {
     if (busy.get()) return
 
     const acceptsReply = () => isCurrent() && dialog.get() === opening
-    busy.set(true)
+    editBusy.set(true)
     writeError.set(null)
     try {
-      const { message } = await send().done
+      await send().done
       if (!acceptsReply()) return
-      close()
-      const toast = successText ?? message
-      if (toast !== undefined) hilosToasts.push(toast, { severity: 'success' })
+      closeDialog()
+      hilosToasts.push(successText, { severity: 'success' })
     } catch (error) {
       const message = describeWriteError(error)
       // A window closed or opened anew while the write travelled: the refusal
@@ -346,13 +409,23 @@ export function createHilosIntegrationsServiceKeyWindows(
         return
       }
       writeError.set(message)
-      if (opening.kind === 'reset') resetReadResult.set(null)
-      busy.set(false)
-      if (opening.kind === 'reset') void readResetInfo()
+      editBusy.set(false)
     }
   }
 
   const stops = [
+    subscribeSignal(resetDelete.openState, (open) => {
+      if (!open) clearWindow()
+    }),
+    subscribeSignal(resetDelete.notice, (notice) => {
+      if (notice?.kind === 'deleted' && resetDeleteReason.get() === null) {
+        resetDeleteReason.set(
+          resetSourceAdapter.live.get() === undefined
+            ? copy.keyUnavailable
+            : copy.alreadyReset,
+        )
+      }
+    }),
     subscribeSignal({ get: () => scopes.page() }, dispose),
     subscribeSignal(viewportSent, suspendWindow),
     subscribeSignal(controller[applyingTableWindow], (applying) => {
@@ -390,8 +463,9 @@ export function createHilosIntegrationsServiceKeyWindows(
   function dispose(): void {
     if (disposed) return
     disposed = true
+    resetDelete.dispose()
     for (const stop of stops) stop()
-    close()
+    closeDialog()
   }
 
   return {
@@ -424,30 +498,65 @@ export function createHilosIntegrationsServiceKeyWindows(
 
       const value = draft.get()
       const outcome = opening.row.source === 'none' ? 'set' : 'replaced'
-      await write(
+      await writeEdit(
         opening,
         () => sendSet(opening.row.code, value),
         `${opening.row.label} ${outcome}.`,
       )
     },
     async submitReset() {
-      const opening = reset.get()
       const preview = resetPreview.get()
+      const row = resetSourceAdapter.live.get()
       if (
-        !opening ||
+        !resetDelete.canSubmit.get() ||
         !preview ||
-        currentResetWindowRevision() === undefined ||
-        !canConfirmReset.get()
+        !row ||
+        !canWrite() ||
+        currentResetWindowRevision() === undefined
       )
         return
 
-      await write(opening, () =>
-        sendReset(
-          opening.row.code,
-          preview.afterSource,
-          preview.warning !== null,
-        ),
-      )
+      const held = { preview, row }
+      heldReset.set(held)
+      writeError.set(null)
+      const acceptsReply = () => isCurrent() && heldReset.get() === held
+      let successMessage: string | undefined
+      let refused = false
+      try {
+        await resetDelete.submit(
+          (target) =>
+            sendReset(
+              target.code,
+              preview.afterSource,
+              preview.warning !== null,
+            ),
+          async (handle) => {
+            try {
+              const { message } = await handle.done
+              if (!acceptsReply()) return false
+              successMessage = message
+              return true
+            } catch (error) {
+              const message = describeWriteError(error)
+              if (!acceptsReply()) {
+                hilosToasts.push(message, { severity: 'error' })
+                return false
+              }
+              writeError.set(message)
+              resetReadResult.set(null)
+              refused = true
+              return false
+            }
+          },
+        )
+      } finally {
+        if (heldReset.get() === held) {
+          heldReset.set(null)
+          if (refused && resetUnavailable.get() === null) void readResetInfo()
+        }
+      }
+      if (successMessage !== undefined)
+        hilosToasts.push(successMessage, { severity: 'success' })
     },
     close,
     dispose,

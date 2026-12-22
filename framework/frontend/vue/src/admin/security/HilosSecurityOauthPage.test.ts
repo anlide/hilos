@@ -8,10 +8,12 @@ import { flushPromises, mount } from '@vue/test-utils'
 import type { DOMWrapper, VueWrapper } from '@vue/test-utils'
 import { markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerOauthRedirectResetCases } from '../../../../test-support/oauthResetConfirmationCases.js'
 import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
+  hilosToasts,
   lazyPage,
   ScopeManager,
   bindAdminAccess,
@@ -119,7 +121,11 @@ function seededContext(
     fallback?: Record<string, unknown>,
   ) => void
   pushRemove: () => void
-  answer: (outcome: 'success' | 'fail', errorCode?: string) => void
+  answer: (
+    outcome: 'success' | 'fail',
+    errorCode?: string,
+    requestId?: string,
+  ) => void
   sent: Array<{
     action: string
     payload: Record<string, unknown>
@@ -295,15 +301,19 @@ function seededContext(
       rows = []
       pushDelta({ kind: 'row_removed', rowKey: ROW_KEY, reason: 'deleted' })
     },
-    // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail', errorCode?: string): void {
+    // Answer the named action (or the latest), the way the server replies to it.
+    answer(
+      outcome: 'success' | 'fail',
+      errorCode?: string,
+      requestId?: string,
+    ): void {
       const last = sent[sent.length - 1]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
           kind: event,
           action: last?.action,
-          requestId: last?.requestId,
+          requestId: requestId ?? last?.requestId,
           reason: 'The address refused the reset.',
           ...(errorCode !== undefined ? { errorCode } : {}),
         })
@@ -598,6 +608,37 @@ describe('HilosSecurityOauthPage return-address modal', () => {
   })
 })
 
+it('leaves a late edit refusal with its original context', async () => {
+  const old = seededContext('https://a.example/cb')
+  const next = seededContext('https://b.example/cb')
+  await openModal(old.context)
+  await typeDraft('https://mine.example/cb')
+  saveButton().click()
+  await nextTick()
+  expect(old.sent).toHaveLength(1)
+
+  await mounted.at(-1)!.setProps({ context: markRaw(next.context) })
+  expect(modalEl('modal')).toBeNull()
+  expect(old.focus).toEqual([ROW_KEY, ''])
+  modalEl('hilos-oauth-redirect-edit')!.click()
+  await nextTick()
+  expect(next.focus).toEqual([ROW_KEY])
+
+  const toast = vi.spyOn(hilosToasts, 'push')
+  try {
+    old.answer('fail')
+    await flushPromises()
+    expect(modalEl('modal')).not.toBeNull()
+    expect(modalEl('hilos-action-error')).toBeNull()
+    expect(toast).toHaveBeenCalledWith('The address refused the reset.', {
+      severity: 'error',
+    })
+  } finally {
+    toast.mockRestore()
+    hilosToasts.clear()
+  }
+})
+
 describe('HilosSecurityOauthPage return-address reset dialog', () => {
   function resetButton(): HTMLButtonElement {
     return modalEl('hilos-oauth-redirect-reset') as HTMLButtonElement
@@ -607,7 +648,7 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
     return modalEl('hilos-oauth-redirect-reset-confirm') as HTMLButtonElement
   }
 
-  async function mountPage(context: HilosSecurityOauthContext): Promise<void> {
+  async function mountPage(context: HilosSecurityOauthContext) {
     const wrapper = mount(HilosSecurityOauthPage, {
       props: { context: markRaw(context) },
       attachTo: document.body,
@@ -617,6 +658,7 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
     })
     mounted.push(wrapper)
     await nextTick()
+    return wrapper
   }
 
   async function openReset(context: HilosSecurityOauthContext): Promise<void> {
@@ -624,6 +666,33 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
     resetButton().click()
     await nextTick()
   }
+
+  registerOauthRedirectResetCases({ expect, it, vi }, async (initial) => {
+    const backend = seededContext(initial)
+    const wrapper = await mountPage(backend.context)
+    return {
+      root: document.body,
+      async run(operation) {
+        operation()
+        await settle()
+        await nextTick()
+      },
+      typeDraft,
+      async replaceContext(value) {
+        const next = seededContext(value)
+        await wrapper.setProps({ context: markRaw(next.context) })
+        await settle()
+        return next.focus
+      },
+      focus: backend.focus,
+      sent: backend.sent,
+      pushUpdate: backend.pushUpdate,
+      answer: (outcome, requestId) =>
+        backend.answer(outcome, undefined, requestId),
+      leave: () => backend.context.scopes.openPage(HilosPages.SECURITY),
+      revisit: () => backend.context.scopes.openPage(HilosPages.SECURITY_OAUTH),
+    }
+  })
 
   it('opens on ↺ with the row in focus and sends nothing', async () => {
     const { context, sent, focus } = seededContext('https://a.example/cb')

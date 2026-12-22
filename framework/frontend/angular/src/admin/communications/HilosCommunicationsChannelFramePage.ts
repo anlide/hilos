@@ -13,13 +13,14 @@ import {
   bindPageInstanceName,
   computedSignal,
   hilosRowEditIdle,
+  type HilosRowDeleteNotice,
 } from '@hilos/core/base'
 import {
   createHilosChannelFrame,
   createHilosChannelFrameEdit,
+  createHilosChannelFrameReset,
   createHilosChannelSummary,
   createHilosCommunicationsActions,
-  LETTER_FRAME_FIELD,
   type HilosChannelFrameEditFields,
   type HilosChannelFrameEditForm,
   type HilosChannelSummary,
@@ -40,6 +41,12 @@ import {
   mirrorHilosSignal,
 } from '@hilos/angular/base'
 import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead.js'
+
+const SOURCE_LABEL = {
+  settings: 'Override',
+  project: 'Project',
+  default: 'Default',
+}
 
 /** Server-rendered email preview over the shared core edit session. */
 @Component({
@@ -100,7 +107,7 @@ import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead
                 class="btn btn-sm btn-outline-secondary"
                 title="Reset frame"
                 aria-label="Reset frame"
-                [disabled]="resetGone()"
+                [disabled]="frame()?.source !== 'settings'"
                 data-id="hilos-channel-frame-reset"
                 (click)="openReset()"
               >
@@ -237,13 +244,13 @@ import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead
       </hilos-modal>
       <hilos-modal
         [open]="resetOpen()"
-        (openChange)="resetOpen.set($event)"
+        (openChange)="!$event && closeReset()"
         title="Reset · Letter frame"
-        [busy]="reset.busy()"
+        [busy]="resetSaving()"
         initialFocus="dialog"
       >
         <hilos-action-error
-          [action]="reset"
+          [action]="resetAction()"
           detailsTitle="Couldn't reset the frame"
         />
         <dl class="row mb-0">
@@ -251,7 +258,7 @@ import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead
           <dd class="col-8 text-break" data-id="hilos-channel-frame-reset-now">
             <span
               class="badge text-bg-secondary-subtle text-secondary-emphasis"
-              >{{ sourceLabel() }}</span
+              >{{ resetSourceLabel() }}</span
             >
           </dd>
           <dt class="col-4">Back to</dt>
@@ -260,15 +267,15 @@ import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead
           </dd>
         </dl>
         <hilos-edit-notice
-          [kind]="resetGone() ? 'updated' : null"
-          text="Already reset elsewhere."
+          [kind]="resetNotice()?.kind ?? null"
+          [text]="resetNotice()?.text ?? ''"
           dataId="hilos-channel-frame-reset-state"
         />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="reset.busy()"
+            [disabled]="resetSaving()"
             (click)="requestClose()"
           >
             Cancel
@@ -276,8 +283,8 @@ import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="reset.busy()"
-            [disabled]="resetGone()"
+            [loading]="resetSaving()"
+            [disabled]="!resetAvailable()"
             data-id="hilos-channel-frame-reset-confirm"
             (click)="submitReset()"
           >
@@ -304,10 +311,17 @@ export class HilosCommunicationsChannelFramePage {
   protected readonly editor = computed(() =>
     createHilosChannelFrameEdit(this.source(), this.actions()),
   )
-  protected readonly edit = createHilosTrackedAction()
-  protected readonly reset = createHilosTrackedAction()
-  protected readonly editOpen = signal(false)
+  private readonly resetter = computed(() =>
+    createHilosChannelFrameReset(this.context(), this.source(), this.actions()),
+  )
   protected readonly resetOpen = signal(false)
+  protected readonly resetShown = signal<HilosLetterFrame | null>(null)
+  protected readonly resetSaving = signal(false)
+  protected readonly resetAvailable = signal(false)
+  protected readonly resetNotice = signal<HilosRowDeleteNotice | null>(null)
+  protected readonly resetAction = signal(createHilosTrackedAction())
+  protected readonly edit = createHilosTrackedAction()
+  protected readonly editOpen = signal(false)
   protected readonly form = signal<HilosChannelFrameEditForm>({ html: '' })
   protected readonly live = signal(
     hilosRowEditIdle<HilosChannelFrameEditFields>({ html: '' }),
@@ -322,15 +336,12 @@ export class HilosCommunicationsChannelFramePage {
   })
   protected readonly sourceLabel = computed(() => {
     const frame = this.frame()
-    return frame
-      ? { settings: 'Override', project: 'Project', default: 'Default' }[
-          frame.source
-        ]
-      : ''
+    return frame ? SOURCE_LABEL[frame.source] : ''
   })
-  protected readonly resetGone = computed(
-    () => this.frame()?.source !== 'settings',
-  )
+  protected readonly resetSourceLabel = computed(() => {
+    const shown = this.resetShown()
+    return shown ? SOURCE_LABEL[shown.source] : ''
+  })
   protected readonly preview = computed(() => {
     const html = this.frame()?.previewHtml
     // Only the server echo enters this separate document. Its static, empty
@@ -345,6 +356,7 @@ export class HilosCommunicationsChannelFramePage {
       const context = this.context()
       const source = this.source()
       const editor = this.editor()
+      const resetter = this.resetter()
       const channelSummary = createHilosChannelSummary(context)
       const currentSummary = computedSignal(() =>
         context.scopes.page()?.key === this.page ? channelSummary.get() : null,
@@ -355,6 +367,7 @@ export class HilosCommunicationsChannelFramePage {
         computedSignal(() => currentSummary.get()?.label),
       )
       editor.start()
+      resetter.start()
       const off = [
         mirrorHilosSignal(currentSummary, this.summary),
         mirrorHilosSignal(source, this.frame),
@@ -365,16 +378,24 @@ export class HilosCommunicationsChannelFramePage {
         mirrorHilosSignal(editor.saveLabel, this.saveLabel),
         mirrorHilosSignal(editor.saveAvailable, this.canSave),
         mirrorHilosSignal(editor.saving, this.saving),
+        mirrorHilosSignal(resetter.openState, this.resetOpen),
+        mirrorHilosSignal(resetter.shown, this.resetShown),
+        mirrorHilosSignal(resetter.saving, this.resetSaving),
+        mirrorHilosSignal(resetter.submitAvailable, this.resetAvailable),
+        mirrorHilosSignal(resetter.notice, this.resetNotice),
       ]
       onCleanup(() => {
         unbindName()
         for (const stop of off) stop()
         editor.dispose()
+        resetter.dispose()
       })
     })
   }
 
   protected openEdit(): void {
+    if (this.resetter().saving.get()) return
+    this.resetter().close()
     this.edit.clearError()
     this.editor().open()
   }
@@ -391,16 +412,24 @@ export class HilosCommunicationsChannelFramePage {
     void this.editor().save(this.edit.run)
   }
   protected openReset(): void {
-    this.reset.clearError()
-    this.resetOpen.set(true)
+    const editor = this.editor()
+    if (editor.saving.get()) return
+    editor.close()
+    const window = this.resetter()
+    if (window.open()) {
+      const action = createHilosTrackedAction({
+        isCurrent: () =>
+          this.resetAction() === action && window.openState.get(),
+      })
+      this.resetAction.set(action)
+    }
   }
-  protected async submitReset(): Promise<void> {
-    if (this.reset.busy() || this.resetGone()) return
-    if (
-      await this.reset.run(
-        this.actions().sendChannelReset('email', LETTER_FRAME_FIELD),
-      )
-    )
-      this.resetOpen.set(false)
+
+  protected closeReset(): void {
+    this.resetter().close()
+  }
+
+  protected submitReset(): void {
+    void this.resetter().submit(this.resetAction().run)
   }
 }

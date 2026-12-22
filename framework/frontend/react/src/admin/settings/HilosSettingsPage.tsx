@@ -19,6 +19,7 @@
 // Bootstrap classes only (styling-rules.md).
 import { useEffect, useMemo, useState } from 'react'
 import {
+  createSignal,
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
   type Hideable,
@@ -26,13 +27,17 @@ import {
 import {
   SETTING_KEY_FIELD,
   SETTING_VALUE_FIELD,
-  createHilosSettingsActions,
+  createHilosSettingDelete,
   createHilosSettingEdit,
+  createHilosSettingReset,
+  createHilosSettingsActions,
   createHilosSettingsTable,
   hasCustomValue,
   isOrphanSetting,
 } from '@hilos/core/admin/settings'
 import type {
+  HilosSettingDelete,
+  HilosSettingReset,
   HilosSettingRow,
   HilosSettingsContext,
 } from '@hilos/core/admin/settings'
@@ -104,29 +109,34 @@ function HilosSettingsContent({ context }: HilosSettingsPageProps) {
   )
   const edit = useTrackedAction()
 
-  // Bind the server-windowed table to the connection on mount, request the first
-  // window, and unbind on unmount; the edit window listens for the merge's steps
-  // over the same span.
+  const deleter = useMemo(
+    () => createHilosSettingDelete(context, settings.controller, actions),
+    [context, settings, actions],
+  )
+  const resetter = useMemo(
+    () => createHilosSettingReset(context, settings.controller, actions),
+    [context, settings, actions],
+  )
+  // Keep the row windows active for the lifetime of the table.
   useEffect(() => {
     settings.start()
     editor.start()
+    deleter.start()
+    resetter.start()
 
     return () => {
       editor.dispose()
+      deleter.dispose()
+      resetter.dispose()
       settings.dispose()
     }
-  }, [settings, editor])
+  }, [settings, editor, deleter, resetter])
 
-  // Delete dialog: orphan keys only (not in the catalog).
-  const [deleteOpen, setDeleteOpen] = useState(false)
-  const [deleteRow, setDeleteRow] = useState<HilosSettingRow | null>(null)
-  const del = useTrackedAction()
-
-  // Reset dialog: back to the catalog default, only on confirm. It reads the live
-  // row it holds in focus, so what it shows follows the other tabs.
-  const [resetOpen, setResetOpen] = useState(false)
-  const [resetRow, setResetRow] = useState<HilosSettingRow | null>(null)
-  const reset = useTrackedAction()
+  // Remount the action runner for every opening, even for the same row.
+  const [deleteOpenings] = useState(() => createSignal(0))
+  const deleteOpening = useSignal(deleteOpenings)
+  const [resetOpenings] = useState(() => createSignal(0))
+  const resetOpening = useSignal(resetOpenings)
 
   const editOpen = useSignal(editor.opened)
   const editRow = useSignal(editor.row)
@@ -150,18 +160,18 @@ function HilosSettingsContent({ context }: HilosSettingsPageProps) {
   }, [editHidden, editUseCustom, editValue, clearEditError])
   const setEditUseCustom = (on: boolean) => editor.patchForm({ useCustom: on })
   const setEditValue = (text: string) => editor.patchForm({ text })
-  // The live row the open delete or reset dialog is about: the row the table
-  // holds in focus, which the server follows wherever it goes; undefined once the
-  // row is gone.
-  const liveRow = useSignal(settings.controller.focusedRow)
-  const deleteGone = liveRow === undefined
-  const resetShown = liveRow ?? resetRow
-  const resetGone = liveRow === undefined || !hasCustomValue(liveRow)
   const editDirty = live.dirty
   const editTitle = editRow ? `Edit · ${editRow.key}` : 'Edit setting'
   const editNotice = live.notice?.kind ?? null
 
+  function windowSaving(): boolean {
+    return editor.saving.get() || deleter.saving.get() || resetter.saving.get()
+  }
+
   function openEdit(row: HilosSettingRow): void {
+    if (windowSaving()) return
+    deleter.close()
+    resetter.close()
     // The window takes the row into focus, so the dialog edits the latest
     // committed row and follows it from here; a row removed by someone else (now
     // a placeholder) declines to open.
@@ -191,54 +201,20 @@ function HilosSettingsContent({ context }: HilosSettingsPageProps) {
   }
 
   function openDelete(row: HilosSettingRow): void {
-    // Flush pending and take the row into focus; a row already removed by someone
-    // else does not open a delete.
-    const fresh = settings.controller.focusRow(row.key)
-    if (!fresh) {
-      return
-    }
-    del.clearError()
-    setDeleteRow(fresh)
-    setDeleteOpen(true)
-  }
-
-  function closeDelete(): void {
-    setDeleteOpen(false)
-    settings.controller.releaseFocus()
-  }
-
-  async function submitDelete(): Promise<void> {
-    if (!deleteRow || del.busy || deleteGone) {
-      return
-    }
-    if (await del.run(actions.sendSettingDelete(deleteRow.key))) {
-      closeDelete()
+    if (windowSaving()) return
+    editor.close()
+    resetter.close()
+    if (deleter.open(row.key)) {
+      deleteOpenings.set(deleteOpenings.get() + 1)
     }
   }
 
   function openReset(row: HilosSettingRow): void {
-    // Flush pending and take the row into focus; a row already removed by someone
-    // else does not open a reset.
-    const fresh = settings.controller.focusRow(row.key)
-    if (!fresh) {
-      return
-    }
-    reset.clearError()
-    setResetRow(fresh)
-    setResetOpen(true)
-  }
-
-  function closeReset(): void {
-    setResetOpen(false)
-    settings.controller.releaseFocus()
-  }
-
-  async function submitReset(): Promise<void> {
-    if (!resetRow || reset.busy || resetGone) {
-      return
-    }
-    if (await reset.run(actions.sendSettingReset(resetRow.key))) {
-      closeReset()
+    if (windowSaving()) return
+    editor.close()
+    deleter.close()
+    if (resetter.open(row.key)) {
+      resetOpenings.set(resetOpenings.get() + 1)
     }
   }
 
@@ -548,124 +524,178 @@ function HilosSettingsContent({ context }: HilosSettingsPageProps) {
         ) : null}
       </HilosModal>
 
-      <HilosModal
-        open={deleteOpen}
-        title={deleteRow ? `Delete · ${deleteRow.key}` : 'Delete setting'}
-        busy={del.busy}
-        initialFocus="dialog"
-        onClose={closeDelete}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={del.busy}
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={del.busy}
-              disabled={deleteGone}
-              data-id="hilos-settings-delete-confirm"
-              onClick={() => void submitDelete()}
-            >
-              Delete
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={del}
-          detailsTitle="Couldn't delete the setting"
-        />
-        <p className="mb-0 text-body-secondary">
-          This removes the orphan row from the database. Orphan keys are not in
-          the catalog.
-        </p>
-        {deleteRow ? (
-          <p className="mb-0 mt-2">
-            <code className="text-break">{deleteRow.key}</code>
-          </p>
-        ) : null}
-        {deleteGone ? (
-          <p
-            className="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-settings-delete-gone"
-          >
-            This setting was already deleted elsewhere.
-          </p>
-        ) : null}
-      </HilosModal>
-
-      <HilosModal
-        open={resetOpen}
-        title={resetRow ? `Reset · ${resetRow.key}` : 'Reset setting'}
-        busy={reset.busy}
-        initialFocus="dialog"
-        onClose={closeReset}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={reset.busy}
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={reset.busy}
-              disabled={resetGone}
-              data-id="hilos-settings-reset-confirm"
-              onClick={() => void submitReset()}
-            >
-              Reset
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={reset}
-          detailsTitle="Couldn't reset the setting"
-        />
-        {resetShown ? (
-          <dl className="row mb-0">
-            <dt className="col-4">Now</dt>
-            <dd className="col-8" data-id="hilos-settings-reset-now">
-              <HilosSettingValueCell
-                value={resetShown.value}
-                type={resetShown.type}
-                valueSource={resetShown.valueSource}
-                defaultReferenceKey={resetShown.defaultReferenceKey}
-              />
-            </dd>
-            <dt className="col-4">Back to</dt>
-            <dd className="col-8" data-id="hilos-settings-reset-default">
-              <HilosSettingValueCell
-                value={resetShown.defaultValue}
-                type={resetShown.type}
-                valueSource={
-                  resetShown.defaultReferenceKey !== null
-                    ? 'reference'
-                    : 'default'
-                }
-                defaultReferenceKey={resetShown.defaultReferenceKey}
-              />
-            </dd>
-          </dl>
-        ) : null}
-        {resetGone ? (
-          <p
-            className="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-settings-reset-gone"
-          >
-            Already reset elsewhere.
-          </p>
-        ) : null}
-      </HilosModal>
+      <SettingDeleteDialog
+        key={`delete-${deleteOpening}`}
+        window={deleter}
+        isCurrent={() => deleteOpenings.get() === deleteOpening}
+      />
+      <SettingResetDialog
+        key={`reset-${resetOpening}`}
+        window={resetter}
+        isCurrent={() => resetOpenings.get() === resetOpening}
+      />
     </>
+  )
+}
+
+function SettingDeleteDialog({
+  window,
+  isCurrent,
+}: {
+  window: HilosSettingDelete
+  isCurrent: () => boolean
+}) {
+  const open = useSignal(window.openState)
+  const target = useSignal(window.target)
+  const saving = useSignal(window.saving)
+  const submitAvailable = useSignal(window.submitAvailable)
+  const notice = useSignal(window.notice)
+  const action = useTrackedAction({
+    isCurrent: () => isCurrent() && window.openState.get(),
+  })
+  const { locked } = useLookOnly()
+
+  function confirm(): void {
+    if (locked) return
+    void window.submit(action.run)
+  }
+
+  return (
+    <HilosModal
+      open={open}
+      title={target ? `Delete · ${target.key}` : 'Delete setting'}
+      busy={saving}
+      initialFocus="dialog"
+      onClose={window.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            data-id="hilos-settings-delete-confirm"
+            onClick={confirm}
+          >
+            Delete
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={action}
+        detailsTitle="Couldn't delete the setting"
+      />
+      <p className="mb-0 text-body-secondary">
+        This removes the orphan row from the database. Orphan keys are not in
+        the catalog.
+      </p>
+      {target ? (
+        <p className="mb-0 mt-2">
+          <code className="text-break">{target.key}</code>
+        </p>
+      ) : null}
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="hilos-settings-delete-gone"
+      />
+    </HilosModal>
+  )
+}
+
+function SettingResetDialog({
+  window,
+  isCurrent,
+}: {
+  window: HilosSettingReset
+  isCurrent: () => boolean
+}) {
+  const open = useSignal(window.openState)
+  const target = useSignal(window.target)
+  const shown = useSignal(window.shown)
+  const saving = useSignal(window.saving)
+  const submitAvailable = useSignal(window.submitAvailable)
+  const notice = useSignal(window.notice)
+  const action = useTrackedAction({
+    isCurrent: () => isCurrent() && window.openState.get(),
+  })
+  const { locked } = useLookOnly()
+
+  function confirm(): void {
+    if (locked) return
+    void window.submit(action.run)
+  }
+
+  return (
+    <HilosModal
+      open={open}
+      title={target ? `Reset · ${target.key}` : 'Reset setting'}
+      busy={saving}
+      initialFocus="dialog"
+      onClose={window.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!submitAvailable}
+            data-id="hilos-settings-reset-confirm"
+            onClick={confirm}
+          >
+            Reset
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={action}
+        detailsTitle="Couldn't reset the setting"
+      />
+      {shown ? (
+        <dl className="row mb-0">
+          <dt className="col-4">Now</dt>
+          <dd className="col-8" data-id="hilos-settings-reset-now">
+            <HilosSettingValueCell
+              value={shown.value}
+              type={shown.type}
+              valueSource={shown.valueSource}
+              defaultReferenceKey={shown.defaultReferenceKey}
+            />
+          </dd>
+          <dt className="col-4">Back to</dt>
+          <dd className="col-8" data-id="hilos-settings-reset-default">
+            <HilosSettingValueCell
+              value={shown.defaultValue}
+              type={shown.type}
+              valueSource={
+                shown.defaultReferenceKey !== null ? 'reference' : 'default'
+              }
+              defaultReferenceKey={shown.defaultReferenceKey}
+            />
+          </dd>
+        </dl>
+      ) : null}
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="hilos-settings-reset-gone"
+      />
+    </HilosModal>
   )
 }

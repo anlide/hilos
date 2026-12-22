@@ -23,6 +23,7 @@ import type {
 } from '@hilos/core/base'
 import type { HilosSettingsContext } from '@hilos/core/admin/settings'
 
+import { registerSettingsConfirmationCases } from '../../test-support/settingsConfirmationCases.js'
 import { HilosSettingsPage } from '../src/admin/settings/HilosSettingsPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
@@ -100,7 +101,7 @@ function seededContext(initial: SettingSlot[]): {
   pushUpdate: (next: SettingSlot) => void
   pushRemove: (key: string) => void
   pushLeave: (next: SettingSlot) => void
-  answer: (outcome: 'success' | 'fail') => void
+  answer: (outcome: 'success' | 'fail', requestId?: string) => void
   disconnect: () => void
   sent: Array<{
     action: string
@@ -285,15 +286,18 @@ function seededContext(initial: SettingSlot[]): {
         })
       }
     },
-    // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail'): void {
-      const last = sent[sent.length - 1]
+    // Answer the chosen request, defaulting to the last action sent.
+    answer(outcome: 'success' | 'fail', requestId?: string): void {
+      const request =
+        requestId === undefined
+          ? sent[sent.length - 1]
+          : sent.find((entry) => entry.requestId === requestId)
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
           kind: event,
-          action: last?.action,
-          requestId: last?.requestId,
+          action: request?.action,
+          requestId: request?.requestId,
           reason: 'The setting refused the reset.',
         })
       }
@@ -1945,6 +1949,27 @@ describe('HilosSettingsPage reset dialog', () => {
     return document.querySelector(`[data-id="${id}"]`)
   }
 
+  const ORPHAN = slot({
+    key: 'legacy',
+    valueSource: 'orphan',
+    value: 'Old value',
+    overrideValue: 'Old value',
+    defaultValue: null,
+  })
+
+  function rowControl(
+    kind: 'delete' | 'edit' | 'reset',
+    key: string,
+  ): HTMLButtonElement {
+    return document.querySelector<HTMLButtonElement>(
+      `table [data-id="hilos-settings-${kind}-${key}"]`,
+    )!
+  }
+
+  function button(id: string): HTMLButtonElement {
+    return byId(id) as HTMLButtonElement
+  }
+
   function resetButton(key: string): HTMLButtonElement | null {
     return document.querySelector(
       `table [data-id="hilos-settings-reset-${key}"]`,
@@ -2186,6 +2211,52 @@ describe('HilosSettingsPage reset dialog', () => {
     )
     expect(confirmButton().disabled).toBe(true)
   })
+
+  registerSettingsConfirmationCases({ expect, it, vi }, async (rows) => {
+    const backend = seededContext(rows.map((row) => slot(row)))
+    const view = renderPage(backend.context)
+
+    return {
+      ...backend,
+      root: view.container,
+      dialogRoot: document.body,
+      pushUpdate: (row) => backend.pushUpdate(slot(row)),
+      async run(operation) {
+        await act(async () => operation())
+      },
+    }
+  })
+
+  it.each(['delete', 'reset'] as const)(
+    'closes the %s on context replacement and releases the previous table focus',
+    async (kind) => {
+      const row = kind === 'delete' ? ORPHAN : CUSTOM
+      const previous = seededContext([row])
+      const next = seededContext([row])
+      const navigation = router(SETTINGS_IDENTITY)
+      const view = renderPage(previous.context, navigation)
+      fireEvent.click(rowControl(kind, row.key))
+      fireEvent.click(button(`hilos-settings-${kind}-confirm`))
+      expect(previous.focus).toEqual([row.key])
+
+      view.rerender(
+        <HilosRouterContext.Provider value={navigation}>
+          <HilosSettingsPage context={next.context} />
+        </HilosRouterContext.Provider>,
+      )
+      expect(byId('modal')).toBeNull()
+      expect(previous.focus).toEqual([row.key, ''])
+      expect(next.focus).toEqual([])
+
+      fireEvent.click(rowControl(kind, row.key))
+      await reply(previous.answer, 'fail')
+      expect(button(`hilos-settings-${kind}-confirm`).disabled).toBe(false)
+      expect(byId('hilos-action-error')).toBeNull()
+      expect(next.focus).toEqual([row.key])
+      fireEvent.click(cancelButton())
+      expect(next.focus).toEqual([row.key, ''])
+    },
+  )
 })
 
 describe('HilosSettingsPage in the admin view mode', () => {

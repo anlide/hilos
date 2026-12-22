@@ -5,7 +5,8 @@
 // changed one and answers Keep mine / Take theirs, locks save as "Deleted" when
 // the row goes, and asks before discarding a changed draft. The ↺ resets the
 // address only through a confirm dialog (HIL-1147).
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerOauthRedirectResetCases } from '../../test-support/oauthResetConfirmationCases.js'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import {
   ActionLifecycle,
@@ -89,7 +90,7 @@ function seededContext(
     defaults?: Record<string, unknown>,
   ) => void
   pushRemove: () => void
-  answer: (outcome: 'success' | 'fail') => void
+  answer: (outcome: 'success' | 'fail', requestId?: string) => void
   sent: Array<{
     action: string
     payload: Record<string, unknown>
@@ -270,15 +271,15 @@ function seededContext(
       rows = []
       pushDelta({ kind: 'row_removed', rowKey: ROW_KEY, reason: 'deleted' })
     },
-    // Answer the last action sent, the way the server replies to it.
-    answer(outcome: 'success' | 'fail'): void {
+    // Answer the named action (or the latest), the way the server replies to it.
+    answer(outcome: 'success' | 'fail', requestId?: string): void {
       const last = sent[sent.length - 1]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
           kind: event,
           action: last?.action,
-          requestId: last?.requestId,
+          requestId: requestId ?? last?.requestId,
           reason: 'The address refused the reset.',
         })
       }
@@ -556,6 +557,35 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
       await Promise.resolve()
     })
   }
+
+  registerOauthRedirectResetCases({ expect, it, vi }, async (initial) => {
+    const backend = seededContext(initial)
+    const nav = router()
+    const view = (context: HilosSecurityOauthContext) => (
+      <HilosRouterContext.Provider value={nav}>
+        <HilosSecurityOauthPage context={context} />
+      </HilosRouterContext.Provider>
+    )
+    const wrapper = render(view(backend.context))
+    return {
+      root: document.body,
+      async run(operation) {
+        await act(async () => operation())
+      },
+      typeDraft,
+      async replaceContext(value) {
+        const next = seededContext(value)
+        wrapper.rerender(view(next.context))
+        return next.focus
+      },
+      focus: backend.focus,
+      sent: backend.sent,
+      pushUpdate: backend.pushUpdate,
+      answer: (outcome, requestId) => backend.answer(outcome, requestId),
+      leave: () => backend.context.scopes.openPage(HilosPages.SECURITY),
+      revisit: () => backend.context.scopes.openPage(HilosPages.SECURITY_OAUTH),
+    }
+  })
 
   it('opens on ↺ with the row in focus and sends nothing', () => {
     const { context, sent, focus } = seededContext('https://a.example/cb')

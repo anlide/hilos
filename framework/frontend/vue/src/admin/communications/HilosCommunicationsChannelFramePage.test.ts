@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { registerCommunicationsFrameResetCases } from '../../../../test-support/communicationsResetConfirmationCases.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ActionLifecycle,
   ScopeManager,
@@ -26,6 +27,8 @@ function mountFrame(context: HilosCommunicationsContext, router: HilosRouter) {
   })
   return {
     destroy: () => view.unmount(),
+    replaceContext: (context: HilosCommunicationsContext) =>
+      view.setProps({ context: markRaw(context) }),
     step: async (run: () => void) => {
       run()
       await nextTick()
@@ -49,7 +52,7 @@ afterEach(() => {
 function element<T extends HTMLElement = HTMLElement>(id: string): T | null {
   return document.querySelector<T>(`[data-id="${id}"]`)
 }
-function harness(viewer = false, hidden = false) {
+function frameBackend(viewer = false, hidden = false) {
   const scopes = new ScopeManager()
   scopes.session.data.set('adminViewMode', viewer)
   disposers.push(bindAdminAccess(scopes))
@@ -139,7 +142,22 @@ function harness(viewer = false, hidden = false) {
     scopes,
     actions: new ActionLifecycle(connection),
   }
-  const mounted = mountFrame(context, router)
+  function answer(success: boolean, requestIndex = sent.length - 1) {
+    for (const listener of listeners.get(
+      success ? 'actionSuccess' : 'actionError',
+    ) ?? [])
+      listener({
+        ...sent[requestIndex],
+        kind: success ? 'actionSuccess' : 'actionError',
+        reason: 'Frame refused.',
+      } as never)
+  }
+  return { context, router, scopes, scope, summary, sent, put, answer }
+}
+
+function harness(viewer = false, hidden = false) {
+  const backend = frameBackend(viewer, hidden)
+  const mounted = mountFrame(backend.context, backend.router)
   disposers.push(mounted.destroy)
   async function step(run: () => void = () => {}) {
     await mounted.step(run)
@@ -159,22 +177,29 @@ function harness(viewer = false, hidden = false) {
       input.dispatchEvent(new Event('change', { bubbles: true }))
     })
   }
-  async function reply(success = true) {
-    await step(() => {
-      for (const listener of listeners.get(
-        success ? 'actionSuccess' : 'actionError',
-      ) ?? [])
-        listener({
-          ...sent.at(-1),
-          kind: success ? 'actionSuccess' : 'actionError',
-          reason: 'Frame refused.',
-        } as never)
-    })
+  async function reply(success = true, requestIndex?: number) {
+    await step(() => backend.answer(success, requestIndex))
   }
-  return { scopes, scope, summary, sent, put, step, click, type, reply }
+  return { ...backend, ...mounted, step, click, type, reply }
 }
 
 describe('HilosCommunicationsChannelFramePage', () => {
+  registerCommunicationsFrameResetCases({ expect, it, vi }, async () => {
+    const h = harness()
+    await h.step()
+    return {
+      sent: h.sent,
+      run: h.step,
+      resetElsewhere: () => h.put({ ...initialFrame, source: 'project' }),
+      leave: () => h.scopes.dropPage(),
+      revisit: () => {
+        const scope = h.scopes.openPage(HilosPages.COMMUNICATIONS_CHANNEL_FRAME)
+        scope.data.set('channelSummary', h.summary)
+        scope.data.set('letterFrame', initialFrame)
+      },
+      answer: h.reply,
+    }
+  })
   it('renders one live owner head, four tabs and only the server preview in an empty sandbox', async () => {
     const h = harness()
     await h.step()
@@ -259,6 +284,26 @@ describe('HilosCommunicationsChannelFramePage', () => {
     await h.reply()
     expect(element('hilos-channel-frame-html')).toBeNull()
   })
+  it('leaves a late edit refusal with its original context', async () => {
+    const h = harness()
+    const next = frameBackend()
+    await h.step()
+    await h.click('hilos-channel-frame-edit')
+    await h.type('<draft>[[:content]]</draft>')
+    await h.click('hilos-channel-frame-save')
+    expect(h.sent).toHaveLength(1)
+
+    await h.replaceContext(next.context)
+    expect(element('modal')).toBeNull()
+    await h.click('hilos-channel-frame-edit')
+    await h.reply(false)
+    expect(element('hilos-channel-frame-html')).not.toBeNull()
+    expect(element('hilos-action-error')).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message: 'Frame refused.', severity: 'error' },
+    ])
+  })
+
   it('merges remote frame and reset changes while retaining a draft and shows both conflict values', async () => {
     const h = harness()
     await h.step()
@@ -339,8 +384,32 @@ describe('HilosCommunicationsChannelFramePage', () => {
         'the project frame, or the framework frame when the project has none',
       )
       expect(h.sent).toEqual([])
+      expect(
+        element('hilos-channel-frame-reset-state')!
+          .querySelector('i')
+          ?.classList.contains('bi-exclamation-triangle'),
+      ).toBe(true)
       await h.step(() => h.put(initialFrame))
       expect(now.querySelector('.badge')!.textContent?.trim()).toBe('Override')
+      expect(
+        element<HTMLButtonElement>('hilos-channel-frame-reset')!.disabled,
+      ).toBe(false)
+      expect(
+        element<HTMLButtonElement>('hilos-channel-frame-reset-confirm')!
+          .disabled,
+      ).toBe(true)
+      expect(element('hilos-channel-frame-reset-state')!.textContent).toContain(
+        'Already reset elsewhere.',
+      )
+      await h.click('hilos-channel-frame-reset-confirm')
+      expect(h.sent).toEqual([])
+
+      const cancel = Array.from(
+        dialog.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((button) => button.textContent?.trim() === 'Cancel')!
+      await h.step(() => cancel.click())
+      await h.click('hilos-channel-frame-reset')
+      expect(element('hilos-channel-frame-reset-state')).toBeNull()
       await h.click('hilos-channel-frame-reset-confirm')
       expect(h.sent).toHaveLength(1)
       expect(h.sent[0]).toMatchObject({

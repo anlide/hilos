@@ -19,7 +19,9 @@ on its `::success` reply (useTrackedAction, step 7.4); a failure surfaces as a
 toast and leaves the dialog open with the entered value (toasts.md). Bootstrap classes only (styling-rules.md). -->
 <script setup lang="ts">
 import {
+  createHilosSettingDelete,
   createHilosSettingEdit,
+  createHilosSettingReset,
   createHilosSettingsActions,
   createHilosSettingsTable,
   hasCustomValue,
@@ -28,7 +30,15 @@ import {
   type HilosSettingsContext,
 } from '@hilos/core/admin/settings'
 import { type Hideable, HilosPages } from '@hilos/core/base'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  computed,
+  effectScope,
+  onMounted,
+  onScopeDispose,
+  proxyRefs,
+  shallowRef,
+  watch,
+} from 'vue'
 
 import ConflictActions from '../../ConflictActions.vue'
 import ConflictHeader from '../../ConflictHeader.vue'
@@ -48,22 +58,69 @@ const props = defineProps<{
   context: HilosSettingsContext
 }>()
 
-const settings = createHilosSettingsTable(props.context)
-const settingsTable = settings.controller
-const actions = createHilosSettingsActions(props.context)
-const { sendSettingDelete, sendSettingReset } = actions
+function bindContext(context: HilosSettingsContext) {
+  const settings = createHilosSettingsTable(context)
+  const settingsTable = settings.controller
+  const actions = createHilosSettingsActions(context)
+  const editor = createHilosSettingEdit(settingsTable, actions)
+  const deleter = createHilosSettingDelete(context, settingsTable, actions)
+  const resetter = createHilosSettingReset(context, settingsTable, actions)
 
-// Bind the server-windowed table to the connection on mount, request the first
-// window, and unbind on unmount; the edit window listens for the merge's steps
-// over the same span.
+  onScopeDispose(() => {
+    editor.dispose()
+    deleter.dispose()
+    resetter.dispose()
+    settings.dispose()
+  })
+  return proxyRefs({
+    settingsTable,
+    editor,
+    deleter,
+    resetter,
+    opened: useSignal(editor.opened),
+    editRow: useSignal(editor.row),
+    editForm: useSignal(editor.form),
+    live: useSignal(editor.state),
+    editNoticeText: useSignal(editor.noticeText),
+    editSaveLabel: useSignal(editor.saveLabel),
+    saveAvailable: useSignal(editor.saveAvailable),
+    editSaving: useSignal(editor.saving),
+    deleteOpen: useSignal(deleter.openState),
+    deleteRow: useSignal(deleter.target),
+    deleteSaving: useSignal(deleter.saving),
+    deleteAvailable: useSignal(deleter.submitAvailable),
+    deleteNotice: useSignal(deleter.notice),
+    resetOpen: useSignal(resetter.openState),
+    resetRow: useSignal(resetter.target),
+    resetShown: useSignal(resetter.shown),
+    resetSaving: useSignal(resetter.saving),
+    resetAvailable: useSignal(resetter.submitAvailable),
+    resetNotice: useSignal(resetter.notice),
+    start() {
+      settings.start()
+      editor.start()
+      deleter.start()
+      resetter.start()
+    },
+  })
+}
+
+let contextScope = effectScope()
+const page = shallowRef(contextScope.run(() => bindContext(props.context))!)
 onMounted(() => {
-  settings.start()
-  editor.start()
+  page.value.start()
+  watch(
+    () => props.context,
+    (context) => {
+      contextScope.stop()
+      contextScope = effectScope()
+      page.value = contextScope.run(() => bindContext(context))!
+      page.value.start()
+    },
+    { flush: 'sync' },
+  )
 })
-onUnmounted(() => {
-  editor.dispose()
-  settings.dispose()
-})
+onScopeDispose(() => contextScope.stop())
 
 /** Map a setting type to the value input it edits with. */
 function inputType(type: string | undefined): 'text' | 'number' | 'checkbox' {
@@ -81,113 +138,92 @@ function inputStep(type: string | undefined): 'any' | undefined {
   return type === 'float' ? 'any' : undefined
 }
 
-// Edit dialog: one row's custom value (or a reset back to the catalog default),
-// as the core window has it; this view binds the switch and the text.
-const editor = createHilosSettingEdit(settingsTable, actions)
-const opened = useSignal(editor.opened)
+const editor = computed(() => page.value.editor)
+const deleter = computed(() => page.value.deleter)
+const resetter = computed(() => page.value.resetter)
 const editOpen = computed({
-  get: () => opened.value,
+  get: () => page.value.opened,
   set: (next: boolean) => {
-    if (!next) editor.close()
+    if (!next) editor.value.close()
   },
 })
-const editRow = useSignal(editor.row)
-const editForm = useSignal(editor.form)
-const live = useSignal(editor.state)
-const editNoticeText = useSignal(editor.noticeText)
-const editSaveLabel = useSignal(editor.saveLabel)
-const saveAvailable = useSignal(editor.saveAvailable)
-// The session's save in flight: nothing closes the dialog and its body stays
-// locked until the reply, and Cancel waits with it.
-const editSaving = useSignal(editor.saving)
-const editAction = useTrackedAction()
-const {
-  busy: editBusy,
-  run: runEditAction,
-  clearError: clearEditError,
-} = editAction
-const editInputType = computed(() => inputType(editRow.value?.type))
-const editStep = computed(() => inputStep(editRow.value?.type))
-const editHidden = computed(() => editForm.value.hidden)
+const editAction = shallowRef(useTrackedAction())
+const editBusy = computed(() => editAction.value.busy.value)
+const editInputType = computed(() => inputType(page.value.editRow?.type))
+const editStep = computed(() => inputStep(page.value.editRow?.type))
+const editHidden = computed(() => page.value.editForm.hidden)
 const editUseCustom = computed({
-  get: () => editForm.value.useCustom,
-  set: (on: boolean) => editor.patchForm({ useCustom: on }),
+  get: () => page.value.editForm.useCustom,
+  set: (on: boolean) => editor.value.patchForm({ useCustom: on }),
 })
 // A number input hands back a number, while the form and the wire hold text.
 const editValue = computed({
-  get: () => editForm.value.text,
-  set: (typed: string | number) => editor.patchForm({ text: String(typed) }),
+  get: () => page.value.editForm.text,
+  set: (typed: string | number) =>
+    editor.value.patchForm({ text: String(typed) }),
 })
-const editValueOptions = computed(() => editRow.value?.valueOptions ?? [])
+const editValueOptions = computed(() => page.value.editRow?.valueOptions ?? [])
 const editValueOutsideOptions = computed(
   () =>
     !editValueOptions.value.some((option) => option.value === editValue.value),
 )
 const editValueBool = computed({
-  get: () => editForm.value.text === '1',
-  set: (on: boolean) => editor.patchForm({ text: on ? '1' : '0' }),
+  get: () => page.value.editForm.text === '1',
+  set: (on: boolean) => editor.value.patchForm({ text: on ? '1' : '0' }),
 })
 const editValueInvalid = computed(
   () =>
     !editHidden.value &&
     editUseCustom.value &&
-    editAction.failure.value?.outcome === 'fail',
+    editAction.value.failure.value?.outcome === 'fail',
 )
-watch([editHidden, editUseCustom, () => editForm.value.text], clearEditError)
-const editDirty = computed(() => live.value.dirty)
+watch([editHidden, editUseCustom, () => page.value.editForm.text], () =>
+  editAction.value.clearError(),
+)
+const editDirty = computed(() => page.value.live.dirty)
 const editTitle = computed(() =>
-  editRow.value ? `Edit · ${editRow.value.key}` : 'Edit setting',
+  page.value.editRow ? `Edit · ${page.value.editRow.key}` : 'Edit setting',
 )
-const editNotice = computed(() => live.value.notice?.kind ?? null)
-// The live row the open delete or reset dialog is about: the row the table
-// holds in focus, which the server follows wherever it goes; undefined once the
-// row is gone.
-const liveRow = useSignal(settingsTable.focusedRow)
+const editNotice = computed(() => page.value.live.notice?.kind ?? null)
 
-// Delete dialog: orphan keys only (not in the catalog).
-const deleteOpen = ref(false)
-const deleteRow = ref<HilosSettingRow | null>(null)
-const deleteAction = useTrackedAction()
-const {
-  busy: deleteBusy,
-  run: runDeleteAction,
-  clearError: clearDeleteError,
-} = deleteAction
-const deleteGone = computed(() => liveRow.value === undefined)
+const deleteAction = shallowRef(useTrackedAction())
 
-// Reset dialog: back to the catalog default, only on confirm. It reads the live
-// row it holds in focus, so what it shows follows the other tabs.
-const resetOpen = ref(false)
-const resetRow = ref<HilosSettingRow | null>(null)
-const resetAction = useTrackedAction()
-const {
-  busy: resetBusy,
-  run: runResetAction,
-  clearError: clearResetError,
-} = resetAction
-const resetShown = computed(() => liveRow.value ?? resetRow.value)
-const resetGone = computed(
-  () => liveRow.value === undefined || !hasCustomValue(liveRow.value),
-)
+const resetAction = shallowRef(useTrackedAction())
+
+function windowSaving(): boolean {
+  return (
+    editor.value.saving.get() ||
+    deleter.value.saving.get() ||
+    resetter.value.saving.get()
+  )
+}
 
 function openEdit(row: HilosSettingRow): void {
+  if (windowSaving()) return
+  deleter.value.close()
+  resetter.value.close()
   // The window takes the row into focus, so the dialog edits the latest
   // committed row and follows it from here; a row removed by someone else (now
   // a placeholder) declines to open.
-  clearEditError()
-  editor.open(row.key)
+  const window = editor.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => editAction.value === action && window.opened.get(),
+    })
+    editAction.value = action
+  }
 }
 
 function closeEdit(): void {
-  editor.close()
+  editor.value.close()
 }
 
 function acceptMine(): void {
-  editor.keepMine()
+  editor.value.keepMine()
 }
 
 function acceptTheirs(): void {
-  editor.takeTheirs()
+  editor.value.takeTheirs()
 }
 
 // Save and Enter go through the window's one door: it refuses, closes an
@@ -195,34 +231,29 @@ function acceptTheirs(): void {
 // `::success` reply; a failure toasts and stays open so the entered value
 // survives.
 function submitEdit(): void {
-  void editor.save(runEditAction)
+  void editor.value.save(editAction.value.run)
 }
 
 function openDelete(row: HilosSettingRow): void {
-  // Flush pending and take the row into focus; a row already removed by someone
-  // else does not open a delete.
-  const fresh = settings.controller.focusRow(row.key)
-  if (!fresh) {
-    return
+  if (windowSaving()) return
+  editor.value.close()
+  resetter.value.close()
+  // Each opening owns its refusal and its in-flight action.
+  const window = deleter.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => deleteAction.value === action && window.openState.get(),
+    })
+    deleteAction.value = action
   }
-  clearDeleteError()
-  deleteRow.value = fresh
-  deleteOpen.value = true
 }
 
 function closeDelete(): void {
-  deleteOpen.value = false
-  settings.controller.releaseFocus()
+  deleter.value.close()
 }
 
-async function submitDelete(): Promise<void> {
-  const row = deleteRow.value
-  if (!row || deleteBusy.value || deleteGone.value) {
-    return
-  }
-  if (await runDeleteAction(sendSettingDelete(row.key))) {
-    closeDelete()
-  }
+function submitDelete(): void {
+  void deleter.value.submit(deleteAction.value.run)
 }
 
 /**
@@ -235,36 +266,30 @@ function resetReason(row: HilosSettingRow): Hideable<string | null> {
 }
 
 function openReset(row: HilosSettingRow): void {
-  // Flush pending and take the row into focus; a row already removed by someone
-  // else does not open a reset.
-  const fresh = settings.controller.focusRow(row.key)
-  if (!fresh) {
-    return
+  if (windowSaving()) return
+  editor.value.close()
+  deleter.value.close()
+  const window = resetter.value
+  if (window.open(row.key)) {
+    const action = useTrackedAction({
+      isCurrent: () => resetAction.value === action && window.openState.get(),
+    })
+    resetAction.value = action
   }
-  clearResetError()
-  resetRow.value = fresh
-  resetOpen.value = true
 }
 
 function closeReset(): void {
-  resetOpen.value = false
-  settings.controller.releaseFocus()
+  resetter.value.close()
 }
 
-async function submitReset(): Promise<void> {
-  const row = resetRow.value
-  if (!row || resetBusy.value || resetGone.value) {
-    return
-  }
-  if (await runResetAction(sendSettingReset(row.key))) {
-    closeReset()
-  }
+function submitReset(): void {
+  void resetter.value.submit(resetAction.value.run)
 }
 </script>
 
 <template>
   <HilosAdminPage :page="HilosPages.SETTINGS" head-kind="section">
-    <HilosViewportTable :controller="settingsTable">
+    <HilosViewportTable :controller="page.settingsTable">
       <template #cell-key="{ row }">
         <code class="text-break">{{ row.key }}</code>
       </template>
@@ -336,7 +361,7 @@ async function submitReset(): Promise<void> {
     <HilosModal
       v-model="editOpen"
       :confirm-on-close="editDirty"
-      :busy="editSaving"
+      :busy="page.editSaving"
       @cancel="closeEdit"
     >
       <template #header>
@@ -344,48 +369,48 @@ async function submitReset(): Promise<void> {
           <ConflictHeader
             class="text-break"
             :title="editTitle"
-            :conflict="live.conflict"
+            :conflict="page.live.conflict"
           />
           <span
-            v-if="editRow?.type"
+            v-if="page.editRow?.type"
             class="font-monospace small px-1 border rounded bg-body-tertiary text-body-secondary flex-shrink-0 ms-auto"
             data-id="hilos-settings-edit-type"
-            >{{ editRow.type }}</span
+            >{{ page.editRow.type }}</span
           >
         </div>
       </template>
       <div id="hilos-settings-edit-error">
         <HilosActionError :action="editAction" details-title="Couldn't save" />
       </div>
-      <form v-if="editRow" @submit.prevent="submitEdit">
+      <form v-if="page.editRow" @submit.prevent="submitEdit">
         <span
-          v-if="isOrphanSetting(editRow)"
+          v-if="isOrphanSetting(page.editRow)"
           class="badge rounded-pill bg-warning-subtle text-warning-emphasis border border-warning-subtle flex-shrink-0 mb-3"
           title="This key is not in the project catalog"
           data-id="hilos-settings-edit-orphan"
           >not in catalog</span
         >
         <div v-if="editHidden" class="mb-3">
-          <span class="form-label d-block">{{ editRow.key }}</span>
+          <span class="form-label d-block">{{ page.editRow.key }}</span>
           <HilosSettingValueCell
-            :value="editRow.value"
-            :type="editRow.type"
-            :value-source="editRow.valueSource"
-            :default-reference-key="editRow.defaultReferenceKey"
+            :value="page.editRow.value"
+            :type="page.editRow.type"
+            :value-source="page.editRow.valueSource"
+            :default-reference-key="page.editRow.defaultReferenceKey"
           />
         </div>
         <template v-else>
-          <div v-if="!isOrphanSetting(editRow)" class="mb-3">
+          <div v-if="!isOrphanSetting(page.editRow)" class="mb-3">
             <span class="form-label d-block">Catalog default</span>
             <HilosSettingValueCell
-              :value="editRow.defaultValue"
-              :type="editRow.type"
-              :value-source="editRow.valueSource"
-              :default-reference-key="editRow.defaultReferenceKey"
+              :value="page.editRow.defaultValue"
+              :type="page.editRow.type"
+              :value-source="page.editRow.valueSource"
+              :default-reference-key="page.editRow.defaultReferenceKey"
             />
           </div>
           <div
-            v-if="!isOrphanSetting(editRow)"
+            v-if="!isOrphanSetting(page.editRow)"
             class="form-check form-switch mb-3"
           >
             <input
@@ -421,7 +446,7 @@ async function submitReset(): Promise<void> {
             </div>
             <template v-else>
               <label class="form-label" for="hilos-settings-edit-value">
-                {{ editRow.key }}
+                {{ page.editRow.key }}
               </label>
               <select
                 v-if="editValueOptions.length > 0"
@@ -473,15 +498,15 @@ async function submitReset(): Promise<void> {
         </template>
         <HilosEditNotice
           :kind="editNotice"
-          :text="editNoticeText"
+          :text="page.editNoticeText"
           data-id="hilos-settings-edit-notice"
         />
       </form>
       <template #actions="{ requestClose }">
         <ConflictActions
-          :conflict="live.conflict"
-          :disable-save="!saveAvailable"
-          :save-label="editSaveLabel"
+          :conflict="page.live.conflict"
+          :disable-save="!page.saveAvailable"
+          :save-label="page.editSaveLabel"
           @save="submitEdit"
           @accept-mine="acceptMine"
           @accept-theirs="acceptTheirs"
@@ -491,7 +516,7 @@ async function submitReset(): Promise<void> {
               type="button"
               class="btn btn-secondary"
               data-id="hilos-settings-edit-cancel"
-              :disabled="editSaving"
+              :disabled="page.editSaving"
               @click="requestClose"
             >
               Cancel
@@ -505,7 +530,7 @@ async function submitReset(): Promise<void> {
               data-id="hilos-settings-edit-save"
               @click="onSave"
             >
-              {{ editSaveLabel }}
+              {{ page.editSaveLabel }}
             </LoadingButton>
           </template>
         </ConflictActions>
@@ -513,11 +538,13 @@ async function submitReset(): Promise<void> {
     </HilosModal>
 
     <HilosModal
-      v-model="deleteOpen"
-      :title="deleteRow ? `Delete · ${deleteRow.key}` : 'Delete setting'"
-      :busy="deleteBusy"
+      :model-value="page.deleteOpen"
+      :title="
+        page.deleteRow ? `Delete · ${page.deleteRow.key}` : 'Delete setting'
+      "
+      :busy="page.deleteSaving"
       initial-focus="dialog"
-      @cancel="closeDelete"
+      @update:model-value="closeDelete"
     >
       <HilosActionError
         :action="deleteAction"
@@ -527,29 +554,27 @@ async function submitReset(): Promise<void> {
         This removes the orphan row from the database. Orphan keys are not in
         the catalog.
       </p>
-      <p v-if="deleteRow" class="mb-0 mt-2">
-        <code class="text-break">{{ deleteRow.key }}</code>
+      <p v-if="page.deleteRow" class="mb-0 mt-2">
+        <code class="text-break">{{ page.deleteRow.key }}</code>
       </p>
-      <p
-        v-if="deleteGone"
-        class="mb-0 mt-2 text-body-secondary"
+      <HilosEditNotice
+        :kind="page.deleteNotice?.kind ?? null"
+        :text="page.deleteNotice?.text ?? ''"
         data-id="hilos-settings-delete-gone"
-      >
-        This setting was already deleted elsewhere.
-      </p>
+      />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="deleteBusy"
+          :disabled="page.deleteSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="deleteBusy"
-          :disabled="deleteGone"
+          :loading="page.deleteSaving"
+          :disabled="!page.deleteAvailable"
           data-id="hilos-settings-delete-confirm"
           @click="submitDelete"
         >
@@ -559,58 +584,58 @@ async function submitReset(): Promise<void> {
     </HilosModal>
 
     <HilosModal
-      v-model="resetOpen"
-      :title="resetRow ? `Reset · ${resetRow.key}` : 'Reset setting'"
-      :busy="resetBusy"
+      :model-value="page.resetOpen"
+      :title="page.resetRow ? `Reset · ${page.resetRow.key}` : 'Reset setting'"
+      :busy="page.resetSaving"
       initial-focus="dialog"
-      @cancel="closeReset"
+      @update:model-value="closeReset"
     >
       <HilosActionError
         :action="resetAction"
         details-title="Couldn't reset the setting"
       />
-      <dl v-if="resetShown" class="row mb-0">
+      <dl v-if="page.resetShown" class="row mb-0">
         <dt class="col-4">Now</dt>
         <dd class="col-8" data-id="hilos-settings-reset-now">
           <HilosSettingValueCell
-            :value="resetShown.value"
-            :type="resetShown.type"
-            :value-source="resetShown.valueSource"
-            :default-reference-key="resetShown.defaultReferenceKey"
+            :value="page.resetShown.value"
+            :type="page.resetShown.type"
+            :value-source="page.resetShown.valueSource"
+            :default-reference-key="page.resetShown.defaultReferenceKey"
           />
         </dd>
         <dt class="col-4">Back to</dt>
         <dd class="col-8" data-id="hilos-settings-reset-default">
           <HilosSettingValueCell
-            :value="resetShown.defaultValue"
-            :type="resetShown.type"
+            :value="page.resetShown.defaultValue"
+            :type="page.resetShown.type"
             :value-source="
-              resetShown.defaultReferenceKey !== null ? 'reference' : 'default'
+              page.resetShown.defaultReferenceKey !== null
+                ? 'reference'
+                : 'default'
             "
-            :default-reference-key="resetShown.defaultReferenceKey"
+            :default-reference-key="page.resetShown.defaultReferenceKey"
           />
         </dd>
       </dl>
-      <p
-        v-if="resetGone"
-        class="mb-0 mt-2 text-body-secondary"
+      <HilosEditNotice
+        :kind="page.resetNotice?.kind ?? null"
+        :text="page.resetNotice?.text ?? ''"
         data-id="hilos-settings-reset-gone"
-      >
-        Already reset elsewhere.
-      </p>
+      />
       <template #actions="{ requestClose }">
         <button
           type="button"
           class="btn btn-secondary"
-          :disabled="resetBusy"
+          :disabled="page.resetSaving"
           @click="requestClose"
         >
           Cancel
         </button>
         <LoadingButton
           class="btn-danger"
-          :loading="resetBusy"
-          :disabled="resetGone"
+          :loading="page.resetSaving"
+          :disabled="!page.resetAvailable"
           data-id="hilos-settings-reset-confirm"
           @click="submitReset"
         >

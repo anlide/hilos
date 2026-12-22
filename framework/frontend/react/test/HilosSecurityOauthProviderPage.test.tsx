@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerOauthProviderResetCases } from '../../test-support/oauthResetConfirmationCases.js'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { HIDDEN_VALUE } from '@hilos/core/base'
 import {
@@ -509,6 +510,7 @@ function seededContext(
     outcome: 'success' | 'fail',
     errorCode?: string,
     reason?: string,
+    requestId?: string,
   ) => void
   sent: Array<{
     action: string
@@ -696,11 +698,12 @@ function seededContext(
         reason: 'deleted',
       })
     },
-    // Answer the last action sent, the way the server replies to it.
+    // Answer the named action (or the latest), the way the server replies to it.
     answer(
       outcome: 'success' | 'fail',
       errorCode?: string,
       reason = 'The provider refused the reset.',
+      requestId?: string,
     ): void {
       const last = sent[sent.length - 1]
       const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
@@ -708,7 +711,7 @@ function seededContext(
         listener({
           kind: event,
           action: last?.action,
-          requestId: last?.requestId,
+          requestId: requestId ?? last?.requestId,
           reason,
           ...(errorCode !== undefined ? { errorCode } : {}),
         })
@@ -1007,6 +1010,42 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
       await Promise.resolve()
     })
   }
+
+  registerOauthProviderResetCases({ expect, it, vi }, async (initial) => {
+    const backend = seededContext(initial)
+    const nav = router()
+    const route = createSignal(nav.currentRoute.get())
+    const navigation = { ...nav, currentRoute: route }
+    const view = (context: HilosSecurityOauthContext) => (
+      <HilosRouterContext.Provider value={navigation}>
+        <HilosSecurityOauthProviderPage context={context} />
+      </HilosRouterContext.Provider>
+    )
+    const wrapper = render(view(backend.context))
+    return {
+      root: document.body,
+      async run(operation) {
+        await act(async () => operation())
+      },
+      typeDraft,
+      async replaceContext(value) {
+        const next = seededContext(value)
+        wrapper.rerender(view(next.context))
+        return next.focus
+      },
+      focus: backend.focus,
+      sent: backend.sent,
+      pushUpdate: backend.pushUpdate,
+      answer: (outcome, requestId) =>
+        backend.answer(outcome, undefined, undefined, requestId),
+      leave: () =>
+        route.set({ ...route.get(), params: { providerId: 'google' } }),
+      revisit: () =>
+        route.set({ ...route.get(), params: { providerId: PROVIDER_NAME } }),
+      setConfigured: (configured) =>
+        backend.pushProviderUpdate({ ...PROVIDER_SLOT, configured }),
+    }
+  })
 
   it('opens on ↺ with the row in focus and sends nothing', () => {
     const { context, sent, focus } = seededContext('Iv1.a')

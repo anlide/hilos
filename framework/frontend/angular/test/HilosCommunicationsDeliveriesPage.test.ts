@@ -21,6 +21,7 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
+  TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosDeliveriesContext } from '@hilos/core/admin/communications'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -130,10 +131,15 @@ function seededContext(
     pageScope.data.set(key, value)
   }
   const windowListeners = new Set<Listener>()
-  const serveWindow = (): void => {
+  const serveWindow = (
+    page: string = HilosPages.COMMUNICATIONS_DELIVERIES,
+    tableKey: string = TABLE,
+    descriptor?: TableViewportDescriptor,
+  ): void => {
     const data = {
-      page: HilosPages.COMMUNICATIONS_DELIVERIES,
-      tableKey: TABLE,
+      page,
+      tableKey,
+      requestId: descriptor?.requestId,
       rows: [
         { rowKey: '57', slots: { delivery } },
         ...Object.entries(neighbors).map(([rowKey, neighbor]) => ({
@@ -159,8 +165,12 @@ function seededContext(
     },
     unregisterTableWindow(): void {},
     tableWindowDescriptors: () => ({}),
-    sendTableViewport(): boolean {
-      serveWindow()
+    sendTableViewport(
+      page: string,
+      tableKey: string,
+      descriptor: TableViewportDescriptor,
+    ): boolean {
+      serveWindow(page, tableKey, descriptor)
 
       return true
     },

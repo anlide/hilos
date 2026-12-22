@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { HilosPages } from '@hilos/core/base'
+import { createSignal, HilosPages } from '@hilos/core/base'
 import {
   createHilosChannelFrame,
   createHilosChannelFrameEdit,
+  createHilosChannelFrameReset,
   createHilosCommunicationsActions,
-  LETTER_FRAME_FIELD,
+  type HilosChannelFrameReset,
   type HilosCommunicationsContext,
 } from '@hilos/core/admin/communications'
 
@@ -17,9 +18,16 @@ import { HilosHiddenMark } from '../../HilosHiddenMark.js'
 import { HilosHideable } from '../../HilosHideable.js'
 import { HilosModal } from '../../HilosModal.js'
 import { LoadingButton } from '../../LoadingButton.js'
+import { useLookOnly } from '../../hilosLookOnly.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
 import { useHilosCommunicationsChannelHead } from './hilosCommunicationsChannelHead.js'
+
+const SOURCE_LABEL = {
+  settings: 'Override',
+  project: 'Project',
+  default: 'Default',
+}
 
 /** The project supplies the connection, scopes and tracked action lifecycle. */
 export interface HilosCommunicationsChannelFramePageProps {
@@ -48,10 +56,23 @@ function ChannelFrame({ context }: HilosCommunicationsChannelFramePageProps) {
     () => createHilosChannelFrameEdit(source, actions),
     [source, actions],
   )
+  const resetter = useMemo(
+    () => createHilosChannelFrameReset(context, source, actions),
+    [context, source, actions],
+  )
+
   useEffect(() => {
     editor.start()
-    return editor.dispose
-  }, [editor])
+    resetter.start()
+
+    return () => {
+      editor.dispose()
+      resetter.dispose()
+    }
+  }, [editor, resetter])
+
+  const [resetOpenings] = useState(() => createSignal(0))
+  const resetOpening = useSignal(resetOpenings)
   const editOpen = useSignal(editor.opened)
   const form = useSignal(editor.form)
   const live = useSignal(editor.state)
@@ -60,26 +81,23 @@ function ChannelFrame({ context }: HilosCommunicationsChannelFramePageProps) {
   const canSave = useSignal(editor.saveAvailable)
   const saving = useSignal(editor.saving)
   const edit = useTrackedAction()
-  const reset = useTrackedAction()
-  const [resetOpen, setResetOpen] = useState(false)
-  const resetGone = frame?.source !== 'settings'
-  const sourceLabel = frame
-    ? { settings: 'Override', project: 'Project', default: 'Default' }[
-        frame.source
-      ]
-    : ''
   function openEdit(): void {
+    if (resetter.saving.get()) return
+    resetter.close()
     edit.clearError()
     editor.open()
   }
   function submitEdit(): void {
     void editor.save(edit.run)
   }
-  async function submitReset(): Promise<void> {
-    if (reset.busy || resetGone) return
-    if (await reset.run(actions.sendChannelReset('email', LETTER_FRAME_FIELD)))
-      setResetOpen(false)
+  function openReset(): void {
+    if (editor.saving.get()) return
+    editor.close()
+    if (resetter.open()) {
+      resetOpenings.set(resetOpenings.get() + 1)
+    }
   }
+
   return (
     <HilosAdminPage
       page={HilosPages.COMMUNICATIONS_CHANNEL_FRAME}
@@ -98,7 +116,7 @@ function ChannelFrame({ context }: HilosCommunicationsChannelFramePageProps) {
               className="badge text-bg-secondary-subtle text-secondary-emphasis"
               data-id="hilos-channel-frame-source"
             >
-              {sourceLabel}
+              {SOURCE_LABEL[frame.source]}
             </span>
             <div className="d-flex gap-1">
               <button
@@ -116,12 +134,9 @@ function ChannelFrame({ context }: HilosCommunicationsChannelFramePageProps) {
                 className="btn btn-sm btn-outline-secondary"
                 title="Reset frame"
                 aria-label="Reset frame"
-                disabled={resetGone}
+                disabled={frame.source !== 'settings'}
                 data-id="hilos-channel-frame-reset"
-                onClick={() => {
-                  reset.clearError()
-                  setResetOpen(true)
-                }}
+                onClick={openReset}
               >
                 <i
                   className="bi bi-arrow-counterclockwise"
@@ -263,62 +278,90 @@ function ChannelFrame({ context }: HilosCommunicationsChannelFramePageProps) {
           </div>
         </form>
       </HilosModal>
-      <HilosModal
-        open={resetOpen}
-        title="Reset · Letter frame"
-        busy={reset.busy}
-        initialFocus="dialog"
-        onClose={() => setResetOpen(false)}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={reset.busy}
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={reset.busy}
-              disabled={resetGone}
-              data-id="hilos-channel-frame-reset-confirm"
-              onClick={() => void submitReset()}
-            >
-              Reset
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={reset}
-          detailsTitle="Couldn't reset the frame"
-        />
-        <dl className="row mb-0">
-          <dt className="col-4">Now</dt>
-          <dd
-            className="col-8 text-break"
-            data-id="hilos-channel-frame-reset-now"
-          >
-            <span className="badge text-bg-secondary-subtle text-secondary-emphasis">
-              {sourceLabel}
-            </span>
-          </dd>
-          <dt className="col-4">Back to</dt>
-          <dd
-            className="col-8 mb-0"
-            data-id="hilos-channel-frame-reset-back-to"
-          >
-            the project frame, or the framework frame when the project has none
-          </dd>
-        </dl>
-        <HilosEditNotice
-          kind={resetGone ? 'updated' : null}
-          text="Already reset elsewhere."
-          dataId="hilos-channel-frame-reset-state"
-        />
-      </HilosModal>
+      <ChannelFrameResetDialog
+        key={resetOpening}
+        window={resetter}
+        isCurrent={() => resetOpenings.get() === resetOpening}
+      />
     </HilosAdminPage>
+  )
+}
+
+function ChannelFrameResetDialog({
+  window,
+  isCurrent,
+}: {
+  window: HilosChannelFrameReset
+  isCurrent: () => boolean
+}) {
+  const resetOpen = useSignal(window.openState)
+  const resetShown = useSignal(window.shown)
+  const resetSaving = useSignal(window.saving)
+  const resetAvailable = useSignal(window.submitAvailable)
+  const resetNotice = useSignal(window.notice)
+  const reset = useTrackedAction({
+    isCurrent: () => isCurrent() && window.openState.get(),
+  })
+  const { locked } = useLookOnly()
+
+  function submitReset(): void {
+    if (locked) return
+    void window.submit(reset.run)
+  }
+
+  return (
+    <HilosModal
+      open={resetOpen}
+      title="Reset · Letter frame"
+      busy={resetSaving}
+      initialFocus="dialog"
+      onClose={window.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={resetSaving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={resetSaving}
+            disabled={!resetAvailable}
+            data-id="hilos-channel-frame-reset-confirm"
+            onClick={submitReset}
+          >
+            Reset
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={reset}
+        detailsTitle="Couldn't reset the frame"
+      />
+      <dl className="row mb-0">
+        <dt className="col-4">Now</dt>
+        <dd
+          className="col-8 text-break"
+          data-id="hilos-channel-frame-reset-now"
+        >
+          <span className="badge text-bg-secondary-subtle text-secondary-emphasis">
+            {resetShown ? SOURCE_LABEL[resetShown.source] : ''}
+          </span>
+        </dd>
+        <dt className="col-4">Back to</dt>
+        <dd className="col-8 mb-0" data-id="hilos-channel-frame-reset-back-to">
+          the project frame, or the framework frame when the project has none
+        </dd>
+      </dl>
+      <HilosEditNotice
+        kind={resetNotice?.kind ?? null}
+        text={resetNotice?.text ?? ''}
+        dataId="hilos-channel-frame-reset-state"
+      />
+    </HilosModal>
   )
 }

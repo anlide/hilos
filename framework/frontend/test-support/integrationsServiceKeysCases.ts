@@ -27,6 +27,7 @@ import {
   serviceKeysPage,
   setAction,
 } from './integrationsServiceKeysFixtures.js'
+import { turnThePage } from './pageTurnFixtures.js'
 
 type Runner = Pick<
   typeof Vitest,
@@ -379,6 +380,40 @@ export function registerIntegrationsServiceKeysCases(
       },
     )
 
+    it('closes a saving editor on navigation and toasts its late refusal', async () => {
+      const { root, run, backend } = await open([providerKey])
+      const editor = () => button(row(root)!, `Replace ${providerKey.label}`)
+      await run(() => editor().click())
+      await run(() =>
+        fireEvent.input(getByLabelText(dialog(), providerKey.label), {
+          target: { value: 'sample value' },
+        }),
+      )
+      await run(() => button(dialog(), 'Replace').click())
+      await run(() => {
+        button(dialog(), 'Cancel').click()
+        fireEvent.keyDown(dialog(), { key: 'Escape' })
+      })
+      expect(findDialog()).not.toBeNull()
+      expect(backend.focusRequests().at(-1)?.rowKey).toBe(providerKey.code)
+
+      await run(() => turnThePage())
+      expect(findDialog()).toBeNull()
+      expect(backend.focusRequests().at(-1)?.rowKey).toBe('')
+
+      const refusal = 'The service owner did not accept the value.'
+      await run(() => backend.reply(refusal))
+      expect(findDialog()).toBeNull()
+      expect(hilosToasts.toasts.get()).toMatchObject([
+        { message: refusal, severity: 'error', repeats: 1 },
+      ])
+      await run(() => editor().click())
+      expect(
+        getByLabelText<HTMLInputElement>(dialog(), providerKey.label).value,
+      ).toBe('')
+      expect(part(dialog(), 'error')).toBeNull()
+    })
+
     it.each([unsetKey, envKey])(
       'disables the open editor when its window is unconfirmed or the key leaves it ($source)',
       async (key) => {
@@ -416,7 +451,13 @@ export function registerIntegrationsServiceKeysCases(
       const modal = getByRole(document.body, 'dialog', {
         name: 'Reset to default · Google client secret',
       })
-      expect(text(getByRole(modal, 'status'))).toBe('Loading reset details…')
+      expect(getAllByRole(modal, 'status').map(text)).toContain(
+        'Loading reset details…',
+      )
+      expect(part(modal, 'reset-notice-slot')?.getAttribute('role')).toBe(
+        'status',
+      )
+      expect(part(modal, 'reset-notice')).toBeNull()
       expect(confirmReset().disabled).toBe(true)
       expect(backend.actionsSent()).toMatchObject([
         { action: resetInfoAction, data: { code: providerKey.code } },
@@ -496,6 +537,89 @@ export function registerIntegrationsServiceKeysCases(
       expect(source(root)).toBe('From env')
     })
 
+    it.each([
+      ['From env', envKey],
+      ['Not set', unsetKey],
+    ] as const)(
+      'keeps the Reset notice when the reply reports %s before the table does',
+      async (updatedSource, key) => {
+        const { root, run, backend } = await open([providerKey])
+        await run(() => openReset(root).click())
+        const modal = dialog()
+        const notice = part(modal, 'reset-notice-slot')
+        expect(notice).not.toBeNull()
+        const confirm = confirmReset()
+        expect(confirm.disabled).toBe(true)
+        await run(() => confirm.click())
+        expect(backend.actionsSent().map(({ action }) => action)).toEqual([
+          resetInfoAction,
+        ])
+
+        await run(() =>
+          backend.reply({ reply: { source: key.source, reason } }),
+        )
+        expect(source(root)).toBe('Set here')
+        expect(part(modal, 'reset-notice-slot')).toBe(notice)
+        expect(queryByRole(modal, 'button', { name: 'Reset' })).toBeNull()
+
+        await run(() => backend.answerWindow([key], null))
+        expect(source(root)).toBe(updatedSource)
+        expect(dialog()).toBe(modal)
+        expect(part(modal, 'reset-notice-slot')).toBe(notice)
+        expect(text(notice)).toContain('Already reset elsewhere.')
+        expect(confirmReset().disabled).toBe(true)
+        expect(backend.actionsSent().map(({ action }) => action)).toEqual([
+          resetInfoAction,
+        ])
+      },
+    )
+
+    it('holds the shown forecast through the reset echo and keeps the notice after a refusal', async () => {
+      const { root, run, backend } = await open([providerKey])
+      await run(() => openReset(root).click())
+      const modal = dialog()
+      const notice = part(modal, 'reset-notice-slot')
+      expect(notice).not.toBeNull()
+      await run(() => backend.reply({ reply: warnedPreview }))
+      await run(() => confirmReset().click())
+      await run(() => backend.update(envKey))
+      expect(text(modal)).toContain(warning)
+      expect(
+        [...modal.querySelectorAll('dd')].map((dd) =>
+          [...dd.children].map(text),
+        ),
+      ).toEqual([
+        ['Set', 'Set here'],
+        ['Not set', 'Not set'],
+      ])
+      expect(confirmReset().getAttribute('aria-busy')).toBe('true')
+      expect(part(modal, 'reset-notice')).toBeNull()
+      expect(part(modal, 'reset-notice-slot')).toBe(notice)
+
+      const refusal = 'The default changed. Review the reset again.'
+      await run(() => backend.reply(refusal))
+      expect(text(getByRole(modal, 'alert'))).toContain(refusal)
+      expect(text(part(modal, 'reset-notice'))).toContain(
+        'Already reset elsewhere.',
+      )
+      expect(confirmReset().disabled).toBe(true)
+      expect(backend.actionsSent().map(({ action }) => action)).toEqual([
+        resetInfoAction,
+        resetAction,
+      ])
+
+      await run(() => backend.update(providerKey))
+      expect(part(modal, 'reset-notice-slot')).toBe(notice)
+      expect(text(part(modal, 'reset-notice'))).toContain(
+        'Already reset elsewhere.',
+      )
+      expect(confirmReset().disabled).toBe(true)
+      await run(() => closeReset())
+      await run(() => openReset(root).click())
+      expect(part(dialog(), 'reset-notice')).toBeNull()
+      expect(backend.actionsSent().at(-1)?.action).toBe(resetInfoAction)
+    })
+
     it('uses the live key behind Apply for a reset without using the old forecast', async () => {
       const { root, run, backend } = await open([providerKey, otherKey])
       await run(() => openReset(root).click())
@@ -529,6 +653,19 @@ export function registerIntegrationsServiceKeysCases(
       await run(() => why(root).click())
       expect(findDialog()).toBeNull()
       expect(backend.actionsSent()).toHaveLength(2)
+    })
+
+    it('keeps the previous explanation for a removed key without a Reset notice', async () => {
+      const { root, run, backend } = await open([envKey], { viewer: true })
+      await run(() => why(root).click())
+      expect(part(dialog(), 'reset-notice-slot')).toBeNull()
+      await run(() => backend.reply({ reply: { source: 'env', reason } }))
+      expect(text(dialog())).toContain(reason)
+      expect(part(dialog(), 'reset-notice-slot')).toBeNull()
+      await run(() => backend.remove(envKey.code))
+      expect(text(dialog())).toContain('This key is no longer available.')
+      expect(part(dialog(), 'reset-notice-slot')).toBeNull()
+      expect(queryByRole(dialog(), 'button', { name: 'Reset' })).toBeNull()
     })
 
     it.each([

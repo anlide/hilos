@@ -26,17 +26,21 @@ import {
   hilosRoutedPages,
   resolveMountedHilosPath,
   computedSignal,
+  createSignal,
 } from '@hilos/core/base'
 import {
   createHilosOAuthProviderFields,
   createHilosOAuthProviderSummary,
   createHilosOauthProviderFieldEdit,
+  createHilosOauthProviderFieldReset,
   createHilosSecurityOauthActions,
   hilosOauthFieldDisplayValue,
   hilosOAuthProviderKey,
 } from '@hilos/core/admin/security'
 import type {
   HilosOAuthFieldRow,
+  HilosOAuthProviderRow,
+  HilosOauthProviderFieldReset,
   HilosSecurityOauthContext,
 } from '@hilos/core/admin/security'
 
@@ -52,6 +56,7 @@ import { HilosModal } from '../../HilosModal.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { HilosRouterContext } from '../../hilosRouterContext.js'
 import { LoadingButton } from '../../LoadingButton.js'
+import { useLookOnly } from '../../hilosLookOnly.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
 
@@ -130,17 +135,30 @@ export function HilosSecurityOauthProviderPage({
     [fields, actions],
   )
 
+  const resetter = useMemo(
+    () =>
+      createHilosOauthProviderFieldReset(
+        context,
+        fields.controller,
+        actions,
+        providerSignal,
+      ),
+    [context, fields, actions, providerSignal],
+  )
+
   useEffect(() => {
     summary.start()
     fields.start()
     editor.start()
+    resetter.start()
 
     return () => {
       editor.dispose()
+      resetter.dispose()
       summary.dispose()
       fields.dispose()
     }
-  }, [summary, fields, editor])
+  }, [summary, fields, editor, resetter])
 
   const summaryRows = useSignal(summary.controller.rows)
   const summaryLoaded = useSignal(summary.controller.loaded)
@@ -163,19 +181,8 @@ export function HilosSecurityOauthProviderPage({
   const editNotice = live.notice?.kind ?? null
   const editTitle = editRow ? `Edit · ${editRow.label}` : 'Edit field'
 
-  // The live row the open reset dialog is about: the row the table holds in
-  // focus, which the server follows wherever it goes; undefined once the row is
-  // gone.
-  const liveRow = useSignal(fields.controller.focusedRow)
-
-  // Reset dialog: one field back to env / the recipe, only on confirm. It reads
-  // the same live row the edit dialog does — one dialog is open at a time, and the
-  // focus is one.
-  const [resetOpen, setResetOpen] = useState(false)
-  const [resetRow, setResetRow] = useState<HilosOAuthFieldRow | null>(null)
-  const reset = useTrackedAction()
-  const resetShown = liveRow ?? resetRow
-  const resetGone = liveRow === undefined || liveRow.source !== 'db'
+  const [resetOpenings] = useState(() => createSignal(0))
+  const resetOpening = useSignal(resetOpenings)
 
   /** Whether a stored value is in force — the only one a reset removes. */
   function canReset(row: HilosOAuthFieldRow): boolean {
@@ -187,19 +194,9 @@ export function HilosSecurityOauthProviderPage({
     return canReset(row) ? null : row.resetDisabledReason
   }
 
-  // A provider without its client id is not offered at sign-in, so resetting it
-  // may take the provider off the sign-in page.
-  const resetStopsSignIn =
-    !resetGone &&
-    provider?.configured === true &&
-    resetShown !== null &&
-    resetShown.field === 'client_id' &&
-    !resetShown.defaultSetState
-
   function openEdit(row: HilosOAuthFieldRow): void {
-    if (row.secret) {
-      return
-    }
+    if (row.secret || resetter.saving.get()) return
+    resetter.close()
     // The window takes the row into focus, so the dialog edits the latest
     // committed row and follows it from here; a row that is gone declines to open.
     edit.clearError()
@@ -226,35 +223,10 @@ export function HilosSecurityOauthProviderPage({
   }
 
   function openReset(row: HilosOAuthFieldRow): void {
-    if (row.secret) {
-      return
-    }
-    // Flush pending and take the row into focus; a row that is gone declines to
-    // open.
-    const fresh = fields.controller.focusRow(row.key)
-    if (!fresh) {
-      return
-    }
-    reset.clearError()
-    setResetRow(fresh)
-    setResetOpen(true)
-  }
-
-  function closeReset(): void {
-    setResetOpen(false)
-    fields.controller.releaseFocus()
-  }
-
-  async function submitReset(): Promise<void> {
-    if (!resetRow || reset.busy || resetGone) {
-      return
-    }
-    if (
-      await reset.run(
-        actions.sendProviderReset(resetRow.providerKey, resetRow.field),
-      )
-    ) {
-      closeReset()
+    if (row.secret || editor.saving.get()) return
+    editor.close()
+    if (resetter.open(row.key)) {
+      resetOpenings.set(resetOpenings.get() + 1)
     }
   }
 
@@ -471,83 +443,124 @@ export function HilosSecurityOauthProviderPage({
         ) : null}
       </HilosModal>
 
-      <HilosModal
-        open={resetOpen}
-        title={resetRow ? `Reset · ${resetRow.label}` : 'Reset field'}
-        busy={reset.busy}
-        initialFocus="dialog"
-        onClose={closeReset}
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={reset.busy}
-              onClick={requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={reset.busy}
-              disabled={resetGone}
-              data-id="hilos-oauth-field-reset-confirm"
-              onClick={() => void submitReset()}
-            >
-              Reset
-            </LoadingButton>
-          </>
-        )}
-      >
-        <HilosActionError
-          action={reset}
-          detailsTitle="Couldn't reset the field"
-        />
-        {resetShown ? (
-          <dl className="row mb-0">
-            <dt className="col-4">Now</dt>
-            <dd
-              className="col-8 text-break"
-              data-id="hilos-oauth-field-reset-now"
-            >
-              {resetNowText(resetShown)}
-            </dd>
-            <dt className="col-4">Back to</dt>
-            <dd
-              className="col-8 text-break"
-              data-id="hilos-oauth-field-reset-default"
-            >
-              <HilosHideable value={resetShown.defaultValue}>
-                {(value) => hilosOauthFieldDisplayValue(value)}
-              </HilosHideable>{' '}
-              <span className="badge text-bg-secondary-subtle text-secondary-emphasis ms-2">
-                {SOURCE_LABEL[resetShown.defaultSource] ??
-                  resetShown.defaultSource}
-              </span>
-            </dd>
-          </dl>
-        ) : null}
-        <div className="hilos-stack mt-2 text-body-secondary">
-          <p className="mb-0 invisible" aria-hidden="true" inert>
+      <OauthProviderFieldResetDialog
+        key={resetOpening}
+        window={resetter}
+        provider={provider}
+        isCurrent={() => resetOpenings.get() === resetOpening}
+      />
+    </HilosAdminPage>
+  )
+}
+
+function OauthProviderFieldResetDialog({
+  window,
+  provider,
+  isCurrent,
+}: {
+  window: HilosOauthProviderFieldReset
+  provider: HilosOAuthProviderRow | null
+  isCurrent: () => boolean
+}) {
+  const resetOpen = useSignal(window.openState)
+  const resetRow = useSignal(window.target)
+  const resetShown = useSignal(window.shown)
+  const resetSaving = useSignal(window.saving)
+  const resetAvailable = useSignal(window.submitAvailable)
+  const resetNotice = useSignal(window.notice)
+  const reset = useTrackedAction({
+    isCurrent: () => isCurrent() && window.openState.get(),
+  })
+  const { locked } = useLookOnly()
+
+  // Resetting the client id may take a configured provider off the sign-in page.
+  const [heldResetStopsSignIn, setHeldResetStopsSignIn] = useState(false)
+  const resetStopsSignIn = resetSaving
+    ? heldResetStopsSignIn
+    : resetNotice === null &&
+      provider?.configured === true &&
+      resetShown?.field === 'client_id' &&
+      !resetShown.defaultSetState
+
+  function submitReset(): void {
+    if (locked || !window.canSubmit.get()) return
+    setHeldResetStopsSignIn(resetStopsSignIn)
+    void window.submit(reset.run)
+  }
+
+  return (
+    <HilosModal
+      open={resetOpen}
+      title={resetRow ? `Reset · ${resetRow.label}` : 'Reset field'}
+      busy={resetSaving}
+      initialFocus="dialog"
+      onClose={window.close}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={resetSaving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={resetSaving}
+            disabled={!resetAvailable}
+            data-id="hilos-oauth-field-reset-confirm"
+            onClick={submitReset}
+          >
+            Reset
+          </LoadingButton>
+        </>
+      )}
+    >
+      <HilosActionError
+        action={reset}
+        detailsTitle="Couldn't reset the field"
+      />
+      {resetShown ? (
+        <dl className="row mb-0">
+          <dt className="col-4">Now</dt>
+          <dd
+            className="col-8 text-break"
+            data-id="hilos-oauth-field-reset-now"
+          >
+            {resetNowText(resetShown)}
+          </dd>
+          <dt className="col-4">Back to</dt>
+          <dd
+            className="col-8 text-break"
+            data-id="hilos-oauth-field-reset-default"
+          >
+            <HilosHideable value={resetShown.defaultValue}>
+              {(value) => hilosOauthFieldDisplayValue(value)}
+            </HilosHideable>{' '}
+            <span className="badge text-bg-secondary-subtle text-secondary-emphasis ms-2">
+              {SOURCE_LABEL[resetShown.defaultSource] ??
+                resetShown.defaultSource}
+            </span>
+          </dd>
+        </dl>
+      ) : null}
+      <div className="hilos-stack mt-2 text-body-secondary">
+        <p className="mb-0 invisible" aria-hidden="true" inert>
+          After this reset, sign-in with {provider?.label} stops being offered.
+        </p>
+        {resetStopsSignIn ? (
+          <p className="mb-0" data-id="hilos-oauth-field-reset-signin">
             After this reset, sign-in with {provider?.label} stops being
             offered.
           </p>
-          {resetStopsSignIn ? (
-            <p className="mb-0" data-id="hilos-oauth-field-reset-signin">
-              After this reset, sign-in with {provider?.label} stops being
-              offered.
-            </p>
-          ) : null}
-        </div>
-        {resetGone ? (
-          <p
-            className="mb-0 mt-2 text-body-secondary"
-            data-id="hilos-oauth-field-reset-gone"
-          >
-            Already reset elsewhere.
-          </p>
         ) : null}
-      </HilosModal>
-    </HilosAdminPage>
+      </div>
+      <HilosEditNotice
+        kind={resetNotice?.kind ?? null}
+        text={resetNotice?.text ?? ''}
+        dataId="hilos-oauth-field-reset-gone"
+      />
+    </HilosModal>
   )
 }

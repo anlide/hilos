@@ -17,6 +17,13 @@ export {
   type HilosChannelFields,
 } from './hilosCommunications.js'
 export {
+  HILOS_COMMUNICATIONS_RESET_COPY,
+  createHilosChannelFieldReset,
+  createHilosChannelFrameReset,
+  type HilosChannelFieldReset,
+  type HilosChannelFrameReset,
+} from './hilosCommunicationsReset.js'
+export {
   CHANNEL_SUMMARY_DATA,
   channelSummarySchema,
   createHilosChannelSummary,

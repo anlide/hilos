@@ -297,6 +297,15 @@ export function serviceKeysBackend(viewer = false) {
           : { kind: 'row_updated' }),
       })
     },
+    remove(rowKey: string) {
+      receive('table_viewport_delta', {
+        page,
+        tableKey,
+        rowKey,
+        kind: 'row_removed',
+        reason: 'deleted',
+      })
+    },
     reply(result: ActionResult | string, frame = actionsSent().at(-1)) {
       if (!frame) throw new Error('No action to answer')
       const success = typeof result !== 'string'

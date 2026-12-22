@@ -68,6 +68,8 @@ try {
     import type { HilosStatusContext } from '@hilos/core/admin/status'
     import * as coreBase from '@hilos/core/base'
     import * as coreSettings from '@hilos/core/admin/settings'
+    import * as coreSecurity from '@hilos/core/admin/security'
+    import * as coreCommunications from '@hilos/core/admin/communications'
     import * as coreBackup from '@hilos/core/admin/backup'
     @Component({
       selector: 'hilos-moderation-consumer',
@@ -235,6 +237,14 @@ try {
       (<T>() => T extends B ? 1 : 2) ? true : false
     const headContext: Same<ReturnType<HilosProfileHead['context']>, HilosProfilePageContext> = true
     const headStore: Same<ReturnType<HilosProfileHead['store']>, HilosProfileHeadStore | undefined> = true
+    const confirmationTypes: [
+      Same<ReturnType<typeof coreSettings.createHilosSettingDelete>, coreSettings.HilosSettingDelete>,
+      Same<ReturnType<typeof coreSettings.createHilosSettingReset>, coreSettings.HilosSettingReset>,
+      Same<ReturnType<typeof coreSecurity.createHilosOauthRedirectReset>, coreSecurity.HilosOauthRedirectReset>,
+      Same<ReturnType<typeof coreSecurity.createHilosOauthProviderFieldReset>, coreSecurity.HilosOauthProviderFieldReset>,
+      Same<ReturnType<typeof coreCommunications.createHilosChannelFieldReset>, coreCommunications.HilosChannelFieldReset>,
+      Same<ReturnType<typeof coreCommunications.createHilosChannelFrameReset>, coreCommunications.HilosChannelFrameReset>,
+    ] = [true, true, true, true, true, true]
     const statusContext: Same<ReturnType<HilosStatusPage['context']>, HilosStatusContext> = true
     const publicConnection: Same<ReturnType<PublicStatusPage['connection']>, HilosConnection> = true
     const publicActions: Same<ReturnType<PublicStatusPage['actions']>, ActionLifecycle> = true
@@ -272,12 +282,25 @@ try {
       .map((name) => `coreBase.${name} !== undefined`)
       .join(' && ')}
     const sectionValues = ${[
-      'createHilosSettingsTable',
-      'createHilosSettingsActions',
-      'SETTING_KEY_FIELD',
-    ]
-      .map((name) => `coreSettings.${name} !== undefined`)
-      .join(' && ')}
+      ...[
+        'createHilosSettingsTable',
+        'createHilosSettingsActions',
+        'SETTING_KEY_FIELD',
+        'HILOS_SETTING_DELETE_COPY',
+        'createHilosSettingDelete',
+        'createHilosSettingReset',
+      ].map((name) => `coreSettings.${name} !== undefined`),
+      ...[
+        'HILOS_OAUTH_RESET_COPY',
+        'createHilosOauthRedirectReset',
+        'createHilosOauthProviderFieldReset',
+      ].map((name) => `coreSecurity.${name} !== undefined`),
+      ...[
+        'HILOS_COMMUNICATIONS_RESET_COPY',
+        'createHilosChannelFieldReset',
+        'createHilosChannelFrameReset',
+      ].map((name) => `coreCommunications.${name} !== undefined`),
+    ].join(' && ')}
     const tokenValues = ${[
       'HILOS_ROUTER',
       'HILOS_AUTH_GATE',
@@ -325,6 +348,7 @@ try {
     Object.assign(globalThis, { hilosAngularIdentity: {
       baseValues,
       sectionValues,
+      confirmationTypes: confirmationTypes.every(Boolean),
       tokenValues,
       pages,
       sharedRestore,
@@ -368,6 +392,15 @@ try {
           ],
           '@hilos/core/admin/settings': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/settings'),
+          ],
+          '@hilos/core/admin/security': [
+            join(consumer, 'node_modules/@hilos/core/dist/admin/security'),
+          ],
+          '@hilos/core/admin/communications': [
+            join(
+              consumer,
+              'node_modules/@hilos/core/dist/admin/communications',
+            ),
           ],
           '@hilos/core/admin/moderation': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/moderation'),
@@ -448,6 +481,7 @@ try {
   const result = globalThis.hilosAngularIdentity
   assert.equal(result.baseValues, true)
   assert.equal(result.sectionValues, true)
+  assert.equal(result.confirmationTypes, true)
   assert.equal(result.tokenValues, true)
   assert.equal(result.pages, true)
   assert.equal(result.sharedRestore, true)
