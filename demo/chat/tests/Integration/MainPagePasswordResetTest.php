@@ -20,6 +20,7 @@ use Hilos\Auth\Flow\DTO\AuthConvergeSignalData;
 use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -679,15 +680,24 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
 
         try {
             $this->drainHandshakeResponses();
-            $this->requestReset($agent, 'actor-code-ak', $email);
+            $first = $this->requestReset($agent, 'actor-code-ak', $email);
+            $challenge = $this->verifications()->findActive(VerificationType::PASSWORD_RESET, $email, $this->maxAttempts());
+            $this->assertNotNull($challenge);
+            $expectedResendAt = $challenge->createdAt
+                + Hilos::$env[EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC]->int() * TimeConstants::MS_PER_SECOND;
             $responses = $this->drainHandshakeResponses();
 
+            $this->assertSame($expectedResendAt, $first->resendAt);
             $this->assertArrayHasKey('early-code-ak', $responses, 'The tab that never asked is told the step');
             $step = $responses['early-code-ak']->pendingAuthStep;
             $this->assertNotNull($step);
             $this->assertSame(AuthFlowStep::CODE, $step[HandshakeResponseSignalData::step]);
             $this->assertSame(AuthFlowIntent::RECOVERY, $step[HandshakeResponseSignalData::intent]);
             $this->assertSame($email, $step[HandshakeResponseSignalData::identifier]);
+            $this->assertSame($expectedResendAt, $step[HandshakeResponseSignalData::resendAt]);
+
+            $earlyRepeat = $this->requestReset($agent, 'actor-code-ak', $email);
+            $this->assertSame($expectedResendAt, $earlyRepeat->resendAt, 'An early repeat must not shift the cooldown');
         } finally {
             $this->cleanUp();
         }
@@ -940,6 +950,7 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
             $this->assertSame(AuthFlowIntent::RECOVERY, $step[HandshakeResponseSignalData::intent]);
             $this->assertSame(AuthFlowStep::SET_PASSWORD, $step[HandshakeResponseSignalData::step]);
             $this->assertSame($email, $step[HandshakeResponseSignalData::identifier]);
+            $this->assertArrayNotHasKey(HandshakeResponseSignalData::resendAt, $step);
             $this->assertTrue(
                 Hilos::$rt->hilosRecoveryWaiters['resume-granted-ak']?->codeAccepted,
                 'The fresh tab is parked with the grant its session already holds',
@@ -965,8 +976,15 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
         $token = $this->openSession($agent, 'pending-ak');
 
         try {
-            $this->requestReset($agent, 'pending-ak', $email);
+            $first = $this->requestReset($agent, 'pending-ak', $email);
+            $firstChallenge = $this->verifications()->findActive(VerificationType::PASSWORD_RESET, $email, $this->maxAttempts());
+            $this->assertNotNull($firstChallenge);
+            $cooldownMs = Hilos::$env[EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC]->int() * TimeConstants::MS_PER_SECOND;
+            $this->assertSame($firstChallenge->createdAt + $cooldownMs, $first->resendAt);
+
             $this->seedKnownCode($email);
+            $seededChallenge = $this->verifications()->findActive(VerificationType::PASSWORD_RESET, $email, $this->maxAttempts());
+            $this->assertNotNull($seededChallenge);
 
             $this->drainHandshakeResponses();
             $this->openSession($agent, 'resume-pending-ak', $token);
@@ -975,6 +993,7 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
             $this->assertNotNull($step, 'A session waiting on a code is told so');
             $this->assertSame(AuthFlowIntent::RECOVERY, $step[HandshakeResponseSignalData::intent]);
             $this->assertSame(AuthFlowStep::CODE, $step[HandshakeResponseSignalData::step]);
+            $this->assertSame($seededChallenge->createdAt + $cooldownMs, $step[HandshakeResponseSignalData::resendAt]);
             $this->assertFalse(
                 Hilos::$rt->hilosRecoveryWaiters['resume-pending-ak']?->codeAccepted,
                 'A tab that inherits the code step inherits no grant',
@@ -1333,16 +1352,20 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
      * @param ChatAgent $agent Agent owning the page
      * @param string $acceptKey Acting connection accept key
      * @param string $email Submitted email
+     * @return AuthFlowOutcome Where the surface goes next
      * @throws HilosException When the request handler rejects the action
      */
-    private function requestReset(ChatAgent $agent, string $acceptKey, string $email): void
+    private function requestReset(ChatAgent $agent, string $acceptKey, string $email): AuthFlowOutcome
     {
-        $this->runLibraryAction(
+        $outcome = $this->runLibraryAction(
             $agent,
             $acceptKey,
             HilosSignalConstants::HILOS_REQUEST_PASSWORD_RESET,
             new RequestPasswordResetActionDTO($email),
         );
+        $this->assertInstanceOf(AuthFlowOutcome::class, $outcome);
+
+        return $outcome;
     }
 
     /**

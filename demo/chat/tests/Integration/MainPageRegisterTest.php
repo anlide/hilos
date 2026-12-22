@@ -1244,16 +1244,21 @@ final class MainPageRegisterTest extends IntegrationTestCase
         $agent = $this->bootAgent();
         $email = $this->uniqueEmail();
         $this->openSession($agent, 'resend-ak');
-        $this->register($agent, 'resend-ak', $email);
-        $challengeId = $this->activeChallenge($email)?->id;
+        $registered = $this->register($agent, 'resend-ak', $email);
+        $challenge = $this->activeChallenge($email);
+        $challengeId = $challenge?->id;
+        $expectedResendAt = $challenge->createdAt
+            + Hilos::$env[EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC]->int() * TimeConstants::MS_PER_SECOND;
         $expiresAt = $this->holdOf('resend-ak')?->expiresAt;
 
         try {
+            $this->assertSame($expectedResendAt, $registered->resendAt);
+
             $outcome = $this->resend($agent, 'resend-ak', $email);
 
             $this->assertTrue($outcome->ok);
             $this->assertSame(AuthFlowStep::CODE, $outcome->step);
-            $this->assertGreaterThan(TimeHelper::nowMs(), (int)$outcome->resendAt, 'The countdown must be reported');
+            $this->assertSame($expectedResendAt, $outcome->resendAt, 'An early resend must not shift the cooldown');
             $this->assertSame($challengeId, $this->activeChallenge($email)?->id, 'No second code inside the cooldown');
             $this->assertSame(
                 $expiresAt,
@@ -1881,7 +1886,10 @@ final class MainPageRegisterTest extends IntegrationTestCase
         $token = $this->openSession($agent, 'resume-code-ak');
 
         try {
-            $this->register($agent, 'resume-code-ak', $email);
+            $registered = $this->register($agent, 'resume-code-ak', $email);
+            $expectedResendAt = $this->activeChallenge($email)->createdAt
+                + Hilos::$env[EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC]->int() * TimeConstants::MS_PER_SECOND;
+            $this->assertSame($expectedResendAt, $registered->resendAt);
 
             $this->drainHandshakeResponses();
             $this->openSession($agent, 'resume-code-new', $token);
@@ -1890,6 +1898,7 @@ final class MainPageRegisterTest extends IntegrationTestCase
             $this->assertSame(AuthFlowStep::CODE, $waiting[HandshakeResponseSignalData::step]);
             $this->assertSame(AuthFlowIntent::REGISTER, $waiting[HandshakeResponseSignalData::intent]);
             $this->assertSame($email, $waiting[HandshakeResponseSignalData::identifier]);
+            $this->assertSame($expectedResendAt, $waiting[HandshakeResponseSignalData::resendAt]);
 
             $this->seedKnownCode($email);
             $this->confirm($agent, 'resume-code-ak', $email, self::CODE);
@@ -1901,6 +1910,7 @@ final class MainPageRegisterTest extends IntegrationTestCase
             $this->assertSame(AuthFlowStep::SET_PASSWORD, $proved[HandshakeResponseSignalData::step]);
             $this->assertSame(AuthFlowIntent::REGISTER, $proved[HandshakeResponseSignalData::intent]);
             $this->assertSame($email, $proved[HandshakeResponseSignalData::identifier]);
+            $this->assertArrayNotHasKey(HandshakeResponseSignalData::resendAt, $proved);
         } finally {
             $this->cleanUp();
         }
@@ -1926,9 +1936,12 @@ final class MainPageRegisterTest extends IntegrationTestCase
 
         try {
             $this->drainHandshakeResponses();
-            $this->register($agent, 'actor-code-ak', $email);
+            $registered = $this->register($agent, 'actor-code-ak', $email);
+            $expectedResendAt = $this->activeChallenge($email)->createdAt
+                + Hilos::$env[EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC]->int() * TimeConstants::MS_PER_SECOND;
             $responses = $this->drainHandshakeResponses();
 
+            $this->assertSame($expectedResendAt, $registered->resendAt);
             $this->assertArrayHasKey('early-code-ak', $responses, 'The tab that never asked is told the step');
             $early = $responses['early-code-ak']->pendingAuthStep;
             $this->assertNotNull($early);
@@ -1936,6 +1949,7 @@ final class MainPageRegisterTest extends IntegrationTestCase
             $this->assertSame(AuthFlowIntent::REGISTER, $early[HandshakeResponseSignalData::intent]);
             $this->assertSame($email, $early[HandshakeResponseSignalData::identifier]);
             $this->assertNotNull($early[HandshakeResponseSignalData::expiresAt], 'The step carries its countdown');
+            $this->assertSame($expectedResendAt, $early[HandshakeResponseSignalData::resendAt]);
             $this->assertArrayHasKey('actor-code-ak', $responses, 'The tab that asked is told too');
             $this->assertSame($early, $responses['actor-code-ak']->pendingAuthStep, 'One step for every tab');
             $this->assertArrayNotHasKey('stranger-code-ak', $responses, 'Another browser is told nothing');

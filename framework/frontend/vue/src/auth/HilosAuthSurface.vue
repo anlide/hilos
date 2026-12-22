@@ -276,6 +276,10 @@ const ERROR_ROW_TWIN_CLASS =
 const ERROR_DETAILS_TWIN_CLASS =
   'btn btn-link btn-sm p-0 lh-1 flex-shrink-0 text-decoration-none text-nowrap'
 
+// The pending step is derived once from the session scope so the flow machine
+// and the component watch share one subscription.
+const pendingAuthStep = sessionPendingAuthStep(context.scopes)
+
 // The set is the installation's, live from the session scope (HIL-427): an
 // administrator switching a method off reshapes this surface on the frame.
 const auth = createAuthFlow({
@@ -287,6 +291,7 @@ const auth = createAuthFlow({
   onMethodAction: authActions.onMethodAction,
   secondFactorPolicy: sessionSecondFactorPolicy(context.scopes),
   codeDelivery: sessionCodeDelivery(context.scopes),
+  pendingAuthStep,
 })
 
 const gate = inject(hilosAuthGateKey, null)
@@ -312,6 +317,7 @@ const consent = useSignal(auth.consent)
 const readingConsent = ref<HilosLegalDocumentKey | null>(null)
 const detection = useSignal(auth.detection)
 const pending = useSignal(auth.pending)
+const notice = useSignal(auth.notice)
 const error = useSignal(auth.error)
 const submittable = useSignal(auth.submittable)
 const canFinishWithoutPassword = useSignal(auth.canFinishWithoutPassword)
@@ -332,7 +338,7 @@ const secondFactor = useSignal(auth.secondFactor)
 // The two pending facts the surface resumes from are DERIVED from the session
 // scope by the framework's own factories, never handed in: a project cannot pass a
 // stale copy of state the framework already owns.
-const resumable = useSignal(sessionPendingAuthStep(context.scopes))
+const resumable = useSignal(pendingAuthStep)
 const ack = useSignal(sessionPendingAck(context.scopes))
 // Whether THIS panel was raised by the mark. A handshake that says the session
 // owes nothing lowers a panel only when the mark raised it: the initiator stands
@@ -355,15 +361,6 @@ const linkPrompt = ref(false)
 // stored anywhere: it is true of a number and not of an account, so it is cleared
 // the moment the number changes.
 const unavailableChannels = ref(new Set<string>())
-
-// What a converge said when it moved this surface without being asked (an expired
-// reservation, a password another device already changed). It is view state
-// because the machine's external door clears the error region on purpose — a step
-// rebuilt under somebody's hands must not inherit the old screen's complaint —
-// while this sentence is the news ABOUT that move and belongs on the screen it
-// lands on. The next dispatch clears it: by then the person is acting on the new
-// screen, and news about the past is over.
-const notice = ref<string | null>(null)
 
 // Whether the send line's details panel is open (HIL-977). The panel shows the
 // line as it is now, not a snapshot of it: a state change rewrites the text in
@@ -863,7 +860,6 @@ function updateIdentifier(event: Event): void {
   // A dimmed channel is dimmed about a NUMBER, not about the person: editing the
   // number makes every channel worth asking again.
   unavailableChannels.value = new Set()
-  notice.value = null
 }
 
 /**
@@ -1099,8 +1095,7 @@ function applyFromServer(
   if (patch === null) {
     return
   }
-  auth.applyExternal(patch)
-  notice.value = message
+  auth.applyExternal(patch, message)
 }
 
 /**
@@ -1188,15 +1183,6 @@ watch(
       void nextTick(focusStep)
   },
 )
-
-// Any dispatch settles the news about a move nobody asked for: by then the person
-// is acting on the new screen and whatever answers them belongs in the error
-// region instead.
-watch(pending, (busy) => {
-  if (busy) {
-    notice.value = null
-  }
-})
 
 // The ack is what a finished flow left to say — including in a tab that finished
 // nothing (another window of the same session). The gate opens the surface for
@@ -1323,7 +1309,6 @@ onMounted(() => {
   // flow the line lives on, and the line is not this surface's to forget - it
   // belongs to the session, and the frame that carried it may be minutes old.
   auth.reportSendProgress(hilosCodeSendProgress.get())
-  notice.value = null
   unavailableChannels.value = new Set()
   stopRefreshingConsent = authActions.subscribeConnectionRestored(() =>
     auth.refreshConsentTerms(),

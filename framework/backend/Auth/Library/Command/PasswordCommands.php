@@ -221,11 +221,13 @@ final class PasswordCommands extends AbstractLibraryCommands
             return AuthFlowOutcome::refuse(AuthFlowOutcome::CODE_SEND_CAP_REACHED, AuthMessages::SEND_CAP);
         }
 
+        $verification = new VerificationService();
+
         return AuthFlowOutcome::moveTo(
             AuthFlowStep::CODE,
             AuthFlowIntent::REGISTER,
-            $outcome->resendAt(),
-            new VerificationService()->activeExpiresAt(VerificationType::REGISTER_CONFIRM, $email),
+            $verification->resendAllowedAt(VerificationType::REGISTER_CONFIRM, $email),
+            $verification->activeExpiresAt(VerificationType::REGISTER_CONFIRM, $email),
         );
     }
 
@@ -292,8 +294,9 @@ final class PasswordCommands extends AbstractLibraryCommands
             );
         }
 
+        $verification = new VerificationService();
         $ticket = $this->openCodeSendLine($acting, StateHilosCodeSendAttempt::CHANNEL_EMAIL);
-        $outcome = new VerificationService()->issue(
+        $outcome = $verification->issue(
             VerificationType::REGISTER_CONFIRM,
             $email,
             null,
@@ -316,8 +319,8 @@ final class PasswordCommands extends AbstractLibraryCommands
         return AuthFlowOutcome::moveTo(
             AuthFlowStep::CODE,
             AuthFlowIntent::REGISTER,
-            $outcome->resendAt(),
-            new VerificationService()->activeExpiresAt(VerificationType::REGISTER_CONFIRM, $email),
+            $verification->resendAllowedAt(VerificationType::REGISTER_CONFIRM, $email),
+            $verification->activeExpiresAt(VerificationType::REGISTER_CONFIRM, $email),
         );
     }
 

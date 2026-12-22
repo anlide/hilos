@@ -166,7 +166,9 @@ final class PhoneCodeCommands extends AbstractLibraryCommands
                 if ($code === null && $issued->outcome->capReached) {
                     $reason = HilosCodeSendAttempt::REASON_CAP_REACHED;
                 } else {
-                    $resendAt = $issued->outcome->resendAt();
+                    $resendAt = $registration
+                        ? $verification->resendAllowedAt($request->type, $request->identifier)
+                        : $issued->outcome->resendAt();
                     $expiresAt = $verification->activeExpiresAt($request->type, $request->identifier);
                     if ($code === null) {
                         $reason = HilosCodeSendAttempt::REASON_RATE_LIMITED;

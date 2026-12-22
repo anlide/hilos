@@ -369,6 +369,11 @@ export interface PendingAuthStep {
    */
   readonly expiresAt: number | null
   /**
+   * The LOCAL epoch-ms moment another send is allowed, carried only on
+   * registration and recovery code steps.
+   */
+  readonly resendAt?: number
+  /**
    * Why the session stands here — an `AuthFlowOutcome::CODE_*` value — or
    * `null` when it simply has not finished what it started.
    */
@@ -962,7 +967,8 @@ function readPendingAuthStep(value: unknown): PendingAuthStep | null {
       identifier !== null ||
       kind !== null ||
       typeof expiresAt !== 'number' ||
-      secondFactor === null
+      secondFactor === null ||
+      'resendAt' in node
     ) {
       return null
     }
@@ -981,7 +987,7 @@ function readPendingAuthStep(value: unknown): PendingAuthStep | null {
     }
   }
   if (step === 'identifier' && identifier === null && kind === null) {
-    if (expiresAt !== null) {
+    if (expiresAt !== null || 'resendAt' in node) {
       return null
     }
 
@@ -1013,6 +1019,17 @@ function readPendingAuthStep(value: unknown): PendingAuthStep | null {
     return null
   }
 
+  const requiresResendAt =
+    step === 'code' && (intent === 'register' || intent === 'recovery')
+  const rawResendAt = node['resendAt']
+  if (requiresResendAt) {
+    if (typeof rawResendAt !== 'number' || !Number.isInteger(rawResendAt)) {
+      return null
+    }
+  } else if ('resendAt' in node) {
+    return null
+  }
+
   const acceptedRevisions =
     intent === 'register' && step !== 'identifier'
       ? (node['acceptedRevisions'] ?? null)
@@ -1035,6 +1052,7 @@ function readPendingAuthStep(value: unknown): PendingAuthStep | null {
     step,
     channel,
     expiresAt: typeof expiresAt === 'number' ? toLocal(expiresAt) : null,
+    ...(requiresResendAt ? { resendAt: toLocal(rawResendAt as number) } : {}),
     code,
     message,
     secondFactor: null,

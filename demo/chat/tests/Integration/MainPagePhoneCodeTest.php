@@ -9,6 +9,7 @@ use Demo\Chat\Constants\PageConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Database\Entity\Item\EventUserRegistration as EntityEventUserRegistration;
 use Demo\Chat\Hilos;
+use Hilos\Auth\CodeChannel\SmsCodeChannel;
 use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\AuthRegistrationWaitHeldSignalData;
 use Hilos\Auth\Library\DTO\ConfirmPhoneCodeActionDTO;
@@ -20,6 +21,7 @@ use Hilos\Auth\Flow\AuthFlowStep;
 use Hilos\Auth\Registration\RegistrationReservationService;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\TruthSource\TruthSourceKeys;
@@ -328,7 +330,11 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
 
         try {
             $this->holdNumber('phone-actor-ak', $phone);
-            $this->seedKnownCode($phone);
+            $this->seedKnownCode($phone, SmsCodeChannel::NAME);
+            $challenge = $this->verifications()->findActive(VerificationType::SMS_LOGIN, $phone, $this->maxAttempts());
+            $this->assertNotNull($challenge);
+            $expectedResendAt = $challenge->createdAt
+                + Hilos::$env[EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC]->int() * TimeConstants::MS_PER_SECOND;
             $this->drainHandshakeResponses();
 
             $library = $this->sessionsLibrary();
@@ -346,6 +352,8 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
             $this->assertSame(AuthFlowStep::CODE, $step[HandshakeResponseSignalData::step]);
             $this->assertSame(AuthFlowIntent::REGISTER, $step[HandshakeResponseSignalData::intent]);
             $this->assertSame($phone, $step[HandshakeResponseSignalData::identifier]);
+            $this->assertSame(SmsCodeChannel::NAME, $step[HandshakeResponseSignalData::channel]);
+            $this->assertSame($expectedResendAt, $step[HandshakeResponseSignalData::resendAt]);
         } finally {
             $this->cleanUp();
         }
@@ -502,9 +510,10 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
      * Seeds a live login challenge with a code these cases know.
      *
      * @param string $phone Number the code was sent to
+     * @param ?string $channel Code channel recorded on the challenge, or null when omitted
      * @throws HilosException When the challenge insert fails
      */
-    private function seedKnownCode(string $phone): void
+    private function seedKnownCode(string $phone, ?string $channel = null): void
     {
         $this->verifications()->voidActive(VerificationType::SMS_LOGIN, $phone, $this->maxAttempts());
         $this->verifications()->createChallenge(
@@ -513,6 +522,7 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
             null,
             self::CODE,
             self::TTL_SECONDS,
+            $channel,
         );
     }
 

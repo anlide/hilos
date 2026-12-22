@@ -6,7 +6,10 @@ namespace Hilos\Database\Object\Item;
 
 use Hilos\Auth\Verification\VerificationService;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\TruthSource\DbWriteGuard;
+use Hilos\Core\TruthSource\Exception\CreateNotAllowedException;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Database;
@@ -354,10 +357,16 @@ class UserVerification extends Object_
     }
 
     /**
-     * Ages a challenge for the test-only verification sweep command (HIL-1163).
+     * Ages a challenge for the test-only verification sweep and end-pause commands (HIL-1163).
+     *
+     * Goes through {@see sync()} so `DB_SYNC_UPDATED` propagates the aged `created_at`
+     * to other workers holding cached verification rows.
      *
      * @param int $createdAtMs Past issue moment in epoch milliseconds
      * @throws DatabaseException When the update fails
+     * @throws SourceChangeSubscriberException Whatever a subscriber to the update announcement raises
+     * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
+     * @throws CreateNotAllowedException When the sync would add the row rather than update it, and nothing here may
      * @throws WriteNotAllowedException When no truth source may update this row
      */
     public function backdate(int $createdAtMs): void
@@ -366,23 +375,8 @@ class UserVerification extends Object_
             return;
         }
 
-        DbWriteGuard::guardItemWrite(
-            static::getCollectionKey(),
-            (string)$this->entity->id,
-            $this->touchedSetKeys(...),
-            TruthSourceOperation::Update,
-        );
-
-        $params = SqlParamCollection::empty();
-        $params->add(SqlParam::int($createdAtMs));
-        $params->add(SqlParam::int($this->entity->id));
-        Database::sql(
-            'UPDATE `' . EntityUserVerification::_table . '` SET `' . EntityUserVerification::created_at
-                . '` = ? WHERE `' . EntityUserVerification::id . '` = ?',
-            $params,
-        );
-
-        $this->entity->created_at = $createdAtMs;
+        $this->createdAt = $createdAtMs;
+        $this->sync();
     }
 
     /**

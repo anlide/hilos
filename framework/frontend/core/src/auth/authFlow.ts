@@ -585,6 +585,14 @@ export interface AuthFlowOptions {
    * delivery changes never re-ask a lookup (HIL-1102).
    */
   codeDelivery?: ReadonlySignal<CodeDelivery>
+  /**
+   * Live session pending auth step, as sessionPendingAuthStep answers it.
+   * Read when entering a held registration's code screen locally (on a
+   * `pending` detection or {@link AuthFlow.resumeHeldRegistration}) to carry
+   * over the resend cooldown only when the session stands on `register` +
+   * `code` for the same normalized identifier.
+   */
+  pendingAuthStep?: ReadonlySignal<PendingAuthStep | null>
   /** Detection debounce in ms; defaults to {@link DEFAULT_DETECT_DEBOUNCE_MS}. */
   detectDebounceMs?: number
   /**
@@ -615,6 +623,14 @@ export interface AuthFlow {
   readonly methods: ReadonlySignal<readonly AuthFlowMethodDescriptor[]>
   /** Whether a submit or ceremony is in flight (disables the controls). */
   readonly pending: ReadonlySignal<boolean>
+  /**
+   * Notice tied to the screen an external transition landed on, or `null` when
+   * none is shown. Set or replaced atomically by {@link applyExternal} and
+   * cleared in the same update when leaving that screen, editing the
+   * identifier, or resetting the flow; inline form errors stay separate in
+   * {@link error}.
+   */
+  readonly notice: ReadonlySignal<string | null>
   /** The active step's inline error, or `null` when clear. */
   readonly error: ReadonlySignal<AuthFlowError | null>
   /** Whether the active step's form is complete enough to submit. */
@@ -943,8 +959,9 @@ export interface AuthFlow {
    * `resume_code` primary action of the `held_identifier` screen. A purely LOCAL
    * move to the code step under the register intent: nothing is sent, because a
    * code is already on its way, and no deadline is restored, because what a code
-   * is worth is the server's answer (the code screen's own "Send a new code"
-   * asks for a fresh one, held back by the server cooldown).
+   * is worth is the server's answer; when `options.pendingAuthStep` stands on
+   * `register` + `code` for the same normalized identifier, its resend cooldown
+   * is carried over.
    *
    * A no-op nowhere: the screen that offers it is the only place it is drawn.
    */
@@ -988,13 +1005,16 @@ export interface AuthFlow {
   /**
    * Apply an EXTERNAL flow transition (a ceremony's redirect landing, a
    * cross-tab converge) with the same merge as a backend `next`: clears the
-   * shown error, never touches the form. Every step must survive being rebuilt
-   * under the user's hands. An identifier step in next asks detection again,
-   * and the reply does not move the step (HIL-1027).
+   * shown error, never touches the form, and updates {@link notice} in the same
+   * atomic step as {@link flow}. Every step must survive being rebuilt under
+   * the user's hands. An identifier step in next asks detection again, and the
+   * reply does not move the step (HIL-1027).
    *
    * @param next The partial flow state to merge.
+   * @param message Optional notice text for the target screen; omitting it or
+   *   passing `null` clears any previous notice in the same update.
    */
-  applyExternal(next: Partial<AuthFlowState>): void
+  applyExternal(next: Partial<AuthFlowState>, message?: string | null): void
   /** Reset to the initial identifier step with an empty form — call on (re)mount. */
   reset(): void
 }
@@ -1707,7 +1727,21 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
   const debounceMs = options.detectDebounceMs ?? DEFAULT_DETECT_DEBOUNCE_MS
   const cancelGraceMs =
     options.externalCancelGraceMs ?? DEFAULT_EXTERNAL_CANCEL_GRACE_MS
-  const flow = createSignal<AuthFlowState>(INITIAL_FLOW)
+  // Screen state, its external notice, and its resend cooldown live in one
+  // signal so every transition updates them atomically without intermediate
+  // frames.
+  const screen = createSignal<{
+    readonly flow: AuthFlowState
+    readonly notice: string | null
+    readonly resendAvailableAt: number | null
+  }>({
+    flow: INITIAL_FLOW,
+    notice: null,
+    resendAvailableAt: null,
+  })
+  const flow = computedSignal(() => screen.get().flow)
+  const notice = computedSignal(() => screen.get().notice)
+  const resendAvailableAt = computedSignal(() => screen.get().resendAvailableAt)
   const form = createSignal<AuthFlowForm>(EMPTY_FORM)
   const consent = createSignal<AuthConsentState>({
     status: 'loading',
@@ -1730,7 +1764,6 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
   )
   const pending = createSignal(false)
   const error = createSignal<AuthFlowError | null>(null)
-  const resendAvailableAt = createSignal<number | null>(null)
   const expiresAt = createSignal<number | null>(null)
   // What the second-factor screen was answered, with the policy frame that stood
   // when it was: a frame that arrives LATER is news the answer did not know.
@@ -2080,7 +2113,10 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     }
     if (result.status === 'pending') {
       if (moveOnPending) {
-        moveFlow({ ...state, step: 'code', intent: 'register' })
+        moveFlow(
+          { ...state, step: 'code', intent: 'register' },
+          { resendAvailableAt: heldRegistrationResendAt() },
+        )
       }
 
       return
@@ -2106,9 +2142,116 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     }
   }
 
-  /** Move the screen and start or abandon its consent read in the same turn. */
-  function moveFlow(next: AuthFlowState): void {
-    const leaving = flow.get()
+  interface MoveFlowOptions {
+    readonly notice?: string | null
+    readonly resendAvailableAt?: number | null | 'keep'
+  }
+
+  /**
+   * Normalize a banner notice string to non-empty text or `null`.
+   *
+   * @param message The candidate notice text.
+   * @returns The non-empty notice text, or `null` when absent or blank.
+   */
+  function normalizeNotice(message: string | null | undefined): string | null {
+    if (typeof message !== 'string') {
+      return null
+    }
+
+    return message.trim() === '' ? null : message
+  }
+
+  /**
+   * Extract the local resend cooldown carried by a pending session step, or
+   * `null` for steps other than `code` or when the step carries none.
+   *
+   * @param pendingStep The reported session step.
+   * @returns The local epoch-ms cooldown moment, or `null`.
+   */
+  function pendingResendAt(pendingStep: PendingAuthStep): number | null {
+    return pendingStep.step === 'code' ? (pendingStep.resendAt ?? null) : null
+  }
+
+  /**
+   * Update only the resend cooldown on the current screen, leaving `flow` and
+   * `notice` untouched so their subscribers do not fire.
+   *
+   * @param value The new local epoch-ms cooldown moment, or `null`.
+   */
+  function setResendAvailableAt(value: number | null): void {
+    const current = screen.get()
+    if (Object.is(current.resendAvailableAt, value)) {
+      return
+    }
+    screen.set({ ...current, resendAvailableAt: value })
+  }
+
+  /**
+   * Read the resend cooldown from `options.pendingAuthStep` only when the
+   * session stands on `register` + `code` for this window's normalized
+   * identifier.
+   */
+  function heldRegistrationResendAt(): number | null {
+    const current = options.pendingAuthStep?.get() ?? null
+    if (
+      current === null ||
+      current.intent !== 'register' ||
+      current.step !== 'code' ||
+      current.identifier === null ||
+      !namesThisWindow(current.identifier)
+    ) {
+      return null
+    }
+
+    return current.resendAt ?? null
+  }
+
+  /**
+   * Whether moving from `leaving` to `next` stays on the same screen and
+   * therefore keeps an active notice unless overridden. Switching `intent` on
+   * the identifier step is same-field detection, not a screen change.
+   *
+   * @param leaving The flow state being left.
+   * @param next The flow state being entered.
+   * @returns Whether both states belong to the same screen.
+   */
+  function isSameScreen(leaving: AuthFlowState, next: AuthFlowState): boolean {
+    return (
+      next.step === leaving.step &&
+      (next.step === 'identifier' || next.intent === leaving.intent)
+    )
+  }
+
+  /**
+   * Whether moving from `leaving` to `next` stays on the same code challenge
+   * and therefore keeps an active resend cooldown (`code -> code` of the same
+   * intent, or `code -> code_expired` of the same intent).
+   *
+   * @param leaving The flow state being left.
+   * @param next The flow state being entered.
+   * @returns Whether the resend cooldown survives this move.
+   */
+  function keepsResendCooldown(
+    leaving: AuthFlowState,
+    next: AuthFlowState,
+  ): boolean {
+    return (
+      next.intent === leaving.intent &&
+      (next.step === leaving.step ||
+        (leaving.step === 'code' && next.step === 'code_expired'))
+    )
+  }
+
+  /**
+   * Move the screen, settling `notice`, `resendAvailableAt`, and consent read
+   * in the same turn.
+   *
+   * @param next The next flow state.
+   * @param move Optional explicit overrides for `notice` and `resendAvailableAt`.
+   */
+  function moveFlow(next: AuthFlowState, move?: MoveFlowOptions): void {
+    const current = screen.get()
+    const leaving = current.flow
     const previous = leaving.step
     if (
       continueController !== null &&
@@ -2132,7 +2275,25 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       consent.set({ status: 'loading', terms: null })
       consentFormForVisit = null
     }
-    flow.set(next)
+    const nextNotice =
+      move !== undefined && move.notice !== undefined
+        ? move.notice
+        : isSameScreen(leaving, next)
+          ? current.notice
+          : null
+    const nextResend =
+      move !== undefined && move.resendAvailableAt !== undefined
+        ? move.resendAvailableAt === 'keep'
+          ? current.resendAvailableAt
+          : move.resendAvailableAt
+        : keepsResendCooldown(leaving, next)
+          ? current.resendAvailableAt
+          : null
+    screen.set({
+      flow: next,
+      notice: nextNotice,
+      resendAvailableAt: nextResend,
+    })
     if (next.step === 'consent' && previous !== 'consent') {
       void loadConsentTerms(false)
     }
@@ -2207,10 +2368,17 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
    * in another tab) must take down the stale 'code is on its way' answer.
    *
    * @param next The partial flow state to merge.
+   * @param externalNotice Explicit notice override from {@link AuthFlow.applyExternal};
+   *   omitted for internal server outcomes.
    */
-  function mergeNext(next: Partial<AuthFlowState>): void {
+  function mergeNext(
+    next: Partial<AuthFlowState>,
+    externalNotice?: string | null,
+  ): void {
     const from = flow.get().step
-    moveFlow({ ...flow.get(), ...next })
+    const move: MoveFlowOptions | undefined =
+      externalNotice === undefined ? undefined : { notice: externalNotice }
+    moveFlow({ ...flow.get(), ...next }, move)
     if (next.step !== undefined) {
       arriveAt(next.step, from)
     }
@@ -2275,16 +2443,22 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
    */
   function restore(pending: PendingAuthStep): void {
     const previous = flow.get()
-    moveFlow({
-      ...previous,
-      step: pending.step,
-      intent: pending.intent,
-      methodKey: null,
-      // A second-factor step names nobody (HIL-494): the field keeps what it
-      // holds, and so does the classification of it.
-      identifierKind: pending.kind ?? previous.identifierKind,
-      channelKey: pending.channel,
-    })
+    moveFlow(
+      {
+        ...previous,
+        step: pending.step,
+        intent: pending.intent,
+        methodKey: null,
+        // A second-factor step names nobody (HIL-494): the field keeps what it
+        // holds, and so does the classification of it.
+        identifierKind: pending.kind ?? previous.identifierKind,
+        channelKey: pending.channel,
+      },
+      {
+        notice: null,
+        resendAvailableAt: pendingResendAt(pending),
+      },
+    )
     if (pending.identifier !== null) {
       form.set({ ...form.get(), identifier: pending.identifier })
     }
@@ -2365,18 +2539,21 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
    */
   function returnToIdentifier(): void {
     error.set(null)
-    resendAvailableAt.set(null)
     expiresAt.set(null)
     disarmExpiry()
     holdSecondFactor(null)
-    moveFlow({
-      ...flow.get(),
-      step: 'identifier',
-      intent: form.get().identifier.trim() === '' ? 'login' : flow.get().intent,
-      methodKey: null,
-      channelKey: null,
-      sendProgress: null,
-    })
+    moveFlow(
+      {
+        ...flow.get(),
+        step: 'identifier',
+        intent:
+          form.get().identifier.trim() === '' ? 'login' : flow.get().intent,
+        methodKey: null,
+        channelKey: null,
+        sendProgress: null,
+      },
+      { notice: null, resendAvailableAt: null },
+    )
     refreshDetect()
   }
 
@@ -2420,7 +2597,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       return
     }
     if (outcome.resendAt !== undefined) {
-      resendAvailableAt.set(toLocal(outcome.resendAt))
+      setResendAvailableAt(toLocal(outcome.resendAt))
     }
     if (outcome.expiresAt !== undefined) {
       const moment = toLocal(outcome.expiresAt)
@@ -2697,6 +2874,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     detection,
     methods,
     pending,
+    notice,
     error,
     submittable,
     canFinishWithoutPassword,
@@ -2828,8 +3006,11 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
         state.step === reported.step &&
         state.intent === reported.intent
       ) {
-        // Already there: only the deadline is brought up to date, and the code
+        // Already there: only the moments are brought up to date, and the code
         // being typed stays.
+        if (reported.step === 'code') {
+          setResendAvailableAt(pendingResendAt(reported))
+        }
         expiresAt.set(reported.expiresAt)
         armExpiry(reported.expiresAt)
 
@@ -2879,10 +3060,12 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
         const kind = classifyIdentifier(identifier)
         dispatchSeq += 1
         pending.set(false)
-        moveFlow({ ...INITIAL_FLOW, identifierKind: kind })
+        moveFlow(
+          { ...INITIAL_FLOW, identifierKind: kind },
+          { notice: null, resendAvailableAt: null },
+        )
         form.set({ ...EMPTY_FORM, identifier })
         error.set(null)
-        resendAvailableAt.set(null)
         expiresAt.set(null)
         disarmExpiry()
         holdSecondFactor(null)
@@ -2970,10 +3153,16 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
             // A foreign challenge's code must not make this screen submittable
             // the moment it appears, which is what `startRecovery` clears it for.
             form.set({ ...form.get(), code: '' })
-            moveFlow({
-              ...flow.get(),
-              step: stepAfterMethodSend(methodKey),
-            })
+            moveFlow(
+              {
+                ...flow.get(),
+                step: stepAfterMethodSend(methodKey),
+              },
+              {
+                resendAvailableAt:
+                  outcome.resendAt !== undefined ? 'keep' : null,
+              },
+            )
           }
         } finally {
           if (ceremony === run) {
@@ -3115,7 +3304,10 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       // - the method picks the screen on a first send, and this is that same
       // send again. A registration and a phone code name the step themselves and
       // were obeyed above.
-      moveFlow({ ...flow.get(), step: 'code' })
+      moveFlow(
+        { ...flow.get(), step: 'code' },
+        { resendAvailableAt: outcome.resendAt !== undefined ? 'keep' : null },
+      )
     },
     async chooseMethod(key: string): Promise<void> {
       personActed()
@@ -3193,7 +3385,12 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
         // factor (HIL-494), and then the server NAMED the step, already merged
         // above; its word is later than the method's.
         if (outcome.next === undefined) {
-          moveFlow({ ...flow.get(), step: stepAfterMethodSend(key) })
+          moveFlow(
+            { ...flow.get(), step: stepAfterMethodSend(key) },
+            {
+              resendAvailableAt: outcome.resendAt !== undefined ? 'keep' : null,
+            },
+          )
         }
       } finally {
         if (ceremony === run) {
@@ -3235,7 +3432,6 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     startRecovery(): void {
       personActed()
       error.set(null)
-      resendAvailableAt.set(null)
       expiresAt.set(null)
       disarmExpiry()
       // The recovery challenge starts clean: a code or new password lingering
@@ -3243,14 +3439,17 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       // (input preservation protects the identifier and password, not a
       // foreign challenge's fields).
       form.set({ ...form.get(), code: '', newPassword: '' })
-      moveFlow({
-        ...flow.get(),
-        intent: 'recovery',
-        step: 'code',
-        methodKey: null,
-        channelKey: null,
-        sendProgress: null,
-      })
+      moveFlow(
+        {
+          ...flow.get(),
+          intent: 'recovery',
+          step: 'code',
+          methodKey: null,
+          channelKey: null,
+          sendProgress: null,
+        },
+        { notice: null, resendAvailableAt: null },
+      )
     },
     backToIdentifier(): void {
       const leaving = flow.get()
@@ -3316,7 +3515,10 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     },
     resumeHeldRegistration(): void {
       personActed()
-      moveFlow({ ...flow.get(), step: 'code', intent: 'register' })
+      moveFlow(
+        { ...flow.get(), step: 'code', intent: 'register' },
+        { resendAvailableAt: heldRegistrationResendAt() },
+      )
     },
     resumeProvenRegistration(): void {
       personActed()
@@ -3335,13 +3537,13 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     failMethod(message: string): void {
       endMethod({ message, code: null })
     },
-    applyExternal(next: Partial<AuthFlowState>): void {
+    applyExternal(next: Partial<AuthFlowState>, message?: string | null): void {
       // The converge entry: an external transition lands with the same merge as
       // a backend `next` — clears the shown error, never touches the form, and
       // any step must survive being rebuilt under the user's hands. Just like a
       // server answer, the identifier step asks detection again (HIL-1027).
       error.set(null)
-      mergeNext(next)
+      mergeNext(next, normalizeNotice(message))
     },
     reset(): void {
       cancelDetect()
@@ -3354,12 +3556,11 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       ceremony = null
       dispatchSeq += 1
       opening += 1
-      moveFlow(INITIAL_FLOW)
+      moveFlow(INITIAL_FLOW, { notice: null, resendAvailableAt: null })
       form.set(EMPTY_FORM)
       detectionSource.set(IDLE_DETECTION)
       pending.set(false)
       error.set(null)
-      resendAvailableAt.set(null)
       expiresAt.set(null)
       disarmExpiry()
       holdSecondFactor(null)

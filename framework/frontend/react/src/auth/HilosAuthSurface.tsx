@@ -445,6 +445,15 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
   // the surface on every render.
   const authActions = useMemo(() => createAuthActions(context), [context])
   const oauth = useMemo(() => createOAuthLogin(context), [context])
+  // The two pending facts the surface resumes from are DERIVED from the session
+  // scope by the framework's own factories, never handed in: a project cannot
+  // pass a stale copy of state the framework already owns. `pendingAuthStep` is
+  // derived once so the flow machine and the component share one subscription.
+  const pendingAuthStep = useMemo(
+    () => sessionPendingAuthStep(context.scopes),
+    [context],
+  )
+  const pendingAck = useMemo(() => sessionPendingAck(context.scopes), [context])
   const auth = useMemo(
     () =>
       // The set is the installation's, live from the session scope (HIL-427):
@@ -458,17 +467,10 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
         onMethodAction: authActions.onMethodAction,
         secondFactorPolicy: sessionSecondFactorPolicy(context.scopes),
         codeDelivery: sessionCodeDelivery(context.scopes),
+        pendingAuthStep,
       }),
-    [context, authActions],
+    [context, authActions, pendingAuthStep],
   )
-  // The two pending facts the surface resumes from are DERIVED from the session
-  // scope by the framework's own factories, never handed in: a project cannot
-  // pass a stale copy of state the framework already owns.
-  const pendingAuthStep = useMemo(
-    () => sessionPendingAuthStep(context.scopes),
-    [context],
-  )
-  const pendingAck = useMemo(() => sessionPendingAck(context.scopes), [context])
   // What this installation can send a one-time code to, derived the same way and
   // for the same reason (HIL-830): the browser half cannot know the backend's
   // mail and channel configuration, so it is told rather than asked.
@@ -500,6 +502,7 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
     useState<HilosLegalDocumentKey | null>(null)
   const detection = useSignal(auth.detection)
   const pending = useSignal(auth.pending)
+  const notice = useSignal(auth.notice)
   const error = useSignal(auth.error)
   const submittable = useSignal(auth.submittable)
   const canFinishWithoutPassword = useSignal(auth.canFinishWithoutPassword)
@@ -551,15 +554,6 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
   const [unavailableChannels, setUnavailableChannels] = useState(
     () => new Set<string>(),
   )
-
-  // What a converge said when it moved this surface without being asked (an
-  // expired reservation, a password another device already changed). It is view
-  // state because the machine's external door clears the error region on purpose
-  // — a step rebuilt under somebody's hands must not inherit the old screen's
-  // complaint — while this sentence is the news ABOUT that move and belongs on
-  // the screen it lands on. The next dispatch clears it: by then the person is
-  // acting on the new screen, and news about the past is over.
-  const [notice, setNotice] = useState<string | null>(null)
 
   // Whether the send line's details panel is open (HIL-977). The panel shows the
   // line as it is now, not a snapshot of it: a state change rewrites the text in
@@ -933,7 +927,6 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
     // A dimmed channel is dimmed about a NUMBER, not about the person: editing
     // the number makes every channel worth asking again.
     setUnavailableChannels(new Set())
-    setNotice(null)
   }
 
   /**
@@ -1085,15 +1078,6 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
       consentInput.current?.focus()
   }, [consent.status, state.step])
 
-  // Any dispatch settles the news about a move nobody asked for: by then the
-  // person is acting on the new screen and whatever answers them belongs in the
-  // error region instead.
-  useEffect(() => {
-    if (pending) {
-      setNotice(null)
-    }
-  }, [pending])
-
   // The ack is what a finished flow left to say — including in a tab that
   // finished nothing (another window of the same session). The gate opens the
   // surface for it; this is what draws the right panel.
@@ -1147,8 +1131,7 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
       if (patch === null) {
         return
       }
-      auth.applyExternal(patch)
-      setNotice(message)
+      auth.applyExternal(patch, message)
     },
     [auth],
   )
@@ -1219,7 +1202,6 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
     // flow the line lives on, and the line is not this surface's to forget - it
     // belongs to the session, and the frame that carried it may be minutes old.
     auth.reportSendProgress(hilosCodeSendProgress.get())
-    setNotice(null)
     setUnavailableChannels(new Set())
     const stopRefreshingConsent = authActions.subscribeConnectionRestored(() =>
       auth.refreshConsentTerms(),

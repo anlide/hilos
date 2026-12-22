@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Socket\WebSocket\DTO;
 
 use Hilos\DataExport\DTO\DataExportStateSignalData;
+use Hilos\Auth\Flow\AuthFlowIntent;
+use Hilos\Auth\Flow\AuthFlowStep;
 use Hilos\Auth\Flow\DTO\AuthConvergeSignalData;
 use Hilos\Auth\Impersonation\DTO\ImpersonationPolicySignalData;
 use Hilos\Auth\Method\DTO\AuthMethodsSignalData;
@@ -191,6 +193,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
     public const string step = 'step';
     public const string channel = 'channel';
     public const string expiresAt = 'expiresAt';
+    public const string resendAt = 'resendAt';
     public const string code = 'code';
     public const string message = 'message';
     public const string secondFactor = 'secondFactor';
@@ -229,7 +232,8 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
      * @param ?string $pendingAck Ack the receiving connection still owes (a {@see SessionAck} value), or null
      * @param ?int $serverTimeMs Server "now" in epoch milliseconds, or null before the session context is stamped
      * @param ?array{identifier: ?string, kind: ?string, intent: string, step: string,
-     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, acceptedRevisions?: array<string, string>,
+     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, resendAt?: int,
+     *     acceptedRevisions?: array<string, string>,
      *     secondFactor?: array{trustDeviceDays: ?int, resetEffectiveAt: ?int}} $pendingAuthStep
      *     Authentication step the session stands on, or null when it stands on none
      * @param ?array{email: bool, phone: bool} $codeDelivery What this installation can deliver a one-time
@@ -719,7 +723,8 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
      *
      * @param int $serverTimeMs Server "now" in epoch milliseconds
      * @param ?array{identifier: ?string, kind: ?string, intent: string, step: string,
-     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, acceptedRevisions?: array<string, string>,
+     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, resendAt?: int,
+     *     acceptedRevisions?: array<string, string>,
      *     secondFactor?: array{trustDeviceDays: ?int, resetEffectiveAt: ?int}} $pendingAuthStep
      *     Authentication step the session stands on, or null when it stands on none
      * @param array{email: bool, phone: bool} $codeDelivery What this installation can deliver a one-time code to
@@ -982,6 +987,77 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
     }
 
     /**
+     * Reads the unfinished authentication step back into its declared shape.
+     *
+     * Shared with {@see SessionStateSignalData}, which carries the same node under the same key, so
+     * both ends of the seam enforce the same shape and key order. Rebuilt field by field rather than
+     * handed through as the map that arrived: this is the parse boundary, and the node is the one
+     * part of the response the surface navigates by — a member missing from it would surface as a
+     * code screen with no identifier to name and no moment to count down to.
+     *
+     * Two of the seven are read as optional, and the pair is what the identifier step
+     * is made of (HIL-833): a session told its address was taken while it was away
+     * stands on no code and therefore on no expiry, so the moment is absent rather
+     * than invented, and the reason is present rather than guessed from the step.
+     *
+     * Registration and recovery code steps also carry {@see self::resendAt} as a required
+     * epoch-millisecond integer (HIL-2676), placed before {@see self::acceptedRevisions}; every
+     * other step omits the key and refuses a payload carrying it.
+     *
+     * The address is optional since HIL-494: a sign-in held on its second factor names none,
+     * and neither does the address field it is sent back to when the hold ends. The second-factor
+     * member is read only where it came.
+     *
+     * @param array<string, mixed> $section Plain data section of the response
+     * @return ?array{identifier: ?string, kind: ?string, intent: string, step: string,
+     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, resendAt?: int,
+     *     acceptedRevisions?: array<string, string>,
+     *     secondFactor?: array{trustDeviceDays: ?int, resetEffectiveAt: ?int}} Node, or null when absent
+     * @throws InvalidFormatException When a present node lacks a required member or carries an unexpected resendAt
+     */
+    public static function readPendingAuthStep(array $section): ?array
+    {
+        $node = self::optionalArray($section, self::pendingAuthStep);
+        if ($node === null) {
+            return null;
+        }
+
+        $intent = self::requireString($node, self::intent);
+        $stepName = self::requireString($node, self::step);
+        $step = [
+            self::identifier => self::optionalString($node, self::identifier),
+            self::kind => self::optionalString($node, self::kind),
+            self::intent => $intent,
+            self::step => $stepName,
+            self::channel => self::optionalString($node, self::channel),
+            self::expiresAt => self::optionalInt($node, self::expiresAt),
+            self::code => self::optionalString($node, self::code),
+            self::message => self::requireNullableString($node, self::message),
+        ];
+        if (
+            $stepName === AuthFlowStep::CODE
+            && ($intent === AuthFlowIntent::REGISTER || $intent === AuthFlowIntent::RECOVERY)
+        ) {
+            $step[self::resendAt] = self::requireInt($node, self::resendAt);
+        } elseif (array_key_exists(self::resendAt, $node)) {
+            throw new InvalidFormatException('resendAt is only allowed on registration and recovery code steps');
+        }
+        $acceptedRevisions = self::optionalArray($node, self::acceptedRevisions);
+        if ($acceptedRevisions !== null) {
+            $step[self::acceptedRevisions] = $acceptedRevisions;
+        }
+        $secondFactor = self::optionalArray($node, self::secondFactor);
+        if ($secondFactor !== null) {
+            $step[self::secondFactor] = [
+                self::trustDeviceDays => self::optionalInt($secondFactor, self::trustDeviceDays),
+                self::resetEffectiveAt => self::optionalInt($secondFactor, self::resetEffectiveAt),
+            ];
+        }
+
+        return $step;
+    }
+
+    /**
      * Reads one list of documents of the account standing - the lapsed ones or those inside their window.
      *
      * @param array<string, mixed> $node The account standing node
@@ -1003,63 +1079,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
         }
 
         return $documents;
-    }
-
-    /**
-     * Reads the unfinished authentication step back into its declared shape.
-     *
-     * Rebuilt field by field rather than handed through as the map that arrived:
-     * this is the parse boundary, and the node is the one part of the response the
-     * surface navigates by — a member missing from it would surface as a code screen
-     * with no identifier to name and no moment to count down to.
-     *
-     * Two of the seven are read as optional, and the pair is what the identifier step
-     * is made of (HIL-833): a session told its address was taken while it was away
-     * stands on no code and therefore on no expiry, so the moment is absent rather
-     * than invented, and the reason is present rather than guessed from the step. The
-     * strictness that used to live here moves to the surface, which knows which step it
-     * is reading and can ask for the moment on exactly the two that count down.
-     *
-     * @param array<string, mixed> $section Plain data section of the response
-     * The address is optional since HIL-494: a sign-in held on its second factor names none,
-     * and neither does the address field it is sent back to when the hold ends. The second-factor
-     * member is read only where it came.
-     *
-     * @return ?array{identifier: ?string, kind: ?string, intent: string, step: string,
-     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, acceptedRevisions?: array<string, string>,
-     *     secondFactor?: array{trustDeviceDays: ?int, resetEffectiveAt: ?int}} Node, or null when absent
-     * @throws InvalidFormatException When a present node lacks a required member
-     */
-    private static function readPendingAuthStep(array $section): ?array
-    {
-        $node = self::optionalArray($section, self::pendingAuthStep);
-        if ($node === null) {
-            return null;
-        }
-
-        $step = [
-            self::identifier => self::optionalString($node, self::identifier),
-            self::kind => self::optionalString($node, self::kind),
-            self::intent => self::requireString($node, self::intent),
-            self::step => self::requireString($node, self::step),
-            self::channel => self::optionalString($node, self::channel),
-            self::expiresAt => self::optionalInt($node, self::expiresAt),
-            self::code => self::optionalString($node, self::code),
-            self::message => self::requireNullableString($node, self::message),
-        ];
-        $acceptedRevisions = self::optionalArray($node, self::acceptedRevisions);
-        if ($acceptedRevisions !== null) {
-            $step[self::acceptedRevisions] = $acceptedRevisions;
-        }
-        $secondFactor = self::optionalArray($node, self::secondFactor);
-        if ($secondFactor !== null) {
-            $step[self::secondFactor] = [
-                self::trustDeviceDays => self::optionalInt($secondFactor, self::trustDeviceDays),
-                self::resetEffectiveAt => self::optionalInt($secondFactor, self::resetEffectiveAt),
-            ];
-        }
-
-        return $step;
     }
 
     /**

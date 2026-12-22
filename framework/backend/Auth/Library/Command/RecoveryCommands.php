@@ -99,9 +99,11 @@ final class RecoveryCommands extends AbstractLibraryCommands
         // of this session.
         $this->library->announceRecoveryWaitMoved($acting, $email);
 
+        $verification = new VerificationService();
+
         return AuthFlowOutcome::sent(
-            $outcome->resendAt(),
-            new VerificationService()->activeExpiresAt(VerificationType::PASSWORD_RESET, $email),
+            $verification->resendAllowedAt(VerificationType::PASSWORD_RESET, $email),
+            $verification->activeExpiresAt(VerificationType::PASSWORD_RESET, $email),
         );
     }
 

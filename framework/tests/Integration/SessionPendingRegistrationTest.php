@@ -14,6 +14,7 @@ use Hilos\Auth\Library\DTO\AuthRegistrationWaitHeldSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationWaitMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthSessionGrantSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Feature\Definition\AuthFeature;
@@ -75,11 +76,20 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
     /** Seconds a seeded hold has left - long enough that no case can outlive it. */
     private const int HOLD_TTL_SECONDS = 600;
 
+    /** @var array<string, string> Verification knobs read by pendingAuthStepFor() */
+    private const array VERIFICATION_ENVIRONMENT = [
+        EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC->name => '60',
+        EnvConstants::HILOS_VERIFICATION_SEND_WINDOW_SEC->name => '3600',
+    ];
+
     /** @var ?SignalRouter Signal router to restore after the test */
     private ?SignalRouter $previousSignalRouter = null;
 
     /** @var ?RtContext Runtime context to restore after the test */
     private ?RtContext $previousRt = null;
+
+    /** @var array<string, string|false> Environment values to restore after the test */
+    private array $previousEnvironment = [];
 
     /**
      * Raises the two things a handshake needs beside the tables: somewhere to queue its frame,
@@ -91,6 +101,12 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
     protected function setUp(): void
     {
         parent::setUp();
+        self::runVerificationStub(down: true);
+        self::runVerificationStub(down: false);
+        foreach (self::VERIFICATION_ENVIRONMENT as $variable => $value) {
+            $this->previousEnvironment[$variable] = getenv($variable);
+            putenv($variable . '=' . $value);
+        }
         Database::sqlRun("INSERT INTO `hilos_user` (`id`, `name`) VALUES (?, 'Winner')", [self::WINNER_USER_ID]);
 
         $this->previousSignalRouter = Hilos::$sr;
@@ -114,6 +130,10 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
         RtTruthSourceRegistry::unregisterDaemon(StateHilosSessionRotation::RT_COLLECTION);
         Hilos::$rt = $this->previousRt;
         Hilos::$sr = $this->previousSignalRouter;
+        foreach ($this->previousEnvironment as $variable => $value) {
+            putenv($value === false ? $variable : $variable . '=' . $value);
+        }
+        self::runVerificationStub(down: true);
 
         parent::tearDown();
     }
@@ -303,7 +323,9 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
         self::seedWait(self::ABANDONED_TOKEN, self::IDENTIFIER, 0);
         self::seedHold(self::ABANDONED_TOKEN, self::IDENTIFIER);
 
+        $before = TimeHelper::nowMs();
         $step = $this->handshakeStep(self::ABANDONED_TOKEN);
+        $after = TimeHelper::nowMs();
 
         $this->assertNotNull($step);
         $this->assertSame(AuthFlowStep::CODE, $step[HandshakeResponseSignalData::step]);
@@ -314,6 +336,9 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
             $step[HandshakeResponseSignalData::expiresAt],
             'A code screen counts down, so the moment travels',
         );
+        $this->assertIsInt($step[HandshakeResponseSignalData::resendAt]);
+        $this->assertGreaterThanOrEqual($before, $step[HandshakeResponseSignalData::resendAt]);
+        $this->assertLessThanOrEqual($after, $step[HandshakeResponseSignalData::resendAt]);
     }
 
     /**
@@ -596,6 +621,20 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
         }
 
         return $step;
+    }
+
+    /**
+     * Raises or drops `hilos_user_verification` locally without widening the shared session base.
+     *
+     * @param bool $down Drop the table when true, create it when false
+     * @throws DatabaseException When the stub fails
+     */
+    private static function runVerificationStub(bool $down): void
+    {
+        // external-boundary: the up stub carries no suffix.
+        $suffix = $down ? '_down' : '';
+        $stub = dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_hilos_user_verification{$suffix}.sql";
+        Database::sqlRun((string)file_get_contents($stub));
     }
 
     /**

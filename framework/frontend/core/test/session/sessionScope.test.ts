@@ -186,6 +186,27 @@ function selectorsOfFrame(sent: WireJsonObject): Record<string, unknown> {
     key: method['key'],
     name: method['name'],
   })
+  const rawStep = data['pendingAuthStep']
+  const driftMs = Number(data['serverTimeMs']) - LOCAL_NOW
+  const pendingAuthStep =
+    rawStep === null || rawStep === undefined
+      ? rawStep
+      : {
+          ...(rawStep as WireJsonObject),
+          expiresAt:
+            typeof (rawStep as WireJsonObject)['expiresAt'] === 'number'
+              ? Number((rawStep as WireJsonObject)['expiresAt']) - driftMs
+              : (rawStep as WireJsonObject)['expiresAt'],
+          ...('resendAt' in (rawStep as WireJsonObject)
+            ? {
+                resendAt:
+                  Number((rawStep as WireJsonObject)['resendAt']) - driftMs,
+              }
+            : {}),
+          secondFactor: (rawStep as WireJsonObject)['secondFactor'] ?? null,
+          acceptedRevisions:
+            (rawStep as WireJsonObject)['acceptedRevisions'] ?? null,
+        }
 
   return {
     sessionUserId: fieldOfSlot(user, 'id', null),
@@ -196,7 +217,7 @@ function selectorsOfFrame(sent: WireJsonObject): Record<string, unknown> {
       administrator === undefined ? undefined : administrator !== null,
     sessionImpersonatedByName: fieldOfSlot(administrator, 'name', ''),
     sessionPendingAck: data['pendingAck'],
-    sessionPendingAuthStep: data['pendingAuthStep'],
+    sessionPendingAuthStep: pendingAuthStep,
     sessionCodeDelivery: data['codeDelivery'],
     sessionAuthMethods: methods
       ?.filter((method) => method['ready'] === true)
@@ -310,6 +331,7 @@ describe('sessionScope', () => {
 
     await readWireContract('frame/handshake_response.json').prove({
       guest: accept,
+      'registration-code': accept,
       person: accept,
       impersonated: accept,
       admin: accept,
@@ -1013,6 +1035,7 @@ describe('sessionScope', () => {
         intent: 'register',
         step,
         expiresAt: Date.now() + 60_000,
+        ...(step === 'code' ? { resendAt: Date.now() + 30_000 } : {}),
         message: null,
       }
       connection.emitHandshakeResponse({
@@ -1040,6 +1063,7 @@ describe('sessionScope', () => {
             intent: 'register',
             step: 'code',
             expiresAt: Date.now() + 60_000,
+            resendAt: Date.now() + 30_000,
             message: null,
             acceptedRevisions,
           },
@@ -1048,6 +1072,144 @@ describe('sessionScope', () => {
       expect(sessionPendingAuthStep(scopes).get()).toBeNull()
     },
   )
+
+  it.each(['register', 'recovery'] as const)(
+    'translates both expiresAt and resendAt into local time for %s code steps',
+    (intent) => {
+      vi.useFakeTimers()
+      vi.setSystemTime(LOCAL_NOW)
+      try {
+        const connection = fakeConnection()
+        const scopes = new ScopeManager()
+        bindSessionScope(connection as unknown as HilosConnection, scopes)
+        const serverNow = LOCAL_NOW + SERVER_DRIFT_MS
+
+        connection.emitHandshakeResponse({
+          data: {
+            serverTimeMs: serverNow,
+            pendingAuthStep: {
+              identifier: 'ada@b.com',
+              kind: 'email',
+              intent,
+              step: 'code',
+              channel: null,
+              expiresAt: serverNow + 600_000,
+              resendAt: serverNow + 60_000,
+              code: null,
+              message: null,
+            },
+          },
+        })
+
+        expect(sessionPendingAuthStep(scopes).get()).toStrictEqual({
+          identifier: 'ada@b.com',
+          kind: 'email',
+          intent,
+          step: 'code',
+          channel: null,
+          expiresAt: LOCAL_NOW + 600_000,
+          resendAt: LOCAL_NOW + 60_000,
+          code: null,
+          message: null,
+          secondFactor: null,
+          acceptedRevisions: null,
+        })
+      } finally {
+        applyServerTime(Date.now())
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.each([
+    ['missing', {}],
+    ['null', { resendAt: null }],
+    ['fraction', { resendAt: 1_700_000_060_000.5 }],
+    ['string', { resendAt: '1700000060000' }],
+    ['boolean', { resendAt: true }],
+    ['NaN', { resendAt: Number.NaN }],
+    ['Infinity', { resendAt: Number.POSITIVE_INFINITY }],
+  ])(
+    'drops register and recovery code steps with %s resendAt',
+    (_label, resendField) => {
+      const connection = fakeConnection()
+      const scopes = new ScopeManager()
+      bindSessionScope(connection as unknown as HilosConnection, scopes)
+      for (const intent of ['register', 'recovery']) {
+        connection.emitHandshakeResponse({
+          data: {
+            pendingAuthStep: {
+              identifier: 'ada@b.com',
+              kind: 'email',
+              intent,
+              step: 'code',
+              channel: null,
+              expiresAt: LOCAL_NOW + 600_000,
+              code: null,
+              message: null,
+              ...resendField,
+            },
+          },
+        })
+        expect(sessionPendingAuthStep(scopes).get()).toBeNull()
+      }
+    },
+  )
+
+  it('drops non-code steps carrying resendAt and omits the key on valid non-code steps', () => {
+    const connection = fakeConnection()
+    const scopes = new ScopeManager()
+    bindSessionScope(connection as unknown as HilosConnection, scopes)
+    const passwordStep = {
+      identifier: 'ada@b.com',
+      kind: 'email',
+      intent: 'register',
+      step: 'set_password',
+      channel: null,
+      expiresAt: LOCAL_NOW + 600_000,
+      code: null,
+      message: null,
+    }
+    connection.emitHandshakeResponse({
+      data: { pendingAuthStep: passwordStep },
+    })
+    const parsed = sessionPendingAuthStep(scopes).get()
+    expect(parsed).not.toBeNull()
+    expect('resendAt' in (parsed as object)).toBe(false)
+
+    for (const unexpected of [
+      { ...passwordStep, resendAt: LOCAL_NOW + 60_000 },
+      { ...passwordStep, resendAt: null },
+      {
+        identifier: 'ada@b.com',
+        kind: 'email',
+        intent: 'login',
+        step: 'identifier',
+        channel: null,
+        expiresAt: null,
+        code: 'identifier_taken',
+        message: null,
+        resendAt: LOCAL_NOW + 60_000,
+      },
+      {
+        identifier: null,
+        kind: null,
+        intent: 'login',
+        step: 'second_factor',
+        channel: null,
+        expiresAt: LOCAL_NOW + 600_000,
+        code: null,
+        message: null,
+        secondFactor: { trustDeviceDays: 30, resetEffectiveAt: null },
+        resendAt: LOCAL_NOW + 60_000,
+      },
+    ]) {
+      connection.emitHandshakeResponse({
+        data: { pendingAuthStep: unexpected },
+      })
+      expect(sessionPendingAuthStep(scopes).get()).toBeNull()
+    }
+  })
 
   it('drops a code step that promises no moment, and an identifier step that promises one', () => {
     // The two halves of the same rule: the screens that count down are unreadable
@@ -1128,6 +1290,7 @@ describe('pending auth step server words', () => {
       intent: 'register',
       step: 'code',
       expiresAt: 1_700_000_600_000,
+      resendAt: 1_700_000_060_000,
     },
     {
       identifier: 'ada@example.com',

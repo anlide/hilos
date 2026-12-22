@@ -67,7 +67,11 @@ import {
   type PendingAuthStep,
 } from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
-import { createSignal } from '../../src/state/signal.js'
+import {
+  computedSignal,
+  createSignal,
+  subscribeSignal,
+} from '../../src/state/signal.js'
 import { hilosToasts } from '../../src/state/toasts.js'
 import { bindPageScope } from '../../src/subscription/bindPageScope.js'
 
@@ -5290,3 +5294,481 @@ it.each([-300_000, 300_000])(
     }
   },
 )
+
+describe('shared resend cooldown and screen-bound notice (HIL-2676)', () => {
+  const guestSendProgress = {
+    purpose: null,
+    ticket: null,
+    reason: null,
+    message: null,
+    resendAt: null,
+    expiresAt: null,
+  }
+
+  function codeStep(overrides: Partial<PendingAuthStep> = {}): PendingAuthStep {
+    return {
+      identifier: 'ada@b.com',
+      kind: 'email',
+      intent: 'register',
+      step: 'code',
+      channel: null,
+      expiresAt: Date.now() + 60 * SECOND_MS,
+      resendAt: Date.now() + 30 * SECOND_MS,
+      code: null,
+      message: null,
+      secondFactor: null,
+      acceptedRevisions: null,
+      ...overrides,
+    }
+  }
+
+  it('restores the session resend cooldown on open, enforces its exact boundary, keeps it on refusal, and clears it on exit', async () => {
+    const start = Date.now()
+    const resendAt = start + 30 * SECOND_MS
+    const nextResendAt = start + 90 * SECOND_MS
+    const onSubmit = vi
+      .fn<AuthFlowOptions['onSubmit']>()
+      .mockResolvedValueOnce({ ok: false, message: 'Wrong code' })
+      .mockResolvedValueOnce({
+        ok: true,
+        next: { step: 'code' },
+        resendAt: nextResendAt,
+      })
+    const flow = setup({ onSubmit })
+
+    flow.resume(codeStep({ resendAt }))
+    expect(flow.resendAvailableAt.get()).toBe(resendAt)
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    // One millisecond before the boundary resend stays blocked.
+    await vi.advanceTimersByTimeAsync(30 * SECOND_MS - 1)
+    await flow.resend()
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    // A refusal without a step transition does not drop the cooldown.
+    flow.setField('code', '000000')
+    await flow.submit()
+    expect(flow.error.get()?.message).toBe('Wrong code')
+    expect(flow.resendAvailableAt.get()).toBe(resendAt)
+
+    // Reaching the boundary unblocks resend without auto-sending.
+    await vi.advanceTimersByTimeAsync(1)
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+
+    await flow.resend()
+    expect(onSubmit).toHaveBeenCalledTimes(2)
+    expect(onSubmit).toHaveBeenLastCalledWith(
+      'resend',
+      expect.objectContaining({ step: 'code', intent: 'register' }),
+      expect.anything(),
+    )
+    expect(flow.form.get().code).toBe('')
+    expect(flow.resendAvailableAt.get()).toBe(nextResendAt)
+
+    // Switching to another code intent does not carry over the old cooldown.
+    flow.followReportedStep(
+      codeStep({
+        intent: 'recovery',
+        expiresAt: Date.now() + 60 * SECOND_MS,
+        resendAt: undefined,
+      }),
+    )
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'recovery' })
+    expect(flow.resendAvailableAt.get()).toBeNull()
+
+    // Leaving code for set_password also drops the cooldown.
+    flow.resume(codeStep({ resendAt: Date.now() + 20 * SECOND_MS }))
+    expect(flow.resendAvailableAt.get()).not.toBeNull()
+    flow.applyExternal({ step: 'set_password', intent: 'register' })
+    expect(flow.resendAvailableAt.get()).toBeNull()
+  })
+
+  it('updates both code moments on the same step without dropping typed digits, while own resend clears them', async () => {
+    const onSubmit = vi
+      .fn<AuthFlowOptions['onSubmit']>()
+      .mockImplementation(async () => ({
+        ok: true,
+        next: { step: 'code' },
+        resendAt: Date.now() + 45 * SECOND_MS,
+        expiresAt: Date.now() + 120 * SECOND_MS,
+      }))
+    const flow = setup({
+      onSubmit,
+      onDetect: async (identifier) =>
+        detected({
+          identifier,
+          normalized: 'ada@b.com',
+          status: 'pending',
+          methods: [],
+        }),
+    })
+
+    await typeAndDetect(flow, 'ADA@B.COM')
+    flow.setField('code', '123')
+
+    const updatedExpiresAt = Date.now() + 90 * SECOND_MS
+    const updatedResendAt = Date.now() + 25 * SECOND_MS
+    flow.followReportedStep(
+      codeStep({
+        identifier: 'ada@b.com',
+        expiresAt: updatedExpiresAt,
+        resendAt: updatedResendAt,
+      }),
+    )
+
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'register' })
+    expect(flow.form.get().code).toBe('123')
+    expect(flow.expiresAt.get()).toBe(updatedExpiresAt)
+    expect(flow.resendAvailableAt.get()).toBe(updatedResendAt)
+
+    await flow.resend()
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(25 * SECOND_MS)
+    await flow.resend()
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(flow.form.get().code).toBe('')
+    expect(flow.resendAvailableAt.get()).toBe(Date.now() + 45 * SECOND_MS)
+  })
+
+  it('preserves the session resend cooldown across expiry, ignores stale expired steps, and returns to code on a fresh issue', async () => {
+    const start = Date.now()
+    const resendAt = start + 30 * SECOND_MS
+    const onSubmit = vi
+      .fn<AuthFlowOptions['onSubmit']>()
+      .mockImplementation(async () => ({
+        ok: true,
+        resendAt: Date.now() + 30 * SECOND_MS,
+        expiresAt: Date.now() + 60 * SECOND_MS,
+      }))
+    const flow = setup({ onSubmit })
+
+    // Restoring onto an already expired code arms resendAvailableAt before
+    // expiry flips the screen so code_expired keeps the countdown.
+    flow.resume(
+      codeStep({
+        expiresAt: start - SECOND_MS,
+        resendAt,
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    expect(flow.flow.get().step).toBe('code_expired')
+    expect(flow.resendAvailableAt.get()).toBe(resendAt)
+
+    // Renewing inside the cooldown is blocked.
+    await flow.renewCode()
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    // A stale report whose deadline is in the past must not revive the code.
+    flow.followReportedStep(
+      codeStep({
+        expiresAt: Date.now() - SECOND_MS,
+        resendAt: Date.now() + 50 * SECOND_MS,
+      }),
+    )
+    expect(flow.flow.get().step).toBe('code_expired')
+    expect(flow.resendAvailableAt.get()).toBe(resendAt)
+
+    // A fresh issue with a future deadline returns to code with its cooldown.
+    const freshExpiresAt = Date.now() + 10 * SECOND_MS
+    const freshResendAt = Date.now() + 20 * SECOND_MS
+    flow.followReportedStep(
+      codeStep({
+        expiresAt: freshExpiresAt,
+        resendAt: freshResendAt,
+      }),
+    )
+    expect(flow.flow.get().step).toBe('code')
+    expect(flow.expiresAt.get()).toBe(freshExpiresAt)
+    expect(flow.resendAvailableAt.get()).toBe(freshResendAt)
+
+    // Live expiry keeps the cooldown; hitting the boundary enables renewCode
+    // without auto-sending.
+    await vi.advanceTimersByTimeAsync(10 * SECOND_MS)
+    expect(flow.flow.get().step).toBe('code_expired')
+    expect(flow.resendAvailableAt.get()).toBe(freshResendAt)
+    await flow.renewCode()
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(10 * SECOND_MS)
+    expect(onSubmit).not.toHaveBeenCalled()
+    await flow.renewCode()
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(flow.flow.get().step).toBe('code')
+    expect(flow.resendAvailableAt.get()).toBe(Date.now() + 30 * SECOND_MS)
+  })
+
+  it('adopts the held registration cooldown only for a matching register code step and still protects another typed address', async () => {
+    const start = Date.now()
+    const phoneResendAt = start + 40 * SECOND_MS
+    const pendingAuthStep = createSignal<PendingAuthStep | null>(
+      codeStep({
+        identifier: '+79991234567',
+        kind: 'phone',
+        intent: 'register',
+        step: 'code',
+        channel: 'telegram',
+        resendAt: phoneResendAt,
+      }),
+    )
+    const onSubmit = vi.fn<AuthFlowOptions['onSubmit']>(async () => ({
+      ok: true,
+    }))
+    const flow = setup({
+      pendingAuthStep,
+      onSubmit,
+      onDetect: async (identifier) => {
+        if (identifier === '+7 (999) 123-45-67') {
+          return detected({
+            identifier,
+            normalized: '+79991234567',
+            kind: 'phone',
+            status: 'pending',
+            methods: [],
+          })
+        }
+
+        return detected({
+          identifier,
+          normalized: identifier.trim().toLowerCase(),
+          kind: 'email',
+          status: 'none',
+          methods: [],
+        })
+      },
+    })
+
+    // Detecting pending on a formatted phone picks up the session cooldown
+    // without dispatching a new send.
+    await typeAndDetect(flow, '+7 (999) 123-45-67')
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'register' })
+    expect(flow.resendAvailableAt.get()).toBe(phoneResendAt)
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    // Stepping back clears the cooldown; returning via "already have a code"
+    // restores it while the session still stands on the matching register code.
+    flow.backToIdentifier()
+    await settleRefresh()
+    expect(flow.screenKey.get()).toBe('held_identifier')
+    expect(flow.resendAvailableAt.get()).toBeNull()
+
+    flow.resumeHeldRegistration()
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'register' })
+    expect(flow.resendAvailableAt.get()).toBe(phoneResendAt)
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    // Non-matching session steps (other address, recovery, or set_password)
+    // must not leak a cooldown onto resumeHeldRegistration.
+    const mismatches: PendingAuthStep[] = [
+      codeStep({ identifier: 'other@b.com', resendAt: start + 50 * SECOND_MS }),
+      codeStep({
+        identifier: '+79991234567',
+        kind: 'phone',
+        intent: 'recovery',
+        resendAt: start + 50 * SECOND_MS,
+      }),
+      codeStep({
+        identifier: '+79991234567',
+        kind: 'phone',
+        step: 'set_password',
+        resendAt: start + 50 * SECOND_MS,
+      }),
+    ]
+    for (const mismatched of mismatches) {
+      flow.backToIdentifier()
+      await settleRefresh()
+      pendingAuthStep.set(mismatched)
+      flow.resumeHeldRegistration()
+      expect(flow.resendAvailableAt.get()).toBeNull()
+    }
+
+    // Typing another address remains protected from session follow reports.
+    await typeAndDetect(flow, 'bob@b.com')
+    flow.followReportedStep(
+      codeStep({
+        identifier: 'ada@b.com',
+        resendAt: Date.now() + 55 * SECOND_MS,
+      }),
+    )
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(flow.form.get().identifier).toBe('bob@b.com')
+    expect(flow.resendAvailableAt.get()).toBeNull()
+  })
+
+  it('keeps a screen-bound notice across non-navigating activity and replaces or clears it on external transitions', async () => {
+    let releaseSubmit: (outcome: AuthFlowSubmitOutcome) => void = () =>
+      undefined
+    const flow = setup({
+      onDetect: async (identifier) =>
+        detected({
+          identifier,
+          normalized: identifier.trim().toLowerCase(),
+          status: 'none',
+          methods: [],
+          registerable: ['password'],
+        }),
+      onSubmit: () =>
+        new Promise<AuthFlowSubmitOutcome>((resolve) => {
+          releaseSubmit = resolve
+        }),
+    })
+
+    const snapshots = computedSignal(() => ({
+      step: flow.flow.get().step,
+      notice: flow.notice.get(),
+    }))
+    const seen: Array<{ step: AuthFlowState['step']; notice: string | null }> =
+      []
+    const stop = subscribeSignal(snapshots, (value) => {
+      seen.push(value)
+    })
+
+    await typeAndDetect(flow, 'bob@b.com')
+    flow.applyExternal(
+      { step: 'identifier', intent: 'login' },
+      'Another tab replaced this flow.',
+    )
+    expect(flow.notice.get()).toBe('Another tab replaced this flow.')
+    // Same-field detection that switches login -> register keeps the notice.
+    await settleRefresh()
+    expect(flow.flow.get()).toMatchObject({
+      step: 'identifier',
+      intent: 'register',
+    })
+    expect(flow.notice.get()).toBe('Another tab replaced this flow.')
+
+    // Ignored foreign session report does not clear the notice.
+    flow.followReportedStep(codeStep({ identifier: 'ada@b.com' }))
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(flow.notice.get()).toBe('Another tab replaced this flow.')
+
+    // On a code screen with a notice, send progress, same-step deadline/resend
+    // updates, pending dispatch, and inline form refusal all keep the notice.
+    flow.applyExternal(
+      { step: 'code', intent: 'register' },
+      'Notice on code screen.',
+    )
+    expect(flow.notice.get()).toBe('Notice on code screen.')
+
+    flow.reportSendProgress({
+      state: 'sending',
+      channel: 'email',
+      detail: null,
+      ...guestSendProgress,
+    })
+    expect(flow.notice.get()).toBe('Notice on code screen.')
+
+    flow.followReportedStep(
+      codeStep({
+        identifier: 'bob@b.com',
+        expiresAt: Date.now() + 90 * SECOND_MS,
+        resendAt: Date.now() + 35 * SECOND_MS,
+      }),
+    )
+    expect(flow.notice.get()).toBe('Notice on code screen.')
+
+    flow.setField('code', '123456')
+    const submitting = flow.submit()
+    expect(flow.pending.get()).toBe(true)
+    expect(flow.notice.get()).toBe('Notice on code screen.')
+
+    releaseSubmit({ ok: false, message: 'Wrong code' })
+    await submitting
+    expect(flow.error.get()?.message).toBe('Wrong code')
+    expect(flow.notice.get()).toBe('Notice on code screen.')
+
+    // Explicit replacement updates the notice; silent external transition clears it.
+    flow.applyExternal({}, 'Replacement notice.')
+    expect(flow.notice.get()).toBe('Replacement notice.')
+
+    seen.length = 0
+    flow.applyExternal({ step: 'done', intent: 'recovery' })
+    expect(flow.flow.get()).toMatchObject({ step: 'done', intent: 'recovery' })
+    expect(flow.notice.get()).toBeNull()
+    expect(seen).toEqual([{ step: 'done', notice: null }])
+
+    stop()
+  })
+
+  it('clears a screen-bound notice atomically when leaving the screen and never resurrects it on return', async () => {
+    const flow = setup({
+      onDetect: async (identifier) =>
+        detected({
+          identifier,
+          normalized: identifier.trim().toLowerCase(),
+          status: 'none',
+          methods: [],
+          registerable: ['password'],
+        }),
+    })
+
+    const snapshots = computedSignal(() => ({
+      step: flow.flow.get().step,
+      notice: flow.notice.get(),
+    }))
+    const seen: Array<{ step: AuthFlowState['step']; notice: string | null }> =
+      []
+    const stop = subscribeSignal(snapshots, (value) => {
+      seen.push(value)
+    })
+
+    // Displaced session-owned tab following a new address's code sees zero
+    // intermediate frame with the old notice on the new screen.
+    flow.resume(codeStep({ identifier: 'old@b.com', intent: 'recovery' }))
+    flow.applyExternal(
+      { step: 'identifier', intent: 'login' },
+      'You started another password recovery in another tab.',
+    )
+    await settleRefresh()
+    expect(flow.notice.get()).toBe(
+      'You started another password recovery in another tab.',
+    )
+
+    seen.length = 0
+    flow.followReportedStep(
+      codeStep({
+        identifier: 'new@b.com',
+        intent: 'recovery',
+        resendAt: Date.now() + 25 * SECOND_MS,
+      }),
+    )
+    expect(seen).toEqual([{ step: 'code', notice: null }])
+    expect(flow.notice.get()).toBeNull()
+
+    // Returning to the field never resurrects the old notice.
+    flow.backToIdentifier()
+    await settleRefresh()
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(flow.notice.get()).toBeNull()
+
+    // User navigation off the screen also clears atomically without resurrection.
+    flow.applyExternal(
+      { step: 'identifier', intent: 'login' },
+      'Replaced while away.',
+    )
+    await settleRefresh()
+    seen.length = 0
+    await flow.submit()
+    expect(seen).toEqual([{ step: 'consent', notice: null }])
+    flow.backToIdentifier()
+    await settleRefresh()
+    expect(flow.notice.get()).toBeNull()
+
+    // Editing the identifier clears the notice even on the same step.
+    flow.applyExternal(
+      { step: 'identifier', intent: 'login' },
+      'Before identifier edit.',
+    )
+    expect(flow.notice.get()).toBe('Before identifier edit.')
+    flow.setField('identifier', 'edited@b.com')
+    expect(flow.notice.get()).toBeNull()
+
+    // Closing/resetting the flow clears the notice.
+    flow.applyExternal({ step: 'identifier', intent: 'login' }, 'Before reset.')
+    expect(flow.notice.get()).toBe('Before reset.')
+    flow.reset()
+    expect(flow.notice.get()).toBeNull()
+
+    stop()
+  })
+})

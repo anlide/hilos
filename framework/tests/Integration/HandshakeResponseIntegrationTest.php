@@ -17,6 +17,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
@@ -24,6 +25,7 @@ use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
@@ -42,8 +44,11 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\UserVerification as EntityUserVerification;
+use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
+use Hilos\Database\Verification\VerificationType;
 use Hilos\Database\View\Item\Language;
 use Hilos\Database\View\Item\Locale;
 use Hilos\Fs\Context\FsContext;
@@ -59,6 +64,7 @@ use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Collection\HilosSessionConnections as StateSessionConnections;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime;
 use Hilos\Runtime\State\Item\HilosSessionConnection as StateSessionConnection;
+use Hilos\Runtime\State\Item\RegistrationWaiter as StateRegistrationWaiter;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Actions\Collection\HilosSessionConnectionsActions;
 use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
@@ -72,6 +78,7 @@ use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Utils\Helpers\TimeHelper;
 use LogicException;
 use ReflectionProperty;
 
@@ -101,20 +108,25 @@ use ReflectionProperty;
  */
 final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTestCase
 {
-    private const array TABLES = ['hilos_language', 'hilos_country', 'hilos_locale'];
+    private const array TABLES = ['hilos_language', 'hilos_country', 'hilos_locale', 'hilos_user_verification'];
     private const string REFERENCE_OWNER = 'test-agent:handshake-response-reference';
     private const string SETTINGS_OWNER = 'test-agent:handshake-response-settings';
     private const int PERSON = 7;
     private const int REPRESENTED = 8;
     private const int ADMINISTRATOR = 9;
     private const string TOKEN_GUEST = '0123456789abcdef0123456789abcdef';
+    private const string TOKEN_REGISTERING = '11223344556677889900aabbccddeeff';
     private const string TOKEN_PERSON = 'fedcba9876543210fedcba9876543210';
     private const string TOKEN_IMPERSONATED = '00112233445566778899aabbccddeeff';
     private const string TOKEN_ADMIN = 'ffeeddccbbaa99887766554433221100';
     private const string TAB_GUEST = 'handshake-response-guest';
+    private const string TAB_REGISTERING = 'handshake-response-registration-code';
     private const string TAB_PERSON = 'handshake-response-person';
     private const string TAB_IMPERSONATED = 'handshake-response-impersonated';
     private const string TAB_ADMIN = 'handshake-response-admin';
+    private const string REGISTERING_EMAIL = 'registering@example.org';
+    private const int HOLD_TTL_SECONDS = 600;
+    private const int COOLDOWN_SECONDS = 60;
     private const string ORIGIN_DE = 'https://de.example.org';
 
     /** @var array<string, string> Environment every case is stamped under, by variable */
@@ -123,6 +135,8 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
         EnvConstants::HILOS_LANGUAGE_HOSTS->name => 'de=de.example.org',
         EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name => 'example.org',
         EnvConstants::MAIL_TRANSPORT->name => 'smtp',
+        EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC->name => '60',
+        EnvConstants::HILOS_VERIFICATION_SEND_WINDOW_SEC->name => '3600',
     ];
 
     /** @var array<string, bool|string> Settings the administrator's case writes, each off its default, by key */
@@ -160,6 +174,23 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
             'guest' => fn (WireContractCase $case) => $case->assertSent(
                 WireContractServer::frame($this->handshakeResponse(self::TAB_GUEST, self::TOKEN_GUEST)),
             ),
+            'registration-code' => function (WireContractCase $case): void {
+                $issuedAt = TimeHelper::nowMs();
+                $expiresAt = $issuedAt + self::HOLD_TTL_SECONDS * TimeConstants::MS_PER_SECOND;
+                $this->seedPendingRegistration(self::TOKEN_REGISTERING, self::REGISTERING_EMAIL, $issuedAt, $expiresAt);
+                $signal = $this->handshakeResponse(self::TAB_REGISTERING, self::TOKEN_REGISTERING);
+                $case->assertSent(WireContractServer::frame($signal));
+
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertInstanceOf(HandshakeResponseSignalData::class, $signal->data->data);
+                $step = $signal->data->data->pendingAuthStep;
+                self::assertNotNull($step);
+                self::assertSame($expiresAt, $step[HandshakeResponseSignalData::expiresAt]);
+                self::assertSame(
+                    $issuedAt + self::COOLDOWN_SECONDS * TimeConstants::MS_PER_SECOND,
+                    $step[HandshakeResponseSignalData::resendAt],
+                );
+            },
             'person' => function (WireContractCase $case): void {
                 $this->seedLanguage('es', 'Español');
                 $case->assertSent(WireContractServer::frame($this->handshakeResponse(self::TAB_PERSON, self::TOKEN_PERSON, self::ORIGIN_DE)));
@@ -204,7 +235,7 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
         $this->previousRuntime = Hilos::$rt;
         Hilos::$sr = new HandshakeResponseTestRouter();
         Hilos::$rt = new HandshakeResponseTestRuntime();
-        Hilos::$rt->mountFeatureRuntime([]);
+        Hilos::$rt->mountFeatureRuntime([new AuthFeature()]);
         Hilos::$rt->configure();
         Hilos::$rt->bindStateCollectionNames();
         SourceChangeBus::reset();
@@ -228,6 +259,7 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
         Database::sqlRun('INSERT INTO `hilos_user` (`id`, `name`) VALUES (?, ?)', [self::REPRESENTED, 'Represented person']);
         Database::sqlRun('INSERT INTO `hilos_user` (`id`, `name`, `admin`) VALUES (?, ?, 1)', [self::ADMINISTRATOR, 'Administrator']);
         self::seedSession(self::TOKEN_GUEST, null, self::secondsAgo(60), null);
+        self::seedSession(self::TOKEN_REGISTERING, null, self::secondsAgo(60), null);
         self::seedSession(self::TOKEN_PERSON, self::PERSON, self::secondsAgo(60), null);
         self::seedSession(self::TOKEN_IMPERSONATED, self::REPRESENTED, self::secondsAgo(60), null, self::ADMINISTRATOR);
         self::seedSession(self::TOKEN_ADMIN, self::ADMINISTRATOR, self::secondsAgo(60), null);
@@ -294,6 +326,36 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
         self::assertInstanceOf(HandshakeResponseSignalData::class, $responses[0]->data->data);
 
         return $responses[0];
+    }
+
+    /**
+     * Seeds a guest's pending registration wait, live hold, and issued confirmation challenge.
+     *
+     * @param string $token Guest session token
+     * @param string $email Normalized email being registered
+     * @param int $issuedAt Epoch milliseconds the confirmation code was issued
+     * @param int $expiresAt Epoch milliseconds the hold and code expire
+     * @throws DatabaseException When a fixture write fails
+     */
+    private function seedPendingRegistration(string $token, string $email, int $issuedAt, int $expiresAt): void
+    {
+        Database::sqlRun(
+            'UPDATE `hilos_session` SET `pending_registration_identifier` = ?, `pending_registration_since` = ? WHERE `token` = ?',
+            [$email, $issuedAt, $token],
+        );
+        Database::sqlRun(
+            'INSERT INTO `hilos_registration_reservation` '
+            . '(`type`, `identifier`, `session_token`, `expires_at`, `created_at`) VALUES (?, ?, ?, ?, ?)',
+            [IdentityType::PASSWORD, $email, $token, $expiresAt, $issuedAt],
+        );
+        Database::sqlRun(
+            'INSERT INTO `' . EntityUserVerification::_table . '` '
+            . '(`' . EntityUserVerification::type . '`, `' . EntityUserVerification::identifier . '`, `'
+            . EntityUserVerification::code_hash . '`, `' . EntityUserVerification::attempts . '`, `'
+            . EntityUserVerification::expires_at . '`, `' . EntityUserVerification::created_at . '`) '
+            . 'VALUES (?, ?, ?, 0, ?, ?)',
+            [VerificationType::REGISTER_CONFIRM, $email, password_hash('123456', PASSWORD_BCRYPT), $expiresAt, $issuedAt],
+        );
     }
 
     /**
@@ -367,6 +429,10 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
 final class HandshakeResponseTestSessionsLibrary extends AbstractSessionsLibraryAgent
 {
     public const string AGENT_TYPE = 'handshake_response_test_sessions';
+    public const array OWNS_RT = [
+        ...parent::OWNS_RT,
+        StateRegistrationWaiter::RT_COLLECTION => TruthSourceOperation::ALL,
+    ];
 }
 
 /** Minimal project session receiver, using the framework's identity builder and stamped send. */

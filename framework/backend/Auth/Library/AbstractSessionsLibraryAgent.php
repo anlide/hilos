@@ -1908,7 +1908,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      *
      * @param ?Session $session Session to describe, or null for an anonymous response
      * @return ?array{identifier: ?string, kind: ?string, intent: string, step: string,
-     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, acceptedRevisions?: array<string, string>,
+     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, resendAt?: int,
+     *     acceptedRevisions?: array<string, string>,
      *     secondFactor?: array{trustDeviceDays: ?int, resetEffectiveAt: ?int}} Step, or null when there is none
      * @throws HilosException When the reservation, runtime, verification or identity query fails
      */
@@ -1971,6 +1972,14 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             HandshakeResponseSignalData::code => null,
             HandshakeResponseSignalData::message => null,
         ];
+        if ($step[HandshakeResponseSignalData::step] === AuthFlowStep::CODE) {
+            $step[HandshakeResponseSignalData::resendAt] = new VerificationService()->resendAllowedAt(
+                $kind === IdentifierDetection::KIND_PHONE
+                    ? VerificationType::SMS_LOGIN
+                    : VerificationType::REGISTER_CONFIRM,
+                $identifier,
+            );
+        }
         $acceptedRevisions = $reservation->acceptedRevisions();
         if ($acceptedRevisions !== null) {
             $step[HandshakeResponseSignalData::acceptedRevisions] = $acceptedRevisions;
@@ -2045,7 +2054,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      *
      * @param Session $session Session to describe
      * @return ?array{identifier: string, kind: string, intent: string, step: string,
-     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string} Step, or null when the session stands on no live recovery
+     *     channel: ?string, expiresAt: ?int, code: ?string, message: ?string, resendAt?: int}
+     *     Step, or null when the session stands on no live recovery
      * @throws HilosException When the runtime read or a verification query fails
      */
     private function recoveryStepFor(Session $session): ?array
@@ -2079,7 +2089,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             return null;
         }
 
-        return [
+        $node = [
             HandshakeResponseSignalData::identifier => $identifier,
             HandshakeResponseSignalData::kind => IdentifierDetection::KIND_EMAIL,
             HandshakeResponseSignalData::intent => AuthFlowIntent::RECOVERY,
@@ -2089,6 +2099,14 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             HandshakeResponseSignalData::code => null,
             HandshakeResponseSignalData::message => null,
         ];
+        if ($step === AuthFlowStep::CODE) {
+            $node[HandshakeResponseSignalData::resendAt] = new VerificationService()->resendAllowedAt(
+                VerificationType::PASSWORD_RESET,
+                $identifier,
+            );
+        }
+
+        return $node;
     }
 
     /**

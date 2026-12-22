@@ -35,6 +35,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
         'expiresAt' => 1_700_000_600_000,
         'code' => null,
         'message' => null,
+        'resendAt' => 1_700_000_060_000,
     ];
 
     /**
@@ -306,6 +307,94 @@ final class HandshakeResponseSignalDataTest extends TestCase
 
         self::assertSame(self::PENDING_AUTH_STEP, $restored->pendingAuthStep);
         self::assertArrayNotHasKey(HandshakeResponseSignalData::acceptedRevisions, $restored->pendingAuthStep);
+    }
+
+    /**
+     * @param array<string, mixed> $step Valid code step with its resend moment
+     */
+    #[DataProvider('pendingCodeStepsWithResendAt')]
+    public function testPendingCodeStepKeepsResendAtAcrossCopiesAndRoundtrip(array $step): void
+    {
+        $frame = new HandshakeResponseSignalData(pendingAuthStep: $step);
+        $copy = $frame->withSessionContext(
+            self::SERVER_TIME_MS,
+            $step,
+            self::CODE_DELIVERY,
+            self::AUTH_METHODS,
+            self::PASSKEY_ALLOWS_UNPROVEN,
+        );
+        $restored = HandshakeResponseSignalData::fromArray($copy->toArray());
+
+        self::assertSame($step, $restored->pendingAuthStep);
+        self::assertSame(array_keys($step), array_keys($restored->pendingAuthStep ?? []));
+        self::assertSame($copy->toArray(), $restored->toArray());
+    }
+
+    /** @return array<string, array{array<string, mixed>}> Code steps carrying resendAt */
+    public static function pendingCodeStepsWithResendAt(): array
+    {
+        return [
+            'registration with message and consent' => [[
+                'identifier' => 'ada@example.com',
+                'kind' => 'email',
+                'intent' => 'register',
+                'step' => 'code',
+                'channel' => null,
+                'expiresAt' => 1_700_000_600_000,
+                'code' => null,
+                'message' => 'A server-authored notice.',
+                'resendAt' => 1_700_000_060_000,
+                'acceptedRevisions' => ['terms' => 'terms-1', 'privacy' => 'privacy-1'],
+            ]],
+            'recovery code' => [[
+                'identifier' => 'ada@example.com',
+                'kind' => 'email',
+                'intent' => 'recovery',
+                'step' => 'code',
+                'channel' => null,
+                'expiresAt' => 1_700_000_600_000,
+                'code' => null,
+                'message' => null,
+                'resendAt' => 1_700_000_060_000,
+            ]],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $step Code step missing or mistyping resendAt, or non-code step carrying one
+     */
+    #[DataProvider('malformedPendingResendSteps')]
+    public function testMalformedPendingStepResendAtIsRefused(array $step): void
+    {
+        $this->expectException(InvalidFormatException::class);
+
+        HandshakeResponseSignalData::fromArray([
+            'data' => ['pendingAuthStep' => $step, 'accessLossReason' => null],
+        ]);
+    }
+
+    /** @return array<string, array{array<string, mixed>}> Invalid resendAt shapes */
+    public static function malformedPendingResendSteps(): array
+    {
+        $registerBase = self::PENDING_AUTH_STEP;
+        unset($registerBase['resendAt']);
+        $recoveryBase = ['intent' => 'recovery'] + $registerBase;
+        $passwordBase = ['step' => 'set_password'] + $registerBase;
+        $loginCodeBase = ['intent' => 'login'] + $registerBase;
+
+        return [
+            'register code missing' => [$registerBase],
+            'register code null' => [$registerBase + ['resendAt' => null]],
+            'register code float' => [$registerBase + ['resendAt' => 1_700_000_060_000.5]],
+            'register code string' => [$registerBase + ['resendAt' => '1700000060000']],
+            'register code bool' => [$registerBase + ['resendAt' => false]],
+            'recovery code missing' => [$recoveryBase],
+            'recovery code null' => [$recoveryBase + ['resendAt' => null]],
+            'set_password unexpected int' => [$passwordBase + ['resendAt' => 1_700_000_060_000]],
+            'set_password unexpected null' => [$passwordBase + ['resendAt' => null]],
+            'identifier unexpected int' => [self::TAKEN_AUTH_STEP + ['resendAt' => 1_700_000_060_000]],
+            'login code unexpected int' => [$loginCodeBase + ['resendAt' => 1_700_000_060_000]],
+        ];
     }
 
     public function testImplementsSignalDataInterface(): void

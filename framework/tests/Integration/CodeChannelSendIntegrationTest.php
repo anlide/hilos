@@ -342,11 +342,20 @@ final class CodeChannelSendIntegrationTest extends FrameworkIntegrationTestCase
         $channel = new CodeChannelTestChannel('held', reachable: true);
 
         $this->request(new CodeChannelTestAgent($channel), $phone, 'held');
-        self::assertSame(HilosCodeSendAttempt::REASON_CODE_SENT, $this->takeResultReason());
+        $first = $this->takeResultStep();
+        self::assertSame(HilosCodeSendAttempt::REASON_CODE_SENT, $first?->reason);
+        /** @var ObjectUserVerifications $verifications */
+        $verifications = Hilos::$db?->getObjectCollection(HilosDbContext::verifications);
+        $issuedAt = $verifications->sendStats(VerificationType::SMS_LOGIN, $phone, 3600)->lastIssuedAt;
+        self::assertNotNull($issuedAt);
+        $expectedResendAt = $issuedAt + 600 * TimeConstants::MS_PER_SECOND;
+        self::assertSame($expectedResendAt, $first->resendAt);
 
         $this->request(new CodeChannelTestAgent($channel), $phone, 'held');
+        $second = $this->takeResultStep();
 
-        self::assertSame(HilosCodeSendAttempt::REASON_RATE_LIMITED, $this->takeResultReason());
+        self::assertSame(HilosCodeSendAttempt::REASON_RATE_LIMITED, $second?->reason);
+        self::assertSame($expectedResendAt, $second->resendAt);
         self::assertCount(1, $channel->handedOff, 'A held send must not reach the transport a second time');
     }
 
@@ -638,14 +647,24 @@ final class CodeChannelSendIntegrationTest extends FrameworkIntegrationTestCase
     /**
      * Takes the reason off the closing step of the send, collecting the waits announced before it.
      *
+     * @return ?string Reason the agent reported, or null when it queued nothing
+     */
+    private function takeResultReason(): ?string
+    {
+        return $this->takeResultStep()?->reason;
+    }
+
+    /**
+     * Takes the closing step of the send, collecting the waits announced before it.
+     *
      * The outcome rides the line since HIL-1044: the closing step is the one that carries a
      * reason. A wait the agent announced to the session holder is collected on the way, and only
      * on the way - one announced after the closing step would reach the holder too late for the
      * line it replays.
      *
-     * @return ?string Reason the agent reported, or null when it queued nothing
+     * @return ?CodeSendStepSignalData Closing step the agent reported, or null when it queued nothing
      */
-    private function takeResultReason(): ?string
+    private function takeResultStep(): ?CodeSendStepSignalData
     {
         while (($signal = array_shift($this->reported) ?? Hilos::$sr?->getNextQueuedSignal()) !== null) {
             $payload = $signal->data;
@@ -662,7 +681,7 @@ final class CodeChannelSendIntegrationTest extends FrameworkIntegrationTestCase
                 continue;
             }
             if ($inner instanceof CodeSendStepSignalData && $inner->reason !== null) {
-                return $inner->reason;
+                return $inner;
             }
         }
 

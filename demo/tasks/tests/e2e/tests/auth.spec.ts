@@ -1,6 +1,6 @@
 import { test, expect } from '../test.js'
 import { createHash } from 'node:crypto'
-import type { Frame } from '@playwright/test'
+import type { Frame, Page } from '@playwright/test'
 import {
   parseSignalValue,
   SESSION_SIGNAL_SCHEMAS,
@@ -13,6 +13,7 @@ import {
   PASSWORD,
   createTestUser,
   continueFromDone,
+  endResendPause,
   enterIdentifierAndPassword,
   finishWithoutPassword,
   login,
@@ -78,6 +79,19 @@ function returnPath(url: string): string {
   const parsed = new URL(url)
 
   return `${parsed.pathname}${parsed.search}`
+}
+
+/**
+ * Assert that a tab's code screen shows the shared resend countdown and hides
+ * the resend button while the cooldown holds.
+ *
+ * @param tab Browser tab standing on a code step.
+ */
+async function expectResendCountdown(tab: Page): Promise<void> {
+  const countdown = tab.getByTestId('auth-resend-in')
+  await expect(countdown).toBeVisible()
+  await expect(countdown).toContainText(/Send a new code in \d+:\d{2}/)
+  await expect(tab.getByTestId('auth-resend')).toHaveCount(0)
 }
 
 test('holds the address in a modal over the page, and signs the session in on the mailed code', async ({
@@ -660,6 +674,7 @@ test('says how the letter is going, to every tab of the browser and across a rel
 
   // The whole line sits behind a button in every state, not only on a refusal.
   await expect(page.getByTestId('auth-send-progress-details')).toBeVisible()
+  await expectResendCountdown(page)
 
   // A reload keeps it, because the line belongs to the SESSION and not to the
   // socket: the tab that comes back is told what it is owed by its handshake, the
@@ -668,6 +683,7 @@ test('says how the letter is going, to every tab of the browser and across a rel
   await expect(page.getByTestId('auth-surface')).toBeVisible()
   await expect(page.getByTestId('auth-code')).toBeVisible()
   await expect(page.getByTestId('auth-send-progress')).toContainText(sent)
+  await expectResendCountdown(page)
 
   // And a second tab of the same browser reads the same line, having sent nothing
   // and asked for nothing - which is the same addressing that keeps it away from
@@ -678,9 +694,36 @@ test('says how the letter is going, to every tab of the browser and across a rel
   await openSignIn(expect, second)
   await expect(second.getByTestId('auth-code')).toBeVisible()
   await expect(second.getByTestId('auth-send-progress')).toContainText(sent)
+  await expectResendCountdown(second)
 
   // One letter for all of that: reading the line costs no send.
   expect(await mailsTo(email)).toHaveLength(1)
+
+  // Ending the pause ages the issued code without publishing a step frame, so
+  // reloading both tabs opens the resend button on both. Clicking it once in
+  // tab A sends the second letter and arms the countdown in both tabs without
+  // another reload in tab B.
+  await endResendPause(page, email)
+
+  await page.reload()
+  await expect(page.getByTestId('auth-surface')).toBeVisible()
+  await expect(page.getByTestId('auth-code')).toBeVisible()
+  await expect(page.getByTestId('auth-resend')).toBeVisible()
+  await expect(page.getByTestId('auth-resend')).toBeEnabled()
+  await expect(page.getByTestId('auth-resend-in')).toHaveCount(0)
+
+  await second.reload()
+  await expect(second.getByTestId('conn-state')).toHaveText('connected')
+  await openSignIn(expect, second)
+  await expect(second.getByTestId('auth-code')).toBeVisible()
+  await expect(second.getByTestId('auth-resend')).toBeVisible()
+  await expect(second.getByTestId('auth-resend')).toBeEnabled()
+  await expect(second.getByTestId('auth-resend-in')).toHaveCount(0)
+
+  await clickSubmit(expect, page.getByTestId('auth-resend'))
+  await expect.poll(async () => (await mailsTo(email)).length).toBe(2)
+  await expectResendCountdown(page)
+  await expectResendCountdown(second)
 })
 
 // FIXME(F-138, 2026-11-29): The second registration tab can keep its Sign in dialog open after sign-in.
@@ -904,6 +947,7 @@ test('opens the code of a registration on a tab of the browser that was already 
   await openSignIn(expect, second)
   await expect(second.getByTestId('auth-code')).toBeVisible()
   await expect(second.getByTestId('auth-surface')).toContainText(email)
+  await expectResendCountdown(second)
   // The code screen came from the session, not from a second letter.
   expect(await mailsTo(email)).toHaveLength(1)
 })
@@ -999,6 +1043,7 @@ test('takes an empty tab of the browser onto the code another tab asks for, and 
   const code = await readRegisterCode(email)
   await expect(third.getByTestId('auth-code')).toBeVisible()
   await expect(third.getByTestId('auth-surface')).toContainText(email)
+  await expectResendCountdown(third)
   expect(await mailsTo(email)).toHaveLength(1)
 
   // Tab B stays on its own address. Asserted after tab C moved, so the step has
@@ -1059,6 +1104,15 @@ test('takes an empty tab of the browser along a recovery to the new-password ste
   await page.getByTestId('auth-recovery').click()
   await expect(page.getByTestId('auth-code')).toBeVisible()
   await expect(second.getByTestId('auth-code')).toBeVisible()
+  await expectResendCountdown(second)
+
+  // A reload of tab B before the code is entered keeps both the code screen and
+  // the shared resend countdown from the handshake.
+  await second.reload()
+  await expect(second.getByTestId('conn-state')).toHaveText('connected')
+  await openSignIn(expect, second)
+  await expect(second.getByTestId('auth-code')).toBeVisible()
+  await expectResendCountdown(second)
 
   // The mailed code buys the password screen in tab A, and tab B follows it.
   await typeInto(

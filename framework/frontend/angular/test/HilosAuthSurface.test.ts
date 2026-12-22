@@ -1263,6 +1263,22 @@ describe('HilosAuthSurface in a browser that refuses cookies', () => {
 })
 
 /**
+ * What a session that LOST the race for an address comes back to (HIL-833): the
+ * step it was MOVED to, under the intent that is now the only way in, carrying
+ * the reason. No moment, because there is no code of its own left in play.
+ */
+const LOST_RACE_STEP = {
+  identifier: 'someone@example.com',
+  kind: 'email',
+  intent: 'login',
+  step: 'identifier',
+  channel: null,
+  expiresAt: null,
+  code: 'identifier_taken',
+  message: 'That address already has an account — sign in instead.',
+}
+
+/**
  * What a session that is simply unfinished comes back to: the code screen it was
  * standing on all along, with no reason on it, because nobody moved it.
  */
@@ -1273,6 +1289,7 @@ const RESUMED_CODE_STEP = {
   step: 'code',
   channel: null,
   expiresAt: Date.now() + 600000,
+  resendAt: Date.now() + 60000,
   code: null,
   message: null,
 }
@@ -2380,16 +2397,181 @@ describe('HilosAuthSurface server refusal copy (HIL-1516)', () => {
 
     // An ordinary unfinished step, arriving while the field is empty. A window
     // with nothing to lose shows what a reload would (HIL-2563), and the step is
-    // no news to announce: the session simply stands there.
-    world.context.scopes.session.data.set(
-      PENDING_AUTH_STEP_SLOT,
-      RESUMED_CODE_STEP,
-    )
+    // no news to announce: the session simply stands there, carrying its resend
+    // cooldown onto the code screen.
+    world.context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
+      ...RESUMED_CODE_STEP,
+      expiresAt: Date.now() + 600_000,
+      resendAt: Date.now() + 60_000,
+    })
     await flush(fixture)
 
     expect(byId(fixture, 'auth-code')).not.toBeNull()
     expect(byId(fixture, 'auth-identifier')).toBeNull()
     expect(byId(fixture, 'auth-notice')).toBeNull()
+    expect(byId(fixture, 'auth-resend-in')).not.toBeNull()
+    expect(byId(fixture, 'auth-resend')).toBeNull()
+  })
+
+  it('clears the displacement notice together with the field when the session moves to a new address code', async () => {
+    const world = surfaceWorld()
+    world.context.scopes.session.data.set(
+      PENDING_AUTH_STEP_SLOT,
+      LOST_RACE_STEP,
+    )
+    const fixture = mountSurface(world)
+    await flush(fixture)
+
+    expect(byId(fixture, 'auth-identifier')).not.toBeNull()
+    expect(byId(fixture, 'auth-notice')?.textContent?.trim()).toBe(
+      LOST_RACE_STEP.message,
+    )
+    expect(byId(fixture, 'auth-live-polite')?.textContent).toContain(
+      LOST_RACE_STEP.message,
+    )
+
+    world.context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
+      ...RESUMED_CODE_STEP,
+      identifier: 'fresh@example.com',
+      expiresAt: Date.now() + 600_000,
+      resendAt: Date.now() + 60_000,
+    })
+    fixture.detectChanges()
+
+    expect(byId(fixture, 'auth-code')).not.toBeNull()
+    expect(byId(fixture, 'auth-identifier')).toBeNull()
+    expect(byId(fixture, 'auth-notice')).toBeNull()
+    expect(byId(fixture, 'auth-live-polite')?.textContent).not.toContain(
+      LOST_RACE_STEP.message,
+    )
+    expect(byId(fixture, 'auth-resend-in')).not.toBeNull()
+    expect(byId(fixture, 'auth-resend')).toBeNull()
+  })
+
+  it('clears the displacement notice on the first frame of Password changed before Continue closes it', async () => {
+    const socket = authSocket()
+    const { connection, actions } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket.socket,
+    })
+    const scopes = new ScopeManager()
+    bindSessionScope(connection, scopes)
+    const pages = bindPageScope(connection, scopes)
+    pages.subscribe('main')
+    connection.connect()
+    socket.open()
+    socket.message({ type: 'handshake', data: { build: 'test-build' } })
+    socket.message({
+      type: SIGNAL_HANDSHAKE_RESPONSE,
+      data: {
+        entities: { currentUser: null },
+        data: {
+          authMethods: [{ key: PASSWORD_METHOD_KEY, name: null }],
+          pendingAuthStep: LOST_RACE_STEP,
+          pendingAck: null,
+          accessLossReason: null,
+        },
+      },
+    })
+    pages.releaseOnSession()
+
+    const dismissed = vi.fn()
+    const world = {
+      context: createHilosAuthContext({
+        connection,
+        actions,
+        scopes,
+        channels: [],
+      }),
+      gate: {
+        modalOpen: createSignal(false),
+        requireAuth: vi.fn(),
+        dismiss: dismissed,
+      },
+    }
+    const fixture = mountSurface(world)
+
+    try {
+      await flush(fixture)
+
+      expect(byId(fixture, 'auth-identifier')).not.toBeNull()
+      expect(byId(fixture, 'auth-notice')?.textContent?.trim()).toBe(
+        LOST_RACE_STEP.message,
+      )
+      expect(byId(fixture, 'auth-live-polite')?.textContent).toContain(
+        LOST_RACE_STEP.message,
+      )
+
+      scopes.session.data.set(PENDING_ACK_SLOT, SESSION_ACK_PASSWORD_CHANGED)
+      fixture.detectChanges()
+
+      expect(byId(fixture, 'auth-heading')?.textContent?.trim()).toBe(
+        'Password changed',
+      )
+      expect(byId(fixture, 'auth-continue')).not.toBeNull()
+      expect(byId(fixture, 'auth-identifier')).toBeNull()
+      expect(byId(fixture, 'auth-notice')).toBeNull()
+      expect(byId(fixture, 'auth-live-polite')?.textContent).not.toContain(
+        LOST_RACE_STEP.message,
+      )
+
+      byId(fixture, 'auth-continue')!.click()
+      await flush(fixture)
+
+      const dismissFrame = socket.sent.find(
+        (frame) =>
+          frame['type'] === 'action' &&
+          frame['action'] === AUTH_ACTION_DISMISS_SESSION_ACK,
+      )
+      expect(dismissFrame).toBeDefined()
+      expect(byId(fixture, 'auth-notice')).toBeNull()
+      expect(byId(fixture, 'auth-continue')?.getAttribute('aria-busy')).toBe(
+        'true',
+      )
+      expect(dismissed).not.toHaveBeenCalled()
+
+      socket.message({
+        type: 'action_success',
+        data: { action: AUTH_ACTION_DISMISS_SESSION_ACK },
+        requestId: dismissFrame!['requestId'],
+        outcome: 'success',
+      })
+      await flush(fixture)
+      await flush(fixture)
+
+      expect(dismissed).toHaveBeenCalledTimes(1)
+    } finally {
+      fixture.destroy()
+      connection.close()
+    }
+  })
+
+  it('carries the session resend cooldown when detection enters a held registration code', async () => {
+    vi.useFakeTimers()
+    const world = onReturnWorld('pending')
+    const fixture = mountSurface(world)
+    await flush(fixture)
+
+    // First lookup consumes onReturnWorld's initial `none` reply while keeping
+    // the window on a person-typed address so the session step does not steal it.
+    type(fixture, 'auth-identifier', 'other@example.com')
+    await detect(fixture)
+
+    world.context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
+      ...RESUMED_CODE_STEP,
+      identifier: 'newcomer@example.com',
+      expiresAt: Date.now() + 600_000,
+      resendAt: Date.now() + 60_000,
+    })
+    await flush(fixture)
+    expect(byId(fixture, 'auth-identifier')).not.toBeNull()
+
+    type(fixture, 'auth-identifier', 'newcomer@example.com')
+    await detect(fixture)
+
+    expect(byId(fixture, 'auth-code')).not.toBeNull()
+    expect(byId(fixture, 'auth-resend-in')).not.toBeNull()
+    expect(byId(fixture, 'auth-resend')).toBeNull()
   })
 
   it('takes a window that followed its session to the code back to the field on a converge about the address it never typed', async () => {
@@ -2948,6 +3130,7 @@ it('shows the server refusal above actions on the code_expired step during regis
     step: 'code',
     channel: null,
     expiresAt: Date.now() + 10_000,
+    resendAt: Date.now() + 5_000,
     code: null,
     message: null,
   })

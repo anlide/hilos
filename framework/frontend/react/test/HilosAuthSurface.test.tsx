@@ -128,6 +128,7 @@ const RESUMED_CODE_STEP = {
   step: 'code',
   channel: null,
   expiresAt: Date.now() + 600000,
+  resendAt: Date.now() + 60000,
   code: null,
   message: null,
 }
@@ -1486,15 +1487,179 @@ describe('HilosAuthSurface', () => {
 
     // An ordinary unfinished step, arriving while the field is empty. A window
     // with nothing to lose shows what a reload would (HIL-2563), and the step is
-    // no news to announce: the session simply stands there.
+    // no news to announce: the session simply stands there, carrying its resend
+    // cooldown onto the code screen.
     await act(async () => {
-      context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, RESUMED_CODE_STEP)
+      context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
+        ...RESUMED_CODE_STEP,
+        expiresAt: Date.now() + 600_000,
+        resendAt: Date.now() + 60_000,
+      })
     })
     await flush()
 
     expect(byId('auth-code')).not.toBeNull()
     expect(byId('auth-identifier')).toBeNull()
     expect(byId('auth-notice')).toBeNull()
+    expect(byId('auth-resend-in')).not.toBeNull()
+    expect(byId('auth-resend')).toBeNull()
+  })
+
+  it('clears the displacement notice together with the field when the session moves to a new address code', async () => {
+    const { context } = contextAnswering([PASSWORD_METHOD_KEY])
+    context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, LOST_RACE_STEP)
+    render(<HilosAuthSurface context={context} />)
+    await flush()
+
+    expect(byId('auth-identifier')).not.toBeNull()
+    expect(byId('auth-notice')?.textContent).toBe(LOST_RACE_STEP.message)
+    expect(byId('auth-live-polite')?.textContent).toContain(
+      LOST_RACE_STEP.message,
+    )
+
+    act(() => {
+      context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
+        ...RESUMED_CODE_STEP,
+        identifier: 'fresh@example.com',
+        expiresAt: Date.now() + 600_000,
+        resendAt: Date.now() + 60_000,
+      })
+    })
+
+    expect(byId('auth-code')).not.toBeNull()
+    expect(byId('auth-identifier')).toBeNull()
+    expect(byId('auth-notice')).toBeNull()
+    expect(byId('auth-live-polite')?.textContent).not.toContain(
+      LOST_RACE_STEP.message,
+    )
+    expect(byId('auth-resend-in')).not.toBeNull()
+    expect(byId('auth-resend')).toBeNull()
+  })
+
+  it('clears the displacement notice on the first frame of Password changed before Continue closes it', async () => {
+    const socket = authSocket()
+    const { connection, actions } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket.socket,
+    })
+    const scopes = new ScopeManager()
+    bindSessionScope(connection, scopes)
+    const pages = bindPageScope(connection, scopes)
+    pages.subscribe('main')
+    connection.connect()
+    socket.open()
+    socket.message({ type: 'handshake', data: { build: 'test-build' } })
+    socket.message({
+      type: SIGNAL_HANDSHAKE_RESPONSE,
+      data: {
+        entities: { currentUser: null },
+        data: {
+          authMethods: [{ key: PASSWORD_METHOD_KEY, name: null }],
+          pendingAuthStep: LOST_RACE_STEP,
+          pendingAck: null,
+          accessLossReason: null,
+        },
+      },
+    })
+    pages.releaseOnSession()
+
+    const context = createHilosAuthContext({
+      connection,
+      actions,
+      scopes,
+      channels: [],
+    })
+    const { gate, dismissed } = gateDouble()
+    render(
+      <HilosAuthGateContext.Provider value={gate}>
+        <HilosAuthSurface context={context} />
+      </HilosAuthGateContext.Provider>,
+    )
+
+    try {
+      await flush()
+
+      expect(byId('auth-identifier')).not.toBeNull()
+      expect(byId('auth-notice')?.textContent).toBe(LOST_RACE_STEP.message)
+      expect(byId('auth-live-polite')?.textContent).toContain(
+        LOST_RACE_STEP.message,
+      )
+
+      act(() => {
+        scopes.session.data.set(PENDING_ACK_SLOT, SESSION_ACK_PASSWORD_CHANGED)
+      })
+
+      expect(byId('auth-heading')?.textContent).toBe('Password changed')
+      expect(byId('auth-continue')).not.toBeNull()
+      expect(byId('auth-identifier')).toBeNull()
+      expect(byId('auth-notice')).toBeNull()
+      expect(byId('auth-live-polite')?.textContent).not.toContain(
+        LOST_RACE_STEP.message,
+      )
+
+      fireEvent.click(byId('auth-continue') as Element)
+      await flush()
+
+      const dismissFrame = socket.sent.find(
+        (frame) =>
+          frame['type'] === 'action' &&
+          frame['action'] === AUTH_ACTION_DISMISS_SESSION_ACK,
+      )
+      expect(dismissFrame).toBeDefined()
+      expect(byId('auth-notice')).toBeNull()
+      expect(byId('auth-continue')?.getAttribute('aria-busy')).toBe('true')
+      expect(dismissed).not.toHaveBeenCalled()
+
+      await act(async () => {
+        socket.message({
+          type: 'action_success',
+          data: { action: AUTH_ACTION_DISMISS_SESSION_ACK },
+          requestId: dismissFrame!['requestId'],
+          outcome: 'success',
+        })
+      })
+      await flush()
+
+      expect(dismissed).toHaveBeenCalledTimes(1)
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('carries the session resend cooldown when detection enters a held registration code', async () => {
+    vi.useFakeTimers()
+    const context = onReturnContext('pending')
+    render(<HilosAuthSurface context={context} />)
+    await flush()
+
+    // First lookup consumes onReturnContext's initial `none` reply while keeping
+    // the window on a person-typed address so the session step does not steal it.
+    type('auth-identifier', 'other@example.com')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_DETECT_DEBOUNCE_MS + 1)
+    })
+    await flush()
+
+    await act(async () => {
+      context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
+        ...RESUMED_CODE_STEP,
+        identifier: 'newcomer@example.com',
+        expiresAt: Date.now() + 600_000,
+        resendAt: Date.now() + 60_000,
+      })
+    })
+    await flush()
+    expect(byId('auth-identifier')).not.toBeNull()
+
+    type('auth-identifier', 'newcomer@example.com')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_DETECT_DEBOUNCE_MS + 1)
+    })
+    await flush()
+
+    expect(byId('auth-code')).not.toBeNull()
+    expect(byId('auth-resend-in')).not.toBeNull()
+    expect(byId('auth-resend')).toBeNull()
   })
 
   it('takes a window that followed its session to the code back to the field on a converge about the address it never typed', async () => {
@@ -1898,6 +2063,7 @@ describe('HilosAuthSurface', () => {
       step: 'code',
       channel: null,
       expiresAt: Date.now() + 10_000,
+      resendAt: Date.now() + 5_000,
       code: null,
       message: null,
     })

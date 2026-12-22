@@ -52,6 +52,70 @@
         "/data/data/serverTimeMs": "time"
       }
     },
+    "registration-code": {
+      "from": "server",
+      "frame": {
+        "type": "handshake_response",
+        "data": {
+          "entities": {
+            "currentUser": null,
+            "impersonatedBy": null
+          },
+          "data": {
+            "pendingAck": null,
+            "serverTimeMs": 1765530000000,
+            "pendingAuthStep": {
+              "identifier": "registering@example.org",
+              "kind": "email",
+              "intent": "register",
+              "step": "code",
+              "channel": null,
+              "expiresAt": 1765530600000,
+              "code": null,
+              "message": null,
+              "resendAt": 1765530060000
+            },
+            "codeDelivery": {
+              "email": true,
+              "phone": false
+            },
+            "authMethods": [
+              {
+                "key": "password",
+                "name": null,
+                "ready": true
+              }
+            ],
+            "passkeyAllowsUnproven": false,
+            "accountBlocked": null,
+            "accountStanding": null,
+            "accessLossReason": null,
+            "adminViewMode": false,
+            "impersonationPolicy": {
+              "viewOnly": false,
+              "carryAdmin": false,
+              "allowed": true,
+              "accountAccess": false,
+              "blocked": true,
+              "frozen": true,
+              "equal": true
+            },
+            "themeSettings": {
+              "switchingEnabled": true,
+              "defaultTheme": "system"
+            },
+            "tabLanguage": null,
+            "languageChoice": null,
+            "languageAddresses": null
+          }
+        }
+      },
+      "any": {
+        "/data/data/serverTimeMs": "time",
+        "/data/data/pendingAuthStep/expiresAt": "time",
+        "/data/data/pendingAuthStep/resendAt": "time"
+      }
+    },
     "person": {
       "from": "server",
       "frame": {

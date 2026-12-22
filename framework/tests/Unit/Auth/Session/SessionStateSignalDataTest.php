@@ -140,6 +140,7 @@ final class SessionStateSignalDataTest extends TestCase
             'expiresAt' => 1_700_000_600_000,
             'code' => null,
             'message' => $message,
+            'resendAt' => 1_700_000_060_000,
             'acceptedRevisions' => ['terms' => 'terms-1'],
         ];
         $state = SessionStateSignalData::fromArray(
@@ -196,9 +197,73 @@ final class SessionStateSignalDataTest extends TestCase
         SessionStateSignalData::fromArray([
             'sessionToken' => 'token',
             'sessionId' => 17,
-            'pendingAuthStep' => ['step' => 'identifier', 'code' => 'identifier_taken'] + $messageField,
+            'pendingAuthStep' => ['intent' => 'login', 'step' => 'identifier', 'code' => 'identifier_taken'] + $messageField,
             'accessLossReason' => null,
         ]);
+    }
+
+    /**
+     * @param array<string, mixed> $step Invalid resendAt shape on a pending auth step
+     */
+    #[DataProvider('malformedPendingResendSteps')]
+    public function testMalformedPendingStepResendAtIsRefused(array $step): void
+    {
+        $this->expectException(InvalidFormatException::class);
+
+        SessionStateSignalData::fromArray([
+            'sessionToken' => 'token',
+            'sessionId' => 17,
+            'pendingAuthStep' => $step,
+            'accessLossReason' => null,
+        ]);
+    }
+
+    /** @return array<string, array{array<string, mixed>}> Invalid resendAt shapes */
+    public static function malformedPendingResendSteps(): array
+    {
+        $codeBase = [
+            'identifier' => 'ada@example.com',
+            'kind' => 'email',
+            'intent' => 'register',
+            'step' => 'code',
+            'channel' => null,
+            'expiresAt' => 1_700_000_600_000,
+            'code' => null,
+            'message' => null,
+        ];
+
+        return [
+            'register code missing' => [$codeBase],
+            'register code null' => [$codeBase + ['resendAt' => null]],
+            'register code string' => [$codeBase + ['resendAt' => '1700000060000']],
+            'recovery code missing' => [['intent' => 'recovery'] + $codeBase],
+            'set_password unexpected' => [['step' => 'set_password'] + $codeBase + ['resendAt' => 1_700_000_060_000]],
+            'identifier unexpected' => [
+                ['intent' => 'login', 'step' => 'identifier', 'expiresAt' => null, 'code' => 'identifier_taken']
+                + $codeBase
+                + ['resendAt' => 1_700_000_060_000],
+            ],
+        ];
+    }
+
+    public function testSetPasswordStepRoundtripsWithoutResendAtKey(): void
+    {
+        $step = [
+            'identifier' => 'ada@example.com',
+            'kind' => 'email',
+            'intent' => 'register',
+            'step' => 'set_password',
+            'channel' => null,
+            'expiresAt' => 1_700_000_600_000,
+            'code' => null,
+            'message' => null,
+            'acceptedRevisions' => ['terms' => 'terms-1'],
+        ];
+        $frame = new SessionStateSignalData('token', 17, null, ['socket-a'], pendingAuthStep: $step);
+        $restored = SessionStateSignalData::fromArray($frame->toArray());
+
+        self::assertSame($step, $restored->pendingAuthStep);
+        self::assertArrayNotHasKey(HandshakeResponseSignalData::resendAt, $restored->pendingAuthStep ?? []);
     }
 
     /** @return array<string, array{array<string, mixed>}> Invalid nested message fields */

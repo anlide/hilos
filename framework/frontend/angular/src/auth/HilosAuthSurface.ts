@@ -2094,6 +2094,16 @@ export class HilosAuthSurface {
     createAuthActions(this.context()),
   )
   private readonly oauth = computed(() => createOAuthLogin(this.context()))
+  // The two pending facts the surface resumes from are DERIVED from the session
+  // scope by the framework's own factories, never handed in: a project cannot
+  // pass a stale copy of state the framework already owns. `pendingAuthStep` is
+  // derived once so the flow machine and the component share one subscription.
+  private readonly pendingAuthStep = computed(() =>
+    sessionPendingAuthStep(this.context().scopes),
+  )
+  private readonly pendingAck = computed(() =>
+    sessionPendingAck(this.context().scopes),
+  )
   private readonly auth = computed<AuthFlow>(() => {
     const context = this.context()
     const actions = this.authActions()
@@ -2109,17 +2119,9 @@ export class HilosAuthSurface {
       onMethodAction: actions.onMethodAction,
       secondFactorPolicy: sessionSecondFactorPolicy(context.scopes),
       codeDelivery: sessionCodeDelivery(context.scopes),
+      pendingAuthStep: this.pendingAuthStep(),
     })
   })
-  // The two pending facts the surface resumes from are DERIVED from the session
-  // scope by the framework's own factories, never handed in: a project cannot
-  // pass a stale copy of state the framework already owns.
-  private readonly pendingAuthStep = computed(() =>
-    sessionPendingAuthStep(this.context().scopes),
-  )
-  private readonly pendingAck = computed(() =>
-    sessionPendingAck(this.context().scopes),
-  )
   // What this installation can send a one-time code to, derived the same way and
   // for the same reason (HIL-830): the browser half cannot know the backend's
   // mail and channel configuration, so it is told rather than asked.
@@ -2160,6 +2162,7 @@ export class HilosAuthSurface {
   protected readonly form = signal<AuthFlowForm>(EMPTY_FORM)
   protected readonly detection = signal<DetectionState>(IDLE_DETECTION)
   protected readonly pending = signal(false)
+  protected readonly notice = signal<string | null>(null)
   protected readonly error = signal<AuthFlowError | null>(null)
   protected readonly submittable = signal(false)
   protected readonly canFinishWithoutPassword = signal(false)
@@ -2228,15 +2231,6 @@ export class HilosAuthSurface {
   protected readonly unavailableChannels = signal<ReadonlySet<string>>(
     new Set(),
   )
-
-  // What a converge said when it moved this surface without being asked (an
-  // expired reservation, a password another device already changed). It is view
-  // state because the machine's external door clears the error region on purpose
-  // — a step rebuilt under somebody's hands must not inherit the old screen's
-  // complaint — while this sentence is the news ABOUT that move and belongs on
-  // the screen it lands on. The next dispatch clears it: by then the person is
-  // acting on the new screen, and news about the past is over.
-  protected readonly notice = signal<string | null>(null)
 
   // The OAuth trip running behind this screen, when the parked ceremony is one
   // (HIL-633). The park is the same step for every icon method, but an OAuth wait
@@ -2746,6 +2740,7 @@ export class HilosAuthSurface {
         bind(auth.consent, this.consent),
         bind(auth.detection, this.detection),
         bind(auth.pending, this.pending),
+        bind(auth.notice, this.notice),
         bind(auth.error, this.error),
         bind(auth.submittable, this.submittable),
         bind(auth.canFinishWithoutPassword, this.canFinishWithoutPassword),
@@ -2788,7 +2783,6 @@ export class HilosAuthSurface {
       // - it belongs to the session, and the frame that carried it may be
       // minutes old.
       auth.reportSendProgress(hilosCodeSendProgress.get())
-      this.notice.set(null)
       this.unavailableChannels.set(new Set())
       const stopRefreshingConsent = authActions.subscribeConnectionRestored(
         () => auth.refreshConsentTerms(),
@@ -3001,15 +2995,6 @@ export class HilosAuthSurface {
       field?.nativeElement.focus()
     })
 
-    // Any dispatch settles the news about a move nobody asked for: by then the
-    // person is acting on the new screen and whatever answers them belongs in
-    // the error region instead.
-    effect(() => {
-      if (this.pending()) {
-        this.notice.set(null)
-      }
-    })
-
     // The ack is what a finished flow left to say — including in a tab that
     // finished nothing (another window of the same session). The gate opens the
     // surface for it; this is what draws the right panel.
@@ -3102,7 +3087,6 @@ export class HilosAuthSurface {
     // A dimmed channel is dimmed about a NUMBER, not about the person: editing
     // the number makes every channel worth asking again.
     this.unavailableChannels.set(new Set())
-    this.notice.set(null)
   }
 
   /**
@@ -3430,8 +3414,7 @@ export class HilosAuthSurface {
     if (patch === null) {
       return
     }
-    auth.applyExternal(patch)
-    this.notice.set(message)
+    auth.applyExternal(patch, message)
   }
 
   /**
