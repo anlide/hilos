@@ -27,7 +27,7 @@ import {
   refuseTableWindow,
 } from '../../../../../framework/frontend/scripts/tableRefusal.mjs'
 
-// spec-owner: demo — Chat's 2026-09-17 holdings precede its 2026-10-01 demo reset terms and 2026-10-05 analytics privacy revisions.
+// spec-owner: demo — Chat's 2026-09-17 holdings precede its 2026-10-01 demo reset terms and 2026-12-22 analytics privacy revisions.
 
 test.use({ colorScheme: 'light' })
 
@@ -152,7 +152,7 @@ async function expectDocumentsOpening(
     expect.objectContaining({
       rowKey: 'privacy',
       documentLabel: 'Privacy policy',
-      publishedOn: '2026-10-05',
+      publishedOn: '2026-12-22',
     }),
     expect.objectContaining({
       rowKey: 'terms',
@@ -161,6 +161,7 @@ async function expectDocumentsOpening(
     }),
   ])
   await expect.poll(() => tableRowKeys(page)).toEqual(['privacy', 'terms'])
+  await expect(page.getByRole('table')).toContainText('22.12.2026')
   expectOnlyOpeningRequest(log, since, DOCUMENTS)
   return rows
 }
@@ -1027,7 +1028,7 @@ test('Legal opens complete replies and navigates through searched and sorted Doc
       expect(object(payload.data).legalDocument).toMatchObject({
         document: 'privacy',
         declared: true,
-        revision: { revisionId: '2026-10-05' },
+        revision: { revisionId: '2026-12-22' },
         set: { version: 1, publishedOn: '2026-09-17' },
       })
       expect(Object.keys(object(payload.windows))).toEqual([
@@ -1056,7 +1057,7 @@ test('Legal opens complete replies and navigates through searched and sorted Doc
       ).toEqual(keys)
       await expect(page.getByTestId('legal-document-key')).toHaveText('privacy')
       await expect(page.getByTestId('legal-document-revision')).toContainText(
-        '05.10.2026',
+        '22.12.2026',
       )
       await expect(page.getByTestId('hilos-table-search')).toHaveValue('')
       await expect(page.getByTestId('hilos-table-count')).toHaveText(

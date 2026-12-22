@@ -271,6 +271,9 @@ export function describeHilosLegalReconsentPlate(
         detail: null,
       }
     }
+    const windowExpired =
+      section.standing === 'lapsed' &&
+      section.current.effectiveOn > section.current.publishedOn
     return section.standing === 'window'
       ? {
           tone: 'warning',
@@ -283,10 +286,12 @@ export function describeHilosLegalReconsentPlate(
       : {
           tone: 'secondary',
           icon: 'bi-calendar-check',
-          text: copy.previewNoWindow.replace(
-            '{date}',
-            formatHilosLegalDate(section.current.effectiveOn),
-          ),
+          text: windowExpired
+            ? copy.deadlinePassed.replace('{date}', date)
+            : copy.previewNoWindow.replace(
+                '{date}',
+                formatHilosLegalDate(section.current.effectiveOn),
+              ),
           detail: null,
         }
   }

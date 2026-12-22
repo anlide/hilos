@@ -132,7 +132,7 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
         self::assertArrayNotHasKey(LegalAgreementsProjector::SECTION, $sections);
         $privacy = $sections[LegalAgreementsProjector::PRIVACY_SECTION];
         self::assertSame([
-            'revisionId' => '2026-10-05', 'publishedOn' => '2026-10-05', 'effectiveOn' => '2026-10-05',
+            'revisionId' => '2026-12-22', 'publishedOn' => '2026-12-22', 'effectiveOn' => '2027-01-31',
             'significance' => 'substantial', 'setVersion' => 1, 'deviationCount' => 2,
         ], $privacy['current']);
         self::assertCount(7, $privacy['clauses']);
@@ -141,9 +141,9 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
             self::assertSame(['clauseKey', 'standardStatement', 'source', 'statement', 'text', 'direction'], array_keys($clause));
             self::assertNotSame('', $clause['text']);
         }
-        self::assertSame(['2026-09-17', '2026-10-05'], array_column($privacy['revisions'], 'revisionId'));
-        self::assertSame(['first', 'project'], array_column($privacy['revisions'], 'origin'));
-        self::assertSame([null, 1], array_column($privacy['revisions'], 'previousSetVersion'));
+        self::assertSame(['2026-09-17', '2026-10-05', '2026-12-22'], array_column($privacy['revisions'], 'revisionId'));
+        self::assertSame(['first', 'project', 'project'], array_column($privacy['revisions'], 'origin'));
+        self::assertSame([null, 1, 1], array_column($privacy['revisions'], 'previousSetVersion'));
         self::assertNull($privacy['changes']);
         self::assertNull($this->legalMembership);
     }
@@ -151,7 +151,7 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
     public function testAReaderHoldingTheCurrentPolicyReceivesTheirTimestampAndJoinsTheGroup(): void
     {
         $userId = $this->signIn('Privacy current');
-        $acceptance = Hilos::$db->legalAcceptances->actions->accept($userId, LegalDocument::PRIVACY, '2026-10-05');
+        $acceptance = Hilos::$db->legalAcceptances->actions->accept($userId, LegalDocument::PRIVACY, '2026-12-22');
         $sections = $this->subscribe();
         $privacy = $sections[LegalAgreementsProjector::PRIVACY_SECTION];
         $documents = $sections[LegalAgreementsProjector::SECTION]['documents'];
@@ -164,7 +164,7 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
         self::assertSame($acceptance->acceptedAt, $documents[1]['acceptedAt']);
         self::assertGreaterThan(1_000_000_000_000, $documents[1]['acceptedAt']);
         self::assertSame([
-            ['revisionId' => '2026-10-05', 'acceptedAt' => $documents[1]['acceptedAt']],
+            ['revisionId' => '2026-12-22', 'acceptedAt' => $documents[1]['acceptedAt']],
         ], $documents[1]['accepted']);
         self::assertNull($documents[1]['deadline']);
         $this->assertJoined($userId);
@@ -178,7 +178,7 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
         $changes = $sections[LegalAgreementsProjector::PRIVACY_SECTION]['changes'];
 
         self::assertSame('2026-09-17', $changes['fromRevisionId']);
-        self::assertSame('2026-10-05', $changes['toRevisionId']);
+        self::assertSame('2026-12-22', $changes['toRevisionId']);
         self::assertSame(['standard.deletion', 'standard.access_log'], array_column($changes['changes'], 'clauseKey'));
         self::assertSame(['changed', 'changed'], array_column($changes['changes'], 'kind'));
         self::assertSame('standard', $changes['changes'][0]['before']['source']);
@@ -223,14 +223,15 @@ final class PrivacyPageTest extends PrivacyPageIntegrationEnvironment
     public function testTheLatestDeclaredAcceptanceWinsRegardlessOfAcceptanceOrder(): void
     {
         $userId = $this->signIn('Privacy accepts in reverse');
+        Hilos::$db->legalAcceptances->actions->accept($userId, LegalDocument::PRIVACY, '2026-12-22');
         Hilos::$db->legalAcceptances->actions->accept($userId, LegalDocument::PRIVACY, '2026-10-05');
         Hilos::$db->legalAcceptances->actions->accept($userId, LegalDocument::PRIVACY, '2026-09-17');
         $sections = $this->subscribe();
         $privacyState = $sections[LegalAgreementsProjector::SECTION]['documents'][1];
 
         self::assertNull($sections[LegalAgreementsProjector::PRIVACY_SECTION]['changes']);
-        self::assertSame('2026-10-05', $privacyState['held']['revisionId']);
-        self::assertSame(['2026-09-17', '2026-10-05'], array_column($privacyState['accepted'], 'revisionId'));
+        self::assertSame('2026-12-22', $privacyState['held']['revisionId']);
+        self::assertSame(['2026-09-17', '2026-10-05', '2026-12-22'], array_column($privacyState['accepted'], 'revisionId'));
     }
 
     /** @param bool $signedIn Whether this connection has a person */

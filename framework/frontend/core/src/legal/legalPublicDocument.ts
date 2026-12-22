@@ -164,7 +164,7 @@ export function describeHilosLegalPublicDocumentReader(
       state: 'guest',
       line: copy.guest.replace(
         '{date}',
-        formatHilosLegalDate(document.current.effectiveOn),
+        formatHilosLegalDate(document.current.publishedOn),
       ),
     }
   }

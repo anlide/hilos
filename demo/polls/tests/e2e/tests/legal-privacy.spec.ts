@@ -18,7 +18,7 @@ import { holdLegalRevision } from '../helpers/legalHold.js'
 // Privacy keeps acceptance and erase; its public history opens each exact policy
 // revision through the original page's read action. Holds change real acceptance
 // records; both routes follow the reader's identity over the socket.
-const CURRENT_PRIVACY = '2026-10-09'
+const CURRENT_PRIVACY = '2026-12-22'
 const HELD_PRIVACY = '2026-09-17'
 const HELD_TERMS = '2026-10-01'
 const CONSENT_REVISED =
@@ -92,7 +92,7 @@ test('an open policy follows a hold and accepts only Privacy through its compari
   await expect(wide).toContainText('Hilos standard text')
   await expect(wide).toContainText('Project deviation')
   await expect(wide).toContainText(
-    'numbered analytics events and network addresses',
+    'Analytics may record referral sources, requests without a session and setting changes',
   )
 
   await clickSubmit(expect, page.getByTestId('privacy-changes-accept'))

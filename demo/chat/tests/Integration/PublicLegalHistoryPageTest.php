@@ -297,7 +297,7 @@ final class PublicLegalHistoryPageTest extends PublicLegalHistoryEnvironment
             'terms' => [TermsHistoryPage::PAGE, 'legalTerms', ChatTableContext::hilosTermsHistory,
                 ['2026-10-01', '2026-09-27', '2026-09-17']],
             'privacy' => [PrivacyHistoryPage::PAGE, 'legalPrivacy', ChatTableContext::hilosPrivacyHistory,
-                ['2026-10-05', '2026-09-17']],
+                ['2026-12-22', '2026-10-05', '2026-09-17']],
         ];
     }
 

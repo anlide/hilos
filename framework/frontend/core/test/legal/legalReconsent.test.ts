@@ -492,14 +492,14 @@ describe('the screen content (HIL-500)', () => {
     const substantial = { ...current, significance: 'substantial' as const }
     expect(
       describeHilosLegalReconsentPlate(
-        { ...lapsed, current: substantial },
+        { ...lapsed, deadline: substantial.effectiveOn, current: substantial },
         'preview',
         NOVEMBER_FIRST,
       ),
     ).toMatchObject({ text: 'No window · in force since 27.09.2026' })
     expect(
       describeHilosLegalReconsentPlate(
-        { ...section!, current: substantial },
+        { ...section!, current: { ...substantial, effectiveOn: '2026-11-10' } },
         'preview',
         NOVEMBER_FIRST,
       ),
@@ -514,6 +514,18 @@ describe('the screen content (HIL-500)', () => {
         NOVEMBER_FIRST,
       ),
     ).toBeNull()
+    const expiredDeadline = '2026-10-10'
+    expect(
+      describeHilosLegalReconsentPlate(
+        {
+          ...lapsed,
+          deadline: expiredDeadline,
+          current: { ...substantial, effectiveOn: expiredDeadline },
+        },
+        'preview',
+        NOVEMBER_FIRST,
+      ),
+    ).toMatchObject({ text: 'deadline passed 10.10.2026' })
   })
 
   it('says what the person accepted and what changed since', () => {

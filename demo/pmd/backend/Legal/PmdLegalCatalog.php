@@ -23,6 +23,12 @@ final class PmdLegalCatalog implements LegalCatalogProviderInterface
     /** First publication date of this project's legal documents. */
     private const string FIRST_REVISION = '2026-11-10';
 
+    /** Publication date of the current Privacy revision. */
+    private const string PRIVACY_COLLECTION_REVISION = '2026-12-22';
+
+    /** Deadline for accepting the current Privacy revision. */
+    private const string PRIVACY_COLLECTION_DEADLINE = '2027-01-31';
+
     /** Directory of this project's legal deviation text files. */
     private const string TEXT_DIRECTORY = __DIR__ . '/Text';
 
@@ -59,6 +65,23 @@ final class PmdLegalCatalog implements LegalCatalogProviderInterface
                             direction: DeviationDirection::STRICTER,
                             statement: 'Account deletion leaves numbered analytics events and network addresses',
                             textFile: self::TEXT_DIRECTORY . '/privacy/standard.deletion.2026-11-10.txt',
+                        ),
+                    ],
+                ),
+                new LegalRevision(
+                    document: LegalDocument::PRIVACY,
+                    id: self::PRIVACY_COLLECTION_REVISION,
+                    publishedOn: self::PRIVACY_COLLECTION_REVISION,
+                    setVersion: 1,
+                    significance: LegalSignificance::SUBSTANTIAL,
+                    effectiveOn: self::PRIVACY_COLLECTION_DEADLINE,
+                    deviations: [
+                        new Deviation(
+                            clauseKey: StandardSetCatalog::CLAUSE_DELETION,
+                            direction: DeviationDirection::STRICTER,
+                            statement: 'Analytics may record referral sources, requests without a session and setting changes. '
+                                . 'Account deletion leaves numbered analytics events and network addresses',
+                            textFile: self::TEXT_DIRECTORY . '/privacy/standard.deletion.2026-12-22.txt',
                         ),
                     ],
                 ),

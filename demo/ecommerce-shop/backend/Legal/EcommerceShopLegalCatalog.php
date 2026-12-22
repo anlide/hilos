@@ -26,8 +26,14 @@ final class EcommerceShopLegalCatalog implements LegalCatalogProviderInterface
     /** @var string First privacy revision, named by its publication date */
     private const string PRIVACY_FIRST_REVISION = '2026-09-30';
 
-    /** Current Privacy revision declaring the analytics exception. */
+    /** Previous substantial Privacy revision declaring the analytics exception. */
     private const string PRIVACY_ANALYTICS_REVISION = '2026-10-09';
+
+    /** Privacy revision describing current analytics and possible additions. */
+    private const string PRIVACY_COLLECTION_REVISION = '2026-12-22';
+
+    /** Acceptance deadline for holders of the preceding revision. */
+    private const string PRIVACY_COLLECTION_DEADLINE = '2027-01-31';
 
     /** Directory of this project's legal deviation text files. */
     private const string TEXT_DIRECTORY = __DIR__ . '/Text';
@@ -74,6 +80,23 @@ final class EcommerceShopLegalCatalog implements LegalCatalogProviderInterface
                             direction: DeviationDirection::STRICTER,
                             statement: 'Account deletion leaves numbered analytics events and network addresses',
                             textFile: self::TEXT_DIRECTORY . '/privacy/standard.deletion.2026-10-09.txt',
+                        ),
+                    ],
+                ),
+                new LegalRevision(
+                    document: LegalDocument::PRIVACY,
+                    id: self::PRIVACY_COLLECTION_REVISION,
+                    publishedOn: self::PRIVACY_COLLECTION_REVISION,
+                    setVersion: 1,
+                    significance: LegalSignificance::SUBSTANTIAL,
+                    effectiveOn: self::PRIVACY_COLLECTION_DEADLINE,
+                    deviations: [
+                        new Deviation(
+                            clauseKey: StandardSetCatalog::CLAUSE_DELETION,
+                            direction: DeviationDirection::STRICTER,
+                            statement: 'Analytics may record referral sources, requests without a session and setting changes. '
+                                . 'Account deletion leaves numbered analytics events and network addresses',
+                            textFile: self::TEXT_DIRECTORY . '/privacy/standard.deletion.2026-12-22.txt',
                         ),
                     ],
                 ),

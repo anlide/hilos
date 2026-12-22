@@ -18,6 +18,7 @@ import {
   clause,
   first,
   legalContext,
+  privacyAgreement,
   state,
   texts,
 } from './fixtures.js'
@@ -193,11 +194,13 @@ describe('legal agreement contracts', () => {
     ).toContain('You have until 01.10.2026')
     expect(
       describeHilosLegalAgreement({
-        ...agreement,
+        ...privacyAgreement,
         standing: 'lapsed',
-        deadline: '2026-10-01',
+        deadline: '2026-09-30',
       }).notice,
-    ).toContain('You have not accepted this revision')
+    ).toBe(
+      'Privacy policy updated on 05.10.2026. Your acceptance deadline passed on 30.09.2026. You have not accepted this revision.',
+    )
   })
   it('takes the initial state and texts from the page, updates from a group, and releases both on stop', () => {
     const world = legalContext({} as ActionLifecycle)

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   ActionError,
   type ActionLifecycle,
@@ -8,7 +8,14 @@ import {
   createHilosLegalRevisionReader,
   describeHilosLegalRevision,
 } from '../../src/legal/legalRevisions.js'
-import { clause, current, first, legalContext } from './fixtures.js'
+import {
+  clause,
+  current,
+  first,
+  legalContext,
+  privacyCurrent,
+  substantial,
+} from './fixtures.js'
 
 function readerWorld() {
   const requests: {
@@ -111,13 +118,29 @@ describe('legal revision reader', () => {
         previousSetVersion: 1,
       }),
     ).toBe('Editorial change · changed by the project')
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 10, 1))
+    try {
+      expect(
+        describeHilosLegalRevision({
+          ...substantial,
+          origin: 'project',
+          previousSetVersion: 1,
+        }),
+      ).toBe(
+        'Substantial change · took effect 01.10.2026 · changed by the project',
+      )
+    } finally {
+      now.mockRestore()
+    }
     expect(
       describeHilosLegalRevision({
-        ...current,
+        ...privacyCurrent,
         setVersion: 2,
         origin: 'standard',
         previousSetVersion: 1,
       }),
-    ).toContain('set 1 → 2')
+    ).toBe(
+      'Substantial change · acceptance deadline 14.11.2026 · Hilos standard changed, set 1 → 2',
+    )
   })
 })

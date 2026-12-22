@@ -276,8 +276,7 @@ A Privacy deviation from `standard.access_log` disables that log and one from
 `standard.session_data` stops sessions from keeping an address.
 Analytics requires the [current Privacy revision](legal-documents.md) to
 declare a deviation from `standard.deletion`. Startup checks for it without
-interpreting its text. Publish updated notices before expanding collection
-(not in the code yet — HIL-2661).
+interpreting its text. Publish updated notices before expanding collection.
 
 Keep stored IP addresses off the analytics screen
 (see [What the screen never shows](#what-the-screen-never-shows)).

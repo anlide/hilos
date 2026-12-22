@@ -580,7 +580,7 @@ it('reads the public policy without acceptance or a history interface', async ()
   )
   expect(policyNode('privacy-reader')!.getAttribute('data-state')).toBe('guest')
   expect(policyNode('privacy-reader')!.textContent).toContain(
-    'in force since 14.11.2026',
+    'in force since 05.10.2026',
   )
   expect(policyNode('privacy-text')!.textContent).toContain('First paragraph.')
   expect(policyNode('privacy-text')!.querySelectorAll('li')).toHaveLength(1)

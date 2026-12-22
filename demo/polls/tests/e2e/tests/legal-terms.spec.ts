@@ -31,7 +31,8 @@ const CURRENT_TERMS = '2026-10-07'
 const OLDER_TERMS = '2026-10-01'
 /** The first revision, which the hold puts the person back on. */
 const HELD_TERMS = '2026-09-17'
-const CURRENT_PRIVACY = '2026-10-09'
+const CURRENT_PRIVACY = '2026-12-22'
+const PREVIOUS_PRIVACY = '2026-10-09'
 const HELD_PRIVACY = '2026-09-17'
 
 test('reads public legal history and returns keyboard focus in both documents', async ({
@@ -191,7 +192,7 @@ test('reads public legal history and returns keyboard focus in both documents', 
             await expect(
               page.getByTestId('public-legal-history'),
             ).toHaveAttribute('data-document', 'privacy')
-            await expect(revisions).toHaveCount(2)
+            await expect(revisions).toHaveCount(3)
             await expect(
               revisions.first().getByTestId('public-legal-history-current'),
             ).toHaveAttribute('data-revision', CURRENT_PRIVACY)
@@ -237,7 +238,7 @@ test('reads public legal history and returns keyboard focus in both documents', 
             await expect(
               reader.getByTestId('legal-document-reader-line'),
             ).toHaveText(
-              'Revision in force since 09.10.2026. Without an account there is nothing to accept.',
+              'Revision in force since 22.12.2026. Without an account there is nothing to accept.',
             )
             const text = page.getByTestId('privacy-text')
             await expect(text.getByTestId('legal-revision-clause')).toHaveCount(
@@ -247,7 +248,7 @@ test('reads public legal history and returns keyboard focus in both documents', 
               text.getByTestId('legal-revision-clause-deviation'),
             ).toHaveCount(1)
             await expect(text).toContainText(
-              'Account deletion leaves numbered analytics events and network addresses',
+              'Analytics may record referral sources, requests without a session and setting changes',
             )
             await expect(
               reader.getByTestId('legal-document-accept'),
@@ -264,10 +265,10 @@ test('reads public legal history and returns keyboard focus in both documents', 
               .click()
             await expect(page).toHaveURL('/privacy/history')
             await expectPageReady(expect, page)
-            await expect(revisions).toHaveCount(2)
+            await expect(revisions).toHaveCount(3)
             await page.reload()
             await expectPageReady(expect, page)
-            await expect(revisions).toHaveCount(2)
+            await expect(revisions).toHaveCount(3)
             await page.goBack()
             await expect(page).toHaveURL('/privacy')
             await expectPageReady(expect, page)
@@ -278,7 +279,30 @@ test('reads public legal history and returns keyboard focus in both documents', 
             await page.goForward()
             await expect(page).toHaveURL('/privacy/history')
             await expectPageReady(expect, page)
-            await expect(revisions).toHaveCount(2)
+            await expect(revisions).toHaveCount(3)
+            await clickSubmit(
+              expect,
+              shownByTestId(page, 'public-legal-history-open').and(
+                page.locator(`[data-revision="${PREVIOUS_PRIVACY}"]`),
+              ),
+            )
+            await expect(opened).toBeVisible()
+            await expect(page.getByTestId('legal-dialog-loading')).toBeHidden()
+            await expect(opened).toHaveAttribute(
+              'data-revision',
+              PREVIOUS_PRIVACY,
+            )
+            await expect(opened).toContainText(
+              'Account deletion leaves numbered analytics events and network addresses',
+            )
+            await expect(opened).not.toContainText('utm_source')
+            await expect(opened).not.toContainText('requests without a session')
+            await expect(opened).not.toContainText('saved setting change')
+            await clickSubmit(
+              expect,
+              page.getByTestId('public-legal-history-close'),
+            )
+            await expect(opened).toHaveCount(0)
             await clickSubmit(
               expect,
               shownByTestId(page, 'public-legal-history-open').and(
@@ -295,7 +319,7 @@ test('reads public legal history and returns keyboard focus in both documents', 
               opened.getByTestId('legal-revision-clause'),
             ).toHaveCount(7)
             await expect(opened).toContainText(
-              'numbered analytics events and network addresses',
+              'Analytics may record referral sources, requests without a session and setting changes',
             )
             await clickSubmit(
               expect,
@@ -393,7 +417,7 @@ test('clears both accepted legal history readers after one sign-out', async ({
       const privacyReader = privacyPage.getByTestId('privacy-reader')
       await expect(privacyReader).toHaveAttribute('data-state', 'covered')
       await expect(privacyReader).toContainText(
-        'You accepted the revision of 09.10.2026',
+        'You accepted the revision of 22.12.2026',
       )
       await expect(
         privacyReader.getByTestId('legal-document-accept'),
@@ -425,7 +449,7 @@ test('clears both accepted legal history readers after one sign-out', async ({
         ).toBeHidden()
         await expect(
           privacyPage.getByTestId('public-legal-history-modal'),
-        ).toContainText('numbered analytics events and network addresses')
+        ).toContainText('Analytics may record referral sources')
       })
 
       await gotoPage(expect, otherTab, '/', PAGE_READY)
@@ -441,7 +465,7 @@ test('clears both accepted legal history readers after one sign-out', async ({
         ).toHaveCount(0)
         await expect(
           privacyPage.getByTestId('hilos-viewport-table').locator(ROWS),
-        ).toHaveCount(2)
+        ).toHaveCount(3)
         await privacyDocument.unchanged()
         await privacyPage.getByTestId('hilos-page-tab-hilos_privacy').click()
         await expectPageReady(expect, privacyPage)

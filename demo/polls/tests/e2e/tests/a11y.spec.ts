@@ -379,7 +379,7 @@ test('Privacy comparison and erase expose names, keyboard focus and live regions
   const reader = page.getByTestId('privacy-reader')
   await expect(reader).toHaveAttribute('data-state', 'covered')
   await expect(reader.getByTestId('legal-document-reader-line')).toContainText(
-    'You accepted the revision of 09.10.2026',
+    'You accepted the revision of 22.12.2026',
   )
   await expect(reader.locator('i')).toHaveAttribute('aria-hidden', 'true')
 
@@ -407,7 +407,7 @@ test('Privacy comparison and erase expose names, keyboard focus and live regions
     await expect(dialog).toHaveAttribute('role', 'dialog')
     await expect(dialog).toHaveAttribute('aria-modal', 'true')
     await expect(dialog).toHaveAccessibleName(
-      'What changed · 17.09.2026 → 09.10.2026',
+      'What changed · 17.09.2026 → 22.12.2026',
     )
     await expect(dialog).toBeFocused()
     const refusal = dialog.getByTestId('privacy-changes-refusal-slot')
@@ -475,7 +475,7 @@ test('Privacy comparison and erase expose names, keyboard focus and live regions
     )
   } finally {
     // Browser erase leaves the account and its held acceptance intact.
-    await holdLegalRevision(person.userId, 'privacy', '2026-10-09')
+    await holdLegalRevision(person.userId, 'privacy', '2026-12-22')
   }
 })
 

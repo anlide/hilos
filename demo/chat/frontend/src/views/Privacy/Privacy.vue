@@ -29,10 +29,11 @@ defineOptions({ name: 'PrivacyPage' })
       the messages you send, and any files you attach.
     </p>
     <p>
-      This demo records analytics: times, network addresses, browser and
-      language details, visited pages and route parameters, and names of actions
-      and internal signals. It does not store action contents or arbitrary API
-      request bodies in analytics. The separate account access log is disabled.
+      This demo records analytics about connections, page visits, action and
+      signal names, and HTTP requests, including requests without a session.
+      Analytics omits action contents and API request bodies. It may expand to
+      cover referral sources, further details of requests without a session, and
+      saved setting changes. The separate account access log is disabled.
     </p>
     <p class="mb-0">
       After account deletion, your numeric account number, analytics events, and

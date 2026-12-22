@@ -23,16 +23,22 @@ import { router } from '../../pages/routes.js'
       address of repeated failed attempts.
     </p>
     <p>
-      This demo records analytics: times, network addresses, browser and
-      language details, visited pages and route parameters, and names of actions
-      and internal signals. It does not store action contents or arbitrary API
-      request bodies in analytics.
+      This demo records analytics about event times, each connection's available
+      network address, browser and language details, visited pages and route
+      parameters, and the names of actions and internal signals. It omits action
+      and signal contents, arbitrary request parameters and API request bodies.
+      It also records HTTP requests handled by Hilos, including requests without
+      a session, with method, path, time, duration and status when available.
     </p>
     <p class="mb-0">
-      After account deletion, your numeric account number, analytics events, and
-      network addresses remain. There is currently no automatic deletion period
-      for raw analytics. This demo uses no third-party trackers, and demo data
-      may be reset at any time.
+      Analytics may later retain IP, browser and language details for requests
+      without a session, record referral sources, and record saved setting
+      changes without their values. Raw analytics has no automatic deletion
+      period. After account deletion, your numeric account number, analytics
+      events and recorded network addresses remain and may allow someone to
+      recognize you again. The separate account access log keeps sign-ins and
+      new addresses for 12 months under its own rules. This demo uses no
+      third-party trackers, and demo data may be reset at any time.
     </p>
   </hilos-privacy-page>`,
 })

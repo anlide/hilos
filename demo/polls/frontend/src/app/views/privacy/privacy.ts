@@ -17,14 +17,14 @@ import { router } from '../../pages/routes.js'
   imports: [HilosPrivacyPage],
   template: `<hilos-privacy-page [context]="context" [navigation]="navigation">
     <p>
-      This demo stores only the data needed to show its real-time features: your
-      chosen display name and the votes you cast.
+      This demo stores your chosen display name and the votes you cast to show
+      its real-time features.
     </p>
     <p>
-      This demo records analytics: times, network addresses, browser and
-      language details, visited pages and route parameters, and names of actions
-      and internal signals. It does not store action contents or arbitrary API
-      request bodies in analytics.
+      This demo records analytics about connections, pages, actions, and HTTP
+      requests, including requests without a session. Analytics may expand to
+      cover referral sources, more details about requests without a session, and
+      saved setting changes.
     </p>
     <p class="mb-0">
       After account deletion, your numeric account number, analytics events, and

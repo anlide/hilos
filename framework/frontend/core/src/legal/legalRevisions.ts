@@ -138,20 +138,23 @@ export function createHilosLegalRevisionReader(
   }
 }
 
-/** Renders provenance and a publication's effective date; it never decides acceptance coverage. */
+/** Describes the revision's origin and the timing of a substantial change. */
 export function describeHilosLegalRevision(
   revision: HilosLegalHistoryRevision,
 ): string {
   if (revision.origin === 'first')
     return `First revision · Hilos standard ${revision.setVersion}`
-  const today = new Date(Date.now() + offsetMs()).toISOString().slice(0, 10)
-  const significance =
-    revision.significance === 'editorial'
-      ? 'Editorial change'
-      : `Substantial change · ${today >= revision.effectiveOn ? 'took effect' : 'takes effect'} ${formatHilosLegalDate(revision.effectiveOn)}`
   const origin =
     revision.origin === 'standard'
       ? `Hilos standard changed, set ${revision.previousSetVersion} → ${revision.setVersion}`
       : 'changed by the project'
-  return `${significance} · ${origin}`
+  if (revision.significance === 'editorial')
+    return `Editorial change · ${origin}`
+
+  let timing = 'acceptance deadline'
+  if (revision.publishedOn === revision.effectiveOn) {
+    const today = new Date(Date.now() + offsetMs()).toISOString().slice(0, 10)
+    timing = today >= revision.effectiveOn ? 'took effect' : 'takes effect'
+  }
+  return `Substantial change · ${timing} ${formatHilosLegalDate(revision.effectiveOn)} · ${origin}`
 }

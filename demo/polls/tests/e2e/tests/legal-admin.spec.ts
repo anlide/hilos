@@ -17,9 +17,15 @@ import {
   tableRowKeys,
   deliveryObject as object,
   watchDeliveryFrames,
+  trackedActionReplies,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { LEGAL_RECONSENT_PREVIEW_ACTION } from '../../../../../framework/frontend/core/src/legal/legalReconsent.js'
 
 // spec-owner: demo — Polls' published revision dates and historical demo-reset wording.
+
+const PRIVACY_CHANGE =
+  'Analytics may record referral sources, requests without a session and setting changes. ' +
+  'Account deletion leaves numbered analytics events and network addresses'
 
 /** The header line of a file of acceptance records (HIL-1234). */
 const EXPORT_HEADER = 'user_id,name,email,document,revision,in_code,accepted_at'
@@ -83,19 +89,18 @@ test('reads the legal catalog, deviations and revision comparison', async ({
       },
       statement: {
         terms: 'This is a demo: its data may be wiped at any time',
-        privacy:
-          'Account deletion leaves numbered analytics events and network addresses',
+        privacy: PRIVACY_CHANGE,
       },
     },
     {
       suffix: 'revisions',
       rows: {
         terms: ['2026-10-07', '2026-10-01', '2026-09-17'],
-        privacy: ['2026-10-09', '2026-09-17'],
+        privacy: ['2026-12-22', '2026-10-09', '2026-09-17'],
       },
       statement: {
         terms: '07.10.2026',
-        privacy: '09.10.2026',
+        privacy: '22.12.2026',
       },
     },
   ]
@@ -478,6 +483,7 @@ test('offers complete acceptance filters and merges legal setting changes across
 test('previews consent and both document changes without accepting', async ({
   page,
 }) => {
+  const log = watchDeliveryFrames(page)
   await grantAdminToSelf(expect, page)
 
   await test.step('previews the same complete consent body from a legal document', async () => {
@@ -515,24 +521,39 @@ test('previews consent and both document changes without accepting', async ({
     await expect(preview).toBeHidden()
 
     await gotoPage(expect, page, '/hilos/legal/document/privacy')
+    const since = log.sent.length
     await clickSubmit(expect, page.getByTestId('legal-preview-reconsent'))
+    const replies = () =>
+      trackedActionReplies(log, LEGAL_RECONSENT_PREVIEW_ACTION, since)
+    await expect.poll(() => replies().length).toBe(1)
+    const [result] = replies()
+    expect(result.frame.type).toBe('action_success')
+    const reply = object(result.data.reply)
+    expect(reply).toMatchObject({
+      document: 'privacy',
+      held: { revisionId: '2026-10-09' },
+      current: { revisionId: '2026-12-22' },
+      deadline: '2027-01-31',
+    })
+    expect(['window', 'lapsed']).toContain(reply.standing)
     const privacyPreview = page.getByTestId('legal-reconsent-preview')
-    await expect(
-      privacyPreview.getByTestId('legal-reconsent-badge'),
-    ).toHaveText('No window · in force since 09.10.2026')
-    await expect(
-      privacyPreview.getByTestId('legal-reconsent-change'),
-    ).toHaveCount(1)
-    await expect(
-      privacyPreview.locator(
-        '[data-id="legal-reconsent-change"][data-clause="standard.deletion"]',
-      ),
-    ).toContainText(
-      'Account deletion leaves numbered analytics events and network addresses',
+    const badge = privacyPreview.getByTestId('legal-reconsent-badge')
+    await expect(badge).toHaveText(
+      reply.standing === 'window'
+        ? /left · until 31\.01\.2027$/
+        : 'deadline passed 31.01.2027',
     )
+    const privacyChange = privacyPreview.getByTestId('legal-reconsent-change')
+    await expect(privacyChange).toHaveCount(1)
+    await expect(privacyChange).toHaveAttribute(
+      'data-clause',
+      'standard.deletion',
+    )
+    await expect(privacyChange).toContainText(PRIVACY_CHANGE)
     await clickSubmit(expect, page.getByTestId('legal-reconsent-preview-close'))
     await expect(privacyPreview).toBeHidden()
   })
+  log.stop()
 })
 
 test('exports the acceptance records the table shows, confirming once', async ({

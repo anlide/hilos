@@ -9,12 +9,15 @@ use Hilos\Auth\Library\DTO\LegalReconsentPreviewActionDTO;
 use Hilos\Auth\Library\DTO\LegalReconsentPreviewReplyDTO;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\HilosException;
+use Hilos\Legal\LegalStanding;
+use Hilos\Legal\LegalStandingResolver;
 
 /**
  * The administrator's preview of the "the terms have changed" screen over the chat's real catalog (HIL-500).
  *
  * The third terms revision says the demo's data may be wiped and is in force the day it is published,
- * so whoever held the second is past the deadline; the new Privacy revision declares analytics.
+ * so whoever held the second is past the deadline. Privacy gives holders of the October revision
+ * a window to accept the December revision.
  */
 final class LegalReconsentActionTest extends IntegrationTestCase
 {
@@ -53,7 +56,7 @@ final class LegalReconsentActionTest extends IntegrationTestCase
     }
 
     /**
-     * The preview shows what a holder of the earlier Privacy text must accept about analytics.
+     * The preview shows the analytics additions and deadline to a holder of the October Privacy revision.
      *
      * @throws HilosException When the preview cannot be built
      */
@@ -61,13 +64,20 @@ final class LegalReconsentActionTest extends IntegrationTestCase
     {
         $preview = $this->preview('privacy');
 
-        self::assertSame('lapsed', $preview->standing);
-        self::assertSame('2026-10-05', $preview->deadline);
-        self::assertSame('2026-09-17', $preview->held['revisionId'] ?? null);
-        self::assertSame('2026-10-05', $preview->current['revisionId']);
+        $expectedStanding = LegalStandingResolver::today() < '2027-01-31' ? LegalStanding::WINDOW : LegalStanding::LAPSED;
+        self::assertSame($expectedStanding->value, $preview->standing);
+        self::assertSame('2027-01-31', $preview->deadline);
+        self::assertSame('2026-10-05', $preview->held['revisionId'] ?? null);
+        self::assertSame('2026-12-22', $preview->current['revisionId']);
+        self::assertSame('2026-12-22', $preview->current['publishedOn']);
+        self::assertSame('2027-01-31', $preview->current['effectiveOn']);
         self::assertSame([
-            ['standard.deletion', 'changed', 'Account deletion leaves numbered analytics events and network addresses'],
-            ['standard.access_log', 'changed', 'The separate access log is disabled; analytics records use and addresses'],
+            [
+                'standard.deletion',
+                'changed',
+                'Analytics may record referral sources, requests without a session and setting changes.'
+                    . ' Account deletion leaves numbered analytics events and network addresses',
+            ],
         ], array_map(
             static fn (array $change): array => [$change['clauseKey'], $change['kind'], $change['after']['statement'] ?? null],
             $preview->changes,

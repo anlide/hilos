@@ -1,0 +1,13 @@
+Analytics records event times, browser sessions, browser and language details, visited pages and their route parameters, and the names of actions and internal signals. Action and signal contents are omitted. Each opening of a connection records the available IP address. If the same browser session reconnects from a different network, the two connections can leave two addresses.
+
+Analytics also records HTTP requests handled by Hilos, including requests without a session. It records the method, path, time, duration and response status when available. It omits arbitrary request parameters and API request bodies. Recording a request does not create a session or an account. Analytics may in the future also retain the available IP address and browser and language details for requests without a session.
+
+Analytics may in the future record the source of an arrival on the site through a link. Arriving on the site is separate from signing in to an account. Referral details are limited to the external referring domain and any available utm_source, utm_medium, utm_campaign, utm_term and utm_content. The full URL and other parameters are omitted. Internal navigation and reconnecting do not count as another arrival.
+
+Analytics may in the future record the time, key and operation of a saved setting change. Old and new setting values are omitted from analytics. The change log is a separate record with its own rules.
+
+There is currently no automatic deletion period for raw analytics. The 12-month retention period applies to the separate account access log, which is disabled in this demo.
+
+You may request deletion of your account. After account deletion, your numeric account number, events attributed to it, and recorded network addresses remain. Those addresses may allow a person to be recognized again.
+
+Your data copy includes analytics events whose actor is confirmed to be your account, including accounts merged into it. Using the same browser does not entitle you to another person's events, guest events or requests without a session.

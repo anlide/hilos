@@ -247,7 +247,7 @@ export function describeHilosLegalAgreement(agreement: HilosLegalAgreement) {
   if (agreement.standing === 'window' && agreement.deadline !== null) {
     notice = `${label} updated on ${formatHilosLegalDate(agreement.current.publishedOn)}. You have until ${formatHilosLegalDate(agreement.deadline)} to read the differences and decide.`
   } else if (agreement.standing === 'lapsed' && agreement.deadline !== null) {
-    notice = `${label} updated on ${formatHilosLegalDate(agreement.current.publishedOn)} and took effect on ${formatHilosLegalDate(agreement.deadline)}. You have not accepted this revision.`
+    notice = `${label} updated on ${formatHilosLegalDate(agreement.current.publishedOn)}. Your acceptance deadline passed on ${formatHilosLegalDate(agreement.deadline)}. You have not accepted this revision.`
   } else if (
     held !== null &&
     held.revisionId !== agreement.current.revisionId

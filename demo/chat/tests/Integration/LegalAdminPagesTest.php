@@ -411,7 +411,7 @@ final class LegalAdminPagesTest extends IntegrationTestCase
         $privacy = reset($window['rows'][0][PagePayload::slots]);
         $terms = reset($window['rows'][1][PagePayload::slots]);
         self::assertSame('Privacy policy', $privacy['documentLabel']);
-        self::assertSame('2026-10-05', $privacy['publishedOn']);
+        self::assertSame('2026-12-22', $privacy['publishedOn']);
         self::assertSame('Terms of use', $terms['documentLabel']);
         self::assertSame('2026-10-01', $terms['publishedOn']);
         self::assertCount(2, $response->payload->windows[ChatTableContext::hilosLegalSettings]['rows']);

@@ -76,7 +76,7 @@ test('registers after reading consent and inspects personal agreements history',
     await gotoPage(expect, page, '/profile/agreements')
     await expect(page.getByTestId('legal-agreement-state')).toHaveText([
       /^\s*Revision of 07\.10\.2026 · accepted .+\s*$/,
-      /^\s*Revision of 09\.10\.2026 · accepted .+\s*$/,
+      /^\s*Revision of 22\.12\.2026 · accepted .+\s*$/,
     ])
   })
 
@@ -151,9 +151,9 @@ test('registers after reading consent and inspects personal agreements history',
     )
     await expect(
       privacyHistory.getByTestId('legal-history-revision'),
-    ).toHaveCount(2)
+    ).toHaveCount(3)
     const privacyCurrent = privacyHistory.locator(
-      '[data-id="legal-history-revision"][data-revision="2026-10-09"]',
+      '[data-id="legal-history-revision"][data-revision="2026-12-22"]',
     )
     await expect(
       privacyCurrent.getByTestId('legal-history-current'),
@@ -239,7 +239,7 @@ test('returns from provider consent before accepting and signing in again', asyn
       /^\s*Revision of 07\.10\.2026 · accepted /,
     )
     await expect(privacy.getByTestId('legal-agreement-state')).toHaveText(
-      /^\s*Revision of 09\.10\.2026 · accepted /,
+      /^\s*Revision of 22\.12\.2026 · accepted /,
     )
 
     await logout(expect, page)

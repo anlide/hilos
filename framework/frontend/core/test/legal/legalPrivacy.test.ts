@@ -129,7 +129,7 @@ describe('the public Privacy schema and reader', () => {
       }),
     ).toMatchObject({
       state: 'guest',
-      line: 'Revision in force since 14.11.2026. Without an account there is nothing to accept.',
+      line: 'Revision in force since 05.10.2026. Without an account there is nothing to accept.',
       canAccept: false,
     })
     expect(

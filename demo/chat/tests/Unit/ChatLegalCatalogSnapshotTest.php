@@ -6,10 +6,15 @@ namespace Demo\Chat\Tests\Unit;
 
 use Demo\Chat\Hilos;
 use Demo\Chat\Legal\LegalCatalog;
+use Hilos\Auth\AccessLog\AccessLogPolicy;
 use Hilos\Legal\DeviationDirection;
 use Hilos\Legal\LegalCatalogResolver;
 use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalRevision;
+use Hilos\Legal\LegalSignificance;
+use Hilos\Legal\LegalStanding;
+use Hilos\Legal\LegalStandingResolver;
+use Hilos\Legal\LegalWire;
 use Hilos\Legal\StandardSetCatalog;
 use PHPUnit\Framework\TestCase;
 
@@ -54,11 +59,41 @@ final class ChatLegalCatalogSnapshotTest extends TestCase
         self::assertSame(
             [
                 LegalDocument::TERMS->value => ['2026-09-17' => 1, '2026-09-27' => 1, '2026-10-01' => 1],
-                LegalDocument::PRIVACY->value => ['2026-09-17' => 1, '2026-10-05' => 1],
+                LegalDocument::PRIVACY->value => ['2026-09-17' => 1, '2026-10-05' => 1, '2026-12-22' => 1],
             ],
             $published,
             'revision ids and the standard set version each adopts',
         );
+
+        $privacy = LegalCatalogResolver::latestRevision(LegalDocument::PRIVACY);
+        self::assertSame('2026-12-22', $privacy->id);
+        self::assertSame('2026-12-22', $privacy->publishedOn);
+        self::assertSame('2027-01-31', $privacy->effectiveOn);
+        self::assertSame(LegalSignificance::SUBSTANTIAL, $privacy->significance);
+
+        foreach ([
+            '2026-12-22' => LegalStanding::WINDOW,
+            '2027-01-30' => LegalStanding::WINDOW,
+            '2027-01-31' => LegalStanding::LAPSED,
+        ] as $today => $expectedStanding) {
+            $standing = LegalStandingResolver::standingOf(LegalDocument::PRIVACY, ['2026-10-05'], $today);
+            self::assertSame($expectedStanding, $standing->standing, $today);
+            self::assertSame('2027-01-31', $standing->deadline, $today);
+        }
+
+        $first = LegalStandingResolver::standingOf(LegalDocument::PRIVACY, ['2026-09-17'], '2026-12-22');
+        self::assertSame(LegalStanding::LAPSED, $first->standing);
+        self::assertSame('2026-10-05', $first->deadline);
+
+        $current = LegalStandingResolver::standingOf(LegalDocument::PRIVACY, ['2026-12-22'], '2027-01-31');
+        self::assertSame(LegalStanding::COVERED, $current->standing);
+        self::assertSame('2026-12-22', $current->held?->id);
+        self::assertNull($current->deadline);
+
+        $noAcceptance = LegalStandingResolver::standingOf(LegalDocument::PRIVACY, [], '2027-01-31');
+        self::assertSame(LegalStanding::NONE, $noAcceptance->standing);
+        self::assertNull($noAcceptance->held);
+        self::assertNull($noAcceptance->deadline);
     }
 
     /**
@@ -84,23 +119,58 @@ final class ChatLegalCatalogSnapshotTest extends TestCase
                 LegalDocument::PRIVACY->value => self::deviationsOf(LegalCatalogResolver::latestRevision(LegalDocument::PRIVACY)),
             ],
         );
+        self::assertFalse(AccessLogPolicy::keepsLog());
     }
 
-    /** The current legal text and the public static page tell the same analytics truth. */
+    /** The composed policy and the introduction describe current analytics and possible additions. */
     public function testPrivacyTextStatesTheAnalyticsException(): void
     {
         $revision = LegalCatalogResolver::latestRevision(LegalDocument::PRIVACY);
-        $texts = [];
-        foreach ($revision->deviations as $deviation) {
-            $texts[$deviation->clauseKey] = LegalCatalogResolver::text($deviation->textFile);
-        }
+        $clauses = LegalWire::clauses(LegalCatalogResolver::compose(LegalDocument::PRIVACY, $revision->id));
+        $texts = array_column($clauses, 'text', 'clauseKey');
         self::assertStringContainsString('Analytics still records', $texts[StandardSetCatalog::CLAUSE_ACCESS_LOG]);
-        self::assertStringContainsString('network addresses remain', $texts[StandardSetCatalog::CLAUSE_DELETION]);
-        self::assertStringContainsString('no automatic deletion period', $texts[StandardSetCatalog::CLAUSE_DELETION]);
+
+        $deletion = $texts[StandardSetCatalog::CLAUSE_DELETION];
+        foreach ([
+            'Each opening of a connection records the available IP address',
+            'the two connections can leave two addresses',
+            'Analytics also records HTTP requests handled by Hilos, including requests without a session',
+            'method, path, time, duration and response status when available',
+            'omits arbitrary request parameters and API request bodies',
+            'may in the future also retain the available IP address and browser and language details',
+            'may in the future record the source of an arrival on the site through a link',
+            'external referring domain and any available utm_source, utm_medium, utm_campaign, utm_term and utm_content',
+            'The full URL and other parameters are omitted',
+            'Internal navigation and reconnecting do not count as another arrival',
+            'may in the future record the time, key and operation of a saved setting change',
+            'Old and new setting values are omitted from analytics',
+            'no automatic deletion period for raw analytics',
+            'The 12-month retention period applies to the separate account access log',
+            'your numeric account number, events attributed to it, and recorded network addresses remain',
+            'addresses may allow a person to be recognized again',
+            'whose actor is confirmed to be your account, including accounts merged into it',
+            "another person's events, guest events or requests without a session",
+        ] as $promise) {
+            self::assertStringContainsString($promise, $deletion);
+        }
+
+        $previousClauses = LegalWire::clauses(LegalCatalogResolver::compose(LegalDocument::PRIVACY, '2026-10-05'));
+        $previousTexts = array_column($previousClauses, 'text', 'clauseKey');
+        $previousDeletion = $previousTexts[StandardSetCatalog::CLAUSE_DELETION];
+        self::assertStringContainsString('network addresses remain', $previousDeletion);
+        self::assertStringNotContainsString('utm_source', $previousDeletion);
+        self::assertStringNotContainsString('requests without a session', $previousDeletion);
+        self::assertStringNotContainsString('saved setting change', $previousDeletion);
+        self::assertSame($previousTexts[StandardSetCatalog::CLAUSE_ACCESS_LOG], $texts[StandardSetCatalog::CLAUSE_ACCESS_LOG]);
 
         $page = file_get_contents(dirname(__DIR__, 2) . '/frontend/src/views/Privacy/Privacy.vue');
         self::assertIsString($page);
         self::assertStringContainsString('records analytics', $page);
+        self::assertStringContainsString('including requests without a session', $page);
+        self::assertStringContainsString('may expand to', $page);
+        self::assertStringContainsString('cover referral sources', $page);
+        self::assertStringContainsString('saved setting changes', $page);
+        self::assertStringContainsString('The separate account access log is disabled.', $page);
         self::assertStringContainsString('network addresses remain', $page);
         self::assertStringContainsString('no automatic deletion period', $page);
         self::assertStringNotContainsString('No analytics', $page);

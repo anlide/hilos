@@ -41,6 +41,12 @@ final class LegalCatalog implements LegalCatalogProviderInterface
     /** @var string Substantial revision declaring analytics collection and retention */
     private const string PRIVACY_ANALYTICS_REVISION = '2026-10-05';
 
+    /** @var string Substantial revision covering possible extensions to analytics collection */
+    private const string PRIVACY_COLLECTION_REVISION = '2026-12-22';
+
+    /** @var string Acceptance deadline for holders of the preceding Privacy revision */
+    private const string PRIVACY_COLLECTION_DEADLINE = '2027-01-31';
+
     /** @var string Directory of the chat's deviation text files, one subdirectory per document */
     private const string TEXT_DIRECTORY = __DIR__ . '/Text';
 
@@ -180,6 +186,29 @@ final class LegalCatalog implements LegalCatalogProviderInterface
                             direction: DeviationDirection::STRICTER,
                             statement: 'Account deletion leaves numbered analytics events and network addresses',
                             textFile: self::TEXT_DIRECTORY . '/privacy/standard.deletion.2026-10-05.txt',
+                        ),
+                    ],
+                ),
+                new LegalRevision(
+                    document: LegalDocument::PRIVACY,
+                    id: self::PRIVACY_COLLECTION_REVISION,
+                    publishedOn: self::PRIVACY_COLLECTION_REVISION,
+                    setVersion: 1,
+                    significance: LegalSignificance::SUBSTANTIAL,
+                    effectiveOn: self::PRIVACY_COLLECTION_DEADLINE,
+                    deviations: [
+                        new Deviation(
+                            clauseKey: StandardSetCatalog::CLAUSE_ACCESS_LOG,
+                            direction: DeviationDirection::STRICTER,
+                            statement: 'The separate access log is disabled; analytics records use and addresses',
+                            textFile: self::TEXT_DIRECTORY . '/privacy/standard.access_log.2026-10-05.txt',
+                        ),
+                        new Deviation(
+                            clauseKey: StandardSetCatalog::CLAUSE_DELETION,
+                            direction: DeviationDirection::STRICTER,
+                            statement: 'Analytics may record referral sources, requests without a session and setting changes.'
+                                . ' Account deletion leaves numbered analytics events and network addresses',
+                            textFile: self::TEXT_DIRECTORY . '/privacy/standard.deletion.2026-12-22.txt',
                         ),
                     ],
                 ),

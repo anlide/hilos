@@ -49,7 +49,7 @@ final class LegalRevisionPagesTest extends IntegrationTestCase
     private const string VIEWER_NAME = 'Revision private viewer';
     private const string SUBJECT_NAME = 'Revision historical holder';
     private const string HISTORICAL_REVISION = '2026-09-17';
-    private const string CURRENT_REVISION = '2026-10-09';
+    private const string CURRENT_REVISION = '2026-12-22';
     private const array PARAMS = ['documentKey' => 'privacy', 'revisionId' => self::HISTORICAL_REVISION];
 
     private ?SignalRouter $previousRouter = null;
