@@ -24,6 +24,11 @@ The frontend specifics are split per view framework:
 [frontend-angular.md](frontend-angular.md). Everything below applies to all
 three.
 
+Public origins, language hosts, dedicated WebSocket origins, session cookie
+domains, and primary-address moves are covered in
+[installation-addresses.md](installation-addresses.md) — read it before wiring
+build and daemon environments for staging or production.
+
 Before writing backend code, read `agents.md` at the repo root — especially
 the **Contract approval gate**: a new project declares pages, agent types, and
 router defaults, which are gated contract surfaces.
@@ -193,7 +198,9 @@ ipv4_address: ${DOCKER_DAEMON_IP:?set DOCKER_DAEMON_IP in docker/.env}
 An installation takes one `/24` per environment on its host from
 `10.240.0.0/16` (`10.240.N.0/24`: database `.10`, daemon `.11`, nginx `.12`),
 plus its own `HILOS_DATA_ROOT` and published ports. `DemoStackComposeGuardTest`
-holds this for every demo.
+holds this for every demo. For the installation's public origins, language
+hosts, WebSocket URL, and session cookie domain, see
+[installation-addresses.md](installation-addresses.md).
 
 **PHP build context.** When copying a minimal demo's Dockerfile, preserve
 `COPY --from=hilos-event . /tmp/hilos-event/` and the following installer run.
@@ -449,8 +456,11 @@ The frontend is an independent consumer of the Hilos SDK: it pulls
   to serve assets outside the app root — so the Bootstrap-Icons font the view
   layer ships would 403 in dev (the production build inlines it, so this is
   dev-only and the e2e build never catches it).
-- One `HilosConnection` per app; URL = same-origin `/ws` (nginx proxies it in
-  test/prod); a `buildMismatch` listener calls `location.reload()`.
+- One `HilosConnection` per app; URL = same-origin `/ws` on the page's address
+  by default (nginx proxies it in test/prod; for a dedicated WebSocket origin or
+  multiple public hosts, see
+  [installation-addresses.md](installation-addresses.md)); a `buildMismatch`
+  listener calls `location.reload()`.
 - Stable-id selectors: interactive elements carry `data-id`; Playwright uses
   `testIdAttribute: 'data-id'`.
 - e2e runs against the BUILT artifact through the prod-parity nginx with a
@@ -478,3 +488,7 @@ scripts (containers only):
    `connected` through nginx `/ws`.
 4. `composer run test:down` leaves zero containers/networks behind.
 5. From the repo root, `composer run test:frontend:all` stays green.
+6. Before staging or production deployment (or a primary-origin move), verify
+   public installation addresses, proxy `Host`/`Origin` forwarding, outbound
+   links, static SEO files, and HTTP/WebSocket responses against
+   [installation-addresses.md](installation-addresses.md).

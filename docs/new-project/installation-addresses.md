@@ -1,0 +1,645 @@
+# Installation addresses
+
+How a Hilos installation declares its public browser origins, language hosts,
+dedicated WebSocket endpoint, and session cookie domain across the frontend
+build and every daemon node. Project scaffolding, Docker stacks, and baseline
+setup live in [README.md](README.md); view-framework specifics live in
+[frontend-vue.md](frontend-vue.md), [frontend-react.md](frontend-react.md), and
+[frontend-angular.md](frontend-angular.md).
+
+Declaring public addresses defines where an installation is served, not which
+capabilities it exposes: a public URL or path takes effect only when the project
+activates the corresponding feature in `FEATURES` on its `backend/Hilos.php`
+facade.
+
+## Available in this version vs. rollout across upcoming changes
+
+Public address configuration is moving from separate per-subsystem variables to
+one ordered installation list, `HILOS_ORIGINS`. Because that rollout lands
+incrementally across multiple changes, keep what works today distinct from what
+each upcoming change introduces.
+
+### Available in this version
+
+Today neither daemon startup preflight (`DaemonApplication`) nor the framework
+environment catalog (`EnvCatalogStub`) defines `HILOS_ORIGINS`. Daemon startup
+validates required catalog keys, `DefaultLanguage`, `LanguageAddresses`, and
+`SessionCookieDomain`, and each subsystem reads its own configuration:
+
+- **WebSocket endpoint:** same-origin `/ws` on the page's address by default in
+  Vue, React, and Angular. Vue and React builds accept `VITE_WS_URL` when the
+  socket lives on a separate origin ([frontend-vue.md](frontend-vue.md),
+  [frontend-react.md](frontend-react.md)); the current Angular template always
+  uses `/ws` on the page's own origin ([frontend-angular.md](frontend-angular.md)).
+- **Language hosts** (projects declaring `HilosFeature::I18N`):
+  `HILOS_LANGUAGE_HOSTS` and `HILOS_LANGUAGE_MAIN_HOST` on every daemon node.
+- **Session cookie domain:** `HILOS_SESSION_COOKIE_DOMAIN` on every daemon node
+  (unset or empty keeps host-only session cookies).
+- **WebAuthn passkeys:** `HILOS_WEBAUTHN_ORIGIN` (comma-separated exact allowed
+  origins) and `HILOS_WEBAUTHN_RP_ID` (bare relying-party domain without scheme
+  or port).
+- **Outbound email links, OAuth callback overrides, and build SEO origin:**
+  their existing per-feature variables and settings (`HILOS_MAGIC_LINK_URL`,
+  `HILOS_SECOND_FACTOR_CANCEL_URL`, `HILOS_STATUS_URL`, OAuth redirect URI
+  configuration, `HILOS_SITE_ORIGIN`, and static SEO files).
+
+### Rollout across upcoming changes
+
+Upcoming changes introduce `HILOS_ORIGINS` as one ordered list of public
+`scheme://host[:port]` origins delivered identically to the frontend build and
+to every daemon node (not in the code yet — HIL-2811), enforced at daemon
+startup before listening sockets open (not in the code yet — HIL-2812), and
+then adopted reader by reader.
+
+**Do not use a `HILOS_ORIGINS` block alone as a working configuration today.**
+Until `HILOS_ORIGINS` is delivered (not in the code yet — HIL-2811) and each
+individual reader switches over in its own change, keep the existing per-feature
+keys listed under *Available in this version* set alongside it.
+
+Every statement, table row, or example caption in this chapter that describes
+behavior not yet in the codebase carries `(not in the code yet — HIL-<n>)`
+naming the change that implements it. Markers always appear in prose or captions
+outside copyable configuration blocks so snippets stay clean to copy. Each
+implementing change verifies the wording against the code and removes its own
+marker in the same commit.
+
+## Walkthrough 1: Single-origin site
+
+The simplest production or staging deployment serves HTML pages, HTTP endpoints,
+and `/ws` WebSocket upgrades from a single public HTTPS address.
+
+In the target configuration, `HILOS_ORIGINS` holds one ordered, comma-separated
+list of public `scheme://host[:port]` origins — with no path, no query string,
+no fragment, and no trailing slash, using commas in the same list style that
+`HILOS_WEBAUTHN_ORIGIN` uses today (not in the code yet — HIL-2811). The first
+entry is the installation's primary public origin; in a multi-origin list,
+changing the order of entries changes which origin is primary and alters every
+link and artifact built from it (not in the code yet — HIL-2811).
+
+Target environment entry on the standard HTTPS port (not in the code yet — HIL-2811):
+
+```dotenv
+HILOS_ORIGINS=https://app.example.org
+```
+
+Target environment entry on a non-standard HTTPS port (not in the code yet — HIL-2811):
+
+```dotenv
+HILOS_ORIGINS=https://app.example.org:8443
+```
+
+Operational rules for `HILOS_ORIGINS`:
+
+- **Installation environment only, identical everywhere:** `HILOS_ORIGINS` lives
+  in the installation's environment — outside the database and with no per-node
+  variants. Pass the exact same value to the frontend build process and to every
+  daemon node before the first startup that requires it, without exposing the
+  rest of the server environment to the client bundle (not in the code yet — HIL-2811).
+- **Keep existing keys during the transition:** While `HILOS_ORIGINS` delivery
+  lands and individual subsystems migrate, retain the existing per-feature keys
+  (`HILOS_MAGIC_LINK_URL`, `HILOS_SECOND_FACTOR_CANCEL_URL`, `HILOS_STATUS_URL`,
+  `HILOS_WEBAUTHN_ORIGIN`, `HILOS_WEBAUTHN_RP_ID`, OAuth redirect configuration,
+  and `HILOS_SITE_ORIGIN`) until each reader's change replaces them (not in the code yet — HIL-2811).
+- **Startup validation before opening entrances:** Once startup enforcement is
+  active, the daemon refuses to start before opening any entrances if
+  `HILOS_ORIGINS` is missing or empty, contains a path, query, or fragment, has
+  an invalid port, or uses `http` when `APP_ENV` is `prod` or `staging` (not in the code yet — HIL-2812).
+  Supply clean `https://host` or `https://host:port` entries in `prod` and
+  `staging` rather than relying on implicit normalization (not in the code yet — HIL-2812).
+
+On a single-origin site today, `VITE_WS_URL` and `HILOS_SESSION_COOKIE_DOMAIN`
+stay unset. Browsers open `/ws` on the page's own origin, sending
+`Origin: https://app.example.org` and `Host: app.example.org` (or
+`Origin: https://app.example.org:8443` and `Host: app.example.org:8443` on port
+`8443`), and the daemon issues a host-only session cookie for that host.
+
+## Walkthrough 2: Language hosts and a separate WebSocket origin
+
+A multi-host installation within **one trusted project** can separate its
+primary application origin (`https://app.example.org`), its main language host
+(`www.example.org`), per-language hosts (`de.example.org`), and a dedicated
+WebSocket endpoint (`ws.example.org:8443`). Note that the main language host
+does not have to be the installation's primary origin.
+
+Target `HILOS_ORIGINS` list for the frontend build and every daemon node (not in the code yet — HIL-2811):
+
+```dotenv
+HILOS_ORIGINS=https://app.example.org,https://www.example.org,https://de.example.org,https://ws.example.org:8443
+```
+
+Each entry in that ordered list has a distinct role:
+
+- `https://app.example.org` stands **first**, so it is the installation's
+  primary public origin (not in the code yet — HIL-2811).
+- `https://www.example.org` and `https://de.example.org` are the browser page
+  origins for the main language site and the German site.
+- `https://ws.example.org:8443` is the dedicated WebSocket endpoint written as
+  an `https://` origin with its explicit `:8443` port and **without** `/ws` (not in the code yet — HIL-2811).
+
+### Language hosts vs. the primary origin
+
+In a project with `HilosFeature::I18N`, configure the language hosts in the
+daemon environment on every cluster node (active in this version):
+
+```dotenv
+HILOS_LANGUAGE_MAIN_HOST=www.example.org
+HILOS_LANGUAGE_HOSTS=de=de.example.org
+```
+
+Both variables take **bare host names only** — no scheme, no port, and no path —
+with one host per built-in language code, one language per host, and the same
+values on every node of a cluster. `HILOS_LANGUAGE_MAIN_HOST` is required once
+`HILOS_LANGUAGE_HOSTS` declares any pair and must not match any declared
+language host; a malformed value refuses daemon startup.
+
+Keeping `app.example.org` first in `HILOS_ORIGINS` while setting
+`HILOS_LANGUAGE_MAIN_HOST=www.example.org` splits language navigation from
+primary-origin links:
+
+- **Language switch from `de.example.org` (active in this version):** Choosing a
+  language that has its own host in `HILOS_LANGUAGE_HOSTS` sends the browser to
+  the same path on that language host without storing a language preference.
+  Choosing a language without a dedicated host of its own saves the ordinary
+  preference (on the session for a guest, on the account for a signed-in user)
+  and sends the browser to `HILOS_LANGUAGE_MAIN_HOST` (`www.example.org`).
+- **Outbound email links (target behavior):** Email links follow the first entry
+  of `HILOS_ORIGINS` (`https://app.example.org`) rather than
+  `HILOS_LANGUAGE_MAIN_HOST` — magic sign-in links (not in the code yet — HIL-2814),
+  second-factor removal cancellation links (not in the code yet — HIL-2815),
+  and Status subscription confirmation and unsubscribe links (not in the code yet — HIL-2816).
+  Today those three link builders still read `HILOS_MAGIC_LINK_URL`,
+  `HILOS_SECOND_FACTOR_CANCEL_URL`, and `HILOS_STATUS_URL`.
+- **Startup check against `HILOS_ORIGINS`:** Verifying at startup that
+  `HILOS_LANGUAGE_MAIN_HOST` and every host in `HILOS_LANGUAGE_HOSTS` are
+  covered by `HILOS_ORIGINS`, and logging a startup diagnostic line for that
+  coverage, is added separately (not in the code yet — HIL-2813).
+
+### Separate WebSocket origin and client headers
+
+For Vue and React frontends, point the client build at the dedicated WebSocket
+endpoint (active in this version; see [frontend-vue.md](frontend-vue.md) and
+[frontend-react.md](frontend-react.md)):
+
+```dotenv
+VITE_WS_URL=wss://ws.example.org:8443/ws
+```
+
+Vue and React pass `import.meta.env.VITE_WS_URL` to
+`createHilosConnection({ url: import.meta.env.VITE_WS_URL })`, defaulting to
+same-origin `/ws` when unset. The current Angular project template calls
+`createHilosConnection()` without `VITE_WS_URL` and always uses `/ws` on the
+page's own origin ([frontend-angular.md](frontend-angular.md)).
+
+Keep the two representations distinct: `VITE_WS_URL` is a full `wss://` endpoint
+URL ending in `/ws`, whereas `HILOS_ORIGINS` lists the socket host as an
+`https://` origin without `/ws` (`https://ws.example.org:8443`) (not in the code yet — HIL-2811).
+
+When a browser tab on `https://de.example.org` opens
+`wss://ws.example.org:8443/ws`, the WebSocket handshake carries two different
+host headers:
+
+- `Origin: https://de.example.org` — the page origin, which the daemon reads
+  (by bare hostname, ignoring scheme, port, and case) to recognize that the tab
+  is on the `de` language address.
+- `Host: ws.example.org:8443` — the WebSocket endpoint's host and port, which
+  the daemon reads when deciding the session cookie's `Domain` attribute.
+
+### Session cookie domain and its limits
+
+To share one session across `app.example.org`, `www.example.org`,
+`de.example.org`, and the WebSocket host `ws.example.org:8443`, declare the
+parent cookie domain on every daemon node (active in this version):
+
+```dotenv
+HILOS_SESSION_COOKIE_DOMAIN=example.org
+```
+
+`HILOS_SESSION_COOKIE_DOMAIN` is chosen separately from `HILOS_ORIGINS` and
+carries strict boundaries:
+
+- **Bare multi-label domain only:** Write `example.org` with no scheme and no
+  port (never an IP address or a single-label host, and never paired with a
+  `__Host-` session cookie name; daemon startup refuses invalid values). Leaving
+  `HILOS_SESSION_COOKIE_DOMAIN` empty keeps host-only session cookies.
+- **One subdomain trust zone:** Every host equal to `example.org` or under
+  `*.example.org` receives the `SameSite=Strict` session cookie (and its
+  rotation ticket cookie) with `Domain=example.org`. Because every subdomain
+  under `example.org` receives that session token, all hosts under the declared
+  domain must belong to one trusted project — never host untrusted or
+  third-party services under `HILOS_SESSION_COOKIE_DOMAIN`.
+- **Dependence on the WebSocket `Host` header — log coverage does not guarantee
+  shared sign-in:** At startup, an `I18N` daemon logs which of
+  `HILOS_LANGUAGE_MAIN_HOST` and `HILOS_LANGUAGE_HOSTS` fall under
+  `HILOS_SESSION_COOKIE_DOMAIN` (here `www.example.org (main)` and
+  `de.example.org`). That diagnostic inspects the declared page hosts only and
+  cannot see `VITE_WS_URL`. At runtime, `SessionCookieDomain::forHost()`
+  evaluates the incoming WebSocket request's `Host` header (`ws.example.org:8443`,
+  stripped of `:8443` to `ws.example.org`). Shared sign-in works only when the
+  socket's `Host` also equals or sits beneath `example.org` and the reverse
+  proxy forwards that public `Host` header intact; coverage in the startup log
+  line alone does not guarantee a shared session.
+- **No shared session across independent sites:** Listing unrelated registrable
+  domains together in `HILOS_ORIGINS` (not in the code yet — HIL-2811) never
+  merges their sessions or provides cross-site single sign-on. Browsers reject
+  cookie `Domain` values outside the request host's site and withhold
+  `SameSite=Strict` cookies on cross-site WebSocket connections, so independent
+  sites always keep separate sessions.
+
+## Walkthrough 3: Changing the primary origin and staging copies
+
+Moving an existing installation to a new primary public address is a different
+operation from standing up an independent staging copy of its database. Keep the
+two cases separate so a migration preserves existing user credentials while an
+isolated copy never inherits production domains.
+
+### Same installation vs. an isolated staging copy
+
+When migrating the **same installation** (or rehearsing that exact primary-origin
+change on a staging mirror of the cutover procedure), update the first entry of
+`HILOS_ORIGINS` from the previous primary origin to the new full origin,
+including any non-standard port.
+
+Previous primary origin of the installation (not in the code yet — HIL-2811):
+
+```dotenv
+HILOS_ORIGINS=https://old.example.org
+```
+
+Updated primary origin of the same installation (not in the code yet — HIL-2811):
+
+```dotenv
+HILOS_ORIGINS=https://new.example.net:8443
+```
+
+When running an **independent staging copy** — including a staging environment
+loaded from a separate copy of the production database — treat it as its own
+installation with its own environment, its own public origins, and its own
+passkey relying-party domain (`rpId`), never forcing the production passkey
+domain onto the copy (not in the code yet — HIL-2819).
+
+Independent staging copy configuration (not in the code yet — HIL-2811):
+
+```dotenv
+HILOS_ORIGINS=https://staging.example.org
+```
+
+During a primary-origin migration, **do not** recreate the installation from
+scratch, **do not** edit database rows by hand, and **do not** delete all
+registered passkeys at once.
+
+### Primary-origin migration sequence
+
+Use the following order when moving an existing installation from
+`https://old.example.org` to `https://new.example.net:8443`:
+
+1. **Prepare before switching:**
+   - **Determine the previous effective passkey domain (`rpId`):** Check the
+     domain under which passkeys were actually registered (`HILOS_WEBAUTHN_RP_ID`
+     today). It may have differed from the old primary host — for example, a
+     parent domain such as `example.org` when the primary host was
+     `old.example.org`. Keep that existing `rpId` for the migrated installation
+     rather than recalculating it from the new first origin (not in the code yet — HIL-2819).
+   - **Prepare domains, HTTPS, and reverse proxies:** Provision DNS, TLS
+     certificates, and reverse proxy routing for `https://new.example.net:8443`.
+     Keep HTTPS active on the `rpId` domain so its reverse proxy can forward the
+     single path `GET /.well-known/webauthn` to an allowed entrance of the
+     installation (not in the code yet — HIL-2820).
+   - **Pre-register the new OAuth callback URL:** Register the complete new
+     callback address — including the port,
+     `https://new.example.net:8443/auth/callback` — with every enabled OAuth
+     provider before changing the primary origin.
+   - **Audit legacy readers still active in this version:** Until each reader's
+     cutover change lands, verify the legacy per-feature variables and settings
+     alongside `HILOS_ORIGINS`. In particular, check whether a non-empty
+     `oauth_redirect_uri` setting is stored in the database, because today it
+     takes priority over `OAUTH_REDIRECT_URI` in the environment until the
+     single computed callback replaces both overrides (not in the code yet — HIL-2831).
+2. **Rebuild, redeploy, and restart all nodes:**
+   - Pass `HILOS_ORIGINS=https://new.example.net:8443` to the frontend build,
+     **rebuild and redeploy the static files**, and restart **every daemon node**
+     with that exact same `HILOS_ORIGINS` list (not in the code yet — HIL-2811).
+   - **Restarting daemon nodes without rebuilding and redeploying static files
+     does not fix already-emitted build outputs** (`robots.txt`, `sitemap.xml`,
+     prerendered `canonical` tags, or bundled client configuration).
+3. **Verify full URLs (including port) after cutover:**
+   - Check the resulting URLs and documents across every subsystem against the
+     full new primary origin `https://new.example.net:8443` (including `:8443`),
+     comparing them with the transition tables below — including
+     `https://new.example.net:8443/auth/magic?...` (not in the code yet — HIL-2814),
+     `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831),
+     `https://new.example.net:8443/sitemap.xml` in Vue/React prerender
+     (not in the code yet — HIL-2822) and Angular static SEO builds
+     (not in the code yet — HIL-2823), and `GET /.well-known/webauthn` on the
+     `rpId` domain (not in the code yet — HIL-2820).
+   - End-to-end verification of the live primary-origin update procedure across
+     an installation is tracked separately (not in the code yet — HIL-2839).
+
+## Subsystem transition and expected outputs
+
+The tables and notes below map each address-dependent subsystem from its active
+source today to its target behavior when the installation's primary (first)
+entry in `HILOS_ORIGINS` is `https://new.example.net:8443`. Every expected URL
+preserves the full primary origin including its explicit `:8443` port; markers
+in `<angle-brackets>` and `user%40example.org` are synthetic placeholders.
+
+### Emails and verification links
+
+| Outbound link | Active source today | When legacy source is retired | Expected output for `HILOS_ORIGINS=https://new.example.net:8443` |
+|---|---|---|---|
+| Magic sign-in link | `HILOS_MAGIC_LINK_URL` (`VerificationService` + `MagicLinkUrl::build()`) | Retired when the magic-link builder derives `/auth/magic` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2814) | `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>` (not in the code yet — HIL-2814) |
+| Second-factor removal cancel link ("it was not me") | `HILOS_SECOND_FACTOR_CANCEL_URL` (`SecondFactorResetNotifier::cancelUrl()`) | Retired when the cancel-link builder derives `/auth/second-factor/cancel` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2815) | `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>` (not in the code yet — HIL-2815) |
+| Status subscription confirm and unsubscribe links | `HILOS_STATUS_URL` (`StatusSubscriptionLink::fromEnvironment()`, validated as an `http`/`https` `/status` URL with no credentials, query, or fragment) | Retired when Status subscription links derive `/status` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2816) | `https://new.example.net:8443/status#status-confirm=<64-hex-token>` and `https://new.example.net:8443/status#status-unsubscribe=<64-hex-token>` (not in the code yet — HIL-2816) |
+
+Path, parameter, and session rules:
+
+- **Preserved parameters and fragments:** Magic sign-in links keep the existing
+  RFC-3986-encoded `email` (normalized lowercase address) and `token` query
+  parameters on `/auth/magic` (`AUTH_MAGIC_LINK_PATH`) (not in the code yet — HIL-2814).
+  Second-factor removal cancellation links keep the `token` query parameter on
+  `/auth/second-factor/cancel` (`AUTH_SECOND_FACTOR_CANCEL_PATH`) and work
+  without an authenticated session because the token in the link is the whole
+  proof (not in the code yet — HIL-2815). Status subscription confirmation and
+  unsubscribe links keep their 64-character hexadecimal secret strictly inside
+  the URL fragment (`#status-confirm=…` and `#status-unsubscribe=…`), never in
+  the query string or path (not in the code yet — HIL-2816).
+- **Two completion choices from one magic-link email:** Every magic-link email
+  carries both a clickable link and a 6-digit companion code for the same
+  sign-in request (`confirmMagicLink` vs. `confirmMagicLinkCode`):
+  - **Open the link on the primary site:** Clicking the link opens `/auth/magic`
+    on the primary origin (`https://new.example.net:8443` once migrated (not in the code yet — HIL-2814),
+    or `HILOS_MAGIC_LINK_URL` today) and signs in the session of that browser
+    tab on the primary site.
+  - **Enter the code in the originating tab:** Typing the 6-digit companion code
+    into the waiting screen completes sign-in directly inside the originating
+    tab on the address where the user started.
+- **Independent sessions do not merge:** Sign-in finishes only in the session of
+  whichever option the user completes. If the primary origin and the originating
+  tab sit on independent sites that do not share `HILOS_SESSION_COOKIE_DOMAIN`,
+  their sessions remain separate and are never combined.
+
+### Passkeys (WebAuthn)
+
+| Passkey surface | Active source today | Transition and retirement | Expected behavior for `HILOS_ORIGINS=https://new.example.net:8443` |
+|---|---|---|---|
+| Relying-party ID (`rpId`) | `HILOS_WEBAUTHN_RP_ID` — bare domain without scheme or port (`WebAuthnConfig::fromEnv()`, bound via `SHA-256(rpId)`) | Preserve the installation's previous `rpId` across a primary-origin migration instead of recalculating it from the first entry of `HILOS_ORIGINS`; give an independent staging copy its own `rpId` instead of imposing the production domain (not in the code yet — HIL-2819) | Migrated installation retains its previous `rpId` (for example, `old.example.org`); an isolated staging copy uses its own staging `rpId` (not in the code yet — HIL-2819) |
+| Related Origin Requests document | None | Public unauthenticated `GET /.well-known/webauthn` served over HTTPS on the `rpId` domain without requiring a session (not in the code yet — HIL-2820) | `200` `application/json` returning `{"origins":["https://new.example.net:8443"]}`, forwarded by the `rpId` domain's proxy for that path alone (not in the code yet — HIL-2820) |
+| Allowed ceremony origins (registration and sign-in) | `HILOS_WEBAUTHN_ORIGIN` — separate comma-separated list of exact origins (`WebAuthnConfig::isAllowedOrigin()`) | `HILOS_WEBAUTHN_ORIGIN` is retired when WebAuthn uses the entire `HILOS_ORIGINS` list for passkey registration and sign-in (not in the code yet — HIL-2821) | Registration and sign-in work across every entry in `HILOS_ORIGINS`; pre-migration passkeys work on `https://new.example.net:8443` in clients that support Related Origin Requests (not in the code yet — HIL-2821) |
+
+Operational boundaries for passkeys during and after a move:
+
+- **Preserving `rpId` without assuming its storage ahead of implementation:**
+  Existing passkeys are cryptographically bound to the `rpId` domain under which
+  they were registered. Moving an installation to `https://new.example.net:8443`
+  must keep that previous `rpId` rather than recomputing it from the new first
+  origin, whereas a separate staging copy of the database gets its own `rpId`
+  and never carries the production domain (not in the code yet — HIL-2819).
+  Where the preserved `rpId` is stored and how `HILOS_WEBAUTHN_RP_ID` is retired
+  are decided by that change — do not pre-create custom database rows or invent
+  a retirement mechanism ahead of it (not in the code yet — HIL-2819).
+- **Public `GET /.well-known/webauthn` on the `rpId` domain:** On the `rpId`
+  domain over HTTPS, `GET /.well-known/webauthn` must be reachable publicly
+  without a session and return `200` with `Content-Type: application/json` in
+  the W3C WebAuthn Level 3 Related Origin Requests format
+  (`https://www.w3.org/TR/webauthn-3/#sctn-related-origins`) (not in the code yet — HIL-2820).
+
+  Example `200` `application/json` response body for a single-entry list
+  `HILOS_ORIGINS=https://new.example.net:8443` (not in the code yet — HIL-2820):
+
+  ```json
+  {"origins":["https://new.example.net:8443"]}
+  ```
+
+  When the installation has moved away from the `rpId` host, keep HTTPS on the
+  former domain and configure its reverse proxy to forward **only** that exact
+  path (`/.well-known/webauthn`) to an allowed entrance of the installation (not in the code yet — HIL-2820).
+  Serving `/.well-known/webauthn` on the former domain does **not** grant the
+  old domain general admission as an application or WebSocket origin (not in the code yet — HIL-2820).
+  Re-verify `GET /.well-known/webauthn` through the former domain's proxy after
+  HTTP `421` host/origin refusal enforcement is turned on (not in the code yet — HIL-2832)
+  so the forwarded request still lands on an allowed entrance and returns `200`
+  `application/json` (not in the code yet — HIL-2820).
+- **Full origin list and client support limits:** Once WebAuthn reads the full
+  `HILOS_ORIGINS` list for both registration and authentication and retires
+  `HILOS_WEBAUTHN_ORIGIN`, an existing passkey registered under the preserved
+  `rpId` continues to authenticate after the move in clients that implement
+  Related Origin Requests (not in the code yet — HIL-2821). **Do not promise
+  support across all browsers:** Related Origin Requests support depends on the
+  user's browser, OS platform authenticator, and passkey manager; clients that
+  do not implement it cannot use a cross-domain `rpId` credential and fall back
+  to other enabled sign-in methods.
+
+### OAuth callbacks and provider settings
+
+In this version, OAuth callback resolution and popup return have two constraints
+to account for before any primary-origin change:
+
+- **Database setting takes priority over environment today:** In
+  `OAuthConfigResolver`, a non-empty `oauth_redirect_uri` setting persisted in
+  the database (`OAuthSettingsCatalog::REDIRECT_URI_KEY`) overrides the
+  project's `OAUTH_REDIRECT_URI` environment variable (an empty stored setting
+  falls back to `OAUTH_REDIRECT_URI`). Updating `OAUTH_REDIRECT_URI` in the
+  environment alone does nothing while a non-empty `oauth_redirect_uri` remains
+  saved in the database.
+- **Single-origin callback relay today:** Cross-origin OAuth return is not
+  available yet. Today `HilosOAuthCallbackPage.vue` posts the callback payload
+  with `opener.postMessage(payload, window.location.origin)`, and
+  `receiveOAuthReturn()` in `@hilos/core` (`oauthLogin.ts`) rejects any message
+  whose `event.origin` differs from `window.location.origin` or whose
+  `event.source` is not the popup window opened for that attempt. Both the tab
+  starting OAuth and `/auth/callback` must therefore run on the same origin
+  today.
+
+In the target rollout, OAuth separates **where the provider redirects** from
+**where the user's attempt finishes**, split across the changes below:
+
+1. **Provider return to the primary `/auth/callback`:** Every OAuth provider
+   redirects to `<primary-origin>/auth/callback` (`AUTH_OAUTH_CALLBACK_PATH`) —
+   for example, `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831).
+2. **Completion of the specific attempt in the originating tab:** Even when
+   sign-in or account linking started on another origin in `HILOS_ORIGINS` with
+   an independent browser session, the return to the primary `/auth/callback`
+   completes only that specific attempt inside the originating tab that started
+   it — for Vue sign-in (not in the code yet — HIL-2824), Vue account linking
+   (not in the code yet — HIL-2825), React sign-in and linking
+   (not in the code yet — HIL-2827), and Angular sign-in and linking
+   (not in the code yet — HIL-2828). If the originating tab was closed, the
+   outcome is dropped and never delivered to another tab or another user.
+
+| OAuth component | Active behavior today | Transition and retirement | Expected behavior for `HILOS_ORIGINS=https://new.example.net:8443` |
+|---|---|---|---|
+| Backend redirect URI resolution | Non-empty DB `oauth_redirect_uri` overrides `OAUTH_REDIRECT_URI` env var (`OAuthConfigResolver`) | Single computed callback URL replaces both `oauth_redirect_uri` and `OAUTH_REDIRECT_URI` while preserving all other provider settings (client IDs, secrets, enabled flags, endpoints) (not in the code yet — HIL-2831) | Daemon always resolves and sends `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831) |
+| Vue OAuth sign-in | Single-origin popup `postMessage` (`window.location.origin`) | Provider returns to primary `/auth/callback`; sign-in completes only for that attempt in the originating Vue tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2824) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating Vue tab completes sign-in (not in the code yet — HIL-2824) |
+| Vue OAuth account linking | Single-origin popup `postMessage` (`window.location.origin`) | Provider returns to primary `/auth/callback`; account linking completes only for that attempt in the originating Vue tab, and a closed tab never hands its result to another user (not in the code yet — HIL-2825) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating Vue tab completes account linking (not in the code yet — HIL-2825) |
+| React OAuth sign-in and account linking | Single-origin callback flow | Provider returns to primary `/auth/callback`; sign-in and account linking complete only for that attempt in the originating React tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2827) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating React tab completes sign-in or linking (not in the code yet — HIL-2827) |
+| Angular OAuth sign-in and account linking | Single-origin callback flow | Provider returns to primary `/auth/callback`; sign-in and account linking complete only for that attempt in the originating Angular tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2828) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating Angular tab completes sign-in or linking (not in the code yet — HIL-2828) |
+| Vue admin redirect URI display | Editable `oauth_redirect_uri` setting | Read-only field without editing; shows the currently effective redirect URI before backend cutover and the computed callback afterward (not in the code yet — HIL-2826) | Shows `https://new.example.net:8443/auth/callback` read-only once computed resolution is active (not in the code yet — HIL-2826) |
+| React admin redirect URI display | Editable `oauth_redirect_uri` setting | Read-only field without editing; shows the currently effective redirect URI before backend cutover and the computed callback afterward (not in the code yet — HIL-2829) | Shows `https://new.example.net:8443/auth/callback` read-only once computed resolution is active (not in the code yet — HIL-2829) |
+| Angular admin redirect URI display | Editable `oauth_redirect_uri` setting | Read-only field without editing; shows the currently effective redirect URI before backend cutover and the computed callback afterward (not in the code yet — HIL-2830) | Shows `https://new.example.net:8443/auth/callback` read-only once computed resolution is active (not in the code yet — HIL-2830) |
+
+At cutover, verify that three addresses match identically — including `https://`
+and `:8443`: the read-only callback URI displayed in the Vue
+(not in the code yet — HIL-2826), React (not in the code yet — HIL-2829), or
+Angular (not in the code yet — HIL-2830) admin, the redirect URI registered in
+every enabled provider's console, and the actual `redirect_uri` parameter sent
+on live OAuth requests (not in the code yet — HIL-2831).
+
+### Build outputs and static SEO files
+
+| Build artifact | Active source today | When legacy source is retired | Expected output for `HILOS_ORIGINS=https://new.example.net:8443` |
+|---|---|---|---|
+| Prerendered HTML `canonical` links, `robots.txt`, and `sitemap.xml` (Vue and React prerender) | `HILOS_SITE_ORIGIN` falling back to `https://localhost` (`@hilos/prerender` `resolveSiteOrigin()` and project `siteOrigin()` helpers) or hardcoded `https://localhost` in demo prerender scripts | `HILOS_SITE_ORIGIN` and `https://localhost` fallbacks stop determining the site address when prerender reads the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2822) | `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt`, `<loc>https://new.example.net:8443/...</loc>` in `https://new.example.net:8443/sitemap.xml`, and `https://new.example.net:8443/...` in emitted `canonical` links (not in the code yet — HIL-2822) |
+| Angular static SEO files (`public/robots.txt` and `public/sitemap.xml`) | Static `https://localhost` entries (`Sitemap: https://localhost/sitemap.xml` and `<loc>https://localhost/...</loc>`) | Hardcoded `https://localhost` entries in Angular static SEO files are replaced from the first entry of `HILOS_ORIGINS` during the build (not in the code yet — HIL-2823) | `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt` and `<loc>https://new.example.net:8443/...</loc>` entries in `https://new.example.net:8443/sitemap.xml` (not in the code yet — HIL-2823) |
+
+Build and verification rules:
+
+- **Restarting does not rewrite static files:** Because `robots.txt`,
+  `sitemap.xml`, and prerendered `<link rel="canonical">` tags are emitted at
+  build time, restarting daemon nodes without rebuilding and redeploying the
+  frontend leaves previously built URLs in place. Rebuild and redeploy static
+  assets whenever the first entry of `HILOS_ORIGINS` changes — including when
+  reordering an existing multi-origin list puts a different entry first.
+- **Check full URLs including port after changing or reordering origins:** After
+  rebuilding with `HILOS_ORIGINS=https://new.example.net:8443`, verify:
+  - `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt` for
+    Vue/React prerender (not in the code yet — HIL-2822) and Angular static
+    builds (not in the code yet — HIL-2823);
+  - `<loc>https://new.example.net:8443/...</loc>` entries (such as `/`,
+    `/about`, `/terms`, `/privacy`, `/license`) inside
+    `https://new.example.net:8443/sitemap.xml` for Vue/React prerender
+    (not in the code yet — HIL-2822) and Angular static builds
+    (not in the code yet — HIL-2823);
+  - already-emitted `<link rel="canonical" href="https://new.example.net:8443/...">`
+    tags carrying the full origin and `:8443` port (not in the code yet — HIL-2822).
+- **Same pages and indexing rules:** Switching build outputs to `HILOS_ORIGINS`
+  changes only the origin prefix; the set of public pages and the indexing rules
+  (`User-agent: *`, `Allow: /`) stay the same.
+
+## Proxy configuration before enforcement
+
+Prepare reverse proxies, internal file gateways, and local development proxies
+**before** HTTP and WebSocket host/origin enforcement is turned on, so every
+proxied HTTP request and `/ws` upgrade reaches the daemon with the visitor's
+public `Host` (including any non-standard port) and client-supplied `Origin`
+intact (not in the code yet — HIL-2817).
+
+Header-forwarding and boundary rules:
+
+- **Preserve external `Host` (with port) and incoming `Origin` everywhere:**
+  Forward the external `Host` header — keeping its explicit `:port` whenever the
+  public origin uses a non-standard port — and pass through any incoming
+  `Origin` header unchanged on HTTP endpoints (including readiness probes,
+  `/_hilos/file`, `/_hilos/data-export`, `/_hilos/legal-acceptances-export`,
+  `/.well-known/webauthn`, and optional project HTTP routes) and on `/ws`
+  WebSocket upgrades (not in the code yet — HIL-2817). Apply the same rule to
+  development proxies and internal file-serving gateways so readiness checks and
+  file downloads preserve the public `Host` and port in local and test
+  environments as well (not in the code yet — HIL-2817).
+- **Never widen `HILOS_ORIGINS` with internal service addresses:**
+  `HILOS_ORIGINS` declares public installation entrances only (not in the code yet — HIL-2811).
+  Do not add Docker service names, upstream container addresses, or loopback
+  proxy targets (for example, `http://chat-local:8090`,
+  `http://chat-local:8092`, or `http://chat-files-local`) to the origin list to
+  make proxied requests pass; fix proxy header forwarding instead (not in the code yet — HIL-2817).
+- **Do not copy `$host` or `changeOrigin: true` as port-preserving defaults:**
+  Inspect current demo proxy configurations carefully rather than copying them
+  verbatim when non-standard ports or host checks are involved:
+  - **Nginx (`demo/chat/docker/nginx.conf.template`):** Today the proxied
+    locations (`/_hilos/data-export`, `/_hilos/legal-acceptances-export`, `/ws`,
+    and `/_hilos/file`, as well as `/_hilos/file` in
+    `demo/chat/docker/nginx.files-local.conf`) set `proxy_set_header Host $host;`.
+    In nginx, `$host` strips any port from the incoming `Host` header (unlike
+    `$http_host`, which preserves `host:port`), turning
+    `Host: app.example.org:8443` or `Host: ws.example.org:8443` into bare
+    `app.example.org` or `ws.example.org`. Do not copy `$host` assuming it
+    preserves a non-standard port; updating the proxy templates to preserve the
+    external `Host` with its port and the incoming `Origin` is tracked
+    separately (not in the code yet — HIL-2817).
+  - **Vite development proxy (`demo/chat/frontend/vite.config.ts`):** Today the
+    proxied HTTP entries (`/status-data`, `/_hilos/data-export`,
+    `/_hilos/legal-acceptances-export`, and `/_hilos/file`) set
+    `changeOrigin: true` (while `/ws` sets `ws: true` without `changeOrigin`).
+    In Vite's proxy, `changeOrigin: true` rewrites the outgoing `Host` header to
+    the internal target container's host and port (such as `chat-local:8090` or
+    `chat-files-local`), discarding the browser's external host and port. Do
+    not copy `changeOrigin: true` assuming it preserves the external `Host` and
+    port; updating development and file proxies to keep the external `Host`
+    (with port) and `Origin` is part of the same proxy preparation change (not in the code yet — HIL-2817).
+- **Narrow forwarding on a former `rpId` domain:** When a migrated installation
+  serves `GET /.well-known/webauthn` on its previous passkey `rpId` domain, the
+  reverse proxy on that former domain forwards **only** that exact path to an
+  allowed entrance of the installation (not in the code yet — HIL-2820), so the
+  daemon receives an allowed `Host` without admitting the retired domain as a
+  general HTTP or WebSocket origin.
+- **Project-owned web-server and domain duties:** DNS records, TLS certificates,
+  virtual-host `server_name` blocks, `www` vs. bare-domain canonicalization,
+  HTTP-to-HTTPS or host-to-host redirects, and web-server static or error pages
+  stay under the project's and operator's control.
+
+## Final stage: HTTP and WebSocket host/origin enforcement
+
+Turn on HTTP and WebSocket host/origin refusals **last** — after `HILOS_ORIGINS`
+is delivered identically to the frontend build and every daemon node (not in the code yet — HIL-2811),
+validated at startup (not in the code yet — HIL-2812), adopted by link, auth,
+and build readers, and backed by proxies that preserve the external `Host` (with
+port) and `Origin` (not in the code yet — HIL-2817).
+
+Today neither `HttpClient::processSingleHttpRequest()`
+(`framework/backend/Socket/Client/HttpClient.php`) nor
+`WebSocketClient::handleHandshake()`
+(`framework/backend/Socket/Client/WebSocketClient.php`) rejects requests whose
+`Host` or `Origin` falls outside `HILOS_ORIGINS`. Once final-stage enforcement
+lands:
+
+- **HTTP requests** check `Host` and any present `Origin` against
+  `HILOS_ORIGINS` on every request before route dispatch or agent parking (not in the code yet — HIL-2832).
+- **WebSocket upgrades** check `Host` and any present `Origin` against
+  `HILOS_ORIGINS` during the HTTP handshake before sending
+  `101 Switching Protocols`, minting or rotating a session token, or creating a
+  session (not in the code yet — HIL-2833). Because refusal happens on the HTTP
+  upgrade request before `101`, the server returns an HTTP status response and
+  **never sends a WebSocket refusal frame** (not in the code yet — HIL-2833).
+
+### HTTP and WebSocket response summary
+
+| Surface and route | Incoming `Host` | Incoming `Origin` | Daemon response / next step |
+|---|---|---|---|
+| Any HTTP route (including mounted `POST /mcp`) | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before route handling; `Host` takes priority over `Origin` (not in the code yet — HIL-2832) |
+| WebSocket upgrade (`/ws`) | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
+| HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused immediately with HTTP `421 Misdirected Request` before route handling (not in the code yet — HIL-2832) |
+| Opt-in `POST /mcp` route when mounted by the project (not in the code yet — HIL-2724) | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Narrow exception: refused with HTTP `403 Forbidden` instead of `421` (applies only when the project mounts `POST /mcp`) (not in the code yet — HIL-2832) |
+| WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
+| Any HTTP route (including `GET /.well-known/webauthn` (not in the code yet — HIL-2820) or mounted `POST /mcp` (not in the code yet — HIL-2724)) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
+| WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary WebSocket upgrade and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
+| Any HTTP route | Allowed by `HILOS_ORIGINS` | Present, matches the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
+| WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` (for example, `ws.example.org:8443`) | Present, matches the same or another entry in `HILOS_ORIGINS` (for example, `https://de.example.org` in Walkthrough 2) | Passes the host/origin gate and proceeds to ordinary WebSocket upgrade, session, and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
+
+Key rules when reading or testing these responses:
+
+- **`Host` takes priority over `Origin`:** On HTTP requests, an unrecognized
+  `Host` returns `421` even when `Origin` is also invalid — including on
+  `POST /mcp`, where a foreign `Host` returns `421` rather than `403` (not in the code yet — HIL-2832).
+  On `/ws` upgrades, an unrecognized `Host` likewise returns `421` on the HTTP
+  handshake before `101` even when `Origin` is also invalid (not in the code yet — HIL-2833).
+- **Narrow `403` exception on `POST /mcp` only when mounted:** When a project
+  mounts the opt-in `POST /mcp` route (not in the code yet — HIL-2724), an
+  allowed `Host` paired with a foreign `Origin` returns `403` instead of `421` (not in the code yet — HIL-2832).
+  Mentioning `POST /mcp` here does not enable or promise Site MCP on every site:
+  projects that do not mount `POST /mcp` have no `/mcp` endpoint.
+- **Two different allowed entries from `HILOS_ORIGINS` are valid together:** On
+  WebSocket upgrades, `Host` may match one entry in `HILOS_ORIGINS` while
+  `Origin` matches another — as in Walkthrough 2, where a page on
+  `https://de.example.org` opens `/ws` with `Origin: https://de.example.org` and
+  `Host: ws.example.org:8443` (not in the code yet — HIL-2833). The same holds
+  on HTTP requests when a cross-origin request between two entries of
+  `HILOS_ORIGINS` sends both headers (not in the code yet — HIL-2832).
+- **Passing the gate does not guarantee `200` or `101`:** An allowed `Host`
+  with an absent or allowed `Origin` only clears the host/origin check. The
+  request still has to satisfy normal route existence, HTTP method, payload
+  limits, session or bearer authentication, WebSocket upgrade headers, and
+  protected-mode admission.
+- **Re-verify `GET /.well-known/webauthn` after enabling `421`:** On an
+  installation that migrated away from its passkey `rpId` domain, test
+  `GET /.well-known/webauthn` on the `rpId` domain again once HTTP `421`
+  enforcement is active (not in the code yet — HIL-2832) to confirm that the
+  former domain's proxy forwards that single path to an allowed entrance and
+  still returns `200` `application/json` (not in the code yet — HIL-2820).
