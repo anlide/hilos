@@ -1,20 +1,23 @@
-# Analytics: Node Journals And One Writer
+# Analytics: Phase 1 Raw Source Facts And One Writer
 
 Read this before touching `Hilos::$ac` or anything under
 `framework/backend/Core/Analytics/`, before adding an analytics event, and before
 writing into an `hilos_analytics_*` table from anywhere or reading these tables
-for the admin analytics section.
+for the admin analytics section. For the rules on counting published visits
+by hour and day, see [Visit Cube](#visit-cube).
 
 ## The Rule
 
-**The analytics tables are written by one agent, the cluster's writer, and by
-nobody else. Any agent may read them.**
-Every other process hands its events to the **journal agent of its node**, which
-keeps them in files until the writer has them in the database. This is the frame
-the owner set when P-415 was taken apart (26.09.2026): analytics is written into
-the database by dedicated monopolistic agents, no other process touches its
-tables, the node's journal guarantees that what reached it will be written now or
-later, and the writer does not care which node it stands on.
+**For the raw source facts produced by the Phase 1 collection chain below, the
+cluster's writer is the sole database writer. No other agent or process writes
+those raw tables. Any agent may read them.**
+Source processes send batches to the **journal agent of their node**. The
+journal agent appends batches to its local journal, and the cluster's writer
+loads ready files from the nodes wherever the writer is placed. The writer
+commits the loaded facts, accounted losses and file receipt [in one transaction](#loading).
+Receiving a batch alone leaves database delivery and coverage unconfirmed.
+The [journal ceiling and write failures](#the-ceiling-and-the-account-of-losses),
+[freeze](#the-freeze) and [accepted crash losses](#settled--do-not-reopen) still apply.
 
 On 04.10.2026 the owner opened the reading side: the admin section reads the raw
 tables with raw SQL. Entities over analytics are a Phase-2 question (HIL-1402):
@@ -22,7 +25,7 @@ tables with raw SQL. Entities over analytics are a Phase-2 question (HIL-1402):
 two". A change another subsystem needs in these tables goes through the writer,
 never around it.
 
-The four leaves below built [the chain](#the-chain). See
+The four leaves below built the [current Phase 1 collection chain](#the-chain). See
 [Collection and Storage](#collection-and-storage) for what reaches the tables
 and [The Admin Section](#the-admin-section) for what the reader sees. Wherever
 this document describes planned behavior, [mark each sentence](../rule-authoring.md#a-rule-written-ahead-of-its-code)
@@ -914,6 +917,314 @@ are illustrative and imply no sequence.
   events, counts and links with a clean calculation, allowing different
   fresh numbers for different publication histories (not in the code yet — HIL-2748).
 
+## Visit Cube
+
+Today's [Overview](#the-section-and-its-phase-1-screens) counts browser
+sessions using [period starts in the reader's zone](time-zones.md#analytics-calendar-period-starts).
+The page holds its first valid snapshot. The rules below apply the
+[research design for calculated results](calculated-results.md#scope-and-status)
+to visits. They specify no schema, locking mechanism or callable API.
+
+### From published visits to summaries
+
+- One owner [publishes visits](#corrections-and-visit-numbers) together
+  with their events, links, counts, applied rule and cutoff
+  (not in the code yet — HIL-2748).
+- Run one **cube agent** per cluster in its own process as the sole writer
+  of the cube, its progress and readiness (not in the code yet — HIL-2847).
+- Read the published [Browser Visits](#browser-visits) result as it stands,
+  without reconstructing sessions, gaps, actors or visit numbers from raw
+  events (not in the code yet — HIL-2847).
+- Build history in bounded portions without holding up collection or visit
+  publication, and exclude the cube agent's own service traffic from analytics
+  (not in the code yet — HIL-2847).
+- Run one **summary agent** per cluster in a separate process as the sole
+  writer of summaries, their progress and readiness (not in the code yet — HIL-2850).
+- Build summaries from the ready cube and exclude the summary agent's
+  own service traffic from analytics (not in the code yet — HIL-2850).
+
+The [single-writer rule](truth-source.md#core-rule) reserves changes to
+each input for its owner. The [research design](calculated-results.md#superseded-work-and-cluster)
+limits the raw SQL exception to raw data and cube building.
+Write the finished summary tables through the [ORM](../orm/db-collection.md#finding-existing-logic)
+(not in the code yet — HIL-2850).
+
+### Project hours and days
+
+- Use the effective [project zone](time-zones.md#server-utc-and-the-project-zone)
+  and express each real calendar hour and day as `[L, N)` in UTC epoch
+  milliseconds, from its first existing instant to the start of the next
+  such period (not in the code yet — HIL-2842).
+- Distinguish repeated local hours by absolute interval and offset, and
+  omit a skipped hour entirely instead of reporting zero
+  (not in the code yet — HIL-2842).
+- Follow actual transitions, including half-hour changes and days lasting
+  23 or 25 hours, without assuming a fixed period length
+  (not in the code yet — HIL-2842).
+
+### Counting a visit once per period
+
+Count distinct published visits in one hourly cube, grouped by the real
+hour interval and by status (guest or signed in)
+(not in the code yet — HIL-2843).
+Keep identities, addresses and action contents out of the cells
+(not in the code yet — HIL-2843).
+
+For a cutoff before `L` there is no answer for that period
+(not in the code yet — HIL-2843).
+Otherwise require continuous coverage from `L` through
+`R = min(N − 1 ms, cutoff)` inclusive (not in the code yet — HIL-2843).
+The following quantities describe the information needed for the calculation,
+without prescribing database fields.
+
+| Per group | Distinct visits to count |
+|---|---|
+| Starts | Visits starting from `L` through `R` inclusive (not in the code yet — HIL-2843) |
+| Carried in | Visits starting **before** `L` and still present at `L`, including a close exactly at `L` (not in the code yet — HIL-2843) |
+| Hour | Add the two disjoint counts for that hour (not in the code yet — HIL-2843) |
+| Day | Sum only the **starts** in the day's hours through the common cutoff and add visits carried into the **day** once (not in the code yet — HIL-2850) |
+
+- For a confirmed close this gives the [intersection rule](#reading-visits)
+  `start ≤ R` and `end ≥ L` (not in the code yet — HIL-2843).
+- A close at 11:00 touches the 11:00 hour, while a start at 11:00 contributes
+  nothing to the 10:00 hour (not in the code yet — HIL-2843).
+- Require coverage from the day's start through its own `R`, including
+  any partial last hour, and never sum hourly totals
+  (not in the code yet — HIL-2850).
+- For both the current hour and the current day say through which instant
+  the answer holds (not in the code yet — HIL-2851).
+
+**Evidence at the boundary**
+
+- Count a confirmed open visit through the cutoff and advance its contribution
+  with that cutoff, even across midnight without another event
+  (not in the code yet — HIL-2849).
+- An [unknown end](#presence-in-one-browser-session) alone proves no further
+  presence (not in the code yet — HIL-2843).
+- Withhold the exact count for a period and group if possible ends give
+  different contributions (not in the code yet — HIL-2843).
+- If all possible ends agree, keep the count and flag the incomplete
+  evidence (not in the code yet — HIL-2843).
+- Follow the [published actor](#who-acted-and-what-counts), counting a
+  takeover for the administrator and leaving the target out
+  (not in the code yet — HIL-2843).
+- Expose a gap in the breakdown when the participant is unknown, without
+  treating that participant as a guest or creating a visit from an action
+  with no proven actor (not in the code yet — HIL-2843).
+
+### Coverage and lag
+
+[Loading](#loading) commits a file's facts, recorded losses and receipt
+together. Replaying a marked file adds nothing. The receipt identifies
+`(node_id, file_name)` and records load time in `loaded_ts`. Files from
+[different nodes](#across-nodes) can overlap in event time, so that receipt
+alone proves no continuous interval. The [accepted losses](#settled--do-not-reopen)
+still apply.
+
+- Establish a continuous interval processed across all required nodes,
+  then establish how much of that input the published visits incorporate
+  (not in the code yet — HIL-2845).
+- Advance through confirmed quiet time, but never take an unreachable node
+  as proof of silence or a newer file as proof that a gap is covered
+  (not in the code yet — HIL-2845).
+- Distinguish a known loss from an unknown coverage boundary and allow
+  later corrections inside confirmed coverage (not in the code yet — HIL-2845).
+- With the ready cube, confirm the continuous portion of a specific visit
+  publication that the cube has processed, stopping at the first gap even
+  if a later portion is ready (not in the code yet — HIL-2847).
+- With the ready summaries, confirm the continuous portion of a specific
+  cube publication that the summaries have processed, stopping at the first
+  gap even if a later portion is ready (not in the code yet — HIL-2850).
+- Report each calculation's history bounds, state and lag behind its own
+  input, and the cube's lag behind collection as well (not in the code yet — HIL-2852).
+- Keep unknown lag distinct from zero and show pending corrections even
+  when the cutoffs agree (not in the code yet — HIL-2852).
+
+For example, assume continuous coverage from midnight on 15 January 2026
+UTC, with collection and published visits through 14:32, the cube through
+14:30 and summaries through 14:00. The cube trails both visits and collection
+by 2 minutes and the summaries trail the cube by 30 minutes
+(not in the code yet — HIL-2852).
+
+With visits confirmed through 14:32, if the cube's portion starting at 14:10
+is still unapplied, the cube's confirmed coverage stops before 14:10 even
+after a later portion finishes (not in the code yet — HIL-2847).
+The summaries' coverage from that cube publication also stops before 14:10
+(not in the code yet — HIL-2850).
+In a separate case, if visits and cube are both through 14:32 and a visit
+correction is still pending at the cube, report the pending correction
+alongside the zero time lag (not in the code yet — HIL-2852).
+
+### Passing on a correction
+
+Under [Related Records](../signals/work-in-portions.md#related-records)
+each owner commits related changes in one local transaction. No transaction
+spans owners and a rollback produces no announcement.
+
+1. With the visit publication, durably record both sides of each change,
+   including retired numbers, old and new intervals and any change of group
+   (not in the code yet — HIL-2844).
+2. Update every hour touched by either side, removing the old contribution,
+   adding the new one and clearing any group that becomes empty
+   (not in the code yet — HIL-2848).
+3. Confirm which corrections from the visit publication have been applied
+   in the same commit as the cube result and its coverage, leaving any
+   concurrent correction pending until included
+   (not in the code yet — HIL-2848).
+4. In the summaries, replace the affected hours and days, both groups and
+   the data cutoff together from one ready cube publication, even when a
+   correction leaves the cutoff unchanged (not in the code yet — HIL-2850).
+   Commit the summaries' own confirmed coverage and applied-correction state
+   with that replacement
+   (not in the code yet — HIL-2850).
+
+| Handoff | After commit | Automatic recovery even if the notice is lost |
+|---|---|---|
+| Visits to cube | After a visit correction or confirmed coverage advance, including an advance without new actions or changes to visit rows, send a notice only to wake the cube agent (not in the code yet — HIL-2853). Duplicate or reordered notices have no second effect (not in the code yet — HIL-2853). | Find pending corrections and confirmed coverage advances in the committed visit publications, including advances without new actions or changes to visit rows (not in the code yet — HIL-2853). Catch up without waiting for another visit, polling every tick or requiring a manual start (not in the code yet — HIL-2853). |
+| Cube to summaries | Only wake the summary agent, with no second effect on duplicate or reordered notices (not in the code yet — HIL-2854) | Find new committed cube publications and catch up the summaries without waiting for another visit, polling every tick or requiring a manual start (not in the code yet — HIL-2854) |
+
+### Attempts and publication
+
+See [handover](calculated-results.md#superseded-work-and-cluster) and
+[recovery after failure](../signals/work-in-portions.md#after-a-failure).
+Under [the storage rules](../framework-first.md), durable facts belong in
+the database. Process memory and [runtime state](../runtime/rt-context.md#rtcontext-vs-dbcontext)
+are lost on restart.
+
+| Obligation | Cube | Summaries |
+|---|---|---|
+| Survive restart | Preserve the actual basis, current attempt and completed work (not in the code yet — HIL-2846) | Preserve the basis, completed work and an independent current attempt tied to one specific cube publication (not in the code yet — HIL-2850) |
+| Write data, progress or readiness | Allow only the current cluster owner on the current cube attempt, excluding a former owner or superseded attempt even on the same basis (not in the code yet — HIL-2846) | Allow only the current summary owner on the current attempt, excluding earlier work even on an identical basis and cutoff (not in the code yet — HIL-2850) |
+| Unfinished whole | Discard all unfinished portions unseen and start again from published visits without a saved cursor (not in the code yet — HIL-2846) | Discard all unfinished portions unseen and start again from the ready cube without a saved cursor (not in the code yet — HIL-2850) |
+
+### What a reader can use
+
+Read the finished summary tables through the ORM and take the count,
+breakdown, applied rule, step, zone, UTC calendar boundaries, coverage and
+cutoff from **one publication** (not in the code yet — HIL-2851).
+Use its confirmed cutoff as the data date, independent of load, publication
+and read times (not in the code yet — HIL-2851).
+Compare with the [visit list](#reading-visits) only for the same absolute
+interval and published visit state, counting every matching visit even
+beyond 500, regardless of the visible window or the `500+` label
+(not in the code yet — HIL-2851).
+
+Apply [Part Or Whole](../signals/work-in-portions.md#part-or-whole) and
+the [reset design](calculated-results.md#invalidate-build-publish).
+
+| State of the requested result | Answer |
+|---|---|
+| Waiting for the first whole result | Waiting, with no count or data date (not in the code yet — HIL-2851) |
+| Period outside confirmed coverage | Uncovered, with no count (not in the code yet — HIL-2851) |
+| Incomplete evidence | Show the incompleteness and withhold any count the evidence leaves undecided (not in the code yet — HIL-2851) |
+| Failure with no valid whole result | Failure, with no count or data date (not in the code yet — HIL-2851) |
+| Ready, covered and empty | Only this result warrants **0** with its data date (not in the code yet — HIL-2851) |
+| Ordinary catch-up or correction on a valid basis, including a failed replacement | Keep the last whole answer with **its own** date and show the new work's state separately (not in the code yet — HIL-2851) |
+| Accepted reset of this result | No old count or date, even on failure, a return to the former settings or completion of the cube alone (not in the code yet — HIL-2871) |
+
+- Keep the last valid summary intact until its replacement commits as a
+  whole (not in the code yet — HIL-2850).
+- A project-zone change on restart affects every current cube and its
+  dependent summaries (not in the code yet — HIL-2868).
+- Limit a definition change to its dependents and leave shared results
+  intact on a personal zone change (not in the code yet — HIL-2868).
+- At acceptance of a reset invalidate the affected results, progress and
+  readiness together (not in the code yet — HIL-2869).
+- Serve an affected summary again only once a whole replacement for the
+  current attempt is ready (not in the code yet — HIL-2871).
+
+HIL-2866 and HIL-2337 cover the detailed redefinition and rebuild procedure.
+
+### Hour and day examples
+
+Each row in the first table is independent. Assume a UTC project, full coverage
+from 15 January 2026 00:00Z through the cutoff on 16 January at 23:59:59.999Z,
+and ready results. Visits start on the 15th. Times omit zero seconds and
+milliseconds. Hours and days appear in chronological order.
+The [participant examples](#examples) explain the last two rows.
+
+| Input | Hourly cube | Daily summary |
+|---|---|---|
+| Guest 10:50–11:10 | 10:00 and 11:00 hours — 1, 1 (not in the code yet — HIL-2843) | 15 January — 1 (not in the code yet — HIL-2850) |
+| Guest 10:50–11:10 plus a separate guest visit 11:15–11:20 | 10:00 and 11:00 hours — 1, 2 (not in the code yet — HIL-2843) | 15 January — 2 (not in the code yet — HIL-2850) |
+| Signed in 23:50–00:10 | 23:00 and 00:00 hours — 1, 1 (not in the code yet — HIL-2843) | 15 and 16 January — 1, 1 (not in the code yet — HIL-2850) |
+| Guest from 09:00, failed sign-in, success at 09:05, disconnect at 09:10 without return | 09:00 hour — 1 guest and 1 signed in, total 2 (not in the code yet — HIL-2843) | 1 guest and 1 signed in, total 2 (not in the code yet — HIL-2850) |
+| Administrator 10:00–10:10, takeover 10:05–10:08 | 10:00 hour — 3 signed-in visits by the administrator, 0 by the target (not in the code yet — HIL-2843) | 3 signed-in visits by the administrator, 0 by the target (not in the code yet — HIL-2850) |
+
+**Still connected at midnight.** Keep the signed-in connection from 23:50
+open without further actions. For this variant coverage runs from 15 January
+2026 00:00 UTC through each stated cutoff.
+
+| Cutoff | Hourly contribution | Daily calculation | Ready daily answer |
+|---|---|---|---|
+| 15 January 23:55Z | 1 in the 23:00 hour (not in the code yet — HIL-2849) | One start gives 1 for the 15th (not in the code yet — HIL-2850) | Show the ready count for the 15th as of 23:55Z (not in the code yet — HIL-2851). The 16th has no answer at this cutoff (not in the code yet — HIL-2851). |
+| 16 January 00:05Z | 1 in the 00:00 hour without a new start (not in the code yet — HIL-2849) | Zero starts plus one visit carried in gives 1 for the 16th (not in the code yet — HIL-2850) | Show the ready count for the 16th as of 00:05Z (not in the code yet — HIL-2851) |
+
+When coverage advances to 00:05Z with the same visit rows, the cube agent
+finds the advance in the committed visit publication even if the notice is
+lost (not in the code yet — HIL-2853).
+Once the cube publishes its new result, the summary agent finds that
+publication and catches up (not in the code yet — HIL-2854).
+
+**Repeated hour.** Assume full coverage of 25 October 2026 in
+`Europe/Warsaw`, from 24 October 22:00Z through the cutoff on 25 October
+at 22:59:59.999Z. One guest visits on 25 October from 00:50Z to 01:10Z,
+locally 02:50 +02:00 to 02:10 +01:00.
+
+- The 25-hour day has two 02:00 hours starting at 00:00Z and 01:00Z
+  respectively (not in the code yet — HIL-2842).
+- Each hour counts 1 guest visit (not in the code yet — HIL-2843).
+- The ready summary for 25 October counts 1 guest visit (not in the code yet — HIL-2850).
+
+### Corrections at one cutoff
+
+Use the [published visit example](#examples) for one signed-in participant.
+Assume UTC on 15 January 2026 with coverage from midnight through 10:15Z
+for every publication. Read triples in the order **09:00 hour, 10:00 hour
+through 10:15, day through 10:15**.
+
+| Evidence | Change recorded with the visits | Cube hours | Day |
+|---|---|---|---|
+| Initial interval 09:00–10:10 | Addition of #41 (not in the code yet — HIL-2844) | 1, 1 (not in the code yet — HIL-2843) | 1 (not in the code yet — HIL-2850) |
+| Late close at 10:00, return at 10:01:00.001 | #41 → #42 09:00–10:00 and #43 10:01:00.001–10:10 (not in the code yet — HIL-2844) | 1, 2 as #42 touches 10:00 and #43 starts in that hour (not in the code yet — HIL-2843) | 2 starts, total 2 (not in the code yet — HIL-2850) |
+| Late tab 09:59–10:01 | #42 and #43 → #44 09:00–10:10 (not in the code yet — HIL-2844) | 1, 1 (not in the code yet — HIL-2843) | 1 (not in the code yet — HIL-2850) |
+
+In the cube, replace the contribution of #41 with those of #42 and #43 at
+the split, then replace both with that of #44 at the merge
+(not in the code yet — HIL-2848).
+Replace both hours and the day as one summary publication at each change
+(not in the code yet — HIL-2850).
+
+**Visibility at the same cutoff.** Assume collection through 10:20Z and
+input to the summary agent through 10:15Z in each case.
+
+| Summary publication | What the reader gets |
+|---|---|
+| Ordinary replacement fails before committing the split | Failure and the previous triple only, **1, 1, 1** as of 10:15Z (not in the code yet — HIL-2851) |
+| Successful replacement from the same split facts | **1, 2, 2** as of 10:15Z, with no mix across publications (not in the code yet — HIL-2851) |
+| Successful replacement after the merge | **1, 1, 1** as of 10:15Z from the new publication (not in the code yet — HIL-2851) |
+| Same failure on the first build | Failure without a count or data date (not in the code yet — HIL-2851) |
+| Same failure after an accepted reset | Failure without a count or data date (not in the code yet — HIL-2871) |
+| Separate ready case with no visits | 0, 0, 0 as of 10:15Z (not in the code yet — HIL-2851) |
+
+**Lost close.** Keep coverage from midnight through 10:15Z on 15 January
+2026 UTC. In the [lost close example](#examples) the first connection
+opens at 09:00 and ends somewhere between 09:59 and 10:00 inclusive.
+For this variant, assume a return at 10:01:00.001 and a final close at 10:10,
+with only those two connections.
+
+- The 09:00 hour counts 1 visit with incomplete evidence
+  (not in the code yet — HIL-2843).
+- The 10:00 hour could have 1 or 2 visits depending on whether the first
+  visit touches 10:00 (not in the code yet — HIL-2843).
+- Even the latest possible first end leaves a gap of 60 001 ms before
+  the return, so two starts give a daily count of 2 with incomplete
+  evidence (not in the code yet — HIL-2850).
+- Show the 09:00 hour and day counts, both as of 10:15Z and both with
+  incomplete evidence (not in the code yet — HIL-2851).
+- Report the 10:00 hour as incomplete without an exact count
+  (not in the code yet — HIL-2851).
+
 ## The Admin Section
 
 ### The section and its Phase-1 screens
@@ -1125,8 +1436,9 @@ behavior; the first-snapshot reader-zone Overview below remains today's code.
   and missing-session 404 lifecycle are unchanged.
 
 The sessions-based People list above is Phase 1. See
-[Browser Visits](#browser-visits) for the separate visit rules. Reports,
-cubes, retention and live updates are outside Phase 1 (HIL-1402).
+[Browser Visits](#browser-visits) for the separate visit rules and
+[Visit Cube](#visit-cube) for hourly counts and daily summaries.
+Reports, cubes, retention and live updates are outside Phase 1 (HIL-1402).
 
 ### The reader and the facts it reads
 
