@@ -22,9 +22,11 @@ tables with raw SQL. Entities over analytics are a Phase-2 question (HIL-1402):
 two". A change another subsystem needs in these tables goes through the writer,
 never around it.
 
-The chain is four leaves; this document describes what has landed. The exception
-is [The Admin Section](#the-admin-section), written ahead of its code: every
-statement of behavior that has not landed names the leaf that will make it true.
+The four leaves below built [the chain](#the-chain). See
+[Collection and Storage](#collection-and-storage) for what reaches the tables
+and [The Admin Section](#the-admin-section) for what the reader sees. Wherever
+this document describes planned behavior, [mark each sentence](../rule-authoring.md#a-rule-written-ahead-of-its-code)
+with the leaf responsible for it.
 
 | Leaf | What it does |
 |---|---|
@@ -141,6 +143,171 @@ the scope while preserving `.gitignore` and `.gitkeep`. It does not touch
 neighboring environment or node scopes, or cluster-owned paths. A missing scope
 directory is a no-op; the path resolver does not create it. This test-only cleanup
 leaves production replay and ordinary node shutdown unchanged.
+
+## Collection and Storage
+
+Without `HilosFeature::ANALYTICS` there is no analytics collection in any of
+these examples. The [access log](access-log.md) and [Change Log](change-log.md)
+have their own switches.
+
+In [The Chain](#the-chain), the source process timestamps events in Unix
+milliseconds. Its node journals them to a file and the cluster's single writer
+loads them into the raw `hilos_analytics_*` tables. Use source times for
+chronology. Neither arrival order across nodes nor file load time establishes
+when the events happened.
+
+The writer [loads a file](#loading) and marks its unique `(node_id, file_name)`
+in one transaction. After a rollback it can retry the file. If only the
+confirmation was lost, it confirms the marked file again without applying it.
+**The mark covers one file.** A repeated event in another file passes this
+check. Its record type determines whether it adds a row.
+
+Normally the node deletes the file on confirmation. At the
+[byte ceiling](#the-ceiling-and-the-account-of-losses) it drops new event
+batches and keeps queued files. [The Freeze](#the-freeze) discards the queue
+and suspends collection. [Crashes can also lose events](#settled--do-not-reopen).
+Raw analytics rows do not expire automatically.
+
+### 1. Following a link from an email
+
+nginx can serve the landing page itself. The app can replace the URL and
+reopen its socket independently. The [journal catalog](#the-records) has no
+event for the source of a site entry today.
+
+- Before the app replaces the landing URL, the browser takes only the external
+  referring domain and any available `utm_source`, `utm_medium`, `utm_campaign`,
+  `utm_term` and `utm_content` (not in the code yet — HIL-2669).
+- With analytics off, the browser neither collects nor sends these details
+  (not in the code yet — HIL-2669).
+- The browser records one entry for a link with `utm_medium=email` and no
+  known referring domain, even after resource requests, internal navigation
+  and a reconnect to another node (not in the code yet — HIL-2669).
+- The receiver keeps `utm_medium=email` with the domain unknown
+  (not in the code yet — HIL-2662).
+- With neither a domain nor campaign parameters, the source stays unknown
+  (not in the code yet — HIL-2662).
+- Exclude the full URL, unlisted parameters and action bodies from the entry
+  before writing the journal file (not in the code yet — HIL-2662).
+- Redelivery, even to another node after token rotation, leaves one entry with
+  its source time and browser session (not in the code yet — HIL-2662).
+- The link to the session survives a [rename or merge](#loading), while a new
+  arrival in the same session gives a second entry
+  (not in the code yet — HIL-2662).
+- Personal export includes a future site-arrival fact only when that specific
+  arrival is confirmed to belong to the person (not in the code yet — HIL-2662).
+- A match on a browser or browser session, even across token rotation, does not
+  confirm that attribution; a later account sign-in in the same browser alone
+  gives no right to an earlier guest or another person's arrival
+  (not in the code yet — HIL-2662).
+- A site entry implies neither account sign-in nor the start of a visit
+  (not in the code yet — HIL-2662).
+
+### 2. Four HTTP requests without a session token
+
+Each request handled by the Hilos HTTP router produces one `api_request` at
+completion. The first gets a normal response, the second a 404. The other
+two wait for an agent. The third records the agent's response status. On the
+fourth the client leaves first, so the status is `null` and a late reply adds
+nothing.
+
+The four rows keep the request key, method, path, status, duration and source
+start and finish times. The collector omits arbitrary parameters and the body.
+Replaying a `request_key` in another file adds no row. Two independent but
+identical requests have different keys and give two rows.
+
+Without a valid token, `browser_session_id` is null. Available `User-Agent`
+and `Accept-Language` headers reach the journal but do not reach the database
+for this request. `api_request` carries no IP address. Recording the request
+creates no visitor, session, account, bot flag or personal export entry.
+
+- For a request without a session, store the available browser, languages and
+  IPv4 or IPv6 address even with incomplete headers, choosing the address by
+  the [trusted proxy rule](auth-throttle.md#which-address-the-ip-scope-counts)
+  (not in the code yet — HIL-2663).
+- Send one analytics fact for each
+  [recognized Site MCP tool call](site-mcp.md#what-analytics-counts), separately
+  from ordinary HTTP accounting (not in the code yet — HIL-2730).
+  Storage and reporting for that fact are tracked in HIL-2346.
+
+### 3. Saving two settings
+
+The page router records an authenticated action as a `person_event` after the
+access checks and before the handler. That attempt can survive a refusal.
+With Change Log enabled, triggers journal writes to `hilos_setting` and one
+[receipt](change-log.md#the-receipt) can cover several keys. Analytics has
+no separate event for a saved setting today.
+
+- After commit, the process that wrote the settings emits one event per
+  changed key even with Change Log off, recording only the source time, key
+  and operation without old or new values (not in the code yet — HIL-2664).
+- The rule covers forms, commands, resets, deletion of obsolete keys and
+  presets (not in the code yet — HIL-2664).
+- If independent writes succeed in part, only committed changes produce events
+  (not in the code yet — HIL-2664).
+- Refusal, cancellation, rollback, an unchanged retry and applying a copy on
+  another node each produce zero such events, even with a recorded attempt
+  (not in the code yet — HIL-2664).
+- When one preset changes two keys under one receipt, each changed key has its
+  own future analytics event (not in the code yet — HIL-2664).
+- For this two-key save, Change Log gives one receipt; the **Changes** report
+  specification counts receipts (HIL-2343), so the save contributes one count.
+
+### 4. One browser session on two networks
+
+A browser session opens a WebSocket from `192.0.2.1`, then reconnects from
+`2001:db8::1`. Two distinct `accept_key` values give two rows. Ordering by
+`opened_ts` shows both addresses in that order even if the second opening
+loads first. For each key, the opening supplies the address and source time
+and the attachment supplies the browser session. Either can arrive first or
+repeat without adding a connection.
+
+At the [WebSocket handshake](auth-throttle.md#which-address-the-ip-scope-counts),
+an unavailable TCP peer leaves the address unknown. Use a valid `X-Real-IP`
+only from an immediate peer in `HILOS_TRUSTED_PROXIES`. Otherwise use the
+known peer's address. `X-Forwarded-For` plays no part. Frames reuse the
+handshake address. The loader understands `ws_connection_ip_change`, but the
+framework has no live observer checking the address on each frame.
+
+### Privacy, personal copies and restore
+
+The separate [account access log](access-log.md#what-is-written) keeps sign-ins
+and new addresses of signed-in sessions for 12 months under its own rules.
+A Privacy deviation from `standard.access_log` disables that log and one from
+`standard.session_data` stops sessions from keeping an address.
+Analytics requires the [current Privacy revision](legal-documents.md) to
+declare a deviation from `standard.deletion`. Startup checks for it without
+interpreting its text. Publish updated notices before expanding collection
+(not in the code yet — HIL-2661).
+
+Keep stored IP addresses off the analytics screen
+(see [What the screen never shows](#what-the-screen-never-shows)).
+
+- **Account deletion** removes the person's access log. Analytics retains
+  the numeric user id, events and addresses.
+- **[Personal export](data-export.md#building-and-restarting)** with analytics
+  enabled selects `person_event` rows by the authenticated actor's `user_id`,
+  including accounts merged into the requester even indirectly. A shared
+  browser or a match on [the last person to sign in](#whose-browser-session-the-screen-names)
+  is insufficient. Guest activity, another person's activity and HTTP requests
+  without a session stay out.
+- **[Anonymized restore](backup-anonymization.md)** nulls connection addresses,
+  masks User-Agent and language strings, hashes session tokens, aliases and
+  connection keys, and empties `hilos_analytics_person_event` entirely.
+
+When adding fields, [classify them](backup-anonymization.md#adding-a-table-or-a-column)
+and provide compatible anonymization in the same schema change.
+
+- Site entry sources (not in the code yet — HIL-2662).
+- HTTP request details (not in the code yet — HIL-2663).
+- Saved setting changes (not in the code yet — HIL-2664).
+
+The collector omits bodies from new actions and signals without rewriting
+older rows. Leave missing data unknown in existing rows and pending files
+across the upgrade (not in the code yet — HIL-2674). For example, if a file
+from the previous build contains one sessionless request without an IP,
+loading it and retrying it leaves one row with the address still unknown
+(not in the code yet — HIL-2674).
+This example does not imply support for arbitrary older formats.
 
 ## The Records
 

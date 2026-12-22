@@ -287,68 +287,61 @@ general settings screen like any other key.
 
 ### Which Address The IP Scope Counts
 
-The `ip` scope is only as good as the address it is keyed on, and behind a proxy
-that address is the proxy. `HILOS_TRUSTED_PROXIES` names the networks allowed to say
-otherwise: a comma-separated list in CIDR notation, a single address written as
-`/32` or `/128`, host names not accepted (resolving one would block the master's
-accept loop). It is empty by default.
-In a cluster, every master lists the shared browser proxy or load balancer in
-`HILOS_TRUSTED_PROXIES`.
+The `ip` scope uses the client address resolved for a WebSocket handshake. For a
+direct connection, that is the TCP peer. Behind a proxy, the peer is the proxy that
+connects to the WebSocket listener unless that immediate peer is trusted below. If
+the TCP peer address is unavailable, the client address is unknown.
+
+`HILOS_TRUSTED_PROXIES` names the networks whose immediate TCP peers may supply a
+different client address: a comma-separated list in CIDR notation, with a single
+address written as `/32` or `/128`. Host names are not accepted because resolving
+one would block the master's accept loop. The list is empty by default. In a
+cluster, configure each WebSocket endpoint with the networks of its immediate
+trusted proxies.
 
 There is no wildcard, and `0.0.0.0/0` is not the missing one: it is refused by the
 parse, as is any entry whose prefix is zero bits long — `::/0` and `10.0.0.0/0`
-alike, since the prefix decides and not the address. A list holding nothing else
-collapses to the empty one, which counts every connection by its TCP peer: one
-throttle key for everyone behind the proxy, the cost spelled out below. Name the
-network your proxy connects from, however small; if that is one machine, write it
-as `/32`.
+alike, since the prefix decides and not the address. If every entry is refused, no
+peer is trusted. A known TCP peer remains the address, so connections through the
+same untrusted proxy share that peer address for the `ip` scope. Name the network
+your proxy connects from, however small; if that is one machine, write it as `/32`.
 
-The rule is one sentence, and it is applied once per connection, on the 101:
-**a peer inside one of those networks names the visitor through `X-Real-IP`;
-every other peer names only itself.** "Every other" is literal — the list is empty,
-the peer is outside it, the header is absent, or its value does not parse as an
-address: all four answer with the address of the TCP peer, which is the behavior a
-deployment had before this variable existed. Only `X-Real-IP` is read, and only
-because nginx overwrites it wholesale; `X-Forwarded-For` is not read at all, since
-nginx *appends* to it and the beginning of that chain belongs to the client.
+At the WebSocket handshake, the framework first gets the TCP peer address. If it is
+unavailable, the resolved client address is `null`. If the peer is outside the
+configured networks, its address is used. If it is inside one of those networks,
+the framework uses a valid IPv4 or IPv6 value from `X-Real-IP`; when that header is
+missing or invalid, it falls back to the TCP peer. `X-Forwarded-For` is not read for
+this choice.
+The trusted immediate proxy must set `X-Real-IP` to the client address it has
+verified and overwrite any value supplied by the request, including when that peer
+is an external proxy or CDN. Hilos checks whether the immediate TCP peer is trusted
+and whether the header is a valid IP address; validating the address's provenance
+belongs to the proxy.
 
-The address settled here is the connection's for as long as it lives, and it is the
-one both consumers see — this layer's `ip` scope and the analytics journal. Changing
-the environment under a running daemon does not rewrite connections already open.
+The resolved address is carried by the WebSocket connection and its action frames;
+consumers include the auth throttle's `ip` scope and the analytics open record.
+Changing `HILOS_TRUSTED_PROXIES` does not rewrite the address already attached to an
+open connection. The framework does not resolve the peer or forwarding header again
+for each frame, and a new WebSocket handshake resolves its own address. This rule
+covers WebSocket connections; it does not define the IP path for an `api_request`.
 
-Nothing re-reads it afterwards, and that is why a change of address inside a live
-connection is not something the framework can observe. A TCP connection's peer is
-fixed from the accept to the close; IPv4 cannot turn into IPv6 inside it, because
-the socket was created for one address family, and `::ffff:1.2.3.4` on a dual-stack
-socket is the same address written another way. A visitor who moves between networks
-does not change the address of a connection — the connection breaks, and the next one
-is a new connection with a new journal row. Behind a proxy the visitor's address is
-not visible at all: nginx holds two independent TCP connections, and the one we see
-is nginx's own, unchanging because it is a separate connection between two servers.
-The visitor's address arrives once, in a handshake header, and the framework does not
-read it.
-
-`trackWsConnectionIpChange()` now records `ws_connection_ip_change` in the node journal;
-the analytics writer compares it with the connection's current stored address. There is
-still no caller that observes a change inside one connection, so
-`hilos_analytics_ws_connection_ipv4_change` and `hilos_analytics_ws_connection_ipv6_change`
-remain empty on purpose. They receive rows only when an address of a
-different nature is available: multipath TCP, which counts by a connection's paths
-rather than by its peer and needs an explicit socket type on both ends, or the
-visitor's own address read out of the handshake header. Neither is built on top of
-today's code, so nothing here stands in the way of either.
+`AnalyticsCollector::trackWsConnectionIpChange()` can record
+`ws_connection_ip_change`, but the current framework WebSocket flow does not call it
+after opening a connection. The record type is not a live observer: the framework
+does not detect a visitor moving between networks inside one socket.
 
 What a deployment has to do:
 
 - **Facing the network directly.** Nothing. The empty default is already correct,
   and it ignores an `X-Real-IP` a client sends of its own accord.
-- **Behind your own nginx.** Put that nginx's network in the variable, and have it
-  send the header (`proxy_set_header X-Real-IP $remote_addr;` — the three demo
-  templates carry that line in their `/ws` location).
+- **Behind your own nginx.** Put the network of the nginx that connects to the
+  WebSocket listener in the variable, and set `X-Real-IP` to `$remote_addr` in its
+  WebSocket location (`proxy_set_header X-Real-IP $remote_addr;`).
 - **Behind someone else's proxy or a CDN.** Same variable, naming the network that
-  actually connects to you. Unrolling a chain of proxies is nginx's own job
-  (`set_real_ip_from` + `real_ip_header`), not the framework's; by the time the
-  handshake is read there is one peer and one header.
+  actually connects to you. That immediate proxy must validate the client address,
+  overwrite any incoming `X-Real-IP` with its verified address, and pass that value
+  to the WebSocket listener. If it receives a proxy chain, validating that chain
+  and selecting the client address are the proxy's responsibility.
 
 **A deployment that sits behind a proxy and leaves this empty gives every visitor it
 has the same throttle key.** The ladder then counts the whole audience as a single
