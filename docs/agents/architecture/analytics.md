@@ -383,7 +383,8 @@ Its `userId` is that actor, not the last user of the browser. During a takeover
 it names the administrator and `subjectUserId` names the account they act in.
 Kinds are `sign_in`, `sign_out`, `takeover_start`, `takeover_stop`, `page_open`,
 `page_update` and `action`. Page events keep route params; action events keep
-only their name, never a body. A rejected page subscription, a rights
+only their name, never a body. A person event has no `action_key` linking it to
+the separately stored `user_action`. A rejected page subscription, a rights
 reassessment or a resend is not another page open. The session holder announces
 identity events after commit; the page router records actions after its access
 guards but before the handler, so an accepted attempt remains an event even if
@@ -416,24 +417,38 @@ writing SQL lives in `AnalyticsStore`; section SELECTs live in
   stamps `stopped_ts` once.
 - A connection opening and its browser-session attachment upsert the same unique
   `accept_key`. Either may arrive first: the opening supplies the address and its
-  moment; the attachment supplies `browser_session_id`. A page or user action
-  whose connection is still unknown is skipped as `unknown_connection`.
+  moment; the attachment supplies `browser_session_id`. If the attachment is
+  loaded first, its source time temporarily occupies `opened_ts`; a later opening
+  replaces that time and supplies the address. If the opening is first, the
+  attachment adds only `browser_session_id`. The temporary value is not evidence
+  of when the connection opened. A page or user action whose connection is still
+  unknown is skipped as `unknown_connection`.
 - Page sessions, user actions and API requests upsert by process-drawn key;
-  repeating their record in another file adds no row. A page update or close
-  finds its key, and an address change compares the stored current address,
-  including a previous change loaded in another file.
+  repeating their record in another file adds no row. A page-session update finds
+  its key and replaces `page_params_id` on the existing row; it does not add a
+  page-session row. A close also finds its key. An address change compares the
+  stored current address, including a previous change loaded in another file.
 - Agent facts carry cause keys. Before each multi-row insert, the writer looks
   up known causes in one select per key column of that portion. An unknown cause
   leaves its fact's id column null while the fact stays. Inserting the cause
   later updates those facts by key where their id is null.
-- A browser-session token is looked up as a session, then through up to eight
-  stored aliases. A rename A→B records A as an alias even when A has no session.
-  If A has a row and B does not, it renames A. If both have rows, it merges A
-  into B: connections, requests, person events and User-Agent and Accept-Language history move
-  to B; first and last moments become min/max; B's identity and current header
-  values win where present, otherwise A's. The writer rewires its cached token
-  states before it can use an id of the deleted A row again. If A has no row,
-  the first later event under either token opens B. No arrival order splits a visit.
+- For a record that needs a browser session, the writer looks for a cached
+  session or a row under the supplied token. If neither exists, it follows
+  up to eight stored aliases. When the chain resolves, the record uses the row
+  for the final token, creating it under that token if it is missing.
+  A rename A→B records an alias and uses B's resolved destination, with the
+  same hop limit. If A has a row, the writer renames it to the resolved token
+  when the destination has no row, or merges it into the destination's row
+  when the two rows are distinct. The merge moves connections, requests,
+  person events and User-Agent and Accept-Language history to the destination.
+  It keeps the earliest first-seen time and the latest of both last-seen times
+  and the rename time.
+  It prefers the destination's identity and current header values where present,
+  uses A's where missing, and updates cached entries for the merged rows.
+  With no row under A, the rename records the alias without creating a session
+  row. With A→B→C already recorded and no row under A or B, a later attachment
+  under A reuses the row under C if present and creates it under C otherwise.
+  Loading does not calculate [browser visits](#browser-visits).
 - `hilos_analytics_person_event` stores the actor id and source time without a
   foreign key to `hilos_user` or `hilos_session`. Its browser session, action,
   page and params references use the existing analytics dictionaries. Account
@@ -571,6 +586,334 @@ marks this with `AnalyticsJournalAgentDaemon::stopsAfterOtherWorkers()`; the
 mechanism is `WorkerServer`'s ([worker-lifecycle.md](worker-lifecycle.md)). The
 master's shutdown ceiling does not change. The stop of the journal's own worker
 session is lost — one line per stop of a node, by consequence.
+
+For an ordinary disconnect, `closed_ts` takes the source time when the WebSocket
+server handles `onClose`; that can differ from the physical network break. An
+orderly stop writes closures for remaining open connections in the final batch
+above. A crash can lose a close record, so its absence proves neither departure
+nor continued presence.
+
+## Browser Visits
+
+[Collection and Storage](#collection-and-storage) distinguishes following a
+link, signing in and opening a connection. Today [the admin section](#the-admin-section)
+reads browser sessions. The [personal export](data-export.md#building-and-restarting)
+already selects person events by actor, including accounts merged into the
+requester. The rules below concern the visit calculation and admin reads only.
+
+### Presence in one browser session
+
+1. After [token rotations](#loading) have been resolved, calculate visits
+   within one logical browser session at a time (not in the code yet — HIL-2746).
+2. Use the source server's Unix milliseconds and start at the first proven
+   WebSocket opening attributed to that session, never at attachment or load time
+   (not in the code yet — HIL-2746).
+3. Combine overlapping or touching connections from all nodes, keeping the
+   latest end even when one tab opens and closes inside another's interval
+   (not in the code yet — HIL-2746).
+4. While any tab stays connected, presence continues through idle time and
+   midnight (not in the code yet — HIL-2746).
+5. For an unchanged participant, continue the visit if the next opening comes
+   within **60 000 ms inclusive** of the **last** server-observed disconnect
+   and start another at that opening if the gap is longer
+   (not in the code yet — HIL-2746).
+6. Keep the end provisional while a return can still qualify and, if none does,
+   end at the disconnect itself without adding the minute to the duration
+   (not in the code yet — HIL-2746).
+
+- One session can contain many visits, but visits in independent sessions
+  stay separate even for the same person (not in the code yet — HIL-2746).
+- Neither a network change nor token rotation alone splits a visit
+  (not in the code yet — HIL-2746).
+- Apply the fixed gap to source facts without a setting, a per-person timer,
+  a cron job or an nginx change (not in the code yet — HIL-2746).
+
+**Missing close.** A crash can [lose a close record](#stopping-a-node).
+
+- Distinguish a live connection, a recorded close and an incomplete interval
+  after the serving process is proven to have ended (not in the code yet — HIL-2742).
+- Do not infer that the process ended from silence or temporary loss of
+  contact with its node (not in the code yet — HIL-2742).
+- Bound an unknown end below by the last proven presence and above by the
+  proven end of the run, without treating either bound as the departure time
+  or extending presence indefinitely (not in the code yet — HIL-2742).
+- Include any other live tabs before testing the gap and use a result marked
+  incomplete if every possible end gives the same answer
+  (not in the code yet — HIL-2746).
+- If the choice of end changes the answer, leave the join or split undecided
+  (not in the code yet — HIL-2746).
+
+### Who acted and what counts
+
+The [current records](#the-records) give a user action a key but give
+`person_event` no matching action key. The session holder timestamps identity
+changes at source and announces them after commit.
+
+- Split proven presence at each confirmed participant change, including an
+  account change or takeover boundary, at its source time even between
+  connections; do not extend the earlier participant's visit to that boundary
+  or create a visit outside presence (not in the code yet — HIL-2747).
+- Keep a guest's sign-in attempt with the guest, with no boundary on failure
+  (not in the code yet — HIL-2747).
+- Start the person's visit at successful sign-in and end it at sign-out if
+  still present (not in the code yet — HIL-2747).
+- Give each takeover visit the administrator as its actor and record the
+  target account separately (not in the code yet — HIL-2747).
+- Within one unchanged takeover, apply the last-disconnect rule; a gap over
+  60,000 ms starts another visit at the return opening (not in the code yet — HIL-2746).
+- Create no empty visit between takeover stop and immediate sign-out or from
+  an identity change outside presence (not in the code yet — HIL-2747).
+
+**Actions and views**
+
+- For both page and agent actions, carry the original action key and the
+  server-confirmed context at frame acceptance through immediate or deferred
+  dispatch, even on a permission refusal or an account change before handling
+  (not in the code yet — HIL-2745).
+- Use the frame-time rule in [The Records](#the-records) to carry the key of the
+  page open on the action's connection at frame acceptance, or the fact that no
+  page key was present, with the action key and acceptance context even if
+  navigation happens before handling
+  (not in the code yet — HIL-2745).
+- Show a dash for an absent page in the visit timeline row when the page field
+  is visible to the reader (not in the code yet — HIL-2755).
+- Distinguish a proven guest, a known person, an administrator with a takeover
+  target and a lack of proof (not in the code yet — HIL-2745).
+- Have the loader join the evidence to the attempt by immutable source key
+  in either order, so replay adds no attempt (not in the code yet — HIL-2743).
+- Never match by name, time, IP address or last sign-in (not in the code yet — HIL-2743).
+- Assign an accepted action with proven context to exactly one visit at
+  acceptance, regardless of when the reply arrives (not in the code yet — HIL-2747).
+- Keep an unproven action in the session without assigning it to a guest or
+  a person (not in the code yet — HIL-2747).
+- Retain one view for a page opening and one for each genuine parameter change,
+  each with its source time and link to the opening, including for guests and
+  excluding technical repeats (not in the code yet — HIL-2744).
+- Keep parameter values out of the visit timeline (not in the code yet — HIL-2744).
+- On upgrade, use only what the older records prove and leave overwritten
+  parameters unknown (not in the code yet — HIL-2771).
+- Count views and accepted actions separately, including actions refused
+  for lack of rights and excluding HTTP requests and MCP calls from visit
+  events (not in the code yet — HIL-2747).
+
+**Within one source millisecond**
+
+- Preserve proven frame order on each connection and causal order across
+  events, including attempt before result and takeover stop before sign-out
+  (not in the code yet — HIL-2747).
+- Among independent events whose predecessors have been placed, choose
+  consistently by event kind and immutable source key, irrespective of file
+  order, replay or row numbers assigned on rebuild (not in the code yet — HIL-2747).
+- Never infer the actor from display order (not in the code yet — HIL-2747).
+- Reverse the entire sequence for the opposite direction, including ties
+  across window boundaries (not in the code yet — HIL-2749).
+
+### Corrections and visit numbers
+
+[Loading](#loading) commits a file and its receipt together. Replaying an
+already marked file supplies no new facts. The [losses](#settled--do-not-reopen)
+still apply.
+
+- After commit, recalculate affected sessions in portions from the recorded
+  facts without rewriting them or stopping ingestion (not in the code yet — HIL-2748).
+- Cover both old and new boundaries when a late close, another tab, better
+  evidence or a token merge changes the history (not in the code yet — HIL-2748).
+- Publish visits, events, links, counts, applied rule and cutoff together as
+  one [calculated result](calculated-results.md#calculation-basis-travels-with-the-result)
+  (not in the code yet — HIL-2748).
+- During ordinary rebuilding serve at most the last whole result on a still
+  valid basis, keeping unfinished portions invisible (not in the code yet — HIL-2748).
+- Distinguish waiting for the first result, unavailability after invalidation,
+  failure and a ready result with zero visits (not in the code yet — HIL-2748).
+- If a build fails before publication, discard unfinished work and rebuild
+  from committed facts to the same content as a clean calculation
+  (not in the code yet — HIL-2748).
+- Preserve the current basis and attempt across restart and
+  [handover](calculated-results.md#superseded-work-and-cluster), preventing
+  the former owner or a superseded attempt from publishing rows, progress
+  or readiness (not in the code yet — HIL-2748).
+
+| Change to published visits | Number after publication |
+|---|---|
+| Replay, restart, token rotation alone, corrected time or another event in the same visit | Keep its number (not in the code yet — HIL-2748) |
+| One visit splits | Give **every** part a fresh number, including the first (not in the code yet — HIL-2748) |
+| Two or more visits merge, including after resolving tokens | Give the combined visit a fresh number even if it restores an earlier interval (not in the code yet — HIL-2748) |
+| Either split or merge | Retire all replaced numbers forever and leave unrelated visits untouched (not in the code yet — HIL-2748) |
+
+- In the ready result a retired number has no match and no successor lookup
+  (not in the code yet — HIL-2749).
+- Recompute each proven action's link from its own evidence against the
+  corrected visits (not in the code yet — HIL-2750).
+- Return 404 for a retired or unknown visit number once ready, without
+  redirecting or treating a pending calculation as a missing visit
+  (not in the code yet — HIL-2753).
+
+### Reading visits
+
+- Use the reader's calendar through one common cutoff for Today (default),
+  This hour, This week starting Monday and Any time (not in the code yet — HIL-2749).
+- Count a visit once per period it intersects, even if it only touches a
+  boundary (not in the code yet — HIL-2749).
+- Count an open visit through the confirmed cutoff without using that cutoff
+  to invent an end for an incomplete visit (not in the code yet — HIL-2749).
+- Start with visits in order of most recent activity and events in order of
+  earliest source time (not in the code yet — HIL-2749).
+- Open windows of 25 rows, report table totals exactly through 500 and then
+  as `500+`, and pick up newly published events on the next window request
+  (not in the code yet — HIL-2749).
+- Include a person in People only if they have at least one own visit that
+  intersects the selected period; count only their own visits in that period
+  and take their last activity from those visits, excluding guests and leaving
+  `Last signed in` on the session (not in the code yet — HIL-2750).
+- On the person's page read only that actor's visits for **all time**, even
+  when opened from a filtered list (not in the code yet — HIL-2750).
+- Apply admin section access rules and refuse outsiders (not in the code yet — HIL-2753).
+- For an authorized reader, show an empty history for an existing person
+  without visits, keep a deleted person with history under their number and
+  answer 404 for an unknown person once ready (not in the code yet — HIL-2753).
+- Exclude bodies, parameter values, IP addresses, raw headers, tokens, token
+  aliases and connection keys from every visit screen, even for administrators
+  (not in the code yet — HIL-2753).
+- In [admin view mode](admin-view-mode.md), hide personal data **before
+  sending** and allow only the numbers, links and counts permitted for that
+  table (not in the code yet — HIL-2753).
+
+| Table | Administrator | View mode |
+|---|---|---|
+| Visits | Visit number, participant, session, browser, boundaries, view and action counts | Table total and only the visit and session numbers with their links from each row (not in the code yet — HIL-2754) |
+| Visit events | Timeline by source time | Row presence and table total only (not in the code yet — HIL-2755) |
+| People | People with at least one own visit intersecting the selected period, visit count and last activity | Person number with its link and table total only (not in the code yet — HIL-2756) |
+| Person's history | That person's visits | Only permitted visit and session numbers with their links and the table total (not in the code yet — HIL-2757) |
+| Session actions | Link each action only to its proven visit | Keep that link where proven, hiding time, page and action name (not in the code yet — HIL-2758) |
+
+### Links in the examples
+
+The examples use the following shorthand for proposed admin links.
+
+- **V** opens the visit and **S** the browser session by their current
+  numbers (not in the code yet — HIL-2749).
+- **P** opens the confirmed actor's history, giving **VS** for a guest and
+  **VSP** for a person (not in the code yet — HIL-2750).
+- **VSP** during a takeover leads to the administrator's history, with the
+  target labelled separately and no history link to the target
+  (not in the code yet — HIL-2750).
+- **S only** means the action stays in the session with no visit or person
+  link for lack of proof (not in the code yet — HIL-2758).
+
+| View | Navigation subject to the table permissions above |
+|---|---|
+| Vue visit detail | Open the surviving session and, for a confirmed person, the actor's history (not in the code yet — HIL-2759) |
+| Vue Visits | Open the visit, session or confirmed actor's history (not in the code yet — HIL-2760) |
+| Vue person detail | Open the person's visits and their sessions (not in the code yet — HIL-2761) |
+| Vue People | Open the selected person's history (not in the code yet — HIL-2762) |
+| Vue session action | Follow the action's own visit link when present (not in the code yet — HIL-2763) |
+| React | Match the Vue destinations and restrictions (not in the code yet — HIL-2764) |
+| Angular | Match the Vue destinations and restrictions (not in the code yet — HIL-2765) |
+
+### Examples
+
+Each case uses one logical browser session. Times omit zero seconds and
+milliseconds. Letters apply to each visit in the row unless stated otherwise.
+
+**Two tabs and the last disconnect**
+
+| Guest connections | Visits and links |
+|---|---|
+| Node A 09:00–09:58, node B 09:55–10:00 | 1 guest visit 09:00–10:00 **VS**, still present at A's close (not in the code yet — HIL-2746) |
+| Outer tab 09:00–10:00, inner tab 09:15–09:20, next tab 10:01–10:10 | 1 guest visit 09:00–10:10 **VS**, measuring from the outer tab's close (not in the code yet — HIL-2746) |
+
+In the first case the last tab closes at 10:00:00.000. Each return below
+ends at 10:10.
+
+| Return after that close | Visits and links |
+|---|---|
+| F5 or reconnect after 0, 20 000, 59 999 or 60 000 ms | 1 guest visit 09:00–10:10 **VS** in each case (not in the code yet — HIL-2746) |
+| 60 001 ms | 2 guest visits **VS**, 09:00–10:00 and 10:01:00.001–10:10 (not in the code yet — HIL-2746) |
+| No return | 1 guest visit 09:00–10:00 **VS**, end provisional until the minute is settled, duration one hour (not in the code yet — HIL-2746) |
+
+**Midnight and token rotation.** Ivan keeps a tab connected without actions
+from 23:50 to 00:10. Rotation at 00:00 merges two rows of the same browser
+session. The [vanished session number](#numbers-order-delay-and-volume)
+already gives 404 on a new subscription.
+
+- Ivan has 1 visit 23:50–00:10 **VSP** (not in the code yet — HIL-2746).
+- The visit keeps its number across this session row merge (not in the code yet — HIL-2748).
+- Each day includes that same visit once (not in the code yet — HIL-2749).
+- **S** on the Vue visit page opens the surviving session (not in the code yet — HIL-2759).
+
+**A shared browser**
+
+| Events in source order | Visits and links |
+|---|---|
+| Guest from 09:00, failed sign-in, Ivan signs in at 09:05 and out at 09:10, guest action, Maria signs in at 09:11, disconnect at 09:20 | 4 visits — guest 09:00–09:05 **VS**, Ivan 09:05–09:10 **VSP**, guest 09:10–09:11 **VS**, Maria 09:11–09:20 **VSP** (not in the code yet — HIL-2747) |
+| Ivan disconnects at 10:00 after opening at 09:00, Maria returns 20 seconds later until 10:10 | 2 visits — Ivan 09:00–10:00 **VSP**, Maria 10:00:20–10:10 **VSP** (not in the code yet — HIL-2747) |
+| Admin connected 10:00–10:10, acting in Maria's account 10:05–10:08 | 3 admin visits **VSP** — 10:00–10:05, 10:05–10:08 (target Maria), 10:08–10:10, zero for Maria (not in the code yet — HIL-2747) |
+| Same takeover, direct sign-out and disconnect at 10:08 | 2 admin visits **VSP** — 10:00–10:05 and 10:05–10:08 (target Maria), zero for Maria (not in the code yet — HIL-2747) |
+
+- In the first row both attempts to sign in as Ivan belong to the first
+  guest visit, even if the successful attempt and result share a millisecond
+  (not in the code yet — HIL-2747).
+- Ivan's history in that row has only 09:05–09:10 and Maria's only
+  09:11–09:20 (not in the code yet — HIL-2750).
+- In view mode the Visits row for 10:05–10:08 exposes **VS** only, hiding
+  both the administrator and Maria (not in the code yet — HIL-2754).
+
+**Actions and views**
+
+| Frames | Visits and links |
+|---|---|
+| Ivan's two tabs, both 12:00–12:10, each submit Save at 12:05:00.123 with proven context, one refused for lack of rights | 1 visit by Ivan 12:00–12:10 **VSP**, 2 accepted actions including the refusal (not in the code yet — HIL-2747) |
+| Same session, one more action without evidence of its actor | Still 1 visit by Ivan 12:00–12:10 **VSP** with 2 attributed actions, no extra guest visit (not in the code yet — HIL-2747) |
+| Guest opens a page at 09:00, changes parameters twice, one change repeats, Ivan signs in at 09:05, changes parameters once and disconnects at 09:10 | 2 visits — guest 09:00–09:05 **VS** with 3 views, Ivan 09:05–09:10 **VSP** with 1 view, 4 views in all (not in the code yet — HIL-2747) |
+
+- The refused Save carries the Settings page key captured at acceptance even
+  if its tab navigates before handling, and the other Save carries the absence
+  of a page key because its frame precedes that connection's first page
+  (not in the code yet — HIL-2745).
+- The other Save shows a dash in its visit timeline row when the page field is
+  visible to the reader (not in the code yet — HIL-2755).
+- Both Saves link to Ivan's one visit and the unproven action has **S only**
+  (not in the code yet — HIL-2758).
+- The four views share one page opening, with no extra view for replaying
+  the parameter change (not in the code yet — HIL-2744).
+
+**Lost close.** Ivan's first connection opens at 09:00 and is last observed
+at 09:59. Its server process has ended by 10:00. No close survives. Ivan
+reconnects until 10:10, with no other tab unless specified.
+
+| Return | Visits and links |
+|---|---|
+| 10:01:00.001 | Every possible close at or before 10:00 leaves a gap over 60,000 ms: 2 visits by Ivan **VSP** — 09:00–unknown (incomplete, end between 09:59 and 10:00) and 10:01:00.001–10:10; **VSP** applies to this confirmed result (not in the code yet — HIL-2746) |
+| 10:00:30 | With possible ends from 09:59 to 10:00, a close before 09:59:30.000 would give Ivan 2 visits, 09:00 to that close and 10:00:30–10:10. A close at or after 09:59:30.000 would give Ivan 1 visit, 09:00–10:10. The result is undecided while both outcomes fit the evidence. If later evidence moves the lower bound to 09:59:40, the possible gap is 30–50 seconds. That confirms 1 visit by Ivan, 09:00–10:10 **VSP**, marked incomplete because the first connection's exact end is unknown (not in the code yet — HIL-2746) |
+| 10:01:00.001 with a second tab live on another node 09:58–10:02 | 1 visit by Ivan 09:00–10:10 **VSP** despite the incomplete first connection (not in the code yet — HIL-2746) |
+
+- While the 10:00:30 split is undecided, keep the browser-session number **S**
+  as the known address, but do not link either hypothetical visit branch
+  (not in the code yet — HIL-2749).
+- A previous whole result may be served during rebuilding only while its basis
+  remains valid; the first build after this return is not such a prior result
+  (not in the code yet — HIL-2748).
+- A separate action with no actor proof remains session-only for that reason;
+  the uncertain visit boundary does not change that rule
+  (not in the code yet — HIL-2758).
+
+**Correction of a published visit.** In this separate example the numbers
+are illustrative and imply no sequence.
+
+| Evidence at publication | Visits and links |
+|---|---|
+| Assume a single visit already published as #41 | 1 visit by Ivan, #41 09:00–10:10 **VSP** (not in the code yet — HIL-2748) |
+| A late close at 10:00 proves a 60 001 ms gap before the next opening | 2 visits by Ivan **VSP** — #42 09:00–10:00 and #43 10:01:00.001–10:10 (not in the code yet — HIL-2748) |
+| A late tab spans 09:59–10:01, leaving a 1 ms gap | 1 visit by Ivan, #44 09:00–10:10 **VSP** (not in the code yet — HIL-2748) |
+
+- Proven actions at 09:30 and 10:05 both link to #41 initially, then to #42
+  and #43 respectively, then both to #44 (not in the code yet — HIL-2750).
+- Once the split is ready, #41 gives 404, and after the merge #41, #42
+  and #43 all give 404 (not in the code yet — HIL-2753).
+- With the bridging tab loaded first, a file replay, a crash before
+  publication or a change of owner, compare the final interval, actor,
+  events, counts and links with a clean calculation, allowing different
+  fresh numbers for different publication histories (not in the code yet — HIL-2748).
 
 ## The Admin Section
 
@@ -782,8 +1125,9 @@ behavior; the first-snapshot reader-zone Overview below remains today's code.
   was added for this head. The existing two-line session header, actions table
   and missing-session 404 lifecycle are unchanged.
 
-The sessions-based People list above is Phase 1. Visits, visit-based lists and
-reports, cubes, retention and live updates remain Phase-2 work under HIL-1402.
+The sessions-based People list above is Phase 1. See
+[Browser Visits](#browser-visits) for the separate visit rules. Reports,
+cubes, retention and live updates are outside Phase 1 (HIL-1402).
 
 ### The reader and the facts it reads
 
@@ -924,9 +1268,10 @@ browser back. Signing out does not clear it. The account on a browser session
 therefore means **the last person to sign in**, and the screen must say so.
 If two accounts use one browser, the first person's actions appear under the
 second person on this Phase-1 screen. `hilos_analytics_person_event` separately
-attributes each authenticated event to its actor for the personal export; the
-screen does not read it yet. A full visit model remains a Phase-2 question
-(HIL-1402). A session in which nobody signed in names nobody.
+stores events with a proven actor for the personal export; the screen does not
+read them. A missing person event does not establish guest activity. See
+[Browser Visits](#browser-visits) for the rules on proving who acted. A session
+in which nobody signed in names nobody.
 
 The reader checks `hilos_user` afresh and returns `Deleted user #<id>` when the
 account row is gone, never a remembered name. The browser-session header renders
