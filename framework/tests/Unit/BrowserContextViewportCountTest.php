@@ -235,7 +235,7 @@ final class BrowserContextViewportCountTest extends TestCase
                 $window,
             ),
         );
-        $viewport->recordWindow($window, $totalCount, $totalExact, null, null);
+        $viewport->recordWindow($window, $totalCount, $totalExact);
 
         return $viewport;
     }

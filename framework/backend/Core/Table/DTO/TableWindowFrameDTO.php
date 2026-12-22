@@ -7,7 +7,7 @@ namespace Hilos\Core\Table\DTO;
 /**
  * The places standing right outside a window: the one just before its first row and the one just after its last.
  *
- * This is a snapshot of the build, exactly like the boundary anchors of the window: an edit, a
+ * This is a snapshot of the build, exactly like the boundary anchors that came with it: an edit, a
  * removal or a creation at the edge of the window after it was built is not seen until the next
  * build. It is kept on the server and never reaches the client, so it has no wire form.
  *

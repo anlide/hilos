@@ -33,15 +33,21 @@ use stdClass;
  *
  * The window also keeps the places standing right outside it, as its source reported them at
  * the build (HIL-1037). They never reach the client: they are what lets an edit that moved a row
- * past its outermost neighbour be told apart from one that moved it off the page, and what says
- * whether the window holds an edge of the set. A source that reports no frame - a snapshot a
- * project table builds by hand - leaves the window to read its edges off its address and the
- * size of the build, as it did before the frame existed.
+ * past its outermost neighbour be told apart from one that moved it off the page, what says
+ * whether the window holds an edge of the set, and what a window whose rows are all gone is judged
+ * by (HIL-2881). A source that reports no frame - a snapshot a project table builds by hand -
+ * leaves the window to read its edges off its address and the size of the build, as it did before
+ * the frame existed.
  *
- * The descriptor is immutable; the delivered rows, the total count with the word on how exact
- * it is, the word on whether rows stand after the window, the two places the window sits
- * between and the two framing it are updated as windows are served and as rows leave the set;
- * a tail append also moves the last boundary.
+ * The two places the window sits between are read off the rows it shows now, the first and the
+ * last of them, and are not kept beside the rows (HIL-2881): a window loses, gains and moves rows
+ * after it was served, and edges remembered from the build would go on describing rows that are
+ * no longer on the screen.
+ *
+ * The descriptor is immutable; the delivered rows with their places, the total count with the
+ * word on how exact it is, the word on whether rows stand after the window and the two places
+ * framing it are updated as windows are served, and all of them but the frame as rows arrive,
+ * change and leave.
  */
 final class TableViewportSubscription
 {
@@ -64,12 +70,6 @@ final class TableViewportSubscription
 
     /** Rows the last window build delivered, which the edges of the set are read off when no frame was reported. */
     private int $builtRowCount = 0;
-
-    /** Place the first row held by the window sits at, or null when it is empty. */
-    private ?TableAnchorDTO $firstAnchor = null;
-
-    /** Place the last row held by the window sits at, or null when it is empty. */
-    private ?TableAnchorDTO $lastAnchor = null;
 
     /** Places standing right outside the last served window, or null when its source did not report them. */
     private ?TableWindowFrameDTO $frame = null;
@@ -110,9 +110,9 @@ final class TableViewportSubscription
     /**
      * Records the rows and total count of a freshly served window.
      *
-     * Every build replaces the frame along with the boundary anchors, a build whose source did not
-     * report one included: a frame is a snapshot of the build it came with, and one left over from
-     * an earlier build would frame a window that is no longer there.
+     * Every build replaces the frame along with the rows and their places, a build whose source did
+     * not report one included: a frame is a snapshot of the build it came with, and one left over
+     * from an earlier build would frame a window that is no longer there.
      *
      * The word on rows after the window is taken by the same rule the client uses. An exact total,
      * a known number of rows before the window, a non-empty window, an order and a limit settle it
@@ -123,8 +123,6 @@ final class TableViewportSubscription
      *     delivered in the window, keyed by row-id key, in display order
      * @param int $totalCount Total rows matching the filter
      * @param bool $totalExact Whether that total is the size of the set rather than the ceiling the count stopped at
-     * @param ?TableAnchorDTO $firstAnchor Place the first delivered row sits at, or null when none was
-     * @param ?TableAnchorDTO $lastAnchor Place the last delivered row sits at, or null when none was
      * @param array<string, ?TableAnchorDTO> $rowAnchors Place each delivered row stands at, keyed by row-id key,
      *     empty when the table was not asked or could not say
      * @param ?TableWindowFrameDTO $frame Places standing right outside the window, or null when its source did not
@@ -135,8 +133,6 @@ final class TableViewportSubscription
         array $wireRows,
         int $totalCount,
         bool $totalExact,
-        ?TableAnchorDTO $firstAnchor,
-        ?TableAnchorDTO $lastAnchor,
         array $rowAnchors = [],
         ?TableWindowFrameDTO $frame = null,
         ?int $rowsBefore = null,
@@ -147,8 +143,6 @@ final class TableViewportSubscription
         $this->totalCount = $totalCount;
         $this->totalExact = $totalExact;
         $this->builtRowCount = count($wireRows);
-        $this->firstAnchor = $firstAnchor;
-        $this->lastAnchor = $lastAnchor;
         $this->frame = $frame;
         $this->hasRowsAfter = $totalExact
             && $rowsBefore !== null
@@ -185,27 +179,13 @@ final class TableViewportSubscription
     }
 
     /**
-     * Records a row appended at the tail and advances the window's boundary when its place is known.
-     *
-     * @param string $rowKey Row-id key
-     * @param array{rowKey: int|string, slots: array<string, mixed>, staleSources?: list<string>} $wireRow Wire row delivered for that key
-     * @param ?TableAnchorDTO $anchor Place that row stands at, or null when the table could not say
-     */
-    public function recordTailRow(string $rowKey, array $wireRow, ?TableAnchorDTO $anchor): void
-    {
-        $this->recordRow($rowKey, $wireRow, $anchor);
-        if ($anchor !== null) {
-            $this->lastAnchor = $anchor;
-            $this->firstAnchor ??= $anchor;
-        }
-    }
-
-    /**
      * Records a new total without touching the delivered rows.
      *
-     * An inexact total forgets the word on rows after the window. An exact total takes a word when
-     * one is given and leaves the word it already holds when none is, the way a count frame that
-     * did not speak of the edge leaves it.
+     * An inexact total forgets the word on rows after the window, and so does an exact total of
+     * zero: an empty set has no row to follow, and a word that rows follow would go on keeping the
+     * next created row off the tail. Any other exact total takes a word when one is given and leaves
+     * the word it already holds when none is, the way a count frame that did not speak of the edge
+     * leaves it.
      *
      * @param int $totalCount Total rows matching the filter
      * @param bool $totalExact Whether that total is the size of the set rather than the ceiling the count stopped at
@@ -215,7 +195,7 @@ final class TableViewportSubscription
     {
         $this->totalCount = $totalCount;
         $this->totalExact = $totalExact;
-        if (!$totalExact) {
+        if (!$totalExact || $totalCount === 0) {
             $this->hasRowsAfter = null;
         } elseif ($hasRowsAfter !== null) {
             $this->hasRowsAfter = $hasRowsAfter;
@@ -261,8 +241,6 @@ final class TableViewportSubscription
         $declared->totalExact = $this->totalExact;
         $declared->hasRowsAfter = $this->hasRowsAfter;
         $declared->builtRowCount = $this->builtRowCount;
-        $declared->firstAnchor = $this->firstAnchor;
-        $declared->lastAnchor = $this->lastAnchor;
         $declared->frame = $this->frame;
         if ($rendered === []) {
             return $declared;
@@ -433,9 +411,9 @@ final class TableViewportSubscription
     /**
      * Whether the server last told this window that unheld rows follow it.
      *
-     * Null is "not said": an inexact total, a window with no order or no limit, an empty window,
-     * or a build that did not report how many rows stand before it. The client reads the same
-     * three answers off the same rule.
+     * Null is "not said": an inexact total, a total of zero, a window with no order or no limit, a
+     * window built empty, or a build that did not report how many rows stand before it. The client
+     * reads the same three answers off the same rule.
      *
      * @return ?bool Whether unheld rows follow the window, or null when the server has not said
      */
@@ -445,45 +423,69 @@ final class TableViewportSubscription
     }
 
     /**
-     * Place the first row held by the window sits at.
+     * Place of the first row the window shows now, in display order.
      *
      * The server reads it for itself: an arriving row is above the window when it places above
-     * this boundary, which is how a create is judged before anything is sent (HIL-791). The
-     * client holds its own copy of the same boundary and echoes it back for paging, so the two
-     * readings never meet.
+     * this one, which is how a create is judged before anything is sent (HIL-791). The client
+     * keeps the edges it was served and echoes them back for paging, so the two readings never
+     * meet.
      *
-     * @return ?TableAnchorDTO Boundary the window pages back from, or null when it was empty
+     * Null has two meanings, and only {@see rowIds()} tells them apart: the window shows no row,
+     * or it shows one whose place the table could not name.
+     *
+     * @return ?TableAnchorDTO Place of the first shown row, or null when there is none or it is not known
      */
     public function firstAnchor(): ?TableAnchorDTO
     {
-        return $this->firstAnchor;
+        $rowKey = array_key_first($this->rowDigests);
+
+        return $rowKey === null ? null : ($this->rowAnchors[$rowKey] ?? null);
     }
 
     /**
-     * Place the last row held by the window sits at.
+     * Place of the last row the window shows now, in display order.
      *
      * Read together with {@see firstAnchor()} — the pair is what a window sits between, and one
-     * of them alone answers nothing: a row not above the first boundary is inside the window
-     * only if it is also not below this one.
+     * of them alone answers nothing: a row not above the first place is inside the window only
+     * if it is also not below this one. A null means here what it means there.
      *
-     * @return ?TableAnchorDTO Boundary the window pages on from, or null when it was empty
+     * @return ?TableAnchorDTO Place of the last shown row, or null when there is none or it is not known
      */
     public function lastAnchor(): ?TableAnchorDTO
     {
-        return $this->lastAnchor;
+        $rowKey = array_key_last($this->rowDigests);
+
+        return $rowKey === null ? null : ($this->rowAnchors[$rowKey] ?? null);
     }
 
     /**
      * Places standing right outside the last served window.
      *
-     * A snapshot of that build, like the boundary anchors: an edit, a removal or a creation at the
-     * edge of the window since then is not in it. A side without a place is the edge of the set.
+     * A snapshot of that build, unlike the places of the shown rows: an edit, a removal or a
+     * creation at the edge of the window since then is not in it. A side without a place is the
+     * edge of the set.
      *
      * @return ?TableWindowFrameDTO Frame of the window, or null when its source did not report one
      */
     public function frame(): ?TableWindowFrameDTO
     {
         return $this->frame;
+    }
+
+    /**
+     * Frame of a window that shows no row now, which is what such a window is judged by.
+     *
+     * With no shown row to read a place off, the place right before the window is the only one left
+     * to compare an arriving row with and to recount after. The frame is handed back whole because
+     * its two absences differ: no frame says that place is not known, a frame without a place
+     * before the window says that nothing stands above it.
+     *
+     * @return ?TableWindowFrameDTO Frame of the emptied window, or null when it shows a row or its
+     *     source did not report a frame
+     */
+    public function emptiedFrame(): ?TableWindowFrameDTO
+    {
+        return $this->rowDigests === [] ? $this->frame : null;
     }
 
     /**

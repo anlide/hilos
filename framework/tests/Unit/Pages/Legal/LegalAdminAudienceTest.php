@@ -217,11 +217,18 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         LegalAdminAudience::onAgentTick($agent);
         Hilos::$browser->flushToSignalRouter();
         $frames = $this->frames();
-        self::assertSame([SignalTypeConstants::TABLE_VIEWPORT_DELTA], array_column($frames, 0));
+        self::assertSame([
+            SignalTypeConstants::TABLE_VIEWPORT_DELTA,
+            SignalTypeConstants::TABLE_VIEWPORT_COUNT,
+        ], array_column($frames, 0));
         self::assertSame('row_moved', $frames[0][1]->kind);
         self::assertSame(0, $frames[0][1]->row['slots']['document']['covered']);
         self::assertSame('terms', $frames[0][1]->rowKey);
         self::assertFalse($frames[0][1]->own);
+        // The shown document now ties with the other one at zero and stands before it by key, so
+        // the document this page does not hold follows the row it shows; the total did not move.
+        self::assertSame(2, $frames[1][1]->totalCount);
+        self::assertTrue($frames[1][1]->hasRowsAfter);
         self::assertSame($viewport, Hilos::$sr->getTableViewport('documents', HilosLegalDocumentsTable::TABLE));
         self::assertSame(1, $viewport->pageIndex);
         self::assertSame('covered', $viewport->sort->components[0]->field);

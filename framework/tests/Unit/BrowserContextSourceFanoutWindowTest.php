@@ -128,7 +128,7 @@ final class BrowserContextSourceFanoutWindowTest extends TestCase
     public function testInWindowDeleteEmitsRowRemovedDeltaAndForgetsTheRow(): void
     {
         $viewport = new TableViewportSubscription(tableKey: SourceFanoutWindowUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true);
         $context = $this->bootWithViewport([], $viewport);
 
         $context->record(SourceChange::dbDeleted(SourceFanoutWindowUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
@@ -152,8 +152,7 @@ final class BrowserContextSourceFanoutWindowTest extends TestCase
         );
         // The window says where its rows end, and 'beta' sorts after that: the tail it would
         // arrive at is its own place, not merely the nearest free slot.
-        $anchor = new TableAnchorDTO(['key' => 'alpha']);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, $anchor, $anchor);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, ['alpha' => new TableAnchorDTO(['key' => 'alpha'])]);
         $context = $this->bootWithViewport(
             [new SourceFanoutWindowUnitRow('alpha', 'Alpha'), new SourceFanoutWindowUnitRow('beta', 'Beta')],
             $viewport,
@@ -181,7 +180,7 @@ final class BrowserContextSourceFanoutWindowTest extends TestCase
     public function testCreateOffTheLastPageEmitsCount(): void
     {
         $viewport = new TableViewportSubscription(tableKey: SourceFanoutWindowUnitTable::TABLE, limit: 1);
-        $viewport->recordWindow(self::windowOf(['alpha']), 5, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 5, true);
         $context = $this->bootWithViewport(
             [new SourceFanoutWindowUnitRow('alpha', 'Alpha'), new SourceFanoutWindowUnitRow('beta', 'Beta')],
             $viewport,
@@ -245,7 +244,7 @@ final class BrowserContextSourceFanoutWindowTest extends TestCase
     private function boot(array $rows, array $windowRowIds, int $totalCount): SourceFanoutWindowUnitContext
     {
         $viewport = new TableViewportSubscription(tableKey: SourceFanoutWindowUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf($windowRowIds), $totalCount, true, null, null);
+        $viewport->recordWindow(self::windowOf($windowRowIds), $totalCount, true);
 
         return $this->bootWithViewport($rows, $viewport);
     }

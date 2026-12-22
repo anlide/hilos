@@ -17,7 +17,6 @@ use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\Context\TableContext;
-use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableSortDTO;
 use Hilos\Core\Table\DTO\TableSortOrderDTO;
@@ -70,8 +69,8 @@ final class HilosNotificationDeliveriesLiveTest extends TestCase
     }
 
     /**
-     * A delivery made in the same second as the first row is settled by its id - as a number, though the
-     * boundary carries it as text: delivery 10 stands above delivery 9, where text would put it below.
+     * A delivery made in the same second as the first shown row is settled by its id - as a number:
+     * delivery 10 stands above delivery 9, where text would put it below.
      */
     public function testANewDeliveryInTheSameSecondIsSettledByItsIdAsANumber(): void
     {
@@ -177,17 +176,6 @@ final class HilosNotificationDeliveriesLiveTest extends TestCase
     }
 
     /**
-     * Writes a boundary of the window the way the journal's SQL hands it over: its columns, the id as text.
-     *
-     * @param HilosNotificationDeliveryTableRow $row Boundary row
-     * @return TableAnchorDTO Boundary in the columns of the source
-     */
-    private static function sqlBoundary(HilosNotificationDeliveryTableRow $row): TableAnchorDTO
-    {
-        return new TableAnchorDTO(['created_at' => $row->createdAt, 'id' => (string) $row->rowKey]);
-    }
-
-    /**
      * Boots a connection holding a newest-first window of the journal.
      *
      * @param list<HilosNotificationDeliveryTableRow> $stored Rows the database holds, as they are AFTER the change
@@ -229,8 +217,6 @@ final class HilosNotificationDeliveriesLiveTest extends TestCase
             $window,
             count($shown),
             true,
-            self::sqlBoundary($shown[0]),
-            self::sqlBoundary($shown[count($shown) - 1]),
             $anchors,
         );
         Hilos::$sr->setTableViewport('ak-1', $viewport);

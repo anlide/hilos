@@ -608,7 +608,7 @@ final class DaemonPictureLivePublicationTest extends TestCase
         ClusterDaemonPictureMirror::applyPortion(new DaemonClusterPicturePortionSignalData(true, $before->nodes()));
         $viewport = new TableViewportSubscription(HilosDaemonCronTable::TABLE, filter: ['node' => 'n1']);
         $context = $this->subscribeNodeWindow(AbstractHilosDaemonCronPage::PAGE, $viewport);
-        self::assertNull($viewport->firstAnchor());
+        self::assertSame([], $viewport->rowIds());
         $current = $this->cronPicture(new DaemonCronPicture(null, [
             new DaemonCronRulePicture(null, 'zeta', '* * * * *', null, 120000),
             new DaemonCronRulePicture('x:1', 'alpha', '0 * * * *', 60000, 3600000),
@@ -643,7 +643,7 @@ final class DaemonPictureLivePublicationTest extends TestCase
         ClusterDaemonPictureMirror::applyPortion(new DaemonClusterPicturePortionSignalData(true, $empty->nodes()));
         $context = $this->subscribeNodeWindow(AbstractHilosDaemonCronPage::PAGE,
             new TableViewportSubscription(HilosDaemonCronTable::TABLE, filter: ['node' => 'n1']));
-        self::assertNull(Hilos::$sr->getTableViewport('ak', HilosDaemonCronTable::TABLE)->firstAnchor());
+        self::assertSame([], Hilos::$sr->getTableViewport('ak', HilosDaemonCronTable::TABLE)->rowIds());
         $this->publishCronPicture($empty, $empty);
         $context->flushToSignalRouter();
         self::assertSame([], $this->frames());
@@ -674,7 +674,7 @@ final class DaemonPictureLivePublicationTest extends TestCase
             filter: ['node' => 'n1', 'search' => 'JOB'],
             sort: TableSortOrderDTO::of(new TableSortDTO('name', 'desc')), limit: 2, pageIndex: 0);
         $context = $this->subscribeNodeWindow(AbstractHilosDaemonCronPage::PAGE, $viewport);
-        self::assertNull($viewport->firstAnchor());
+        self::assertSame([], $viewport->rowIds());
 
         $unmatched = $this->cronPicture(new DaemonCronPicture(null, [
             new DaemonCronRulePicture(null, 'cleanup', '* * * * *', 120000, 180000),
@@ -720,7 +720,7 @@ final class DaemonPictureLivePublicationTest extends TestCase
             filter: ['node' => 'n1', 'search' => 'JOB'],
             sort: TableSortOrderDTO::of(new TableSortDTO('name', 'desc')), limit: 2, pageIndex: 0);
         $context = $this->subscribeNodeWindow(AbstractHilosDaemonCronPage::PAGE, $viewport);
-        self::assertNull($viewport->firstAnchor());
+        self::assertSame([], $viewport->rowIds());
         self::assertFalse(Hilos::$sr->isTableWindowOwed('ak', HilosDaemonCronTable::TABLE));
 
         $unmatched = $this->cronPicture(new DaemonCronPicture(null, [
@@ -774,7 +774,7 @@ final class DaemonPictureLivePublicationTest extends TestCase
         ClusterDaemonPictureMirror::applyPortion(new DaemonClusterPicturePortionSignalData(true, $before->nodes()));
         $viewport = new TableViewportSubscription(HilosDaemonCronTable::TABLE, filter: ['node' => 'n1']);
         $context = $this->subscribeNodeWindow(AbstractHilosDaemonCronPage::PAGE, $viewport);
-        self::assertNotNull($viewport->firstAnchor());
+        self::assertSame(['/cleanup'], $viewport->rowIds());
         $current = $this->cronPicture(new DaemonCronPicture(null, [
             new DaemonCronRulePicture(null, 'cleanup', '* * * * *', null, 120000),
             new DaemonCronRulePicture('x:1', 'added', '* * * * *', null, 180000),
@@ -792,6 +792,39 @@ final class DaemonPictureLivePublicationTest extends TestCase
         self::assertFalse(Hilos::$sr->isTableWindowOwed('ak', HilosDaemonCronTable::TABLE));
     }
 
+    /** A window whose rows were all deleted holds nothing to add to, whatever its build once ended on. */
+    public function testCronWindowEmptiedByADeletionCatchesUpWholeWithTheNextRules(): void
+    {
+        $before = $this->cronPicture(new DaemonCronPicture(null, [
+            new DaemonCronRulePicture(null, 'cleanup', '* * * * *', null, 120000),
+        ]));
+        ClusterDaemonPictureMirror::applyPortion(new DaemonClusterPicturePortionSignalData(true, $before->nodes()));
+        $viewport = new TableViewportSubscription(HilosDaemonCronTable::TABLE, filter: ['node' => 'n1'],
+            sort: TableSortOrderDTO::of(new TableSortDTO('name', 'asc')), limit: 10, pageIndex: 0);
+        $context = $this->subscribeNodeWindow(AbstractHilosDaemonCronPage::PAGE, $viewport);
+        self::assertSame(['/cleanup'], $viewport->rowIds());
+        self::assertNotNull($viewport->lastAnchor());
+
+        $emptied = $this->cronPicture(new DaemonCronPicture(null, []));
+        $this->publishCronPicture($before, $emptied);
+        $context->flushToSignalRouter();
+        self::assertSame([SignalTypeConstants::TABLE_VIEWPORT_DELTA, SignalTypeConstants::TABLE_VIEWPORT_COUNT],
+            array_column($this->frames(), 0));
+        self::assertSame([], $viewport->rowIds());
+
+        $current = $this->cronPicture(new DaemonCronPicture(null, [
+            new DaemonCronRulePicture('x:1', 'rotate', '* * * * *', null, 180000),
+        ]));
+        $this->publishCronPicture($emptied, $current);
+        $context->flushToSignalRouter();
+
+        $frames = $this->frames();
+        self::assertSame([SignalTypeConstants::TABLE_WINDOW], array_column($frames, 0));
+        self::assertSame(['x%3A1/rotate'], array_column($frames[0][1]->rows, 'rowKey'));
+        self::assertSame(1, $frames[0][1]->totalCount);
+        self::assertFalse(Hilos::$sr->isTableWindowOwed('ak', HilosDaemonCronTable::TABLE));
+    }
+
     /** Cron recovery leaves other node tables on their existing publication path. */
     public function testEmptyWorkersWindowKeepsTheCountPublicationPath(): void
     {
@@ -799,7 +832,7 @@ final class DaemonPictureLivePublicationTest extends TestCase
         ClusterDaemonPictureMirror::applyPortion(new DaemonClusterPicturePortionSignalData(true, $before->nodes()));
         $viewport = new TableViewportSubscription(HilosDaemonWorkersTable::TABLE, filter: ['node' => 'n1']);
         $context = $this->subscribeNodeWindow(AbstractHilosDaemonWorkersPage::PAGE, $viewport);
-        self::assertNull($viewport->firstAnchor());
+        self::assertSame([], $viewport->rowIds());
         $current = $this->workers('n1', [1 => 100]);
         ClusterDaemonPictureMirror::applyPortion(new DaemonClusterPicturePortionSignalData(false, $current->nodes()));
         LivePublicationWorkersPage::settleNodeData();

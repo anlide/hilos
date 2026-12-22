@@ -283,7 +283,6 @@ final class LegalAdminPagesTest extends IntegrationTestCase
         ]);
         $viewport = Hilos::$sr->getTableViewport(self::ACCEPT_KEY, ChatTableContext::hilosLegalRevisions);
         self::assertSame(['2026-09-17', '2026-10-01', '2026-09-27'], $viewport->rowIds());
-        $anchors = [$viewport->firstAnchor(), $viewport->lastAnchor()];
         $this->record($this->userId, '2026-10-01');
         LegalAdminAudience::markStale();
         LegalAdminAudience::onAgentTick(new DemoHilosLegalAgent());
@@ -303,7 +302,8 @@ final class LegalAdminPagesTest extends IntegrationTestCase
         self::assertSame(0, $deltas['2026-09-17']->row['slots']['revision']['heldCount']);
         self::assertSame(1, $deltas['2026-09-17']->row['slots']['revision']['acceptedCount']);
         self::assertSame(['2026-10-01', '2026-09-27', '2026-09-17'], $viewport->rowIds());
-        self::assertSame($anchors, [$viewport->firstAnchor(), $viewport->lastAnchor()]);
+        self::assertSame(['heldCount' => 1, 'rowKey' => '2026-10-01'], $viewport->firstAnchor()?->toArray());
+        self::assertSame(['heldCount' => 0, 'rowKey' => '2026-09-17'], $viewport->lastAnchor()?->toArray());
     }
 
     /** Count values arrive as updates when the revision stays in the same publication order. */

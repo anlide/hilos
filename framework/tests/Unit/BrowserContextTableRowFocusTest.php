@@ -171,7 +171,7 @@ final class BrowserContextTableRowFocusTest extends TestCase
             new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, RowFocusGuardUnitBrowserContext::PAGE, ['id' => '1']),
         );
         $viewport = new TableViewportSubscription(tableKey: RowFocusUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['a']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a']), 2, true);
         Hilos::$sr->setTableViewport(self::ACCEPT_KEY, $viewport);
         Hilos::$sr->setTableFocus(self::ACCEPT_KEY, RowFocusUnitTable::TABLE, 'b');
 
@@ -210,7 +210,7 @@ final class BrowserContextTableRowFocusTest extends TestCase
             new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, RowFocusUnitBrowserContext::PAGE),
         );
         $viewport = new TableViewportSubscription(tableKey: RowFocusUnitTable::TABLE, filter: $filter, limit: 10);
-        $viewport->recordWindow(self::windowOf($windowRowIds), count($rows), true, null, null);
+        $viewport->recordWindow(self::windowOf($windowRowIds), count($rows), true);
         Hilos::$sr->setTableViewport(self::ACCEPT_KEY, $viewport);
 
         return new RowFocusUnitBrowserContext();

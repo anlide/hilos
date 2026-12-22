@@ -51,7 +51,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordWindowTracksDeliveredRowIdsAndTotal(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'settings');
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true);
 
         $this->assertSame(['a', 'b', 'c'], $viewport->rowIds());
         $this->assertSame(42, $viewport->totalCount());
@@ -62,7 +62,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordWindowSaysRowsFollowWhenThePlaceAndTheTotalSaySo(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
 
         $this->assertTrue($viewport->hasRowsAfter());
     }
@@ -70,7 +70,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordWindowSaysNoRowsFollowWhenTheWindowHoldsTheEnd(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, [], null, 0);
 
         $this->assertFalse($viewport->hasRowsAfter());
     }
@@ -78,7 +78,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordWindowForgetsTheWordWhenTheTotalIsNotExact(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, false, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, false, [], null, 0);
 
         $this->assertNull($viewport->hasRowsAfter());
     }
@@ -86,7 +86,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordWindowForgetsTheWordWhenThePlaceBeforeItIsUnknown(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true);
 
         $this->assertNull($viewport->hasRowsAfter());
     }
@@ -94,7 +94,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordWindowForgetsTheWordWhenTheWindowIsEmpty(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf([]), 5, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf([]), 5, true, [], null, 0);
 
         $this->assertNull($viewport->hasRowsAfter());
     }
@@ -102,7 +102,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordWindowForgetsTheWordWhenTheWindowHasNoOrder(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'settings', limit: 2);
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
 
         $this->assertNull($viewport->hasRowsAfter());
     }
@@ -113,7 +113,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
             tableKey: 'settings',
             sort: TableSortOrderDTO::of(new TableSortDTO('key', TableConstants::ORDER_ASC)),
         );
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
 
         $this->assertNull($viewport->hasRowsAfter());
     }
@@ -121,8 +121,17 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordTotalForgetsTheWordWhenTheTotalStopsBeingExact(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
         $viewport->recordTotal(TableConstants::COUNT_CEILING, false);
+
+        $this->assertNull($viewport->hasRowsAfter());
+    }
+
+    public function testRecordTotalForgetsTheWordWhenNoRowIsLeftInTheSet(): void
+    {
+        $viewport = self::orderedViewport();
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
+        $viewport->recordTotal(0, true);
 
         $this->assertNull($viewport->hasRowsAfter());
     }
@@ -130,7 +139,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordTotalTakesAWordWhenOneIsGiven(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
         $viewport->recordTotal(5, true, false);
 
         $this->assertFalse($viewport->hasRowsAfter());
@@ -139,7 +148,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testRecordTotalLeavesTheWordWhenNoneIsGiven(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
         $viewport->recordTotal(6, true);
 
         $this->assertSame(6, $viewport->totalCount());
@@ -149,7 +158,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testWithRenderedCarriesTheWord(): void
     {
         $viewport = self::orderedViewport();
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, null, null, [], null, 0);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, [], null, 0);
 
         $carried = $viewport->withRendered([], []);
 
@@ -160,7 +169,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testNumericRowKeysComeBackAsStrings(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'settings');
-        $viewport->recordWindow(self::windowOf(['7', '11']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['7', '11']), 2, true);
 
         // PHP hands a numeric key back out of an array as an int, so the map the
         // window is kept in would silently retype rows every table keyed by an id.
@@ -171,7 +180,7 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
     public function testForgetRowDropsItFromTheDeliveredSet(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'settings');
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 3, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 3, true);
         $viewport->forgetRow('b');
 
         $this->assertSame(['a', 'c'], $viewport->rowIds());

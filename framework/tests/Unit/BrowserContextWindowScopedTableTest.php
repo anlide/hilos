@@ -262,7 +262,7 @@ final class BrowserContextWindowScopedTableTest extends TestCase
         foreach (WindowScopedUnitTable::ROWS as $rowKey) {
             $window[$rowKey] = [PagePayload::rowKey => $rowKey, PagePayload::slots => []];
         }
-        $viewport->recordWindow($window, count(WindowScopedUnitTable::ROWS), true, null, null);
+        $viewport->recordWindow($window, count(WindowScopedUnitTable::ROWS), true);
 
         return $viewport;
     }

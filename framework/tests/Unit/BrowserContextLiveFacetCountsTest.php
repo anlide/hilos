@@ -362,7 +362,7 @@ final class BrowserContextLiveFacetCountsTest extends TestCase
                 ],
             ];
         }
-        $viewport->recordWindow($wireRows, count($rows), true, null, null);
+        $viewport->recordWindow($wireRows, count($rows), true);
 
         return $viewport;
     }

@@ -1241,7 +1241,7 @@ final class BrowserContextTableFreezeTest extends TestCase
         foreach ($holds as $rowKey) {
             $window[$rowKey] = [PagePayload::rowKey => $rowKey, PagePayload::slots => []];
         }
-        $viewport->recordWindow($window, 7, true, null, null);
+        $viewport->recordWindow($window, 7, true);
 
         return $viewport;
     }

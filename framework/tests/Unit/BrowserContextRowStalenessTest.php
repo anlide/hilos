@@ -120,11 +120,11 @@ final class BrowserContextRowStalenessTest extends TestCase
         ];
         $frozen = [...$fresh, PagePayload::staleSources => [RowStalenessRtContext::ROWS]];
 
-        $viewport->recordWindow(['1' => $fresh], 1, true, null, null);
+        $viewport->recordWindow(['1' => $fresh], 1, true);
 
         $this->assertTrue($viewport->matchesRow('1', $frozen), 'the mark appearing is not a content change');
 
-        $viewport->recordWindow(['1' => $frozen], 1, true, null, null);
+        $viewport->recordWindow(['1' => $frozen], 1, true);
 
         $this->assertTrue($viewport->matchesRow('1', $fresh), 'the mark clearing is not a content change either');
         $this->assertFalse(

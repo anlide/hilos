@@ -259,8 +259,7 @@ final class HilosDaemonCronPageWindowTest extends TestCase
                     self::assertSame($row->toArray(), $this->browser()->hideForViewer($row->toArray(), $table->wireFields()));
                 }
                 $viewport->recordWindow(
-                    $wireRows, $snapshot->totalCount, true, $snapshot->firstAnchor, $snapshot->lastAnchor,
-                    $anchors, $snapshot->frame, $snapshot->rowsBefore,
+                    $wireRows, $snapshot->totalCount, true, $anchors, $snapshot->frame, $snapshot->rowsBefore,
                 );
                 Hilos::$sr->setTableViewport(self::VIEWER, $viewport);
                 $this->deliverNodes($agent, [$this->node('n1', true, $this->searchedCron($nextRunAt))]);

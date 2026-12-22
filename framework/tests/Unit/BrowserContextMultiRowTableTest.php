@@ -105,7 +105,7 @@ final class BrowserContextMultiRowTableTest extends TestCase
         foreach ($keys as $key) {
             $rows[$key] = [PagePayload::rowKey => $key, PagePayload::slots => []];
         }
-        $viewport->recordWindow($rows, 2, true, null, null);
+        $viewport->recordWindow($rows, 2, true);
         Hilos::$sr->setTableViewport($acceptKey, $viewport);
     }
 

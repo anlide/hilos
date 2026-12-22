@@ -31,7 +31,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testTheLastNumberedPageOfAnExactCountReachesTheEnd(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE, pageIndex: 2);
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 42, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 42, true);
 
         $this->assertTrue($viewport->reachesEnd());
     }
@@ -41,7 +41,7 @@ final class TableViewportSubscriptionTest extends TestCase
         // The same window under the same numbers, told only that the count stopped early: the end
         // of the set is not at the ceiling, so answering yes off it would end every larger set at 500.
         $viewport = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE, pageIndex: 24);
-        $viewport->recordWindow(self::windowOf(['a', 'b']), TableConstants::COUNT_CEILING, false, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), TableConstants::COUNT_CEILING, false);
 
         $this->assertFalse($viewport->totalExact());
         $this->assertFalse($viewport->reachesEnd());
@@ -50,7 +50,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testAnAnchoredWindowStillReadsItsOwnSizeWhenTheCountStoppedEarly(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE);
-        $viewport->recordWindow(self::windowOf(['a', 'b']), TableConstants::COUNT_CEILING, false, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), TableConstants::COUNT_CEILING, false);
 
         $this->assertTrue($viewport->reachesEnd());
     }
@@ -58,7 +58,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testAWindowWithNoLimitReachesTheStart(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'deliveries');
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true);
 
         $this->assertTrue($viewport->reachesStart());
     }
@@ -67,9 +67,9 @@ final class TableViewportSubscriptionTest extends TestCase
     {
         // Page zero is the start however far the count got, so a count stopped at its ceiling changes nothing here.
         $first = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE, pageIndex: 0);
-        $first->recordWindow(self::windowOf(['a', 'b']), TableConstants::COUNT_CEILING, false, null, null);
+        $first->recordWindow(self::windowOf(['a', 'b']), TableConstants::COUNT_CEILING, false);
         $second = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE, pageIndex: 1);
-        $second->recordWindow(self::windowOf(['a', 'b']), 42, true, null, null);
+        $second->recordWindow(self::windowOf(['a', 'b']), 42, true);
 
         $this->assertTrue($first->reachesStart());
         $this->assertFalse($second->reachesStart());
@@ -83,14 +83,14 @@ final class TableViewportSubscriptionTest extends TestCase
             anchor: new TableAnchorDTO(['id' => 7]),
             anchorDirection: TableAnchorDirection::Before,
         );
-        $short->recordWindow(self::windowOf(['a', 'b']), 42, true, null, null);
+        $short->recordWindow(self::windowOf(['a', 'b']), 42, true);
         $full = new TableViewportSubscription(
             tableKey: 'deliveries',
             limit: 2,
             anchor: new TableAnchorDTO(['id' => 7]),
             anchorDirection: TableAnchorDirection::Before,
         );
-        $full->recordWindow(self::windowOf(['a', 'b']), 42, true, null, null);
+        $full->recordWindow(self::windowOf(['a', 'b']), 42, true);
 
         $this->assertTrue($short->reachesStart());
         $this->assertFalse($full->reachesStart());
@@ -99,9 +99,9 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testAWindowAskedForwardReachesTheStartOnlyFromTheEdgeOfTheSet(): void
     {
         $fromEdge = new TableViewportSubscription(tableKey: 'deliveries', limit: 2);
-        $fromEdge->recordWindow(self::windowOf(['a', 'b']), 42, true, null, null);
+        $fromEdge->recordWindow(self::windowOf(['a', 'b']), 42, true);
         $fromAnchor = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE, anchor: new TableAnchorDTO(['id' => 7]));
-        $fromAnchor->recordWindow(self::windowOf(['a', 'b']), 42, true, null, null);
+        $fromAnchor->recordWindow(self::windowOf(['a', 'b']), 42, true);
 
         $this->assertTrue($fromEdge->reachesStart());
         $this->assertFalse($fromAnchor->reachesStart());
@@ -114,7 +114,7 @@ final class TableViewportSubscriptionTest extends TestCase
             limit: 3,
             anchor: new TableAnchorDTO(['id' => 7]),
         );
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true);
 
         $this->assertFalse($viewport->reachesEnd());
 
@@ -131,7 +131,7 @@ final class TableViewportSubscriptionTest extends TestCase
             anchor: new TableAnchorDTO(['id' => 7]),
             anchorDirection: TableAnchorDirection::Before,
         );
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true);
 
         $this->assertFalse($viewport->reachesStart());
 
@@ -147,7 +147,7 @@ final class TableViewportSubscriptionTest extends TestCase
             limit: 3,
             anchor: new TableAnchorDTO(['id' => 7]),
         );
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true);
 
         $this->assertTrue($viewport->reachesEnd());
 
@@ -163,7 +163,7 @@ final class TableViewportSubscriptionTest extends TestCase
             limit: 3,
             anchor: new TableAnchorDTO(['id' => 7]),
         );
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true);
 
         $this->assertTrue($viewport->reachesEnd());
 
@@ -179,11 +179,11 @@ final class TableViewportSubscriptionTest extends TestCase
             limit: 3,
             anchor: new TableAnchorDTO(['id' => 7]),
         );
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 2, true);
 
         $this->assertTrue($viewport->reachesEnd());
 
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true);
 
         $this->assertFalse($viewport->reachesEnd());
     }
@@ -195,7 +195,7 @@ final class TableViewportSubscriptionTest extends TestCase
             limit: 3,
             anchor: new TableAnchorDTO(['id' => 7]),
         );
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 42, true);
         $viewport->forgetRow('a');
 
         $declared = $viewport->withRendered(['label'], []);
@@ -206,7 +206,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testANumberedPageReadsItsEndFromTheLiveRowsAndTotal(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'deliveries', limit: 3, pageIndex: 2);
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 9, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 9, true);
 
         $this->assertTrue($viewport->reachesEnd());
 
@@ -219,7 +219,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testRecordingANewTotalCarriesTheWordOnItAlong(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE);
-        $viewport->recordWindow(self::windowOf(['a']), 3, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a']), 3, true);
         $viewport->recordTotal(TableConstants::COUNT_CEILING, false);
 
         $this->assertSame(TableConstants::COUNT_CEILING, $viewport->totalCount());
@@ -234,8 +234,6 @@ final class TableViewportSubscriptionTest extends TestCase
             self::windowOf(['a', 'b']),
             42,
             true,
-            null,
-            null,
             frame: new TableWindowFrameDTO($anchor, new TableAnchorDTO(['id' => 11])),
         );
 
@@ -257,8 +255,6 @@ final class TableViewportSubscriptionTest extends TestCase
             self::windowOf(['a', 'b', 'c']),
             42,
             true,
-            null,
-            null,
             frame: new TableWindowFrameDTO(null, new TableAnchorDTO(['id' => 7])),
         );
 
@@ -274,8 +270,6 @@ final class TableViewportSubscriptionTest extends TestCase
             self::windowOf(['a', 'b']),
             TableConstants::COUNT_CEILING,
             false,
-            null,
-            null,
             frame: new TableWindowFrameDTO(new TableAnchorDTO(['id' => 480]), null),
         );
 
@@ -290,8 +284,6 @@ final class TableViewportSubscriptionTest extends TestCase
             self::windowOf(['a', 'b', 'c']),
             42,
             true,
-            null,
-            null,
             frame: new TableWindowFrameDTO(new TableAnchorDTO(['id' => 3]), new TableAnchorDTO(['id' => 7])),
         );
 
@@ -304,7 +296,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testAWindowRecordedWithoutAFrameReadsItsEdgesAsBefore(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'deliveries', limit: self::PAGE_SIZE, pageIndex: 2);
-        $viewport->recordWindow(self::windowOf(['a', 'b']), 42, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b']), 42, true);
 
         $this->assertNull($viewport->frame());
         $this->assertTrue($viewport->reachesEnd());
@@ -315,7 +307,7 @@ final class TableViewportSubscriptionTest extends TestCase
     {
         $frame = new TableWindowFrameDTO(new TableAnchorDTO(['id' => 3]), null);
         $viewport = new TableViewportSubscription(tableKey: 'deliveries', limit: 3, pageIndex: 1);
-        $viewport->recordWindow(self::windowOf(['a']), 4, true, null, null, frame: $frame);
+        $viewport->recordWindow(self::windowOf(['a']), 4, true, frame: $frame);
 
         $declared = $viewport->withRendered(['label'], []);
 
@@ -329,20 +321,56 @@ final class TableViewportSubscriptionTest extends TestCase
             self::windowOf(['a']),
             4,
             true,
-            null,
-            null,
             frame: new TableWindowFrameDTO(new TableAnchorDTO(['id' => 3]), null),
         );
 
-        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 9, true, null, null);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 9, true);
 
         $this->assertNull($viewport->frame());
+    }
+
+    public function testTheEdgesFollowAShownRowThatMovedToTheTail(): void
+    {
+        [$ann, $bob, $cid] = [new TableAnchorDTO(['name' => 'Ann']), new TableAnchorDTO(['name' => 'Bob']), new TableAnchorDTO(['name' => 'Cid'])];
+        $viewport = new TableViewportSubscription(tableKey: 'users', limit: self::PAGE_SIZE);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c']), 3, true, ['a' => $ann, 'b' => $bob, 'c' => $cid]);
+
+        $renamed = new TableAnchorDTO(['name' => 'Zoe']);
+        $viewport->recordRow('a', self::windowOf(['a'])['a'], $renamed, position: 2);
+
+        $this->assertSame(['b', 'c', 'a'], $viewport->rowIds());
+        $this->assertSame($bob, $viewport->firstAnchor());
+        $this->assertSame($renamed, $viewport->lastAnchor());
+    }
+
+    public function testTheEdgesOfAWindowThatLostItsOutermostRowsAreTheRowsLeft(): void
+    {
+        [$ann, $bob, $cid, $dan] = [
+            new TableAnchorDTO(['name' => 'Ann']),
+            new TableAnchorDTO(['name' => 'Bob']),
+            new TableAnchorDTO(['name' => 'Cid']),
+            new TableAnchorDTO(['name' => 'Dan']),
+        ];
+        $viewport = new TableViewportSubscription(tableKey: 'users', limit: self::PAGE_SIZE);
+        $viewport->recordWindow(self::windowOf(['a', 'b', 'c', 'd']), 4, true, ['a' => $ann, 'b' => $bob, 'c' => $cid, 'd' => $dan]);
+
+        $viewport->forgetRow('a');
+        $viewport->forgetRow('d');
+
+        $this->assertSame($bob, $viewport->firstAnchor());
+        $this->assertSame($cid, $viewport->lastAnchor());
+
+        $viewport->forgetRow('b');
+        $viewport->forgetRow('c');
+
+        $this->assertNull($viewport->firstAnchor());
+        $this->assertNull($viewport->lastAnchor());
     }
 
     public function testAWindowDeclaringNoDrawnFieldsComparesTheRowWhole(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'users');
-        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true, null, null);
+        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true);
 
         $this->assertTrue($viewport->matchesRenderedRow('7', self::userRow(false, 'Ann')));
         $this->assertFalse($viewport->matchesRenderedRow('7', self::userRow(true, 'Ann')));
@@ -351,7 +379,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testARowThatChangedOnlyInAnUndrawnFieldDrawsTheSame(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'users', rendered: ['id', 'name', 'presence']);
-        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true, null, null);
+        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true);
 
         // The whole row did change, and that answer is untouched: only the drawn part matches.
         $this->assertFalse($viewport->matchesRow('7', self::userRow(true, 'Ann')));
@@ -361,7 +389,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testARowThatChangedInADrawnFieldDoesNotDrawTheSame(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'users', rendered: ['id', 'name', 'presence']);
-        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true, null, null);
+        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true);
 
         $this->assertFalse($viewport->matchesRenderedRow('7', self::userRow(false, 'Anna')));
     }
@@ -369,7 +397,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testAFieldDrawnFromAnySlotIsComparedInEverySlot(): void
     {
         $viewport = new TableViewportSubscription(tableKey: 'users', rendered: ['id', 'name', 'presence']);
-        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true, null, null);
+        $viewport->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true);
 
         $this->assertFalse($viewport->matchesRenderedRow('7', self::userRow(false, 'Ann', 'offline')));
     }
@@ -406,7 +434,7 @@ final class TableViewportSubscriptionTest extends TestCase
     {
         // The cold entry: served from the table's declaration, before the tab could say what it draws.
         $cold = new TableViewportSubscription(tableKey: 'users', limit: 10);
-        $cold->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true, null, null);
+        $cold->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true);
 
         $declared = $cold->withRendered(['id', 'name', 'presence'], ['7' => self::userRow(false, 'Ann')]);
 
@@ -424,8 +452,6 @@ final class TableViewportSubscriptionTest extends TestCase
             ['7' => self::userRow(false, 'Ann'), '8' => self::userRow(false, 'Bob')],
             40,
             false,
-            $first,
-            $last,
             ['7' => $first, '8' => $last],
         );
 
@@ -446,7 +472,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testARowThatChangedBeforeTheFieldsArrivedIsStillComparedWhole(): void
     {
         $cold = new TableViewportSubscription(tableKey: 'users', limit: 10);
-        $cold->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true, null, null);
+        $cold->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true);
 
         // Read again after a rename the connection has not been told of yet. Taking the drawn part
         // off that read would record "Anna" as delivered, and the rename's own delta would then be
@@ -460,7 +486,7 @@ final class TableViewportSubscriptionTest extends TestCase
     public function testARowTheSecondReadDidNotReturnIsStillComparedWhole(): void
     {
         $cold = new TableViewportSubscription(tableKey: 'users', limit: 10);
-        $cold->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true, null, null);
+        $cold->recordWindow(['7' => self::userRow(false, 'Ann')], 1, true);
 
         $declared = $cold->withRendered(['id', 'name', 'presence'], []);
 

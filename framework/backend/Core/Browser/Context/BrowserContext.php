@@ -1360,8 +1360,6 @@ abstract class BrowserContext
                 $wireRows,
                 $snapshot->totalCount,
                 $snapshot->totalExact,
-                $snapshot->firstAnchor,
-                $snapshot->lastAnchor,
                 $rowAnchors,
                 $snapshot->frame,
                 $snapshot->rowsBefore,
@@ -6168,8 +6166,6 @@ abstract class BrowserContext
             $wireRows,
             $snapshot->totalCount,
             $snapshot->totalExact,
-            $snapshot->firstAnchor,
-            $snapshot->lastAnchor,
             $rowAnchors,
             $snapshot->frame,
             $snapshot->rowsBefore,
@@ -6352,6 +6348,10 @@ abstract class BrowserContext
      * ceiling still gets its new row; what it does not get is a page count, and its total
      * travels as the ceiling with the word that it is not exact.
      *
+     * The row is recorded before the frame is built, and a row the window did not hold goes last
+     * in its display order, so the two edges the frame names are the place of the first shown row
+     * and the place of the row just appended.
+     *
      * @param ViewportTable $table Viewport table the window is on
      * @param TableViewportSubscription $viewport Connection's window; its delivered rows and total are updated in place
      * @param TableRowMutationDTO $mutation Mutation the table built for the change
@@ -6379,7 +6379,7 @@ abstract class BrowserContext
             return;
         }
         $viewport->recordTotal($totalCount, $totalExact);
-        $viewport->recordTailRow((string) $mutation->rowKey, $wireRow, $anchor);
+        $viewport->recordRow((string) $mutation->rowKey, $wireRow, $anchor);
 
         $this->queueAddressedTableSignal(
             SignalTypeConstants::TABLE_VIEWPORT_APPEND,
@@ -6497,29 +6497,40 @@ abstract class BrowserContext
      * The answer is the same for a created row and for one an edit moved: either way the row
      * stands where it stands now, and the window is judged by its boundaries, not by the row's past.
      *
-     * The place is read off the two boundaries the window holds, in the order that window asked
-     * for: a build sets them and a tail append moves the last. The table does the comparing because
-     * the boundaries are written in its own names ({@see ViewportTable::placeRowAgainst()}).
-     * Nothing here asks the row source where the row goes: this runs once per window per foreign
-     * write, and every window of every connection watching the table runs it.
+     * The place is read off the rows the window shows now, against the first and the last of them
+     * in the order that window asked for ({@see TableViewportSubscription::rowAnchors()}). The
+     * edges of the build would not do: a window loses, gains and moves rows after it was served,
+     * and a row would then be placed against rows no longer on the screen (HIL-2881). The table
+     * does the comparing because the places are written in its own names
+     * ({@see ViewportTable::placeRowAgainst()}). Nothing here asks the row source where the row
+     * goes: this runs once per window per foreign write, and every window of every connection
+     * watching the table runs it.
+     *
+     * A window that shows no row is read against the place standing right before it, as its build
+     * named it ({@see TableViewportSubscription::emptiedFrame()}). A row not below that place
+     * belongs to the pages before this one and is above the window; a row below it, and any row of
+     * a window built from the start of the set, is at the tail or below the window.
      *
      * A window with a filter map — a search, or a table's own filters — is first a question of
      * whether the row is in its SET, and that question belongs to the source rather than to the
      * order. It is read from the answer the count shares, and only for such a window: one with
-     * no filter holds every row and asks nothing. Once the source says yes, the boundaries are
-     * the window's own and the comparison is as sound as anywhere; until then a row that is not
+     * no filter holds every row and asks nothing. Once the source says yes, the shown rows are
+     * of the same set and the comparison is as sound as anywhere; until then a row that is not
      * in the set would be placed against rows that are.
      *
-     * Two refusals remain, and both mean "the place cannot be read", not "the row is elsewhere".
-     * A window that asked for no order is held in the row source's own sequence, and no
-     * comparison of field values reproduces that; it is refused before the source is asked. A
-     * window with a filter map whose table cannot say, or whose table was refused the question,
-     * has no set to place the row in. A no - the row is outside the set - returns null too, for
-     * another reason: there is no place to read, and the count path then leaves the window as it is.
+     * A refusal means "the place cannot be read", not "the row is elsewhere". A window that asked
+     * for no order is held in the row source's own sequence, and no comparison of field values
+     * reproduces that; it is refused before the source is asked. A window with a filter map whose
+     * table cannot say, or whose table was refused the question, has no set to place the row in. A
+     * window showing a row whose place is not known - any of its rows, not only an outermost one -
+     * does not know its own order, so neither edge of it is proven. A window that shows no row and
+     * was given no frame has nothing to compare with, and unless it holds the end of the set with
+     * room to spare it is refused. A table that cannot compare the row with a place refuses it as
+     * well. A no - the row is outside the set - returns null too, for another reason: there is no
+     * place to read, and the count path then leaves the window as it is.
      *
-     * A zero from the comparison reads as "not above this boundary". The order is total, the
-     * row key settling it (HIL-786), so a new row cannot sit exactly where a live one sits: a
-     * boundary it matches is the place of a row that has since left the set.
+     * A zero from the comparison reads as inside the window. The order is total, the row key
+     * settling it (HIL-786), so a new row does not sit exactly where a shown one does.
      *
      * @param ViewportTable $table Viewport table the window is on
      * @param TableViewportSubscription $viewport Connection's window
@@ -6543,19 +6554,43 @@ abstract class BrowserContext
             return null;
         }
 
-        $firstAnchor = $viewport->firstAnchor();
-        $lastAnchor = $viewport->lastAnchor();
-        if ($firstAnchor === null || $lastAnchor === null) {
-            // An empty window shifts nothing by definition, but not every empty window holds the
-            // end of the set: one that arrived at emptiness backwards - the client asked for the
-            // rows before its anchor and they had all been deleted by then - is holding a hole in
-            // the middle, and {@see TableViewportSubscription::reachesEnd()} says so by refusing
-            // any anchor direction but After. Its new row can lie anywhere in the set, so this
-            // window cannot say where, and a place it cannot read is not a place at its tail.
-            return $this->viewportIsLastPageWithRoom($viewport) ? TableRowPlacement::Tail : null;
+        $shownRowKeys = $viewport->rowIds();
+        if ($shownRowKeys === []) {
+            $frame = $viewport->emptiedFrame();
+            if ($frame === null) {
+                // The window was built empty, or its source reports no frame. It shifts nothing by
+                // definition, but not every such window holds the end of the set: one that arrived at
+                // emptiness backwards - the client asked for the rows before its anchor and they had
+                // all been deleted by then - is holding a hole in the middle, and
+                // {@see TableViewportSubscription::reachesEnd()} says so by refusing any anchor
+                // direction but After. Its new row can lie anywhere in the set, so this window cannot
+                // say where, and a place it cannot read is not a place at its tail.
+                return $this->viewportIsLastPageWithRoom($viewport) ? TableRowPlacement::Tail : null;
+            }
+            if ($frame->before !== null) {
+                $againstBefore = $table->placeRowAgainst($row, $frame->before, $query);
+                if ($againstBefore === null) {
+                    return null;
+                }
+                if ($againstBefore <= 0) {
+                    return TableRowPlacement::Above;
+                }
+            }
+
+            return $this->viewportIsLastPageWithRoom($viewport) ? TableRowPlacement::Tail : TableRowPlacement::Below;
         }
 
-        $againstFirst = $table->placeRowAgainst($row, $firstAnchor, $query);
+        $rowAnchors = $viewport->rowAnchors();
+        $shownAnchors = [];
+        foreach ($shownRowKeys as $shownRowKey) {
+            $shownAnchor = $rowAnchors[$shownRowKey] ?? null;
+            if ($shownAnchor === null) {
+                return null;
+            }
+            $shownAnchors[] = $shownAnchor;
+        }
+
+        $againstFirst = $table->placeRowAgainst($row, $shownAnchors[0], $query);
         if ($againstFirst === null) {
             return null;
         }
@@ -6563,7 +6598,7 @@ abstract class BrowserContext
             return TableRowPlacement::Above;
         }
 
-        $againstLast = $table->placeRowAgainst($row, $lastAnchor, $query);
+        $againstLast = $table->placeRowAgainst($row, $shownAnchors[count($shownAnchors) - 1], $query);
         if ($againstLast === null) {
             return null;
         }
@@ -6768,11 +6803,24 @@ abstract class BrowserContext
     }
 
     /**
-     * Whether the window reaches the dataset end and has a free slot for one row.
+     * Whether the window still holds the dataset end and has a free slot for one row.
      *
      * A non-paginated window (no limit) always has room; otherwise the window must
      * hold fewer than its limit and reach the end of the set, so a new tail row neither
      * pushes a row out nor belongs to a later page.
+     *
+     * The end is the build's answer ({@see TableViewportSubscription::reachesEnd()}), and it is over
+     * once the server told this window that unheld rows follow it
+     * ({@see TableViewportSubscription::hasRowsAfter()}): a row that went past a full last page stays
+     * past it when a shown row is deleted, and a new row put at the tail would stand in its place.
+     * A recount that finds nothing after the window gives the end back. A window told nothing about
+     * the rows after it is judged by its build alone.
+     *
+     * The word is asked here and not in {@see TableViewportSubscription::reachesEnd()}, which also
+     * proves that an edited bottom row stayed on the page
+     * ({@see self::viewportRowStaysWithinFrame()}): a window built at the end of the set has no
+     * place framing it from below, so without that answer every edit of its bottom row would read
+     * as the row leaving.
      *
      * @param TableViewportSubscription $viewport Connection's window
      * @return bool Whether a tail row fits without shifting the window
@@ -6781,18 +6829,24 @@ abstract class BrowserContext
     {
         $hasRoom = $viewport->limit === TableConstants::NO_LIMIT || count($viewport->rowIds()) < $viewport->limit;
 
-        return $hasRoom && $viewport->reachesEnd();
+        return $hasRoom && $viewport->hasRowsAfter() !== true && $viewport->reachesEnd();
     }
 
     /**
+     * Whether the window has an edge: a place after which a recount asks for the rows that follow it.
+     *
+     * That is the place of the last shown row. A window that shows no row asks after the place right
+     * before it, or from the start of the set when it was built from there; its frame says which
+     * ({@see TableViewportSubscription::emptiedFrame()}), and without a frame it has no edge.
+     *
      * @param TableViewportSubscription $viewport Connection's window
-     * @return bool Whether a bounded ordered window has a built edge to recount after
+     * @return bool Whether the window is bounded, ordered and knows the place to recount after
      */
     private function viewportHasEdge(TableViewportSubscription $viewport): bool
     {
         return $viewport->sort !== null
             && $viewport->limit !== TableConstants::NO_LIMIT
-            && $viewport->lastAnchor() !== null;
+            && ($viewport->lastAnchor() !== null || $viewport->emptiedFrame() !== null);
     }
 
     /**
@@ -6802,9 +6856,10 @@ abstract class BrowserContext
      * nothing in general ties the two — a user's presence is read from sessions — so the crossing
      * is read from the row's place and from the word last given to this window (owner decision,
      * 28.09.2026, HIL-1160). Below a window told that none follow, the word becomes that some do,
-     * without a query, unless the table says the row is not in the set. Above, inside or at the
-     * tail of a window told that some follow, the recount at the end of the flush settles it. A
-     * place that cannot be read takes that recount too.
+     * without a query, unless the table says the row is not in the set. Above or inside a window
+     * told that some follow, the recount at the end of the flush settles it; such a window has no
+     * tail to land at ({@see self::viewportIsLastPageWithRoom()}). A place that cannot be read
+     * takes that recount too.
      *
      * @param TableViewportSubscription $viewport Connection's window
      * @param TableRowMutationDTO $mutation Mutation the table built for the change
@@ -6984,8 +7039,8 @@ abstract class BrowserContext
      * Records a new total on the viewport and emits table_viewport_count when the total or the word moved.
      *
      * A frame whose total and exactness match what the window holds still goes out when it carries
-     * a word different from the one last given to this window. A total that says nothing about
-     * that word leaves the word as it stands.
+     * a word different from the one last given to this window. An exact total above zero that says
+     * nothing about that word leaves the word as it stands.
      *
      * @param TableViewportSubscription $viewport Connection's window
      * @param array{totalCount: int, totalExact: bool, hasRowsAfter?: bool} $total Resolved total count and exactness
@@ -7060,7 +7115,11 @@ abstract class BrowserContext
     /**
      * Resolves the filtered total after a mutation when one row decides it, or null/marks for recount.
      *
-     * With no filter of any kind the mutation type settles it: every row is in the set, so a
+     * A create of a row the window holds moves nothing and asks for no recount, whatever the
+     * filter: the build, the append or the own create that put the row into the window brought a
+     * total with the row already in it.
+     *
+     * With no filter of any kind the mutation type settles the rest: every row is in the set, so a
      * create is one more and a delete is one fewer. A delete outside a window with an edge
      * still needs a recount: the deletion carries no row, so its former place is unknown.
      * Arithmetic settles the total but cannot settle whether rows remain after this window
@@ -7106,6 +7165,10 @@ abstract class BrowserContext
         $query = $this->viewportQuery($viewport);
         $unfiltered = $query->search === null && $viewport->filter === [];
         if ($mutation->type === TableMutationType::Create) {
+            if ($viewport->hasRow((string) $mutation->rowKey)) {
+                return null;
+            }
+
             $contains = $unfiltered ? true : $membership();
             if ($contains === null) {
                 return $this->markTotalRecount($acceptKey, $viewport);
@@ -7279,10 +7342,19 @@ abstract class BrowserContext
     /**
      * Recounts the set and, for a window with an edge, whether unheld rows follow it.
      *
-     * The query starts after the last anchor the window holds and asks for one more row than the
-     * window holds. A tail append moves that anchor, so only a row the window does not hold
-     * lies after it and proves there is another page. One query answers both the total and the edge.
-     * A handmade snapshot without rowsBefore has not honored the address and cannot answer it.
+     * The query starts after the place of the last row the window shows now, and only a row the
+     * window does not hold proves there is another page. A shown row can lie after that place as
+     * well - one edited while its slot could not be told stays where it was on the screen - so the
+     * query asks for one more row than the window holds: whatever shown rows come back, an unheld
+     * one is among them if any follows. For a window that shows no row the query starts after the
+     * place right before it, or at the start of the set when the window was built from there, and
+     * any row that comes back follows it. One query answers both the total and the edge. Rows without
+     * rowsBefore may be the first of the set, the address ignored, and leave the edge unanswered; an
+     * empty snapshot answers it, since an ignored address would have brought those rows.
+     *
+     * An exact total of zero carries no word. The window holds none at zero either
+     * ({@see TableViewportSubscription::recordTotal()}), so a word sent with it would differ from the
+     * held one and send the same count again at every recount of the empty set.
      *
      * @param ViewportTable $table Viewport table the window is on
      * @param TableViewportSubscription $viewport Connection's window
@@ -7305,7 +7377,7 @@ abstract class BrowserContext
                     sort: $query->sort,
                     limit: count($viewport->rowIds()) + 1,
                     filter: $query->filter,
-                    anchor: $viewport->lastAnchor(),
+                    anchor: $viewport->lastAnchor() ?? $viewport->emptiedFrame()?->before,
                     anchorDirection: TableAnchorDirection::After,
                     pageIndex: null,
                     shownFields: $query->shownFields,
@@ -7316,7 +7388,8 @@ abstract class BrowserContext
                 TableConstants::RESULT_KEY_TOTAL_COUNT => $snapshot->totalCount,
                 TableConstants::RESULT_KEY_TOTAL_EXACT => $snapshot->totalExact,
             ];
-            if ($hasEdge && $snapshot->totalExact && $snapshot->rowsBefore !== null) {
+            $addressHonored = $snapshot->rowsBefore !== null || $snapshot->rows === [];
+            if ($hasEdge && $snapshot->totalExact && $snapshot->totalCount > 0 && $addressHonored) {
                 $total[TableConstants::RESULT_KEY_HAS_ROWS_AFTER] = false;
                 foreach ($snapshot->rows as $row) {
                     if (!$viewport->hasRow((string) $row->requireRowKey())) {

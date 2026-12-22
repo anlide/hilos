@@ -57,7 +57,7 @@ abstract class AbstractHilosDaemonCronPage extends AbstractHilosDaemonNodePage
                 static function (DaemonPictureViewportTable $table, TableQueryDTO $query) use ($before, $acceptKey): array {
                     $mutations = $table->pictureMutations($before, $query);
                     $viewport = Hilos::$sr?->getTableViewport($acceptKey, HilosDaemonCronTable::TABLE);
-                    if ($mutations !== [] && $viewport !== null && $viewport->firstAnchor() === null) {
+                    if ($mutations !== [] && $viewport !== null && $viewport->rowIds() === []) {
                         Hilos::$sr->oweTableWindow($acceptKey, HilosDaemonCronTable::TABLE);
                     }
 

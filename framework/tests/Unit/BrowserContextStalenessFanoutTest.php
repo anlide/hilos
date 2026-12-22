@@ -203,7 +203,7 @@ final class BrowserContextStalenessFanoutTest extends TestCase
                     PagePayload::slots => [StaleFanoutViewportTable::SLOT => ['id' => $rowKey]],
                 ];
             }
-            $viewport->recordWindow($wireRows, count($wireRows), true, null, null);
+            $viewport->recordWindow($wireRows, count($wireRows), true);
             Hilos::$sr?->setTableViewport('ak-1', $viewport);
         }
 

@@ -197,10 +197,9 @@ another, and what it answers instead, is
 
 The subscription remembers **two** things and needs both:
 
-- the **boundary keys** of the window it holds (`firstAnchor`, `lastAnchor`):
-  a build sets them, a tail append moves the last, and an own create replaces both
-  from the re-selected window — without them there is nothing to judge an arriving
-  row against;
+- the **place** of each row it delivered: the edges of the window (`firstAnchor`,
+  `lastAnchor`) are the places of the first and the last row it shows now —
+  without them there is nothing to judge an arriving row against;
 - the **rows it actually rendered** — without them there is nothing to compare a
   change against, and a delta would be about the entity instead of the screen.
 
@@ -1019,10 +1018,17 @@ not by the end of the list. Four outcomes:
 
 | Where it falls under the current order | What the reader sees |
 |---|---|
-| **At the end of the window**, and the window has room | it **arrives on its own**, moving nothing: below it there is space (`table_viewport_append`) |
+| **At the end of the window**, the window holds the end of the set and has room, and the server's word is not `hasRowsAfter: true` | it **arrives on its own**, moving nothing: below it there is space (`table_viewport_append`) |
 | **Inside the window**, between shown rows | it is **announced** — inserting it would shift everything below |
 | **Above the window's first row** | it is **announced** — otherwise the window would silently drift from the set |
 | **Below the window**, on a later page | **the count changes and, while exact, says `hasRowsAfter: true`** (`table_viewport_count`); the shown rows are not concerned |
+
+A window that shows no row is judged against the place right before it, as its
+build named it: a row not below that place is *above* the window, and a window
+built from the start of the set has nothing above it. A window built empty, or
+built by a source that does not report its surroundings, has no such place to
+compare with: it takes a row only at its tail, and otherwise only the count
+changes.
 
 *Inside* and *above* are judged against the rows **shown**, and neither says
 what Show will do with the row: Show asks for the window again at the same
@@ -1057,9 +1063,9 @@ row source has said the row is in its set (`containsRow`, the same question the
 count asks — see *What moves the count while the window sits there*). Placing a
 row that is not in the set against the rows that are would invent a place, so
 the set is settled first and the order second; a row outside the set reaches
-that window as nothing at all. A window that asked for no order, and a filtered
-window whose table cannot answer the question, cannot read a place: the row
-reaches them as the count only.
+that window as nothing at all. A window that asked for no order, one showing a
+row whose place is not known, and a filtered window whose table cannot answer
+the question, cannot read a place: the row reaches them as the count only.
 
 **A row an edit brought in** is judged by the same place (owner's decision,
 25.09.2026, HIL-1140). A row the window does not hold that an edit put inside
@@ -1147,8 +1153,8 @@ key back from whichever place holds it, so the bar names rows Show will actually
 bring. The server keeps no memory of what it announced to whom, so the frame goes
 to every window that does not hold the row; a key the core was never told about is
 dropped without touching the bar. The frame carries no count: the total of the
-delete travels on `table_viewport_count`. For a bounded ordered window with a
-last anchor, that count comes from the recount at the end of the flush and
+delete travels on `table_viewport_count`. For a bounded ordered window with an
+edge, that count comes from the recount at the end of the flush and
 carries `hasRowsAfter` when its exact, addressed snapshot establishes it; the
 unannounce goes immediately. Each edit that leaves an announced row inside sends
 its frame again, and the core counts the key once;
@@ -1717,7 +1723,8 @@ when the source says it belongs to the set (see *Where an arriving row lands*).
 The question is put once per change, whichever of the two needs it first.
 
 - **A created row** — one the set did not hold a moment ago. It adds one if it
-  belongs to the set, and moves nothing if it does not.
+  belongs to the set, and moves nothing if it does not or if the window already
+  shows it.
 - **A change or a removal of a row the window is holding** — the window is part
   of the set, so the row was in it. A removal takes one off; a change takes one
   off only if the row has left the set.
@@ -1736,8 +1743,8 @@ The question is put once per change, whichever of the two needs it first.
   `hasRowsAfter: true` without another query.
 - **An edit of a row outside an ordered window with an edge and no filter**
   (owner decision 28.09.2026, HIL-1160). Below the window, a word of none
-  becomes some, with no query, and a word of some changes nothing. Above,
-  inside or at the tail, a word of some recounts and a word of none changes
+  becomes some, with no query, and a word of some changes nothing. Above or
+  inside, a word of some recounts; there and at the tail, a word of none changes
   nothing. A place that cannot be read recounts. There is no check that the
   edit touched a sort field: an edit names the source's fields, the window
   orders by the table row's fields, and nothing in general ties the two — a
@@ -1756,15 +1763,17 @@ because the reload rule (*F5 is not a way to learn the truth*, line 38) ranks
 above economizing queries (owner decision 24.09.2026, HIL-1089).
 
 The recount answers the total and the edge with **one query**. For a bounded
-ordered window with a last anchor it asks for rows **after the last anchor of
-the build**, with a limit of the number of rows the window holds plus one.
-Appended rows stand after that anchor too, so only a returned row the window
-does not hold means `hasRowsAfter: true`. The key is sent only when the answer
-has an exact total and `rowsBefore`: a handmade snapshot that does not honor the
-address cannot settle the edge. Other windows keep their original query and
-send no edge key. A frame with the same total goes out only when its key
-differs from the word the server last told this window
-(`TableViewportSubscription`).
+ordered window with an edge it asks for rows **after the place of the last
+row it shows now**, with a limit of the number of rows the window holds plus one.
+A shown row can lie after that place too, so only a returned row the window
+does not hold means `hasRowsAfter: true`. A window that shows no row asks after
+the place right before it, as its build named it, or from the start of the set
+when it was built from there. The key is sent only when the answer has an exact
+total above zero and either `rowsBefore` or no rows: an empty set has no row to
+follow, and rows without `rowsBefore` may be the first of the set, the address
+ignored. Other windows keep their original query and send no edge key. A frame
+with the same total goes out only when its key differs from the word the server
+last told this window (`TableViewportSubscription`).
 
 The added cost is one recount per such window per batch with an outside delete,
 including windows with no filter — fifty deletes cost one query, not fifty.
@@ -2260,7 +2269,7 @@ to the opener, its replacement, search, or the table root.
 
 Per-connection viewport tracking is a backend surface behind the Contract
 approval gate in [agents.md](../../../agents.md). The subscription registry holds
-each connection's descriptor plus the boundary keys and the rows it delivered,
+each connection's descriptor plus the rows it delivered and the place of each,
 and beside the descriptor the row the tab holds in focus; everything below is
 addressed to the one connection it concerns:
 
@@ -2276,7 +2285,7 @@ addressed to the one connection it concerns:
 | `table_viewport_frozen` | server → client, live | `page`, `tableKey`, `since` (server ms of the first failure) — sent once per freeze |
 | `table_viewport_delta` | server → client, live | `page`, `tableKey`, `kind` (`row_updated` / `row_moved` / `row_removed` / `row_stale`), `rowKey`, `row` (on `row_removed` only for the row the tab holds in focus, and only while it is alive), `position` (`row_moved` only, absent when the table could not name the slot), `own` (set for the connection that authored the change), `reason` (`row_removed` only: `deleted` / `left_set` / `moved_out` — the row was deleted, left the filtered set, or moved past an edge of the window), `staleSources` (`row_stale` only, in place of `row`) |
 | `table_viewport_append` | server → client, live | `page`, `tableKey`, `row`, `totalCount`, `totalExact`, `pageCount`, `firstAnchor`, `lastAnchor` — sent **only** when the row's place is the end of the window and the window has room; the anchors name the window after the append |
-| `table_viewport_count` | server → client, live | `page`, `tableKey`, `totalCount`, `totalExact`, `pageCount`, `hasRowsAfter` (absent when the count is inexact or the server did not settle the edge; a frame may carry an unchanged total when only this word changed) |
+| `table_viewport_count` | server → client, live | `page`, `tableKey`, `totalCount`, `totalExact`, `pageCount`, `hasRowsAfter` (absent when the count is inexact or zero, or the server did not settle the edge; a frame may carry an unchanged total when only this word changed) |
 | `table_viewport_own_create` | server → client, live | `page`, `tableKey`, `row`, `position`, `totalCount`, `totalExact`, `pageCount`, `firstAnchor`, `lastAnchor`, `requestId` — the row takes the place the sort gives it, not the tail; the anchors name the re-selected window |
 | `table_viewport_announce` | server → client, live | `page`, `tableKey`, `rowKey`, `placement` (`above` / `inside`), `totalCount`, `totalExact`, `pageCount` |
 | `table_viewport_unannounce` | server → client, live | `page`, `tableKey`, `rowKey` |

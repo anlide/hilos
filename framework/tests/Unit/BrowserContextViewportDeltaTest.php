@@ -84,7 +84,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testUnchangedRenderedRowEmitsNothing(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha')], $viewport);
 
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Alpha']));
@@ -98,7 +98,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testChangeOutsideTheRenderedRowEmitsNothing(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha')], $viewport);
 
         // The source moved a field this table puts in no slot, so the row it rebuilds
@@ -112,7 +112,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testDeltaRefreshesTheStoredRow(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Renamed')], $viewport);
 
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Renamed']));
@@ -140,7 +140,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         // The users table in small: the row carries an admin flag, and the tab draws the key and
         // the label only. The flag is in the payload, so the whole row did change.
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10, rendered: ['key', 'label']);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha', true)], $viewport);
 
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['admin' => true]));
@@ -154,7 +154,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testADrawnFieldBesideAnUndrawnOneStillSendsTheDelta(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10, rendered: ['key', 'label']);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Renamed', false)], $viewport);
 
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Renamed']));
@@ -178,7 +178,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testASilencedRowIsRecordedSoItsRepeatTakesTheCheapExit(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10, rendered: ['key', 'label']);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha', true)], $viewport);
 
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['admin' => true]));
@@ -252,7 +252,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         // The cold entry: the window was served with the page, before the table was mounted, so
         // it carries no list and compares the whole row.
         $cold = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $cold->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true, null, null);
+        $cold->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha', false)], $cold);
 
         $context->declareTableRendered(ViewportDeltaUnitContext::PAGE, 'ak-1', $cold, ['key', 'label']);
@@ -276,7 +276,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAColdWindowToldWhatTheTabDrawsStillSendsADrawnChange(): void
     {
         $cold = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $cold->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true, null, null);
+        $cold->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha', false)], $cold);
         $context->declareTableRendered(ViewportDeltaUnitContext::PAGE, 'ak-1', $cold, ['key', 'label']);
 
@@ -292,7 +292,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAColdWindowWhoseRowAlreadyChangedKeepsSendingThatRow(): void
     {
         $cold = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $cold->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true, null, null);
+        $cold->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha', false)]), 1, true);
         // The flag was set after the window went out, and its change is still on its way here.
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha', true)], $cold);
 
@@ -404,8 +404,6 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::deliveredWindow([$alpha, $mike, $zulu]),
             5,
             true,
-            self::anchorOf($alpha),
-            self::anchorOf($zulu),
             self::deliveredAnchors([$alpha, $mike, $zulu]),
         );
         $context = $this->bootWithViewport([$mike, self::row('zulu', 'Zzz')], $viewport);
@@ -632,7 +630,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAWindowWithNoOrderAppliesEveryEditAsAValue(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::deliveredWindow([self::row('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([self::row('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport([self::row('alpha', 'Zulu')], $viewport);
 
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Zulu']));
@@ -651,7 +649,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             sort: self::byLabel(TableConstants::ORDER_ASC),
             limit: 10,
         );
-        $viewport->recordWindow(self::deliveredWindow([self::row('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([self::row('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport([self::row('alpha', 'Zulu')], $viewport);
 
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Zulu']));
@@ -786,7 +784,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAFocusedRowOutsideTheWindowIsFollowedWithItsBody(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 2, true);
         $context = $this->bootWithViewport([self::row('alpha', 'Alpha'), self::row('beta', 'Beta!')], $viewport);
         Hilos::$sr?->setTableFocus('ak-1', ViewportDeltaUnitTable::TABLE, 'beta');
 
@@ -808,7 +806,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAFocusedRowOutsideTheWindowIsDeletedWithoutABodyAndLetGoOf(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 2, true);
         $context = $this->bootWithViewport([], $viewport);
         Hilos::$sr?->setTableFocus('ak-1', ViewportDeltaUnitTable::TABLE, 'beta');
 
@@ -828,7 +826,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAFollowedRowTheWindowsSetStillHoldsTravelsAsTheTableBuiltIt(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 2, true);
         // The set says the row is in it, so the mutation's row is the row: the own set, which
         // this fixture would answer nothing from, is not asked.
         $context = $this->bootWithViewport(
@@ -851,7 +849,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAFocusedRowTheOwnSetLetGoOfLeavesWithoutABodyAndIsLetGoOf(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 2, true);
         $context = $this->bootWithViewport(
             [self::row('alpha', 'Alpha'), self::row('beta', 'Beta!')],
             $viewport,
@@ -878,7 +876,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -896,7 +894,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testDeletingAFocusedRowInTheWindowLetsTheFocusGo(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true);
         $context = $this->bootWithViewport([], $viewport);
         Hilos::$sr?->setTableFocus('ak-1', ViewportDeltaUnitTable::TABLE, 'alpha');
 
@@ -913,7 +911,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testOwnUnchangedRowEmitsNothing(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha')], $viewport);
 
         // The author is no exception: there is nothing to apply for it either.
@@ -932,7 +930,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testADeletedRowTheWindowDoesNotHoldIsUnannouncedBeforeTheCount(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 2, true);
         $context = $this->bootWithViewport([], $viewport);
 
         $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['key' => 'beta']));
@@ -967,7 +965,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 2,
             pageIndex: 1,
         );
-        $viewport->recordWindow(self::windowOf(['delta', 'echo']), 5, true, self::anchorAt('delta'), self::anchorAt('echo'));
+        $viewport->recordWindow(self::windowOf(['delta', 'echo']), 5, true, self::anchorsAt(['delta', 'echo']));
         $context = $this->bootWithViewport(
             [self::row('delta', 'Delta'), self::row('echo', 'Echo'), self::row('foxtrot', 'Foxtrot')],
             $viewport,
@@ -987,7 +985,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertInstanceOf(ViewportDeltaUnitTable::class, $table);
         $this->assertCount(1, $table->queries);
         $query = $table->queries[0];
-        $this->assertSame($viewport->lastAnchor(), $query->anchor);
+        $this->assertEquals(self::anchorAt('echo'), $query->anchor);
         $this->assertSame(TableAnchorDirection::After, $query->anchorDirection);
         $this->assertNull($query->pageIndex);
         $this->assertSame(3, $query->limit);
@@ -1000,7 +998,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             sort: self::byKey(TableConstants::ORDER_ASC),
             limit: 2,
         );
-        $viewport->recordWindow(self::windowOf(['alpha', 'beta']), 3, true, self::anchorAt('alpha'), self::anchorAt('beta'));
+        $viewport->recordWindow(self::windowOf(['alpha', 'beta']), 3, true, self::anchorsAt(['alpha', 'beta']));
         $context = $this->bootWithViewport([self::row('alpha', 'Alpha'), self::row('beta', 'Beta')], $viewport);
 
         $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'gamma'));
@@ -1021,7 +1019,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 3,
             pageIndex: 1,
         );
-        $viewport->recordWindow(self::windowOf(['delta']), 4, true, self::anchorAt('delta'), self::anchorAt('delta'));
+        $viewport->recordWindow(self::windowOf(['delta']), 4, true, self::anchorsAt(['delta']));
         $context = $this->bootWithViewport(
             [self::row('alpha', 'Alpha'), self::row('bravo', 'Bravo'), self::row('charlie', 'Charlie'),
                 self::row('delta', 'Delta'), self::row('echo', 'Echo')],
@@ -1050,17 +1048,26 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $viewport = new TableViewportSubscription(
             tableKey: ViewportDeltaUnitTable::TABLE,
             sort: self::byKey(TableConstants::ORDER_ASC),
-            limit: 1,
+            limit: 2,
         );
-        // The build has a last anchor to recount after, but no first anchor to classify against.
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, self::anchorAt('alpha'));
-        $context = $this->bootWithViewport([self::row('alpha', 'Alpha'), self::row('beta', 'Beta')], $viewport);
+        // The place of the last shown row is known, so there is an edge to recount after, but the
+        // place of another shown row is not, so nothing can be placed against this window.
+        $viewport->recordWindow(
+            self::windowOf(['alpha', 'beta']),
+            2,
+            true,
+            ['alpha' => null, 'beta' => self::anchorAt('beta')],
+        );
+        $context = $this->bootWithViewport(
+            [self::row('alpha', 'Alpha'), self::row('beta', 'Beta'), self::row('gamma', 'Gamma')],
+            $viewport,
+        );
 
-        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['label' => 'Beta']));
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'gamma', ['label' => 'Gamma']));
         $context->flushToSignalRouter();
 
         $count = $this->nextCount();
-        $this->assertSame(2, $count->totalCount);
+        $this->assertSame(3, $count->totalCount);
         $this->assertTrue($count->hasRowsAfter);
         $table = Hilos::$table?->get(ViewportDeltaUnitTable::TABLE);
         $this->assertInstanceOf(ViewportDeltaUnitTable::class, $table);
@@ -1068,10 +1075,87 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
+    public function testAWindowShowingARowOfUnknownPlaceTakesNoRowAndAnnouncesNone(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+            limit: 10,
+        );
+        // A last page with room, whose first and last rows stand at known places and whose middle
+        // one does not: read off the outermost rows alone, both creates below would be placed.
+        $viewport->recordWindow(
+            self::windowOf(['alpha', 'charlie', 'echo']),
+            3,
+            true,
+            ['alpha' => self::anchorAt('alpha'), 'charlie' => null, 'echo' => self::anchorAt('echo')],
+        );
+        $context = $this->bootWithViewport(
+            [self::row('alpha', 'Alpha'), self::row('bravo', 'Bravo'), self::row('charlie', 'Charlie'), self::row('echo', 'Echo')],
+            $viewport,
+        );
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'bravo', ['label' => 'Bravo']));
+        $context->flushToSignalRouter();
+
+        $between = $this->nextCount();
+        $this->assertSame(4, $between->totalCount);
+        $this->assertFalse($between->hasRowsAfter);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        self::replaceRows([self::row('alpha', 'Alpha'), self::row('bravo', 'Bravo'), self::row('charlie', 'Charlie'),
+            self::row('echo', 'Echo'), self::row('zulu', 'Zulu')]);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'zulu', ['label' => 'Zulu']));
+        $context->flushToSignalRouter();
+
+        $after = $this->nextCount();
+        $this->assertSame(5, $after->totalCount);
+        $this->assertTrue($after->hasRowsAfter);
+        $this->assertSame(['alpha', 'charlie', 'echo'], $viewport->rowIds());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testACreateOfARowAnOrderedWindowHoldsMovesNoCountAndAsksForNoRecount(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+            limit: 10,
+        );
+        $viewport->recordWindow(self::windowOf(['alpha', 'beta']), 2, true, self::anchorsAt(['alpha', 'beta']));
+        $context = $this->bootWithViewport([self::row('alpha', 'Alpha'), self::row('beta', 'Beta')], $viewport);
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['label' => 'Beta']));
+        $context->flushToSignalRouter();
+
+        // The window was built between the insert and the flush, so its total has the row already.
+        // The delta says the change reached this window; no count stands before it or after it.
+        $this->assertSame('beta', $this->nextDelta()->rowKey);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+        $this->assertSame(2, $viewport->totalCount());
+        $table = Hilos::$table?->get(ViewportDeltaUnitTable::TABLE);
+        $this->assertInstanceOf(ViewportDeltaUnitTable::class, $table);
+        $this->assertSame([], $table->queries);
+    }
+
+    public function testACreateOfARowAWindowWithNoOrderHoldsMovesNoCount(): void
+    {
+        $context = $this->boot([self::row('alpha', 'Alpha'), self::row('beta', 'Beta')], ['alpha', 'beta'], 2);
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['label' => 'Beta']));
+        $context->flushToSignalRouter();
+
+        // Such a window has no edge to recount after, so a create it did not recognize as its own
+        // row would be counted once more on the spot.
+        $this->assertSame('beta', $this->nextDelta()->rowKey);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+        $this->assertSame(2, Hilos::$sr?->getTableViewport('ak-1', ViewportDeltaUnitTable::TABLE)?->totalCount());
+    }
+
     public function testADeletedRowTheWindowHoldsIsNotUnannounced(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true);
         $context = $this->bootWithViewport([], $viewport);
 
         $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
@@ -1157,7 +1241,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testOwnRemovalTagsDeltaOwn(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true);
         $context = $this->bootWithViewport([], $viewport);
 
         $context->record(SourceChange::dbDeleted(
@@ -1182,7 +1266,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         );
         // The row the window ends on is what the arriving one is placed against: 'beta' sorts
         // after 'alpha', and the window has room and holds the end of the set.
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -1226,7 +1310,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow([], 0, true, null, null);
+        $viewport->recordWindow([], 0, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('beta', 'Beta')], $viewport);
 
         $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['key' => 'beta', 'label' => 'Beta']));
@@ -1246,7 +1330,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -1270,6 +1354,61 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
+    public function testARowCreatedBeforeAShownRowAnEditTookToTheTailIsAnnounced(): void
+    {
+        $lviv = self::row('lviv', 'Lviv');
+        $odesa = self::row('odesa', 'Odesa');
+        $renamed = self::row('podil', 'Zoria');
+        $viewport = self::pageByLabel([self::row('podil', 'Kyiv'), $lviv, $odesa], 10, 3);
+        $context = $this->bootWithViewport([$lviv, $odesa, $renamed], $viewport);
+
+        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'podil', ['label' => 'Zoria']));
+        $context->flushToSignalRouter();
+        $this->assertSame(2, $this->nextDelta()->position);
+        $this->assertSame(['lviv', 'odesa', 'podil'], $viewport->rowIds());
+
+        self::replaceRows([$lviv, $odesa, self::row('yavoriv', 'Yavoriv'), $renamed]);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'yavoriv', ['label' => 'Yavoriv']));
+        $context->flushToSignalRouter();
+
+        // Yavoriv sorts after the row the build ended on and before the one the window ends on now.
+        $announce = $this->nextAnnounce();
+        $this->assertSame(TableRowPlacement::Inside, $announce->placement);
+        $this->assertSame('yavoriv', $announce->rowKey);
+        $this->assertSame(4, $announce->totalCount);
+        $this->assertFalse($viewport->hasRow('yavoriv'));
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testARowCreatedAfterTheLastShownRowTakesTheTailADeletedRowLeft(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            limit: 10,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+        );
+        $viewport->recordWindow(self::windowOf(['alpha', 'mike', 'zulu']), 3, true, self::anchorsAt(['alpha', 'mike', 'zulu']));
+        $context = $this->bootWithViewport([self::row('alpha', 'Alpha'), self::row('mike', 'Mike')], $viewport);
+
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'zulu', ['key' => 'zulu']));
+        $context->flushToSignalRouter();
+        $this->assertSame(2, $this->nextCount()->totalCount);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+
+        self::replaceRows([self::row('alpha', 'Alpha'), self::row('mike', 'Mike'), self::row('tango', 'Tango')]);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'tango', ['label' => 'Tango']));
+        $context->flushToSignalRouter();
+
+        // Tango sorts before the place Zulu left, and Zulu is no longer on the screen to stand after it.
+        $append = $this->nextAppend();
+        $this->assertSame('tango', $append->row[PagePayload::rowKey]);
+        $this->assertSame(3, $append->totalCount);
+        $this->assertSame(['key' => 'alpha'], $append->firstAnchor?->toArray());
+        $this->assertSame(['key' => 'tango'], $append->lastAnchor?->toArray());
+        $this->assertSame(['alpha', 'mike', 'tango'], $viewport->rowIds());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
     /** Checks own creates with and without a tracked action. */
     public function testViewportOwnCreateWireContract(): void
     {
@@ -1290,7 +1429,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -1318,7 +1457,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_DESC),
         );
-        $viewport->recordWindow(self::windowOf(['gamma', 'beta']), 2, true, self::anchorAt('gamma'), self::anchorAt('beta'));
+        $viewport->recordWindow(self::windowOf(['gamma', 'beta']), 2, true, self::anchorsAt(['gamma', 'beta']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('gamma', 'Gamma'),
@@ -1361,7 +1500,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             sort: self::byKey(TableConstants::ORDER_ASC),
             pageIndex: 0,
         );
-        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorAt('alpha'), self::anchorAt('gamma'));
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorsAt(['alpha', 'gamma']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -1394,7 +1533,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             sort: self::byKey(TableConstants::ORDER_ASC),
             pageIndex: 0,
         );
-        $viewport->recordWindow(self::windowOf(['alpha']), 5, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 5, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('zeta', 'Zeta')],
             $viewport,
@@ -1423,8 +1562,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::windowOf(['yankee']),
             TableConstants::COUNT_CEILING,
             false,
-            self::anchorAt('yankee'),
-            self::anchorAt('yankee'),
+            self::anchorsAt(['yankee']),
             frame: new TableWindowFrameDTO(self::anchorAt('xray'), null),
         );
         $context = $this->bootWithViewport(
@@ -1452,8 +1590,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::windowOf(['alpha']),
             5,
             true,
-            self::anchorAt('alpha'),
-            self::anchorAt('alpha'),
+            self::anchorsAt(['alpha']),
             frame: new TableWindowFrameDTO(null, self::anchorAt('beta')),
         );
         $context = $this->bootWithViewport(
@@ -1485,8 +1622,6 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::deliveredWindow([$alpha, $mike, $zulu]),
             5,
             true,
-            self::anchorOf($alpha),
-            self::anchorOf($zulu),
             self::deliveredAnchors([$alpha, $mike, $zulu]),
         );
         $context = $this->bootWithViewport([$mike, $zulu, $zeta], $viewport);
@@ -1508,6 +1643,303 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
+    public function testARowCreatedLastDoesNotTakeTheTailOfAWindowToldThatRowsFollow(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            limit: 2,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+            pageIndex: 1,
+        );
+        // The full last page of four rows: nothing frames it from below, and its build says none follow.
+        $viewport->recordWindow(
+            self::windowOf(['charlie', 'delta']),
+            4,
+            true,
+            self::anchorsAt(['charlie', 'delta']),
+            frame: new TableWindowFrameDTO(self::anchorAt('bravo'), null),
+            rowsBefore: 2,
+        );
+        $this->assertFalse($viewport->hasRowsAfter());
+        $above = [self::row('alpha', 'Alpha'), self::row('bravo', 'Bravo')];
+        $context = $this->bootWithViewport(
+            [...$above, self::row('charlie', 'Charlie'), self::row('delta', 'Delta'), self::row('tango', 'Tango')],
+            $viewport,
+        );
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'tango', ['label' => 'Tango']));
+        $context->flushToSignalRouter();
+        $this->assertTrue($this->nextCount()->hasRowsAfter);
+
+        self::replaceRows([...$above, self::row('delta', 'Delta'), self::row('tango', 'Tango')]);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'charlie', ['key' => 'charlie']));
+        $context->flushToSignalRouter();
+        $this->assertSame(4, $this->nextCount()->totalCount);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+
+        self::replaceRows([...$above, self::row('delta', 'Delta'), self::row('tango', 'Tango'), self::row('zulu', 'Zulu')]);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'zulu', ['label' => 'Zulu']));
+        $context->flushToSignalRouter();
+
+        // The deleted row freed a slot, and the row it belongs to is Tango: Zulu put there would
+        // stand right under Delta with Tango missing between them.
+        $count = $this->nextCount();
+        $this->assertSame(5, $count->totalCount);
+        $this->assertTrue($count->hasRowsAfter);
+        $this->assertSame(['delta'], $viewport->rowIds());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testTheFirstRowOfAnEmptiedSetArrivesInAWindowOnceToldThatRowsFollow(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            limit: 1,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+        );
+        $viewport->recordWindow(
+            self::windowOf(['alpha']),
+            1,
+            true,
+            self::anchorsAt(['alpha']),
+            frame: new TableWindowFrameDTO(null, null),
+            rowsBefore: 0,
+        );
+        $context = $this->bootWithViewport([self::row('alpha', 'Alpha'), self::row('bravo', 'Bravo')], $viewport);
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'bravo', ['label' => 'Bravo']));
+        $context->flushToSignalRouter();
+        $this->assertTrue($this->nextCount()->hasRowsAfter);
+
+        self::replaceRows([self::row('bravo', 'Bravo')]);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
+        $context->flushToSignalRouter();
+        $this->assertSame(1, $this->nextCount()->totalCount);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+        $this->assertTrue($viewport->hasRowsAfter());
+
+        self::replaceRows([]);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'bravo', ['key' => 'bravo']));
+        $context->flushToSignalRouter();
+        $this->assertSame('bravo', $this->nextUnannounce()->rowKey);
+        $this->assertSame(0, $this->nextCount()->totalCount);
+
+        self::replaceRows([self::row('charlie', 'Charlie')]);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'charlie', ['label' => 'Charlie']));
+        $context->flushToSignalRouter();
+
+        // The set ran empty, so no row stands between this window and the new one.
+        $this->assertSame(1, $this->nextAppend()->totalCount);
+        $this->assertSame(['charlie'], $viewport->rowIds());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testAnEmptiedLaterPageDoesNotTakeRowsOfThePagesBeforeIt(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            limit: 2,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+            pageIndex: 1,
+        );
+        $viewport->recordWindow(
+            self::windowOf(['delta']),
+            3,
+            true,
+            self::anchorsAt(['delta']),
+            frame: new TableWindowFrameDTO(self::anchorAt('charlie'), null),
+            rowsBefore: 2,
+        );
+        $pageBefore = [self::row('bravo', 'Bravo'), self::row('charlie', 'Charlie')];
+        $context = $this->bootWithViewport($pageBefore, $viewport);
+
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'delta', ['key' => 'delta']));
+        $context->flushToSignalRouter();
+        $this->assertSame(2, $this->nextCount()->totalCount);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+
+        // One row stands above the place right before this window, the other exactly on it: an edit
+        // of either is news of the page before, and this window hears nothing of it.
+        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'bravo', ['label' => 'Bravo']));
+        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'charlie', ['label' => 'Charlie']));
+        $context->flushToSignalRouter();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        self::replaceRows([self::row('alpha', 'Alpha'), ...$pageBefore]);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Alpha']));
+        $context->flushToSignalRouter();
+
+        // The window holds the end of the set and has all its slots free, and still the row belongs
+        // to the page before: put here, it would be gone from this page at the next load.
+        $announce = $this->nextAnnounce();
+        $this->assertSame(TableRowPlacement::Above, $announce->placement);
+        $this->assertSame('alpha', $announce->rowKey);
+        $this->assertSame(3, $announce->totalCount);
+        $this->assertSame([], $viewport->rowIds());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testAnEmptiedLaterPageTakesTheLastRowAgainOnceNoneFollowIt(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            limit: 2,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+            pageIndex: 1,
+        );
+        $viewport->recordWindow(
+            self::windowOf(['charlie', 'delta']),
+            4,
+            true,
+            self::anchorsAt(['charlie', 'delta']),
+            frame: new TableWindowFrameDTO(self::anchorAt('bravo'), null),
+            rowsBefore: 2,
+        );
+        $pageBefore = [self::row('alpha', 'Alpha'), self::row('bravo', 'Bravo')];
+        $echo = self::row('echo', 'Echo');
+        $context = $this->bootWithViewport(
+            [...$pageBefore, self::row('charlie', 'Charlie'), self::row('delta', 'Delta'), $echo],
+            $viewport,
+        );
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'echo', ['label' => 'Echo']));
+        $context->flushToSignalRouter();
+        $this->assertTrue($this->nextCount()->hasRowsAfter);
+
+        self::replaceRows([...$pageBefore, self::row('delta', 'Delta'), $echo]);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'charlie', ['key' => 'charlie']));
+        $context->flushToSignalRouter();
+        $this->assertSame(4, $this->nextCount()->totalCount);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+
+        self::replaceRows([...$pageBefore, $echo]);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'delta', ['key' => 'delta']));
+        $context->flushToSignalRouter();
+        $this->assertSame(3, $this->nextCount()->totalCount);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+        $this->assertTrue($viewport->hasRowsAfter());
+
+        self::replaceRows($pageBefore);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'echo', ['key' => 'echo']));
+        $context->flushToSignalRouter();
+
+        // The window shows no row to ask after, so the recount asks after the place right before it:
+        // asked from the start of the set, it would take the page before for rows that follow.
+        $this->assertSame('echo', $this->nextUnannounce()->rowKey);
+        $count = $this->nextCount();
+        $this->assertSame(2, $count->totalCount);
+        $this->assertFalse($count->hasRowsAfter);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        self::replaceRows([...$pageBefore, self::row('foxtrot', 'Foxtrot')]);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'foxtrot', ['label' => 'Foxtrot']));
+        $context->flushToSignalRouter();
+
+        $this->assertSame(3, $this->nextAppend()->totalCount);
+        $this->assertSame(['foxtrot'], $viewport->rowIds());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testAnEmptyRecountClosesTheEdgeForASourceThatDoesNotSayRowsBefore(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            limit: 2,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+            pageIndex: 1,
+        );
+        $viewport->recordWindow(
+            self::windowOf(['charlie', 'delta']),
+            4,
+            true,
+            self::anchorsAt(['charlie', 'delta']),
+            frame: new TableWindowFrameDTO(self::anchorAt('bravo'), null),
+        );
+        [$alpha, $bravo] = [self::row('alpha', 'Alpha'), self::row('bravo', 'Bravo')];
+        [$delta, $echo] = [self::row('delta', 'Delta'), self::row('echo', 'Echo')];
+        $context = $this->bootWithViewport(
+            [$alpha, $bravo, self::row('charlie', 'Charlie'), $delta, $echo],
+            $viewport,
+            hidesRowsBefore: true,
+        );
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'echo', ['label' => 'Echo']));
+        $context->flushToSignalRouter();
+        $this->assertTrue($this->nextCount()->hasRowsAfter);
+
+        self::replaceRows([$alpha, $bravo, $delta, $echo], hidesRowsBefore: true);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'charlie', ['key' => 'charlie']));
+        $context->flushToSignalRouter();
+        $this->assertSame(4, $this->nextCount()->totalCount);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+
+        self::replaceRows([$bravo, $delta, $echo], hidesRowsBefore: true);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
+        $context->flushToSignalRouter();
+
+        // Echo came back, but nothing says the source looked after Delta for it: the word stands as it was.
+        $this->assertSame('alpha', $this->nextUnannounce()->rowKey);
+        $count = $this->nextCount();
+        $this->assertSame(3, $count->totalCount);
+        $this->assertNull($count->hasRowsAfter);
+        $this->assertTrue($viewport->hasRowsAfter());
+
+        self::replaceRows([$bravo, $delta], hidesRowsBefore: true);
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'echo', ['key' => 'echo']));
+        $context->flushToSignalRouter();
+
+        // A source that had not looked after Delta would have brought Bravo.
+        $this->assertSame('echo', $this->nextUnannounce()->rowKey);
+        $count = $this->nextCount();
+        $this->assertSame(2, $count->totalCount);
+        $this->assertFalse($count->hasRowsAfter);
+
+        self::replaceRows([$bravo, $delta, self::row('foxtrot', 'Foxtrot')], hidesRowsBefore: true);
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'foxtrot', ['label' => 'Foxtrot']));
+        $context->flushToSignalRouter();
+
+        $this->assertSame(3, $this->nextAppend()->totalCount);
+        $this->assertSame(['delta', 'foxtrot'], $viewport->rowIds());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testARecountThatFindsAnEmptySetAgainSendsNoSecondFrame(): void
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            filter: ['status' => 'failed'],
+            limit: 10,
+            sort: self::byKey(TableConstants::ORDER_ASC),
+        );
+        $viewport->recordWindow(
+            self::windowOf(['alpha']),
+            1,
+            true,
+            self::anchorsAt(['alpha']),
+            frame: new TableWindowFrameDTO(null, null),
+            rowsBefore: 0,
+        );
+        // The rows the fixture owns are the set of the filter, and the only one of them is going.
+        $context = $this->bootWithViewport([], $viewport);
+
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
+        $context->flushToSignalRouter();
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $this->nextDelta()->kind);
+        $this->assertSame(0, $this->nextCount()->totalCount);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'bravo', ['key' => 'bravo']));
+        $context->flushToSignalRouter();
+
+        // A row outside the window may have been in its set, so the set is counted again - and it is
+        // as empty as the window was told already.
+        $this->assertSame('bravo', $this->nextUnannounce()->rowKey);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+        $table = Hilos::$table?->get(ViewportDeltaUnitTable::TABLE);
+        $this->assertInstanceOf(ViewportDeltaUnitTable::class, $table);
+        $this->assertCount(2, $table->queries);
+    }
+
     public function testARowBetweenTheBoundariesIsAnnounced(): void
     {
         $viewport = new TableViewportSubscription(
@@ -1515,7 +1947,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorAt('alpha'), self::anchorAt('gamma'));
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorsAt(['alpha', 'gamma']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -1542,7 +1974,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAWindowWithNoOrderTakesNoRowOfItsOwn(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -1566,7 +1998,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -1591,7 +2023,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_DESC),
         );
-        $viewport->recordWindow(self::windowOf(['gamma', 'beta']), 2, true, self::anchorAt('gamma'), self::anchorAt('beta'));
+        $viewport->recordWindow(self::windowOf(['gamma', 'beta']), 2, true, self::anchorsAt(['gamma', 'beta']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('gamma', 'Gamma'),
@@ -1626,7 +2058,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_DESC),
         );
-        $viewport->recordWindow(self::windowOf(['gamma', 'beta']), 2, true, self::anchorAt('gamma'), self::anchorAt('beta'));
+        $viewport->recordWindow(self::windowOf(['gamma', 'beta']), 2, true, self::anchorsAt(['gamma', 'beta']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('gamma', 'Gamma'),
@@ -1655,7 +2087,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorAt('alpha'), self::anchorAt('alpha'));
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']));
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -1683,7 +2115,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             sort: self::byKey(TableConstants::ORDER_ASC),
             pageIndex: 0,
         );
-        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorAt('alpha'), self::anchorAt('gamma'));
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorsAt(['alpha', 'gamma']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -1714,7 +2146,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: self::byKey(TableConstants::ORDER_ASC),
         );
-        $viewport->recordWindow([], 0, true, null, null);
+        $viewport->recordWindow([], 0, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha')], $viewport);
 
         $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha', 'label' => 'Alpha']));
@@ -1737,7 +2169,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             anchor: self::anchorAt('alpha'),
             anchorDirection: TableAnchorDirection::Before,
         );
-        $viewport->recordWindow([], 0, true, null, null);
+        $viewport->recordWindow([], 0, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('beta', 'Beta')], $viewport);
 
         $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['key' => 'beta', 'label' => 'Beta']));
@@ -1760,7 +2192,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 2,
             pageIndex: 1,
         );
-        $viewport->recordWindow(self::windowOf(['gamma', 'zeta']), 3, true, self::anchorAt('gamma'), self::anchorAt('zeta'));
+        $viewport->recordWindow(self::windowOf(['gamma', 'zeta']), 3, true, self::anchorsAt(['gamma', 'zeta']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -1805,8 +2237,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::windowOf(['gamma', 'beta']),
             TableConstants::COUNT_CEILING,
             true,
-            self::anchorAt('gamma'),
-            self::anchorAt('beta'),
+            self::anchorsAt(['gamma', 'beta']),
         );
         $context = $this->bootWithViewport(
             [
@@ -1840,7 +2271,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 2,
             pageIndex: 1,
         );
-        $viewport->recordWindow(self::windowOf(['gamma', 'zeta']), 3, true, self::anchorAt('gamma'), self::anchorAt('zeta'));
+        $viewport->recordWindow(self::windowOf(['gamma', 'zeta']), 3, true, self::anchorsAt(['gamma', 'zeta']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -1884,8 +2315,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::windowOf(['gamma', 'beta']),
             TableConstants::COUNT_CEILING,
             false,
-            self::anchorAt('gamma'),
-            self::anchorAt('beta'),
+            self::anchorsAt(['gamma', 'beta']),
         );
         $context = $this->bootWithViewport(
             [
@@ -1918,7 +2348,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             sort: self::byKey(TableConstants::ORDER_ASC),
             limit: 10,
         );
-        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorAt('alpha'), self::anchorAt('gamma'));
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, self::anchorsAt(['alpha', 'gamma']));
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -2111,7 +2541,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'zulu', ['label' => 'Alpha']));
         $context->flushToSignalRouter();
 
-        // The only row past the window moved above it. One recount after the build's last row
+        // The only row past the window moved above it. One recount after the last shown row
         // is what says the next page is gone; the total itself did not move.
         $count = $this->nextCount();
         $this->assertSame(3, $count->totalCount);
@@ -2120,7 +2550,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertInstanceOf(ViewportDeltaUnitTable::class, $table);
         $this->assertCount(1, $table->queries);
         $query = $table->queries[0];
-        $this->assertSame($viewport->lastAnchor(), $query->anchor);
+        $this->assertEquals(self::anchorOf(self::row('oscar', 'Oscar')), $query->anchor);
         $this->assertSame(TableAnchorDirection::After, $query->anchorDirection);
         $this->assertNull($query->pageIndex);
         $this->assertSame(3, $query->limit);
@@ -2220,24 +2650,23 @@ final class BrowserContextViewportDeltaTest extends TestCase
 
     public function testAnEditWhosePlaceCannotBeReadRecountsTheEdge(): void
     {
-        $window = [self::row('alpha', 'Alpha')];
+        $window = [self::row('alpha', 'Alpha'), self::row('gamma', 'Gamma')];
         $viewport = new TableViewportSubscription(
             tableKey: ViewportDeltaUnitTable::TABLE,
             sort: self::byLabel(TableConstants::ORDER_ASC),
-            limit: 1,
+            limit: 2,
         );
-        // A last anchor to recount after, and no first anchor to classify against.
+        // The last shown row has a place to recount after, and the other one has none known, so
+        // nothing can be placed against this window.
         $viewport->recordWindow(
             self::deliveredWindow($window),
-            2,
+            3,
             true,
-            null,
-            self::anchorOf($window[0]),
-            self::deliveredAnchors($window),
+            ['alpha' => null, 'gamma' => self::anchorOf($window[1])],
             rowsBefore: 0,
         );
         $context = $this->bootWithViewport(
-            [self::row('beta', 'Aaa'), self::row('alpha', 'Alpha')],
+            [self::row('beta', 'Aaa'), self::row('alpha', 'Alpha'), self::row('gamma', 'Gamma')],
             $viewport,
         );
 
@@ -2245,7 +2674,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $context->flushToSignalRouter();
 
         $count = $this->nextCount();
-        $this->assertSame(2, $count->totalCount);
+        $this->assertSame(3, $count->totalCount);
         $this->assertFalse($count->hasRowsAfter);
         $table = Hilos::$table?->get(ViewportDeltaUnitTable::TABLE);
         $this->assertInstanceOf(ViewportDeltaUnitTable::class, $table);
@@ -2428,7 +2857,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testAWindowWithNoOrderIsToldNothingAboutAnEditedRow(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 3, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 3, true);
         $context = $this->bootWithViewport(
             [self::row('alpha', 'Alpha'), self::row('gamma', 'Gamma'), self::row('zed', 'Beta')],
             $viewport,
@@ -2490,7 +2919,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             filter: [TableConstants::FILTER_KEY_SEARCH => 'alpha'],
         );
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true);
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -2513,7 +2942,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testOwnCreateOnAFurtherPageLeavesOnlyTheCount(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 1);
-        $viewport->recordWindow(self::windowOf(['alpha']), 5, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 5, true);
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -2536,7 +2965,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testCreateOffTheLastPageEmitsCount(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 1);
-        $viewport->recordWindow(self::windowOf(['alpha']), 5, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 5, true);
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -2572,7 +3001,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testWorkReportedBySourceReachesTheWindowWithoutTouchingIt(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha')],
             $viewport,
@@ -2598,7 +3027,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     public function testATableThatDeclaresNoWorkIsAskedForNoneAndSendsNothing(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true, null, null);
+        $viewport->recordWindow(self::deliveredWindow([new ViewportDeltaUnitRow('alpha', 'Alpha')]), 1, true);
         $context = $this->bootWithViewport([new ViewportDeltaUnitRow('alpha', 'Alpha')], $viewport);
 
         // The same change against the framework default: this table never overrode the
@@ -2641,14 +3070,30 @@ final class BrowserContextViewportDeltaTest extends TestCase
     }
 
     /**
-     * Builds the place a boundary row of such a window sits at.
+     * Builds the place one row of such a window sits at.
      *
-     * @param string $rowKey Row key of the boundary row
+     * @param string $rowKey Row key of the row
      * @return TableAnchorDTO Place that row sits at in the window's order
      */
     private static function anchorAt(string $rowKey): TableAnchorDTO
     {
         return new TableAnchorDTO(['key' => $rowKey]);
+    }
+
+    /**
+     * Builds the places a window ordered by key remembers for the rows {@see windowOf()} gave it.
+     *
+     * @param list<string> $rowIds Row-id keys the connection holds, in display order
+     * @return array<string, TableAnchorDTO> Place of each held row, keyed by row-id key
+     */
+    private static function anchorsAt(array $rowIds): array
+    {
+        $anchors = [];
+        foreach ($rowIds as $rowId) {
+            $anchors[$rowId] = self::anchorAt($rowId);
+        }
+
+        return $anchors;
     }
 
     /**
@@ -2743,8 +3188,6 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::deliveredWindow($windowRows),
             $totalCount,
             true,
-            $windowRows === [] ? null : self::anchorOf($windowRows[0]),
-            $windowRows === [] ? null : self::anchorOf($windowRows[count($windowRows) - 1]),
             self::deliveredAnchors($windowRows),
             rowsBefore: $rowsBefore,
         );
@@ -2772,10 +3215,11 @@ final class BrowserContextViewportDeltaTest extends TestCase
      * Replaces the rows the fixture table owns, as a write to its source would, keeping the router and its windows.
      *
      * @param list<ViewportDeltaUnitRow> $rows Snapshot rows the table owns from now on
+     * @param bool $hidesRowsBefore Whether the snapshots leave out how many rows stand before the window
      */
-    private static function replaceRows(array $rows): void
+    private static function replaceRows(array $rows, bool $hidesRowsBefore = false): void
     {
-        Hilos::$table = new ViewportDeltaUnitTableContext($rows);
+        Hilos::$table = new ViewportDeltaUnitTableContext($rows, hidesRowsBefore: $hidesRowsBefore);
         Hilos::$table->configure();
     }
 
@@ -2812,8 +3256,6 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::deliveredWindow($windowRows),
             count($windowRows),
             true,
-            self::anchorOf($windowRows[0]),
-            self::anchorOf($windowRows[count($windowRows) - 1]),
             self::deliveredAnchors($windowRows),
         );
 
@@ -2846,8 +3288,6 @@ final class BrowserContextViewportDeltaTest extends TestCase
             self::deliveredWindow($windowRows),
             9,
             true,
-            self::anchorOf($windowRows[0]),
-            self::anchorOf($windowRows[count($windowRows) - 1]),
             self::deliveredAnchors($windowRows),
             $frame ?? new TableWindowFrameDTO(self::anchorOf(self::row('alice', 'Alice')), self::anchorOf(self::row('erin', 'Erin'))),
         );
@@ -2866,7 +3306,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     private function boot(array $rows, array $windowRowIds, int $totalCount): ViewportDeltaUnitContext
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf($windowRowIds), $totalCount, true, null, null);
+        $viewport->recordWindow(self::windowOf($windowRowIds), $totalCount, true);
 
         return $this->bootWithViewport($rows, $viewport);
     }
@@ -2880,6 +3320,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
      * @param bool $setQuestionFails Whether the membership question refuses instead of answering
      * @param bool $reportsProgress Whether the table reads work out of a source change at all
      * @param bool $ownSetLetsRowsGo Whether the table's own set answers no row to a read by key
+     * @param bool $hidesRowsBefore Whether the snapshots leave out how many rows stand before the window
      * @return ViewportDeltaUnitContext Booted browser context
      */
     private function bootWithViewport(
@@ -2889,9 +3330,17 @@ final class BrowserContextViewportDeltaTest extends TestCase
         bool $setQuestionFails = false,
         bool $reportsProgress = false,
         bool $ownSetLetsRowsGo = false,
+        bool $hidesRowsBefore = false,
     ): ViewportDeltaUnitContext {
         Hilos::$sr = new SignalRouter();
-        Hilos::$table = new ViewportDeltaUnitTableContext($rows, $inSet, $setQuestionFails, $reportsProgress, $ownSetLetsRowsGo);
+        Hilos::$table = new ViewportDeltaUnitTableContext(
+            $rows,
+            $inSet,
+            $setQuestionFails,
+            $reportsProgress,
+            $ownSetLetsRowsGo,
+            $hidesRowsBefore,
+        );
         Hilos::$table->configure();
         Hilos::$sr->subscribeToPage(
             ViewportDeltaUnitContext::PAGE,
@@ -3028,7 +3477,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     private function inWindowRemovalSignal(): SignalDTO
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true);
         $context = $this->bootWithViewport([], $viewport);
 
         $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
@@ -3053,7 +3502,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
             limit: 10,
             sort: TableSortOrderDTO::of(new TableSortDTO('key', TableConstants::ORDER_ASC)),
         );
-        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true);
         $context = $this->bootWithViewport(
             [
                 new ViewportDeltaUnitRow('alpha', 'Alpha'),
@@ -3102,7 +3551,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
     private function untrackedOwnCreateSignal(): SignalDTO
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true);
         $context = $this->bootWithViewport(
             [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
             $viewport,
@@ -3196,6 +3645,7 @@ final class ViewportDeltaUnitTableContext extends TableContext
      * @param bool $setQuestionFails Whether the membership question refuses instead of answering
      * @param bool $reportsProgress Whether the table reads work out of a source change at all
      * @param bool $ownSetLetsRowsGo Whether the table's own set answers no row to a read by key
+     * @param bool $hidesRowsBefore Whether the snapshots leave out how many rows stand before the window
      */
     public function __construct(
         private readonly array $rows = [],
@@ -3203,6 +3653,7 @@ final class ViewportDeltaUnitTableContext extends TableContext
         private readonly bool $setQuestionFails = false,
         private readonly bool $reportsProgress = false,
         private readonly bool $ownSetLetsRowsGo = false,
+        private readonly bool $hidesRowsBefore = false,
     ) {
     }
 
@@ -3210,7 +3661,14 @@ final class ViewportDeltaUnitTableContext extends TableContext
     {
         $this->register(
             ViewportDeltaUnitTable::TABLE,
-            new ViewportDeltaUnitTable($this->rows, $this->inSet, $this->setQuestionFails, $this->reportsProgress, $this->ownSetLetsRowsGo),
+            new ViewportDeltaUnitTable(
+                $this->rows,
+                $this->inSet,
+                $this->setQuestionFails,
+                $this->reportsProgress,
+                $this->ownSetLetsRowsGo,
+                $this->hidesRowsBefore,
+            ),
         );
     }
 }
@@ -3235,6 +3693,7 @@ final class ViewportDeltaUnitTable extends TableDefinition implements SelfSnapsh
      * @param bool $setQuestionFails Whether the membership question refuses instead of answering
      * @param bool $reportsProgress Whether this table reads work out of a source change at all
      * @param bool $ownSetLetsRowsGo Whether this table's own set answers no row to a read by key
+     * @param bool $hidesRowsBefore Whether the snapshots leave out how many rows stand before the window
      */
     public function __construct(
         private readonly array $rows = [],
@@ -3242,6 +3701,7 @@ final class ViewportDeltaUnitTable extends TableDefinition implements SelfSnapsh
         private readonly bool $setQuestionFails = false,
         private readonly bool $reportsProgress = false,
         private readonly bool $ownSetLetsRowsGo = false,
+        private readonly bool $hidesRowsBefore = false,
     ) {
         parent::__construct();
     }
@@ -3362,8 +3822,20 @@ final class ViewportDeltaUnitTable extends TableDefinition implements SelfSnapsh
     {
         $this->queries[] = $query;
         $rows = array_map(static fn(ViewportDeltaUnitRow $row): array => $row->toArray(), $this->rows);
+        $snapshot = $this->filterInMemory($rows, $query);
+        if (!$this->hidesRowsBefore) {
+            return $snapshot;
+        }
 
-        return $this->filterInMemory($rows, $query);
+        return new TableSnapshotDTO(
+            rows: $snapshot->rows,
+            totalCount: $snapshot->totalCount,
+            totalExact: $snapshot->totalExact,
+            limit: $snapshot->limit,
+            firstAnchor: $snapshot->firstAnchor,
+            lastAnchor: $snapshot->lastAnchor,
+            frame: $snapshot->frame,
+        );
     }
 }
 
