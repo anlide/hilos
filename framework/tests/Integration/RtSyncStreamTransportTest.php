@@ -2610,6 +2610,199 @@ final class RtSyncStreamTransportTest extends TestCase
         }
     }
 
+    /**
+     * The reading worker already holds ROWS when the publisher session ends. The new session of the same
+     * start carries the reassessment, and the original IPC stays without it until the restored copy arrives
+     * as stream operations. Until that copy arrives, no applied record leaves on the frames the new session
+     * wrote to the publisher. The row update precedes the single reassessment, and the publisher gets one
+     * applied record of that order.
+     */
+    public function testAFreshSessionWaitsForTheRestoredCopyWhenTheWorkerAlreadyReadIt(): void
+    {
+        [$local, $remote, [$oldHere, $oldThere]] = $this->replacementServers(browserConnections: true);
+        $this->master->registerServer($local);
+        Hilos::$cluster->registerClientSignalSink($this->master);
+
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $runtime = new DaemonManagerRtSyncPeerTestRtContext();
+        $runtime->configure();
+        Hilos::$rt = $runtime;
+        $gate = $this->master->rtCopyConfirmation();
+        $gate->awaitPeers(true);
+        $local->announceSourceInterest(
+            PeerSourceInterestFrames::snapshot([$collection], [])->picture,
+            static fn (?int $version) => $gate->announce([$collection], [$collection], $version),
+            $gate->addressed(...),
+        );
+        $oldInterestVersion = null;
+        foreach ($this->relayReplacement($oldHere, $oldThere) as $frame) {
+            if (($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)
+                && $frame->topic === PeerTopicName::SourceInterest) {
+                $oldInterestVersion = $frame->version;
+            }
+        }
+        $this->assertNotNull($oldInterestVersion);
+        $this->relayReplacement($oldThere, $oldHere);
+
+        $oldRow = ['id' => 'row-1', 'name' => 'old'];
+        $this->reader->received = [];
+        $this->reader->send(new WorkerSourceInterestDTO([self::COLLECTION, $collection], [], 2));
+        $this->readerLink->read();
+        $this->dispatchToReader(1);
+        $this->assertTrue($gate->isAwaited($collection));
+        $this->assertNull(RtSnapshot::row($collection, 'row-1'));
+
+        $remoteRuntime = new DaemonManagerRtSyncPeerTestRtContext();
+        $remoteRuntime->configure();
+        Hilos::$rt = $remoteRuntime;
+        RtSnapshot::replace($collection, ['row-1' => $oldRow]);
+        $oldStream = $oldThere[0]->rtSyncStream();
+        $remote->setRtSyncStreamWake(static function (): void {
+        });
+        $oldStream->sendSnapshot($collection, RtSnapshotScope::whole(), 'node-b');
+        Hilos::$rt = $runtime;
+        $remote->sendSourceInterestAnswered($oldThere[0]->nodeSession(), $oldInterestVersion, []);
+        $this->relayReplacement($oldThere, $oldHere, scheduledStream: $oldStream);
+        $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget');
+        for ($pass = 0; $pass < 128 && count($this->reader->snapshotRows) < 2; ++$pass) {
+            $dispatch->invoke($this->master);
+            $local->onTick();
+            $this->deliverToReader();
+        }
+        $this->assertSame($oldRow, RtSnapshot::row($collection, 'row-1'));
+        $this->assertSame(['row-1' => $oldRow], $this->reader->snapshotRows[1]);
+        $this->assertSame($collection, $this->reader->snapshotHeaders[1][0]);
+        $this->assertSame(2, $this->reader->snapshotHeaders[1][1]);
+        $this->assertFalse($gate->isAwaited($collection));
+        $this->assertSame(2, $this->readerLink->rtReadInterests()[$collection] ?? null);
+        $snapshotsBeforeCut = count($this->reader->snapshotRows);
+
+        $remote->broadcastPageAccessReassess($this->reassessConnection('accept-1'));
+        $old = $oldHere[0]->nodeSession();
+        $old->session->end(PeerSessionEndReason::Left);
+        $oldThere[0]->nodeSession()->session->end(PeerSessionEndReason::Left);
+
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+        try {
+            [$here, $there] = $this->openBrowserPeerSession($local, $remote);
+            $new = $here[0]->nodeSession();
+            $this->assertNotSame($old->session, $new->session);
+            $this->assertSame($old->remoteStart, $new->remoteStart);
+            $received = $this->relayReplacement($there, $here, wire: $wire);
+            $orderId = null;
+            foreach ($received as $offset => $frame) {
+                if ($frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof ConnectionsPicture) {
+                    $this->assertSame(0, PeerSessionWire::afterOf($frame, json_decode($wire[$offset], true)));
+                    $this->assertSame(['accept-1'], array_column($frame->picture->orders, 'acceptKey'));
+                    $this->assertSame(ConnectionsOrderKind::ReassessConnection, $frame->picture->orders[0]->kind);
+                    $orderId = $frame->picture->orders[0]->id;
+                }
+            }
+            $this->assertNotNull($orderId);
+            $interestVersion = null;
+            $sentBeforeRestore = [];
+            for ($pass = 0; $pass < 32 && $interestVersion === null; ++$pass) {
+                $dispatch->invoke($this->master);
+                $local->onTick();
+                $announced = $this->relayReplacement($here, $there);
+                $sentBeforeRestore = [...$sentBeforeRestore, ...$announced];
+                foreach ($announced as $frame) {
+                    if (($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)
+                        && $frame->topic === PeerTopicName::SourceInterest) {
+                        $interestVersion = $frame->version;
+                        $picture = $frame instanceof PeerTopicSnapshotDTO ? $frame->picture : $frame->change->picture;
+                        $this->assertContains($collection, $picture->rtCollections);
+                    }
+                }
+                $this->relayReplacement($there, $here);
+            }
+            $this->assertNotNull($interestVersion);
+            $this->assertSame(2, $this->readerLink->rtReadInterests()[$collection] ?? null);
+
+            $this->reader->received = [];
+            $this->reader->reassessments = [];
+            $this->reader->delivered = [];
+            for ($pass = 0; $pass < 128; ++$pass) {
+                $dispatch->invoke($this->master);
+                $local->onTick();
+                $this->deliverToReader();
+            }
+            $deferred = new ReflectionProperty(PeerServer::class, 'deferredConnectionsOrders')->getValue($local);
+            $this->assertTrue(isset($deferred[$new]), 'The new session attempted the reassessment while its copy was missing');
+            $heldOrders = [];
+            foreach ($deferred[$new] as $order => $_) {
+                $heldOrders[] = $order->id;
+            }
+            $this->assertSame([$orderId], $heldOrders);
+            $this->assertSame([], $this->reader->reassessments);
+            $this->assertNotContains(WorkerPageAccessReassessConnectionsMessageDTO::class, $this->reader->received);
+
+            $sentBeforeRestore = [...$sentBeforeRestore, ...array_map(PeerDTO::fromWire(...),
+                $this->wireLines(PeerTestSession::drainWriter(...$here)))];
+            $this->assertNotSame([], $sentBeforeRestore);
+            foreach ($sentBeforeRestore as $frame) {
+                $this->assertFalse($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange
+                    && $frame->change->putApplied !== []);
+            }
+
+            $row = ['id' => 'row-1', 'name' => 'restored'];
+            Hilos::$rt = $remoteRuntime;
+            RtSnapshot::replace($collection, ['row-1' => $row]);
+            $stream = $there[0]->rtSyncStream();
+            $remote->setRtSyncStreamWake(static function (): void {
+            });
+            $stream->sendSnapshot($collection, RtSnapshotScope::whole(), 'node-b');
+            Hilos::$rt = $runtime;
+            $remote->sendSourceInterestAnswered($there[0]->nodeSession(), $interestVersion, []);
+            $this->relayReplacement($there, $here, scheduledStream: $stream);
+            for ($pass = 0; $pass < 128 && $this->reader->reassessments === []; ++$pass) {
+                $dispatch->invoke($this->master);
+                $local->onTick();
+                $this->deliverToReader();
+            }
+            $this->assertSame($row, RtSnapshot::row($collection, 'row-1'));
+            $this->assertSame($snapshotsBeforeCut, count($this->reader->snapshotRows), 'The standing reader takes the restored row as an operation');
+            $restoredOnWorker = null;
+            foreach ($this->reader->delivered as $operation) {
+                if ($operation->stateId === 'row-1') {
+                    $restoredOnWorker = RtRowValues::nativeMap($operation->row);
+                }
+            }
+            $this->assertSame($row, $restoredOnWorker);
+            $updateAt = array_search(WorkerRtSyncStreamDTO::class, $this->reader->received, true);
+            $reassessAt = array_search(WorkerPageAccessReassessConnectionsMessageDTO::class, $this->reader->received, true);
+            $this->assertNotFalse($updateAt);
+            $this->assertNotFalse($reassessAt);
+            $this->assertLessThan($reassessAt, $updateAt);
+            $this->assertCount(1, $this->reader->reassessments);
+            $this->assertSame(['accept-1'], $this->reader->reassessments[0]->acceptKeys);
+            $this->master->drain();
+            for ($pass = 0; $pass < 32; ++$pass) {
+                $dispatch->invoke($this->master);
+                $local->onTick();
+                $this->deliverToReader();
+            }
+            $this->assertCount(1, $this->reader->reassessments);
+            $this->assertSame(1, count(array_keys($this->reader->received, WorkerPageAccessReassessConnectionsMessageDTO::class, true)));
+
+            $answered = array_map(PeerDTO::fromWire(...), $this->wireLines(PeerTestSession::drainWriter(...$here)));
+            $applied = [];
+            foreach ($answered as $frame) {
+                if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange) {
+                    foreach ($frame->change->putApplied as $record) {
+                        $applied[] = [$record->originNodeId, $record->originStart, $record->id];
+                    }
+                }
+            }
+            $this->assertSame([['node-b', $new->remoteStart, $orderId]], $applied);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
+    }
+
     private function reassessConnection(string $key): SignalDTO
     {
         return new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
@@ -4963,6 +5156,8 @@ final class RtSyncStreamTransportTestWorker
     public array $received = [];
     /** @var list<WorkerRtStalenessMessageDTO> Freshness frames this end read, in order */
     public array $staleness = [];
+    /** @var list<WorkerPageAccessReassessConnectionsMessageDTO> Connection reassessments this end read, in order */
+    public array $reassessments = [];
     /** @var list<array{string, string, ?float}> Applied writes and freshness notices by row, in socket order */
     public array $replicaEvents = [];
     /** @var list<string> Agents whose start this end read, in order */
@@ -5054,6 +5249,9 @@ final class RtSyncStreamTransportTestWorker
                 foreach ($message->stateIds as $stateId) {
                     $this->replicaEvents[] = ['staleness', $stateId, $message->since];
                 }
+            }
+            if ($message instanceof WorkerPageAccessReassessConnectionsMessageDTO) {
+                $this->reassessments[] = $message;
             }
             if ($message instanceof AgentStartDTO) {
                 $this->started[] = $message->agentId;
