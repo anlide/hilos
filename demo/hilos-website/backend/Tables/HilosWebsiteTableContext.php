@@ -11,6 +11,14 @@ use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
+use Hilos\Tables\Daemon\HilosDaemonCronTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvKeysTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvMismatchTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvOrphansTable;
+use Hilos\Tables\Daemon\HilosDaemonHttpRoutesTable;
+use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
+use Hilos\Tables\Daemon\HilosDaemonWorkersTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
@@ -34,6 +42,14 @@ use Hilos\Tables\Settings\HilosSettingsTable;
  * @property-read HilosLogKeysTable $hilosLogKeys
  * @property-read HilosLogWorkersTable $hilosLogWorkers
  * @property-read HilosLogRotationsTable $hilosLogRotations
+ * @property-read HilosDaemonCronTable $hilosDaemonCron
+ * @property-read HilosDaemonWorkersTable $hilosDaemonWorkers
+ * @property-read HilosDaemonEnvKeysTable $hilosDaemonEnvKeys
+ * @property-read HilosDaemonEnvOrphansTable $hilosDaemonEnvOrphans
+ * @property-read HilosDaemonAgentsTable $hilosDaemonAgents
+ * @property-read HilosDaemonEnvMismatchTable $hilosDaemonEnvMismatch
+ * @property-read HilosDaemonHttpRoutesTable $hilosDaemonHttpRoutes
+ * @property-read HilosDaemonPlacementTable $hilosDaemonPlacement
  */
 final class HilosWebsiteTableContext extends TableContext
 {
@@ -49,6 +65,14 @@ final class HilosWebsiteTableContext extends TableContext
     public const string hilosLogKeys = HilosLogKeysTable::TABLE;
     public const string hilosLogWorkers = HilosLogWorkersTable::TABLE;
     public const string hilosLogRotations = HilosLogRotationsTable::TABLE;
+    public const string hilosDaemonCron = HilosDaemonCronTable::TABLE;
+    public const string hilosDaemonWorkers = HilosDaemonWorkersTable::TABLE;
+    public const string hilosDaemonEnvKeys = HilosDaemonEnvKeysTable::TABLE;
+    public const string hilosDaemonEnvOrphans = HilosDaemonEnvOrphansTable::TABLE;
+    public const string hilosDaemonAgents = HilosDaemonAgentsTable::TABLE;
+    public const string hilosDaemonEnvMismatch = HilosDaemonEnvMismatchTable::TABLE;
+    public const string hilosDaemonHttpRoutes = HilosDaemonHttpRoutesTable::TABLE;
+    public const string hilosDaemonPlacement = HilosDaemonPlacementTable::TABLE;
 
     /**
      * Registers table definitions from the project topology registry.

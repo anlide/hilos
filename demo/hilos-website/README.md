@@ -114,7 +114,8 @@ There is no sign-in button. Static brand assets come from
   `/hilos/logs/workers`, `/hilos/logs/rotations/{state?}`,
   `/hilos/logs/settings`,
   `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}`), Contacts
-  (`/hilos/contacts`), and the email delivery journal
+  (`/hilos/contacts`), Daemon (`/hilos/daemon` and its node views), and the
+  email delivery journal
   (`/hilos/communications/channel/{channelId}/deliveries` for the `email`
   channel registered in
   `backend/Notification/HilosWebsiteDeliveryChannelRegistry.php`; the rest of
@@ -292,9 +293,9 @@ directly with `-p <environment>` (see
 
 `hilos-website` runs as a single-node Vue installation with no cluster stand.
 Before moving to its own repository (`HIL-2153`), it runs six single-node
-administrative sections (`Logs` is active today; `Daemon`, `Status`,
+administrative sections (`Logs` and `Daemon` are active today; `Status`,
 `Maintenance`, `Change Log`, and `Backup` are planned) and public `/status`.
-Each task below removes its `(not built yet: HIL-…)` mark when its
+Each remaining task below removes its `(not built yet: HIL-…)` mark when its
 implementation lands.
 
 The framework route catalog (`framework/frontend/core/src/routing/hilosPages.ts`)
@@ -336,6 +337,9 @@ What already runs on the single node today:
   `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}`), Contacts
   (`/hilos/contacts`), and the `email` channel's delivery journal
   (`/hilos/communications/channel/{channelId}/deliveries`).
+- **Daemon** (`/hilos/daemon`): inspect the active node and its workers, agents,
+  cron, WebSocket connections, HTTP routes, and masked environment; follow node,
+  worker, or agent log links into `Logs`.
 - **Node process logs (`Logs`)**: reads the single node's log files and
   rotation batches from disk (`/var/log/hilos`, mounted from
   `${HILOS_DATA_ROOT}/logs-prod` in production and `logs*` in local/test
@@ -347,11 +351,6 @@ What already runs on the single node today:
   distinct from admin `/hilos/status` and guest `/status`.
 
 Target single-node additions, split by the task that builds each step:
-
-- **Live node and process picture (`Daemon`)**: register and mount
-  `/hilos/daemon` and `/hilos/daemon/node/{nodeId}` with worker, agent, cron,
-  WebSocket, HTTP, and environment tabs, plus jumps from a running node or
-  worker into its log stream in `Logs` (not built yet: HIL-2686).
 - **Service status and publisher (`Status`)**: register and mount
   `/hilos/status` and its child views for one `Website` component observed from
   the public-pages agent, publishing static status and heartbeat files and
@@ -385,7 +384,7 @@ an unmounted route rather than a live subscribed section.
 | When you need to… | Entry and child addresses | What proves it is wired (beyond opening the URL) |
 |---|---|---|
 | Read node process logs, follow a log file, or manage rotations and retention | **Logs** — `/hilos/logs`, `/hilos/logs/keys`, `/hilos/logs/workers`, `/hilos/logs/rotations/{state?}`, `/hilos/logs/settings`, `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}` | `LogStoreAgent` lists the single node's own log streams and rotation batches from `/var/log/hilos` (`${HILOS_DATA_ROOT}/logs*`), logging modes and retention settings read/write `hilos_setting` in MariaDB, and `/hilos/logs/view/...` streams real lines from the node (`docs/agents/architecture/logs.md`) |
-| Inspect the active node, workers, agents, cron, connections, or environment, or jump to a process log | **Daemon** — `/hilos/daemon`, `/hilos/daemon/placement`, `/hilos/daemon/node/{nodeId}` (`/workers`, `/agents`, `/cron`, `/websockets`, `/http`, `/env`, `/env/orphans`), `/hilos/daemon/env-mismatch` | Shows one active standalone node (`Single installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents, Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections now` tile, and a working jump from the node or worker into `Logs` (`/hilos/logs/view/...`) (`docs/agents/architecture/daemon-section.md`) (not built yet: HIL-2686) |
+| Inspect the active node, workers, agents, cron, connections, or environment, or jump to a process log | **Daemon** — `/hilos/daemon`, `/hilos/daemon/placement`, `/hilos/daemon/node/{nodeId}` (`/workers`, `/agents`, `/cron`, `/websockets`, `/http`, `/env`, `/env/orphans`), `/hilos/daemon/env-mismatch` | Shows one active standalone node (`Single installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents, Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections now` tile, and working jumps from the node, workers, and agents into `Logs` (`/hilos/logs/view/...`) (`docs/agents/architecture/daemon-section.md`) |
 | Check the `Website` component, publish incidents or scheduled works, or review 90-day history and subscribers | **Status** — `/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`, `/hilos/status/works`, `/hilos/status/history` | Reports one `Website` component observed internally from the public-pages agent (`HilosWebsiteAgent`) — not an external HTTP probe — and publishes static status files and post-commit subscriber notices; scheduling a work in `/hilos/status/works` announces a window only and never closes visitor access (`docs/agents/architecture/status-page.md`) (not built yet: HIL-2688) |
 | Close or reopen the site by hand, inspect visitor stub wording, or manage the verifier circle | **Maintenance** — `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/maintenance/words` (catalog also declares `/hilos/maintenance/nodes`) | Open `/hilos/maintenance` directly (or from the admin menu) to enable manual maintenance, including for an announced window; `/hilos/status` (`HIL-2688`) shows a `View Maintenance` link to `/hilos/maintenance` only while maintenance is already active, and `/hilos/backup` (`HIL-2692`) always links to `/hilos/maintenance/circle` to prepare verifiers; toggling manual maintenance actually gates guest pages behind the stub and lifts cleanly (`docs/agents/architecture/admin-features.md`) (not built yet: HIL-2690) |
 | Audit who changed contacts, settings, or the owner account and when, or browse archived journal months | **Change Log** — `/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`, `/hilos/change-log/archive`, `/hilos/change-log/tables`, `/hilos/change-log/table/{tableId}` (`/columns`, `/triggers`, `/history/{record?}`) | Backed by the companion journal database (`HIL-2687`); records new edits made after activation with author, timestamp, and masked secrets (no retrospective backfill of earlier rows), and a fresh contact or setting edit appears in the feed while `/hilos/change-log/archive` loads cleanly (not built yet: HIL-2691) |
@@ -874,6 +873,24 @@ restart):**
   - On a direct Logs URL, confirm that a guest is prompted to sign in, a
     non-`ADMIN` session is refused, and registration stays closed.
 
+**Daemon acceptance on one test node:** as the administrator, open the
+`Daemon` card under `Observability` in the admin panel, then open the one node
+shown in its overview. Confirm that it is the intended node, with `Single
+installation`, its real process ID and `Busy` state, placement, agents, cron
+schedule, and HTTP routes. Keep a second connected tab open, then close it and
+watch the WebSocket count change without reloading. From the node header, open
+`Logs` and confirm it keeps the same node and `Live` source, then offers a
+stream after the catalog loads. From a worker row and an agent row, open each
+specific log stream; those addresses include the row's `logStream` value.
+Check that a declared ordinary environment value such as `APP_ENV` is visible
+with its source, secrets are masked, and the original value of an undeclared
+key is hidden in `Env orphans`. Confirm there are no comparison links. Open
+`/hilos/daemon/env-mismatch` directly and confirm its explanation for a single
+installation. Start an agent restart, cancel it once, then confirm a restart
+for one available agent and check its result. Separately check direct URL
+access: a guest is prompted to sign in, an ordinary user is refused, and
+registration remains closed.
+
 **Post-activation checklist for the target rollout (verify live behavior, not
 HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
 
@@ -881,7 +898,7 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
   installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents,
   Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections
   now` count, and working jumps from the node, workers, and agents into `Logs`
-  (`/hilos/logs/view/...`) (not built yet: HIL-2686).
+  (`/hilos/logs/view/...`).
 - **Companion Change Log database**: both `<actual-primary-db>` and
   `<actual-primary-db>-change-log` exist with `utf8mb4` / `utf8mb4_0900_ai_ci`,
   and the application database account (`MYSQL_USER`) connects to and accesses
@@ -1031,8 +1048,8 @@ checks, and never execute `backup:restore` as a smoke test.
 The site carries its public content pages (the filled home page, the Factory
 section, Demos, Video, History, About, Legal and License pages, and
 `/contacts`) and, behind `/hilos` with registration closed, the owner's sign-in
-and profile, Analytics, Settings, Logs, Contacts, and the email delivery
-journal (`backend/Hilos.php`, `frontend/src/App.vue`). The remaining five
+and profile, Analytics, Settings, Logs, Daemon, Contacts, and the email delivery
+journal (`backend/Hilos.php`, `frontend/src/App.vue`). The remaining four
 single-node operational sections and public `/status` under
 [Single-node operations](#single-node-operations) are planned deliberately for
 running the official site before its repository split, while a change that

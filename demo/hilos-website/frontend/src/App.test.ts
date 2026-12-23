@@ -13,6 +13,19 @@ import {
   HilosLogsViewPage,
   HilosLogsWorkersPage,
 } from '@hilos/vue/admin/logs'
+import {
+  HilosDaemonAgentsPage,
+  HilosDaemonCronPage,
+  HilosDaemonEnvMismatchPage,
+  HilosDaemonEnvOrphansPage,
+  HilosDaemonEnvPage,
+  HilosDaemonHttpServerPage,
+  HilosDaemonNodePage,
+  HilosDaemonPage,
+  HilosDaemonPlacementPage,
+  HilosDaemonWebsocketsPage,
+  HilosDaemonWorkersPage,
+} from '@hilos/vue/admin/daemon'
 import { hilosRouterKey } from '@hilos/vue/base'
 import { enableAutoUnmount, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -133,6 +146,86 @@ const logsAdminViews = [
   ],
 ] as const
 
+const daemonAdminViews = [
+  [
+    '/hilos/daemon',
+    HilosPages.DAEMON,
+    HilosDaemonPage,
+    { connection, scopes },
+    undefined,
+  ],
+  [
+    '/hilos/daemon/placement',
+    HilosPages.DAEMON_PLACEMENT,
+    HilosDaemonPlacementPage,
+    { connection, scopes },
+    undefined,
+  ],
+  [
+    '/hilos/daemon/node/42',
+    HilosPages.DAEMON_NODE,
+    HilosDaemonNodePage,
+    { connection, scopes },
+    '42',
+  ],
+  [
+    '/hilos/daemon/node/42/workers',
+    HilosPages.DAEMON_WORKERS,
+    HilosDaemonWorkersPage,
+    { connection, scopes },
+    '42',
+  ],
+  [
+    '/hilos/daemon/node/42/agents',
+    HilosPages.DAEMON_AGENTS,
+    HilosDaemonAgentsPage,
+    { connection, scopes, actions },
+    '42',
+  ],
+  [
+    '/hilos/daemon/node/42/cron',
+    HilosPages.DAEMON_CRON,
+    HilosDaemonCronPage,
+    { connection, scopes },
+    '42',
+  ],
+  [
+    '/hilos/daemon/node/42/websockets',
+    HilosPages.DAEMON_WEBSOCKETS,
+    HilosDaemonWebsocketsPage,
+    { connection, scopes },
+    '42',
+  ],
+  [
+    '/hilos/daemon/node/42/http',
+    HilosPages.DAEMON_HTTP_SERVER,
+    HilosDaemonHttpServerPage,
+    { connection, scopes },
+    '42',
+  ],
+  [
+    '/hilos/daemon/node/42/env',
+    HilosPages.DAEMON_ENV,
+    HilosDaemonEnvPage,
+    { connection, scopes },
+    '42',
+  ],
+  [
+    '/hilos/daemon/node/42/env/orphans',
+    HilosPages.DAEMON_ENV_ORPHANS,
+    HilosDaemonEnvOrphansPage,
+    { connection, scopes },
+    '42',
+  ],
+  [
+    '/hilos/daemon/env-mismatch',
+    HilosPages.DAEMON_ENV_MISMATCH,
+    HilosDaemonEnvMismatchPage,
+    { connection, scopes },
+    undefined,
+  ],
+] as const
+
 describe('App header menu', () => {
   it('links to the five site pages in order', () => {
     const { links } = mountMenu('/')
@@ -182,6 +275,39 @@ describe('App Logs admin views', () => {
       const match = router.match(path)
       expect(match.page).toBe(pageKey)
       expect(match.admin).toBe(true)
+
+      const pages = mountAppPages()
+      const entry = pages[pageKey]
+      expect(isLazyPageView(entry)).toBe(true)
+      if (!isLazyPageView(entry)) {
+        return
+      }
+
+      const loaded = await entry.load()
+      const pageWrapper = shallowMount(loaded)
+      const sdkPage = pageWrapper.getComponent(expectedComponent)
+      const context: Record<string, unknown> = { ...sdkPage.props('context') }
+
+      expect(Object.keys(context).sort()).toEqual(
+        Object.keys(expectedContext).sort(),
+      )
+      for (const [key, dependency] of Object.entries(expectedContext)) {
+        expect(context[key]).toBe(dependency)
+      }
+    },
+  )
+})
+
+describe('App Daemon admin views', () => {
+  it.each(daemonAdminViews)(
+    'lazily mounts %s (%s) with its SDK page component and site context',
+    async (path, pageKey, expectedComponent, expectedContext, nodeId) => {
+      const match = router.match(path)
+      expect(match.page).toBe(pageKey)
+      expect(match.admin).toBe(true)
+      if (nodeId) {
+        expect(match.params.nodeId).toBe(nodeId)
+      }
 
       const pages = mountAppPages()
       const entry = pages[pageKey]

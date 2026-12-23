@@ -68,7 +68,7 @@ const props = defineProps<{ authGate: AuthGate }>()
 // history page, the demo catalog, the video and the four pages of its factory
 // section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
-// backend serves (Hilos.php PAGES): the Analytics, Settings, Logs and Contacts
+// backend serves (Hilos.php PAGES): the Analytics, Settings, Logs, Daemon and Contacts
 // sections and the delivery journal — mapped by the site itself, because those
 // pages need the project's context and hilosAdminViews leaves them out — the
 // profile pages, the public Contacts page the header links to, and the footer
@@ -105,6 +105,39 @@ const pages: Record<string, PageView<Component>> = {
   ),
   [HilosPages.LOGS_VIEW]: lazyPage(() =>
     import('./views/Hilos/Logs/View.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Daemon.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_PLACEMENT]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Placement.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_NODE]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Node.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_WORKERS]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Workers.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_AGENTS]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Agents.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_CRON]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Cron.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_WEBSOCKETS]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Websockets.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_HTTP_SERVER]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Http.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_ENV]: lazyPage(() =>
+    import('./views/Hilos/Daemon/Env.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_ENV_ORPHANS]: lazyPage(() =>
+    import('./views/Hilos/Daemon/EnvOrphans.vue').then((m) => m.default),
+  ),
+  [HilosPages.DAEMON_ENV_MISMATCH]: lazyPage(() =>
+    import('./views/Hilos/Daemon/EnvMismatch.vue').then((m) => m.default),
   ),
   [HilosPages.CONTACTS]: lazyPage(() =>
     import('./views/Hilos/Contacts/Contacts.vue').then((m) => m.default),

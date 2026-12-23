@@ -8,6 +8,7 @@ use Demo\HilosWebsite\Agents\HilosWebsiteAgent;
 use Demo\HilosWebsite\Agents\Hilos\DataExportAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAnalyticsAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\HilosWebsite\Agents\Hilos\NotificationsLibraryAgent;
 use Demo\HilosWebsite\Agents\Hilos\SessionsLibraryAgent;
@@ -18,6 +19,7 @@ use Demo\HilosWebsite\Browser\HilosWebsiteBrowserContext;
 use Demo\HilosWebsite\Core\Agent\Daemon\HilosWebsiteAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\NotificationsLibraryAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\SessionsLibraryAgentDaemon;
@@ -45,6 +47,17 @@ use Demo\HilosWebsite\Pages\Hilos\Analytics\PeoplePage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PersonPage;
 use Demo\HilosWebsite\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\HilosWebsite\Pages\Hilos\Contacts\ContactsPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonAgentsPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonCronPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonEnvMismatchPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonEnvOrphansPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonEnvPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonHttpServerPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonNodePage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonPlacementPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWebsocketsPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWorkersPage;
 use Demo\HilosWebsite\Pages\Hilos\LicensePage;
 use Demo\HilosWebsite\Pages\Hilos\LicenseDependenciesPage;
 use Demo\HilosWebsite\Pages\Hilos\Logs\LogsKeysPage;
@@ -75,6 +88,10 @@ use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
@@ -105,6 +122,14 @@ use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
+use Hilos\Tables\Daemon\HilosDaemonCronTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvKeysTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvMismatchTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvOrphansTable;
+use Hilos\Tables\Daemon\HilosDaemonHttpRoutesTable;
+use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
+use Hilos\Tables\Daemon\HilosDaemonWorkersTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
@@ -121,7 +146,7 @@ use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
  * Hilos - Main app facade for data access.
  *
  * The official Hilos site: a public home page and the author's contacts, and behind /hilos
- * the owner's account with the profile, settings, Contacts, Analytics, Logs and the delivery
+ * the owner's account with the profile, settings, Contacts, Analytics, Logs, Daemon and the delivery
  * journal of its email channel.
  * Registration is closed - the one account is handed out by admin:create.
  *
@@ -160,6 +185,17 @@ final class Hilos extends HilosFacade
         LogsRotationsPage::PAGE => LogsRotationsPage::class,
         LogsSettingsPage::PAGE => LogsSettingsPage::class,
         LogsViewPage::PAGE => LogsViewPage::class,
+        DaemonPage::PAGE => DaemonPage::class,
+        DaemonPlacementPage::PAGE => DaemonPlacementPage::class,
+        DaemonNodePage::PAGE => DaemonNodePage::class,
+        DaemonWorkersPage::PAGE => DaemonWorkersPage::class,
+        DaemonAgentsPage::PAGE => DaemonAgentsPage::class,
+        DaemonCronPage::PAGE => DaemonCronPage::class,
+        DaemonWebsocketsPage::PAGE => DaemonWebsocketsPage::class,
+        DaemonHttpServerPage::PAGE => DaemonHttpServerPage::class,
+        DaemonEnvPage::PAGE => DaemonEnvPage::class,
+        DaemonEnvOrphansPage::PAGE => DaemonEnvOrphansPage::class,
+        DaemonEnvMismatchPage::PAGE => DaemonEnvMismatchPage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         SettingsPage::PAGE => SettingsPage::class,
         ContactsPage::PAGE => ContactsPage::class,
@@ -196,6 +232,21 @@ final class Hilos extends HilosFacade
         DemoHilosLogsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosLogsAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosLogsAgentDaemon::class,
+        ],
+        DemoHilosDaemonAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosDaemonAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosDaemonAgentDaemon::class,
+        ],
+        DaemonNodeAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DaemonNodeAgent::class,
+            AgentRegistryKey::DAEMON => DaemonNodeAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
+        DaemonCollectorAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DaemonCollectorAgent::class,
+            AgentRegistryKey::DAEMON => DaemonCollectorAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         LogStoreAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => LogStoreAgent::class,
@@ -285,6 +336,14 @@ final class Hilos extends HilosFacade
         HilosWebsiteTableContext::hilosLogKeys => HilosLogKeysTable::class,
         HilosWebsiteTableContext::hilosLogWorkers => HilosLogWorkersTable::class,
         HilosWebsiteTableContext::hilosLogRotations => HilosLogRotationsTable::class,
+        HilosWebsiteTableContext::hilosDaemonCron => HilosDaemonCronTable::class,
+        HilosWebsiteTableContext::hilosDaemonWorkers => HilosDaemonWorkersTable::class,
+        HilosWebsiteTableContext::hilosDaemonEnvKeys => HilosDaemonEnvKeysTable::class,
+        HilosWebsiteTableContext::hilosDaemonEnvOrphans => HilosDaemonEnvOrphansTable::class,
+        HilosWebsiteTableContext::hilosDaemonAgents => HilosDaemonAgentsTable::class,
+        HilosWebsiteTableContext::hilosDaemonEnvMismatch => HilosDaemonEnvMismatchTable::class,
+        HilosWebsiteTableContext::hilosDaemonHttpRoutes => HilosDaemonHttpRoutesTable::class,
+        HilosWebsiteTableContext::hilosDaemonPlacement => HilosDaemonPlacementTable::class,
     ];
 
     public const array BROWSER_LISTS = [
@@ -338,6 +397,30 @@ final class Hilos extends HilosFacade
         LogsRotationsPage::PAGE => [
             HilosWebsiteTableContext::hilosLogRotations => [],
         ],
+        DaemonPlacementPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonPlacement => [],
+        ],
+        DaemonWorkersPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonWorkers => [],
+        ],
+        DaemonAgentsPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonAgents => [],
+        ],
+        DaemonCronPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonCron => [],
+        ],
+        DaemonHttpServerPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonHttpRoutes => [],
+        ],
+        DaemonEnvPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonEnvKeys => [],
+        ],
+        DaemonEnvOrphansPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonEnvOrphans => [],
+        ],
+        DaemonEnvMismatchPage::PAGE => [
+            HilosWebsiteTableContext::hilosDaemonEnvMismatch => [],
+        ],
         CommunicationsDeliveriesPage::PAGE => [
             HilosWebsiteTableContext::hilosNotificationDeliveries => [],
         ],
@@ -370,6 +453,7 @@ final class Hilos extends HilosFacade
         HilosFeature::AUTH_THROTTLE,
         HilosFeature::ANALYTICS,
         HilosFeature::LOGS,
+        HilosFeature::DAEMON,
         HilosFeature::NOTIFICATIONS,
         HilosFeature::NOTIFICATION_DELIVERY,
         HilosFeature::CONTACTS,

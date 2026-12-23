@@ -20,6 +20,9 @@ final class AgentType
     /** Logs section agent type. */
     public const string HILOS_LOGS = HilosAgentType::HILOS_LOGS;
 
+    /** Daemon section agent type. */
+    public const string HILOS_DAEMON = HilosAgentType::HILOS_DAEMON;
+
     /** @var string HilosWebsite app agent type (monopolistic) */
     public const string WEBSITE = 'website';
 

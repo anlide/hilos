@@ -26,8 +26,10 @@ use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Runtime\State\Item\HilosProfileNameChange;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAnalyticsAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\HilosWebsite\Pages\Hilos\AnalyticsPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionsPage;
@@ -71,6 +73,17 @@ use Demo\HilosWebsite\Groups\Hilos\NotificationsGroup;
 use Demo\HilosWebsite\Notification\HilosWebsiteDeliveryChannelRegistry;
 use Demo\HilosWebsite\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\HilosWebsite\Pages\Hilos\Contacts\ContactsPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonAgentsPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonCronPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonEnvMismatchPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonEnvOrphansPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonEnvPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonHttpServerPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonNodePage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonPlacementPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWebsocketsPage;
+use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWorkersPage;
 use Demo\HilosWebsite\Pages\Hilos\PublicContactsPage;
 use Demo\HilosWebsite\Hilos;
 use Hilos\Tests\Unit\ProjectAgentRoutes;
@@ -139,10 +152,15 @@ use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\Definition\ContactsFeature;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -172,8 +190,16 @@ use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
 use Hilos\Tables\Logs\HilosLogWorkersTable;
+use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
+use Hilos\Tables\Daemon\HilosDaemonCronTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvKeysTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvMismatchTable;
+use Hilos\Tables\Daemon\HilosDaemonEnvOrphansTable;
+use Hilos\Tables\Daemon\HilosDaemonHttpRoutesTable;
+use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
+use Hilos\Tables\Daemon\HilosDaemonWorkersTable;
+use Hilos\Pages\Daemon\DTO\HilosDaemonAgentRestartActionDTO;
 use Hilos\Tables\Settings\HilosSettingsTable;
-use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Pages\DTO\SettingPresetApplyActionDTO;
 use Hilos\Pages\Logs\DTO\LogsFollowStartActionDTO;
 use Hilos\Pages\Logs\DTO\LogsFollowStopActionDTO;
@@ -545,6 +571,17 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             LogsRotationsPage::PAGE => LogsRotationsPage::class,
             LogsSettingsPage::PAGE => LogsSettingsPage::class,
             LogsViewPage::PAGE => LogsViewPage::class,
+            DaemonPage::PAGE => DaemonPage::class,
+            DaemonPlacementPage::PAGE => DaemonPlacementPage::class,
+            DaemonNodePage::PAGE => DaemonNodePage::class,
+            DaemonWorkersPage::PAGE => DaemonWorkersPage::class,
+            DaemonAgentsPage::PAGE => DaemonAgentsPage::class,
+            DaemonCronPage::PAGE => DaemonCronPage::class,
+            DaemonWebsocketsPage::PAGE => DaemonWebsocketsPage::class,
+            DaemonHttpServerPage::PAGE => DaemonHttpServerPage::class,
+            DaemonEnvPage::PAGE => DaemonEnvPage::class,
+            DaemonEnvOrphansPage::PAGE => DaemonEnvOrphansPage::class,
+            DaemonEnvMismatchPage::PAGE => DaemonEnvMismatchPage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
             SettingsPage::PAGE => SettingsPage::class,
             ContactsPage::PAGE => ContactsPage::class,
@@ -612,6 +649,9 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             AgentType::HILOS_INDEX,
             AgentType::HILOS_ANALYTICS,
             AgentType::HILOS_LOGS,
+            AgentType::HILOS_DAEMON,
+            HilosAgentType::HILOS_DAEMON_NODE,
+            HilosAgentType::HILOS_DAEMON_COLLECTOR,
             HilosAgentType::HILOS_LOG_STORE,
             HilosAgentType::HILOS_LOG_CARRIER,
             HilosAgentType::HILOS_LOG_AGGREGATOR,
@@ -757,6 +797,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosFeature::AUTH_THROTTLE,
             HilosFeature::ANALYTICS,
             HilosFeature::LOGS,
+            HilosFeature::DAEMON,
             HilosFeature::NOTIFICATIONS,
             HilosFeature::NOTIFICATION_DELIVERY,
             HilosFeature::CONTACTS,
@@ -833,6 +874,14 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosWebsiteTableContext::hilosLogKeys => HilosLogKeysTable::class,
             HilosWebsiteTableContext::hilosLogWorkers => HilosLogWorkersTable::class,
             HilosWebsiteTableContext::hilosLogRotations => HilosLogRotationsTable::class,
+            HilosWebsiteTableContext::hilosDaemonCron => HilosDaemonCronTable::class,
+            HilosWebsiteTableContext::hilosDaemonWorkers => HilosDaemonWorkersTable::class,
+            HilosWebsiteTableContext::hilosDaemonEnvKeys => HilosDaemonEnvKeysTable::class,
+            HilosWebsiteTableContext::hilosDaemonEnvOrphans => HilosDaemonEnvOrphansTable::class,
+            HilosWebsiteTableContext::hilosDaemonAgents => HilosDaemonAgentsTable::class,
+            HilosWebsiteTableContext::hilosDaemonEnvMismatch => HilosDaemonEnvMismatchTable::class,
+            HilosWebsiteTableContext::hilosDaemonHttpRoutes => HilosDaemonHttpRoutesTable::class,
+            HilosWebsiteTableContext::hilosDaemonPlacement => HilosDaemonPlacementTable::class,
         ], Hilos::TABLES);
         $this->assertSame([], Hilos::BROWSER_TABLES);
         $this->assertSame([], Hilos::BROWSER_DATA);
@@ -847,6 +896,14 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             LogsKeysPage::PAGE,
             LogsWorkersPage::PAGE,
             LogsRotationsPage::PAGE,
+            DaemonPlacementPage::PAGE,
+            DaemonWorkersPage::PAGE,
+            DaemonAgentsPage::PAGE,
+            DaemonCronPage::PAGE,
+            DaemonHttpServerPage::PAGE,
+            DaemonEnvPage::PAGE,
+            DaemonEnvOrphansPage::PAGE,
+            DaemonEnvMismatchPage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
             SettingsPage::PAGE,
             TermsHistoryPage::PAGE,
@@ -1194,6 +1251,123 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         }
         self::assertArrayNotHasKey(LogsViewPage::PAGE, Hilos::PAGE_TABLES);
         self::assertArrayNotHasKey(LogsSettingsPage::PAGE, Hilos::PAGE_TABLES);
+    }
+
+    /** The eleven Daemon pages, subscriptions, three agent placements and table bindings. */
+    public function testDaemonAdminFeatureIsActivated(): void
+    {
+        self::assertContains(HilosFeature::DAEMON, Hilos::features());
+
+        $pages = [
+            DaemonPage::class,
+            DaemonPlacementPage::class,
+            DaemonNodePage::class,
+            DaemonWorkersPage::class,
+            DaemonAgentsPage::class,
+            DaemonCronPage::class,
+            DaemonWebsocketsPage::class,
+            DaemonHttpServerPage::class,
+            DaemonEnvPage::class,
+            DaemonEnvOrphansPage::class,
+            DaemonEnvMismatchPage::class,
+        ];
+        foreach ($pages as $pageClass) {
+            self::assertSame($pageClass, Hilos::PAGES[$pageClass::PAGE]);
+            self::assertSame(PageAccessLevel::ADMIN, $pageClass::ACCESS_LEVEL);
+        }
+
+        foreach ([
+            DaemonPage::class,
+            DaemonPlacementPage::class,
+            DaemonNodePage::class,
+            DaemonWorkersPage::class,
+            DaemonAgentsPage::class,
+            DaemonCronPage::class,
+            DaemonWebsocketsPage::class,
+            DaemonHttpServerPage::class,
+            DaemonEnvMismatchPage::class,
+        ] as $pageClass) {
+            self::assertSame(AgentType::HILOS_DAEMON, $pageClass::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(AgentType::HILOS_DAEMON, Hilos::getPageRoutes()[$pageClass::PAGE]);
+        }
+
+        $indexRoutes = Hilos::getPageAgentIndexRoutes();
+        self::assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($indexRoutes));
+        foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
+            self::assertSame('node_param', $indexRoutes[$page]->source->value);
+            self::assertSame('nodeId', $indexRoutes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_DAEMON, $indexRoutes[$page]->fallbackAgentType);
+            self::assertSame(HilosAgentType::HILOS_DAEMON_NODE, Hilos::getPageRoutes()[$page]);
+        }
+
+        $section = Hilos::AGENTS[AgentType::HILOS_DAEMON];
+        self::assertSame(DemoHilosDaemonAgent::class, AgentRegistry::workerClass($section));
+        self::assertSame(DemoHilosDaemonAgentDaemon::class, AgentRegistry::daemonClass($section));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($section));
+        self::assertSame(AgentPlacement::LEADER, AgentRegistry::placement($section));
+        self::assertFalse(AgentRegistry::requiresIndex($section));
+        self::assertFalse((new DemoHilosDaemonAgentDaemon())->requiresMonopolisticProcess());
+
+        $nodeAgent = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_NODE];
+        self::assertSame(DaemonNodeAgent::class, AgentRegistry::workerClass($nodeAgent));
+        self::assertSame(DaemonNodeAgentDaemon::class, AgentRegistry::daemonClass($nodeAgent));
+        self::assertSame(AgentScope::NODE, AgentRegistry::scope($nodeAgent));
+        self::assertFalse(AgentRegistry::requiresIndex($nodeAgent));
+        self::assertFalse((new DaemonNodeAgentDaemon())->requiresMonopolisticProcess());
+
+        $collector = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_COLLECTOR];
+        self::assertSame(DaemonCollectorAgent::class, AgentRegistry::workerClass($collector));
+        self::assertSame(DaemonCollectorAgentDaemon::class, AgentRegistry::daemonClass($collector));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($collector));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($collector));
+        self::assertFalse(AgentRegistry::requiresIndex($collector));
+        self::assertFalse((new DaemonCollectorAgentDaemon())->requiresMonopolisticProcess());
+
+        foreach ([
+            DaemonPlacementPage::PAGE => [HilosWebsiteTableContext::hilosDaemonPlacement, HilosDaemonPlacementTable::class],
+            DaemonWorkersPage::PAGE => [HilosWebsiteTableContext::hilosDaemonWorkers, HilosDaemonWorkersTable::class],
+            DaemonAgentsPage::PAGE => [HilosWebsiteTableContext::hilosDaemonAgents, HilosDaemonAgentsTable::class],
+            DaemonCronPage::PAGE => [HilosWebsiteTableContext::hilosDaemonCron, HilosDaemonCronTable::class],
+            DaemonHttpServerPage::PAGE => [HilosWebsiteTableContext::hilosDaemonHttpRoutes, HilosDaemonHttpRoutesTable::class],
+            DaemonEnvPage::PAGE => [HilosWebsiteTableContext::hilosDaemonEnvKeys, HilosDaemonEnvKeysTable::class],
+            DaemonEnvOrphansPage::PAGE => [HilosWebsiteTableContext::hilosDaemonEnvOrphans, HilosDaemonEnvOrphansTable::class],
+            DaemonEnvMismatchPage::PAGE => [HilosWebsiteTableContext::hilosDaemonEnvMismatch, HilosDaemonEnvMismatchTable::class],
+        ] as $page => [$table, $tableClass]) {
+            self::assertSame($tableClass, Hilos::TABLES[$table]);
+            self::assertSame([$table => []], Hilos::PAGE_TABLES[$page]);
+        }
+        self::assertArrayNotHasKey(DaemonPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertArrayNotHasKey(DaemonNodePage::PAGE, Hilos::PAGE_TABLES);
+        self::assertArrayNotHasKey(DaemonWebsocketsPage::PAGE, Hilos::PAGE_TABLES);
+    }
+
+    /** The restart action and its page-owned reply resolve through the computed topology. */
+    public function testDaemonRestartRoutesResolveToWebsitePageAndDaemonAgent(): void
+    {
+        self::assertSame(
+            DaemonAgentsPage::PAGE,
+            Hilos::getPageActionRoutes()[HilosSignalConstants::HILOS_DAEMON_AGENT_RESTART],
+        );
+        self::assertSame(
+            HilosDaemonAgentRestartActionDTO::class,
+            Hilos::getActionDtoRoutes()[HilosSignalConstants::HILOS_DAEMON_AGENT_RESTART],
+        );
+        self::assertSame(
+            AgentType::HILOS_DAEMON,
+            Hilos::getActionAgentRoutes()[HilosSignalConstants::HILOS_DAEMON_AGENT_RESTART],
+        );
+        self::assertSame(
+            DaemonAgentsPage::PAGE,
+            Hilos::getPageSignalRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::DAEMON_AGENT_RESTART_DONE],
+        );
+        self::assertSame(
+            HandoverAnswerSignalData::class,
+            Hilos::getPageSignalDtoRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::DAEMON_AGENT_RESTART_DONE],
+        );
+        self::assertSame(
+            AgentType::HILOS_DAEMON,
+            Hilos::getPageSignalAgentRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::DAEMON_AGENT_RESTART_DONE],
+        );
     }
 
     /** Computed action and preset-reply routes bind Logs operations to website pages and the logs agent. */
