@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Environment\EnvAccessor;
-use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\EnvCatalogStub;
 use Hilos\Hilos;
 use Hilos\Status\StatusSubscriptionLink;
@@ -18,33 +18,28 @@ use PHPUnit\Framework\TestCase;
 final class StatusSubscriptionLinkTest extends TestCase
 {
     private ?EnvAccessor $previousEnv;
-    private string|false $previousUrl;
 
-    /** Isolates the URL from the process environment and any previously loaded accessor. */
     protected function setUp(): void
     {
+        parent::setUp();
         $this->previousEnv = Hilos::$env;
-        $this->previousUrl = getenv(EnvConstants::HILOS_STATUS_URL->name);
-        putenv(EnvConstants::HILOS_STATUS_URL->name);
         Hilos::$env = new EnvAccessor();
+        putenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::TEST->value);
     }
 
-    /** Restores the process environment even after a validation refusal. */
     protected function tearDown(): void
     {
         Hilos::$env = $this->previousEnv;
-        putenv($this->previousUrl === false ? EnvConstants::HILOS_STATUS_URL->name
-            : EnvConstants::HILOS_STATUS_URL->name . '=' . $this->previousUrl);
+        parent::tearDown();
     }
 
-    public function testEnvironmentDefaultIsEmptyAndDoesNotRequireStartupConfiguration(): void
+    public function testLegacyUrlIsAbsentFromTheCatalogAndCannotReplaceMissingOrigins(): void
     {
-        $entry = EnvCatalogStub::getCatalog()[EnvConstants::HILOS_STATUS_URL->name];
-        self::assertSame(EnvCatalogConstants::TYPE_STRING, $entry[EnvCatalogConstants::CATALOG_ENTRY_TYPE]);
-        self::assertSame('', $entry[EnvCatalogConstants::CATALOG_ENTRY_DEFAULT_VALUE]);
-        self::assertFalse($entry[EnvCatalogConstants::CATALOG_ENTRY_THROW_IF_MISSING]);
-        self::assertSame('', Hilos::$env[EnvConstants::HILOS_STATUS_URL]->string());
+        self::assertArrayNotHasKey('HILOS_STATUS_URL', EnvCatalogStub::getCatalog());
+        putenv('HILOS_STATUS_URL=https://legacy.example/status');
         $this->expectException(ValidationException::class);
+        $this->expectExceptionMessage('Status subscriptions are unavailable. Try again later.');
         StatusSubscriptionLink::fromEnvironment();
     }
 
@@ -56,20 +51,29 @@ final class StatusSubscriptionLinkTest extends TestCase
         StatusSubscriptionLink::fromEnvironment();
     }
 
-    public function testConfiguredAddressIsCapturedAndSecretsStayInFragments(): void
+    public function testPrimaryOriginIsCapturedAndSecretsStayInFragments(): void
     {
-        putenv('HILOS_STATUS_URL=https://service.example:8443/status');
+        putenv('HILOS_STATUS_URL=https://legacy.example/status');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://service.example:8443,https://de.example:443');
         $links = StatusSubscriptionLink::fromEnvironment();
-        putenv('HILOS_STATUS_URL=');
-        $confirmation = $links->confirmUrl(str_repeat('a', 64));
-        $unsubscribe = $links->unsubscribeUrl(str_repeat('B', 64));
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://de.example:443,https://service.example:8443');
+        $confirmationToken = str_repeat('a', 64);
+        $unsubscribeToken = str_repeat('B', 64);
+        $confirmation = $links->confirmUrl($confirmationToken);
+        $unsubscribe = $links->unsubscribeUrl($unsubscribeToken);
         self::assertSame('https://service.example:8443/status', $links->statusUrl);
-        self::assertSame('https://service.example:8443/status#status-confirm=' . str_repeat('a', 64), $confirmation);
-        self::assertSame('https://service.example:8443/status#status-unsubscribe=' . str_repeat('B', 64), $unsubscribe);
+        self::assertSame('https://service.example:8443/status#status-confirm=' . $confirmationToken, $confirmation);
+        self::assertSame('https://service.example:8443/status#status-unsubscribe=' . $unsubscribeToken, $unsubscribe);
         foreach ([$confirmation, $unsubscribe] as $url) {
             self::assertSame('/status', parse_url($url, PHP_URL_PATH));
             self::assertNull(parse_url($url, PHP_URL_QUERY));
         }
+
+        $reordered = StatusSubscriptionLink::fromEnvironment();
+        self::assertSame('https://de.example/status', $reordered->statusUrl);
+        self::assertSame('https://de.example/status#status-confirm=' . $confirmationToken, $reordered->confirmUrl($confirmationToken));
+        self::assertSame('https://de.example/status#status-unsubscribe=' . $unsubscribeToken, $reordered->unsubscribeUrl($unsubscribeToken));
+
         self::assertSame('http://localhost/status', new StatusSubscriptionLink('http://localhost/status')->statusUrl);
         self::assertSame('https://[::1]/status', new StatusSubscriptionLink('https://[::1]/status')->statusUrl);
     }

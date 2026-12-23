@@ -405,15 +405,14 @@ For email delivery, `MailDeliveryChannel` (`email`) is already registered in
 `MAIL_*` transport and the email delivery journal used by dispatched
 notifications (Auth verification codes and future Status subscriber emails use
 direct raw mail sends rather than delivery-journal rows), **but status email
-subscriptions are not enabled today**. In the current framework code
-(`framework/backend/Status/StatusSubscriptionLink.php`), confirmation and
-unsubscribe links read `HILOS_STATUS_URL` (the full public `/status` URL,
-without query or fragment), separate from the frontend build's
-`HILOS_SITE_ORIGIN`. When configuring mail and build URLs, check the target
-release (`HIL-2810`): the current keys stay in force only until their readers
-migrate (`HIL-2816` derives `/status` subscription links from the primary site
-address, and `HIL-2822` aligns the build origin), so neither prescribe the
-legacy keys permanently nor require the unified keys before those tasks land.
+subscriptions are not enabled today**. The framework code
+(`framework/backend/Status/StatusSubscriptionLink.php`) derives confirmation
+and unsubscribe links from the first `HILOS_ORIGINS` entry and appends
+`/status`, separately from the frontend build's `HILOS_SITE_ORIGIN`. When
+configuring mail and build URLs, check the target release (`HIL-2810`): the
+magic-link and second-factor cancellation URL readers and the build origin
+still have planned transitions (`HIL-2814`, `HIL-2815`, and `HIL-2822`). Do not
+require their future keys before those readers move.
 
 Planned guest `/status` and status mail behavior (`docs/agents/architecture/status-page.md`):
 
@@ -510,18 +509,21 @@ or reuse local development defaults in production:
     (`80`), `NGINX_HTTPS_PORT` (`443`), and `NGINX_REAL_IP_FROM`
     (comma-separated upstream proxy CIDRs; leave empty when
     `hilos-website-frontend-prod` is the public front door).
-  - **Public addresses (`HILOS_ORIGINS`)** — to supply an explicit list, set it
-    in `docker/.env` or export it in the shell before building the frontend and
-    starting the daemon. Both services receive the same comma-separated list
-    of `scheme://host[:port]` addresses with the primary address first. Include
-    the main language host and every public language address. Include any
-    separate WebSocket host and port using `https://` for `wss://` and
-    `http://` for `ws://`. Omit spaces, credentials, paths, trailing slashes,
-    queries, and fragments. Use a separate list for staging with its own
-    `-p <environment>` and the real HTTPS address visitors open, including its
-    port if it differs from 443.
-    For a build outside this Compose project, pass the identical list in the
-    build environment and keep the application `.env` on the server.
+  - **Required public addresses (`HILOS_ORIGINS`)** — each production or
+    staging daemon needs a non-empty comma-separated list of public HTTPS
+    `scheme://host[:port]` origins, with the primary visitor address first.
+    Set it in `docker/.env` or export it in the shell before building the
+    frontend and starting the daemon. Compose passes the same list to the
+    frontend builder and daemon. Include the main language host and every
+    public language address.
+    Include any separate WebSocket host and port using `https://` for `wss://`.
+    Omit spaces, credentials, paths, trailing slashes, queries, and fragments.
+    Use a separate list for staging with its own `-p <environment>` and the
+    real HTTPS address visitors open, including its port if it differs from
+    443. Keep the value in `docker/.env` for later restarts, or export it in
+    every shell that starts the daemon. For a build outside this Compose
+    project, pass the identical list in the build environment and keep the
+    application `.env` on the server.
 - **Application container `.env` (`.env`, copied from `.env.example`)** —
   loaded as `env_file` by `hilos-website-prod` and `hilos-website-cli-prod`
   (Compose `environment` entries such as `APP_ENV=prod` and `DB_*` take
@@ -530,14 +532,13 @@ or reuse local development defaults in production:
     Mailpit runs in production) and `HILOS_PROJECT_TIME_ZONE` (keep constant
     across upgrades so cron rules and calendar retention buckets do not shift).
   - **Mail and build URL keys across releases (`HIL-2810`)**: verify the target
-    release before setting URL variables. Current code reads
-    `HILOS_SITE_ORIGIN` during the frontend build and — once Status mail lands
-    (`HIL-2688`, `HIL-2689`) — `HILOS_STATUS_URL` (full public `/status` URL
-    without query or fragment) for status subscription links, until their
-    readers switch over (`HIL-2816` derives `/status` email links from the
-    primary site address, and `HIL-2822` aligns the build origin). Neither lock
-    a deployment permanently to the legacy keys nor require the unified keys
-    before those tasks land.
+    release before setting URL variables. The framework derives Status
+    subscription links from the first `HILOS_ORIGINS` entry, though this site
+    does not enable those subscriptions. The frontend build still reads
+    `HILOS_SITE_ORIGIN` for prerendered metadata; `HIL-2822` aligns that build
+    origin. Magic-link and second-factor cancellation URL readers have their
+    own planned transitions (`HIL-2814`, `HIL-2815`); do not require future
+    keys before those readers move.
 
 **Production CLI entry point.** Never run `composer run cli` or
 `composer run test:db-reset` against production: those shortcuts target the
@@ -571,7 +572,7 @@ Run all commands from `demo/hilos-website`:
      `data_export/`, and `analytics_journal/`; place `hilos.mp4` in
      `${HILOS_DATA_ROOT}/media/hilos.mp4` when serving the video). Configure
      `docker/.env` (the six required passwords/network keys, `HILOS_DATA_ROOT`,
-     and optional overrides such as `HILOS_ORIGINS`, bind/port settings, and
+     `HILOS_ORIGINS` as a non-empty HTTPS list, bind/port settings, and
      `HILOS_SITE_ORIGIN`) and `.env` (real `MAIL_*` delivery settings,
      `HILOS_PROJECT_TIME_ZONE`, and release-matched URL keys).
    - **Target Backup storage and runtime tools**: provision the private
@@ -589,9 +590,9 @@ Run all commands from `demo/hilos-website`:
    ```
 3. **Build the production frontend artifact before starting nginx.**
    `hilos-website-frontend-prod` mounts `../frontend/dist:/usr/share/nginx/html:ro`
-   and serves prerendered HTML from it. To supply an explicit public HTTPS
-   list, set `HILOS_ORIGINS` in the shell or in `docker/.env` before running
-   the builder. Leaving the list unset is supported in this release. The
+   and serves prerendered HTML from it. Set the required non-empty public HTTPS
+   `HILOS_ORIGINS` list in the shell or in `docker/.env` before running the
+   builder, and keep the same value for daemon startup and later restarts. The
    builder still uses `HILOS_SITE_ORIGIN` for prerendering.
 
    ```bash
@@ -688,11 +689,11 @@ rehearsal passes.
    delete or recreate the owner administrator account. In the target release
    checkout (`demo/hilos-website`), materialize LFS files (`git lfs pull`),
    rebuild PHP images and run `composer install --no-dev --no-interaction` via
-   `hilos-website-cli-prod`. If you are carrying forward an older
-   `docker/.env`, add your public HTTPS list as `HILOS_ORIGINS` in that file
-   or export it in the shell before running `hilos-website-frontend-builder`.
-   Keep that input for the daemon startup as well. This release also supports
-   leaving the list unset. Rebuild `frontend/dist` before restarting nginx.
+   `hilos-website-cli-prod`. If you are carrying forward an older `docker/.env`,
+   add your non-empty public HTTPS list as `HILOS_ORIGINS` in that file or
+   export it in the shell before running `hilos-website-frontend-builder`.
+   Keep that input for daemon startup and later restarts as well. Rebuild
+   `frontend/dist` before restarting nginx.
 3. **Provision the companion Change Log database on populated storage before
    the first Change Log startup.** Because `${HILOS_DATA_ROOT}/mysql` is
    already populated, MariaDB will **not** re-run `/docker-entrypoint-initdb.d/`

@@ -98,8 +98,8 @@ final class StatusSubscriberMailIntegrationTest extends FrameworkIntegrationTest
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, StatusSubscriberMailHilos::class);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://service.example.test,https://other.example.test');
         foreach ([
-            EnvConstants::HILOS_STATUS_URL->name => 'https://service.example.test/status',
             EnvConstants::MAIL_FROM_NAME->name => 'Example Service',
             EnvConstants::MAIL_WORKER_COUNT->name => '4',
             EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name => 'recipient',
@@ -454,16 +454,19 @@ final class StatusSubscriberMailIntegrationTest extends FrameworkIntegrationTest
         putenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name . '=' . $mode);
         putenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name . '=' . $project);
         putenv(EnvConstants::MAIL_FROM_NAME->name . '= ');
-        $this->recipient('reader@example.test', zone: $zone);
+        $subscriberId = $this->recipient('reader@example.test', zone: $zone);
+        $subscriber = Database::sql('SELECT unsubscribe_token FROM hilos_status_subscriber WHERE id = ?', [$subscriberId])->rows()[0];
         $this->candidate();
         $this->owner->tickAt(301000);
-        putenv(EnvConstants::HILOS_STATUS_URL->name . '=');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://other.example.test,https://service.example.test');
         putenv(EnvConstants::MAIL_FROM_NAME->name . '=Later name');
         $this->owner->tickAt(301001);
         $mails = $this->mails();
         self::assertCount(1, $mails);
         self::assertSame('Service', $mails[0]->params[AbstractStatusOutageMailTemplate::PARAM_PROJECT_NAME]);
         self::assertSame('https://service.example.test/status', $mails[0]->params[AbstractStatusOutageMailTemplate::PARAM_STATUS_URL]);
+        self::assertSame('https://service.example.test/status#status-unsubscribe=' . $subscriber['unsubscribe_token'],
+            $mails[0]->params[AbstractStatusOutageMailTemplate::PARAM_UNSUBSCRIBE_URL]);
         self::assertStringEndsWith($suffix, $mails[0]->params[AbstractStatusOutageMailTemplate::PARAM_DETECTED_AT_LABEL]);
         self::assertStringEndsWith($suffix, $mails[0]->params[AbstractStatusOutageMailTemplate::PARAM_EVENT_AT_LABEL]);
         self::assertSame(1, substr_count($mails[0]->params[AbstractStatusOutageMailTemplate::PARAM_EVENT_AT_LABEL], '('));

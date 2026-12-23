@@ -40,9 +40,11 @@ Each subsystem still reads its existing configuration:
   origins) and `HILOS_WEBAUTHN_RP_ID` (bare relying-party domain without scheme
   or port).
 - **Outbound email links, OAuth callback overrides, and build SEO origin:**
-  their existing per-feature variables and settings (`HILOS_MAGIC_LINK_URL`,
-  `HILOS_SECOND_FACTOR_CANCEL_URL`, `HILOS_STATUS_URL`, `OAUTH_REDIRECT_URI`
-  and the OAuth redirect setting, `HILOS_SITE_ORIGIN`, and static SEO files).
+  magic-link and second-factor cancellation links use their existing variables
+  (`HILOS_MAGIC_LINK_URL`, `HILOS_SECOND_FACTOR_CANCEL_URL`); Status subscription
+  links use `/status` on the first `HILOS_ORIGINS` entry. OAuth callback
+  overrides use `OAUTH_REDIRECT_URI` and the OAuth redirect setting. The
+  frontend build uses `HILOS_SITE_ORIGIN` and static SEO files.
 
 ## Where to set the list
 
@@ -133,9 +135,10 @@ and `/ws` WebSocket upgrades from a single public HTTPS address.
 Write `HILOS_ORIGINS` as one comma-separated list of public
 `scheme://host[:port]` origins with the primary address first. Omit spaces,
 credentials, paths, trailing slashes, query strings, and fragments. Include
-the external HTTPS port when it is non-standard. Readers will start deriving
-links and build outputs from the first entry in the changes listed under
-*Subsystem transition and expected outputs*.
+the external HTTPS port when it is non-standard. Status subscription links use
+`/status` on the first entry. Other link readers and build outputs will move to
+the first entry in the changes listed under *Subsystem transition and expected
+outputs*.
 
 On the standard HTTPS port, set the following value.
 
@@ -216,13 +219,12 @@ primary-origin links:
   Choosing a language without a dedicated host of its own saves the ordinary
   preference (on the session for a guest, on the account for a signed-in user)
   and sends the browser to `HILOS_LANGUAGE_MAIN_HOST` (`www.example.org`).
-- **Outbound email links (target behavior):** Email links follow the first entry
-  of `HILOS_ORIGINS` (`https://app.example.org`) rather than
-  `HILOS_LANGUAGE_MAIN_HOST` — magic sign-in links (not in the code yet — HIL-2814),
-  second-factor removal cancellation links (not in the code yet — HIL-2815),
-  and Status subscription confirmation and unsubscribe links (not in the code yet — HIL-2816).
-  Today those three link builders still read `HILOS_MAGIC_LINK_URL`,
-  `HILOS_SECOND_FACTOR_CANCEL_URL`, and `HILOS_STATUS_URL`.
+- **Outbound email links:** Status subscription confirmation and unsubscribe
+  links use `/status` on the first entry of `HILOS_ORIGINS`
+  (`https://app.example.org`). Magic sign-in links (not in the code yet —
+  HIL-2814) and second-factor removal cancellation links (not in the code yet —
+  HIL-2815) will use that origin when their builders move from
+  `HILOS_MAGIC_LINK_URL` and `HILOS_SECOND_FACTOR_CANCEL_URL`.
 - **Startup check against `HILOS_ORIGINS`:** Verifying at startup that
   `HILOS_LANGUAGE_MAIN_HOST` and every host in `HILOS_LANGUAGE_HOSTS` are
   covered by `HILOS_ORIGINS`, and logging a startup diagnostic line for that
@@ -399,11 +401,11 @@ in `<angle-brackets>` and `user%40example.org` are synthetic placeholders.
 
 ### Emails and verification links
 
-| Outbound link | Active source today | When legacy source is retired | Expected output for `HILOS_ORIGINS=https://new.example.net:8443` |
+| Outbound link | Active source today | Transition status | Expected output for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
 | Magic sign-in link | `HILOS_MAGIC_LINK_URL` (`VerificationService` + `MagicLinkUrl::build()`) | Retired when the magic-link builder derives `/auth/magic` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2814) | `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>` (not in the code yet — HIL-2814) |
 | Second-factor removal cancel link ("it was not me") | `HILOS_SECOND_FACTOR_CANCEL_URL` (`SecondFactorResetNotifier::cancelUrl()`) | Retired when the cancel-link builder derives `/auth/second-factor/cancel` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2815) | `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>` (not in the code yet — HIL-2815) |
-| Status subscription confirm and unsubscribe links | `HILOS_STATUS_URL` (`StatusSubscriptionLink::fromEnvironment()`, validated as an `http`/`https` `/status` URL with no credentials, query, or fragment) | Retired when Status subscription links derive `/status` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2816) | `https://new.example.net:8443/status#status-confirm=<64-hex-token>` and `https://new.example.net:8443/status#status-unsubscribe=<64-hex-token>` (not in the code yet — HIL-2816) |
+| Status subscription confirm and unsubscribe links | First entry of `HILOS_ORIGINS` plus `/status` (`StatusSubscriptionLink::fromEnvironment()`) | Active; token stays in the URL fragment | `https://new.example.net:8443/status#status-confirm=<64-hex-token>` and `https://new.example.net:8443/status#status-unsubscribe=<64-hex-token>` |
 
 Path, parameter, and session rules:
 
@@ -416,7 +418,7 @@ Path, parameter, and session rules:
   proof (not in the code yet — HIL-2815). Status subscription confirmation and
   unsubscribe links keep their 64-character hexadecimal secret strictly inside
   the URL fragment (`#status-confirm=…` and `#status-unsubscribe=…`), never in
-  the query string or path (not in the code yet — HIL-2816).
+  the query string or path.
 - **Two completion choices from one magic-link email:** Every magic-link email
   carries both a clickable link and a 6-digit companion code for the same
   sign-in request (`confirmMagicLink` vs. `confirmMagicLinkCode`):

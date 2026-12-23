@@ -295,7 +295,7 @@ final class StatusWorksEnvironment
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, StatusWorksHilos::class);
         foreach ([EnvConstants::APP_ENV->name => 'test',
-            EnvConstants::HILOS_STATUS_URL->name => 'https://service.example.test/status',
+            EnvConstants::HILOS_ORIGINS->name => 'https://service.example.test,https://other.example.test',
             EnvConstants::MAIL_FROM_NAME->name => 'Example Service', EnvConstants::MAIL_WORKER_COUNT->name => '4',
             EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name => 'recipient', EnvConstants::HILOS_PROJECT_TIME_ZONE->name => 'UTC']
             as $key => $value) {

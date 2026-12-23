@@ -72,6 +72,7 @@ const RECIPIENT_TIME_ZONE = 'Pacific/Honolulu'
 test.use({ colorScheme: 'light' })
 
 test('delivered capabilities work in the mounted Status document and keep its socket and file reader', async ({
+  baseURL,
   page,
 }) => {
   const log = watchPublicStatus(page)
@@ -90,8 +91,18 @@ test('delivered capabilities work in the mounted Status document and keep its so
     const links = statusMailLinks(
       await waitForMailTo(email, STATUS_CONFIRM_SUBJECT),
     )
+    const confirmLink = links.confirm!
+    const confirmToken = new URL(confirmLink).hash.split('=')[1]
+    const unsubscribeToken = new URL(links.unsubscribe).hash.split('=')[1]
+    const statusUrl = `${baseURL}/status`
+    expect(confirmLink).toBe(`${statusUrl}#status-confirm=${confirmToken}`)
+    expect(links.unsubscribe).toBe(
+      `${statusUrl}#status-unsubscribe=${unsubscribeToken}`,
+    )
+    expect(confirmToken).not.toBe(unsubscribeToken)
+
     let since = log.wire.sent.length
-    await openMountedStatusMailLink(expect, page, links.confirm!)
+    await openMountedStatusMailLink(expect, page, confirmLink)
     await expect(page.getByTestId('status-subscription-form')).toBeHidden()
     await expect(
       page.getByTestId('public-status-subscription-notice'),

@@ -92,6 +92,7 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
     private const string ACCEPT_KEY = 'status-guest';
     private const string SESSION_TOKEN = '0123456789abcdef0123456789abcdef';
     private const string EMAIL = 'reader@example.test';
+    private const string ORIGINS = 'https://service.example.test,https://other.example.test';
     private const string WIRE_CONFIRM_TOKEN = 'abababababababababababababababababababababababababababababababab';
     private const string WIRE_UNSUBSCRIBE_TOKEN = 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd';
 
@@ -118,8 +119,8 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, StatusGuestHilos::class);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
         foreach ([
-            EnvConstants::HILOS_STATUS_URL->name => 'https://service.example.test/status',
             EnvConstants::MAIL_FROM_NAME->name => 'Example service',
             EnvConstants::MAIL_WORKER_COUNT->name => '4',
             EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name => 'recipient',
@@ -188,9 +189,11 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
 
     public function testNewResentAndConfirmedAddressesHaveOneReplyAndOnlyPendingGetsMail(): void
     {
+        putenv('HILOS_STATUS_URL=https://legacy.example.test/status');
         $before = TimeHelper::nowMs();
         self::assertSame(['status' => 'check_inbox'], $this->act(new StatusSubscribeActionDTO(' READER@Example.Test ')));
         $first = $this->mail();
+        $firstToken = $this->confirmToken($first);
         $row = $this->rows()[0];
         self::assertSame(self::EMAIL, $row['email']);
         self::assertSame('Europe/Warsaw', $row['browser_time_zone']);
@@ -208,25 +211,33 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
         self::assertSame([
             'projectName' => 'Example service',
             'statusUrl' => 'https://service.example.test/status',
-            'confirmUrl' => 'https://service.example.test/status#status-confirm=' . $this->confirmToken($first),
+            'confirmUrl' => 'https://service.example.test/status#status-confirm=' . $firstToken,
             'unsubscribeUrl' => 'https://service.example.test/status#status-unsubscribe=' . $row['unsubscribe_token'],
             'expiresAtLabel' => new DateTimeImmutable('@' . intdiv((int)$row['confirmation_expires_at'], 1000))
                 ->setTimezone(TimeHelper::serverTextTimeZone(browserTimeZone: 'Europe/Warsaw'))->format('Y-m-d H:i:s P (e)'),
         ], $first->params);
-        self::assertSame(hash('sha256', $this->confirmToken($first)), $row['confirmation_token_hash']);
+        self::assertSame(hash('sha256', $firstToken), $row['confirmation_token_hash']);
+        self::assertNotSame($row['unsubscribe_token'], $firstToken);
 
         $this->sessionZone('Asia/Tokyo');
         self::assertSame(['status' => 'check_inbox'], $this->act(new StatusSubscribeActionDTO(self::EMAIL)));
         $resent = $this->mail();
-        self::assertNotSame($this->confirmToken($first), $this->confirmToken($resent));
+        $resentToken = $this->confirmToken($resent);
+        self::assertNotSame($firstToken, $resentToken);
+        self::assertNotSame($row['unsubscribe_token'], $resentToken);
+        self::assertSame('https://service.example.test/status', $resent->params[StatusSubscriptionConfirmMailTemplate::PARAM_STATUS_URL]);
+        self::assertSame('https://service.example.test/status#status-confirm=' . $resentToken,
+            $resent->params[StatusSubscriptionConfirmMailTemplate::PARAM_CONFIRM_URL]);
+        self::assertSame('https://service.example.test/status#status-unsubscribe=' . $row['unsubscribe_token'],
+            $resent->params[StatusSubscriptionConfirmMailTemplate::PARAM_UNSUBSCRIBE_URL]);
         self::assertCount(1, $this->rows());
         self::assertSame($row['subscribed_at'], $this->rows()[0]['subscribed_at']);
         self::assertSame($row['unsubscribe_token'], $this->rows()[0]['unsubscribe_token']);
         self::assertSame('Europe/Warsaw', $this->rows()[0]['browser_time_zone']);
-        $this->refused(new StatusConfirmSubscriptionActionDTO($this->confirmToken($first)));
-        self::assertSame(['status' => 'subscribed'], $this->act(new StatusConfirmSubscriptionActionDTO($this->confirmToken($resent))));
+        $this->refused(new StatusConfirmSubscriptionActionDTO($firstToken));
+        self::assertSame(['status' => 'subscribed'], $this->act(new StatusConfirmSubscriptionActionDTO($resentToken)));
         $confirmed = $this->rows();
-        $this->refused(new StatusConfirmSubscriptionActionDTO($this->confirmToken($resent)));
+        $this->refused(new StatusConfirmSubscriptionActionDTO($resentToken));
         self::assertSame(['status' => 'check_inbox'], $this->act(new StatusSubscribeActionDTO(self::EMAIL)));
         self::assertSame($confirmed, $this->rows());
         self::assertSame([], $this->drain(), 'Confirmed repeat cannot issue another letter');
@@ -242,14 +253,14 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
             self::assertSame(['maskedEmail' => IdentifierMask::mask(self::EMAIL)], $this->act(new StatusUnsubscribePreviewActionDTO($token)));
             self::assertSame($before, $this->rows());
         }
-        putenv(EnvConstants::HILOS_STATUS_URL->name . '=');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=');
         self::assertSame(['maskedEmail' => IdentifierMask::mask(self::EMAIL)], $this->act(new StatusUnsubscribePreviewActionDTO($token)));
         self::assertSame(['status' => 'subscribed'], $this->act(new StatusConfirmSubscriptionActionDTO($this->confirmToken($firstMail))));
         self::assertSame(['status' => 'unsubscribed'], $this->act(new StatusUnsubscribeActionDTO($token)));
         self::assertSame(['status' => 'unsubscribed'], $this->act(new StatusUnsubscribeActionDTO($token)));
         self::assertSame([], $this->rows());
         $this->refused(new StatusUnsubscribePreviewActionDTO($token));
-        putenv(EnvConstants::HILOS_STATUS_URL->name . '=https://service.example.test/status');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
         $this->act(new StatusSubscribeActionDTO(self::EMAIL));
         $replacement = $this->rows();
         self::assertNotSame($before[0]['id'], $replacement[0]['id']);
@@ -325,15 +336,16 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
         self::assertSame([], $this->drain());
     }
 
-    public function testInvalidPublicUrlRefusesBeforeIssuanceButAbsentZoneUsesTheSharedFallback(): void
+    public function testInvalidOriginsRefuseBeforeIssuanceButAbsentZoneUsesTheSharedFallback(): void
     {
-        foreach (['', 'https://service.example.test/status?token=bad', 'file:///status'] as $url) {
-            putenv(EnvConstants::HILOS_STATUS_URL->name . '=' . $url);
+        putenv('HILOS_STATUS_URL=https://legacy.example.test/status');
+        foreach (['', 'https://service.example.test/status', 'https://service.example.test,https://other.example.test/status'] as $origins) {
+            putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
             $this->refused(new StatusSubscribeActionDTO(self::EMAIL));
             self::assertSame([], $this->rows());
             self::assertSame([], $this->drain());
         }
-        putenv(EnvConstants::HILOS_STATUS_URL->name . '=https://service.example.test/status');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
         putenv(EnvConstants::MAIL_FROM_NAME->name . '=');
         $this->sessionZone(null);
         $this->act(new StatusSubscribeActionDTO(self::EMAIL));
@@ -422,18 +434,21 @@ final class StatusSubscriptionIntegrationTest extends FrameworkIntegrationTestCa
     /** Subscriptions answer after saving the address or report an unavailable public link. */
     public function testSubscribeWireContract(): void
     {
+        $pending = [];
         $this->proveGuestWire(
             WireContract::read('action/status_subscribe.json'),
             new StatusSubscribeActionDTO(self::EMAIL),
             ['status' => 'check_inbox'],
             refusal: 'Status subscriptions are unavailable. Try again later.',
-            prepareRefusal: function (): void {
-                self::assertSame(self::EMAIL, $this->rows()[0]['email']);
+            prepareRefusal: function () use (&$pending): void {
+                $pending = $this->rows();
+                self::assertCount(1, $pending);
+                self::assertSame(self::EMAIL, $pending[0]['email']);
                 self::assertSame(self::EMAIL, $this->mail()->to);
-                putenv(EnvConstants::HILOS_STATUS_URL->name . '=');
+                putenv(EnvConstants::HILOS_ORIGINS->name . '=');
             },
         );
-        self::assertCount(1, $this->rows());
+        self::assertSame($pending, $this->rows());
         self::assertSame([], $this->drain());
     }
 

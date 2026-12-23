@@ -621,10 +621,9 @@ contract.
    receives its data in the existing `page_response` and has no table binding.
    The framework tables read their sources through `Hilos::$db` and
    `Hilos::$rt`, so they need no new project `TableContext` property.
-6. Set `HILOS_STATUS_URL` to an absolute public HTTP or HTTPS `/status` address.
-   The root `.env.example` leaves it blank; each demo environment example names
-   its own local address, and each test compose file points at that demo's
-   frontend `/status`.
+6. Configure the required `HILOS_ORIGINS` list. Status subscription confirmation
+   and unsubscribe links use `/status` on its first origin, including any
+   non-default port.
 7. Mount the public reader from the `status` entry of `@hilos/vue`,
    `@hilos/react` or `@hilos/angular` with `{connection, actions}` under
    `HilosPages.PUBLIC_STATUS`, the separate `/status` file-reader route. Mount

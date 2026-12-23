@@ -4,14 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Status;
 
-use Hilos\Constants\EnvConstants;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Environment\Exception\EnvException;
-use Hilos\Hilos;
+use Hilos\Environment\InstallationOrigins;
 
 /** Validated public address captured before issuing a subscription challenge. */
 final readonly class StatusSubscriptionLink
 {
+    private const string STATUS_PATH = '/status';
     private const string UNAVAILABLE = 'Status subscriptions are unavailable. Try again later.';
 
     /**
@@ -24,7 +24,7 @@ final readonly class StatusSubscriptionLink
         if ($parts === false || filter_var($statusUrl, FILTER_VALIDATE_URL) === false
             || preg_match('/[\x00-\x20\x7f]/', $statusUrl) === 1
             || !isset($parts['scheme']) || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)
-            || !isset($parts['host']) || ($parts['path'] ?? null) !== '/status'
+            || !isset($parts['host']) || ($parts['path'] ?? null) !== self::STATUS_PATH
             || array_key_exists('user', $parts) || array_key_exists('pass', $parts)
             || array_key_exists('query', $parts) || array_key_exists('fragment', $parts)) {
             throw new ValidationException(self::UNAVAILABLE);
@@ -32,16 +32,16 @@ final readonly class StatusSubscriptionLink
     }
 
     /**
-     * @return self Validated configured address, independent of an incoming Host header
-     * @throws EnvException When the environment entry is unreadable
-     * @throws ValidationException When the public Status address is missing or invalid
+     * @return self Public Status address captured from the primary installation origin
+     * @throws ValidationException When the installation origins or resulting address are unavailable or invalid
      */
     public static function fromEnvironment(): self
     {
-        if (Hilos::$env === null) {
+        try {
+            return new self(InstallationOrigins::fromEnv()->primaryOrigin() . self::STATUS_PATH);
+        } catch (EnvException) {
             throw new ValidationException(self::UNAVAILABLE);
         }
-        return new self(Hilos::$env[EnvConstants::HILOS_STATUS_URL]->string());
     }
 
     /**

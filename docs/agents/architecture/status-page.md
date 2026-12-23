@@ -896,13 +896,10 @@ shared throttle. The opt-in email identity exists only on
 `StatusSubscribeActionDTO`; its normalized address is converted to a
 domain-separated SHA-256 key and never stored as the throttle identity.
 
-`HILOS_STATUS_URL` is the configured absolute public `/status` address used in
-mail. It accepts only HTTP or HTTPS with no credentials, query or fragment. A
-missing or invalid value refuses a subscribe before it writes a row or issues
-a token; confirmation and unsubscribe do not need to read it again. The root
-`.env.example` leaves it blank, all six demo `.env.example` files give their
-local `/status` address, and each test compose file supplies the matching demo
-frontend address.
+Status subscription confirmation and unsubscribe links use `/status` on the
+first configured `HILOS_ORIGINS` entry, including any non-default port. A
+missing or invalid origin list refuses a subscribe before it writes a row or
+issues a token; confirmation and unsubscribe do not need to read it again.
 
 For a new row, the server snapshots the browser zone from the connection's
 session source and session record. It stores only the normalized IANA zone, not

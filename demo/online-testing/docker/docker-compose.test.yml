@@ -126,7 +126,6 @@ services:
       - DB_PASSWORD=${MYSQL_PASSWORD:-hilos_pass}
       - HTTP_STATUS_HOST=0.0.0.0
       - HTTP_STATUS_PORT=8090
-      - HILOS_STATUS_URL=https://online-testing-nginx-test/status
       # The sign-in throttle off, as the test environment keeps it
       # (docs/agents/architecture/auth-throttle.md): every browser of a run signs
       # in from the runner's one address, so counters carried across the suite

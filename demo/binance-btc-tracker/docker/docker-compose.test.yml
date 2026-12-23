@@ -126,7 +126,6 @@ services:
       - DB_PASSWORD=${MYSQL_PASSWORD:-hilos_pass}
       - HTTP_STATUS_HOST=0.0.0.0
       - HTTP_STATUS_PORT=8090
-      - HILOS_STATUS_URL=https://binance-btc-tracker-nginx-test/status
       # Both browser throttle hosts are proved against this enabled policy.
       # Keep the named limits in scripts/authThrottle.mjs in sync.
       - HILOS_AUTH_THROTTLE_ENABLED=true
