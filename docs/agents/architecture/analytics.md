@@ -951,16 +951,19 @@ Write the finished summary tables through the [ORM](../orm/db-collection.md#find
 
 ### Project hours and days
 
+[Project Hours And Days](time-zones.md#project-hours-and-days) describes the
+calendar that resolves these periods.
+
 - Use the effective [project zone](time-zones.md#server-utc-and-the-project-zone)
   and express each real calendar hour and day as `[L, N)` in UTC epoch
   milliseconds, from its first existing instant to the start of the next
-  such period (not in the code yet — HIL-2842).
-- Distinguish repeated local hours by absolute interval and offset, and
-  omit a skipped hour entirely instead of reporting zero
-  (not in the code yet — HIL-2842).
+  such period.
+- Distinguish repeated local hours by absolute interval and offset. A skipped
+  hour is no period.
+- Omit a skipped hour from the counts entirely instead of reporting zero
+  (not in the code yet — HIL-2843).
 - Follow actual transitions, including half-hour changes and days lasting
-  23 or 25 hours, without assuming a fixed period length
-  (not in the code yet — HIL-2842).
+  23 or 25 hours, without assuming a fixed period length.
 
 ### Counting a visit once per period
 
@@ -1173,7 +1176,7 @@ at 22:59:59.999Z. One guest visits on 25 October from 00:50Z to 01:10Z,
 locally 02:50 +02:00 to 02:10 +01:00.
 
 - The 25-hour day has two 02:00 hours starting at 00:00Z and 01:00Z
-  respectively (not in the code yet — HIL-2842).
+  respectively.
 - Each hour counts 1 guest visit (not in the code yet — HIL-2843).
 - The ready summary for 25 October counts 1 guest visit (not in the code yet — HIL-2850).
 

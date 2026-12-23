@@ -180,7 +180,8 @@ Apply the project zone explicitly to cron and backup retention buckets; do not
 switch the process zone to switch the project clock. UTC process state must not
 make a calendar boundary depend on which process happened to calculate it.
 `CronRule` builds its own `DateTimeZone` from the env value for every
-calculation, and `BackupPruner` receives one from its caller; neither calls
+calculation, `BackupPruner` receives one from its caller, and `ProjectCalendar`
+keeps the one it was constructed with; none of them calls
 `date_default_timezone_set()`.
 
 Every node of a cluster carries the `project-time-zone` marker: the exact string
@@ -512,6 +513,29 @@ The resulting next run is still an absolute moment: on the wire it follows
 [A Moment On The Wire](#a-moment-on-the-wire). A calendar used to calculate a
 moment does not become a different wire format.
 
+### Project Hours And Days
+
+[`ProjectCalendar`](../../../framework/backend/Core/Calendar/ProjectCalendar.php)
+answers which real hour and which day of the project a moment belongs to. Take it
+from `ProjectCalendar::fromEnv()` and ask `hourAt($momentMs)` or
+`dayAt($momentMs)`. Both return a `CalendarPeriod`: `startMs` and `endMs` in UTC
+epoch milliseconds, the end belonging to the next period, and `offsetSeconds`,
+the zone's offset at the start.
+
+An **hour** is the longest stretch around the moment in which neither the local
+hour nor the offset changes. A **day** runs from the first moment its local date
+is reached to the first moment a later date is; an offset change does not split it.
+
+Identify a period by its start, not by its local label, which can repeat:
+
+- a skipped hour (gap) is no period, and its day is shorter;
+- a repeated hour is two periods with different offsets, and the day is longer;
+- a half-hour change, as on Lord Howe Island, leaves a 30-minute hour;
+- a skipped date is no day: the next day starts at the transition;
+- a date the clocks went back from stays the current day until a later date.
+
+The calculation reads neither the clock nor the process zone.
+
 ### Daemon Cron And Node Heading Moments
 
 The [agent](../../../framework/backend/Core/Agent/AbstractAgent.php) and
@@ -741,6 +765,8 @@ durations. The week currently starts on Monday; using the reader's locale to
 choose the first weekday is a TODO. The helper computes these bounds in the
 browser today; moving their authority to a future owner is also a TODO. These
 reader-zone bounds do not change the project zone used for cron or retention.
+They serve the Overview; the server resolves the
+[project's hours and days](#project-hours-and-days).
 
 The helper accounts for real IANA offset intervals. An offset change takes
 effect at the transition boundary. If a local hour repeats, the hour start is

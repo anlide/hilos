@@ -1142,11 +1142,12 @@ final class StandaloneProtectedModeTest extends TestCase
             $streamFrame = new WorkerRtSyncStreamDTO(
                 RtSyncStreamFrame::part(str_repeat('b', 32), 1, 0, true, $stream->nextPart(new RtWorkBudget())),
             );
-            $progress = WorkerProtectedModeWindowRequestDTO::forSignal(
-                new ProtectedModeProgressSignalData(self::INITIATOR_TYPE, self::INITIATOR_INDEX), 1,
-            );
             $hash = StateProtectedModeRuntime::hashSessionToken('a-verifier-session');
             $data = new ProtectedModeCircleSignalData(self::INITIATOR_TYPE, self::INITIATOR_INDEX, 1, [$hash], $row->freezeId);
+            // One deadline for both requests: the clock below stands a millisecond short of it.
+            $progress = WorkerProtectedModeWindowRequestDTO::forSignal(
+                new ProtectedModeProgressSignalData(self::INITIATOR_TYPE, self::INITIATOR_INDEX, deadlineAtMs: $data->deadlineAtMs), 1,
+            );
             $client->windowNow = $data->deadlineAtMs - 1;
             $work = $server->circleWork();
             $output = new WorkerCircleOutput(2, $data);
