@@ -10,6 +10,7 @@ Use this skill only inside a Hilos repository. Start by reading `agents.md`, the
 ## Read First
 
 - Daemon startup, cron, shutdown, server registration: `docs/agents/architecture/daemon-lifecycle.md`
+- Changing which masters vote: `docs/agents/architecture/voter-set-change.md`
 - Explicit UTC at process/database startup, the project time zone, cron and
   calendar retention boundaries, including backups and disk log timestamps:
   `docs/agents/architecture/time-zones.md`

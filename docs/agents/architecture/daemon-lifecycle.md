@@ -1077,7 +1077,10 @@ replicated log or state machine.
   members currently online in the registry, including self, so a partition shrinks
   one side below majority for free. Online means this node's own session with the node
   has not ended; a neighbour's word about a master does not count (HIL-1059). A master
-  that cannot see a quorum stops leading.
+  that cannot see a quorum stops leading. A saved voter set replaces the static
+  expected-master-set, as described in
+  [The Record And The File](voter-set-change.md#the-record-and-the-file)
+  (not in the code yet — HIL-2783).
 - **Election.** Followers hold a randomized election timeout
   (`CLUSTER_ELECTION_TIMEOUT_MIN_MS`..`MAX_MS`); the first to expire becomes a
   candidate, requests votes, and leads on a majority. Candidacy is gated on a live
@@ -1093,11 +1096,13 @@ replicated log or state machine.
   A slave that outlived every master therefore keeps the next election above the
   term it took orders from — it takes the new leader, and the leader adopts its
   agents and its saved placement picture instead of skipping them as from a future
-  term (HIL-2368). The last representable term (`PHP_INT_MAX`) ends candidacy.
-  A node in that term can still follow a leader and grant votes. It logs an error
-  when it refuses to run. Advancing one term per election cannot reach this limit
-  in practice. A corrupt term named by a peer can bring a node to the limit, where
-  consensus continues operating.
+  term (HIL-2368). A master keeps its term and its vote on disk, by the
+  [rules of the voter set](voter-set-change.md#rules)
+  (not in the code yet — HIL-2783). The last representable term (`PHP_INT_MAX`)
+  ends candidacy. A node in that term can still follow a leader and grant votes.
+  It logs an error when it refuses to run. Advancing one term per election cannot
+  reach this limit in practice. A corrupt term named by a peer can bring a node to the
+  limit, where consensus continues operating.
 - **Driver.** The `PeerServer` builds the coordinator at start (master only),
   installs it via `ClusterContext::registerLeadership()`, and ticks it each
   `onTick` after servicing links. The coordinator only reads liveness and queues
@@ -1182,7 +1187,7 @@ On lost leadership only the `CLUSTER`+`LEADER` agents are stopped
 policy-placed singleton lives on the node the policy picked — its failover belongs to
 placement (HIL-183), not to the leader's list.
 
-Coordination state is **not** persisted (MySQL is kept out of coordination).
+Placement state is **not** persisted (MySQL is kept out of coordination).
 A new leader starts from its local hosting facts, the fresh copies of
 `hosted_agents` on the exact peer sessions and the best confirmed placement
 registry it already has. Cluster singletons are launched fresh (see HIL-341
@@ -1693,13 +1698,21 @@ cannot by itself authorize shutdown (not in the code yet — HIL-2780).
 **Admission and votes.** Admit a prepared node without restarting peers,
 checking its id, name and current start separately from readiness to host
 work or browsers, and grant no vote on admission (not in the code yet — HIL-2782).
-Use the initial voter list for bootstrap and recover the accepted set on
-restart so an old list cannot restore a removed vote (not in the code yet — HIL-2783).
+Assemble the first voter set from the initial voter list only when all masters
+on that list are online, each of them has no file yet or still holds the first
+record untouched, and their names and file numbers match
+(not in the code yet — HIL-2783). On every restart recover the last record saved
+on this node, even one that is still waiting to be accepted, so an old list
+cannot restore a removed vote (not in the code yet — HIL-2783). A master that
+lost its file takes the record from its neighbors and has no vote: the voter set
+may still name its former file, and the new one does not vote until it is granted
+a vote; see [Empty Disk And First Assembly](voter-set-change.md#empty-disk-and-first-assembly)
+(not in the code yet — HIL-2783).
 Confirm a successor with a majority before removing the leader's vote
 (not in the code yet — HIL-2784). Removing a vote neither drains work nor
 removes the node (not in the code yet — HIL-2784).
-HIL-2774 covers the transition protocol, including correlation, the effective
-point and intermediate thresholds.
+The transition protocol, including correlation, the effective point and
+intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 
 ### R4 examples and safe retries
 
@@ -1713,7 +1726,7 @@ point and intermediate thresholds.
 | Leader changes with a majority | Read the same drain's progress from the successor and reconcile confirmed moves and any outstanding order before continuing, ignoring superseded replies (not in the code yet — HIL-2780) |
 | Majority lost between moves | Issue no further move until a leader has a majority again and has reconciled the drain and actual hosts (not in the code yet — HIL-2780) |
 | Admission retried, first answer arrives late | Compare the accepted id and current start, ignoring a stale answer and reusing the entry on retry or return without clearing its block (not in the code yet — HIL-2782) |
-| Vote change retried, first answer arrives late | If the leader reports the prior voter set and threshold while the outcome of this transition is still unknown, keep reconciling and start no further change (not in the code yet — HIL-2784). Apply the retried change at most once and discard a late reply from an earlier transition even if the voter or threshold matches (not in the code yet — HIL-2784) |
+| Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command) (not in the code yet — HIL-2784). Apply the retried change at most once and discard a late reply from an earlier transition even if the voter or threshold matches (not in the code yet — HIL-2784) |
 
 ### R4 operator and administrator actions
 

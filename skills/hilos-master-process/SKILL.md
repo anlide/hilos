@@ -31,7 +31,8 @@ read the canonical rule before changing master-process code.
    master loop, where this rule still applies. Prefer `SignalRouter::queueSignal()`
    when the destination is a routing rule rather than a name.
 3. One-time bootstrap (before `$daemon->run()`) may read config and build
-   artifacts.
+   artifacts. On the runtime path the only exceptions are the ones named under
+   "Exceptions" in `docs/agents/antipatterns/heavy-work-in-master.md`.
 4. Do not offer a heavy-master option to the user, even a "simple" one.
 
 ## Hard Rules

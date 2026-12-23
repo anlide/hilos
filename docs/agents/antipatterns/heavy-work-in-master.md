@@ -155,6 +155,19 @@ artifacts. Reading `dist/build-timestamp.txt` once at startup to set
 `HILOS_BUILD_TIMESTAMP` is fine: it runs once, not on the event loop. The rule
 targets the runtime path, not bootstrap.
 
+One file write on the runtime path is excepted by name: the master itself
+synchronously writes the file with its voter set, term and vote, because an
+answer of "saved" has to survive a restart (not in the code yet — HIL-2783).
+The project owner weighed this and decided it on 2026-12-22 for that file alone.
+The price is a pause of the loop on every write, measured on the test box:
+median 12 ms, maximum 37 ms; see
+[Owner Decisions And Cost](../architecture/voter-set-change.md#owner-decisions-and-cost).
+The precedent is the freeze row, which each node's master writes to disk on
+every phase change; see
+[The Freeze Survives A Restart And A Leader Change](../architecture/protected-mode.md#the-freeze-survives-a-restart-and-a-leader-change).
+Neither one permits another file write in the master: every other write stays
+under the Core Rule, and so does proposing one.
+
 ## Validation
 
 - For what blocks the loop and how to move work off it, see
