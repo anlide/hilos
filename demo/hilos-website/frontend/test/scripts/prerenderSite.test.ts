@@ -4,6 +4,7 @@ import { Window } from 'happy-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 
+import originsFixture from '../../../../../framework/tests/Fixtures/installation-origins.json'
 import { renderSite, siteOrigin } from '../../scripts/prerenderSite.js'
 
 const TEMPLATE =
@@ -74,10 +75,32 @@ function expectPreviewMetadata(
 }
 
 describe('siteOrigin', () => {
-  it('defaults to localhost and removes a trailing slash from the build origin', () => {
-    expect(siteOrigin({})).toBe('https://localhost')
-    expect(siteOrigin({ HILOS_SITE_ORIGIN: 'https://hilos-dev.org/' })).toBe(
-      'https://hilos-dev.org',
+  it.each(originsFixture.valid)(
+    'accepts: $name',
+    ({ appEnv, input, primaryOrigin }) => {
+      expect(
+        siteOrigin({ HILOS_ORIGINS: input, APP_ENV: appEnv ?? undefined }),
+      ).toBe(primaryOrigin)
+    },
+  )
+
+  it.each(originsFixture.invalid)('refuses: $name', ({ appEnv, input }) => {
+    expect(() =>
+      siteOrigin({ HILOS_ORIGINS: input, APP_ENV: appEnv ?? undefined }),
+    ).toThrow("'HILOS_ORIGINS'")
+  })
+
+  it('takes the address from HILOS_ORIGINS alone', () => {
+    const HILOS_SITE_ORIGIN = 'https://preview.example'
+    expect(
+      siteOrigin({
+        HILOS_ORIGINS: 'https://hilos-dev.org',
+        HILOS_SITE_ORIGIN,
+      }),
+    ).toBe('https://hilos-dev.org')
+    expect(() => siteOrigin({ HILOS_SITE_ORIGIN })).toThrow("'HILOS_ORIGINS'")
+    expect(() => siteOrigin({ HILOS_ORIGINS: '', HILOS_SITE_ORIGIN })).toThrow(
+      "'HILOS_ORIGINS'",
     )
   })
 })
@@ -155,7 +178,7 @@ describe('renderSite', () => {
   })
 
   it('renders unique page descriptions and sitemap URLs in every public head', async () => {
-    const origin = siteOrigin({ HILOS_SITE_ORIGIN: 'https://preview.example/' })
+    const origin = siteOrigin({ HILOS_ORIGINS: 'https://preview.example' })
     const files = await renderSite(TEMPLATE, origin)
     const canonicalUrls = new Set<string | null | undefined>()
     const descriptions = new Set<string | null | undefined>()
@@ -207,6 +230,30 @@ describe('renderSite', () => {
     expect(files['sitemap.xml'].match(/<loc>[^<]+<\/loc>/g)?.sort()).toEqual(
       [...canonicalUrls].map((url) => `<loc>${url}</loc>`).sort(),
     )
+  })
+
+  it('writes the first address of the list into every public file', async () => {
+    const app = 'https://app.example.org:8443'
+    const www = 'https://www.example.org'
+    const appFirst = await renderSite(
+      TEMPLATE,
+      siteOrigin({ HILOS_ORIGINS: `${app},${www}` }),
+    )
+    const wwwFirst = await renderSite(
+      TEMPLATE,
+      siteOrigin({ HILOS_ORIGINS: `${www},${app}` }),
+    )
+
+    expect(Object.keys(appFirst).sort()).toEqual(
+      [...Object.values(PUBLIC_FILES), 'robots.txt', 'sitemap.xml'].sort(),
+    )
+    expect(Object.keys(wwwFirst)).toEqual(Object.keys(appFirst))
+    for (const [filename, content] of Object.entries(appFirst)) {
+      expect(content, filename).toContain(app)
+      expect(content, filename).not.toContain(www)
+      // The order of the list changes the address and nothing else.
+      expect(wwwFirst[filename], filename).toBe(content.replaceAll(app, www))
+    }
   })
 
   it.each([

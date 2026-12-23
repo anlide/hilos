@@ -479,26 +479,38 @@ symlinks into `framework/frontend/*`, whose `dist/` is a gitignored build
 artifact — **absent on a fresh clone**. A production build resolves the SDK to
 that `dist` (to build against the same artifact a real vendored consumer ships —
 "test what you ship"), so it fails until the SDK is built once. Each demo has a
-`prebuild` npm hook — `node ../../../framework/frontend/scripts/prebuild-sdk.mjs
-<view>` — so `npm run build` builds the SDK first automatically, the same
-lifecycle idiom the SDK already uses internally
-(`@hilos/angular`'s `prebuild` builds `@hilos/core`, through the same script in
-its `core` mode).
+`prebuild` npm hook that starts with `node
+../../../framework/frontend/scripts/prebuild-sdk.mjs <view>`, so `npm run build`
+builds the SDK first automatically, the same lifecycle idiom the SDK already
+uses internally (`@hilos/angular`'s `prebuild` builds `@hilos/core`, through the
+same script in its `core` mode).
 
-The hook names a **per-view** script (`build:vue`, `build:react`,
-`build:angular`), which builds `@hilos/core` plus that demo's own view layer and
-nothing else. Reaching for the full-workspace `build` instead would couple the
-demos that exist to prove the core is framework-agnostic: a broken or
-version-drifted sibling layer would fail an unrelated demo's build, and every
-demo would pay for the Angular layer's `ng-packagr` pass. The full-workspace
-`build` stays the entry point for `pack` and for the SDK's own checks. The
-Angular path asks for the core twice — the explicit list plus the layer's own
-`prebuild`, which keeps the core current however the layer is built — but the
-second ask now costs a `stat` sweep instead of a `tsc` run, because the first
-one has just made it current. Dev needs no hook: every
-demo resolves the SDK to `src` in dev (the Vite demos through the `development`
-export condition, the Angular demo through its `tsconfig.dev.json` paths), so a
-`dist` is never required to `npm run dev`.
+The hook then runs `generate-license-inventory.mjs`, and in a demo that
+prerenders with a Vite SSR build it ends with `check-site-origin.mjs`. That last
+step refuses a missing or malformed `HILOS_ORIGINS`, the list whose first entry
+is the site address
+([installation-addresses.md](../../new-project/installation-addresses.md)). It
+stands before `vite build` because `vite build` empties `dist`, while the
+prerender step, which reads the address too, runs only after the client build
+has replaced the served files: a refusal in the hook leaves the previous build
+in place. The check imports `@hilos/prerender`, which the first step has built.
+
+`prebuild-sdk.mjs` runs a **per-view** script (`build:vue`, `build:react`,
+`build:angular`), which builds `@hilos/core`, that demo's own view layer and
+`@hilos/prerender`, and no other view layer. A demo that prerenders with a
+Vite SSR build lists `@hilos/prerender` in its `devDependencies` as a `file:`
+path into `framework/frontend/prerender`. Reaching for the full-workspace
+`build` instead would couple the demos that exist to prove the core is
+framework-agnostic: a broken or version-drifted sibling layer would fail an
+unrelated demo's build, and every demo would pay for the Angular layer's
+`ng-packagr` pass. The full-workspace `build` stays the entry point for `pack`
+and for the SDK's own checks. The Angular path asks for the core twice — the
+explicit list plus the layer's own `prebuild`, which keeps the core current
+however the layer is built — but the second ask now costs a `stat` sweep instead
+of a `tsc` run, because the first one has just made it current. Dev needs no
+hook: every demo resolves the SDK to `src` in dev (the Vite demos through the
+`development` export condition, the Angular demo through its `tsconfig.dev.json`
+paths), so a `dist` is never required to `npm run dev`.
 
 ### The build and install guards
 
@@ -519,9 +531,9 @@ evidence of completion by itself.
 `sdkDistStale` also checks every public production/type target in package exports
 and, for core, every source owner's JS, declaration, map and receipt with matching
 source/output/map hashes. Missing or uncertain evidence in those checks rebuilds.
-For core, Vue and React this completeness check follows the source manifest's
-`exports`. Angular's source wrapper has none: `sdkDistStale` validates the
-finalized `dist/package.json` against the source secondary-entry declarations,
+For core, Vue, React and prerender this completeness check follows the source
+manifest's `exports`. Angular's source wrapper has none: `sdkDistStale`
+validates the finalized `dist/package.json` against the source secondary-entry declarations,
 including all 23 runtime subpaths, `./package.json`, production/type targets and
 the Sass asset. Missing, old, pre-finalized or incomplete APF output rebuilds,
 including interruption between ng-packagr and `bin/finalize-apf.mjs`. The
@@ -544,9 +556,9 @@ each would keep undoing the other's stamp and neither would ever skip. The stamp
 lives inside `node_modules` on purpose: whatever removes the tree removes the
 claim that it is current along with it.
 
-Both guards state their verdict on stdout — `sdk: core, vue current — skipped`,
-or the exact file that forced the rebuild — because a step that silently does
-nothing is indistinguishable from a step that silently did the wrong thing.
+Both guards state their verdict on stdout — `sdk: core, vue, prerender current —
+skipped`, or the exact file that forced the rebuild — because a step that
+silently does nothing is indistinguishable from a step that silently did the wrong thing.
 
 Two properties make them safe to leave on. **A fresh clone still builds:** `dist`
 is a gitignored artifact, so it is absent, and absent reads as stale. And

@@ -1,9 +1,12 @@
+import process from 'node:process'
+
 import {
   HILOS_PAGE_ROUTES,
   HILOS_PRERENDER_PAGES,
   HilosPages,
   resolvePageTitle,
 } from '@hilos/core/base'
+import { resolveSiteOrigin } from '@hilos/prerender'
 import { Window } from 'happy-dom'
 import { createSSRApp, h, type Component } from 'vue'
 import { renderToString } from 'vue/server-renderer'
@@ -62,8 +65,10 @@ const projectPages: Record<string, Component> = {
 }
 
 /** Resolve the build-time origin used by search-engine metadata. */
-export function siteOrigin(env: Record<string, string | undefined>): string {
-  return (env.HILOS_SITE_ORIGIN ?? 'https://localhost').replace(/\/$/, '')
+export function siteOrigin(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  return resolveSiteOrigin(env)
 }
 
 /** Escape text used in HTML attributes and XML URLs. */

@@ -2,8 +2,9 @@
 // a demo needs, but only when their `dist` is actually behind their sources.
 //
 // Usage: node prebuild-sdk.mjs <vue|react|angular|core>
-//   vue|react|angular  a demo's hook: @hilos/core plus that view layer, installing
-//                      the SDK workspace first if its lockfile moved
+//   vue|react|angular  a demo's hook: @hilos/core, that view layer and
+//                      @hilos/prerender, installing the SDK workspace first if its
+//                      lockfile moved
 //   core               @hilos/angular's own hook, from inside the workspace:
 //                      @hilos/core only, and never an install — the workspace it
 //                      would install is the one already running this build
@@ -51,7 +52,8 @@ if (view !== 'core' && VIEW_PACKAGES[view] === undefined) {
   )
 }
 
-const packages = view === 'core' ? ['core'] : ['core', VIEW_PACKAGES[view]]
+const packages =
+  view === 'core' ? ['core'] : ['core', VIEW_PACKAGES[view], 'prerender']
 const stale = packages
   .map((name) => sdkDistStale(join(workspaceDir, name)))
   .filter((verdict) => verdict.stale)

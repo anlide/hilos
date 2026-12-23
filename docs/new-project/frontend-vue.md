@@ -13,9 +13,15 @@ Common ground (containers, connection, e2e, stable ids) is in
   `vue-tsc`, `typescript`, `sass-embedded`, and the SDK lint and format ranges
   (`@eslint/js`, `eslint`, `eslint-config-prettier`, `eslint-plugin-vue`,
   `prettier`, `typescript-eslint`); deps `@hilos/vue` + `@hilos/core` as local
-  `file:` paths into `framework/frontend/{vue,core}`. The `prebuild` hook
-  builds the SDK when it is stale; `prebuild`, `precheck` and `predev` write the
-  license inventory the License page draws. `lint` is `eslint . --max-warnings 0`.
+  `file:` paths into `framework/frontend/{vue,core}`. A project that prerenders
+  its public pages with a Vite SSR build also takes `@hilos/prerender` in
+  devDeps, as a `file:` path into `framework/frontend/prerender`. The `prebuild`
+  hook builds the SDK when it is stale (`prebuild-sdk.mjs vue` runs `build:vue`,
+  which covers `@hilos/prerender`); `prebuild`, `precheck` and `predev` write
+  the license inventory the License page draws. In a project that prerenders,
+  `prebuild` ends with `check-site-origin.mjs`, which refuses a missing or
+  malformed `HILOS_ORIGINS` before `vite build` empties `dist`. `lint` is
+  `eslint . --max-warnings 0`.
 - `eslint.config.mjs`, `.prettierrc.json` and `.prettierignore` repeat the SDK
   baseline (`framework/frontend`), including `eslint-plugin-vue`.
 - Start the lockfile from an existing Vue demo's `package-lock.json` and let

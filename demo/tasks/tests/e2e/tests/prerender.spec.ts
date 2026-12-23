@@ -39,11 +39,20 @@ test('the public pages and crawler files are served prerendered', async ({
   await test.step('robots.txt and sitemap.xml advertise the public surface', async () => {
     const robots = await request.get('/robots.txt')
     expect(robots.status()).toBe(200)
-    expect(await robots.text()).toContain('Sitemap:')
+    // Every address is the first one of the stand's HILOS_ORIGINS.
+    expect(await robots.text()).toBe(
+      'User-agent: *\nAllow: /\nSitemap: https://tasks-nginx-test/sitemap.xml\n',
+    )
 
     const sitemap = await request.get('/sitemap.xml')
     expect(sitemap.status()).toBe(200)
-    expect(await sitemap.text()).toContain('/about')
+    expect((await sitemap.text()).match(/<loc>[^<]*<\/loc>/g)?.sort()).toEqual([
+      '<loc>https://tasks-nginx-test/</loc>',
+      '<loc>https://tasks-nginx-test/about</loc>',
+      '<loc>https://tasks-nginx-test/license</loc>',
+      '<loc>https://tasks-nginx-test/privacy</loc>',
+      '<loc>https://tasks-nginx-test/terms</loc>',
+    ])
   })
 })
 

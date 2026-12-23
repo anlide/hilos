@@ -57,9 +57,9 @@ for `@hilos/angular`) notices (HIL-848). Follow
 | `npm run check` | type-check every package (`tsc` / `vue-tsc`, plus `ngc` over the Angular templates; no emit) |
 | `npm run test` | run the unit tests (vitest, against source) |
 | `npm run build` | build every package from `src/` into `dist/` |
-| `npm run build:vue` | build `@hilos/core` + `@hilos/vue` only |
-| `npm run build:react` | build `@hilos/core` + `@hilos/react` only |
-| `npm run build:angular` | build `@hilos/core` + `@hilos/angular` only |
+| `npm run build:vue` | build `@hilos/core` + `@hilos/vue` + `@hilos/prerender` only |
+| `npm run build:react` | build `@hilos/core` + `@hilos/react` + `@hilos/prerender` only |
+| `npm run build:angular` | build `@hilos/core` + `@hilos/angular` + `@hilos/prerender` only |
 | `npm run pack` | build, then `npm pack` each package into `dist-pack/` |
 
 The per-view scripts are what a demo's `prebuild` hook calls, so building one

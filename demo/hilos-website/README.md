@@ -100,9 +100,10 @@ There is no sign-in button. Static brand assets come from
   or missing subtitle keeps its link preview metadata and omits the two
   description tags. The SPA fallback for other deep links is `index.html`.
   Privacy explains visit recording. `robots.txt`, `sitemap.xml` and the
-  prerendered metadata use `HILOS_SITE_ORIGIN` from the build environment.
-  It defaults to `https://localhost` and is set to `https://hilos-dev.org`
-  in the production compose file.
+  prerendered metadata take the site address from the first entry of
+  `HILOS_ORIGINS` in the build environment. There is no default address: the
+  build refuses a missing or malformed list, and the production builder also
+  refuses an `http://` entry.
 - **Sign-in only at `/hilos`**, and registration is closed: an address without
   an account is told so, and no account is created. The one account is issued
   by a command — `admin:create <sessionToken>` makes the browser session an
@@ -316,8 +317,8 @@ What already runs on the single node today:
 - Public content pages (`/` in `frontend/src/views/Main/Main.vue`, the four
   `/factory` pages, `/demos`, `/video`, `/history`, `/about`, and
   Terms/Privacy/License with their revision histories and Dependencies)
-  prerendered with `HILOS_SITE_ORIGIN`, read-only `/media/` assets, and live
-  `/contacts`.
+  prerendered for the first `HILOS_ORIGINS` entry, read-only `/media/`
+  assets, and live `/contacts`.
 - One primary MariaDB database (`ONE_LOGICAL_DATABASE` in `backend/Hilos.php`),
   with schema migrations applied automatically on daemon startup.
 - **Companion Change Log database provisioning**: fresh `local`, `test`, and
@@ -408,11 +409,10 @@ direct raw mail sends rather than delivery-journal rows), **but status email
 subscriptions are not enabled today**. The framework code
 (`framework/backend/Status/StatusSubscriptionLink.php`) derives confirmation
 and unsubscribe links from the first `HILOS_ORIGINS` entry and appends
-`/status`, separately from the frontend build's `HILOS_SITE_ORIGIN`. When
-configuring mail and build URLs, check the target release (`HIL-2810`): the
-magic-link and second-factor cancellation URL readers and the build origin
-still have planned transitions (`HIL-2814`, `HIL-2815`, and `HIL-2822`). Do not
-require their future keys before those readers move.
+`/status`. When configuring mail URLs, check the target release (`HIL-2810`):
+the magic-link and second-factor cancellation URL readers still have planned
+transitions (`HIL-2814` and `HIL-2815`). Keep their current keys until those
+readers move.
 
 Planned guest `/status` and status mail behavior (`docs/agents/architecture/status-page.md`):
 
@@ -502,9 +502,7 @@ or reuse local development defaults in production:
       nginx web serving (not built yet: HIL-2692).
   - **Optional Compose overrides**: `MYSQL_DATABASE` (default
     `hilos-demo-hilos-website`), `MYSQL_USER` (default `hilos`),
-    `HILOS_SITE_ORIGIN` (default `https://hilos-dev.org` on
-    `hilos-website-frontend-builder` for `robots.txt`, `sitemap.xml`, and
-    prerendered canonical/Open Graph tags), `HILOS_BIND_HOST` (default
+    `HILOS_BIND_HOST` (default
     `0.0.0.0`; set `127.0.0.1` behind a host reverse proxy), `NGINX_HTTP_PORT`
     (`80`), `NGINX_HTTPS_PORT` (`443`), and `NGINX_REAL_IP_FROM`
     (comma-separated upstream proxy CIDRs; leave empty when
@@ -523,7 +521,9 @@ or reuse local development defaults in production:
     443. Keep the value in `docker/.env` for later restarts, or export it in
     every shell that starts the daemon. For a build outside this Compose
     project, pass the identical list in the build environment and keep the
-    application `.env` on the server.
+    application `.env` on the server. The frontend builder refuses to build
+    without the list, and writes its first entry into `robots.txt`,
+    `sitemap.xml`, and the prerendered canonical/Open Graph tags.
 - **Application container `.env` (`.env`, copied from `.env.example`)** —
   loaded as `env_file` by `hilos-website-prod` and `hilos-website-cli-prod`
   (Compose `environment` entries such as `APP_ENV=prod` and `DB_*` take
@@ -531,14 +531,12 @@ or reuse local development defaults in production:
   - Outgoing `MAIL_*` settings for the installation's real SMTP relay (no
     Mailpit runs in production) and `HILOS_PROJECT_TIME_ZONE` (keep constant
     across upgrades so cron rules and calendar retention buckets do not shift).
-  - **Mail and build URL keys across releases (`HIL-2810`)**: verify the target
+  - **Mail URL keys across releases (`HIL-2810`)**: verify the target
     release before setting URL variables. The framework derives Status
     subscription links from the first `HILOS_ORIGINS` entry, though this site
-    does not enable those subscriptions. The frontend build still reads
-    `HILOS_SITE_ORIGIN` for prerendered metadata; `HIL-2822` aligns that build
-    origin. Magic-link and second-factor cancellation URL readers have their
-    own planned transitions (`HIL-2814`, `HIL-2815`); do not require future
-    keys before those readers move.
+    does not enable those subscriptions. Magic-link and second-factor
+    cancellation URL readers have their own planned transitions (`HIL-2814`,
+    `HIL-2815`); keep their current keys until those readers move.
 
 **Production CLI entry point.** Never run `composer run cli` or
 `composer run test:db-reset` against production: those shortcuts target the
@@ -572,8 +570,8 @@ Run all commands from `demo/hilos-website`:
      `data_export/`, and `analytics_journal/`; place `hilos.mp4` in
      `${HILOS_DATA_ROOT}/media/hilos.mp4` when serving the video). Configure
      `docker/.env` (the six required passwords/network keys, `HILOS_DATA_ROOT`,
-     `HILOS_ORIGINS` as a non-empty HTTPS list, bind/port settings, and
-     `HILOS_SITE_ORIGIN`) and `.env` (real `MAIL_*` delivery settings,
+     `HILOS_ORIGINS` as a non-empty HTTPS list, and bind/port settings) and
+     `.env` (real `MAIL_*` delivery settings,
      `HILOS_PROJECT_TIME_ZONE`, and release-matched URL keys).
    - **Target Backup storage and runtime tools**: provision the private
      persistent backup directory inside `HILOS_DATA_ROOT` outside web serving,
@@ -593,7 +591,8 @@ Run all commands from `demo/hilos-website`:
    and serves prerendered HTML from it. Set the required non-empty public HTTPS
    `HILOS_ORIGINS` list in the shell or in `docker/.env` before running the
    builder, and keep the same value for daemon startup and later restarts. The
-   builder still uses `HILOS_SITE_ORIGIN` for prerendering.
+   builder prerenders with its first entry, and refuses a missing, malformed or
+   `http://` list before `vite build` empties `frontend/dist`.
 
    ```bash
    docker compose -p <environment> -f docker/docker-compose.prod.yml \
@@ -842,7 +841,7 @@ restart):**
 - Public pages (`/`, `/factory` and its three sibling tabs, `/demos`, `/video`
   and `/media/hilos.mp4` when present, `/history`, `/about`, `/contacts`,
   Legal/License pages, `robots.txt`, and `sitemap.xml`) load with the
-  configured `HILOS_SITE_ORIGIN`.
+  first `HILOS_ORIGINS` entry as their site address.
 - `/hilos` signs in the existing owner administrator, refuses unknown addresses
   with registration closed, and preserves Settings (`/hilos/settings`),
   Contacts (`/hilos/contacts`), Analytics (`/hilos/analytics`), the `email`

@@ -15,10 +15,15 @@ Common ground (containers, connection, e2e, stable ids) is in
   `sass-embedded`, and the SDK lint and format ranges (`@eslint/js`, `eslint`,
   `eslint-config-prettier`, `prettier`, `typescript-eslint`); deps
   `@hilos/react` + `@hilos/core` as local `file:` paths into
-  `framework/frontend/{react,core}`. The `prebuild` hook builds the SDK
-  when it is stale; `prebuild`, `precheck` and `predev` write the license
-  inventory the License page draws. Type checks via plain `tsc`
-  (`npm run check`); `tsconfig.json` adds `"jsx": "react-jsx"`. `lint` is
+  `framework/frontend/{react,core}`. A project that prerenders its public pages
+  with a Vite SSR build also takes `@hilos/prerender` in devDeps, as a `file:`
+  path into `framework/frontend/prerender`. The `prebuild` hook builds the SDK
+  when it is stale (`prebuild-sdk.mjs react` runs `build:react`, which covers
+  `@hilos/prerender`); `prebuild`, `precheck` and `predev` write the license
+  inventory the License page draws. In a project that prerenders, `prebuild`
+  ends with `check-site-origin.mjs`, which refuses a missing or malformed
+  `HILOS_ORIGINS` before `vite build` empties `dist`. Type checks via plain
+  `tsc` (`npm run check`); `tsconfig.json` adds `"jsx": "react-jsx"`. `lint` is
   `eslint . --max-warnings 0`.
 - `eslint.config.mjs`, `.prettierrc.json` and `.prettierignore` repeat the flat
   SDK baseline (no React plugin; the SDK has none).

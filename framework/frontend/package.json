@@ -21,9 +21,9 @@
     "format:check": "prettier --check .",
     "build": "npm run build --workspaces --if-present",
     "bootstrap:bidi": "node scripts/bootstrap-bidi.mjs",
-    "build:vue": "npm run build -w @hilos/core -w @hilos/vue",
-    "build:react": "npm run build -w @hilos/core -w @hilos/react",
-    "build:angular": "npm run build -w @hilos/core -w @hilos/angular",
+    "build:vue": "npm run build -w @hilos/core -w @hilos/vue -w @hilos/prerender",
+    "build:react": "npm run build -w @hilos/core -w @hilos/react -w @hilos/prerender",
+    "build:angular": "npm run build -w @hilos/core -w @hilos/angular -w @hilos/prerender",
     "pack": "npm run build && mkdir -p dist-pack && npm pack --workspaces --pack-destination ./dist-pack"
   },
   "devDependencies": {

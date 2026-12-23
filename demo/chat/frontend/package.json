@@ -7,7 +7,7 @@
   "scripts": {
     "predev": "node ../../../framework/frontend/scripts/generate-license-inventory.mjs",
     "dev": "vite",
-    "prebuild": "node ../../../framework/frontend/scripts/prebuild-sdk.mjs vue && node ../../../framework/frontend/scripts/generate-license-inventory.mjs",
+    "prebuild": "node ../../../framework/frontend/scripts/prebuild-sdk.mjs vue && node ../../../framework/frontend/scripts/generate-license-inventory.mjs && node ../../../framework/frontend/scripts/check-site-origin.mjs",
     "build": "vite build && vite build --ssr scripts/prerenderEntry.ts --outDir dist-prerender && node dist-prerender/prerenderEntry.js && node node_modules/@hilos/core/bin/theme-head.mjs dist",
     "test:table-geometry:build": "vue-tsc --noEmit -p tests/tableGeometry/tsconfig.json && vite build --config tests/tableGeometry/vite.config.ts && node node_modules/@hilos/core/bin/theme-head.mjs dist/__table_geometry",
     "test:date-time-picker:build": "vue-tsc --noEmit -p tests/dateTimePicker/tsconfig.json && vite build --config tests/dateTimePicker/vite.config.ts && node node_modules/@hilos/core/bin/theme-head.mjs dist/__date_time_picker",
@@ -27,6 +27,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@hilos/prerender": "file:../../../framework/frontend/prerender",
     "@vitejs/plugin-vue": "^6.0.10",
     "@vue/test-utils": "^2.5.1",
     "eslint": "^10.14.0",

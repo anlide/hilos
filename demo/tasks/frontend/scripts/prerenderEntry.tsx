@@ -18,6 +18,7 @@ import {
   HilosPages,
   resolvePageTitle,
 } from '@hilos/core/base'
+import { resolveSiteOrigin } from '@hilos/prerender'
 import type { ComponentType } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
@@ -36,9 +37,7 @@ const publicPages: Record<string, ComponentType> = {
   [HilosPages.LICENSE]: License,
 }
 
-// A real deployment templates its canonical origin; the demo hardcodes the test
-// and prod nginx origin, which is all robots.txt and sitemap.xml advertise here.
-const siteOrigin = 'https://localhost'
+const siteOrigin = resolveSiteOrigin()
 
 const distDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
 const template = readFileSync(join(distDir, 'index.html'), 'utf8')

@@ -27,6 +27,10 @@ declare module 'node:os' {
   export function tmpdir(): string
 }
 
+declare module 'node:url' {
+  export function fileURLToPath(url: URL | string): string
+}
+
 declare module 'node:process' {
   const process: {
     readonly env: Record<string, string | undefined>
