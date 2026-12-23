@@ -84,6 +84,7 @@ final class CommandClientTestOnlyGateTest extends TestCase
             [CliCommands::CLUSTER_TEST_CLIENT_FANOUT],
             [CliCommands::CLUSTER_TEST_DB_ANNOUNCE],
             [CliCommands::CLUSTER_TEST_AGENT_PLACE],
+            [CliCommands::CLUSTER_TEST_AGENT_CANCEL],
             [CliCommands::CONNECTION_TEST_DROP],
             [CliCommands::CONNECTION_TEST_LIVENESS],
             [CliCommands::TABLE_TEST_LAG],

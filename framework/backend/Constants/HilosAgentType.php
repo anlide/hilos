@@ -130,6 +130,9 @@ final class HilosAgentType
     /** @var string Cluster probe: placed agent that does nothing but hold a slice of its node's declared ram */
     public const string HILOS_PROBE_BALLAST = 'hilos_probe_ballast';
 
+    /** @var string Cluster probe: placed agent without a project cost that a planned move may not take off its node */
+    public const string HILOS_PROBE_PINNED = 'hilos_probe_pinned';
+
     /** @var string Cluster probe: per-node replica that writes and reads a settings row of the shared database */
     public const string HILOS_PROBE_DB = 'hilos_probe_db';
 

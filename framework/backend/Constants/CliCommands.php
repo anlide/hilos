@@ -103,6 +103,9 @@ final class CliCommands
     /** @var string Command: Ask the leader to place an agent, as addressing one does (test-only) */
     public const string CLUSTER_TEST_AGENT_PLACE = 'test:cluster:agent:place';
 
+    /** @var string Command: Cancel one placement on the leader, whether its agent runs or still waits (test-only) */
+    public const string CLUSTER_TEST_AGENT_CANCEL = 'test:cluster:agent:cancel';
+
     /** @var string Command: Send the probe ping from this node's sender probe to a numbered addressee (test-only) */
     public const string CLUSTER_TEST_SIGNAL_SEND = 'test:cluster:signal:send';
 

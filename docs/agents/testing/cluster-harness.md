@@ -154,6 +154,41 @@ Cleanup cancels the gate and always mends the island. It verifies removal of the
 isolation routes on both sides, then checks convergence and fleet recovery
 separately. The step uses the stand's real session and failover windows.
 
+`framework/docker/cluster/workload.py` lays a workload over a stand's nodes for a
+scenario about where work goes, and takes it back without restarting the stand
+(HIL-2795). It asks the leader for work of two kinds: the ballast probe, which
+costs ram and a slot, and the pinned probe, which costs a slot alone and stays on
+its node through a planned move. Work that costs a slot alone and may be moved is
+the stand's ordinary fleet, used as it stands. A record is the workload's own by
+its type and its whole index, `<name>-ram-<number>` for the ballast and
+`<name>-pin-<number>` for the pinned probe; the name is the caller's, `workload` by
+default. Everything else on the stand is somebody else's and is never canceled
+here, another ballast included. The functions:
+
+- `prepare` cancels what an earlier run left under the name, puts a pinned probe
+  on every node that declares a stock, then as much ballast as their free ram
+  holds, and returns the picture of the result.
+- `picture` is the stand as its leader counts it: what each of those nodes
+  declares, holds and has free, the workload's own records, and why every node
+  refused each waiting one. `fits` reads from a picture whether a node has room
+  for one more ballast, pinned probe or other work that costs only a slot.
+- `want` asks once for one more ballast or pinned probe under the lowest number
+  no record holds. It does not wait: the work may start or stay `unplaced`. Wait
+  for its record on the leader before the next `want`, because until then the
+  number still reads as free.
+- `release` cancels the workload's lowest-numbered started ballast on a node and
+  asks for nothing in its place.
+- `cleanup` cancels every record of the workload, waiting ones first, and waits
+  until the leader names none of them. It cancels only records the leader already
+  shows, so wait for the record of a `want` before relying on `cleanup`.
+
+`prepare` asks for the pinned probes one at a time, because the policy picks the
+node of each, and asks at most `ASK_LIMIT` times, 16. For work that costs a slot
+alone the policy prefers the node with the smaller share of its slots taken. Where
+almost all the work stands on one node, every ask can go to the others and leave
+that node without a pinned probe; `prepare` then fails with the leader's picture.
+That failure reports how the stand is loaded, not a fault of the module.
+
 Every new `scenarios` or `e2e` invocation, pointed or unpointed, checks its
 prerequisites before one `down --volumes` and a fresh `up`. There is no further
 global database reset between scenarios, retries or browser phases, and no

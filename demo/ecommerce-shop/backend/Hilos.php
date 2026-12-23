@@ -596,13 +596,15 @@ final class Hilos extends HilosFacade
         ],
         // The probes of this demo's cluster stand - scenarios 3, 4, 9, 12, 14, 16 and 19 read the
         // fleet, 37 asks for more of it than the slaves have slots for, 14 stages a second owner of
-        // its collection with the claimer, 18 fills the slaves with the ballast. A probe starts
-        // only on a clustered node of a non-production environment, so this demo on one node, on
-        // its Playwright stand and in production carries the rows and runs none of them
+        // its collection with the claimer, 18 and 43 ask for the ballast, 63 lays the ballast and the
+        // pinned probe over the slaves and takes them back. A probe starts only on a clustered node
+        // of a non-production environment, so this demo on one node, on its Playwright stand and in
+        // production carries the rows and runs none of them
         // (docs/agents/testing/cluster-stands.md, "The cluster stands").
         HilosAgentType::HILOS_PROBE_FLEET => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_FLEET],
         HilosAgentType::HILOS_PROBE_CLAIMER => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_CLAIMER],
         HilosAgentType::HILOS_PROBE_BALLAST => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_BALLAST],
+        HilosAgentType::HILOS_PROBE_PINNED => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_PINNED],
     ];
 
     /**

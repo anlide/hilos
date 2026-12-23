@@ -140,6 +140,9 @@ Plus scenarios beyond that matrix:
 
  57 millisecond moments survive a real hot FULL import replaces a warmed remote cached copy,
     FULL restore               restores exact numeric DB moments and journals a new UPDATE batch
+ 63 workload leaves the stand  ballast and pinned probes fill the slaves' ram and leave slots, a
+    as it found it             released place starts the waiting ballast without a second ask, and
+                               after each cleanup everybody else's work is where it was (HIL-2795)
 
 Scenario 48 is carried by online-testing's three-master stand and runs after
 scenarios 21, 24 and 40 there. It brings the watchdog's 60-second silence and
@@ -165,6 +168,7 @@ from subprocess import TimeoutExpired
 import control
 import erasure
 import merge
+import workload
 from account_operations import StandUnusable
 
 # The stand the matrix drives, bound once by bind() before it runs: one process, one stand. The
@@ -258,6 +262,9 @@ BALLAST_AGENT_TYPE = "hilos_probe_ballast"
 # Ram one ballast reserves; mirrors BallastProbeAgentDaemon::RAM_COST
 # (framework/backend/Cluster/Probe/BallastProbeAgentDaemon.php).
 BALLAST_RAM_COST = 2
+# The probe that costs a slot alone and that a planned move may not take off its node (HIL-2795).
+# Mirrors HilosAgentType::HILOS_PROBE_PINNED (framework/backend/Constants/HilosAgentType.php).
+PINNED_AGENT_TYPE = "hilos_probe_pinned"
 # Ram each slave declares in its CLUSTER_NODE_CAPABILITIES, read by bind(). The masters declare
 # none, so by rule they take no placed work at all.
 SLAVE_RAM = {}
@@ -2702,6 +2709,11 @@ def scenario_60_partial_erasure_survives_full_restore():
 def scenario_61_merge_survives_sender_death_and_full_restore():
     """Recover a committed give across worker death, FULL import and a late handover."""
     return merge.scenario_61_merge_survives_sender_death_and_full_restore(sys.modules[__name__])
+
+
+def scenario_63_workload_leaves_the_stand_as_found():
+    """The workload fills the slaves, is refilled and taken back twice, and the rest stays as it was."""
+    return workload.scenario_63_workload_leaves_the_stand_as_found(sys.modules[__name__])
 
 
 def probe_event_time(epoch_us):
@@ -9470,6 +9482,10 @@ SCENARIOS = [
     # journal batch at a time; 31 then reads the replica both returns left behind.
     Scenario("55 primary and replica lost and restored with the journal", scenario_55_primary_and_replica_lost_and_restored,
              Need(database_replicas=1)),
+    # Right before 43, whose full restart of the stand keeps what a failed 63 leaves behind away from
+    # the ceilings of 37 and 18. A 63 that passes leaves nothing of its own.
+    Scenario("63 workload leaves the stand as it found it", scenario_63_workload_leaves_the_stand_as_found,
+             Need(masters=1, slaves=2, slave_ram=True)),
     # After the ordinary failovers: the master alone must retain waiting work, then start it on a
     # returning slave without another ask. Its full restart removes the ballast before either ceiling.
     Scenario("43 waiting work retries when a node returns", scenario_43_waiting_work_retries_when_a_node_returns,

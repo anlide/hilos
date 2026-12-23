@@ -19,19 +19,21 @@ use Hilos\Hilos;
  * The probes are test instruments of a cluster stand. {@see FleetProbeAgent} is a fleet of
  * synthetic workers the leader keeps placed across the data plane; {@see ClaimerProbeAgent} is a
  * deliberate second owner of the collection that fleet writes; {@see BallastProbeAgent} holds a
- * slice of its node's declared ram; {@see DbProbeAgent} and {@see RtSetProbeAgent} are per-node
- * replicas that write the shared database and this node's set of a runtime collection. A project
- * lists the ones its cluster scenarios need in its own AGENTS, one row each, with the record
- * taken from here:
+ * slice of its node's declared ram; {@see PinnedProbeAgent} is work a planned move must leave on
+ * its node; {@see DbProbeAgent} and {@see RtSetProbeAgent} are per-node replicas that write the
+ * shared database and this node's set of a runtime collection. A project lists the ones its cluster
+ * scenarios need in its own AGENTS, one row each, with the record taken from here:
  *
  *     HilosAgentType::HILOS_PROBE_FLEET => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_FLEET],
  *
  * Why the record is the framework's and not written by each project: its flags ARE the
- * behavior. The claimer and the ballast are indexed for one reason beyond carrying an index -
- * the framework's policy-placement sweep skips indexed agents and the fleet supervisor
- * ({@see ProbeFleetSupervisor}) places only the fleet, so nothing brings either up until a
- * scenario addresses one. A claimer written without INDEXED would be placed by the sweep in every
- * run, and the two-owner split it exists to stage would stop being the scenario's own choice.
+ * behavior. The claimer, the ballast and the pinned probe are indexed for one reason beyond
+ * carrying an index - the framework's policy-placement sweep skips indexed agents and the fleet
+ * supervisor ({@see ProbeFleetSupervisor}) places only the fleet, so nothing brings any of them up
+ * until a scenario addresses one. A claimer written without INDEXED would be placed by the sweep in
+ * every run, and the two-owner split it exists to stage would stop being the scenario's own choice.
+ * A pinned probe written without PINNED would be one more movable agent, and a scenario about work
+ * that stays would pass on work that merely was not moved.
  *
  * Why a probe starts only where {@see self::mayRunHere()} says so - on a clustered node of a
  * non-production environment: the fleet deliberately occupies its worker, since the blocked
@@ -95,6 +97,17 @@ final class ClusterProbe
             // ballast holds capacity only while the scenario that asked for it runs.
             AgentRegistryKey::INDEXED => true,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        HilosAgentType::HILOS_PROBE_PINNED => [
+            AgentRegistryKey::WORKER => PinnedProbeAgent::class,
+            AgentRegistryKey::DAEMON => PinnedProbeAgentDaemon::class,
+            // Indexed like the ballast and for the same reason: only a scenario brings one up.
+            AgentRegistryKey::INDEXED => true,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+            // What the probe exists for: the policy picks its first node, and from then on a
+            // planned move may not take it off, so a scenario has work that stays beside work
+            // that may go. Failover after a lost node still re-places it.
+            AgentRegistryKey::PINNED => true,
         ],
         HilosAgentType::HILOS_PROBE_DB => [
             AgentRegistryKey::WORKER => DbProbeAgent::class,

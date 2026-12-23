@@ -1359,7 +1359,9 @@ Placement is resource accounting, not a pick by labels and head count.
   Automatic POLICY/bootstrap and fleet passes declare only absent records
   and do not lift tombstones. These records are hidden from `inspect`'s working
   `placements` rows. `Placement canceled: '<agentId>'` logs the explicit
-  transition. An ordinary idle removal forgets the record so the next
+  transition. A cluster stand asks for this cancellation with the test-only
+  `test:cluster:agent:cancel`, on the leader alone: any other node refuses.
+  An ordinary idle removal forgets the record so the next
   addressed frame can start the instance again.
 - **Complete peer snapshots (HIL-446).** The leader publishes each changed
   registry revision in the [placement view](transport.md#placement-view),

@@ -16,6 +16,8 @@ use Hilos\Cluster\Probe\DbProbeAgent;
 use Hilos\Cluster\Probe\DbProbeAgentDaemon;
 use Hilos\Cluster\Probe\FleetProbeAgent;
 use Hilos\Cluster\Probe\FleetProbeAgentDaemon;
+use Hilos\Cluster\Probe\PinnedProbeAgent;
+use Hilos\Cluster\Probe\PinnedProbeAgentDaemon;
 use Hilos\Cluster\Probe\RtSetProbeAgent;
 use Hilos\Cluster\Probe\RtSetProbeAgentDaemon;
 use Hilos\Cluster\Probe\SenderProbeAgent;
@@ -46,13 +48,14 @@ use PHPUnit\Framework\TestCase;
  */
 final class ClusterProbeRegistryTest extends TestCase
 {
-    public function testTheRegistryHoldsTheSevenProbesUnderTheirFrameworkTypes(): void
+    public function testTheRegistryHoldsTheEightProbesUnderTheirFrameworkTypes(): void
     {
         $this->assertSame(
             [
                 HilosAgentType::HILOS_PROBE_FLEET,
                 HilosAgentType::HILOS_PROBE_CLAIMER,
                 HilosAgentType::HILOS_PROBE_BALLAST,
+                HilosAgentType::HILOS_PROBE_PINNED,
                 HilosAgentType::HILOS_PROBE_DB,
                 HilosAgentType::HILOS_PROBE_RT_SET,
                 HilosAgentType::HILOS_PROBE_SENDER,
@@ -63,6 +66,7 @@ final class ClusterProbeRegistryTest extends TestCase
         $this->assertSame('hilos_probe_fleet', HilosAgentType::HILOS_PROBE_FLEET, 'The harness addresses the fleet by this id');
         $this->assertSame('hilos_probe_claimer', HilosAgentType::HILOS_PROBE_CLAIMER);
         $this->assertSame('hilos_probe_ballast', HilosAgentType::HILOS_PROBE_BALLAST);
+        $this->assertSame('hilos_probe_pinned', HilosAgentType::HILOS_PROBE_PINNED);
     }
 
     public function testTheFleetIsAnIndexedPoolPlacedByPolicy(): void
@@ -157,6 +161,24 @@ final class ClusterProbeRegistryTest extends TestCase
         );
         $this->assertSame(['ram' => 2.0], $daemon->placementProfile()->costs, 'The scenario mirrors ram=2');
         $this->assertFalse($daemon->requiresMonopolisticProcess());
+        // Work that may be moved, which is what a scenario puts beside the pinned probe.
+        $this->assertFalse(AgentRegistry::pinned($entry));
+    }
+
+    public function testThePinnedProbeIsStagedLikeTheBallastAndMayNotBeMoved(): void
+    {
+        $entry = ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_PINNED];
+        $this->assertSame(PinnedProbeAgent::class, AgentRegistry::workerClass($entry));
+        $this->assertSame(PinnedProbeAgentDaemon::class, AgentRegistry::daemonClass($entry));
+        $this->assertTrue(is_subclass_of(PinnedProbeAgentDaemon::class, AbstractAgentDaemon::class));
+        $this->assertSame(HilosAgentType::HILOS_PROBE_PINNED, PinnedProbeAgent::AGENT_TYPE);
+
+        // Indexed and policy-placed like the ballast: only a scenario brings one up, and the
+        // leader chooses its first node. The mark is what keeps it there afterwards.
+        $this->assertTrue(AgentRegistry::requiresIndex($entry));
+        $this->assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
+        $this->assertSame(AgentPlacement::POLICY, AgentRegistry::placement($entry));
+        $this->assertTrue(AgentRegistry::pinned($entry));
     }
 
     /**

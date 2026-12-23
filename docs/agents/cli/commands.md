@@ -866,11 +866,13 @@ database `DB_DATABASE` names),
 `help` (prints the registry it was handed),
 `test:cluster:inspect` (talks only to the local command socket, so the multi-node harness
 can inspect a network-partitioned node that cannot reach MySQL either), the cluster client
-family `test:cluster:client:attach` / `:detach` / `:send` / `:fanout` and the two drills
+family `test:cluster:client:attach` / `:detach` / `:send` / `:fanout` and the three drills
 beside it, `test:cluster:link:cut`, `test:cluster:db:announce` and
 `test:cluster:agent:place` (same reason: the
 master answers them out of memory, and a partitioned node is exactly where they are worth
-running), `test:cluster:db:session` and `test:cluster:db:query` (the CLI talks only to the
+running), `test:cluster:agent:cancel` (the master answers it out of memory too, but only
+on the leader: any other node refuses),
+`test:cluster:db:session` and `test:cluster:db:query` (the CLI talks only to the
 local command socket; the node's probe agent uses its application connection, and both
 commands print JSON), `test:cluster:signal:send` (the CLI talks only to the local command
 socket, and the node's sender probe replies when it queues the ping),

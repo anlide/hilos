@@ -6,6 +6,7 @@ namespace Hilos\Socket\Client;
 
 use Closure;
 use Hilos\Cluster\ClusterCommandConstants;
+use Hilos\Constants\AgentConstants;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
@@ -42,6 +43,7 @@ use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessMoment;
 use Hilos\Utils\Logger;
 use Random\RandomException;
+use Throwable;
 
 /**
  * CommandClient - daemon-side representation of a CLI command connection.
@@ -376,6 +378,15 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 // Answered here rather than parked for the plainest of reasons: the agent it asks
                 // for is not running, so there is nobody to park it at.
                 $reply = $this->answerAgentPlace($request);
+                $this->queueWrite($reply->toJson() . "\n");
+                continue;
+            }
+
+            if ($request->command === CliCommands::CLUSTER_TEST_AGENT_CANCEL) {
+                // Test-only: cancel one placement through the leader's own cancellation (HIL-2795).
+                // Answered here for the reason the placement above is: the registry is the master's,
+                // and a request that still waits for a node has no agent to park this at.
+                $reply = $this->answerAgentCancel($request);
                 $this->queueWrite($reply->toJson() . "\n");
                 continue;
             }
@@ -1009,6 +1020,64 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         return CommandReplyDTO::ok($request->correlationId, [
             CommandConstants::FIELD_AGENT_TYPE => $agentType,
             CommandConstants::FIELD_AGENT_INDEX => $agentIndex,
+        ]);
+    }
+
+    /**
+     * Cancels the placement of one agent, wherever its record says it runs or while it still waits.
+     *
+     * Only the leader answers, because the registry is the leader's, and nothing forwards the
+     * request to it. The node is read off the record and not asked of the caller: an agent whose
+     * record names none runs nowhere, and its cancellation has nobody to send a stop to.
+     *
+     * The cancellation declares whatever its ports raise, and an exception out of here would take
+     * the master down, so every failure becomes the reply. By then the placement may already be
+     * canceled: the error says that a port failed and not that nothing happened.
+     *
+     * @param CommandRequestDTO $request Cancellation request naming an agent type and optional index
+     * @return CommandReplyDTO Reply naming what was canceled and the node that held it, or the error to answer instead
+     */
+    private function answerAgentCancel(CommandRequestDTO $request): CommandReplyDTO
+    {
+        // external-boundary: a test harness's command line, checked on the very next lines
+        $agentType = $request->payload[CommandConstants::FIELD_AGENT_TYPE] ?? null;
+        if (!is_string($agentType) || $agentType === '') {
+            return CommandReplyDTO::error($request->correlationId, 'Missing agentType');
+        }
+
+        // external-boundary: the same command line; absent or null means a singleton agent
+        $agentIndex = $request->payload[CommandConstants::FIELD_AGENT_INDEX] ?? null;
+        if ($agentIndex !== null && (!is_string($agentIndex) || $agentIndex === '')) {
+            return CommandReplyDTO::error($request->correlationId, 'agentIndex must be a non-empty string');
+        }
+
+        try {
+            $cluster = Hilos::$cluster;
+            $placement = $cluster?->placement();
+            if ($placement === null) {
+                return CommandReplyDTO::error($request->correlationId, 'No placement coordinator on this node');
+            }
+
+            if (!$cluster->amLeader()) {
+                return CommandReplyDTO::error($request->correlationId, 'Not the leader');
+            }
+
+            $record = $placement->registry()->get(
+                $agentIndex === null ? $agentType : $agentType . AgentConstants::ID_SEPARATOR . $agentIndex,
+            );
+            if ($record === null) {
+                return CommandReplyDTO::error($request->correlationId, 'No placement to cancel');
+            }
+
+            $placement->stopAgentOnNode($agentType, $agentIndex, $record->nodeId);
+        } catch (Throwable $e) {
+            return CommandReplyDTO::error($request->correlationId, $e->getMessage());
+        }
+
+        return CommandReplyDTO::ok($request->correlationId, [
+            CommandConstants::FIELD_AGENT_TYPE => $agentType,
+            CommandConstants::FIELD_AGENT_INDEX => $agentIndex,
+            CommandConstants::FIELD_NODE_ID => $record->nodeId,
         ]);
     }
 

@@ -32,6 +32,7 @@ use Hilos\Core\CLI\Commands\ChangeLogTestAgeCommand;
 use Hilos\Core\CLI\Commands\ChangeLogTestBatchesCommand;
 use Hilos\Core\CLI\Commands\ChangeLogTestForgetCommand;
 use Hilos\Core\CLI\Commands\ClusterReloadCommand;
+use Hilos\Core\CLI\Commands\ClusterTestAgentCancelCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentPlaceCommand;
 use Hilos\Core\CLI\Commands\ClusterTestClientAttachCommand;
 use Hilos\Core\CLI\Commands\ClusterTestClientDetachCommand;
@@ -248,6 +249,7 @@ class CliManager
         $this->commands[CliCommands::CLUSTER_TEST_RT_WRITE] = new ClusterTestRtWriteCommand();
         $this->commands[CliCommands::CLUSTER_TEST_RT_DELETE] = new ClusterTestRtDeleteCommand();
         $this->commands[CliCommands::CLUSTER_TEST_AGENT_PLACE] = new ClusterTestAgentPlaceCommand();
+        $this->commands[CliCommands::CLUSTER_TEST_AGENT_CANCEL] = new ClusterTestAgentCancelCommand();
         $this->commands[CliCommands::CLUSTER_TEST_SIGNAL_SEND] = new ClusterTestSignalSendCommand();
         $this->commands[CliCommands::CLUSTER_TEST_SIGNAL_GATE] = new ClusterTestSignalGateCommand();
         $this->commands[CliCommands::CLUSTER_TEST_HOSTED_GATE] = new ClusterTestHostedGateCommand();

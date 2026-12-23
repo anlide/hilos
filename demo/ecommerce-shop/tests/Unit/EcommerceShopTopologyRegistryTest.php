@@ -1738,6 +1738,7 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_PROBE_FLEET,
             HilosAgentType::HILOS_PROBE_CLAIMER,
             HilosAgentType::HILOS_PROBE_BALLAST,
+            HilosAgentType::HILOS_PROBE_PINNED,
         ], array_keys(Hilos::AGENTS));
     }
 
@@ -2429,7 +2430,12 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
     {
         // The rows are the framework's records, not this demo's copy of them: the flags every
         // cluster scenario stands on are pinned once, in the framework's own registry test.
-        foreach ([HilosAgentType::HILOS_PROBE_FLEET, HilosAgentType::HILOS_PROBE_CLAIMER, HilosAgentType::HILOS_PROBE_BALLAST] as $agentType) {
+        foreach ([
+            HilosAgentType::HILOS_PROBE_FLEET,
+            HilosAgentType::HILOS_PROBE_CLAIMER,
+            HilosAgentType::HILOS_PROBE_BALLAST,
+            HilosAgentType::HILOS_PROBE_PINNED,
+        ] as $agentType) {
             $this->assertSame(ClusterProbe::AGENTS[$agentType], Hilos::AGENTS[$agentType], "{$agentType} is listed as the framework wrote it");
         }
     }

@@ -666,10 +666,11 @@ Nothing here drives the stand: the framework's shared cluster harness
 the scenarios it names — 3 placement, 4 slave-kill failover, 6 hot-join,
 9 daemon-crash self-heal, 12 rt replication, 14 rt claim refused,
 16 recreated node leaves no phantom fleet, 18 capacity is consumed,
-19 worker death on a live node, 37 costless agents consume slots, and
+19 worker death on a live node, 37 costless agents consume slots,
 39 person agents across nodes (skipped as flaky since 2026-10-17),
-43 waiting work retries when a node returns
-(`../../docs/agents/testing/cluster-stands.md`, "The cluster stands — six demos, six shapes"). The framework's probe fleet, claimer and ballast
+43 waiting work retries when a node returns, and
+63 workload leaves the stand as it found it
+(`../../docs/agents/testing/cluster-stands.md`, "The cluster stands — six demos, six shapes"). The framework's probe fleet, claimer, ballast and pinned probe
 are in this demo's `AGENTS`, and they start only here: on one node, on the
 Playwright stand and in production the rows are carried and nothing is run.
 
@@ -723,6 +724,29 @@ Finish and tear down one before starting the other. In the full suite,
 the frontend build, dependencies and reports. Both cluster steps share the
 `ecommerce-shop-cluster` group and each collects evidence and tears down its
 own stand on success or failure.
+
+Scenario 63 lays a workload over both slaves and takes it back without
+restarting the stand. A pinned probe goes on each slave, then ballast fills the
+ram of both and leaves them slots. One more pinned probe still starts, while one
+more ballast stays `unplaced`, refused by both slaves for ram alone. Releasing
+one ballast starts the waiting one on the same slave without another ask and
+moves nothing else of the workload. Cleanup cancels the workload's own work
+alone, a waiting ballast included; the ballast and free ram of each slave, the
+ordinary fleet and every singleton are then as they were found. Laid out again,
+after a cleanup and over an unfinished workload, each slave gets the same number
+of ballasts.
+Run it on a fresh stand from the root:
+
+```bash
+composer -d demo/ecommerce-shop run test:cluster:scenarios -- 63
+```
+
+It runs right before 43, whose full restart of the stand keeps what a failed 63
+leaves behind away from the ceilings of 37 and 18. The four on one fresh stand:
+
+```bash
+composer -d demo/ecommerce-shop run test:cluster:scenarios -- 63 43 37 18
+```
 
 Scenario 43 stops both slaves after the ordinary fleet starts. The lone master
 declares no capacity, so one uniquely indexed ballast stays `unplaced` with
