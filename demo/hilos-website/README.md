@@ -228,15 +228,27 @@ the container `env_file`.
 `prod` MariaDB volumes run `docker/mysql/init-change-log.sh` (which calls
 `/usr/local/bin/provision-change-log.sh`) on first initialization to create
 `<main-db>-change-log` (`utf8mb4` / `utf8mb4_0900_ai_ci`) and grant
-`MYSQL_USER` privileges on it alongside the primary database. Before updating an
-existing local volume where MariaDB initialization scripts do not re-run,
-provision the companion database once (or repeat safely without clearing or
-resetting existing data) from `demo/hilos-website`:
+`MYSQL_USER` privileges on it alongside the primary database. When updating an
+existing local database, run this from `demo/hilos-website` in the target release
+with the same Compose project, `../data/mysql` mount relative to the Compose
+file, and Compose environment. `up` applies the target service configuration,
+including the new script mount, to MariaDB alone. The populated data directory
+skips the initialization scripts, so run provisioning explicitly.
 
 ```bash
-docker compose -f docker/docker-compose.local.yml exec hilos-website-mysql-local \
-  /usr/local/bin/provision-change-log.sh
+docker compose -f docker/docker-compose.local.yml up -d hilos-website-mysql-local &&
+  docker compose -f docker/docker-compose.local.yml exec -T hilos-website-mysql-local sh -c '
+    MYSQL_PWD="$MYSQL_PASSWORD" mariadb --protocol=TCP -h127.0.0.1 --connect-timeout=5 \
+      -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "SELECT 1;"
+  ' &&
+  docker compose -f docker/docker-compose.local.yml exec -T hilos-website-mysql-local \
+    /usr/local/bin/provision-change-log.sh
 ```
+
+If the TCP check fails while MariaDB is starting, wait briefly and rerun the
+block. If the check still fails, inspect the MariaDB logs and verify the existing
+database name and credentials. Continue the update after provisioning succeeds.
+You can safely repeat provisioning on the same data directory.
 
 The application continues to open only the primary database connection (index
 `0` in `backend/Database/Database.php`) until Change Log is activated
@@ -499,6 +511,18 @@ or reuse local development defaults in production:
     (`80`), `NGINX_HTTPS_PORT` (`443`), and `NGINX_REAL_IP_FROM`
     (comma-separated upstream proxy CIDRs; leave empty when
     `hilos-website-frontend-prod` is the public front door).
+  - **Public addresses (`HILOS_ORIGINS`)** — to supply an explicit list, set it
+    in `docker/.env` or export it in the shell before building the frontend and
+    starting the daemon. Both services receive the same comma-separated list
+    of `scheme://host[:port]` addresses with the primary address first. Include
+    the main language host and every public language address. Include any
+    separate WebSocket host and port using `https://` for `wss://` and
+    `http://` for `ws://`. Omit spaces, credentials, paths, trailing slashes,
+    queries, and fragments. Use a separate list for staging with its own
+    `-p <environment>` and the real HTTPS address visitors open, including its
+    port if it differs from 443.
+    For a build outside this Compose project, pass the identical list in the
+    build environment and keep the application `.env` on the server.
 - **Application container `.env` (`.env`, copied from `.env.example`)** —
   loaded as `env_file` by `hilos-website-prod` and `hilos-website-cli-prod`
   (Compose `environment` entries such as `APP_ENV=prod` and `DB_*` take
@@ -548,9 +572,9 @@ Run all commands from `demo/hilos-website`:
      `data_export/`, and `analytics_journal/`; place `hilos.mp4` in
      `${HILOS_DATA_ROOT}/media/hilos.mp4` when serving the video). Configure
      `docker/.env` (the six required passwords/network keys, `HILOS_DATA_ROOT`,
-     and any bind/port or `HILOS_SITE_ORIGIN` overrides) and `.env` (real
-     `MAIL_*` delivery settings, `HILOS_PROJECT_TIME_ZONE`, and release-matched
-     URL keys).
+     and optional overrides such as `HILOS_ORIGINS`, bind/port settings, and
+     `HILOS_SITE_ORIGIN`) and `.env` (real `MAIL_*` delivery settings,
+     `HILOS_PROJECT_TIME_ZONE`, and release-matched URL keys).
    - **Target Backup storage and runtime tools**: provision the private
      persistent backup directory inside `HILOS_DATA_ROOT` outside web serving,
      with `mysqldump` and `mysql` client utilities installed in the PHP runtime
@@ -566,7 +590,11 @@ Run all commands from `demo/hilos-website`:
    ```
 3. **Build the production frontend artifact before starting nginx.**
    `hilos-website-frontend-prod` mounts `../frontend/dist:/usr/share/nginx/html:ro`
-   and serves prerendered HTML from it, so build `frontend/dist` first:
+   and serves prerendered HTML from it. To supply an explicit public HTTPS
+   list, set `HILOS_ORIGINS` in the shell or in `docker/.env` before running
+   the builder. Leaving the list unset is supported in this release. The
+   builder still uses `HILOS_SITE_ORIGIN` for prerendering.
+
    ```bash
    docker compose -p <environment> -f docker/docker-compose.prod.yml \
      --profile build run --rm hilos-website-frontend-builder
@@ -597,7 +625,11 @@ Run all commands from `demo/hilos-website`:
    - The application continues to open only the primary database
      (`Database::openConnections()` in `backend/Database/Database.php`,
      connection index `0`) until Change Log is activated (`HIL-2691`).
-5. **Start the application daemon (automatic migrations) and nginx:**
+5. **Start the application daemon (automatic migrations) and nginx.**
+   Keep the same `HILOS_ORIGINS` input in the shell or `docker/.env` for the
+   build and this start. If the list changes, rebuild the frontend and recreate
+   the daemon with the new list.
+
    ```bash
    docker compose -p <environment> -f docker/docker-compose.prod.yml \
      up -d hilos-website-prod hilos-website-frontend-prod
@@ -657,48 +689,54 @@ rehearsal passes.
    delete or recreate the owner administrator account. In the target release
    checkout (`demo/hilos-website`), materialize LFS files (`git lfs pull`),
    rebuild PHP images and run `composer install --no-dev --no-interaction` via
-   `hilos-website-cli-prod`, and rebuild `frontend/dist` via
-   `hilos-website-frontend-builder` before restarting nginx.
+   `hilos-website-cli-prod`. If you are carrying forward an older
+   `docker/.env`, add your public HTTPS list as `HILOS_ORIGINS` in that file
+   or export it in the shell before running `hilos-website-frontend-builder`.
+   Keep that input for the daemon startup as well. This release also supports
+   leaving the list unset. Rebuild `frontend/dist` before restarting nginx.
 3. **Provision the companion Change Log database on populated storage before
    the first Change Log startup.** Because `${HILOS_DATA_ROOT}/mysql` is
    already populated, MariaDB will **not** re-run `/docker-entrypoint-initdb.d/`
    initialization scripts on restart (`docs/agents/architecture/change-log.md`).
-   - Run the repeatable companion-database provisioning script on
-     `hilos-website-mysql-prod` from `demo/hilos-website`:
+   - **Compose-managed MariaDB.** From `demo/hilos-website` in the target
+     release, keep the same `-p <environment>`, `HILOS_DATA_ROOT`, and Compose
+     environment from step 2. Start MariaDB alone with the target service
+     configuration so that the container gets the new script mount on the
+     existing data directory. Check readiness over TCP with the application
+     account on the primary database before running the provisioning script.
+
      ```bash
      docker compose -p <environment> -f docker/docker-compose.prod.yml \
-       exec hilos-website-mysql-prod /usr/local/bin/provision-change-log.sh
+       up -d hilos-website-mysql-prod &&
+       docker compose -p <environment> -f docker/docker-compose.prod.yml \
+         exec -T hilos-website-mysql-prod sh -c '
+           MYSQL_PWD="$MYSQL_PASSWORD" mariadb --protocol=TCP -h127.0.0.1 --connect-timeout=5 \
+             -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "SELECT 1;"
+         ' &&
+       docker compose -p <environment> -f docker/docker-compose.prod.yml \
+         exec -T hilos-website-mysql-prod /usr/local/bin/provision-change-log.sh
      ```
+
+     If the TCP check fails while MariaDB is starting, wait briefly and rerun
+     the block. If the check still fails, inspect the MariaDB logs and verify
+     the existing database name and credentials before proceeding.
      This script is idempotent and creates `<actual-primary-db>-change-log`
      (`utf8mb4` / `utf8mb4_0900_ai_ci`) and grants `MYSQL_USER` privileges
      without clearing or resetting existing data in the primary database.
-     For an external or custom MariaDB server, the operator runs the same two
-     statements with the actual primary database name, application user, and
-     host — escaping `_` and `%` in the `GRANT` database identifier because
-     MariaDB treats them as wildcards there even inside backticks — and ensures
-     `log_bin_trust_function_creators=1` when binary logging is enabled (required
-     before Change Log activation in `HIL-2691`, otherwise `CREATE TRIGGER`
-     fails with error 1419; see `docs/agents/architecture/change-log.md`):
-     ```sql
-     CREATE DATABASE IF NOT EXISTS `<main>-change-log`
-       CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-     GRANT ALL PRIVILEGES ON `<escaped-main>-change-log`.* TO '<app-user>'@'<app-host>';
-     ```
-   - Verify with the application account (`MYSQL_USER` / `MYSQL_PASSWORD` inside
-     the container, passing the password via `MYSQL_PWD` rather than CLI
-     arguments) that it can connect to **both** `$MYSQL_DATABASE` and
-     `${MYSQL_DATABASE}-change-log`, that `INFORMATION_SCHEMA.SCHEMATA` reports
-     `utf8mb4` / `utf8mb4_0900_ai_ci` for both databases, and that repeating
-     provisioning leaves existing control rows intact (without the companion
-     schema or grant, connection index `1` will refuse startup naming the
-     missing database once Change Log is enabled in `HIL-2691`):
+
+     After provisioning succeeds, verify both database connections with the
+     application account and check the schema properties. The shell stops at
+     the first failed query.
+
      ```bash
      docker compose -p <environment> -f docker/docker-compose.prod.yml \
-       exec hilos-website-mysql-prod sh -c '
+       exec -T hilos-website-mysql-prod sh -ec '
          export MYSQL_PWD="$MYSQL_PASSWORD"
-         mariadb -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "SELECT 1;"
-         mariadb -u"$MYSQL_USER" "${MYSQL_DATABASE}-change-log" -e "SELECT 1;"
-         mariadb -u"$MYSQL_USER" -e "
+         mariadb --protocol=TCP -h127.0.0.1 --connect-timeout=5 \
+           -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "SELECT 1;"
+         mariadb --protocol=TCP -h127.0.0.1 --connect-timeout=5 \
+           -u"$MYSQL_USER" "${MYSQL_DATABASE}-change-log" -e "SELECT 1;"
+         mariadb --protocol=TCP -h127.0.0.1 --connect-timeout=5 -u"$MYSQL_USER" -e "
            SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
            FROM INFORMATION_SCHEMA.SCHEMATA
            WHERE SCHEMA_NAME IN ('\''${MYSQL_DATABASE}'\'', '\''${MYSQL_DATABASE}-change-log'\'')
@@ -706,8 +744,36 @@ rehearsal passes.
          "
        '
      ```
+   - **External or custom MariaDB.** Check TCP access to the primary database
+     with the existing application account at the host and port the site uses.
+     Once the check succeeds, run the statements on that server with the actual
+     primary database name, application user, and grant host. Escape `_` and
+     `%` in the `GRANT` database identifier because MariaDB treats them as
+     wildcards there even inside backticks.
+
+     ```sql
+     CREATE DATABASE IF NOT EXISTS `<main>-change-log`
+       CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+     GRANT ALL PRIVILEGES ON `<escaped-main>-change-log`.* TO '<app-user>'@'<app-host>';
+     ```
+
+     Verify both database connections and query `INFORMATION_SCHEMA.SCHEMATA`
+     on that same server from the application's network with its existing
+     account. If binary logging is enabled, ensure
+     `log_bin_trust_function_creators=1` before Change Log activation in
+     `HIL-2691` to avoid `CREATE TRIGGER` error 1419
+     (see `docs/agents/architecture/change-log.md`).
+
+   Continue to step 4 when both connections succeed, `INFORMATION_SCHEMA.SCHEMATA`
+   shows `utf8mb4` / `utf8mb4_0900_ai_ci` for both databases, and repeating
+   provisioning leaves the existing control rows intact. Connection index `1`
+   will require the companion schema and grant when Change Log is enabled in
+   `HIL-2691`.
 4. **Restart the application and web server, verify startup and control data,
    and confirm persistence across a second restart:**
+   Use the same `HILOS_ORIGINS` input in the shell or `docker/.env` as for
+   the frontend build in step 2.
+
    ```bash
    docker compose -p <environment> -f docker/docker-compose.prod.yml \
      up -d --build hilos-website-prod hilos-website-frontend-prod

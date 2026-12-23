@@ -18,6 +18,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m1.env
+      - ../test-origins.env
     labels:
       hilos.role: app
     environment:
@@ -46,6 +47,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/s1.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/status /var/log/hilos /app/vendor
@@ -72,6 +74,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/s2.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/status /var/log/hilos /app/vendor

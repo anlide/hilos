@@ -181,10 +181,10 @@ const EXPLANATION =
  * Under peak load (one-minute load average 74 to 85) the same guard ran
  * 395,514 ms (run 3356), 397,023 ms (run 3361) and 415,444 ms (run 3365),
  * with no rule reporting a violation, and timed out against the former
- * 390-second ceiling. The 480-second ceiling leaves 64,556 ms above the
+ * 390-second ceiling. The 720-second ceiling leaves 304,556 ms above the
  * slowest of them.
  */
-const GUARD_TIMEOUT_MS = 480_000
+const GUARD_TIMEOUT_MS = 720_000
 
 it(
   'carries no code-style violation the baseline does not already own',

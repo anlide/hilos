@@ -415,6 +415,9 @@ From this demo directory, ordinary startup is one direct Compose command:
 docker compose -f docker/docker-compose.cluster.yml up -d --build --force-recreate
 ```
 
+For `NGINX_TEST_HTTPS_PORT=0`, pass the
+[interpolation files for a direct Compose invocation](../../docs/new-project/installation-addresses.md#browser-addresses-on-test-stands).
+
 `test:cluster:up` runs that command, without building unused profiles or clearing
 logs. Ordinary down/up and `test:cluster:restart` preserve primary/journal rows
 and protected-mode stores. A manual maintenance window remains `verifying`

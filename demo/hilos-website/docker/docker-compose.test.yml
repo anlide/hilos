@@ -61,6 +61,7 @@ services:
     env_file:
       - path: ../tests/.env
         required: false
+      - ./test-origins.env
     container_name: hilos-website-daemon-test${HILOS_STAND_SUFFIX:-}
     # Found by role for the same reason the database is (HIL-841): the collector runs
     # this demo's own db:migration:status inside a container that is ALREADY up, never
@@ -135,6 +136,7 @@ services:
     env_file:
       - path: ../tests/.env
         required: false
+      - ./test-origins.env
     container_name: hilos-website-cli-test${HILOS_STAND_SUFFIX:-}
     volumes:
       - ..:/app
@@ -186,6 +188,8 @@ services:
     working_dir: /hilos/demo/hilos-website/frontend
     entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
     command: ["node"]
+    env_file:
+      - ./test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /hilos
       HILOS_TEST_WRITE_DIRS: >-

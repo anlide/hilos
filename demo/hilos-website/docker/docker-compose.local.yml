@@ -19,6 +19,10 @@
 
 name: hilos-hilos-website-local
 
+# Resolve once from Compose inputs, before loading the daemon env_file.
+x-local-origins: &local-origins
+  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5185},https://localhost:${NGINX_HTTPS_PORT:-8296},http://localhost:${HTTP_STATUS_HOST_PORT:-8290},http://localhost:${WEBSOCKET_HOST_PORT:-8292}}"
+
 services:
   # MySQL: inside the network use hilos-website-mysql-local:3306. From host
   # use localhost:${MYSQL_HOST_PORT} (default 33085).
@@ -89,6 +93,7 @@ services:
       - ../data/logs:/var/log/hilos
     working_dir: /app
     environment:
+      - *local-origins
       - APP_ENV=local
       - PHP_INI_SCAN_DIR=/usr/local/etc/php/conf.d
       - HTTP_STATUS_HOST=0.0.0.0
@@ -217,8 +222,9 @@ services:
       - ../../..:/hilos
     working_dir: /hilos/demo/hilos-website/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
+      - NODE_OPTIONS=--no-experimental-webstorage
     command: sh -c "npm install && npm run dev"
     ports:
       - "${HILOS_BIND_HOST:-127.0.0.1}:${FRONTEND_DEV_PORT:-5185}:5173"
@@ -236,8 +242,9 @@ services:
       - ../../..:/hilos
     working_dir: /hilos/demo/hilos-website/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
+      - NODE_OPTIONS=--no-experimental-webstorage
     profiles:
       - cli
     networks:

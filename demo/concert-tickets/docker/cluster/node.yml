@@ -12,6 +12,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ${HILOS_CLUSTER_NODE_ENV:-./nodes/m1.env}
+      - ./origins.env
     environment:
       HILOS_DAEMON_HOST: 127.0.0.1
       COMMAND_HOST: 0.0.0.0

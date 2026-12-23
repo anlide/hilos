@@ -89,6 +89,7 @@ services:
     working_dir: /app
     environment:
       - APP_ENV=dev
+      - HILOS_ORIGINS=${HILOS_ORIGINS:-}
       - PHP_INI_SCAN_DIR=/usr/local/etc/php/conf.d
       - HTTP_STATUS_HOST=0.0.0.0
       - HTTP_STATUS_PORT=8090

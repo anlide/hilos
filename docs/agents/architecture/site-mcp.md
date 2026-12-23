@@ -21,9 +21,12 @@ and the [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34)
 and [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template#L62)
 HTTPS configurations.
 
-1. Check that the build and all nodes receive the same ordered `HILOS_ORIGINS`
-   list as the installation's sole source of public origins, with its first
-   entry as the primary public origin (not in the code yet — HIL-2811).
+1. Supply the same ordered `HILOS_ORIGINS` list to the build and every daemon
+   node. Put the installation's primary public origin first. The list
+   travels as environment configuration. A Site MCP endpoint depends on
+   explicit project registration (not in the code yet — HIL-2724). Its
+   shared HTTP entrance will use the installation's list for address
+   checks (not in the code yet — HIL-2832).
 2. Verify at startup that entries use `scheme://host[:port]` without a path,
    and that production and staging entries use HTTPS
    (not in the code yet — HIL-2812).

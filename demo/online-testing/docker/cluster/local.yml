@@ -18,6 +18,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m1.env
+      - ../test-origins.env
     labels:
       hilos.role: app
     environment:
@@ -47,6 +48,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m2.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/status /var/log/hilos /app/vendor
@@ -74,6 +76,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m3.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/status /var/log/hilos /app/vendor
@@ -102,6 +105,7 @@ services:
     networks:
       cluster-net:
         ipv4_address: 10.${HILOS_STAND_NET_ONLINE_TESTING_CLUSTER:-223}.0.30
+        aliases: [online-testing-nginx-test]
 
 volumes:
   # The stand's own data root: the export agent deletes files without ready rows in its

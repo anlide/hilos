@@ -19,6 +19,10 @@
 
 name: hilos-concert-tickets-local
 
+# Resolve once from Compose inputs, before loading the daemon env_file.
+x-local-origins: &local-origins
+  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5184},https://localhost:${NGINX_HTTPS_PORT:-8276}}"
+
 services:
   # MySQL: inside the network use concert-tickets-mysql-local:3306. From host
   # use localhost:${MYSQL_HOST_PORT} (default 33083).
@@ -124,6 +128,7 @@ services:
       - ${CONCERT_TICKETS_FILES_PUBLISHED_DIR:-../data/files/published}:${CONCERT_TICKETS_FILES_PUBLISHED_DIR:-/app/data/files/published}
     working_dir: /app
     environment:
+      - *local-origins
       - APP_ENV=local
       - PHP_INI_SCAN_DIR=/usr/local/etc/php/conf.d
       - HTTP_STATUS_HOST=0.0.0.0
@@ -290,9 +295,10 @@ services:
       - ../../..:/hilos
     working_dir: /hilos/demo/concert-tickets/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
       # Browser storage belongs to DOM tests and the browser, not Node SSR.
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - NODE_OPTIONS=--no-experimental-webstorage
     command: sh -c "npm install && npm run dev"
     ports:
       - "${HILOS_BIND_HOST:-127.0.0.1}:${FRONTEND_DEV_PORT:-5184}:5173"
@@ -316,9 +322,10 @@ services:
       - ng-cache-cli-local:/hilos/demo/concert-tickets/frontend/.angular
     working_dir: /hilos/demo/concert-tickets/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
       # Browser storage belongs to DOM tests and the browser, not Node SSR.
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - NODE_OPTIONS=--no-experimental-webstorage
     profiles:
       - cli
     networks:

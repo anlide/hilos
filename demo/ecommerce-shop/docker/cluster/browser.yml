@@ -34,6 +34,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m2.env
+      - ../test-origins.env
       - ./browser.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
@@ -81,6 +82,7 @@ services:
     networks:
       cluster-net:
         ipv4_address: 10.${HILOS_STAND_NET_ECOMMERCE_SHOP_CLUSTER:-222}.0.30
+        aliases: [ecommerce-shop-nginx-test]
 
   ecommerce-shop-cluster-mailpit:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}

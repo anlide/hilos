@@ -19,6 +19,10 @@
 
 name: hilos-preferans-local
 
+# Resolve once from Compose inputs, before loading the daemon env_file.
+x-local-origins: &local-origins
+  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5183},https://localhost:${NGINX_HTTPS_PORT:-8256}}"
+
 services:
   # MySQL: inside the network use preferans-mysql-local:3306. From host
   # use localhost:${MYSQL_HOST_PORT} (default 33081).
@@ -89,6 +93,7 @@ services:
       - ../data/logs:/var/log/hilos
     working_dir: /app
     environment:
+      - *local-origins
       - APP_ENV=local
       - PHP_INI_SCAN_DIR=/usr/local/etc/php/conf.d
       - HTTP_STATUS_HOST=0.0.0.0
@@ -220,9 +225,10 @@ services:
       - ../../..:/hilos
     working_dir: /hilos/demo/preferans/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
       # Browser storage belongs to DOM tests and the browser, not Node SSR.
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - NODE_OPTIONS=--no-experimental-webstorage
     command: sh -c "npm install && npm run dev"
     ports:
       - "${HILOS_BIND_HOST:-127.0.0.1}:${FRONTEND_DEV_PORT:-5183}:5173"
@@ -246,9 +252,10 @@ services:
       - ng-cache-cli-local:/hilos/demo/preferans/frontend/.angular
     working_dir: /hilos/demo/preferans/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
       # Browser storage belongs to DOM tests and the browser, not Node SSR.
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - NODE_OPTIONS=--no-experimental-webstorage
     profiles:
       - cli
     networks:

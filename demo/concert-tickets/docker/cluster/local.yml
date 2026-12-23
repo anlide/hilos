@@ -15,6 +15,7 @@ services:
     networks:
       cluster-net:
         ipv4_address: 10.${HILOS_STAND_NET_CONCERT_TICKETS_CLUSTER:-229}.0.30
+        aliases: [concert-tickets-nginx-test]
 
   # The ONE address of the database - the nodes and the cli know only this.
   concert-tickets-cluster-proxy:
@@ -128,6 +129,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m1.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor
@@ -171,6 +173,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m2.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor
@@ -209,6 +212,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m3.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor
@@ -246,6 +250,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m4.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor
@@ -283,6 +288,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m5.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor

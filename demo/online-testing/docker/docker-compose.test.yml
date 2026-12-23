@@ -11,6 +11,11 @@
 
 name: hilos-online-testing-test${HILOS_STAND_SUFFIX:-}
 
+# The fixed origin comes from Compose interpolation. Only port 0 clears it.
+x-no-fixed-https: &no-fixed-https
+  path: "./test-https-port-${NGINX_TEST_HTTPS_PORT:-default}.env"
+  required: false
+
 services:
   online-testing-mysql-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
@@ -85,6 +90,9 @@ services:
     env_file:
       - path: ../tests/.env
         required: false
+      - ../../../framework/docker/cluster/test-localhost-origin.env
+      - *no-fixed-https
+      - ./test-origins.env
     container_name: online-testing-daemon-test${HILOS_STAND_SUFFIX:-}
     # Found by role for the same reason the database is (HIL-841): the collector runs
     # this demo's own db:migration:status inside a container that is ALREADY up, never
@@ -102,6 +110,9 @@ services:
     working_dir: /app
     entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
     environment:
+      - _HILOS_TEST_LOCALHOST_ORIGIN
+      - _HILOS_TEST_FIXED_ORIGIN=,https://localhost:${NGINX_TEST_HTTPS_PORT:-8158}
+      - _HILOS_TEST_ENTRY_SUFFIX=${HILOS_STAND_SUFFIX:-}
       - HILOS_TEST_OWNER_ROOT=/app
       - HILOS_TEST_WRITE_DIRS=/app/data /var/log/hilos /app/vendor /app/tests/.phpunit.cache /app/data/data_export /app/data/status
       - HOME=/tmp
@@ -189,7 +200,14 @@ services:
     working_dir: /hilos/demo/online-testing/frontend
     entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
     command: ["node"]
+    env_file:
+      - ../../../framework/docker/cluster/test-localhost-origin.env
+      - *no-fixed-https
+      - ./test-origins.env
     environment:
+      _HILOS_TEST_LOCALHOST_ORIGIN:
+      _HILOS_TEST_FIXED_ORIGIN: ",https://localhost:${NGINX_TEST_HTTPS_PORT:-8158}"
+      _HILOS_TEST_ENTRY_SUFFIX: ${HILOS_STAND_SUFFIX:-}
       HILOS_TEST_OWNER_ROOT: /hilos
       HILOS_TEST_WRITE_DIRS: >-
         /hilos/demo/online-testing/frontend/node_modules /hilos/demo/online-testing/frontend/dist
@@ -258,6 +276,9 @@ services:
     env_file:
       - path: ../tests/.env
         required: false
+      - ../../../framework/docker/cluster/test-localhost-origin.env
+      - *no-fixed-https
+      - ./test-origins.env
     container_name: online-testing-cli-test${HILOS_STAND_SUFFIX:-}
     volumes:
       - ..:/app
@@ -271,6 +292,9 @@ services:
     entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
     command: ["php", "backend/Bootstrap/docker.php"]
     environment:
+      - _HILOS_TEST_LOCALHOST_ORIGIN
+      - _HILOS_TEST_FIXED_ORIGIN=,https://localhost:${NGINX_TEST_HTTPS_PORT:-8158}
+      - _HILOS_TEST_ENTRY_SUFFIX=${HILOS_STAND_SUFFIX:-}
       - HILOS_TEST_OWNER_ROOT=/app
       - HILOS_TEST_WRITE_DIRS=/app/data /var/log/hilos /app/vendor /app/tests/.phpunit.cache /app/data/data_export /app/data/status
       - HOME=/tmp

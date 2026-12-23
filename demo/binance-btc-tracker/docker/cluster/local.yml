@@ -11,6 +11,7 @@ services:
     networks:
       cluster-net:
         ipv4_address: 10.${HILOS_STAND_NET_BINANCE_BTC_TRACKER_CLUSTER:-221}.0.30
+        aliases: [binance-btc-tracker-nginx-test]
 
   binance-btc-tracker-cluster-mysql:
     extends: {file: ./database.yml, service: database}
@@ -30,6 +31,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m1.env
+      - ../test-origins.env
     # One collector address for the shared application schema.
     labels:
       hilos.role: app
@@ -61,6 +63,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m2.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/status /var/log/hilos /app/vendor
@@ -89,6 +92,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m3.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/status /var/log/hilos /app/vendor
@@ -117,6 +121,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/s1.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/status /var/log/hilos /app/vendor
@@ -145,6 +150,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/s2.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/status /var/log/hilos /app/vendor
@@ -173,6 +179,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/x1.env
+      - ../test-origins.env
     # Foreign-authority node, raised only by the stranger scenarios.
     profiles: [stranger]
     environment:

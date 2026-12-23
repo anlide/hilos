@@ -15,6 +15,7 @@ services:
     networks:
       cluster-net:
         ipv4_address: 10.${HILOS_STAND_NET_ROBLOX_GAME_SERVER_CLUSTER:-225}.0.30
+        aliases: [roblox-game-server-nginx-test]
 
   # The ONE address of the database - the nodes and the cli know only this.
   roblox-game-server-cluster-proxy:
@@ -120,6 +121,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m1.env
+      - ../test-origins.env
     # One collector address for the shared application schema.
     labels:
       hilos.role: app
@@ -151,6 +153,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m2.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor
@@ -179,6 +182,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/m3.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor
@@ -207,6 +211,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ./nodes/s1.env
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/files/published /var/log/hilos /app/vendor

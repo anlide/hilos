@@ -85,8 +85,10 @@ if sys.version_info < (3, 10):
 # The harness runs from the repository: keep the interpreter's bytecode cache out of the tree.
 sys.dont_write_bytecode = True
 
+import os  # noqa: E402
 import pathlib  # noqa: E402
 import shlex  # noqa: E402
+import subprocess  # noqa: E402
 import control  # noqa: E402 - after the bytecode switch, which has to precede the import
 import browser  # noqa: E402
 import scenarios  # noqa: E402
@@ -94,6 +96,8 @@ from stand import StandRefused, load_stand  # noqa: E402
 
 REFUSED = 2
 
+# Internal entry for the demos' existing Composer authoring alias.
+TIME_ZONE_COMMAND = "_e2e-time-zone"
 COMMANDS = ("up", "down", "restart", "status", "inspect", "inspect-local", "client",
             "entry-upgrade", "entry-welcome", "direct-upgrade", "entry-hold", "liveness-hold",
             "kill", "start", "recreate", "crash-daemon", "restart-daemon", "kill-worker", "freeze-worker",
@@ -204,6 +208,46 @@ def dispatch(stand, command, args, prog):
     return 0 if outcome.code == 0 else 1
 
 
+def configure_test_localhost(compose):
+    """Use the same Compose interpolation source as the test stand's published HTTPS port."""
+    port = os.environ.get("NGINX_TEST_HTTPS_PORT")
+    if port is None:
+        result = subprocess.run(
+            ["docker", "compose", "-f", str(pathlib.Path(compose).resolve()), "config", "--environment"],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            raise StandRefused(f"{compose}: cannot resolve the Compose interpolation environment")
+        for line in result.stdout.splitlines():
+            name, _, value = line.partition("=")
+            if name == "NGINX_TEST_HTTPS_PORT":
+                os.environ[name] = value
+                port = value
+                break
+    if port == "0":
+        os.environ["_HILOS_TEST_LOCALHOST_ORIGIN"] = ""
+
+
+def run_e2e_time_zone(compose, args):
+    """Pipe the project's time-zone metadata to the browser-based authoring tool."""
+    if len(args) < 3:
+        raise StandRefused("time-zone authoring requires a PHP service, a Node service and a project facade")
+    php_service, node_service, facade, *options = args
+    run = ["docker", "compose", "-f", compose, "--profile", "e2e", "run",
+           "--quiet-build", "--rm", "--no-deps", "-T", "--entrypoint"]
+    scripts = "/hilos/framework/frontend/scripts"
+    # Finish the first run before the second can try to create the same network.
+    metadata = subprocess.run(
+        [*run, "php", php_service, f"{scripts}/e2e-time-zone-env.php", facade],
+        stdout=subprocess.PIPE,
+    )
+    generator = subprocess.run(
+        [*run, "node", node_service, f"{scripts}/e2e-time-zone.mjs", *options],
+        input=metadata.stdout,
+    )
+    return generator.returncode or metadata.returncode
+
+
 def main(argv):
     # Line by line, so a runner streaming this into its log sees each line when it is said, in
     # order with what the docker commands print between them.
@@ -211,7 +255,7 @@ def main(argv):
     prog = str(pathlib.Path(argv[0]).with_name("run"))
     # Scenario-driven restarts also use argv[0] for their follow-up commands.
     argv[0] = prog
-    if len(argv) < 3 or argv[2] not in COMMANDS:
+    if len(argv) < 3 or argv[2] not in (*COMMANDS, TIME_ZONE_COMMAND):
         print(f"cluster: usage: {prog} <compose-file> {{{'|'.join(COMMANDS)}}} [args]", file=sys.stderr)
         return REFUSED
     compose, command, args = argv[1], argv[2], argv[3:]
@@ -222,6 +266,9 @@ def main(argv):
             import unittest
             suite = unittest.defaultTestLoader.discover(str(pathlib.Path(__file__).parent), pattern="test_*.py")
             return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+        configure_test_localhost(compose)
+        if command == TIME_ZONE_COMMAND:
+            return run_e2e_time_zone(compose, args)
         stand = load_stand(compose)
         check_registry(stand, compose)
         return dispatch(stand, command, args, shlex.join([prog, compose]))

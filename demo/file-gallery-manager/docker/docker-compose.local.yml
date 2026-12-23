@@ -19,6 +19,10 @@
 
 name: hilos-file-gallery-manager-local
 
+# Resolve once from Compose inputs, before loading the daemon env_file.
+x-local-origins: &local-origins
+  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5182},https://localhost:${NGINX_HTTPS_PORT:-8236},http://localhost:${HTTP_STATUS_HOST_PORT:-8230},http://localhost:${WEBSOCKET_HOST_PORT:-8232}}"
+
 services:
   # MySQL: inside the network use file-gallery-manager-mysql-local:3306. From host
   # use localhost:${MYSQL_HOST_PORT} (default 33079).
@@ -90,6 +94,7 @@ services:
       - ../data/logs:/var/log/hilos
     working_dir: /app
     environment:
+      - *local-origins
       - APP_ENV=local
       - PHP_INI_SCAN_DIR=/usr/local/etc/php/conf.d
       - HTTP_STATUS_HOST=0.0.0.0
@@ -221,11 +226,12 @@ services:
       - ../../..:/hilos
     working_dir: /hilos/demo/file-gallery-manager/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
+      - NODE_OPTIONS=--no-experimental-webstorage
       # Vite reaches container listeners; host publishes are 8230 and 8232.
-      VITE_DATA_EXPORT_TARGET: http://file-gallery-manager-daemon-local:8090
-      VITE_WS_TARGET: http://file-gallery-manager-daemon-local:8092
+      - VITE_DATA_EXPORT_TARGET=http://file-gallery-manager-daemon-local:8090
+      - VITE_WS_TARGET=http://file-gallery-manager-daemon-local:8092
     command: sh -c "npm install && npm run dev"
     ports:
       - "${HILOS_BIND_HOST:-127.0.0.1}:${FRONTEND_DEV_PORT:-5182}:5173"
@@ -243,8 +249,9 @@ services:
       - ../../..:/hilos
     working_dir: /hilos/demo/file-gallery-manager/frontend
     environment:
-      NPM_CONFIG_UPDATE_NOTIFIER: "false"
-      NODE_OPTIONS: "--no-experimental-webstorage"
+      - *local-origins
+      - NPM_CONFIG_UPDATE_NOTIFIER=false
+      - NODE_OPTIONS=--no-experimental-webstorage
     profiles:
       - cli
     networks:

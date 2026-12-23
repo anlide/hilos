@@ -12,6 +12,7 @@ services:
       - ../../.env.example
       - ./common.env
       - ${HILOS_CLUSTER_NODE_ENV:-./nodes/m1.env}
+      - ./origins.env
     # Explicit command-channel invariants, shared by every node and checked at source.
     environment:
       HILOS_DAEMON_HOST: 127.0.0.1

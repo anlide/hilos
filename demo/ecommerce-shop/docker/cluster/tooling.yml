@@ -14,6 +14,8 @@ services:
     # /app host bind so a missing read-only env target cannot create tests/.env.
     tmpfs:
       - /app/tests
+    env_file:
+      - ../test-origins.env
     environment:
       HILOS_TEST_OWNER_ROOT: /app
       HILOS_TEST_WRITE_DIRS: /app/data /app/vendor

@@ -12,19 +12,17 @@ capabilities it exposes: a public URL or path takes effect only when the project
 activates the corresponding feature in `FEATURES` on its `backend/Hilos.php`
 facade.
 
-## Available in this version vs. rollout across upcoming changes
+## Available in this version
 
-Public address configuration is moving from separate per-subsystem variables to
-one ordered installation list, `HILOS_ORIGINS`. Because that rollout lands
-incrementally across multiple changes, keep what works today distinct from what
-each upcoming change introduces.
+The demo Compose stacks pass one ordered `HILOS_ORIGINS` list to the frontend
+build and daemon where the stack provides both. For the dev stacks and
+standalone clusters, supply the same list separately to the external frontend
+build and daemon deployment. The list belongs to the installation's process
+environment, outside the database and node identity.
 
-### Available in this version
-
-Today neither daemon startup preflight (`DaemonApplication`) nor the framework
-environment catalog (`EnvCatalogStub`) defines `HILOS_ORIGINS`. Daemon startup
-validates required catalog keys, `DefaultLanguage`, `LanguageAddresses`, and
-`SessionCookieDomain`, and each subsystem reads its own configuration:
+Each subsystem still reads its existing configuration. Daemon startup checks
+required catalog keys, `DefaultLanguage`, `LanguageAddresses`, and
+`SessionCookieDomain`.
 
 - **WebSocket endpoint:** same-origin `/ws` on the page's address by default in
   Vue, React, and Angular. Vue and React builds accept `VITE_WS_URL` when the
@@ -40,21 +38,82 @@ validates required catalog keys, `DefaultLanguage`, `LanguageAddresses`, and
   or port).
 - **Outbound email links, OAuth callback overrides, and build SEO origin:**
   their existing per-feature variables and settings (`HILOS_MAGIC_LINK_URL`,
-  `HILOS_SECOND_FACTOR_CANCEL_URL`, `HILOS_STATUS_URL`, OAuth redirect URI
-  configuration, `HILOS_SITE_ORIGIN`, and static SEO files).
+  `HILOS_SECOND_FACTOR_CANCEL_URL`, `HILOS_STATUS_URL`, `OAUTH_REDIRECT_URI`
+  and the OAuth redirect setting, `HILOS_SITE_ORIGIN`, and static SEO files).
 
-### Rollout across upcoming changes
+## Where to set the list
 
-Upcoming changes introduce `HILOS_ORIGINS` as one ordered list of public
-`scheme://host[:port]` origins delivered identically to the frontend build and
-to every daemon node (not in the code yet — HIL-2811), enforced at daemon
-startup before listening sockets open (not in the code yet — HIL-2812), and
-then adopted reader by reader.
+Set `HILOS_ORIGINS` in the shell that launches Compose or in the stack's
+`docker/.env` used for Compose interpolation. When running from the demo
+directory, you can select that file explicitly with `--env-file docker/.env`.
+The shell value takes precedence. The service `env_file` loads application
+settings into PHP containers. Frontend builders receive the address list
+through their own environment and keep server settings and secrets on the
+server. Use the plain `HILOS_ORIGINS` key, without a `VITE_` prefix.
 
-**Do not use a `HILOS_ORIGINS` block alone as a working configuration today.**
-Until `HILOS_ORIGINS` is delivered (not in the code yet — HIL-2811) and each
-individual reader switches over in its own change, keep the existing per-feature
-keys listed under *Available in this version* set alongside it.
+- **Local.** The daemon, frontend dev server, and frontend CLI receive the
+  same list. With no explicit value, the stack supplies its local browser
+  addresses using the configured published ports, starting with the frontend
+  dev address and then the full-stack HTTPS address. The full stack serves
+  the files produced by the frontend build.
+- **Dev.** The Chat, Tasks, and Polls dev stacks pass the operator's list to
+  the daemon. Set the addresses of the served pages and any separate socket
+  and pass the same string to the external frontend build.
+- **Production and staging.** Set the external HTTPS list before running the
+  daemon or the `build` profile's frontend builder. Use the port visitors open
+  even when the reverse proxy connects to a different port. For an independent
+  staging deployment using the production Compose file, supply its own list
+  and project name. The Hilos website still uses `HILOS_SITE_ORIGIN` for
+  prerendering and SEO. See its [installation steps](../../demo/hilos-website/README.md#clean-install).
+- **External build.** Pass the same string in the build process environment,
+  in the same order as for every daemon. The current build receives the list
+  as an input. Using it to generate frontend files is tracked by HIL-2822
+  and HIL-2823.
+- **Standalone cluster.** Start from `docker/cluster/standalone.env.example`
+  and pass the completed file with Compose's `--env-file` when starting
+  each node. Set the same explicit list for the external build. The node
+  loads `.env.example`, `common.env`, and the file selected by
+  `HILOS_CLUSTER_NODE_ENV`, in that order. The final `origins.env` then takes
+  the list from Compose interpolation, so changing the selected node file
+  preserves the installation-wide value.
+
+When the list changes, build and redeploy the frontend with the new string
+and recreate the daemon containers with that exact value. For deployments
+outside Compose, restart the daemons with the updated process environment.
+Keep the per-feature values required by the release you are deploying.
+
+### Browser addresses on test stands
+
+The test stacks supply their own lists. The test nginx and cluster entry
+names are HTTPS addresses for a browser inside the stand's network. At the six
+demos with both ordinary and cluster stands, their browsers use the same
+frontend build and list. The first entry is the ordinary browser's
+`BASE_URL` without a stand suffix. The cluster address uses the actual
+`<demo>-cluster-entry${HILOS_STAND_SUFFIX:-}` container name. When the cluster
+has a browser entry, its network also resolves the ordinary nginx name to
+that entry.
+
+A manual browser stand with a fixed published HTTPS port includes
+`https://localhost:<port>`. With `NGINX_TEST_HTTPS_PORT=0`, the list omits
+this address because Docker chooses the port. The ordinary stand and cluster
+runner recognize zero from the shell or Compose's `docker/.env`. For a direct
+cluster Compose invocation with port zero, pass the interpolation files
+explicitly. For example, from a demo directory with a `docker/.env`:
+
+```bash
+NGINX_TEST_HTTPS_PORT=0 docker compose --env-file docker/.env \
+  --env-file docker/test-https-port-0.env -f docker/docker-compose.cluster.yml config
+```
+
+Omit the first `--env-file` when `docker/.env` is absent. The Hilos website
+test stack has no published browser HTTPS port and supplies only its test origin.
+
+## Rollout across upcoming changes
+
+The environment catalog and daemon startup validation for `HILOS_ORIGINS`
+land separately (not in the code yet — HIL-2812). Keep the per-feature
+keys listed under *Available in this version* set alongside the list until
+their readers switch as described below.
 
 Every statement, table row, or example caption in this chapter that describes
 behavior not yet in the codebase carries `(not in the code yet — HIL-<n>)`
@@ -68,44 +127,31 @@ marker in the same commit.
 The simplest production or staging deployment serves HTML pages, HTTP endpoints,
 and `/ws` WebSocket upgrades from a single public HTTPS address.
 
-In the target configuration, `HILOS_ORIGINS` holds one ordered, comma-separated
-list of public `scheme://host[:port]` origins — with no path, no query string,
-no fragment, and no trailing slash, using commas in the same list style that
-`HILOS_WEBAUTHN_ORIGIN` uses today (not in the code yet — HIL-2811). The first
-entry is the installation's primary public origin; in a multi-origin list,
-changing the order of entries changes which origin is primary and alters every
-link and artifact built from it (not in the code yet — HIL-2811).
+Write `HILOS_ORIGINS` as one comma-separated list of public
+`scheme://host[:port]` origins with the primary address first. Omit spaces,
+credentials, paths, trailing slashes, query strings, and fragments. Include
+the external HTTPS port when it is non-standard. Readers will start deriving
+links and build outputs from the first entry in the changes listed under
+*Subsystem transition and expected outputs*.
 
-Target environment entry on the standard HTTPS port (not in the code yet — HIL-2811):
+On the standard HTTPS port, set the following value.
 
 ```dotenv
 HILOS_ORIGINS=https://app.example.org
 ```
 
-Target environment entry on a non-standard HTTPS port (not in the code yet — HIL-2811):
+For an external HTTPS port of 8443, include it in the value.
 
 ```dotenv
 HILOS_ORIGINS=https://app.example.org:8443
 ```
 
-Operational rules for `HILOS_ORIGINS`:
-
-- **Installation environment only, identical everywhere:** `HILOS_ORIGINS` lives
-  in the installation's environment — outside the database and with no per-node
-  variants. Pass the exact same value to the frontend build process and to every
-  daemon node before the first startup that requires it, without exposing the
-  rest of the server environment to the client bundle (not in the code yet — HIL-2811).
-- **Keep existing keys during the transition:** While `HILOS_ORIGINS` delivery
-  lands and individual subsystems migrate, retain the existing per-feature keys
-  (`HILOS_MAGIC_LINK_URL`, `HILOS_SECOND_FACTOR_CANCEL_URL`, `HILOS_STATUS_URL`,
-  `HILOS_WEBAUTHN_ORIGIN`, `HILOS_WEBAUTHN_RP_ID`, OAuth redirect configuration,
-  and `HILOS_SITE_ORIGIN`) until each reader's change replaces them (not in the code yet — HIL-2811).
-- **Startup validation before opening entrances:** Once startup enforcement is
-  active, the daemon refuses to start before opening any entrances if
-  `HILOS_ORIGINS` is missing or empty, contains a path, query, or fragment, has
-  an invalid port, or uses `http` when `APP_ENV` is `prod` or `staging` (not in the code yet — HIL-2812).
-  Supply clean `https://host` or `https://host:port` entries in `prod` and
-  `staging` rather than relying on implicit normalization (not in the code yet — HIL-2812).
+Once startup enforcement is active, the daemon refuses to start before opening
+any entrances if `HILOS_ORIGINS` is missing or empty, contains a path, query,
+or fragment, has an invalid port, or uses `http` when `APP_ENV` is `prod` or
+`staging` (not in the code yet — HIL-2812). Use explicit `https://host` or
+`https://host:port` entries in `prod` and `staging` so they pass that check
+as written (not in the code yet — HIL-2812).
 
 On a single-origin site today, `VITE_WS_URL` and `HILOS_SESSION_COOKIE_DOMAIN`
 stay unset. Browsers open `/ws` on the page's own origin, sending
@@ -121,7 +167,7 @@ primary application origin (`https://app.example.org`), its main language host
 WebSocket endpoint (`ws.example.org:8443`). Note that the main language host
 does not have to be the installation's primary origin.
 
-Target `HILOS_ORIGINS` list for the frontend build and every daemon node (not in the code yet — HIL-2811):
+Pass this list to the frontend build and every daemon node.
 
 ```dotenv
 HILOS_ORIGINS=https://app.example.org,https://www.example.org,https://de.example.org,https://ws.example.org:8443
@@ -130,11 +176,15 @@ HILOS_ORIGINS=https://app.example.org,https://www.example.org,https://de.example
 Each entry in that ordered list has a distinct role:
 
 - `https://app.example.org` stands **first**, so it is the installation's
-  primary public origin (not in the code yet — HIL-2811).
+  primary public origin.
 - `https://www.example.org` and `https://de.example.org` are the browser page
-  origins for the main language site and the German site.
+  origins for the main language site and the German site. Include every
+  language origin in use, including the main language site when it has a
+  different address from the primary origin.
 - `https://ws.example.org:8443` is the dedicated WebSocket endpoint written as
-  an `https://` origin with its explicit `:8443` port and **without** `/ws` (not in the code yet — HIL-2811).
+  an `https://` origin with its explicit `:8443` port. Use `https://` for
+  `wss://` and `http://` for `ws://`, omitting the socket path. A socket
+  served on the page's origin shares that entry.
 
 ### Language hosts vs. the primary origin
 
@@ -190,9 +240,9 @@ same-origin `/ws` when unset. The current Angular project template calls
 `createHilosConnection()` without `VITE_WS_URL` and always uses `/ws` on the
 page's own origin ([frontend-angular.md](frontend-angular.md)).
 
-Keep the two representations distinct: `VITE_WS_URL` is a full `wss://` endpoint
-URL ending in `/ws`, whereas `HILOS_ORIGINS` lists the socket host as an
-`https://` origin without `/ws` (`https://ws.example.org:8443`) (not in the code yet — HIL-2811).
+Set the full `wss://ws.example.org:8443/ws` endpoint in `VITE_WS_URL`.
+Write the corresponding `https://ws.example.org:8443` origin in
+`HILOS_ORIGINS`.
 
 When a browser tab on `https://de.example.org` opens
 `wss://ws.example.org:8443/ws`, the WebSocket handshake carries two different
@@ -239,9 +289,9 @@ carries strict boundaries:
   proxy forwards that public `Host` header intact; coverage in the startup log
   line alone does not guarantee a shared session.
 - **No shared session across independent sites:** Listing unrelated registrable
-  domains together in `HILOS_ORIGINS` (not in the code yet — HIL-2811) never
-  merges their sessions or provides cross-site single sign-on. Browsers reject
-  cookie `Domain` values outside the request host's site and withhold
+  domains together in `HILOS_ORIGINS` never merges their sessions or provides
+  cross-site single sign-on. Browsers reject cookie `Domain` values outside
+  the request host's site and withhold
   `SameSite=Strict` cookies on cross-site WebSocket connections, so independent
   sites always keep separate sessions.
 
@@ -259,13 +309,13 @@ change on a staging mirror of the cutover procedure), update the first entry of
 `HILOS_ORIGINS` from the previous primary origin to the new full origin,
 including any non-standard port.
 
-Previous primary origin of the installation (not in the code yet — HIL-2811):
+The installation starts with this primary origin.
 
 ```dotenv
 HILOS_ORIGINS=https://old.example.org
 ```
 
-Updated primary origin of the same installation (not in the code yet — HIL-2811):
+Set the new primary origin on the same installation.
 
 ```dotenv
 HILOS_ORIGINS=https://new.example.net:8443
@@ -277,7 +327,7 @@ installation with its own environment, its own public origins, and its own
 passkey relying-party domain (`rpId`), never forcing the production passkey
 domain onto the copy (not in the code yet — HIL-2819).
 
-Independent staging copy configuration (not in the code yet — HIL-2811):
+An independent staging copy has its own list.
 
 ```dotenv
 HILOS_ORIGINS=https://staging.example.org
@@ -314,10 +364,11 @@ Use the following order when moving an existing installation from
      `oauth_redirect_uri` setting is stored in the database, because today it
      takes priority over `OAUTH_REDIRECT_URI` in the environment until the
      single computed callback replaces both overrides (not in the code yet — HIL-2831).
-2. **Rebuild, redeploy, and restart all nodes:**
+2. **Rebuild, redeploy, and update all nodes:**
    - Pass `HILOS_ORIGINS=https://new.example.net:8443` to the frontend build,
-     **rebuild and redeploy the static files**, and restart **every daemon node**
-     with that exact same `HILOS_ORIGINS` list (not in the code yet — HIL-2811).
+     **rebuild and redeploy the static files**, and recreate **every daemon
+     container** with that exact same list. Outside Compose, restart each
+     daemon with the updated process environment.
    - **Restarting daemon nodes without rebuilding and redeploying static files
      does not fix already-emitted build outputs** (`robots.txt`, `sitemap.xml`,
      prerendered `canonical` tags, or bundled client configuration).
@@ -496,8 +547,10 @@ Build and verification rules:
   `sitemap.xml`, and prerendered `<link rel="canonical">` tags are emitted at
   build time, restarting daemon nodes without rebuilding and redeploying the
   frontend leaves previously built URLs in place. Rebuild and redeploy static
-  assets whenever the first entry of `HILOS_ORIGINS` changes — including when
-  reordering an existing multi-origin list puts a different entry first.
+  assets when the installation list changes, with the current build origin
+  configured as shown in the table. Reordering the list will affect Vue and
+  React prerender (not in the code yet — HIL-2822) and Angular static SEO
+  (not in the code yet — HIL-2823) when their builds read the first entry.
 - **Check full URLs including port after changing or reordering origins:** After
   rebuilding with `HILOS_ORIGINS=https://new.example.net:8443`, verify:
   - `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt` for
@@ -510,9 +563,10 @@ Build and verification rules:
     (not in the code yet — HIL-2823);
   - already-emitted `<link rel="canonical" href="https://new.example.net:8443/...">`
     tags carrying the full origin and `:8443` port (not in the code yet — HIL-2822).
-- **Same pages and indexing rules:** Switching build outputs to `HILOS_ORIGINS`
-  changes only the origin prefix; the set of public pages and the indexing rules
-  (`User-agent: *`, `Allow: /`) stay the same.
+- **Same pages and indexing rules:** The Vue and React prerender change
+  (not in the code yet — HIL-2822) and the Angular static SEO change
+  (not in the code yet — HIL-2823) replace the origin prefix and keep the
+  set of public pages and indexing rules (`User-agent: *`, `Allow: /`).
 
 ## Proxy configuration before enforcement
 
@@ -535,11 +589,12 @@ Header-forwarding and boundary rules:
   file downloads preserve the public `Host` and port in local and test
   environments as well (not in the code yet — HIL-2817).
 - **Never widen `HILOS_ORIGINS` with internal service addresses:**
-  `HILOS_ORIGINS` declares public installation entrances only (not in the code yet — HIL-2811).
-  Do not add Docker service names, upstream container addresses, or loopback
-  proxy targets (for example, `http://chat-local:8090`,
-  `http://chat-local:8092`, or `http://chat-files-local`) to the origin list to
-  make proxied requests pass; fix proxy header forwarding instead (not in the code yet — HIL-2817).
+  Each entry in `HILOS_ORIGINS` is an entrance from the browser's network.
+  Do not add internal probe, peer, upstream, database, SMTP, emulator, or
+  command-channel addresses. This includes loopback proxy targets and
+  internal Docker service addresses such as `http://chat-local:8090`,
+  `http://chat-local:8092`, and `http://chat-files-local`. Proxy header
+  forwarding is covered by the proxy preparation change (not in the code yet — HIL-2817).
 - **Do not copy `$host` or `changeOrigin: true` as port-preserving defaults:**
   Inspect current demo proxy configurations carefully rather than copying them
   verbatim when non-standard ports or host checks are involved:
@@ -577,11 +632,11 @@ Header-forwarding and boundary rules:
 
 ## Final stage: HTTP and WebSocket host/origin enforcement
 
-Turn on HTTP and WebSocket host/origin refusals **last** — after `HILOS_ORIGINS`
-is delivered identically to the frontend build and every daemon node (not in the code yet — HIL-2811),
-validated at startup (not in the code yet — HIL-2812), adopted by link, auth,
-and build readers, and backed by proxies that preserve the external `Host` (with
-port) and `Origin` (not in the code yet — HIL-2817).
+Supply the same ordered list to the frontend build and every daemon node.
+Turn on HTTP and WebSocket host/origin refusals **last**, after startup
+validation (not in the code yet — HIL-2812), the link, auth, and build reader
+changes listed above, and proxy forwarding of external `Host` with port and
+`Origin` (not in the code yet — HIL-2817).
 
 Today neither `HttpClient::processSingleHttpRequest()`
 (`framework/backend/Socket/Client/HttpClient.php`) nor
