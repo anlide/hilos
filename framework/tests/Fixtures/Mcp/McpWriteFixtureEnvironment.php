@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Fixtures\Mcp;
 
 use Hilos\Backup\Anonymization\LiveSchemaReader;
+use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Source\Interest\SourceConsumer;
@@ -32,7 +33,8 @@ use ReflectionProperty;
  *
  * The journal, the record's table and its service triggers stand outside the rollback scope; the
  * people and the record are written inside it. The person and the role come from here and never from
- * an operation's arguments; a guest is the absence of a person.
+ * an operation's arguments; a guest is the absence of a person. Who is an administrator is answered by
+ * the framework's own lookup over those people's rows.
  */
 abstract class McpWriteFixtureEnvironment extends FrameworkRollbackIntegrationTestCase
 {
@@ -52,7 +54,7 @@ abstract class McpWriteFixtureEnvironment extends FrameworkRollbackIntegrationTe
         . '`id` INT NOT NULL AUTO_INCREMENT, `label` VARCHAR(80) NOT NULL, PRIMARY KEY (`id`)) '
         . DatabaseConnectionDefaults::DDL_TABLE_SUFFIX;
 
-    /** Executor of both operations; it owns the record's table while the case stands */
+    /** Executor of every fixture operation; it owns the record's table while the case stands */
     protected McpWriteFixtureAgent $agent;
 
     /** Id of the record this case started with */
@@ -61,10 +63,16 @@ abstract class McpWriteFixtureEnvironment extends FrameworkRollbackIntegrationTe
     /** @var ?class-string<Hilos> Facade bound before the case, or null while it is still bound */
     private ?string $previousApp = null;
 
+    /** Browser context the case found, null when there was none */
+    private ?BrowserContext $previousBrowser = null;
+
+    /** Whether this environment's own browser context is mounted */
+    private bool $browserMounted = false;
+
     /** Whether the parent's connection came up, so this environment's own SQL may run */
     private bool $databaseReady = false;
 
-    /** Adds the journal, the record's table, the test project and its agent to the parent's schema and context. */
+    /** Adds the journal, the record's table, the test project, its agent and the rights lookup to the parent's schema and context. */
     protected function prepareIntegrationEnvironment(): void
     {
         parent::prepareIntegrationEnvironment();
@@ -96,6 +104,13 @@ abstract class McpWriteFixtureEnvironment extends FrameworkRollbackIntegrationTe
         Hilos::$db->configure();
         $this->agent = new McpWriteFixtureAgent();
         OwnershipDeclaration::claimAll($this->agent);
+
+        $browser = new class extends BrowserContext {
+        };
+        $browser->bindHilosFacade(McpWriteFixtureHilos::class);
+        $this->previousBrowser = Hilos::$browser;
+        Hilos::$browser = $browser;
+        $this->browserMounted = true;
     }
 
     /**
@@ -107,6 +122,7 @@ abstract class McpWriteFixtureEnvironment extends FrameworkRollbackIntegrationTe
         FixtureCleanup::run(
             $this->requireRecordRolledBack(...),
             $this->dropTables(...),
+            $this->restoreBrowser(...),
             $this->releaseAgent(...),
             $this->restoreApp(...),
             parent::releaseIntegrationEnvironment(...),
@@ -200,6 +216,18 @@ abstract class McpWriteFixtureEnvironment extends FrameworkRollbackIntegrationTe
             $steps[] = static fn () => Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
         }
         FixtureCleanup::run(...$steps);
+    }
+
+    /** Mounts the browser context the case found. */
+    private function restoreBrowser(): void
+    {
+        if (!$this->browserMounted) {
+            return;
+        }
+
+        Hilos::$browser = $this->previousBrowser;
+        $this->previousBrowser = null;
+        $this->browserMounted = false;
     }
 
     /** Takes back the agent's claim and its reader interest. */

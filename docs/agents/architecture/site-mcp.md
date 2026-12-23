@@ -242,23 +242,27 @@ remains with HIL-2725. The existing Hilos agent GET proves none of these.
    is the read operation found through `find_operation` (not in the code yet — HIL-2731).
    Check that the search returns operation descriptions and that each
    runner invokes the selected operation at its own level (not in the code yet — HIL-2731).
-4. **Caller.** Compare guest, signed-in and administrator permissions in
-   internal checks using a trusted context independent of client metadata
-   and tool arguments (not in the code yet — HIL-2727).
-   In both exchanges, verify that the public endpoint grants only guest
-   rights with or without a browser cookie (not in the code yet — HIL-2727).
-5. **Visibility.** Check that both the list and the search results reflect
-   current rights at the address (not in the code yet — HIL-2727).
-6. **Admission.** Even after a successful search, every direct call and
-   each of `run_read`, `run_change` and `run_delete` must recheck current
-   access at the target address, match the operation level and validate
-   arguments against the target schema before invoking the handler
-   (not in the code yet — HIL-2727).
+4. **Caller.** Server code builds the [caller](#admission) as a guest or as an
+   established person. No constructor takes a request, client metadata or tool
+   arguments. The tests compare a
+   [guest](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L36),
+   a [person](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44)
+   and an [administrator](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L105).
+   In both exchanges, verify that the public endpoint builds a guest with or
+   without a browser cookie (not in the code yet — HIL-2731).
+5. **Visibility.** The catalog [lists the operations](#admission) open to a
+   caller at the address now. Check that `tools/list` and the search results are
+   built from that list (not in the code yet — HIL-2731).
+6. **Admission.** A direct call and a run of a target each have a
+   [checked entry](#admission). Whatever a list showed before, the entry checks the
+   operation at the caller's address, current access, level and arguments, and
+   only then builds an admitted call. Verify that the handler receives nothing
+   but an admitted call (not in the code yet — HIL-2728).
 
 The MCP tools specification distinguishes JSON-RPC protocol errors from
-execution errors in a tool result (`isError`). The cases below give the
-application outcomes without fixing shop operation names, argument layouts
-or additional error codes.
+execution errors in a tool result (`isError`). [Admission](#admission) names the
+application outcomes and does not choose between those two forms. The cases below
+use the outcomes without fixing shop operation names or argument layouts.
 
 ### Operation Declaration
 
@@ -372,6 +376,104 @@ The facade tests cover an empty catalog, selection of active and named
 facades, and startup diagnostics for invalid executors and declarations.
 [McpOperationTopologyTest](../../../framework/tests/Unit/Mcp/McpOperationTopologyTest.php)
 
+### Admission
+
+`McpCaller` says who calls and through which address. `McpCaller::guest($address)`
+builds a caller without an account. `McpCaller::person($address, $userId)` builds
+one that acts as that durable user. The address is `site` or `admin`. With `both`
+either constructor throws a `LogicException`. Build the caller in the code that
+established who calls, never from a request body or tool arguments.
+[Caller](../../../framework/backend/Mcp/McpCaller.php)
+
+`access()` answers the access the caller has now and keeps nothing between
+questions. A guest has `guest`, without a read. For a person it asks
+[`BrowserContext::isAdmin()`](../../../framework/backend/Core/Browser/Context/BrowserContext.php#L8786),
+the [seam of the page access level](page-access-control.md#who-the-subscriber-is--the-identity-hook).
+A yes gives `admin`, a no gives `user`. In a process without a browser context
+every person has `user`. A failed read of the rights is neither a refusal nor an
+admission. Its exception passes through and has no outcome.
+
+`McpOperationCatalog::visibleTo($caller)` lists the operations open to the caller
+now, in declaration order. It takes those declared for the caller's address or
+for `both` whose `access` the caller's own covers. `admin` covers `user`, and both
+cover `guest`. One list asks for the access at most once, and only when an
+operation at that address requires more than `guest`.
+
+Two entries admit a call. `McpAdmittedCall::direct($catalog, $caller, $name, $arguments)`
+takes a call that names the operation itself.
+`McpAdmittedCall::run($catalog, $caller, $level, $target, $arguments)` takes a call
+that names its target through a runner of the given level. The example admits
+a run of `inventory.find` as declared above, with `direct: false`.
+
+```php
+$call = McpAdmittedCall::run(
+    Hilos::mcpOperations(),
+    McpCaller::person(McpAddress::SITE, $userId),
+    McpLevel::READ,
+    'inventory.find',
+    ['code' => 'A-17'],
+);
+```
+
+Both entries check in the order of this table. The first refusal is final and
+throws `McpCallRefusedException` with the `outcome` and the list of `errors`.
+[Entries](../../../framework/backend/Mcp/McpAdmittedCall.php),
+[outcomes](../../../framework/backend/Mcp/McpOutcome.php),
+[exception](../../../framework/backend/Mcp/Exception/McpCallRefusedException.php)
+
+| Check | Case | Outcome |
+|---|---|---|
+| 1. Operation | No operation has that exact name, or its address is neither the caller's nor `both` | `not_found` |
+| 2. Access | The operation requires more than the caller has now, and the caller is a guest | `sign_in_required` |
+| 2. Access | The operation requires more than the caller has now, and the caller is a person | `forbidden` |
+| 3. Level | A direct call names an operation with `direct: false` | `wrong_level` |
+| 3. Level | A run names a service operation, or a target whose level is not the runner's | `wrong_level` |
+| 4. Arguments | The arguments do not match the declared parameters | `invalid_parameters` |
+
+An operation of the other address gets the same answer as a missing one.
+
+Pass the arguments as a map of names to values, the way `json_decode()` returns
+an object with `associative: true`. Values are never converted.
+
+| Declared type | Accepted value |
+|---|---|
+| `string` | A string |
+| `integer` | An integer, not `2.0` and not `"2"` |
+| `number` | An integer or a fraction |
+| `boolean` | `true` or `false` |
+| `object` | An array other than a non-empty list |
+
+`null` fits no type, so leave an optional parameter out instead. A missing
+required parameter and a name outside the declaration are refused too. The refusal
+lists every mismatch at once, in declaration order of the parameters, followed by
+the undeclared names.
+
+A non-empty list in place of the map is refused with that one error. An object
+whose names run in order from `0` decodes to the same PHP array as a list and is
+refused as one. An empty list and an empty object also decode alike, and both
+count as a map without values.
+
+An `McpAdmittedCall` carries the operation, which for a run is the target, the
+arguments as received and the caller. Its constructor is private, so holding one
+proves that the call passed the checks. It stands for one call. The next call is
+checked again, so a right withdrawn in between refuses the very next call that
+needs it.
+
+An executor reports a missing object with the same exception and `not_found`.
+An empty selection is an ordinary successful reply. The
+[fixture executor](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureAgent.php#L59)
+answers both ways.
+
+The unit tests cover [the caller](../../../framework/tests/Unit/Mcp/McpCallerTest.php) and its access,
+[the visible operations](../../../framework/tests/Unit/Mcp/McpOperationVisibilityTest.php),
+[both entries](../../../framework/tests/Unit/Mcp/McpAdmittedCallTest.php) with each outcome, the
+order of the checks and a failed read, and [the arguments](../../../framework/tests/Unit/Mcp/McpArgumentsTest.php).
+
+The integration tests read the rights from stored people and hand each admitted
+call to the fixture executor. After every refusal they [compare the stored
+record](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L260).
+[McpAdmissionIntegrationTest](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php)
+
 ## The Change Receipt
 
 The [feed filter](../../../framework/backend/Database/ChangeLog/Section/ChangeLogFeedFilter.php#L13)
@@ -437,7 +539,9 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    entry point — [local](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70),
    [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34) and
    [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template#L62) (not in the code yet — HIL-2732).
-2. Check guest read access and validate the link against the target schema (not in the code yet — HIL-2727).
+2. [Admission](#admission) checks access and arguments the same way for every
+   operation. Check that the product operation admits a guest and takes the
+   link as its argument (not in the code yet — HIL-2732).
 3. Compare the executor's reply with the storefront for “Clay pot 12 cm”,
    kind `stock`, price 95 ₴, description and current link (not in the code yet — HIL-2732).
    Verify that a former link returns the current address and that an exact
@@ -463,8 +567,9 @@ and [checks the return to zero without reloading](../../../demo/ecommerce-shop/t
    set (not in the code yet — HIL-2733).
 2. Expect a successful empty result when the search matches no operation
    (not in the code yet — HIL-2731).
-3. Check current access, read level and parameters every time `run_read`
-   selects the stock operation (not in the code yet — HIL-2727).
+3. [Admission](#admission) checks current access, level and arguments on every
+   run of a target. Check this each time `run_read` selects the stock operation
+   (not in the code yet — HIL-2733).
 4. Ask the owner for the clay pot's stock through `run_read` with that
    same URL and verify 3 → 0 on a fresh call without reconnecting after
    another interface changes the test stock (not in the code yet — HIL-2733).
@@ -485,8 +590,10 @@ the [same page refusal](../../../demo/ecommerce-shop/tests/Integration/ProductPa
 with [first placement](../../../demo/ecommerce-shop/tests/Integration/ProductAgentReadingTest.php#L248).
 The page subscription's 404 defines no MCP error code.
 
-1. Admit the guest to the read operation with a well-formed link in each
-   case (not in the code yet — HIL-2727).
+1. [Admission](#admission) does not look for the object. A call for a missing one
+   is admitted, and the fixture executor [answers `not_found`](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L144).
+   Check that the product operation admits the guest with a well-formed link in
+   each case (not in the code yet — HIL-2732).
 2. Expect the executor to return the same “product not found” for an
    unknown link and an unplaced unique piece, while the zero-stock clay
    pot still has a visible card (not in the code yet — HIL-2732).
@@ -503,14 +610,21 @@ The page subscription's 404 defines no MCP error code.
 
 1. Exercise direct calls where offered and both `run_change` and
    `run_delete` against isolated test operations (not in the code yet — HIL-2731).
-2. Refuse guest writes, returning “sign-in required” for a target requiring
-   a person and “forbidden” when the current rights deny the operation
-   (not in the code yet — HIL-2727).
-   Verify that an internal test user whose right was withdrawn after
-   search receives “forbidden” on the next call (not in the code yet — HIL-2727).
-   With access granted, distinguish a wrong operation level from invalid
-   parameters (not in the code yet — HIL-2727).
-   Verify zero calls to the target handler for each refusal (not in the code yet — HIL-2727).
+2. When the target requires more than the caller has, [admission](#admission)
+   refuses a guest with [`sign_in_required`](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L36)
+   and a person with [`forbidden`](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L105).
+   A test user whose right was withdrawn after the list of open operations was
+   shown receives [`forbidden` on the next call](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L129).
+   With access granted, a delete called by its own name and a change run at the
+   read level receive `wrong_level`
+   ([delete](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L57),
+   [change](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L70)).
+   A mistyped name and a value of another type receive `invalid_parameters`
+   ([name](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L81),
+   [value](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L93)).
+   A refusal builds no admitted call, so the fixture executor does not run and the
+   [record stays as it was](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L260). Verify zero calls to
+   the target handler on the delivery path (not in the code yet — HIL-2728).
 3. Compare the row before and after each refusal and verify no change
    receipt (not in the code yet — HIL-2729).
 4. Count one refusal fact per recognized call, without inventing a target
@@ -525,8 +639,10 @@ The page subscription's 404 defines no MCP error code.
    prepares all of this for each case. Its tests read back
    [the record](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20) and
    [the two people with their roles](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L40).
-2. Check permission, level and parameters separately for change and delete
-   (not in the code yet — HIL-2727).
+2. [Admission](#admission) checks permission, level and parameters for each call,
+   so the change and the delete are checked separately. The test person changes the
+   record by a [direct call](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44) and deletes it with a
+   [run at the delete level](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L57).
 3. Have the declared executor perform each operation and match its reply
    to its own call, including a handover to another agent (not in the code yet — HIL-2728).
 

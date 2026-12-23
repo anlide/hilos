@@ -309,7 +309,9 @@ declares `users` in `HilosDbContext::processWideReadCollections()` (HIL-750). A
 project may override the seam when it decides otherwise; when a central
 authorization hook lands (HIL-309), only this method's body changes. The level
 asks it through `actsAsAdmin()`, which adds only the rights carried into a
-takeover (*The takeover gate*).
+takeover (*The takeover gate*). [Site MCP admission](site-mcp.md#admission) asks
+the seam directly for a caller who is a person, when an operation requires more
+than guest access, and an `admin` operation needs a yes.
 
 ## Error codes
 

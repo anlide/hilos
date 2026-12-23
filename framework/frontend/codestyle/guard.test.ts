@@ -181,7 +181,10 @@ const EXPLANATION =
  * Under peak load (one-minute load average 74 to 85) the same guard ran
  * 395,514 ms (run 3356), 397,023 ms (run 3361) and 415,444 ms (run 3365),
  * with no rule reporting a violation, and timed out against the former
- * 390-second ceiling. The 720-second ceiling leaves 304,556 ms above the
+ * 390-second ceiling. On 22 December 2026 it timed out three more times:
+ * after 485,002 ms (run 3993) and 522,861 ms (run 4017) against the former
+ * 480-second ceiling, and after 602,322 ms (run 4018) against the 540-second
+ * ceiling of a branch. The 720-second ceiling leaves 117,678 ms above the
  * slowest of them.
  */
 const GUARD_TIMEOUT_MS = 720_000

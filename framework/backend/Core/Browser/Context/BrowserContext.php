@@ -8765,6 +8765,9 @@ abstract class BrowserContext
      * decides otherwise; when a central authorization hook lands (HIL-309), only
      * this method's body changes — no page declaration moves.
      *
+     * Site MCP asks it too, for a caller who is a person, when an operation requires
+     * more than guest access; an `admin` operation needs a yes.
+     *
      * The read of the person table is named in
      * {@see HilosDbContext::processWideReadCollections()}, and nowhere else (HIL-750).
      * The gate answers for every gated page, in whatever worker serves it,

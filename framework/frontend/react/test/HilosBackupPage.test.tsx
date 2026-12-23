@@ -35,6 +35,7 @@ import type {
   PageRouteMatch,
   ProjectSignal,
   TableViewportDelta,
+  TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosBackupsContext } from '@hilos/core/admin/backup'
 
@@ -200,10 +201,12 @@ function seededContext(
   const serveWindow = (
     pageKey: string = HilosPages.BACKUP,
     tableKey: string = BACKUPS_TABLE,
+    descriptor?: TableViewportDescriptor,
   ): void => {
     const data = {
       page: pageKey,
       tableKey,
+      requestId: descriptor?.requestId,
       rows: rows.map(wireRow),
       totalCount: rows.length,
       totalExact: true,
@@ -236,8 +239,12 @@ function seededContext(
     },
     unregisterTableWindow(): void {},
     tableWindowDescriptors: () => ({}),
-    sendTableViewport(pageKey: string, tableKey: string): boolean {
-      serveWindow(pageKey, tableKey)
+    sendTableViewport(
+      pageKey: string,
+      tableKey: string,
+      descriptor: TableViewportDescriptor,
+    ): boolean {
+      serveWindow(pageKey, tableKey, descriptor)
 
       return true
     },

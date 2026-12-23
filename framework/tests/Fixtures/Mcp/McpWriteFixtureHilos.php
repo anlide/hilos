@@ -15,15 +15,18 @@ use Hilos\Mcp\McpOperationKey;
 use Hilos\Mcp\McpParameterType;
 
 /**
- * Test project with one record that a signed-in person's operations change and delete.
+ * Test project with one record: anybody finds it, a signed-in person changes and deletes it on the
+ * site, an administrator inspects it in the admin.
  *
- * The two operations differ in direct on purpose: one may be called by its own name, the other only
+ * Change and delete differ in direct on purpose: one may be called by its own name, the other only
  * through the common tool.
  */
 final class McpWriteFixtureHilos extends Hilos
 {
     public const string CHANGE = 'fixture_record_change';
     public const string DELETE = 'fixture_record_delete';
+    public const string FIND = 'fixture_record_find';
+    public const string INSPECT = 'fixture_record_inspect';
 
     public const array AGENTS = [
         McpWriteFixtureAgent::AGENT_TYPE => [
@@ -60,6 +63,32 @@ final class McpWriteFixtureHilos extends Hilos
                 [McpOperationKey::NAME => 'id', McpOperationKey::TYPE => McpParameterType::INTEGER->value, McpOperationKey::REQUIRED => true],
             ],
             McpOperationKey::DIRECT => false,
+            McpOperationKey::AGENT_TYPE => McpWriteFixtureAgent::AGENT_TYPE,
+        ],
+        [
+            McpOperationKey::NAME => self::FIND,
+            McpOperationKey::TITLE => 'Find records',
+            McpOperationKey::DESCRIPTION => 'List the records with one label.',
+            McpOperationKey::ADDRESS => McpAddress::SITE->value,
+            McpOperationKey::ACCESS => McpAccess::GUEST->value,
+            McpOperationKey::LEVEL => McpLevel::READ->value,
+            McpOperationKey::PARAMETERS => [
+                [McpOperationKey::NAME => 'label', McpOperationKey::TYPE => McpParameterType::STRING->value, McpOperationKey::REQUIRED => true],
+            ],
+            McpOperationKey::DIRECT => false,
+            McpOperationKey::AGENT_TYPE => McpWriteFixtureAgent::AGENT_TYPE,
+        ],
+        [
+            McpOperationKey::NAME => self::INSPECT,
+            McpOperationKey::TITLE => 'Inspect a record',
+            McpOperationKey::DESCRIPTION => 'Read one record.',
+            McpOperationKey::ADDRESS => McpAddress::ADMIN->value,
+            McpOperationKey::ACCESS => McpAccess::ADMIN->value,
+            McpOperationKey::LEVEL => McpLevel::READ->value,
+            McpOperationKey::PARAMETERS => [
+                [McpOperationKey::NAME => 'id', McpOperationKey::TYPE => McpParameterType::INTEGER->value, McpOperationKey::REQUIRED => true],
+            ],
+            McpOperationKey::DIRECT => true,
             McpOperationKey::AGENT_TYPE => McpWriteFixtureAgent::AGENT_TYPE,
         ],
     ];

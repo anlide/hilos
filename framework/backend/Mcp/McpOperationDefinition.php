@@ -109,6 +109,22 @@ final readonly class McpOperationDefinition
         return is_string($name) && preg_match(self::NAME_PATTERN, $name) === 1;
     }
 
+    /** @return bool Whether this is one of the reserved Hilos operations that search for and run the others */
+    public function isService(): bool
+    {
+        return isset(self::SERVICE_LEVELS[$this->name]);
+    }
+
+    /**
+     * @internal Shared by catalog visibility and call admission
+     * @param McpAddress $address Address a caller came through
+     * @return bool Whether the operation is offered at that address
+     */
+    public function isOfferedAt(McpAddress $address): bool
+    {
+        return $this->address === $address || $this->address === McpAddress::BOTH;
+    }
+
     /**
      * @param array<mixed> $entry Raw field map
      * @param list<string> $required Required field names

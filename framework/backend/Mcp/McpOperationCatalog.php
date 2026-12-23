@@ -8,6 +8,9 @@ use ArrayIterator;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\LogicException;
+use Hilos\Database\DatabaseException;
 use Hilos\Mcp\Exception\McpDeclarationException;
 use IteratorAggregate;
 
@@ -102,6 +105,36 @@ final readonly class McpOperationCatalog implements IteratorAggregate
     public function find(string $name): ?McpOperationDefinition
     {
         return $this->operations[self::NAME_KEY_PREFIX . $name] ?? null;
+    }
+
+    /**
+     * Reads the caller's rights at most once, and only when an operation at the
+     * caller's address requires more than guest access.
+     *
+     * @param McpCaller $caller Who asks
+     * @return list<McpOperationDefinition> Operations the caller may use now, in declaration order
+     * @throws DatabaseException When reading the caller's rights fails
+     * @throws InvalidArgumentException When a loaded user object does not match the collection
+     * @throws LogicException When the user collection is not configured
+     */
+    public function visibleTo(McpCaller $caller): array
+    {
+        $access = null;
+        $visible = [];
+        foreach ($this->operations as $operation) {
+            if (!$operation->isOfferedAt($caller->address)) {
+                continue;
+            }
+            if ($operation->access !== McpAccess::GUEST) {
+                $access ??= $caller->access();
+                if (!$access->covers($operation->access)) {
+                    continue;
+                }
+            }
+            $visible[] = $operation;
+        }
+
+        return $visible;
     }
 
     /** @return ArrayIterator<int, McpOperationDefinition> Operations in declaration order */

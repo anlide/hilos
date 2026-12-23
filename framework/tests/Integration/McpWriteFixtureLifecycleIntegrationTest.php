@@ -28,6 +28,7 @@ final class McpWriteFixtureLifecycleIntegrationTest extends TestCase
     public function testEveryRunStartsWithItsOwnRecordAndLeavesNothingBehindEvenAfterAnError(): void
     {
         $previousApp = Hilos::appClass();
+        $previousBrowser = Hilos::$browser;
 
         foreach ([false, true, false] as $run => $refuses) {
             $case = new McpWriteFixtureLifecycleCase('exercise');
@@ -48,6 +49,7 @@ final class McpWriteFixtureLifecycleIntegrationTest extends TestCase
             self::assertSame([], $case->rowsAfterRollback, $about);
 
             self::assertSame($previousApp, Hilos::appClass(), $about);
+            self::assertSame($previousBrowser, Hilos::$browser, $about);
             self::assertFalse(TruthSourceRegistry::hasTruthSource(McpWriteFixtureRecords::COLLECTION_KEY), $about);
             self::assertSame([], SourceInterestRegistry::consumersOf(SourceChange::KIND_DB, McpWriteFixtureRecords::COLLECTION_KEY), $about);
         }
