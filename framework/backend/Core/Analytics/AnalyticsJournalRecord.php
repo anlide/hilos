@@ -49,6 +49,13 @@ final class AnalyticsJournalRecord
     public const string KEY_NEW_TOKEN = 'newToken';
     public const string KEY_IDENTITY_TYPE = 'identityType';
     public const string KEY_IDENTITY_VALUE = 'identityValue';
+    public const string KEY_ENTRY_KEY = 'entryKey';
+    public const string KEY_REFERRER_DOMAIN = 'referrerDomain';
+    public const string KEY_UTM_SOURCE = 'utmSource';
+    public const string KEY_UTM_MEDIUM = 'utmMedium';
+    public const string KEY_UTM_CAMPAIGN = 'utmCampaign';
+    public const string KEY_UTM_TERM = 'utmTerm';
+    public const string KEY_UTM_CONTENT = 'utmContent';
     public const string KEY_USER_ACTION_KEY = 'userActionKey';
     public const string KEY_API_REQUEST_KEY = 'apiRequestKey';
     public const string KEY_PAGE_KEY = 'pageKey';
@@ -93,6 +100,7 @@ final class AnalyticsJournalRecord
     public const string TYPE_PAGE_SESSION_CLOSE = 'page_session_close';
     public const string TYPE_USER_ACTION = 'user_action';
     public const string TYPE_API_REQUEST = 'api_request';
+    public const string TYPE_BROWSER_ENTRY = 'browser_entry';
     public const string TYPE_PERSON_EVENT = 'person_event';
 
     /** @var string A session key as it travels: 16 random bytes in lowercase hex */
@@ -493,6 +501,28 @@ final class AnalyticsJournalRecord
             self::KEY_USER_AGENT => $request->userAgent, self::KEY_ACCEPT_LANGUAGE => $request->acceptLanguage,
             self::KEY_STARTED_TS => $request->startedTs, self::KEY_STATUS => $status,
             self::KEY_DURATION_MS => $durationMs, self::KEY_TS => $ts];
+    }
+
+    /**
+     * @param AnalyticsBrowserEntry $entry Validated arrival
+     * @param string $acceptKey WebSocket accept key from the server
+     * @param int $ts Server receipt moment in Unix milliseconds
+     * @return array<string, int|string|null> Record
+     */
+    public static function browserEntry(AnalyticsBrowserEntry $entry, string $acceptKey, int $ts): array
+    {
+        return [
+            self::KEY_TYPE => self::TYPE_BROWSER_ENTRY,
+            self::KEY_ENTRY_KEY => $entry->entryKey,
+            self::KEY_ACCEPT_KEY => $acceptKey,
+            self::KEY_TS => $ts,
+            self::KEY_REFERRER_DOMAIN => $entry->referrerDomain,
+            self::KEY_UTM_SOURCE => $entry->utmSource,
+            self::KEY_UTM_MEDIUM => $entry->utmMedium,
+            self::KEY_UTM_CAMPAIGN => $entry->utmCampaign,
+            self::KEY_UTM_TERM => $entry->utmTerm,
+            self::KEY_UTM_CONTENT => $entry->utmContent,
+        ];
     }
 
     /**

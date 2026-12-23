@@ -7,6 +7,10 @@ import {
   type TableWindowDescriptorSource,
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
+import {
+  SIGNAL_TYPE_HANDSHAKE,
+  SIGNAL_TYPE_PROTECTED_MODE,
+} from '../../src/protocol/constants.js'
 import { type ProjectSignalSchemas } from '../../src/protocol/parseSignal.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
@@ -647,6 +651,151 @@ describe('keepalive', () => {
     connection.close()
     vi.advanceTimersByTime(120000)
     expect(socket.sent).toEqual([])
+  })
+})
+
+describe('analytics entry send', () => {
+  const enabledWelcome =
+    '{"type":"handshake","data":{"build":"build-a","analyticsEnabled":true}}'
+  const unknownSource = {
+    entryKey: 'fedcba9876543210fedcba9876543210',
+    referrerDomain: null,
+    utmSource: null,
+    utmMedium: null,
+    utmCampaign: null,
+    utmTerm: null,
+    utmContent: null,
+  }
+
+  it('sends both wire samples through the open socket', async () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+    socket.message(enabledWelcome)
+    expect(socket.sent).toEqual([])
+
+    await readWireContract('frame/analytics_entry.json').prove({
+      'all-fields': (contractCase: WireContractCase) => {
+        const entry = {
+          entryKey: '0123456789abcdef0123456789abcdef',
+          referrerDomain: 'News.Example.',
+          utmSource: ' Newsletter ',
+          utmMedium: 'Email',
+          utmCampaign: 'Spring Preview',
+          utmTerm: 'Été',
+          utmContent: 'Feature',
+          page: '/preview',
+        }
+        expect(connection.sendAnalyticsEntry(entry)).toBe(true)
+        const sent = socket.sent.at(-1)
+        assert(typeof sent === 'string')
+        contractCase.expectSent(sent)
+      },
+      unknown: (contractCase: WireContractCase) => {
+        expect(connection.sendAnalyticsEntry(unknownSource)).toBe(true)
+        const sent = socket.sent.at(-1)
+        assert(typeof sent === 'string')
+        contractCase.expectSent(sent)
+      },
+    })
+    expect(socket.sent).toHaveLength(2)
+  })
+
+  it('drops each unusable source and declines malformed arrival keys', () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+    socket.message(enabledWelcome)
+
+    for (const entryKey of [
+      'draft',
+      unknownSource.entryKey.toUpperCase(),
+      unknownSource.entryKey + '\n',
+    ]) {
+      expect(
+        connection.sendAnalyticsEntry({ ...unknownSource, entryKey }),
+      ).toBe(false)
+    }
+    expect(socket.sent).toEqual([])
+
+    const label = '🪻'.repeat(255)
+    const entry = {
+      ...unknownSource,
+      referrerDomain: '192.0.2.1',
+      utmSource: 'See https://news.example',
+      utmMedium: 3 as unknown as string,
+      utmCampaign: label + 's',
+      utmTerm: ' ' + label + ' ',
+      utmContent: 'Spring%2FCatalog',
+    }
+    expect(connection.sendAnalyticsEntry(entry)).toBe(true)
+    expect(socket.sent).toEqual([
+      JSON.stringify({
+        type: 'analytics_entry',
+        ...unknownSource,
+        utmTerm: label,
+      }),
+    ])
+  })
+
+  it('allows a welcome listener to send and resets the permission across sockets', () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const first = MockWebSocket.last
+    first.open()
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
+    const stop = connection.on('handshake', () => {
+      expect(connection.sendAnalyticsEntry(unknownSource)).toBe(true)
+    })
+    first.message(enabledWelcome)
+    stop()
+    expect(first.sent).toHaveLength(1)
+
+    first.drop()
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
+    vi.advanceTimersByTime(1000)
+    const second = MockWebSocket.last
+    second.open()
+    first.message(enabledWelcome)
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
+    second.message(WELCOME_A)
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
+    second.message(
+      JSON.stringify({
+        type: SIGNAL_TYPE_HANDSHAKE,
+        data: { build: 'build-a', analyticsEnabled: false },
+      }),
+    )
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
+    expect(second.sent).toEqual([])
+  })
+
+  it('uses the normal protected-mode and socket readiness checks', () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+    socket.message(enabledWelcome)
+    socket.message(
+      JSON.stringify({
+        type: SIGNAL_TYPE_PROTECTED_MODE,
+        data: { active: true, acceptsPass: true },
+      }),
+    )
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
+    socket.message(
+      JSON.stringify({
+        type: SIGNAL_TYPE_PROTECTED_MODE,
+        data: { active: false, acceptsPass: true },
+      }),
+    )
+    socket.readyState = WebSocket.CLOSING
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
+    expect(socket.sent).toEqual([])
+    socket.readyState = WebSocket.OPEN
+    expect(connection.sendAnalyticsEntry(unknownSource)).toBe(true)
   })
 })
 
@@ -2180,6 +2329,45 @@ describe('build-version check', () => {
     expect(mismatches).toEqual([
       { expected: 'build-a', received: 'build-b' },
       { expected: 'build-a', received: 'build-b' },
+    ])
+  })
+
+  it('exposes the reconnect welcome status during the build notification', () => {
+    const { connection } = createConnection()
+    connection.connect()
+    MockWebSocket.last.open()
+    MockWebSocket.last.message(WELCOME_A)
+
+    const notifications: string[] = []
+    connection.on('buildMismatch', () => {
+      expect(connection.build).toBe('build-b')
+      expect(connection.protectedMode).toMatchObject({
+        active: true,
+        acceptsPass: true,
+      })
+      notifications.push('buildMismatch')
+    })
+    connection.on('protectedMode', () => notifications.push('protectedMode'))
+    connection.on('handshake', () => notifications.push('handshake'))
+
+    MockWebSocket.last.drop()
+    vi.advanceTimersByTime(1000)
+    MockWebSocket.last.open()
+    MockWebSocket.last.message(
+      JSON.stringify({
+        type: SIGNAL_TYPE_HANDSHAKE,
+        data: {
+          build: 'build-b',
+          analyticsEnabled: true,
+          protectedMode: { active: true, acceptsPass: true },
+        },
+      }),
+    )
+
+    expect(notifications).toEqual([
+      'buildMismatch',
+      'protectedMode',
+      'handshake',
     ])
   })
 

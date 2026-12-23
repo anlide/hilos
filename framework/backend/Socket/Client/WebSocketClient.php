@@ -27,6 +27,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\SocketConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Constants\WebSocketConstants;
+use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
@@ -467,6 +468,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      */
     private ?string $sessionIdentity = null;
 
+    /** Canonical host of this socket's Upgrade Origin. */
+    private ?string $analyticsOriginHost = null;
+
     /** @var bool Whether we are currently receiving a fragmented message */
     private bool $isReceivingFragmented = false;
 
@@ -649,7 +653,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         }
 
         try {
-            for ($processed = 0; !$this->shouldClose && strlen($this->readBuffer) >= self::HEADER_LEN_BASE; ++$processed) {
+            for (
+                $processed = 0;
+                !$this->shouldClose && !$this->readingStopped && strlen($this->readBuffer) >= self::HEADER_LEN_BASE;
+                ++$processed
+            ) {
                 $frame = $this->parseFrame($processed >= self::MAX_MESSAGES_PER_READ);
                 if ($frame === null) {
                     break;
@@ -2105,6 +2113,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             // is the lie this pair was added to end.
             protectedModePassIssued: $passIssued,
             protectedModeBannerMessage: $locksOut ? null : $copy?->bannerMessage,
+            analyticsEnabled: Hilos::$ac !== null,
         );
         return [
             SignalPayloadConstants::FIELD_TYPE => SignalTypeConstants::HANDSHAKE,
@@ -3697,6 +3706,30 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         }
 
         switch ($type) {
+            case SignalTypeConstants::ANALYTICS_ENTRY: {
+                if (strlen($payload) > static::MAX_INBOUND_MESSAGE_BYTES) {
+                    $this->rejectInboundMessage();
+                    break;
+                }
+                if (Hilos::$ac === null || $this->protectedModeLocksOut($acceptKey)) {
+                    break;
+                }
+                $entry = AnalyticsBrowserEntry::fromBrowser(
+                    $this->analyticsOriginHost,
+                    $decoded[SignalPayloadConstants::FIELD_ENTRY_KEY] ?? null,
+                    $decoded[SignalPayloadConstants::FIELD_REFERRER_DOMAIN] ?? null,
+                    $decoded[SignalPayloadConstants::FIELD_UTM_SOURCE] ?? null,
+                    $decoded[SignalPayloadConstants::FIELD_UTM_MEDIUM] ?? null,
+                    $decoded[SignalPayloadConstants::FIELD_UTM_CAMPAIGN] ?? null,
+                    $decoded[SignalPayloadConstants::FIELD_UTM_TERM] ?? null,
+                    $decoded[SignalPayloadConstants::FIELD_UTM_CONTENT] ?? null,
+                );
+                if ($entry !== null) {
+                    Hilos::$ac->logBrowserEntry($acceptKey, $entry);
+                }
+                break;
+            }
+
             case SignalTypeConstants::UPLOAD_CREDIT_REQUEST: {
                 if ($this->uploadMemoryPoolSink === null) {
                     throw new InvalidFrameException('Upload credit is unavailable');
@@ -4295,7 +4328,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         // The master records the opening without a database call: resolving the browser
         // session costs a SELECT and an INSERT on the accept loop. The worker records the
         // session attachment when it picks the handshake signal up.
-        Hilos::$ac?->openWsConnection($acceptKey, $clientIp);
+        if (Hilos::$ac !== null) {
+            $this->analyticsOriginHost = AnalyticsBrowserEntry::originHost(HttpHeaderHelper::get($headers, HttpConstants::HEADER_ORIGIN));
+            Hilos::$ac->openWsConnection($acceptKey, $clientIp);
+        }
 
         $dto = new WebSocketHandshakeSignalDTO(
             headers: $headers,

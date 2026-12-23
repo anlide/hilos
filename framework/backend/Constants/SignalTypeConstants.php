@@ -22,6 +22,9 @@ final class SignalTypeConstants
     /** @var string WebSocket handshake signal type */
     public const string HANDSHAKE = 'handshake';
 
+    /** Browser arrival frame handled on the WebSocket that received it. */
+    public const string ANALYTICS_ENTRY = 'analytics_entry';
+
     /** @var string Connection close signal type */
     public const string CONNECTION_CLOSE = 'connection_close';
 

@@ -556,6 +556,45 @@ final class AnalyticsStore
     }
 
     /**
+     * Keeps the whole arrival with the earliest server receipt time for its key.
+     *
+     * @param AnalyticsBrowserEntry $entry Validated arrival
+     * @param string $acceptKey WebSocket accept key
+     * @param int $ts Server receipt moment in Unix milliseconds
+     * @return ?int Connection id, or null when the connection is unknown
+     * @throws DatabaseException When a statement fails
+     */
+    public function insertBrowserEntry(AnalyticsBrowserEntry $entry, string $acceptKey, int $ts): ?int
+    {
+        $connectionId = $this->findWsConnection($acceptKey);
+        if ($connectionId === null) {
+            return null;
+        }
+
+        // Change the comparison time after all the source fields have been compared.
+        Database::sql(
+            'INSERT INTO `hilos_analytics_browser_entry`
+                (`entry_key`, `ws_connection_id`, `created_ts`, `referrer_domain`, `utm_source`, `utm_medium`,
+                 `utm_campaign`, `utm_term`, `utm_content`)
+             VALUES (UNHEX(?), ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 `ws_connection_id` = IF(VALUES(`created_ts`) < `created_ts`, VALUES(`ws_connection_id`), `ws_connection_id`),
+                 `referrer_domain` = IF(VALUES(`created_ts`) < `created_ts`, VALUES(`referrer_domain`), `referrer_domain`),
+                 `utm_source` = IF(VALUES(`created_ts`) < `created_ts`, VALUES(`utm_source`), `utm_source`),
+                 `utm_medium` = IF(VALUES(`created_ts`) < `created_ts`, VALUES(`utm_medium`), `utm_medium`),
+                 `utm_campaign` = IF(VALUES(`created_ts`) < `created_ts`, VALUES(`utm_campaign`), `utm_campaign`),
+                 `utm_term` = IF(VALUES(`created_ts`) < `created_ts`, VALUES(`utm_term`), `utm_term`),
+                 `utm_content` = IF(VALUES(`created_ts`) < `created_ts`, VALUES(`utm_content`), `utm_content`),
+                 `created_ts` = LEAST(VALUES(`created_ts`), `created_ts`)',
+            [
+                $entry->entryKey, $connectionId, $ts, $entry->referrerDomain, $entry->utmSource, $entry->utmMedium,
+                $entry->utmCampaign, $entry->utmTerm, $entry->utmContent,
+            ],
+        );
+        return $connectionId;
+    }
+
+    /**
      * Opens the page named by its process key. The source sends a separate close for the previous page.
      *
      * @param string $key Page session key

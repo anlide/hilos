@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Analytics\AnalyticsApiRequest;
+use Hilos\Core\Analytics\AnalyticsBrowserEntry;
+use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalLoader;
 use Hilos\Core\Analytics\AnalyticsJournalLoadOutcome;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
@@ -14,8 +17,10 @@ use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsStore;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Runtime\State\Item\HilosClusterNode;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -41,6 +46,10 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
     private const string ACTION_KEY = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
     private const string REQUEST_KEY = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+    private const string ENTRY_KEY = 'cccccccccccccccccccccccccccccccc';
+
+    private const string UNKNOWN_SOURCE_ENTRY_KEY = 'dddddddddddddddddddddddddddddddd';
 
     private const string ACCEPT_KEY = 'hil-1154-accept-key';
 
@@ -72,10 +81,11 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             AnalyticsJournalRecord::browserSessionRename(self::TOKEN, self::ROTATED_TOKEN, self::STARTED_TS + 7),
             AnalyticsJournalRecord::agentSessionStop(self::AGENT_KEY, self::STARTED_TS + 8),
             AnalyticsJournalRecord::workerSessionStop(self::WORKER_KEY, self::STARTED_TS + 9),
+            $this->browserEntry(self::ENTRY_KEY, self::ACCEPT_KEY, self::STARTED_TS + 10),
         ]);
 
         $this->assertFalse($outcome->alreadyLoaded);
-        $this->assertSame(11, $outcome->recordCount);
+        $this->assertSame(12, $outcome->recordCount);
         $this->assertSame([], $outcome->skipped);
 
         $this->assertSame(
@@ -122,9 +132,87 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             $this->rows('SELECT b.`session_token` FROM `hilos_analytics_ws_connection` c
                 JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`'),
         );
-        $this->assertSame([[self::NODE, $this->lastFileName(), '11']], $this->rows(
+        $this->assertSame(
+            [[self::ENTRY_KEY, self::ACCEPT_KEY, (string)(self::STARTED_TS + 10), 'news.example', 'Newsletter', null, 'Spring', null, 'Feature']],
+            $this->browserEntries(),
+        );
+        $this->assertSame([[self::NODE, $this->lastFileName(), '12']], $this->rows(
             'SELECT `node_id`, `file_name`, `record_count` FROM `hilos_analytics_journal_file`',
         ));
+    }
+
+    public function testReceivedArrivalsLoadOnTheLiveConnectionAfterTokenRotation(): void
+    {
+        $previousCollector = Hilos::$ac;
+        $collector = new AnalyticsCollector();
+        $client = WebSocketClientTestProbe::createSocketless();
+        $firstArrival = $client::browserTextFrame(json_encode([
+            'type' => 'analytics_entry',
+            'entryKey' => self::ENTRY_KEY,
+            'referrerDomain' => 'News.Example.',
+            'utmSource' => ' Newsletter ',
+            'utmMedium' => 'Email',
+            'utmCampaign' => 'Spring',
+            'utmTerm' => 'Été',
+            'utmContent' => 'Feature',
+        ], JSON_THROW_ON_ERROR));
+        $unknownSourceArrival = $client::browserTextFrame(json_encode([
+            'type' => 'analytics_entry',
+            'entryKey' => self::UNKNOWN_SOURCE_ENTRY_KEY,
+        ], JSON_THROW_ON_ERROR));
+
+        Hilos::$ac = $collector;
+        try {
+            $before = (int)floor(microtime(true) * TimeConstants::MS_PER_SECOND);
+            $client->feedBrowserUpgrade('https://app.example:8443', $firstArrival);
+            $this->assertTrue($client->handshakeDone());
+            $collector->attachWsConnectionToBrowserSession($client->acceptKey, self::TOKEN, 'UA/1.0', 'en');
+            $collector->renameBrowserSession(self::TOKEN, self::ROTATED_TOKEN);
+            $client->feed($unknownSourceArrival . $firstArrival);
+            $after = (int)floor(microtime(true) * TimeConstants::MS_PER_SECOND);
+            $collector->flush();
+            $lines = $this->queuedJournalLines();
+        } finally {
+            Hilos::$ac = $previousCollector;
+        }
+
+        $records = array_map(static fn(string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR), $lines);
+        $this->assertSame([
+            'ws_connection_open', 'browser_entry', 'ws_connection_attach', 'browser_session_rename', 'browser_entry', 'browser_entry',
+        ], array_column($records, 't'));
+        $first = $records[1];
+        $unknown = $records[4];
+        $repeat = $records[5];
+        foreach ([$first, $unknown, $repeat] as $entry) {
+            $this->assertSame($client->acceptKey, $entry['acceptKey']);
+            $this->assertIsInt($entry['ts']);
+            $this->assertGreaterThanOrEqual($before, $entry['ts']);
+            $this->assertLessThanOrEqual($after, $entry['ts']);
+        }
+        $this->assertSame([
+            't' => 'browser_entry', 'entryKey' => self::ENTRY_KEY, 'acceptKey' => $client->acceptKey, 'ts' => $first['ts'],
+            'referrerDomain' => 'news.example', 'utmSource' => 'Newsletter', 'utmMedium' => 'Email',
+            'utmCampaign' => 'Spring', 'utmTerm' => 'Été', 'utmContent' => 'Feature',
+        ], $first);
+        $this->assertSame([
+            't' => 'browser_entry', 'entryKey' => self::UNKNOWN_SOURCE_ENTRY_KEY, 'acceptKey' => $client->acceptKey, 'ts' => $unknown['ts'],
+            'referrerDomain' => null, 'utmSource' => null, 'utmMedium' => null,
+            'utmCampaign' => null, 'utmTerm' => null, 'utmContent' => null,
+        ], $unknown);
+        $this->assertGreaterThanOrEqual($first['ts'], $repeat['ts']);
+        $this->assertSame([...$first, 'ts' => $repeat['ts']], $repeat);
+
+        $file = '000000000001-0000000000000000.jsonl';
+        $this->assertFalse($this->loader()->load(self::NODE, $file, $lines)->alreadyLoaded);
+        $this->assertTrue($this->loader()->load(self::NODE, $file, $lines)->alreadyLoaded);
+        $this->assertSame([
+            [self::ENTRY_KEY, $client->acceptKey, (string)$first['ts'], 'news.example', 'Newsletter', 'Email', 'Spring', 'Été', 'Feature'],
+            [self::UNKNOWN_SOURCE_ENTRY_KEY, $client->acceptKey, (string)$unknown['ts'], null, null, null, null, null, null],
+        ], $this->browserEntries());
+        $this->assertSame([[self::ROTATED_TOKEN]], $this->rows('SELECT b.`session_token` FROM `hilos_analytics_ws_connection` c
+            JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`'));
+        $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_api_request`'));
+        $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_user_action`'));
     }
 
     /**
@@ -192,6 +280,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             'SELECT `node_id`, `file_name` FROM `hilos_analytics_journal_file`',
         ));
         $this->assertSame([['1']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_worker_session`'));
+        $this->assertSame([], $this->browserEntries());
     }
 
     /**
@@ -362,6 +451,8 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         $loader = $this->loader();
         $lines = $this->lines([
             ...$this->sessions(),
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS),
+            $this->browserEntry(self::ENTRY_KEY, self::ACCEPT_KEY, self::STARTED_TS),
             AnalyticsJournalRecord::loss(AnalyticsLossReason::RESTORE, 2, self::STARTED_TS, self::STARTED_TS),
             AnalyticsJournalRecord::agentSystemSignal(self::AGENT_KEY, 'hil_1154_system', null, self::STARTED_TS),
             AnalyticsJournalRecord::agentCronSignal(self::AGENT_KEY, 'hil_1154_cron', null, self::STARTED_TS),
@@ -377,7 +468,9 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             Database::sql('RENAME TABLE `hilos_analytics_agent_cron_signal_away` TO `hilos_analytics_agent_cron_signal`');
         }
 
-        foreach (['worker_session', 'agent_session', 'signal_name', 'agent_system_signal', 'journal_file'] as $table) {
+        foreach ([
+            'worker_session', 'agent_session', 'signal_name', 'agent_system_signal', 'ws_connection', 'browser_entry', 'journal_file',
+        ] as $table) {
             $this->assertSame([['0']], $this->rows("SELECT COUNT(*) FROM `hilos_analytics_{$table}`"), $table);
         }
         $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_loss`'));
@@ -394,6 +487,12 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
                 JOIN `hilos_analytics_signal_name` n ON n.`id` = f.`signal_name_id`'),
         );
         $this->assertSame([['1']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_agent_cron_signal`'));
+        $this->assertSame(
+            [[self::ENTRY_KEY, self::ACCEPT_KEY, (string)self::STARTED_TS, 'news.example', 'Newsletter', null, 'Spring', null, 'Feature']],
+            $this->browserEntries(),
+        );
+        $this->assertSame([['1']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_journal_file`'));
+        $this->assertTrue($loader->load(self::NODE, 'hil-1154.jsonl', $lines)->alreadyLoaded);
     }
 
     /**
@@ -586,6 +685,125 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             [[(string)(self::STARTED_TS + 100)]],
             $this->rows('SELECT `last_seen_ts` FROM `hilos_analytics_browser_session`'),
         );
+    }
+
+    /**
+     * @param bool $earlierFileFirst Whether to load the file with the earlier source time first
+     * @throws HilosException When the journal cannot be loaded
+     */
+    #[DataProvider('browserEntryFileOrders')]
+    public function testEarliestBrowserEntryKeepsOneWholeSourceAcrossFilesAndNodes(bool $earlierFileFirst): void
+    {
+        $sameSourceKey = 'dddddddddddddddddddddddddddddddd';
+        $file = '000000000001-0000000000000000.jsonl';
+        $earlier = $this->lines([
+            AnalyticsJournalRecord::wsConnectionOpen('earlier-connection', null, -200),
+            $this->browserEntry(self::ENTRY_KEY, 'earlier-connection', -150),
+        ]);
+        $laterEntry = AnalyticsBrowserEntry::fromBrowser(null, self::ENTRY_KEY, utmMedium: 'Email', utmTerm: 'Later');
+        $this->assertNotNull($laterEntry);
+        $later = $this->lines([
+            AnalyticsJournalRecord::wsConnectionOpen('later-connection', null, 0),
+            AnalyticsJournalRecord::browserEntry($laterEntry, 'later-connection', 20),
+        ]);
+
+        [$firstNode, $firstLines] = $earlierFileFirst ? ['first-node', $earlier] : ['second-node', $later];
+        [$secondNode, $secondLines] = $earlierFileFirst ? ['second-node', $later] : ['first-node', $earlier];
+        $this->assertSame([], $this->loader()->load($firstNode, $file, $firstLines)->skipped);
+        $firstId = $this->rows('SELECT `id` FROM `hilos_analytics_browser_entry`');
+        $this->assertCount(1, $firstId);
+        $this->assertSame([], $this->loader()->load($secondNode, $file, $secondLines)->skipped);
+        $this->assertSame($firstId, $this->rows('SELECT `id` FROM `hilos_analytics_browser_entry`'));
+        $this->assertTrue($this->loader()->load($firstNode, $file, $firstLines)->alreadyLoaded);
+
+        $this->load([
+            AnalyticsJournalRecord::browserEntry($laterEntry, 'later-connection', -150),
+            $this->browserEntry($sameSourceKey, 'earlier-connection', -150),
+        ]);
+        $this->assertSame(
+            [
+                [self::ENTRY_KEY, 'earlier-connection', '-150', 'news.example', 'Newsletter', null, 'Spring', null, 'Feature'],
+                [$sameSourceKey, 'earlier-connection', '-150', 'news.example', 'Newsletter', null, 'Spring', null, 'Feature'],
+            ],
+            $this->browserEntries(),
+        );
+        $this->assertSame($firstId, $this->rows('SELECT `id` FROM `hilos_analytics_browser_entry` ORDER BY `id` LIMIT 1'));
+        $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_browser_session`'));
+        $this->load([AnalyticsJournalRecord::wsConnectionAttach('earlier-connection', self::TOKEN, null, null, 25)]);
+        $this->assertSame([[self::TOKEN], [self::TOKEN]], $this->rows(
+            'SELECT b.`session_token` FROM `hilos_analytics_browser_entry` e
+             JOIN `hilos_analytics_ws_connection` c ON c.`id` = e.`ws_connection_id`
+             JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`',
+        ));
+    }
+
+    /** @return iterable<string, array{bool}> Whether source chronology matches load order */
+    public static function browserEntryFileOrders(): iterable
+    {
+        yield 'chronological file order' => [true];
+        yield 'reverse file order' => [false];
+    }
+
+    /** @throws HilosException When the journal cannot be loaded */
+    public function testMalformedAndOrphanedBrowserEntriesLeaveTheNeighboringArrivalIntact(): void
+    {
+        $entry = $this->browserEntry(self::ENTRY_KEY, self::ACCEPT_KEY, 0);
+        $missingField = $entry;
+        unset($missingField['utmMedium']);
+        $outcome = $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, -10),
+            $missingField,
+            [...$entry, 'entryKey' => self::ENTRY_KEY . "\n"],
+            [...$entry, 'acceptKey' => str_repeat('a', 101)],
+            [...$entry, 'ts' => '0'],
+            [...$entry, 'referrerDomain' => 'News.Example.'],
+            [...$entry, 'utmMedium' => ' Email '],
+            [...$entry, 'utmTerm' => str_repeat('é', 256)],
+            [...$entry, 'utmContent' => ['news']],
+            [...$entry, 'acceptKey' => 'unknown-connection'],
+            $entry,
+        ]);
+
+        $this->assertSame(11, $outcome->recordCount);
+        $this->assertSame([
+            AnalyticsJournalSkip::MALFORMED->value => 8,
+            AnalyticsJournalSkip::UNKNOWN_CONNECTION->value => 1,
+        ], $outcome->skipped);
+        $this->assertSame(
+            [[self::ENTRY_KEY, self::ACCEPT_KEY, '0', 'news.example', 'Newsletter', null, 'Spring', null, 'Feature']],
+            $this->browserEntries(),
+        );
+        $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_person_event`'));
+        $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_page_session`'));
+    }
+
+    /**
+     * @param string $key Browser arrival key
+     * @param string $acceptKey Connection key
+     * @param int $ts Receipt moment
+     * @return array<string, int|string|null> A browser entry with some known source fields
+     */
+    private function browserEntry(string $key, string $acceptKey, int $ts): array
+    {
+        $entry = AnalyticsBrowserEntry::fromBrowser(
+            'app.example', $key, 'News.Example.', 'Newsletter', null, 'Spring', null, 'Feature',
+        );
+        $this->assertNotNull($entry);
+
+        return AnalyticsJournalRecord::browserEntry($entry, $acceptKey, $ts);
+    }
+
+    /**
+     * @return list<list<?string>> Stored keys, connections, receipt moments and source fields
+     * @throws DatabaseException When the query fails
+     */
+    private function browserEntries(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(e.`entry_key`)), c.`accept_key`, e.`created_ts`, e.`referrer_domain`, e.`utm_source`,
+                e.`utm_medium`, e.`utm_campaign`, e.`utm_term`, e.`utm_content`
+            FROM `hilos_analytics_browser_entry` e
+            JOIN `hilos_analytics_ws_connection` c ON c.`id` = e.`ws_connection_id`
+            ORDER BY e.`entry_key`');
     }
 
     /**

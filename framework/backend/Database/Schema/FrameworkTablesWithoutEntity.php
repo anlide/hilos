@@ -78,6 +78,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_browser_session_user_agent_change' => ['changed_ts'],
             'hilos_analytics_browser_session_accept_language_change' => ['changed_ts'],
             'hilos_analytics_ws_connection' => ['opened_ts', 'closed_ts'],
+            'hilos_analytics_browser_entry' => ['created_ts'],
             'hilos_analytics_ws_connection_ipv4_change' => ['changed_ts'],
             'hilos_analytics_ws_connection_ipv6_change' => ['changed_ts'],
             'hilos_analytics_page_session' => ['opened_ts', 'closed_ts'],
@@ -181,6 +182,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'opened_ipv4' => AnonymizationStrategy::NULLIFY,
                 'opened_ipv6' => AnonymizationStrategy::NULLIFY,
             ],
+            'hilos_analytics_browser_entry' => AnonymizationStrategy::PURGE,
             'hilos_analytics_ws_connection_ipv4_change' => [
                 'old_ipv4' => AnonymizationStrategy::NULLIFY,
                 'new_ipv4' => AnonymizationStrategy::NULLIFY,
@@ -263,6 +265,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'changed_ts',
             ],
             'hilos_analytics_ws_connection' => ['id', 'browser_session_id', 'opened_ts', 'closed_ts'],
+            'hilos_analytics_browser_entry' => [],
             'hilos_analytics_ws_connection_ipv4_change' => ['id', 'ws_connection_id', 'changed_ts'],
             'hilos_analytics_ws_connection_ipv6_change' => ['id', 'ws_connection_id', 'changed_ts'],
             // `session_key` is a random name a process drew in memory for one page session, nothing more.

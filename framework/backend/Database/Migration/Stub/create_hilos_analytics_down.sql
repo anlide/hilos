@@ -15,6 +15,7 @@ DROP TABLE IF EXISTS `hilos_analytics_worker_session`;
 DROP TABLE IF EXISTS `hilos_analytics_page_session`;
 DROP TABLE IF EXISTS `hilos_analytics_ws_connection_ipv6_change`;
 DROP TABLE IF EXISTS `hilos_analytics_ws_connection_ipv4_change`;
+DROP TABLE IF EXISTS `hilos_analytics_browser_entry`;
 DROP TABLE IF EXISTS `hilos_analytics_ws_connection`;
 DROP TABLE IF EXISTS `hilos_analytics_browser_session_accept_language_change`;
 DROP TABLE IF EXISTS `hilos_analytics_browser_session_user_agent_change`;

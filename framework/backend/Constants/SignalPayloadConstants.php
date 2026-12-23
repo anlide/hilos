@@ -30,6 +30,27 @@ final class SignalPayloadConstants
     /** @var string Payload field key for the client-minted action request id (reply correlation) */
     public const string FIELD_REQUEST_ID = 'requestId';
 
+    /** Browser arrival key shared by repeated deliveries. */
+    public const string FIELD_ENTRY_KEY = 'entryKey';
+
+    /** DNS name of the site that referred the browser. */
+    public const string FIELD_REFERRER_DOMAIN = 'referrerDomain';
+
+    /** Campaign source. */
+    public const string FIELD_UTM_SOURCE = 'utmSource';
+
+    /** Campaign medium. */
+    public const string FIELD_UTM_MEDIUM = 'utmMedium';
+
+    /** Campaign name. */
+    public const string FIELD_UTM_CAMPAIGN = 'utmCampaign';
+
+    /** Campaign term. */
+    public const string FIELD_UTM_TERM = 'utmTerm';
+
+    /** Campaign content. */
+    public const string FIELD_UTM_CONTENT = 'utmContent';
+
     /** @var string Payload field key for a backend-authored action outcome sentence (success toast text) */
     public const string FIELD_MESSAGE = 'message';
 

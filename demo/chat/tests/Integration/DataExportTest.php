@@ -11,10 +11,11 @@ use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Hilos;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
-use Hilos\Core\Execution\ExecutionContext;
-use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsStore;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -27,12 +28,14 @@ use Hilos\HilosException;
 use JsonException;
 use PharData;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RecursiveIteratorIterator;
 
 /** The project seam includes only the author's messages and the rename target's history. */
 final class DataExportTest extends IntegrationTestCase
 {
-    /** Only the analytics tables insertPersonEvent() writes, children before dictionaries. */
+    /** Analytics tables written by the fixture, children before their parents. */
     private const array ANALYTICS_CLEANUP_ORDER = [
+        'hilos_analytics_browser_entry', 'hilos_analytics_ws_connection',
         'hilos_analytics_person_event', 'hilos_analytics_browser_session',
         'hilos_analytics_page', 'hilos_analytics_page_params', 'hilos_analytics_action_name',
     ];
@@ -198,6 +201,9 @@ final class DataExportTest extends IntegrationTestCase
 
         $store = new AnalyticsStore();
         $browserToken = 'shared-browser-' . bin2hex(random_bytes(8));
+        $sessionId = $store->ensureBrowserSession($browserToken, null, null, self::EVENT_MOMENT_MS - 1);
+        $guestSource = $this->storeBrowserEntry($store, $sessionId, 'guest-arrival', self::EVENT_MOMENT_MS - 1);
+        $store->setBrowserSessionIdentity($browserToken, 'user_id', (string)$aliceId, self::EVENT_MOMENT_MS);
         // Every Alice row has the same source moment: the second part needs the id tie-breaker.
         for ($row = 1; $row <= 501; $row++) {
             $store->insertPersonEvent(new AnalyticsPersonEvent(
@@ -209,12 +215,12 @@ final class DataExportTest extends IntegrationTestCase
             $browserToken, $olderId, null, 12, AnalyticsPersonEvent::PAGE_OPEN,
             null, 'chat', ['room' => 'mine'], '2001:db8::1', self::EVENT_MOMENT_MS + 502,
         ));
+        $store->setBrowserSessionIdentity($browserToken, 'user_id', (string)$bobId, self::EVENT_MOMENT_MS + 503);
         $store->insertPersonEvent(new AnalyticsPersonEvent(
             $browserToken, $bobId, $aliceId, 13, AnalyticsPersonEvent::ACTION, 'bob_action',
             null, null, '127.0.0.2', self::EVENT_MOMENT_MS + 503,
         ));
-        Database::sql('UPDATE `hilos_analytics_browser_session` SET `user_identity_type` = ?, `user_identity_value` = ?
-            WHERE `session_token` = ?', ['user_id', (string)$bobId, $browserToken]);
+        $bobSource = $this->storeBrowserEntry($store, $sessionId, 'bob-arrival', self::EVENT_MOMENT_MS + 504);
 
         $agent = $this->agent = new DataExportAgent();
         $this->startAgent($agent);
@@ -260,6 +266,61 @@ final class DataExportTest extends IntegrationTestCase
         self::assertSame('bob_action', $bobPart[0]['name']);
         self::assertSame($aliceId, $bobPart[0]['subjectUserId']);
         self::assertStringNotContainsString('alice_action', $bobArchive['analytics_person_000001.json']->getContent());
+        foreach ([$aliceArchive, $bobArchive] as $archive) {
+            foreach (new RecursiveIteratorIterator($archive) as $file) {
+                $contents = $file->getContent();
+                foreach ([...$guestSource, ...$bobSource] as $marker) {
+                    self::assertStringNotContainsStringIgnoringCase($marker, $contents, $file->getFilename());
+                }
+                foreach ([
+                    'entryKey', 'entry_key', 'referrerDomain', 'referrer_domain',
+                    'utmSource', 'utmMedium', 'utmCampaign', 'utmTerm', 'utmContent',
+                    'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+                ] as $field) {
+                    self::assertStringNotContainsString('"' . $field . '"', $contents, $file->getFilename());
+                }
+            }
+        }
+    }
+
+    /**
+     * @param AnalyticsStore $store Analytics fixture writer
+     * @param int $sessionId Browser session shared across the account switch
+     * @param string $marker Prefix distinguishing one source from another
+     * @param int $ts Receipt moment in Unix milliseconds
+     * @return list<string> Stored key, domain and labels to look for in the archives
+     * @throws HilosException When the arrival cannot be stored
+     */
+    private function storeBrowserEntry(AnalyticsStore $store, int $sessionId, string $marker, int $ts): array
+    {
+        $key = bin2hex(random_bytes(16));
+        $domain = $marker . '.example';
+        $source = $marker . '-source';
+        $medium = $marker . '-medium';
+        $campaign = $marker . '-campaign';
+        $term = $marker . '-term';
+        $content = $marker . '-content';
+        $entry = AnalyticsBrowserEntry::fromBrowser('https://chat.example', $key, $domain, $source, $medium, $campaign, $term, $content);
+        self::assertNotNull($entry);
+
+        $acceptKey = $marker . '-' . $key;
+        $store->openWsConnection($acceptKey, null, $ts);
+        $store->attachWsConnection($acceptKey, $sessionId, $ts);
+        self::assertNotNull($store->insertBrowserEntry($entry, $acceptKey, $ts));
+
+        $stored = Database::sql(
+            'SELECT LOWER(HEX(e.`entry_key`)) AS `entry_key`, e.`referrer_domain`, e.`utm_source`, e.`utm_medium`,
+                e.`utm_campaign`, e.`utm_term`, e.`utm_content`
+             FROM `hilos_analytics_browser_entry` e
+             JOIN `hilos_analytics_ws_connection` c ON c.`id` = e.`ws_connection_id`
+             WHERE c.`browser_session_id` = ? AND c.`accept_key` = ?',
+            [$sessionId, $acceptKey],
+        )->row();
+        $expected = [$key, $domain, $source, $medium, $campaign, $term, $content];
+        self::assertNotNull($stored);
+        self::assertSame($expected, array_values($stored));
+
+        return $expected;
     }
 
     /**

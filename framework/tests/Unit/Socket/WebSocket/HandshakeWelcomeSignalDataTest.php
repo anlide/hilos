@@ -34,6 +34,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
                 HandshakeWelcomeSignalData::SESSION_COOKIE_NAME => 'hilos_session_token',
                 HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN => null,
                 HandshakeWelcomeSignalData::PROJECT_TIME_ZONE => 'UTC',
+                'analyticsEnabled' => false,
                 HandshakeWelcomeSignalData::PROTECTED_MODE => [
                     HandshakeWelcomeSignalData::PROTECTED_MODE_ACTIVE => false,
                     HandshakeWelcomeSignalData::PROTECTED_MODE_OPERATION => null,
@@ -140,8 +141,25 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         ]);
 
         $this->assertFalse($restored->protectedModeActive);
+        $this->assertFalse($restored->analyticsEnabled);
         $this->assertNull($restored->protectedModeTitle);
         $this->assertNull($restored->protectedModeMessage);
+    }
+
+    public function testWelcomeCarriesEnabledAnalyticsThroughTheWirePayload(): void
+    {
+        $welcome = new HandshakeWelcomeSignalData('dev', 'hilos_session_token', null, 'UTC', analyticsEnabled: true);
+
+        $this->assertTrue(HandshakeWelcomeSignalData::fromArray($welcome->toArray())->analyticsEnabled);
+    }
+
+    public function testWelcomeRefusesNonBooleanAnalyticsFlag(): void
+    {
+        $welcome = new HandshakeWelcomeSignalData('dev', 'hilos_session_token', null, 'UTC');
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage('analyticsEnabled');
+
+        HandshakeWelcomeSignalData::fromArray([...$welcome->toArray(), 'analyticsEnabled' => null]);
     }
 
     public function testWelcomeFromArrayRefusesCopyThatIsNotText(): void

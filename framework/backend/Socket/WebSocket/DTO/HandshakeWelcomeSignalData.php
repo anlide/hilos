@@ -45,6 +45,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
     public const string SESSION_COOKIE_NAME = 'sessionCookieName';
     public const string SESSION_COOKIE_DOMAIN = 'sessionCookieDomain';
     public const string PROJECT_TIME_ZONE = 'projectTimeZone';
+    public const string ANALYTICS_ENABLED = 'analyticsEnabled';
     public const string PROTECTED_MODE = 'protectedMode';
     public const string PROTECTED_MODE_ACTIVE = 'active';
     public const string PROTECTED_MODE_OPERATION = 'operation';
@@ -78,6 +79,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
      *                                            the running application; null whenever no freeze
      *                                            holds and whenever one holds this connection out,
      *                                            which renders the surface instead
+     * @param bool $analyticsEnabled Whether this deployment collects analytics
      */
     public function __construct(
         public readonly string $build,
@@ -91,6 +93,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
         public readonly bool $protectedModeAcceptsPass = false,
         public readonly bool $protectedModePassIssued = false,
         public readonly ?string $protectedModeBannerMessage = null,
+        public readonly bool $analyticsEnabled = false,
     ) {
     }
 
@@ -104,6 +107,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
             self::SESSION_COOKIE_NAME => $this->sessionCookieName,
             self::SESSION_COOKIE_DOMAIN => $this->sessionCookieDomain,
             self::PROJECT_TIME_ZONE => $this->projectTimeZone,
+            self::ANALYTICS_ENABLED => $this->analyticsEnabled,
             self::PROTECTED_MODE => [
                 self::PROTECTED_MODE_ACTIVE => $this->protectedModeActive,
                 self::PROTECTED_MODE_OPERATION => $this->protectedModeOperation,
@@ -130,11 +134,12 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
      * The project time zone is required the same way the build is: absent or not a string,
      * the frame is refused. An empty string is still a string; the startup guard is what
      * refuses a zone the installation cannot use.
+     * An older welcome may omit the analytics flag, which defaults to false.
      *
      * @param array<string, mixed> $data Wire payload of one welcome
      * @return static Welcome restored from that payload
      * @throws InvalidFormatException When the welcome carries no build, session cookie name, project time zone,
-     *                                or protected-mode block, or carries an empty or non-string session cookie domain
+     *                                or protected-mode block, an invalid session cookie domain, or a non-boolean analytics flag
      */
     public static function fromArray(array $data): static
     {
@@ -163,6 +168,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
             protectedModeAcceptsPass: self::requireBool($protectedMode, self::PROTECTED_MODE_ACCEPTS_PASS),
             protectedModePassIssued: self::requireBool($protectedMode, self::PROTECTED_MODE_PASS_ISSUED),
             protectedModeBannerMessage: self::optionalString($protectedMode, self::PROTECTED_MODE_BANNER_MESSAGE),
+            analyticsEnabled: array_key_exists(self::ANALYTICS_ENABLED, $data) && self::requireBool($data, self::ANALYTICS_ENABLED),
         );
     }
 }

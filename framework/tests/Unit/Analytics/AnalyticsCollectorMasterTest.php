@@ -6,8 +6,10 @@ namespace Hilos\Tests\Unit\Analytics;
 
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsLossReason;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -152,6 +154,8 @@ final class AnalyticsCollectorMasterTest extends TestCase
     public function testFreezeKeepsTheConnectionMapAndRestoreForgetsIt(): void
     {
         $collector = new AnalyticsCollector();
+        $entry = AnalyticsBrowserEntry::fromBrowser(null, '0123456789abcdef0123456789abcdef');
+        $this->assertNotNull($entry);
         Hilos::$rt = new AnalyticsCollectorMasterTestRtContext();
         Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::fromRow([
             ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_ACTIVE,
@@ -163,34 +167,72 @@ final class AnalyticsCollectorMasterTest extends TestCase
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]));
         $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $entry);
         $collector->flush();
         $this->assertSame([], $this->records());
 
         Hilos::$rt = null;
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $entry);
         $this->assertNotNull($collector->logUserAction(self::ACCEPT_KEY, 'send', null));
         $collector->flush();
-        $this->assertSame([AnalyticsJournalRecord::TYPE_USER_ACTION],
-            array_column($this->records(), AnalyticsJournalRecord::KEY_TYPE));
+        $this->assertSame([AnalyticsJournalRecord::TYPE_BROWSER_ENTRY, AnalyticsJournalRecord::TYPE_USER_ACTION],
+            array_column($this->records(expectedRestoreLosses: 2), AnalyticsJournalRecord::KEY_TYPE));
 
         $collector->forgetReplacedDatabase();
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $entry);
         $this->assertNull($collector->logUserAction(self::ACCEPT_KEY, 'send', null));
+        $collector->flush();
+        $this->assertSame([], $this->records());
+    }
+
+    public function testBrowserEntryRequiresAnOpenConnectionButNoPage(): void
+    {
+        $collector = new AnalyticsCollector();
+        $entry = AnalyticsBrowserEntry::fromBrowser(null, '0123456789abcdef0123456789abcdef', utmMedium: 'email');
+        $this->assertNotNull($entry);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $entry);
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $entry);
+        $collector->closeWsConnection(self::ACCEPT_KEY);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $entry);
+        $collector->flush();
+
+        $records = $this->records();
+        $this->assertSame([
+            AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN,
+            AnalyticsJournalRecord::TYPE_BROWSER_ENTRY,
+            AnalyticsJournalRecord::TYPE_WS_CONNECTION_CLOSE,
+        ], array_column($records, AnalyticsJournalRecord::KEY_TYPE));
+        $this->assertIsInt($records[1]['ts']);
+        $this->assertSame([
+            't' => 'browser_entry', 'entryKey' => $entry->entryKey, 'acceptKey' => self::ACCEPT_KEY, 'ts' => $records[1]['ts'],
+            'referrerDomain' => null, 'utmSource' => null, 'utmMedium' => 'email', 'utmCampaign' => null,
+            'utmTerm' => null, 'utmContent' => null,
+        ], $records[1]);
     }
 
     /**
+     * @param int $expectedRestoreLosses Refused or discarded events reported by the batch
      * @return list<array<string, mixed>> Records sent to the node's journal agent
      */
-    private function records(): array
+    private function records(int $expectedRestoreLosses = 0): array
     {
         $records = [];
+        $restoreLosses = 0;
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
             $this->assertSame(HilosSignalConstants::ANALYTICS_JOURNAL_APPEND, $signal->signalName->getName());
             $this->assertInstanceOf(AgentSignalData::class, $signal->data);
             $batch = $signal->data->data;
             $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $batch);
+            foreach ($batch->losses as $loss) {
+                $this->assertSame(AnalyticsLossReason::RESTORE, $loss->reason);
+                $restoreLosses += $loss->events;
+            }
             foreach ($batch->lines as $line) {
                 $records[] = (array)json_decode($line, true);
             }
         }
+        $this->assertSame($expectedRestoreLosses, $restoreLosses);
         return $records;
     }
 }

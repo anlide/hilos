@@ -228,6 +228,19 @@ final class AnalyticsCollector
     }
 
     /**
+     * @param string $acceptKey Live WebSocket accept key
+     * @param AnalyticsBrowserEntry $entry Validated arrival on the connection
+     */
+    public function logBrowserEntry(string $acceptKey, AnalyticsBrowserEntry $entry): void
+    {
+        if (!array_key_exists($acceptKey, $this->connections)) {
+            return;
+        }
+
+        $this->record(AnalyticsJournalRecord::browserEntry($entry, $acceptKey, $this->nowTs()), null);
+    }
+
+    /**
      * Gives an already opened WebSocket connection the browser session it belongs to.
      *
      * This is the worker half of the handshake: the master recorded the connection without

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
@@ -347,6 +348,28 @@ final class WebSocketClientInboundLimitTest extends TestCase
         self::assertSame("\x81\x05first\x81\x06second" . self::CLOSE_FRAME, $written);
     }
 
+    public function testStoppingInputDuringReadLetsQueuedOutputFinish(): void
+    {
+        $client = $this->client();
+        $client->onTextMessage = static function () use ($client): void {
+            $client->stopReading();
+            $client->closeOnceWritten();
+        };
+        $frame = $client::browserTextFrame('hello');
+        $transport = $this->createMock(SocketTransportInterface::class);
+        $transport->method('read')->willReturnOnConsecutiveCalls($frame . $frame, '');
+        $transport->expects(self::once())->method('write')->with("\x81\x05ready")->willReturn(7);
+        new ReflectionProperty(AbstractClient::class, 'transport')->setValue($client, $transport);
+        $client->sendFrame('ready');
+
+        $client->read();
+
+        self::assertSame(['hello'], $client->textMessages);
+        self::assertFalse($client->shouldClose());
+        $client->write();
+        self::assertTrue($client->shouldClose());
+    }
+
     public function testOutboundWriteBufferCapFromEnvKeepsExactLimitAndClosesOneByteAbove(): void
     {
         $previousEnv = Hilos::$env;
@@ -626,6 +649,9 @@ final class InboundLimitTestClient extends WebSocketClientTestProbe
     /** @var list<string> Text payloads received at the application boundary */
     public array $textMessages = [];
 
+    /** @var (Closure(): void)|null Application callback run on text delivery */
+    public ?Closure $onTextMessage = null;
+
     /** Monotonic clock controlled by the test. */
     public int $nowMs = 0;
 
@@ -647,5 +673,6 @@ final class InboundLimitTestClient extends WebSocketClientTestProbe
     protected function onFrame(string $payload): void
     {
         $this->textMessages[] = $payload;
+        ($this->onTextMessage)?->__invoke();
     }
 }

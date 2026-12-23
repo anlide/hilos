@@ -157,7 +157,8 @@ In [The Chain](#the-chain), the source process timestamps events in Unix
 milliseconds. Its node journals them to a file and the cluster's single writer
 loads them into the raw `hilos_analytics_*` tables. Use source times for
 chronology. Neither arrival order across nodes nor file load time establishes
-when the events happened.
+when the events happened. For `browser_entry`, the receiving server sets `ts`
+in Unix milliseconds; the browser supplies no moment.
 
 The writer [loads a file](#loading) and marks its unique `(node_id, file_name)`
 in one transaction. After a rollback it can retry the file. If only the
@@ -174,36 +175,47 @@ Raw analytics rows do not expire automatically.
 ### 1. Following a link from an email
 
 nginx can serve the landing page itself. The app can replace the URL and
-reopen its socket independently. The [journal catalog](#the-records) has no
-event for the source of a site entry today.
+reopen its socket independently. `HilosConnection.sendAnalyticsEntry()` is the
+manual sender for a browser entry. Automatic reading of the original transition,
+key generation and redelivery are not in place yet (not in the code yet —
+HIL-2669).
 
-- Before the app replaces the landing URL, the browser takes only the external
-  referring domain and any available `utm_source`, `utm_medium`, `utm_campaign`,
-  `utm_term` and `utm_content` (not in the code yet — HIL-2669).
-- With analytics off, the browser neither collects nor sends these details
-  (not in the code yet — HIL-2669).
-- The browser records one entry for a link with `utm_medium=email` and no
-  known referring domain, even after resource requests, internal navigation
-  and a reconnect to another node (not in the code yet — HIL-2669).
-- The receiver keeps `utm_medium=email` with the domain unknown
-  (not in the code yet — HIL-2662).
-- With neither a domain nor campaign parameters, the source stays unknown
-  (not in the code yet — HIL-2662).
-- Exclude the full URL, unlisted parameters and action bodies from the entry
-  before writing the journal file (not in the code yet — HIL-2662).
-- Redelivery, even to another node after token rotation, leaves one entry with
-  its source time and browser session (not in the code yet — HIL-2662).
-- The link to the session survives a [rename or merge](#loading), while a new
-  arrival in the same session gives a second entry
-  (not in the code yet — HIL-2662).
-- Personal export includes a future site-arrival fact only when that specific
-  arrival is confirmed to belong to the person (not in the code yet — HIL-2662).
-- A match on a browser or browser session, even across token rotation, does not
-  confirm that attribution; a later account sign-in in the same browser alone
-  gives no right to an earlier guest or another person's arrival
-  (not in the code yet — HIL-2662).
-- A site entry implies neither account sign-in nor the start of a visit
-  (not in the code yet — HIL-2662).
+- The sender carries an `entryKey`, a candidate external `referrerDomain`, and
+  the five UTM labels `utmSource`, `utmMedium`, `utmCampaign`, `utmTerm` and
+  `utmContent`.
+  The server ties the accepted entry to the WebSocket connection that received
+  it and stamps `ts` in Unix milliseconds at receipt.
+- The [wire protocol](../frontend/wire-protocol.md#browser-analytics-entry-febe)
+  defines normalization of the referrer against the socket's Upgrade Origin
+  and of each UTM label. Missing, empty or invalid source fields become `null`
+  independently. An entry with every source field `null` is valid.
+- The journal receives only the fixed entry fields. It does not receive a full
+  URL or its unlisted parameters, extra frame fields, request parameters or an
+  action body.
+- With analytics disabled, a socket locked out by the current protected-mode
+  check, or collection held by a freeze, this frame does not produce an entry.
+  The manual sender returns `true` when it hands the frame to the socket.
+  Delivery and journal recording are unconfirmed.
+- Each independent arrival gets an `entryKey` made from 16 random bytes.
+  Redelivery after reconnect uses that same key, even on another node. The
+  next arrival through the same link gets a new key.
+- A repeated `entryKey` leaves one row. The row keeps the whole entry and its
+  connection from the earliest server receipt time; a repeat at the same time
+  leaves the stored row in place. File order, load time and browser click time
+  are not comparison inputs. A new arrival with a different key is a separate
+  row, even in the same browser session.
+- The entry stays linked to its WebSocket connection. The ordinary connection
+  attachment and session-rename handling can resolve that link later and keeps
+  it through token rotation and a session merge.
+- An entry does not confirm a participant, create a `person_event`, sign a
+  person in, open a page or start a visit. Personal copies remain based on
+  confirmed `person_event` rows; a shared browser session gives no access to an
+  earlier guest arrival or another person's activity.
+- Automatic collection will read only the source fields before the app replaces
+  the landing URL, retain one entry for a link with `utm_medium=email` and no
+  known referring domain through resource requests and internal navigation,
+  and retry after reconnect to another node. It will not collect or send those
+  details with analytics disabled (not in the code yet — HIL-2669).
 
 ### 2. Four HTTP requests without a session token
 
@@ -217,6 +229,16 @@ The four rows keep the request key, method, path, status, duration and source
 start and finish times. The collector omits arbitrary parameters and the body.
 Replaying a `request_key` in another file adds no row. Two independent but
 identical requests have different keys and give two rows.
+
+For a POST routed to an agent, the router starts the analytics description from
+the incoming HTTP request before it builds the agent DTO. The parked connection
+keeps that description, so it may retain the incoming session token even when
+the POST DTO carries `sessionToken: null`. The request is journaled once on its
+reply or on connection close before a reply; a close has a null status and a
+late reply adds nothing. The POST body, route and query parameters, values of
+headers selected only for delivery to the agent, and response body and headers
+are not recorded. `User-Agent` and `Accept-Language` follow their existing
+analytics handling.
 
 Without a valid token, `browser_session_id` is null. Available `User-Agent`
 and `Accept-Language` headers reach the journal but do not reach the database
@@ -290,16 +312,17 @@ Keep stored IP addresses off the analytics screen
   enabled selects `person_event` rows by the authenticated actor's `user_id`,
   including accounts merged into the requester even indirectly. A shared
   browser or a match on [the last person to sign in](#whose-browser-session-the-screen-names)
-  is insufficient. Guest activity, another person's activity and HTTP requests
-  without a session stay out.
+  is insufficient. Browser entries do not create `person_event` rows or enter
+  the personal copy. Guest activity, another person's activity and HTTP
+  requests without a session stay out.
 - **[Anonymized restore](backup-anonymization.md)** nulls connection addresses,
   masks User-Agent and language strings, hashes session tokens, aliases and
-  connection keys, and empties `hilos_analytics_person_event` entirely.
+  connection keys, and removes `hilos_analytics_browser_entry` and
+  `hilos_analytics_person_event` entirely.
 
 When adding fields, [classify them](backup-anonymization.md#adding-a-table-or-a-column)
 and provide compatible anonymization in the same schema change.
 
-- Site entry sources (not in the code yet — HIL-2662).
 - HTTP request details (not in the code yet — HIL-2663).
 - Saved setting changes (not in the code yet — HIL-2664).
 
@@ -319,6 +342,8 @@ A line is one JSON object and a line break, encoded with
 at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 `apiRequestKey` is 32 lowercase hex characters, drawn by the process
 (`RandomHelper::hex(16)`) and stored as `UNHEX()` in its binary key column.
+`entryKey` is a browser-provided 32-character lowercase hex key. In a
+`browser_entry` record, `ts` is the receiving server's millisecond receipt time.
 
 ```
 {"t":"journal","v":2,"node":"<nodeId>","openedTs":…}             first line of a new file, by the journal agent
@@ -339,6 +364,7 @@ at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 {"t":"page_session_close","key","ts"}
 {"t":"user_action","key","acceptKey","pageKey","action","payload","ts"}
 {"t":"api_request","key","sessionToken","method","path","params","userAgent","acceptLanguage","startedTs","status","durationMs","ts"}
+{"t":"browser_entry","entryKey","acceptKey","ts","referrerDomain","utmSource","utmMedium","utmCampaign","utmTerm","utmContent"}
 {"t":"ws_connection_attach","acceptKey","sessionToken","userAgent","acceptLanguage","ts"}
 {"t":"browser_session_rename","oldToken","newToken","ts"}
 {"t":"browser_session_identity","sessionToken","identityType","identityValue","ts"}
@@ -349,10 +375,11 @@ at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 
 The master's synchronous signal meta carries `userActionKey` or `apiRequestKey`;
 an agent response carries that key in its journal record. A parked HTTP request
-has no active capture while it waits. Older journal files may contain a masked
-object payload or null; newly collected actions and signals always write
-`payload: null`. An old payload that cannot be encoded travels as null and
-counts as `payload_dropped`.
+keeps its `api_request` description on the originating connection, but does not
+keep synchronous agent-action capture while it waits. Older journal files may
+contain a masked object payload or null; newly collected actions and signals
+always write `payload: null`. An old payload that cannot be encoded travels as
+null and counts as `payload_dropped`.
 The master's `ip`, `pageKey`,
 `params`, `sessionToken`, `userAgent`, `acceptLanguage`, `status` and `durationMs`
 are nullable where their builders say so.
@@ -430,6 +457,24 @@ writing SQL lives in `AnalyticsStore`; section SELECTs live in
   its key and replaces `page_params_id` on the existing row; it does not add a
   page-session row. A close also finds its key. An address change compares the
   stored current address, including a previous change loaded in another file.
+- A browser entry upserts by its `entryKey`. If a repeat has an earlier `ts`,
+  the store replaces the connection and all source fields together; an equal or
+  later `ts` leaves the stored row in place. File order, load time and browser
+  click time are not comparison inputs. The row points to the connection named
+  by `acceptKey`; its ordinary session attachment and rename handling can
+  resolve the session later and preserve the link through token rotation and a
+  merge. An unknown connection is skipped as `unknown_connection`.
+- `browser_entry` is part of journal version 2. Every field listed in
+  [The Records](#the-records) is required, including explicit `null` for
+  unknown source fields. The loader requires a nonempty `acceptKey` of up to
+  100 characters, an integer `ts` in Unix milliseconds and canonical
+  `entryKey` and source values as defined by the
+  [wire protocol](../frontend/wire-protocol.md#browser-analytics-entry-febe).
+  The Origin comparison has already happened at receipt. The loader checks
+  canonical form without consulting Origin again. It skips a record with
+  a missing or invalid field as `malformed` and continues reading the file.
+  Loading an older v2 file leaves it as written and does not infer a browser
+  entry from its other records.
 - Agent facts carry cause keys. Before each multi-row insert, the writer looks
   up known causes in one select per key column of that portion. An unknown cause
   leaves its fact's id column null while the fact stays. Inserting the cause

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalLoader;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
@@ -87,7 +88,14 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
     public function testTheVisitBeforeTheLoginFollowsTheSessionOntoItsNewToken(): void
     {
         $collector = new AnalyticsCollector();
+        $arrival = AnalyticsBrowserEntry::fromBrowser(
+            'app.example', '0123456789abcdef0123456789abcdef', 'news.example', utmMedium: 'Email',
+        );
+        $unknownSource = AnalyticsBrowserEntry::fromBrowser(null, 'fedcba9876543210fedcba9876543210');
+        $this->assertNotNull($arrival);
+        $this->assertNotNull($unknownSource);
         $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $arrival);
         $collector->attachWsConnectionToBrowserSession(self::ACCEPT_KEY, self::OLD_TOKEN, 'UA/1.0', 'en');
         $this->loadJournal($collector);
         $opened = $this->browserSessionIds();
@@ -95,6 +103,8 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
 
         $collector->renameBrowserSession(self::OLD_TOKEN, self::NEW_TOKEN);
         $collector->identifyBrowserSessionUser(self::NEW_TOKEN, self::USER_ID);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $arrival);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $unknownSource);
         $this->loadJournal($collector);
 
         // One row, still the one the visit accumulated on, now named by the new token and
@@ -102,6 +112,10 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         $this->assertSame($opened, $this->browserSessionIds());
         $this->assertSame(self::NEW_TOKEN, $this->tokenOf($opened[0]));
         $this->assertSame((string)self::USER_ID, $this->identityValueOf($opened[0]));
+        $this->assertSame([
+            ['accept_key' => self::ACCEPT_KEY, 'referrer_domain' => 'news.example', 'utm_medium' => 'Email'],
+            ['accept_key' => self::ACCEPT_KEY, 'referrer_domain' => null, 'utm_medium' => null],
+        ], $this->browserEntries(self::NEW_TOKEN));
     }
 
     /**
@@ -168,6 +182,20 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
     {
         $collector = new AnalyticsCollector();
         $loader = new AnalyticsJournalLoader(new AnalyticsStore());
+        $oldEntry = AnalyticsBrowserEntry::fromBrowser(
+            'app.example', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'old.example', utmMedium: 'Email',
+        );
+        $newEntry = AnalyticsBrowserEntry::fromBrowser(
+            'app.example', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'new.example', utmMedium: 'Social',
+        );
+        $lateEntry = AnalyticsBrowserEntry::fromBrowser(
+            'app.example', 'cccccccccccccccccccccccccccccccc', 'late.example', utmMedium: 'Referral',
+        );
+        $this->assertNotNull($oldEntry);
+        $this->assertNotNull($newEntry);
+        $this->assertNotNull($lateEntry);
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->logBrowserEntry(self::ACCEPT_KEY, $oldEntry);
         $collector->attachWsConnectionToBrowserSession(self::ACCEPT_KEY, self::OLD_TOKEN, 'old UA', null);
         $collector->logPersonEvent(new AnalyticsPersonEvent(
             self::OLD_TOKEN, self::USER_ID, null, 11, AnalyticsPersonEvent::ACTION, 'old_action',
@@ -176,6 +204,8 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         $request = $collector->startApiRequest(self::OLD_TOKEN, 'GET', '/before-login', null, null, null);
         $collector->finishApiRequest($request, 200, 1);
         $this->loadJournal($collector, $loader);
+        $collector->openWsConnection('new-connection', null);
+        $collector->logBrowserEntry('new-connection', $newEntry);
         $collector->attachWsConnectionToBrowserSession('new-connection', self::NEW_TOKEN, 'new UA', null);
         $collector->identifyBrowserSessionUser(self::NEW_TOKEN, self::USER_ID);
         $collector->logPersonEvent(new AnalyticsPersonEvent(
@@ -184,6 +214,8 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         ));
         $this->loadJournal($collector, $loader);
         $collector->renameBrowserSession(self::OLD_TOKEN, self::NEW_TOKEN);
+        $collector->openWsConnection('late-old-connection', null);
+        $collector->logBrowserEntry('late-old-connection', $lateEntry);
         $this->loadJournal($collector, $loader);
         $collector->attachWsConnectionToBrowserSession('late-old-connection', self::OLD_TOKEN, null, null);
         $this->loadJournal($collector, $loader);
@@ -200,6 +232,11 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         $browserSessionId = $this->browserSessionIds()[0];
         Database::sql('SELECT DISTINCT `browser_session_id` FROM `hilos_analytics_person_event`');
         $this->assertSame((string)$browserSessionId, (string)Database::field('browser_session_id'));
+        $this->assertSame([
+            ['accept_key' => self::ACCEPT_KEY, 'referrer_domain' => 'old.example', 'utm_medium' => 'Email'],
+            ['accept_key' => 'new-connection', 'referrer_domain' => 'new.example', 'utm_medium' => 'Social'],
+            ['accept_key' => 'late-old-connection', 'referrer_domain' => 'late.example', 'utm_medium' => 'Referral'],
+        ], $this->browserEntries(self::NEW_TOKEN));
         Database::sql('SELECT u.`value` FROM `hilos_analytics_browser_session` b
             JOIN `hilos_analytics_user_agent` u ON u.`id` = b.`current_user_agent_id`
             WHERE b.`id` = ?', [$this->browserSessionIds()[0]]);
@@ -236,6 +273,23 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         }
 
         return $ids;
+    }
+
+    /**
+     * @param string $token Expected owner of the connections
+     * @return list<array<string, ?string>> Sources that follow those connections
+     * @throws DatabaseException When the query fails
+     */
+    private function browserEntries(string $token): array
+    {
+        return Database::sql(
+            'SELECT c.`accept_key`, e.`referrer_domain`, e.`utm_medium`
+             FROM `hilos_analytics_browser_entry` e
+             JOIN `hilos_analytics_ws_connection` c ON c.`id` = e.`ws_connection_id`
+             JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`
+             WHERE b.`session_token` = ? ORDER BY e.`id`',
+            [$token],
+        )->rows();
     }
 
     /**

@@ -9,6 +9,7 @@
           "sessionCookieName": "hilos_session_token",
           "sessionCookieDomain": null,
           "projectTimeZone": "Europe/Kyiv",
+          "analyticsEnabled": true,
           "protectedMode": {
             "active": false,
             "operation": null,
@@ -30,6 +31,7 @@
           "sessionCookieName": "hilos_session_token",
           "sessionCookieDomain": "example.org",
           "projectTimeZone": "Europe/Kyiv",
+          "analyticsEnabled": false,
           "protectedMode": {
             "active": true,
             "operation": "restore",
@@ -51,6 +53,7 @@
           "sessionCookieName": "hilos_session_token",
           "sessionCookieDomain": null,
           "projectTimeZone": "Europe/Kyiv",
+          "analyticsEnabled": false,
           "protectedMode": {
             "active": false,
             "operation": "restore",

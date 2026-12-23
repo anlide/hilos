@@ -95,6 +95,7 @@ export type ParsedSignal =
       sessionCookieDomain: string | undefined
       /** Project time zone from the welcome; absent, or dropped when the field is empty or not a string. */
       projectTimeZone: string | undefined
+      analyticsEnabled: boolean
       protectedMode: ProtectedModeStatus
       envelope: SignalEnvelope
     }
@@ -381,6 +382,7 @@ export function parseSignalValue(
           sessionCookieName: data.data.sessionCookieName,
           sessionCookieDomain: data.data.sessionCookieDomain ?? undefined,
           projectTimeZone: data.data.projectTimeZone,
+          analyticsEnabled: data.data.analyticsEnabled === true,
           protectedMode: toProtectedModeStatus(data.data.protectedMode),
           envelope: envelope.data,
         },

@@ -104,6 +104,36 @@ class WebSocketClientTestProbe extends WebSocketClient
     }
 
     /**
+     * @param ?string $origin Origin header the browser sends
+     * @param string $nextBytes Optional first frame already in the read buffer
+     */
+    public function feedBrowserUpgrade(?string $origin, string $nextBytes = ''): void
+    {
+        $key = base64_encode('0123456789abcdef');
+        $head = "GET /ws HTTP/1.1\r\n"
+            . "Host: ws.example\r\n"
+            . "Upgrade: websocket\r\n"
+            . "Connection: Upgrade\r\n";
+        if ($origin !== null) {
+            $head .= "Origin: {$origin}\r\n";
+        }
+        $this->feed($head . "Sec-WebSocket-Key: {$key}\r\nSec-WebSocket-Version: 13\r\n\r\n" . $nextBytes);
+    }
+
+    /**
+     * @param string $payload Text payload of up to 65535 bytes
+     * @return string Final masked frame as received from the browser
+     */
+    public static function browserTextFrame(string $payload): string
+    {
+        $length = strlen($payload);
+        $mask = 'mask';
+        $lengthBytes = $length <= 125 ? chr(0x80 | $length) : "\xfe" . pack('n', $length);
+
+        return "\x81" . $lengthBytes . $mask . ($payload ^ str_repeat($mask, intdiv($length + 3, 4)));
+    }
+
+    /**
      * @return string Bytes queued for the client so far (e.g. the 101 response)
      */
     public function outboundBytes(): string

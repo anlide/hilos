@@ -53,6 +53,7 @@ export const handshakeSignalDataSchema = z.looseObject({
   sessionCookieName: z.string().min(1).optional().catch(undefined),
   sessionCookieDomain: z.string().min(1).nullable().optional().catch(undefined),
   projectTimeZone: z.string().min(1).optional().catch(undefined),
+  analyticsEnabled: z.boolean().optional().catch(undefined),
   protectedMode: protectedModeBlockSchema.optional().catch(undefined),
 })
 

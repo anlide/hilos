@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20261222121537514216_HIL-2662_browser_entry",
+    "parts": [
+        {
+            "unit": "analytics",
+            "up": "analytics.sql",
+            "down": "analytics_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261109185924000000_HIL-1927_analytics_signed_moments",
+                    "unit": "analytics"
+                }
+            ],
+            "afterStubUpSha256": "e125d0833745969b6e0ff555fb35b9652cd3ed414d280256f983f7166adcb63e",
+            "afterStubDownSha256": "fc5280bf81a6007de6f5ecf688dc7e98b5ee00552183f3a280a1a305cde31a93"
+        }
+    ]
+}

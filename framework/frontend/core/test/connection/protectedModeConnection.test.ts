@@ -80,10 +80,14 @@ const VERIFYING = JSON.stringify({
 })
 
 /** A welcome frame carrying the freeze block a reconnect would come back to. */
-function welcome(protectedMode: Record<string, unknown>): string {
+function welcome(
+  protectedMode: Record<string, unknown>,
+  build = 'build-a',
+  analyticsEnabled?: boolean,
+): string {
   return JSON.stringify({
     type: 'handshake',
-    data: { build: 'build-a', protectedMode },
+    data: { build, protectedMode, analyticsEnabled },
   })
 }
 
@@ -236,12 +240,13 @@ describe('the connection sends nothing while the freeze holds', () => {
 
 describe('lifting the mode reloads the document', () => {
   /** Bundle wired to a scripted socket, with the reload handler replaced by a spy. */
-  function openBundle() {
+  function openBundle(onBuildMismatch?: () => void) {
     const onProtectedModeLift = vi.fn()
     MockWebSocket.instances = []
     const bundle = createHilosConnection({
       url: 'ws://test/ws',
       webSocketFactory: (url) => new MockWebSocket(url),
+      onBuildMismatch,
       onProtectedModeLift,
     })
     bundle.connection.connect()
@@ -344,6 +349,73 @@ describe('lifting the mode reloads the document', () => {
     MockWebSocket.last.emit('open')
     MockWebSocket.last.emit('message', { data: welcome({ active: false }) })
 
+    expect(onProtectedModeLift).toHaveBeenCalledTimes(1)
+  })
+
+  it('announces the lift from the current socket after a build callback reconnects', () => {
+    const notifications: string[] = []
+    let replacedSocket = false
+    const { connection, onProtectedModeLift, socket } = openBundle(() => {
+      expect(connection.protectedMode).toMatchObject({
+        active: false,
+        acceptsPass: false,
+      })
+      expect(
+        connection.sendAnalyticsEntry({
+          entryKey: 'fedcba9876543210fedcba9876543210',
+          referrerDomain: null,
+          utmSource: null,
+          utmMedium: null,
+          utmCampaign: null,
+          utmTerm: null,
+          utmContent: null,
+        }),
+      ).toBe(true)
+      notifications.push('buildMismatch')
+      if (!replacedSocket) {
+        replacedSocket = true
+        connection.close()
+        connection.connect()
+      }
+    })
+    socket.emit('message', {
+      data: welcome({ active: false, acceptsPass: true }),
+    })
+    expect(connection.protectedMode.acceptsPass).toBe(true)
+
+    connection.on('protectedMode', (status) => {
+      expect(status).toMatchObject({ active: false, acceptsPass: false })
+      notifications.push('protectedMode')
+    })
+    connection.on('handshake', () => notifications.push('handshake'))
+
+    const lifted = welcome({ active: false }, 'build-b', true)
+    connection.close()
+    connection.connect()
+    MockWebSocket.last.emit('open')
+    MockWebSocket.last.emit('message', { data: lifted })
+
+    expect(notifications).toEqual(['buildMismatch'])
+    expect(onProtectedModeLift).not.toHaveBeenCalled()
+
+    const current = MockWebSocket.last
+    current.emit('open')
+    current.emit('message', { data: lifted })
+
+    expect(notifications).toEqual([
+      'buildMismatch',
+      'buildMismatch',
+      'protectedMode',
+      'handshake',
+    ])
+    expect(onProtectedModeLift).toHaveBeenCalledTimes(1)
+
+    connection.close()
+    connection.connect()
+    MockWebSocket.last.emit('open')
+    MockWebSocket.last.emit('message', { data: lifted })
+
+    expect(notifications.slice(4)).toEqual(['buildMismatch', 'handshake'])
     expect(onProtectedModeLift).toHaveBeenCalledTimes(1)
   })
 })
@@ -520,6 +592,10 @@ describe('the first frame waits for the answer it is about to draw', () => {
 
   it('lets go on the welcome, with the freeze already readable', () => {
     const { connection, socket, releases } = openHinted()
+    const notifications: string[] = []
+    connection.on('protectedMode', () => notifications.push('protectedMode'))
+    connection.on('handshake', () => notifications.push('handshake'))
+    connection.on('firstFrameHold', () => notifications.push('firstFrameHold'))
 
     socket.emit('message', {
       data: welcome({
@@ -533,6 +609,11 @@ describe('the first frame waits for the answer it is about to draw', () => {
     expect(connection.firstFrameHeld).toBe(false)
     expect(releases).toEqual([false])
     expect(connection.protectedMode.active).toBe(true)
+    expect(notifications).toEqual([
+      'protectedMode',
+      'handshake',
+      'firstFrameHold',
+    ])
   })
 
   it('lets go on a welcome that reports no freeze at all', () => {

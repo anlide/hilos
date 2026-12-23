@@ -11,6 +11,7 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Constants\WebSocketConstants;
+use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -24,7 +25,7 @@ use ReflectionProperty;
 /**
  * Unit tests for the framework handshake welcome frame and the minted accept key.
  *
- * The welcome `{type: 'handshake', data: {build, sessionCookieName, sessionCookieDomain, projectTimeZone, protectedMode}}`
+ * The welcome carries the build, cookie settings, project time zone, analytics availability and protected mode. It
  * must be the first frame behind the 101 response; the accept key must be a random
  * server-minted identifier, not the client-derivable RFC 6455 Sec-WebSocket-Accept
  * value. With no protected-mode runtime mounted the freeze flag reads inert (false).
@@ -37,6 +38,8 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
     private const string INITIATOR_SESSION_TOKEN = '0123456789abcdef0123456789abcdef';
 
     private ?SignalRouter $previousSignalRouter = null;
+
+    private ?AnalyticsCollector $previousCollector = null;
 
     private ?EnvAccessor $previousEnv = null;
 
@@ -51,6 +54,8 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
     {
         $this->previousSignalRouter = Hilos::$sr;
         Hilos::$sr = new SignalRouter();
+        $this->previousCollector = Hilos::$ac;
+        Hilos::$ac = null;
         $this->previousEnv = Hilos::$env;
         Hilos::$env = new EnvAccessor();
         $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
@@ -66,6 +71,7 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
     protected function tearDown(): void
     {
         Hilos::$sr = $this->previousSignalRouter;
+        Hilos::$ac = $this->previousCollector;
         Hilos::$env = $this->previousEnv;
         Hilos::$cluster = $this->previousCluster;
         Hilos::$rt = $this->previousRt;
@@ -90,6 +96,7 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
                     'sessionCookieName' => SessionCookieName::resolve(),
                     'sessionCookieDomain' => null,
                     'projectTimeZone' => TimeConstants::UTC_TIME_ZONE,
+                    'analyticsEnabled' => false,
                     'protectedMode' => [
                         'active' => false,
                         'operation' => null,
@@ -187,15 +194,18 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         WireContract::read('frame/handshake.json')->prove([
             'free' => function (WireContractCase $case): void {
                 Hilos::$rt = null;
+                Hilos::$ac = new AnalyticsCollector();
                 $case->assertSent($this->firstFrameTextAfter101($this->handshakenProbe()->outboundBytes()));
             },
             'locked-out' => function (WireContractCase $case): void {
+                Hilos::$ac = null;
                 $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE);
                 putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
                 $case->assertSent($this->firstFrameTextAfter101($this->handshakenProbe(host: 'ws.example.org:8092')->outboundBytes()));
                 putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
             },
             'admitted' => function (WireContractCase $case): void {
+                Hilos::$ac = null;
                 $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING, [hash('sha256', 'pass')], self::INITIATOR_SESSION_TOKEN);
                 $case->assertSent($this->firstFrameTextAfter101(
                     $this->handshakenProbe(sessionToken: self::INITIATOR_SESSION_TOKEN)->outboundBytes(),

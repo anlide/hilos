@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "all-fields": {
+      "from": "browser",
+      "frame": {
+        "type": "analytics_entry",
+        "entryKey": "0123456789abcdef0123456789abcdef",
+        "referrerDomain": "news.example",
+        "utmSource": "Newsletter",
+        "utmMedium": "Email",
+        "utmCampaign": "Spring Preview",
+        "utmTerm": "Été",
+        "utmContent": "Feature"
+      }
+    },
+    "unknown": {
+      "from": "browser",
+      "frame": {
+        "type": "analytics_entry",
+        "entryKey": "fedcba9876543210fedcba9876543210",
+        "referrerDomain": null,
+        "utmSource": null,
+        "utmMedium": null,
+        "utmCampaign": null,
+        "utmTerm": null,
+        "utmContent": null
+      }
+    }
+  }
+}

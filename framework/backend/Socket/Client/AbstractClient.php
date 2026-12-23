@@ -63,7 +63,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
     protected bool $closeWhenOutputDrained = false;
 
     /** Discard bounded portions of input without parsing; queued output continues until EOF or a real read error. */
-    private bool $readingStopped = false;
+    protected private(set) bool $readingStopped = false;
 
     /** @var SocketTransportInterface What carries the bytes: the bare socket, or a TLS session over it */
     private SocketTransportInterface $transport;

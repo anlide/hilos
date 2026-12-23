@@ -20,6 +20,7 @@ use Hilos\Database\Database;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\SqlParamCollection;
+use Hilos\Utils\Helpers\RandomHelper;
 
 /**
  * Integration test: the collected PII registry against the demo's live schema.
@@ -212,6 +213,56 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             // this schema is empty after a reset. One row of the demo's own is enough to also
             // prove the pass rewrites rather than passes over.
             $this->assertSame('User ' . $probeId, self::probeUserName($probeId));
+        } finally {
+            Database::transactionRollback();
+        }
+    }
+
+    /** A populated browser entry is removed whole while its connection survives. */
+    public function testAnonymizationPurgesBrowserEntriesAndKeepsConnections(): void
+    {
+        $table = 'hilos_analytics_browser_entry';
+        $registry = PiiRegistry::collect();
+        $this->assertTrue($registry->isPurged(self::CONNECTION_INDEX, $table));
+
+        Database::transactionStart();
+        try {
+            Database::sql(
+                'INSERT INTO `hilos_analytics_ws_connection` (`accept_key`, `opened_ts`) VALUES (?, ?)',
+                [RandomHelper::secureHex(16), 1700000000000],
+            );
+            $connectionId = Database::lastInsertId();
+            $entryKey = '00112233445566778899aabbccddeeff';
+            Database::sql(
+                'INSERT INTO `hilos_analytics_browser_entry` '
+                . '(`entry_key`, `ws_connection_id`, `created_ts`, `referrer_domain`, '
+                . '`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`) '
+                . 'VALUES (UNHEX(?), ?, ?, ?, ?, ?, ?, ?, ?)',
+                [$entryKey, $connectionId, 1700000000123, 'referrer.example', 'source', 'medium', 'campaign', 'term', 'content'],
+            );
+            $entryId = Database::lastInsertId();
+            $entry = Database::sql('SELECT * FROM `hilos_analytics_browser_entry` WHERE `id` = ?', [$entryId])->row();
+            $this->assertNotNull($entry);
+            $this->assertSame([
+                'id' => (string) $entryId,
+                'entry_key' => hex2bin($entryKey),
+                'ws_connection_id' => (string) $connectionId,
+                'created_ts' => '1700000000123',
+                'referrer_domain' => 'referrer.example',
+                'utm_source' => 'source',
+                'utm_medium' => 'medium',
+                'utm_campaign' => 'campaign',
+                'utm_term' => 'term',
+                'utm_content' => 'content',
+            ], array_map('strval', $entry));
+            $readConnection = 'SELECT * FROM `hilos_analytics_ws_connection` WHERE `id` = ?';
+            $before = Database::sql($readConnection, [$connectionId])->row();
+            $this->assertNotNull($before);
+
+            Database::sqlRun(new AnonymizationSqlBuilder(self::TEST_SALT)->purgeStatement($table));
+
+            $this->assertSame([], Database::sql('SELECT `id` FROM `hilos_analytics_browser_entry` LIMIT 1')->rows());
+            $this->assertSame($before, Database::sql($readConnection, [$connectionId])->row());
         } finally {
             Database::transactionRollback();
         }

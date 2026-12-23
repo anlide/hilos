@@ -11,6 +11,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
+use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Socket\Worker\WorkerCircleOutput;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -322,6 +323,8 @@ final class StandaloneProtectedModeTest extends TestCase
             }
         });
         [$client, $wire] = $this->startWindowWelcome($loop, $manager, 'fedcba9876543210fedcba9876543210', null);
+        $collector = Hilos::$ac;
+        Hilos::$ac = new AnalyticsCollector();
         try {
             $workBytes = 0;
             for ($turn = 0; $turn < 128 && !$client->handshakeDone(); ++$turn) {
@@ -357,6 +360,7 @@ final class StandaloneProtectedModeTest extends TestCase
             self::assertSame(SignalTypeConstants::HANDSHAKE, $welcome['type']);
             self::assertSame($operation, $welcome['data']['protectedMode']['operation']);
             self::assertTrue($welcome['data']['protectedMode']['active']);
+            self::assertTrue($welcome['data']['analyticsEnabled']);
             $notice = $this->mode->captureWindowLockoutRule();
             self::assertInstanceOf(Closure::class, $notice);
             self::assertTrue($notice($client->acceptKey, $client->sessionTokenHash));
@@ -368,6 +372,7 @@ final class StandaloneProtectedModeTest extends TestCase
             $loop->close();
             Hilos::$sr = $router;
             Hilos::$env = $environment;
+            Hilos::$ac = $collector;
         }
     }
 

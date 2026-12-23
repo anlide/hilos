@@ -5,20 +5,28 @@
 import {
   FIELD_ACTION,
   FIELD_DATA,
+  FIELD_ENTRY_KEY,
   FIELD_FACETS,
   FIELD_FILTER,
   FIELD_GROUP,
   FIELD_LIMIT,
   FIELD_PAGE,
+  FIELD_REFERRER_DOMAIN,
   FIELD_RENDERED,
   FIELD_ROW_KEY,
   FIELD_REQUEST_ID,
   FIELD_SORT,
   FIELD_TABLE_KEY,
   FIELD_TYPE,
+  FIELD_UTM_CAMPAIGN,
+  FIELD_UTM_CONTENT,
+  FIELD_UTM_MEDIUM,
+  FIELD_UTM_SOURCE,
+  FIELD_UTM_TERM,
   KEEPALIVE_TEXT_PING,
   PROTECTED_MODE_PASS_PARAM,
   SIGNAL_TYPE_ACTION,
+  SIGNAL_TYPE_ANALYTICS_ENTRY,
   SIGNAL_TYPE_GROUP_SUBSCRIBE,
   SIGNAL_TYPE_GROUP_UNSUBSCRIBE,
   SIGNAL_TYPE_PAGE_MOVED,
@@ -100,6 +108,45 @@ import { readBrowserTimeZone } from '../timeZone/timeZoneBrowser.js'
 
 export type ConnectionState =
   'connecting' | 'connected' | 'reconnecting' | 'disconnected'
+
+/** Normalize a standalone DNS name. The server compares it with the Upgrade Origin. */
+function normalizeReferrerDomain(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const domain = value.endsWith('.') ? value.slice(0, -1) : value
+  if (domain.length > 253) return null
+  const labels = domain.split('.')
+  if (
+    !labels.every((label) =>
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label),
+    )
+  )
+    return null
+  if (
+    labels.length === 4 &&
+    labels.every(
+      (label) => /^(?:0|[1-9][0-9]{0,2})$/.test(label) && Number(label) <= 255,
+    )
+  ) {
+    return null
+  }
+  return domain.toLowerCase()
+}
+
+/** Match the individual campaign label checks in PHP AnalyticsBrowserEntry. */
+function normalizeCampaignLabel(value: unknown): string | null {
+  if (typeof value !== 'string' || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(value))
+    return null
+  const label = value.replace(/^\p{Zs}+|\p{Zs}+$/gu, '')
+  if (label === '' || Array.from(label).length > 255) return null
+  if (
+    /[/\\?#]|\b[a-z][a-z0-9+.-]*:[^\s]|[&;]\s*[^\s&;=]+\s*=|%(?:23|26|2f|3a|3b|3d|3f|40|5b|5c|5d)/iu.test(
+      label,
+    )
+  ) {
+    return null
+  }
+  return label
+}
 
 /**
  * The place in a table's own order a window is taken from: the value it carries in every
@@ -643,6 +690,8 @@ export class HilosConnection {
   private sessionCookieDomainValue: string | undefined
   /** Project time zone from the last welcome; cleared when a welcome omits the field. */
   private projectTimeZoneValue: string | undefined
+  /** Capability announced by the current socket's welcome. */
+  private analyticsEnabled = false
   /**
    * Correlation ids of the tracked actions this socket has sent and not seen answered.
    * The transport's own count of what is still on the wire — the reply lifecycle keeps
@@ -673,6 +722,9 @@ export class HilosConnection {
   /** Synchronous deliveries still dispatching on this connection instance. */
   private deliveryDepth = 0
   private protectedModeStatus: ProtectedModeStatus = PROTECTED_MODE_INACTIVE
+  /** Last status delivered to listeners across this connection's sockets. */
+  private publishedProtectedModeStatus: ProtectedModeStatus =
+    PROTECTED_MODE_INACTIVE
   private rtStalenessStatus: RtStalenessStatus = RT_STALENESS_FRESH
   /**
    * Whether the current repair is a dragging one. A pure function of
@@ -1171,6 +1223,44 @@ export class HilosConnection {
   }
 
   /**
+   * Send one browser arrival on an enabled connection. Automatic collection
+   * will call this method in HIL-2669.
+   *
+   * @param entry The caller's arrival key and individual source fields.
+   * @returns Whether the frame was sent on the current socket.
+   */
+  sendAnalyticsEntry(entry: {
+    entryKey: string
+    referrerDomain: string | null
+    utmSource: string | null
+    utmMedium: string | null
+    utmCampaign: string | null
+    utmTerm: string | null
+    utmContent: string | null
+  }): boolean {
+    const { entryKey } = entry
+    if (
+      !this.analyticsEnabled ||
+      typeof entryKey !== 'string' ||
+      !/^[0-9a-f]{32}$/.test(entryKey)
+    )
+      return false
+
+    return this.send(
+      JSON.stringify({
+        [FIELD_TYPE]: SIGNAL_TYPE_ANALYTICS_ENTRY,
+        [FIELD_ENTRY_KEY]: entryKey,
+        [FIELD_REFERRER_DOMAIN]: normalizeReferrerDomain(entry.referrerDomain),
+        [FIELD_UTM_SOURCE]: normalizeCampaignLabel(entry.utmSource),
+        [FIELD_UTM_MEDIUM]: normalizeCampaignLabel(entry.utmMedium),
+        [FIELD_UTM_CAMPAIGN]: normalizeCampaignLabel(entry.utmCampaign),
+        [FIELD_UTM_TERM]: normalizeCampaignLabel(entry.utmTerm),
+        [FIELD_UTM_CONTENT]: normalizeCampaignLabel(entry.utmContent),
+      }),
+    )
+  }
+
+  /**
    * Send one raw binary frame — the `frame_binary` upload channel of
    * wire-protocol.md. Requires Hilos to be `connected` and outside protected mode.
    * A dropped upload restarts. Callers stream a file as a sequence of these once
@@ -1600,6 +1690,7 @@ export class HilosConnection {
 
   private openSocket(): void {
     const generation = ++this.generation
+    this.analyticsEnabled = false
     const socket = this.webSocketFactory(this.socketUrl())
     this.socket = socket
     socket.addEventListener('open', () => {
@@ -2022,7 +2113,10 @@ export class HilosConnection {
     signal: HandshakeSignal,
     isCurrent: () => boolean,
   ): void {
+    // Apply the welcome's send admission before notifying listeners.
+    this.analyticsEnabled = signal.analyticsEnabled
     this.buildValue = signal.build
+    this.syncProtectedMode(signal.protectedMode)
     const expected = this.expectedBuild ?? this.latchedBuild
     if (expected === undefined) {
       this.latchedBuild = signal.build
@@ -2043,16 +2137,21 @@ export class HilosConnection {
     // An omitted zone is an answer, unlike the cookie above: a welcome that
     // names none clears the zone the previous welcome stored.
     this.projectTimeZoneValue = signal.projectTimeZone
-    // A reconnect lands here: the welcome is how a connection that came back
-    // learns the freeze it slept through, or that it is over.
-    this.syncProtectedMode(signal.protectedMode, isCurrent)
+    // A build listener can replace the socket after admission has changed.
+    // The next welcome still owes listeners any status they have yet to see.
+    if (
+      !isSameProtectedModeStatus(
+        this.publishedProtectedModeStatus,
+        this.protectedModeStatus,
+      )
+    ) {
+      this.publishProtectedMode(isCurrent)
+    }
     if (!isCurrent()) return
     this.rememberMaintenance(signal.protectedMode)
     this.emitter.emit('handshake', signal, isCurrent)
     if (!isCurrent()) return
-    // Last, so that a shell woken by this release reads a connection that has
-    // already taken the welcome in: the freeze it is about to draw is the one
-    // stored two lines above, not the one from before the frame.
+    // Release the shell after the welcome state and notifications are ready.
     this.releaseFirstFrame(isCurrent)
   }
 
@@ -2179,21 +2278,27 @@ export class HilosConnection {
     this.keepPassWhileTheWindowIsOpen(signal.state)
     this.rememberMaintenance(signal.state)
     this.protectedModeStatus = signal.state
-    this.emitter.emit('protectedMode', signal.state)
+    this.publishProtectedMode()
+  }
+
+  private publishProtectedMode(isCurrent?: () => boolean): void {
+    this.publishedProtectedModeStatus = this.protectedModeStatus
+    this.emitter.emit(
+      'protectedMode',
+      this.publishedProtectedModeStatus,
+      isCurrent,
+    )
   }
 
   /**
-   * Stores the state a welcome re-announced, emitting only when it changed.
+   * Stores the state a welcome re-announced before notifying listeners.
    *
    * This is also where a presented pass gets its answer. A frozen node has no agent
    * left to compose a refusal, so a wrong key is answered by the welcome that comes
    * back still locking this connection out — and that silence is what becomes
    * `passRejected`, rather than being left to look like nothing happened.
    */
-  private syncProtectedMode(
-    status: ProtectedModeStatus,
-    isCurrent: () => boolean,
-  ): void {
+  private syncProtectedMode(status: ProtectedModeStatus): void {
     const answered: ProtectedModeStatus =
       status.active && this.presentedPass !== undefined
         ? { ...status, passRejected: true }
@@ -2203,14 +2308,9 @@ export class HilosConnection {
     // welcome that still locks this connection out, and that welcome describes a
     // window which is very much open.
     this.keepPassWhileTheWindowIsOpen(answered)
-    if (
-      !isCurrent() ||
-      isSameProtectedModeStatus(this.protectedModeStatus, answered)
-    ) {
-      return
-    }
+    if (isSameProtectedModeStatus(this.protectedModeStatus, answered)) return
+
     this.protectedModeStatus = answered
-    this.emitter.emit('protectedMode', answered, isCurrent)
   }
 
   /**
@@ -2320,6 +2420,7 @@ export class HilosConnection {
   }
 
   private closeSocket(): void {
+    this.analyticsEnabled = false
     if (this.socket === null) {
       return
     }

@@ -205,7 +205,7 @@ The first frame the server sends on every connection — directly behind the 101
 upgrade response, before anything else — is the framework welcome:
 
 ```json
-{"type": "handshake", "data": {"build": "<HILOS_BUILD_TIMESTAMP>", "projectTimeZone": "<HILOS_PROJECT_TIME_ZONE>"}}
+{"type": "handshake", "data": {"build": "<HILOS_BUILD_TIMESTAMP>", "projectTimeZone": "<HILOS_PROJECT_TIME_ZONE>", "analyticsEnabled": true}}
 ```
 
 `build` is the daemon's `HILOS_BUILD_TIMESTAMP` environment value (`dev` when
@@ -219,6 +219,53 @@ field, an empty string, and a non-string value are all accepted: the welcome
 is kept, and `HilosConnection.projectTimeZone` stays `undefined`. The getter
 stores the last welcome's zone and clears it when a later welcome omits the
 field.
+
+Current welcomes also carry the required boolean `analyticsEnabled`, which is
+true when the server has an analytics collector. Older welcomes may omit it;
+the client enables the capability only for the strict value `true`. The value
+belongs to the current socket: opening or closing a socket clears it, and that
+socket's welcome sets it. This capability does not override the server's live
+protected-mode admission check or the collector's separate freeze check.
+
+### Browser analytics entry (FE→BE)
+
+`analytics_entry` is a browser-to-server text frame with these seven fields in
+addition to `type`:
+
+- `entryKey` encodes 16 random bytes as exactly 32 lowercase hexadecimal
+  characters for each independent arrival. Redelivery of that arrival uses
+  the same key after reconnect, including to a different node. A later arrival
+  through the same link gets a new key. Within the common inbound limits, the
+  server skips a message whose key is missing or malformed without closing the
+  socket.
+- `referrerDomain` accepts a standalone ASCII DNS name, including punycode,
+  with labels of 1–63 letters, digits or interior hyphens. The canonical
+  form removes the final dot, uses lowercase and has at most 253 characters.
+  The server retains it only when the current socket's Upgrade has a known
+  HTTP(S) Origin and the complete canonical hosts differ, ignoring the Origin
+  port. A missing or unusable Origin makes the referrer unknown. IP literals,
+  ports, paths, query parameters and full URLs are invalid as referrer domains.
+- `utmSource`, `utmMedium`, `utmCampaign`, `utmTerm` and `utmContent` each
+  accept one text value of 1–255 Unicode characters after trimming leading
+  and trailing spaces, with case preserved. A URL, path, query or fragment,
+  joined parameter pairs, percent-encoded URL delimiters, control characters
+  or line and paragraph separators invalidate the whole value.
+
+The frame carries no WebSocket connection key, session token, identity, client
+timestamp or full URL. The server uses the receiving socket as the connection,
+keeps that socket's Upgrade Origin host for the referrer comparison, and sets
+the journal timestamp when it accepts the frame. Missing, empty or invalid
+source values become `null` independently, without truncation. An entry with
+all six source fields `null` is valid. Extra frame fields do not enter the
+journal.
+
+`HilosConnection.sendAnalyticsEntry()` is the manual sender. It sends only when
+the current socket's welcome enabled analytics and the common socket send path
+accepts the frame. A return value of `true` means the frame was handed to the
+socket. Delivery and journal recording are unconfirmed. There is no send
+queue for the entry. Capturing the original transition before the application
+replaces the URL, generating the key and automatically retrying after reconnect
+remain future work (not in the code yet — HIL-2669).
 
 ### Discriminated-union parsing (layered)
 
@@ -406,6 +453,8 @@ A project can override the protected
 name; it is empty by default. The socket read ceiling is the greater of the
 common limit and the largest configured action limit. After reading, each action
 is checked against its named limit, or the common limit when no entry exists.
+The `analytics_entry` frame always uses the common text limit and common JSON
+depth limit; a larger action-specific limit does not raise either limit for it.
 An action over its limit receives a correlated `action_error` with
 `errorCode: 'message_too_large'`, `outcome: 'fail'`, and the reason
 "The action is too large to accept." The rejection leaves the connection open.

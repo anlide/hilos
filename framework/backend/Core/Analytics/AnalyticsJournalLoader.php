@@ -158,6 +158,17 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_IP => self::KIND_NAME,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
         ],
+        AnalyticsJournalRecord::TYPE_BROWSER_ENTRY => [
+            AnalyticsJournalRecord::KEY_ENTRY_KEY => self::KIND_NAME,
+            AnalyticsJournalRecord::KEY_ACCEPT_KEY => self::KIND_NAME,
+            AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+            AnalyticsJournalRecord::KEY_REFERRER_DOMAIN => self::KIND_NULLABLE_TEXT,
+            AnalyticsJournalRecord::KEY_UTM_SOURCE => self::KIND_NULLABLE_TEXT,
+            AnalyticsJournalRecord::KEY_UTM_MEDIUM => self::KIND_NULLABLE_TEXT,
+            AnalyticsJournalRecord::KEY_UTM_CAMPAIGN => self::KIND_NULLABLE_TEXT,
+            AnalyticsJournalRecord::KEY_UTM_TERM => self::KIND_NULLABLE_TEXT,
+            AnalyticsJournalRecord::KEY_UTM_CONTENT => self::KIND_NULLABLE_TEXT,
+        ],
         AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN => [
             AnalyticsJournalRecord::KEY_KEY => self::KIND_SESSION_KEY,
             AnalyticsJournalRecord::KEY_ACCEPT_KEY => self::KIND_NAME,
@@ -353,6 +364,7 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN => $this->applyWsConnectionOpen($record),
             AnalyticsJournalRecord::TYPE_WS_CONNECTION_CLOSE => $this->applyWsConnectionClose($record),
             AnalyticsJournalRecord::TYPE_WS_CONNECTION_IP_CHANGE => $this->applyWsConnectionIpChange($record),
+            AnalyticsJournalRecord::TYPE_BROWSER_ENTRY => $this->applyBrowserEntry($record),
             AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN => $this->applyPageSessionOpen($record),
             AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE => $this->applyPageSessionUpdate($record),
             AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE => $this->applyPageSessionClose($record),
@@ -677,6 +689,32 @@ final class AnalyticsJournalLoader
             $record[AnalyticsJournalRecord::KEY_STARTED_TS], $record[AnalyticsJournalRecord::KEY_STATUS],
             $record[AnalyticsJournalRecord::KEY_DURATION_MS], $record[AnalyticsJournalRecord::KEY_TS]);
         return null;
+    }
+
+    /**
+     * @param array<mixed> $record Browser entry with all declared field types present
+     * @return ?AnalyticsJournalSkip Why the arrival was skipped, or null when it was applied
+     * @throws DatabaseException When a statement fails
+     */
+    private function applyBrowserEntry(array $record): ?AnalyticsJournalSkip
+    {
+        $entry = AnalyticsBrowserEntry::fromJournal(
+            $record[AnalyticsJournalRecord::KEY_ENTRY_KEY],
+            $record[AnalyticsJournalRecord::KEY_REFERRER_DOMAIN],
+            $record[AnalyticsJournalRecord::KEY_UTM_SOURCE],
+            $record[AnalyticsJournalRecord::KEY_UTM_MEDIUM],
+            $record[AnalyticsJournalRecord::KEY_UTM_CAMPAIGN],
+            $record[AnalyticsJournalRecord::KEY_UTM_TERM],
+            $record[AnalyticsJournalRecord::KEY_UTM_CONTENT],
+        );
+        if ($entry === null) {
+            return AnalyticsJournalSkip::MALFORMED;
+        }
+
+        $connectionId = $this->store->insertBrowserEntry(
+            $entry, $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_TS],
+        );
+        return $connectionId === null ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
     }
 
     /**

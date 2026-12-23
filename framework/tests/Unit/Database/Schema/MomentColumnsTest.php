@@ -472,6 +472,7 @@ final class MomentColumnsTest extends TestCase
             'hilos_analytics_payload_json' => 'created_ts',
             'hilos_analytics_page_params' => 'created_ts',
             'hilos_analytics_person_event' => 'created_ts',
+            'hilos_analytics_browser_entry' => 'created_ts',
             MigrationClaim::TABLE => 'claimed_at',
             AdminViewModeLatchTable::TABLE => 'closed_at',
             DatabaseMarker::TABLE => 'written_at',
@@ -479,6 +480,8 @@ final class MomentColumnsTest extends TestCase
             self::assertEquals(new MomentColumn($column, true, false), $moments[$table][$column]);
         }
         self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_person_event']);
+        self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_browser_entry']);
+        self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_browser_entry']);
         self::assertSame(['from_ts', 'to_ts'], array_keys($moments['hilos_analytics_loss']));
         foreach ($moments as $columns) {
             foreach ($columns as $moment) {

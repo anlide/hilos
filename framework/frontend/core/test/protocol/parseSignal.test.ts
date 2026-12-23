@@ -299,6 +299,7 @@ describe('parseSignal', () => {
         build: '1718000000',
         sessionCookieDomain: undefined,
         projectTimeZone: undefined,
+        analyticsEnabled: false,
       })
     }
   })
@@ -314,6 +315,7 @@ describe('parseSignal', () => {
           sessionCookieName: data.sessionCookieName,
           sessionCookieDomain: data.sessionCookieDomain ?? undefined,
           projectTimeZone: data.projectTimeZone,
+          analyticsEnabled: data.analyticsEnabled,
           protectedMode: toProtectedModeStatus(
             data.protectedMode as ProtectedModeBlock,
           ),
@@ -327,6 +329,29 @@ describe('parseSignal', () => {
       'locked-out': accept,
       admitted: accept,
     })
+  })
+
+  it('keeps the welcome when its analytics flag has the wrong type', () => {
+    for (const analyticsEnabled of ['true', 1, null]) {
+      expect(
+        parseSignalValue({
+          type: 'handshake',
+          data: {
+            build: 'dev',
+            projectTimeZone: 'Europe/Kyiv',
+            analyticsEnabled,
+          },
+        }),
+      ).toMatchObject({
+        ok: true,
+        signal: {
+          kind: 'handshake',
+          build: 'dev',
+          projectTimeZone: 'Europe/Kyiv',
+          analyticsEnabled: false,
+        },
+      })
+    }
   })
 
   it('reads a session cookie domain and normalizes null or unusable values to undefined', () => {

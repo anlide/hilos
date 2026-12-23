@@ -4,6 +4,9 @@
 /** Signal `type` of the framework welcome frame (PHP `SignalTypeConstants::HANDSHAKE`). */
 export const SIGNAL_TYPE_HANDSHAKE = 'handshake'
 
+/** Browser arrival signal (PHP SignalTypeConstants::ANALYTICS_ENTRY). */
+export const SIGNAL_TYPE_ANALYTICS_ENTRY = 'analytics_entry'
+
 /**
  * Signal `type` of the session-scope response a project sends after the
  * handshake, carrying the session scope payload. Each project keeps its backend
@@ -153,6 +156,15 @@ export const FIELD_DATA = 'data'
 
 /** Action/reply frame key carrying the client-minted request id (PHP `SignalPayloadConstants::FIELD_REQUEST_ID`). */
 export const FIELD_REQUEST_ID = 'requestId'
+
+/** Browser arrival fields (PHP SignalPayloadConstants). */
+export const FIELD_ENTRY_KEY = 'entryKey'
+export const FIELD_REFERRER_DOMAIN = 'referrerDomain'
+export const FIELD_UTM_SOURCE = 'utmSource'
+export const FIELD_UTM_MEDIUM = 'utmMedium'
+export const FIELD_UTM_CAMPAIGN = 'utmCampaign'
+export const FIELD_UTM_TERM = 'utmTerm'
+export const FIELD_UTM_CONTENT = 'utmContent'
 
 /** Viewport frame key carrying the table key (PHP `SignalPayloadConstants::FIELD_TABLE_KEY`). */
 export const FIELD_TABLE_KEY = 'tableKey'

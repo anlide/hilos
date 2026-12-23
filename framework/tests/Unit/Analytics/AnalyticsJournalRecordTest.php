@@ -47,6 +47,7 @@ final class AnalyticsJournalRecordTest extends TestCase
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_WORKER_SESSION_STOP));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_AGENT_SYSTEM_SIGNAL));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN));
+        self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_BROWSER_ENTRY));
     }
 
     public function testLossAndEndRecordsHaveTheNamedWireFields(): void

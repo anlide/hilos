@@ -258,12 +258,13 @@ final class FrameworkMigrationCatalogTest extends TestCase
         $this->assertSame(['country', 'language', 'locale'], $byKey['country_name']->dependencies);
     }
 
-    public function testAnalyticsRequirementKeepsAll28TablesInOneAggregate(): void
+    public function testAnalyticsRequirementKeepsAll29TablesInOneAggregate(): void
     {
         $tables = FrameworkTablesWithoutEntity::analyticsTables();
-        $this->assertCount(28, $tables);
+        $this->assertCount(29, $tables);
         $this->assertSame($tables, new AnalyticsFeature()->requirements()->requiredDbTables);
-        $this->assertCount(32, FrameworkTablesWithoutEntity::tables());
+        $this->assertCount(33, FrameworkTablesWithoutEntity::tables());
+        $this->assertContains('hilos_analytics_browser_entry', $tables);
         $this->assertNotContains('migration', $tables);
         $this->assertNotContains('hilos_migration_claim', $tables);
         $this->assertNotContains('hilos_admin_view_mode_latch', $tables);
