@@ -19,6 +19,7 @@ use Hilos\Core\Browser\Config\BrowserSourceType;
 use Hilos\Core\Browser\Config\BrowserTableConfigKey;
 use Hilos\Core\Browser\Config\BrowserTableFieldKey;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\BrowserSourceOwner;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\DTO\PageDates;
@@ -295,6 +296,20 @@ final class AbstractPagePageResponseEmitTest extends TestCase
             [PageResponseSignalData::page => AbstractPagePageResponseEmitTestDefaultPage::PAGE],
             $signal->data->data->toArray(),
         );
+    }
+
+    /** A page hands its agent to the browser part when that agent answers for source rows of its own (HIL-2699). */
+    public function testAPageOfAnAgentOwningSourceRowsNamesItToTheSnapshot(): void
+    {
+        $agent = new AbstractPagePageResponseEmitTestOwnerAgent();
+
+        self::assertSame([$agent], $this->ownersNamedToTheSnapshot($agent));
+    }
+
+    /** A page of any other agent names nobody, and its rows are read as before. */
+    public function testAPageOfAnOrdinaryAgentNamesNoOwnerToTheSnapshot(): void
+    {
+        self::assertSame([null], $this->ownersNamedToTheSnapshot(new AbstractPagePageResponseEmitTestAgent()));
     }
 
     /**
@@ -816,6 +831,35 @@ final class AbstractPagePageResponseEmitTest extends TestCase
     }
 
     /**
+     * Subscribes one page of an agent and returns whom it named as the owner of source rows.
+     *
+     * @param PageAgentInterface $agent Agent the page belongs to
+     * @return list<?BrowserSourceOwner> Owner handed to each snapshot the subscription built
+     */
+    private function ownersNamedToTheSnapshot(PageAgentInterface $agent): array
+    {
+        $named = [];
+        Hilos::$browser = $this->createPartialMock(BrowserContext::class, ['buildSubscribeSnapshot', 'isAdminViewModeViewer']);
+        Hilos::$browser->method('isAdminViewModeViewer')->willReturn(false);
+        Hilos::$browser->method('buildSubscribeSnapshot')->willReturnCallback(
+            static function (
+                string $page,
+                string $acceptKey,
+                PageRouteParams $params,
+                ?BrowserSourceOwner $owner,
+            ) use (&$named): PagePayload {
+                $named[] = $owner;
+
+                return new PagePayload();
+            },
+        );
+
+        new AbstractPagePageResponseEmitTestDefaultPage($agent)->onSubscribe('ak-1', new PageRouteParams([]));
+
+        return $named;
+    }
+
+    /**
      * Drains the queue into the signal names it holds.
      *
      * @return list<string> Queued signal names, oldest first
@@ -1274,6 +1318,33 @@ final class AbstractPagePageResponseEmitTestAgent implements PageAgentInterface
     public function getAgentSignalSource(): SignalSourceInterface
     {
         return new SignalSource(SignalSource::AGENT, 'test');
+    }
+}
+
+/**
+ * Page agent that answers for source rows of its own.
+ */
+final class AbstractPagePageResponseEmitTestOwnerAgent implements PageAgentInterface, BrowserSourceOwner
+{
+    public function getId(): string
+    {
+        return 'test-owner-agent';
+    }
+
+    public function getAgentSignalSource(): SignalSourceInterface
+    {
+        return new SignalSource(SignalSource::AGENT, 'test-owner');
+    }
+
+    /**
+     * @param string $collectionKey Database collection the source names
+     * @param string $joinColumn Column the source is joined by
+     * @param int|string $joinValue Value the column must hold
+     * @return ?list<mixed> Never this agent's set; the page only names the agent
+     */
+    public function ownedSourceItems(string $collectionKey, string $joinColumn, int|string $joinValue): ?array
+    {
+        return null;
     }
 }
 

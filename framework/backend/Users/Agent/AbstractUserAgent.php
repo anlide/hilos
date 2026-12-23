@@ -73,10 +73,12 @@ use Hilos\Core\Agent\Exception\AgentIndexRequiredException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentIndexException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Browser\Context\BrowserSourceOwner;
 use Hilos\Core\Exception\DuplicateValueException;
 use Hilos\Core\Exception\EmptyValueException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\InvalidJsonException;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\ValidationException;
@@ -107,11 +109,15 @@ use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Exception\SqlRuntime\DuplicateEntryException;
 use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Database\Identity\IdentityType;
+use Hilos\Database\Object\Item\Identity as ObjectIdentity;
+use Hilos\Database\Object\Item\PasskeyCredential as ObjectPasskeyCredential;
+use Hilos\Database\Object\Item\User as ObjectUser;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Collection\Identities;
 use Hilos\Database\View\Item\AccountOperationAssignment;
 use Hilos\Database\View\Item\AccountOperation;
 use Hilos\Database\View\Item\AccountOperationResult;
+use Hilos\Database\View\Item\DbItem;
 use Hilos\Database\View\Item\UserRename;
 use Hilos\Files\HilosFiles;
 use Hilos\Hilos;
@@ -245,6 +251,8 @@ use Throwable;
  * without an answer; their refusals go to this agent's log. Ordinary identity additions are
  * created here from caller-verified material; new-account creation remains at the users library.
  * Creating an enrolment, a set of backup codes or a removal stays with its existing library.
+ * To a page it serves the agent hands over the person's ways of signing in, passkeys and own row
+ * from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699).
  *
  * The agent follows the state of its person (HIL-1939). Open: every frame is served. Erasure
  * begun - the person's deletion request is marked started, the first step of the agent's part in
@@ -272,7 +280,7 @@ use Throwable;
  * its rows of the personal sets to the survivor's agent, which joins them into its own, and then
  * deletes them ({@see givePersonalForMerge()}, {@see receivePersonalForMerge()}, HIL-2203).
  */
-abstract class AbstractUserAgent extends AbstractAgent
+abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceOwner
 {
     public const string AGENT_TYPE = HilosAgentType::HILOS_USER;
 
@@ -628,6 +636,38 @@ abstract class AbstractUserAgent extends AbstractAgent
         }
 
         return (string)$this->userId;
+    }
+
+    /**
+     * Answers for the person's ways of signing in, passkeys and own row from the profile memory.
+     *
+     * Whose rows are asked for is settled first: another person's rows, another collection and
+     * another column are null, with no memory built and no admission asked. A refusal of the
+     * admission or a failed read keeps its type.
+     *
+     * @param string $collectionKey Database collection the source names
+     * @param string $joinColumn Column the source is joined by
+     * @param int|string $joinValue Value the column must hold
+     * @return ?list<DbItem> The person's whole set, empty when it has no row; null when the rows are not this agent's to answer for
+     * @throws InvalidJsonException When the preparation proofs of an unresolved merge cannot be decoded
+     * @throws HilosException When the admission refuses the person, or the person's rows cannot be read
+     */
+    public function ownedSourceItems(string $collectionKey, string $joinColumn, int|string $joinValue): ?array
+    {
+        if ((string)$joinValue !== (string)$this->userId) {
+            return null;
+        }
+
+        try {
+            return match ([$collectionKey, $joinColumn]) {
+                [HilosDbContext::identities, ObjectIdentity::userId] => $this->profileMemory()->identities(),
+                [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId] => $this->profileMemory()->passkeyCredentials(),
+                [HilosDbContext::users, ObjectUser::id] => [$this->profileMemory()->user()],
+                default => null,
+            };
+        } catch (JsonException $failure) {
+            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
+        }
     }
 
     /**
@@ -2740,8 +2780,6 @@ abstract class AbstractUserAgent extends AbstractAgent
      * The agent lets go of the memory before it asks, so a database failure while asking drops it
      * the same way. While the agent finishes a merge, or cannot tell whether it does, nothing
      * remembered counts.
-     *
-     * SCAFFOLD: Nothing in production reads the profile yet; its first reader comes with HIL-2699.
      *
      * @return UserProfileMemory The agent's memory, built anew after an asking that did not pass
      * @throws ItemNotFoundException When this agent's person has no row

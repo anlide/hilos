@@ -82,6 +82,8 @@ use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Action\HandoverAskInterface;
 use Hilos\Core\Agent\Exception\AgentCreationFailedException;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\BrowserSourceOwner;
+use Hilos\Core\Browser\Context\BrowserSourceOwnerLocator;
 use Hilos\Core\Daemon\Worker\WorkerTickUnit;
 use Hilos\Core\Daemon\Exception\HttpPostHandlerException;
 use Hilos\Core\Daemon\Exception\InvalidWorkerIdException;
@@ -270,7 +272,7 @@ use Hilos\Constants\CliCommands;
  * Owns the daemon connection, worker-local agents, page signal routers,
  * subscription mirrors, and browser flushing.
  */
-abstract class WorkerManager extends BaseManager implements PageResender, PageDeliveryReleaser
+abstract class WorkerManager extends BaseManager implements PageResender, PageDeliveryReleaser, BrowserSourceOwnerLocator
 {
     /** The worker receives POSIX signals exclusively through its socket's event base. */
     protected const array SIGNAL_FUNCTIONS = ['pcntl_sigprocmask'];
@@ -633,6 +635,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         // The browser fan-out finds out when a page is owed whole, and only this process can
         // answer it: the page lives on the agent serving the subscription, here (HIL-1236).
         Hilos::$browser?->bindPageResender($this);
+        // The same process knows which agent serves a live subscription, and so whose rows it may hand over.
+        Hilos::$browser?->bindSourceOwnerLocator($this);
 
         // Check the availability of required functions
         $this->checkRequiredFunctions(['posix_getppid']);
@@ -1395,6 +1399,23 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         } catch (PageSignalRouterNotFoundException) {
             return PageResendOutcome::Unserved;
         }
+    }
+
+    /**
+     * Finds the agent of this worker serving one subscription, when it answers for source rows of its own.
+     *
+     * The walk is the re-send's: the subscription mirror names the agent. No agent is started for
+     * it and no other worker is asked, so an agent that is not running here answers for nothing.
+     *
+     * @param PageSubscription $subscription Subscription whose rows are being built
+     * @return ?BrowserSourceOwner Serving agent; null when none is bound, it is not running here, or it owns no source rows
+     */
+    public function sourceOwnerServing(PageSubscription $subscription): ?BrowserSourceOwner
+    {
+        $agentId = $this->agentManager->buildAgentId($subscription->agentType, $subscription->agentIndex);
+        $agent = $agentId === null ? null : $this->agentManager->getAgent($agentId);
+
+        return $agent instanceof BrowserSourceOwner ? $agent : null;
     }
 
     /**

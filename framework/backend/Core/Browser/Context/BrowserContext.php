@@ -304,6 +304,23 @@ abstract class BrowserContext
     /** Who answers a page again, whole, after its delivery failed; null until the worker hands itself over. */
     private ?PageResender $pageResender = null;
 
+    /** Who finds the agent serving a live subscription; null until the worker hands itself over. */
+    private ?BrowserSourceOwnerLocator $sourceOwnerLocator = null;
+
+    /** Owner of source rows the page handed over for the snapshot being built; null outside that call. */
+    private ?BrowserSourceOwner $snapshotSourceOwner = null;
+
+    /**
+     * What the locator answered in a live delivery, nobody included: one search for a delivery, not one for a row.
+     *
+     * Keyed by the delivery's own address object and not by the subscription, which outlives many
+     * deliveries while the agent serving it may stop between two of them. The answer goes when the
+     * address does.
+     *
+     * @var WeakMap<PageSubscriptionContext, array{?BrowserSourceOwner}>
+     */
+    private WeakMap $locatedSourceOwners;
+
     /**
      * Personal-data verdicts a viewer's columns are judged by, collected on the first question (HIL-1250).
      *
@@ -323,6 +340,7 @@ abstract class BrowserContext
     public function __construct()
     {
         $this->changes = new SourceChangeSet();
+        $this->locatedSourceOwners = new WeakMap();
     }
 
     /**
@@ -346,6 +364,16 @@ abstract class BrowserContext
     final public function bindPageResender(PageResender $resender): void
     {
         $this->pageResender = $resender;
+    }
+
+    /**
+     * Binds the process that finds the agent serving a subscription, asked for its own source rows (HIL-2699).
+     *
+     * @param BrowserSourceOwnerLocator $locator Process where the agents live
+     */
+    final public function bindSourceOwnerLocator(BrowserSourceOwnerLocator $locator): void
+    {
+        $this->sourceOwnerLocator = $locator;
     }
 
     /**
@@ -532,9 +560,14 @@ abstract class BrowserContext
      * ({@see self::sendSnapshotFacetCounts()}). Sent from here, the part was a second
      * page_response, and the client released the page on whichever of the two came first.
      *
+     * The page names the owner of source rows itself: on a first answer the subscription mirror
+     * does not hold the serving agent yet, so nobody could be found by it. The owner is held for
+     * this call alone.
+     *
      * @param string $page Page name from the subscription request
      * @param string $acceptKey Subscribing WebSocket accept key
      * @param PageRouteParams $params Route params for this page subscription
+     * @param ?BrowserSourceOwner $owner Agent serving the page, when it answers for source rows of its own
      * @return PagePayload Browser part of the page's answer, empty when the page has none
      * @throws PageInternalErrorException When a page or source declaration is malformed
      * @throws InvalidArgumentException When a joined database source names a column its entity does not have
@@ -543,13 +576,24 @@ abstract class BrowserContext
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
      * @throws RtActionsStateCollectionNullException When the runtime state collection is unavailable
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
-    public function buildSubscribeSnapshot(string $page, string $acceptKey, PageRouteParams $params): PagePayload
-    {
-        return $this->withinPageDelivery(
-            $page,
-            fn (): PagePayload => $this->buildBrowserSnapshot($page, $acceptKey, $params),
-        );
+    public function buildSubscribeSnapshot(
+        string $page,
+        string $acceptKey,
+        PageRouteParams $params,
+        ?BrowserSourceOwner $owner = null,
+    ): PagePayload {
+        $previous = $this->snapshotSourceOwner;
+        $this->snapshotSourceOwner = $owner;
+        try {
+            return $this->withinPageDelivery(
+                $page,
+                fn (): PagePayload => $this->buildBrowserSnapshot($page, $acceptKey, $params),
+            );
+        } finally {
+            $this->snapshotSourceOwner = $previous;
+        }
     }
 
     /**
@@ -564,6 +608,7 @@ abstract class BrowserContext
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
      * @throws RtActionsStateCollectionNullException When the runtime state collection is unavailable
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
     private function buildBrowserSnapshot(string $page, string $acceptKey, PageRouteParams $params): PagePayload
     {
@@ -3552,6 +3597,7 @@ abstract class BrowserContext
      * @throws DatabaseException When reading a joined database source fails
      * @throws LogicException When a database collection is not configured with its class constants
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
     private function addBrowserStaleness(
         array &$signalTables,
@@ -4661,6 +4707,7 @@ abstract class BrowserContext
      * @throws DatabaseException When the anchor collection or item cannot be read
      * @throws LogicException When a database collection is not configured with its class constants
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
     private function browserRowKeyMatchesScope(
         string $browserKey,
@@ -4853,6 +4900,7 @@ abstract class BrowserContext
      * @throws DatabaseException When reading a joined database source fails
      * @throws LogicException When a database collection is not configured with its class constants
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
     private function buildBrowserRow(
         string $browserKey,
@@ -5165,6 +5213,7 @@ abstract class BrowserContext
      * @throws DatabaseException When reading a joined database source fails
      * @throws LogicException When a database collection is not configured with its class constants
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
     private function buildBrowserSnapshotRows(
         string $browserKey,
@@ -7816,6 +7865,7 @@ abstract class BrowserContext
      * @throws DatabaseException When reading a joined database source fails
      * @throws LogicException When a database collection is not configured with its class constants
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
     private function sourceItemsForRow(
         array $rowConfig,
@@ -7868,6 +7918,9 @@ abstract class BrowserContext
      * and the table is asked for it; it is neither, and the declaration is refused out loud
      * rather than answered with a plausible empty list.
      *
+     * Ahead of the first two the agent serving the subscription is asked whether the rows are its
+     * own: rows it answers for come from it, and the collection is not read ({@see BrowserSourceOwner}).
+     *
      * @param array<string, mixed> $rowConfig Browser row source config
      * @param array<string, mixed> $source Browser source declaration
      * @param DbCollection $collection Database collection the source names
@@ -7881,6 +7934,7 @@ abstract class BrowserContext
      * @throws DatabaseException When the lookup query fails
      * @throws LogicException When a database collection is not configured with its class constants
      * @throws CollectionNotManualException When the collection built for a join refuses its own items
+     * @throws HilosException When the owner of source rows cannot answer for them
      */
     private function dbSourceItemsForRow(
         array $rowConfig,
@@ -7906,6 +7960,11 @@ abstract class BrowserContext
             return [];
         }
 
+        $ownedItems = $this->servingSourceOwner()?->ownedSourceItems($sourceKey, $joinColumn, $joinValue);
+        if ($ownedItems !== null) {
+            return $ownedItems;
+        }
+
         if ($collection->isKeyColumn($joinColumn)) {
             $item = $this->sourceItemById($source, (string) $joinValue);
 
@@ -7917,6 +7976,30 @@ abstract class BrowserContext
         }
 
         return $collection->whereColumnIs($joinColumn, $joinValue);
+    }
+
+    /**
+     * Names the agent serving the subscription whose row is being built, when it owns source rows.
+     *
+     * The page names it for its own snapshot; a live delivery finds it by the subscription it is
+     * addressed to. With neither at hand nobody is asked, and the row is read from the collections.
+     *
+     * @return ?BrowserSourceOwner Serving agent that answers for rows of its own, or null when there is none
+     */
+    private function servingSourceOwner(): ?BrowserSourceOwner
+    {
+        if ($this->snapshotSourceOwner !== null) {
+            return $this->snapshotSourceOwner;
+        }
+
+        $delivery = $this->activePageFanOut;
+        if ($this->sourceOwnerLocator === null || $delivery?->subscription === null) {
+            return null;
+        }
+
+        $this->locatedSourceOwners[$delivery] ??= [$this->sourceOwnerLocator->sourceOwnerServing($delivery->subscription)];
+
+        return $this->locatedSourceOwners[$delivery][0];
     }
 
     /**

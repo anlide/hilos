@@ -445,6 +445,29 @@ via `sendToUser()` with blank `SignalData` or `BrowserPageSignalData`. Hub pages
 without `PAGE_TABLES` normally carry no browser part, and their answer is the
 page's own part alone.
 
+### Rows The Serving Agent Owns
+
+The agent serving a page may hold some of its rows itself, as a person's agent
+holds that person's [profile](instance-owners.md#what-a-subscription-reads). Such
+an agent implements `BrowserSourceOwner`, and `BrowserContext` asks it before it
+reads a DB source of a declared row (HIL-2699):
+
+- `null` says the rows are somebody else's, and the collection is read as for
+  any other page.
+- A list, an empty one included, is the whole answer, and the collection is not
+  read. The declaration does not change with it: the row key, `WHERE`, `VIA` and
+  `FIELDS` apply to these rows as they do to the collection's.
+- An exception says the owner cannot vouch for its rows. Nothing is read in
+  their place, and no list goes out empty or short: the delivery fails, and the
+  page is [owed whole](#what-is-owed).
+
+For its own answer, the first and a repeated one alike, the page names its agent
+to `buildSubscribeSnapshot()`: on a first answer the subscription mirror does not
+name it yet. A live change has only the subscription, so the context finds the
+agent through `BrowserSourceOwnerLocator`, which `WorkerManager` implements by the
+mirror. It looks once per delivery and starts no agent; when none is found, the
+collections are read.
+
 ## Browser Tables
 
 Browser table configs declare the DB/RT sources that shape a page row. A source

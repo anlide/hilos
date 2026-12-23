@@ -24,6 +24,8 @@ use Hilos\Pages\AbstractHilosProfileSignInPage;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Users\Agent\AbstractUserAgent;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /** Mounts the profile projection's framework tables before the rollback scope starts. */
 abstract class ProfileEditingPagesWireEnvironment extends StubTablesRollbackEnvironment
@@ -88,14 +90,17 @@ final class HilosProfileEditingPagesWireContractTest extends ProfileEditingPages
 
     private int $userId;
 
-    public function testSendsTheProfilePageAnswer(): void
+    #[DataProvider('servingAgents')]
+    public function testSendsTheProfilePageAnswer(bool $servedByThePersonsAgent): void
     {
         ExecutionContext::run(new ExecutionFrame(agentId: self::FIXTURE_WRITER), function (): void {
             Hilos::$db->accountDeletions->actions->request($this->userId, 2040681600000);
         });
 
         WireContract::read('page/hilos_profile.json')->prove([
-            'scheduled-deletion' => fn (WireContractCase $case) => $this->assertPageAnswer($case, ProfileEditingWirePage::class),
+            'scheduled-deletion' => fn (WireContractCase $case) => $this->assertPageAnswer(
+                $case, ProfileEditingWirePage::class, $servedByThePersonsAgent,
+            ),
         ]);
     }
 
@@ -111,11 +116,20 @@ final class HilosProfileEditingPagesWireContractTest extends ProfileEditingPages
         ]);
     }
 
-    public function testSendsTheProfileSignInPageAnswer(): void
+    #[DataProvider('servingAgents')]
+    public function testSendsTheProfileSignInPageAnswer(bool $servedByThePersonsAgent): void
     {
         WireContract::read('page/hilos_profile_sign_in.json')->prove([
-            'signed-in' => fn (WireContractCase $case) => $this->assertPageAnswer($case, ProfileEditingSignInWirePage::class),
+            'signed-in' => fn (WireContractCase $case) => $this->assertPageAnswer(
+                $case, ProfileEditingSignInWirePage::class, $servedByThePersonsAgent,
+            ),
         ]);
+    }
+
+    /** @return array<string, array{bool}> Whether the person's own agent serves the page */
+    public static function servingAgents(): array
+    {
+        return ['a shared agent' => [false], 'the person\'s agent' => [true]];
     }
 
     /** Creates the signed-in person for each subscription. */
@@ -129,8 +143,9 @@ final class HilosProfileEditingPagesWireContractTest extends ProfileEditingPages
     /**
      * @param WireContractCase $case Expected frame
      * @param class-string<AbstractHilosProfileSectionPage> $pageClass Subscribed page
+     * @param bool $servedByThePersonsAgent Whether the page sits at the person's own agent rather than at a shared one
      */
-    private function assertPageAnswer(WireContractCase $case, string $pageClass): void
+    private function assertPageAnswer(WireContractCase $case, string $pageClass, bool $servedByThePersonsAgent = false): void
     {
         $this->assertProfilePageAnswer(
             $case,
@@ -138,6 +153,7 @@ final class HilosProfileEditingPagesWireContractTest extends ProfileEditingPages
             $this->userId,
             self::ACCEPT_KEY,
             static fn (PageAgentInterface $agent) => new $pageClass($agent),
+            $servedByThePersonsAgent ? new ProfileEditingWireUserAgent((string)$this->userId) : null,
         );
     }
 }
@@ -167,4 +183,8 @@ final class ProfileEditingSecurityWirePage extends AbstractHilosProfileSecurityP
 final class ProfileEditingSignInWirePage extends AbstractHilosProfileSignInPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+}
+
+final class ProfileEditingWireUserAgent extends AbstractUserAgent
+{
 }

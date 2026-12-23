@@ -21,6 +21,7 @@ use Hilos\Core\Browser\Config\BrowserSourceType;
 use Hilos\Core\Browser\Config\BrowserTableConfigKey;
 use Hilos\Core\Browser\Config\BrowserTableFieldKey;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\BrowserSourceOwner;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -47,6 +48,7 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageResource;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\PageSubscription;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalNameInterface;
@@ -184,6 +186,44 @@ final class WorkerManagerResendPageTest extends TestCase
 
         $this->assertSame(PageResendOutcome::Unserved, $manager->resendPage(ResendWorkerTestPage::PAGE, 'ak-1', []));
         $this->assertSame([], $this->drainQueue());
+    }
+
+    /** The agent the mirror names is handed over when it answers for source rows of its own (HIL-2699). */
+    public function testTheServingAgentThatOwnsSourceRowsIsFound(): void
+    {
+        $manager = new ResendWorkerTestManager();
+        $owner = $manager->runSourceOwner(ResendWorkerTestManager::FIRST);
+        $manager->runSourceOwner(ResendWorkerTestManager::SECOND);
+
+        $this->assertSame($owner, $manager->sourceOwnerServing($this->ownerSubscription(ResendWorkerTestManager::FIRST)));
+    }
+
+    public function testAServingAgentWithNoSourceRowsOfItsOwnIsNotAnOwner(): void
+    {
+        $manager = $this->subscribedManager(ResendWorkerTestManager::FIRST);
+        $subscription = Hilos::$sr?->pageSubscription('ak-1');
+        $this->assertSame(ResendWorkerTestManager::FIRST, $subscription?->agentIndex);
+
+        $this->assertNull($manager->sourceOwnerServing($subscription));
+    }
+
+    public function testASubscriptionNoAgentIsBoundToHasNoOwner(): void
+    {
+        $manager = new ResendWorkerTestManager();
+        $manager->runSourceOwner(ResendWorkerTestManager::FIRST);
+
+        $this->assertNull($manager->sourceOwnerServing(new PageSubscription(ResendWorkerTestPage::PAGE)));
+    }
+
+    /** An agent another worker runs, or none does yet, is not started to be asked. */
+    public function testAnOwnerThatIsNotRunningHereIsNeitherFoundNorStarted(): void
+    {
+        $manager = new ResendWorkerTestManager();
+        $manager->runSourceOwner(ResendWorkerTestManager::FIRST);
+        $running = $manager->runningAgentIds();
+
+        $this->assertNull($manager->sourceOwnerServing($this->ownerSubscription(ResendWorkerTestManager::SECOND)));
+        $this->assertSame($running, $manager->runningAgentIds());
     }
 
     /**
@@ -1012,6 +1052,15 @@ final class WorkerManagerResendPageTest extends TestCase
     }
 
     /**
+     * @param string $index Instance of the source owner the mirror names
+     * @return PageSubscription Subscription served by that instance
+     */
+    private function ownerSubscription(string $index): PageSubscription
+    {
+        return new PageSubscription(ResendWorkerTestPage::PAGE, agentType: ResendWorkerOwnerTestAgent::AGENT_TYPE, agentIndex: $index);
+    }
+
+    /**
      * Returns the fixture page one agent instance of the manager serves.
      *
      * @param ResendWorkerTestManager $manager Manager under test
@@ -1173,6 +1222,26 @@ final class ResendWorkerTestManager extends WorkerManager
     }
 
     /**
+     * Runs one instance of the agent that owns source rows in this worker.
+     *
+     * @param string $index Index of the agent instance
+     * @return ResendWorkerOwnerTestAgent The running agent
+     */
+    public function runSourceOwner(string $index): ResendWorkerOwnerTestAgent
+    {
+        $agent = new ResendWorkerOwnerTestAgent($index);
+        $this->agentManager->addAgent($agent->getId(), $agent);
+
+        return $agent;
+    }
+
+    /** @return list<string> Ids of the agents this worker runs */
+    public function runningAgentIds(): array
+    {
+        return array_keys($this->agentManager->getAgents());
+    }
+
+    /**
      * @return SignalRouter Plain router, enough for subscription bookkeeping
      */
     protected function createSignalRouter(): SignalRouter
@@ -1230,6 +1299,35 @@ final class ResendWorkerTestAgent extends AbstractAgent
 
     public function onStop(): void
     {
+    }
+}
+
+/** Agent answering for source rows of its own; which rows is no concern of the search for it. */
+final class ResendWorkerOwnerTestAgent extends AbstractAgent implements BrowserSourceOwner
+{
+    public const string AGENT_TYPE = 'unit_resend_source_owner';
+
+    /**
+     * @param string $index Instance index
+     */
+    public function __construct(string $index)
+    {
+        $this->agentIndex = $index;
+    }
+
+    public function onStop(): void
+    {
+    }
+
+    /**
+     * @param string $collectionKey Database collection the source names
+     * @param string $joinColumn Column the source is joined by
+     * @param int|string $joinValue Value the column must hold
+     * @return ?list<mixed> Never this agent's set
+     */
+    public function ownedSourceItems(string $collectionKey, string $joinColumn, int|string $joinValue): ?array
+    {
+        return null;
     }
 }
 

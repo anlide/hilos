@@ -427,9 +427,15 @@ and full resends.
 time. After the answer each section joins the person's `SecondFactorGroup`
 for updates.
 
-- Use the owner's memory for the name where bound and for sign-in methods,
-  passkeys and labels in the separately assembled browser list
-  (not in the code yet — HIL-2699).
+- On a page the person's agent serves, the name where bound, the sign-in
+  methods, the passkeys and their labels come from the owner's memory: on the
+  first answer, on a change and on a full resend. The browser context
+  [asks the serving agent](browser-source-fanout.md#rows-the-serving-agent-owns)
+  before it reads a DB source of a row, and `AbstractUserAgent::ownedSourceItems()`
+  answers for `identities` and `passkeyCredentials` by the person's id and for
+  the person's own row of `users`. Another person's id, another collection and a
+  page at the shared agent keep the read of the collections. A person the
+  [admission](#who-may-be-read) refuses fails the page whole.
 - Supply personal second-factor facts from that memory for every section,
   recomputing state with current settings and time without caching an access
   verdict (not in the code yet — HIL-2700).
@@ -629,7 +635,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-1403 | A session has no instance owner today: standalone, written by the sessions holder; an agent per session keyed by its stable id is acceptable later (decided 2026-10-11, [Session Ownership](entity-libraries.md#session-ownership)). |
 | HIL-2697 | [Internal owner memory](#memory) for the person row, sign-in methods, passkey credentials, authenticator enrolments, backup code rows, optional second-factor settings, reset and account-deletion histories, notification preferences, push subscriptions and legal acceptances (built). |
 | HIL-2698 | [Committed changes and recovery of complete sets](#what-keeps-the-memory-true), and the [admission](#who-may-be-read) of a profile read (built). |
-| HIL-2699 | Name and sign-in list sources (not in the code yet — HIL-2699). |
+| HIL-2699 | [Name and sign-in list sources](#what-a-subscription-reads) of a page the person's agent serves (built). |
 | HIL-2700 | Shared second-factor source (not in the code yet — HIL-2700). |
 | HIL-2701 | Move the first [chat subscription](#what-a-subscription-reads), Overview, to the person's agent (not in the code yet — HIL-2701). |
 | HIL-2710 | Route `hilos_link_oauth_start` through the tab's live Ways to sign in subscription in chat to start a provider link (not in the code yet — HIL-2710). |

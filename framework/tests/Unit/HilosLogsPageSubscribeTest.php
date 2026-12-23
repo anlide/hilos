@@ -9,6 +9,7 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Browser\Context\BrowserSourceOwner;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
@@ -1529,10 +1530,15 @@ final class LogsPageSubscribeTestRefusingBrowser extends IdentityTestBrowser
      * @param string $page Page name from the subscription request
      * @param string $acceptKey Subscribing WebSocket accept key
      * @param PageRouteParams $params Route params for this page subscription
+     * @param ?BrowserSourceOwner $owner Agent serving the page, when it answers for source rows of its own
      * @throws PageInternalErrorException Always; the fixture exists to refuse
      */
-    public function buildSubscribeSnapshot(string $page, string $acceptKey, PageRouteParams $params): never
-    {
+    public function buildSubscribeSnapshot(
+        string $page,
+        string $acceptKey,
+        PageRouteParams $params,
+        ?BrowserSourceOwner $owner = null,
+    ): never {
         throw new PageInternalErrorException('Refused before the answer');
     }
 }

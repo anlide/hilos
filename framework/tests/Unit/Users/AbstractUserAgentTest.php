@@ -23,6 +23,8 @@ use Hilos\Database\View\Item\AccountOperationAssignment;
 use Hilos\Database\View\Item\AccountOperationResult;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountMergePersonalHandoverSignalData;
+use Hilos\Auth\AccountOperation\Exception\AccountErasingException;
+use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
@@ -34,6 +36,7 @@ use Hilos\Core\Agent\Exception\AgentIndexRequiredException;
 use Hilos\Core\Agent\Exception\InvalidAgentIndexException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Exception\InvalidJsonException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
@@ -61,15 +64,25 @@ use Hilos\Database\Entity\Item\AccountDeletion as EntityAccountDeletion;
 use Hilos\Database\Entity\Item\AccountOperation;
 use Hilos\Database\Entity\Item\Identity as EntityIdentity;
 use Hilos\Database\Entity\Item\UserMerge;
+use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Database\Identity\IdentityType;
+use Hilos\Database\Object\Item\Identity as ObjectIdentity;
+use Hilos\Database\Object\Item\PasskeyCredential as ObjectPasskeyCredential;
+use Hilos\Database\Object\Item\User as ObjectUser;
 use Hilos\Database\View\Collection\AccountDeletions;
 use Hilos\Database\View\Collection\AccountOperationAssignments;
+use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Database\View\Collection\Identities;
+use Hilos\Database\View\Collection\PasskeyCredentials;
 use Hilos\Database\View\Collection\UserMerges;
 use Hilos\Database\View\Collection\Users;
+use Hilos\Database\View\Item\AccountDeletion;
+use Hilos\Database\View\Item\DbItem;
 use Hilos\Database\View\Item\Identity;
+use Hilos\Database\View\Item\PasskeyCredential;
 use Hilos\Database\View\Item\User;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\Push\PushSubscriptionAction;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\Agent\AbstractUserAgentDaemon;
@@ -78,12 +91,20 @@ use Hilos\Users\Agent\UserProfileMemoryChangeSubscriber;
 use Hilos\Users\DTO\UserIdentityProviderNameWriteSignalData;
 use Hilos\Users\DTO\UserPushEndpointGoneSignalData;
 use Hilos\Users\DTO\UserPushReleaseSignalData;
+use JsonException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /** The person agent claims its own row and sets without taking the libraries' creation rights. */
 final class AbstractUserAgentTest extends TestCase
 {
+    /** The sources the agent answers for: the collection and the column a declaration joins it by. */
+    private const array OWNED_SOURCES = [
+        [HilosDbContext::identities, ObjectIdentity::userId],
+        [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId],
+        [HilosDbContext::users, ObjectUser::id],
+    ];
+
     protected function tearDown(): void
     {
         $agentId = HilosAgentType::HILOS_USER . ':42';
@@ -844,12 +865,147 @@ final class AbstractUserAgentTest extends TestCase
         }
     }
 
+    /** Each set is read at its first question and answered from the memory afterwards; the admission is asked once for all three. */
+    public function testAnswersForItsPersonsSourcesFromTheProfileMemory(): void
+    {
+        $previousDb = Hilos::$db;
+        $reads = new ArrayObject();
+        Hilos::$db = $this->profileDb($reads);
+        try {
+            $agent = new TestProfileUserAgent('42');
+            $idsOf = static fn (?array $rows): ?array => $rows === null
+                ? null : array_map(static fn (DbItem $row): string => $row->getIdString(), $rows);
+
+            self::assertSame(['91'], $idsOf($agent->ownedSourceItems(HilosDbContext::identities, ObjectIdentity::userId, 42)));
+            self::assertSame(['admission', 'identities'], $reads->exchangeArray([]));
+            self::assertSame(
+                ['71'],
+                $idsOf($agent->ownedSourceItems(HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId, '42')),
+            );
+            self::assertSame(['passkeyCredentials'], $reads->exchangeArray([]));
+            self::assertSame(
+                [$agent->readProfileMemory()->user()],
+                $agent->ownedSourceItems(HilosDbContext::users, ObjectUser::id, '42'),
+            );
+
+            self::assertSame(['91'], $idsOf($agent->ownedSourceItems(HilosDbContext::identities, ObjectIdentity::userId, 42)));
+            self::assertSame(
+                ['71'],
+                $idsOf($agent->ownedSourceItems(HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId, 42)),
+            );
+            self::assertSame([], $reads->getArrayCopy(), 'Neither the person\'s row nor a repeated question reads anything');
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
+    public function testLeavesRowsItDoesNotAnswerForWithoutBuildingTheProfileMemory(): void
+    {
+        $previousDb = Hilos::$db;
+        $reads = new ArrayObject();
+        Hilos::$db = $this->profileDb($reads);
+        try {
+            $agent = new TestProfileUserAgent('42');
+            foreach (self::OWNED_SOURCES as [$collectionKey, $joinColumn]) {
+                self::assertNull($agent->ownedSourceItems($collectionKey, $joinColumn, 43), "{$collectionKey} of another person");
+            }
+            foreach ([
+                'another collection of the person' => [HilosDbContext::secondFactors, ObjectIdentity::userId],
+                'a sign-in method by its own id' => [HilosDbContext::identities, ObjectIdentity::id],
+                'a passkey by its own id' => [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::id],
+                'the person by another column' => [HilosDbContext::users, ObjectUser::name],
+            ] as $case => [$collectionKey, $joinColumn]) {
+                self::assertNull($agent->ownedSourceItems($collectionKey, $joinColumn, 42), $case);
+            }
+            self::assertSame([], $reads->getArrayCopy(), 'No admission was asked');
+
+            self::assertNotNull($agent->ownedSourceItems(HilosDbContext::identities, ObjectIdentity::userId, 42));
+            self::assertSame(['admission', 'identities'], $reads->getArrayCopy(), 'The first question of its own builds the memory');
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
+    public function testARefusedPersonHasNoSourceRowsAndTheRefusalKeepsItsType(): void
+    {
+        $previousDb = Hilos::$db;
+        $gone = $this->createStub(Users::class);
+        $gone->method('offsetGet')->willThrowException(new ItemNotFoundException(Users::class, 42));
+        $merges = $this->createStub(UserMerges::class);
+        $merges->method('offsetExists')->willReturn(true);
+        $deletions = $this->createStub(AccountDeletions::class);
+        $deletions->method('startedOf')->willReturn($this->createStub(AccountDeletion::class));
+        try {
+            foreach ([
+                'gone' => [HilosDbContext::users, $gone, new ItemNotFoundException(Users::class, 42)],
+                'merged' => [
+                    HilosDbContext::userMerges, $merges, new ValidationException(AbstractSessionsLibraryAgent::MERGED_ACCOUNT_REFUSED_MESSAGE),
+                ],
+                'being erased' => [
+                    HilosDbContext::accountDeletions,
+                    $deletions,
+                    new AccountErasingException(AbstractSessionsLibraryAgent::ERASING_ACCOUNT_REFUSED_MESSAGE),
+                ],
+            ] as $state => [$collectionKey, $collection, $refusal]) {
+                $reads = new ArrayObject();
+                Hilos::$db = $this->profileDb($reads, [$collectionKey => $collection]);
+                $agent = new TestProfileUserAgent('42');
+                foreach (self::OWNED_SOURCES as [$sourceKey, $joinColumn]) {
+                    $caught = null;
+                    try {
+                        $agent->ownedSourceItems($sourceKey, $joinColumn, 42);
+                    } catch (HilosException $caught) {
+                    }
+                    self::assertNotNull($caught, "{$sourceKey} of a person {$state}");
+                    self::assertSame($refusal::class, $caught::class, "{$sourceKey} of a person {$state}");
+                    self::assertSame($refusal->getMessage(), $caught->getMessage());
+                }
+                self::assertSame([], $reads->getArrayCopy(), "No set of a person {$state} is read");
+            }
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
+    /** The reader of the rows knows no merge: proofs that do not decode reach it as a failure of the framework's own family. */
+    public function testUndecodableMergeProofsAreAHilosFailureOfTheSource(): void
+    {
+        $previousDb = Hilos::$db;
+        $reads = new ArrayObject();
+        $undecodable = new JsonException('Syntax error');
+        $assignments = $this->createStub(AccountOperationAssignments::class);
+        $assignments->method('mergeGiveOfLoser')->willThrowException($undecodable);
+        Hilos::$db = $this->profileDb($reads, [HilosDbContext::accountOperationAssignments => $assignments]);
+        try {
+            $agent = new TestProfileUserAgent('42');
+            $agent->onSignalDbSyncCreated(
+                new DbSyncCreatedSignalData(HilosDbContext::userMerges, '42', [UserMerge::user_id => 42, UserMerge::survivor_user_id => 7]),
+                'db',
+                SignalConstants::DB_SYNC_CREATED,
+            );
+            self::assertTrue($agent->hasWorkInFlight(), 'The merge stays unresolved');
+
+            foreach (self::OWNED_SOURCES as [$collectionKey, $joinColumn]) {
+                $caught = null;
+                try {
+                    $agent->ownedSourceItems($collectionKey, $joinColumn, 42);
+                } catch (InvalidJsonException $caught) {
+                }
+                self::assertSame($undecodable, $caught?->getPrevious(), $collectionKey);
+            }
+            self::assertSame([], $reads->getArrayCopy());
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
     /**
      * @param ArrayObject<int, string> $reads Filled with what the agent looks up: the finishing, the admission's
-     *     last step, the sign-in methods
-     * @return HilosDbContext Person 42 with sign-in method 91, neither merged nor being erased
+     *     last step, the sign-in methods, the passkeys
+     * @param array<string, DbCollection> $replaced Collections standing in for the described ones, by key
+     * @return HilosDbContext Person 42 with sign-in method 91 and passkey 71, neither merged nor being erased
      */
-    private function profileDb(ArrayObject $reads): HilosDbContext
+    private function profileDb(ArrayObject $reads, array $replaced = []): HilosDbContext
     {
         $users = $this->createStub(Users::class);
         $users->method('offsetExists')->willReturn(true);
@@ -875,12 +1031,22 @@ final class AbstractUserAgentTest extends TestCase
 
             return $identities::fromSingleItem($identity);
         });
-        $collections = [
+        $passkey = $this->createStub(PasskeyCredential::class);
+        $passkey->method('getIdString')->willReturn('71');
+        $passkey->method('__get')->willReturnMap([['id', 71], ['userId', 42]]);
+        $passkeys = $this->createPartialMock(PasskeyCredentials::class, ['whereColumnIs']);
+        $passkeys->method('whereColumnIs')->willReturnCallback(static function () use ($passkeys, $passkey, $reads): PasskeyCredentials {
+            $reads[] = 'passkeyCredentials';
+
+            return $passkeys::fromSingleItem($passkey);
+        });
+        $collections = $replaced + [
             HilosDbContext::users => $users,
             HilosDbContext::userMerges => $this->createStub(UserMerges::class),
             HilosDbContext::accountDeletions => $deletions,
             HilosDbContext::accountOperationAssignments => $assignments,
             HilosDbContext::identities => $identities,
+            HilosDbContext::passkeyCredentials => $passkeys,
         ];
         $db = $this->getMockBuilder(HilosDbContext::class)->onlyMethods(['__get'])->getMock();
         $db->method('__get')->willReturnCallback(static fn (string $key): mixed => $collections[$key]);

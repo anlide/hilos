@@ -9,6 +9,7 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosPageRouteParams;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\BrowserSourceOwner;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\Exception\PageResourceNotFoundException;
 use Hilos\Core\Page\PageAccessLevel;
@@ -245,11 +246,15 @@ final class DaemonEnvOrphansWindowBrowser extends BrowserContext
         return $this->viewer;
     }
 
-    public function buildSubscribeSnapshot(string $page, string $acceptKey, PageRouteParams $params): PagePayload
-    {
+    public function buildSubscribeSnapshot(
+        string $page,
+        string $acceptKey,
+        PageRouteParams $params,
+        ?BrowserSourceOwner $owner = null,
+    ): PagePayload {
         $this->filterAtSnapshot = Hilos::$sr?->getTableViewport($acceptKey, HilosDaemonEnvOrphansTable::TABLE)?->filter;
 
-        return parent::buildSubscribeSnapshot($page, $acceptKey, $params);
+        return parent::buildSubscribeSnapshot($page, $acceptKey, $params, $owner);
     }
 }
 

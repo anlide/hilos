@@ -15,6 +15,7 @@ use Hilos\Core\Action\ActionReply;
 use Hilos\Core\Action\LookOnlyActions;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\BrowserSourceOwner;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Page\Config\PageAgentIndexKey;
@@ -512,7 +513,12 @@ abstract class AbstractPage implements ActionHostInterface
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return;
         }
-        $snapshot = Hilos::$browser?->buildSubscribeSnapshot(static::PAGE, $acceptKey, $params) ?? new PagePayload();
+        $snapshot = Hilos::$browser?->buildSubscribeSnapshot(
+            static::PAGE,
+            $acceptKey,
+            $params,
+            $this->agent instanceof BrowserSourceOwner ? $this->agent : null,
+        ) ?? new PagePayload();
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return;
         }
