@@ -45,6 +45,8 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Source\SourceChangeProvenance;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
@@ -55,17 +57,24 @@ use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Actions\Item\IdentityActions;
+use Hilos\Database\Entity\Item\AccountDeletion as EntityAccountDeletion;
 use Hilos\Database\Entity\Item\AccountOperation;
+use Hilos\Database\Entity\Item\Identity as EntityIdentity;
 use Hilos\Database\Entity\Item\UserMerge;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\View\Collection\AccountDeletions;
 use Hilos\Database\View\Collection\AccountOperationAssignments;
 use Hilos\Database\View\Collection\Identities;
+use Hilos\Database\View\Collection\UserMerges;
+use Hilos\Database\View\Collection\Users;
 use Hilos\Database\View\Item\Identity;
+use Hilos\Database\View\Item\User;
 use Hilos\Hilos;
 use Hilos\Push\PushSubscriptionAction;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\Agent\AbstractUserAgentDaemon;
+use Hilos\Users\Agent\UserProfileMemory;
+use Hilos\Users\Agent\UserProfileMemoryChangeSubscriber;
 use Hilos\Users\DTO\UserIdentityProviderNameWriteSignalData;
 use Hilos\Users\DTO\UserPushEndpointGoneSignalData;
 use Hilos\Users\DTO\UserPushReleaseSignalData;
@@ -739,6 +748,146 @@ final class AbstractUserAgentTest extends TestCase
         self::assertFalse($agent->shouldStop());
     }
 
+    /** The three handlers carry what the process's own bus is silent about: rows other nodes write. */
+    public function testEveryDatabaseSyncFactReachesTheProfileMemory(): void
+    {
+        $previousDb = Hilos::$db;
+        $reads = new ArrayObject();
+        Hilos::$db = $this->profileDb($reads);
+        try {
+            $agent = new TestProfileUserAgent('42');
+            $profile = $agent->readProfileMemory();
+            $profile->identities();
+            self::assertSame(['admission', 'identities'], $reads->exchangeArray([]));
+
+            foreach ([
+                'created' => static fn () => $agent->onSignalDbSyncCreated(
+                    new DbSyncCreatedSignalData(HilosDbContext::identities, '92', [EntityIdentity::user_id => 42]),
+                    'db',
+                    SignalConstants::DB_SYNC_CREATED,
+                ),
+                'updated' => static fn () => $agent->onSignalDbSyncUpdated(
+                    new DbSyncUpdatedSignalData(
+                        HilosDbContext::identities, '91', [EntityIdentity::user_id => 43], previous: [EntityIdentity::user_id => 42],
+                    ),
+                    'db',
+                    SignalConstants::DB_SYNC_UPDATED,
+                ),
+                'deleted' => static fn () => $agent->onSignalDbSyncDeleted(
+                    new DbSyncDeletedSignalData(HilosDbContext::identities, '91'),
+                    'db',
+                    SignalConstants::DB_SYNC_DELETED,
+                ),
+            ] as $fact => $deliver) {
+                $deliver();
+                self::assertSame([], $reads->getArrayCopy(), "The {$fact} row is only noted");
+                $profile->identities();
+                self::assertSame(['identities'], $reads->exchangeArray([]), "The {$fact} row questions the set");
+            }
+
+            new UserProfileMemoryChangeSubscriber()->onSourceChange(
+                SourceChange::dbDeleted(HilosDbContext::identities, '91', [EntityIdentity::user_id => 42]),
+                SourceChangeProvenance::LocalWrite,
+            );
+            $profile->identities();
+            self::assertSame(['identities'], $reads->exchangeArray([]), 'The memory an agent builds hears its own process as well');
+
+            $agent->onSignalDbSyncUpdated(
+                new DbSyncUpdatedSignalData(
+                    HilosDbContext::accountDeletions, '7', [EntityAccountDeletion::user_id => 43], previous: [EntityAccountDeletion::user_id => 42],
+                ),
+                'db',
+                SignalConstants::DB_SYNC_UPDATED,
+            );
+            self::assertSame($profile, $agent->readProfileMemory());
+            self::assertSame(['admission'], $reads->exchangeArray([]), 'The previous owner of a moved row is told by its previous values');
+            self::assertFalse($agent->shouldStop());
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
+    public function testTheProfileMemoryLeavesTheEarlierReactionsAsTheyWere(): void
+    {
+        $previousDb = Hilos::$db;
+        $reads = new ArrayObject();
+        Hilos::$db = $this->profileDb($reads);
+        try {
+            $unread = new TestProfileUserAgent('42');
+            $unread->onSignalDbSyncCreated(
+                new DbSyncCreatedSignalData(HilosDbContext::identities, '92', [EntityIdentity::user_id => 42]),
+                'db',
+                SignalConstants::DB_SYNC_CREATED,
+            );
+            self::assertSame([], $reads->getArrayCopy(), 'An agent nobody asked for a profile builds none');
+
+            $agent = new TestProfileUserAgent('42');
+            $agent->readProfileMemory();
+            $reads->exchangeArray([]);
+            $agent->onSignalDbSyncCreated(
+                new DbSyncCreatedSignalData(HilosDbContext::userMerges, '42', [UserMerge::user_id => 42, UserMerge::survivor_user_id => 7]),
+                'db',
+                SignalConstants::DB_SYNC_CREATED,
+            );
+            self::assertSame(['merge finishing'], $reads->exchangeArray([]), 'The own merge row still restores the finishing');
+            self::assertFalse($agent->hasWorkInFlight());
+            self::assertFalse($agent->shouldStop());
+            $agent->readProfileMemory();
+            self::assertSame(['admission'], $reads->exchangeArray([]), 'and questions the admission as well');
+
+            $agent->onSignalDbSyncDeleted(new DbSyncDeletedSignalData(HilosDbContext::users, '42'), 'db', SignalConstants::DB_SYNC_DELETED);
+            self::assertTrue($agent->shouldStop());
+            $agent->readProfileMemory();
+            self::assertSame(['admission'], $reads->exchangeArray([]));
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
+    /**
+     * @param ArrayObject<int, string> $reads Filled with what the agent looks up: the finishing, the admission's
+     *     last step, the sign-in methods
+     * @return HilosDbContext Person 42 with sign-in method 91, neither merged nor being erased
+     */
+    private function profileDb(ArrayObject $reads): HilosDbContext
+    {
+        $users = $this->createStub(Users::class);
+        $users->method('offsetExists')->willReturn(true);
+        $users->method('offsetGet')->willReturn($this->createStub(User::class));
+        $deletions = $this->createStub(AccountDeletions::class);
+        $deletions->method('startedOf')->willReturnCallback(static function () use ($reads): null {
+            $reads[] = 'admission';
+
+            return null;
+        });
+        $assignments = $this->createStub(AccountOperationAssignments::class);
+        $assignments->method('mergeGiveOfLoser')->willReturnCallback(static function () use ($reads): null {
+            $reads[] = 'merge finishing';
+
+            return null;
+        });
+        $identity = $this->createStub(Identity::class);
+        $identity->method('getIdString')->willReturn('91');
+        $identity->method('__get')->willReturnMap([['id', 91], ['userId', 42]]);
+        $identities = $this->createPartialMock(Identities::class, ['whereColumnIs']);
+        $identities->method('whereColumnIs')->willReturnCallback(static function () use ($identities, $identity, $reads): Identities {
+            $reads[] = 'identities';
+
+            return $identities::fromSingleItem($identity);
+        });
+        $collections = [
+            HilosDbContext::users => $users,
+            HilosDbContext::userMerges => $this->createStub(UserMerges::class),
+            HilosDbContext::accountDeletions => $deletions,
+            HilosDbContext::accountOperationAssignments => $assignments,
+            HilosDbContext::identities => $identities,
+        ];
+        $db = $this->getMockBuilder(HilosDbContext::class)->onlyMethods(['__get'])->getMock();
+        $db->method('__get')->willReturnCallback(static fn (string $key): mixed => $collections[$key]);
+
+        return $db;
+    }
+
     /**
      * @return list<string> Child sets the agent borrows to edit and remove, never to add
      */
@@ -766,6 +915,15 @@ final class AbstractUserAgentTest extends TestCase
 
 final class TestUserAgent extends AbstractUserAgent
 {
+}
+
+final class TestProfileUserAgent extends AbstractUserAgent
+{
+    /** @return UserProfileMemory Internal profile memory exposed to the delivery cases */
+    public function readProfileMemory(): UserProfileMemory
+    {
+        return $this->profileMemory();
+    }
 }
 
 final class TestUserAgentDaemon extends AbstractUserAgentDaemon

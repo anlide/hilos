@@ -113,6 +113,7 @@ use Hilos\Users\AccountErasureProgressChangeSubscriber;
 use Hilos\Users\AccountMergeProgressChangeSubscriber;
 use Hilos\Users\AccountStandingChangeSubscriber;
 use Hilos\Users\AdminAudience;
+use Hilos\Users\Agent\UserProfileMemoryChangeSubscriber;
 
 /**
  * Main framework facade providing global access to core layer singletons.
@@ -1391,6 +1392,7 @@ abstract class Hilos implements TruthSourceOwner
         SourceChangeBus::subscribe(new SettingPresetChangeSubscriber());
         SourceChangeBus::subscribe(new LegalAcceptanceChangeSubscriber());
         SourceChangeBus::subscribe(new AccountStandingChangeSubscriber());
+        SourceChangeBus::subscribe(new UserProfileMemoryChangeSubscriber());
         SourceChangeBus::subscribe(new AccountErasureProgressChangeSubscriber());
         SourceChangeBus::subscribe(new AccountMergeProgressChangeSubscriber());
         SourceChangeBus::subscribe(new CommunicationsChannelSummaryAudience());

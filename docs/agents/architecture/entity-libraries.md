@@ -160,6 +160,12 @@ delivery or recovery; a local lookup does not promise an immediate cross-node
 read barrier. A caller whose operation requires an explicit database read uses
 the collection's query API with that requirement documented.
 
+A reader that keeps rows between reads compares `DbCollection::holdingEpoch()`
+on each use. It moves when the held map is dropped or swapped as a whole: a
+re-hydrate, `loadAllFromDB()`, an in-memory clear, a test reset, or a rollback
+restoring the whole map. One row changing, or a load that only adds missing
+rows, does not move it.
+
 Who holds the set *in memory* remains the library's question. Receiving DB sync
 does not make a partial lazy cache a complete set: rows this process never
 loaded are not evidence that the database contains no such rows. The

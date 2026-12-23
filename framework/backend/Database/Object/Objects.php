@@ -121,6 +121,9 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
     /** Whether initDB() attached this instance to its Entity's database. */
     private bool $databaseBacked = false;
 
+    /** How many times the held objects were dropped or replaced as a whole. */
+    private int $holdingEpoch = 0;
+
     /**
      * Initialize collection with database loading strategy
      * Automatically determines loading behavior based on strategy
@@ -205,6 +208,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         $this->requireBoundedRead();
         $this->rememberWhole();
         $this->objects = [];
+        $this->countHoldingReset();
         $entityCollectionClass = static::ENTITY_COLLECTION_CLASS;
         $objectClass = static::OBJECT_CLASS;
         $entityCollection = $entityCollectionClass::initFullDB();
@@ -1261,6 +1265,23 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
     }
 
     /**
+     * Counts the times this instance dropped or replaced its held objects as a whole.
+     *
+     * A reader that keeps rows between reads compares two readings. A moved count means the rows
+     * it kept may be detached: later changes reach other instances, and rows created meanwhile
+     * may be missing. An equal count means the held set was not reset in between, so a kept
+     * instance is still the collection's unless that one row changed: a load by key, a hydrate,
+     * a create, an edit and a delete of a single row do not move the count. The number lives in
+     * this process and is compared with nothing outside it.
+     *
+     * @return int Resets of the holding since this instance was built
+     */
+    public function holdingEpoch(): int
+    {
+        return $this->holdingEpoch;
+    }
+
+    /**
      * Get table name derived from Entity class
      *
      * @return string Table name
@@ -1360,6 +1381,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
     {
         $this->rememberWhole();
         $this->objects = [];
+        $this->countHoldingReset();
     }
 
     /**
@@ -1390,6 +1412,8 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         $wasAllLoaded = $this->_allLoaded;
 
         $this->objects = [];
+        // A lazy or cold collection stops here, so the reset is counted here and not only by the reload.
+        $this->countHoldingReset();
         // Dropped before the reload, not after: a failed read then leaves the collection
         // empty AND not loaded, so the next access reads the DB again. Left true, a failed
         // read would pin an empty mirror over a non-empty table for the process lifetime.
@@ -1413,6 +1437,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
 
         $this->_loadsWholeOnFirstRead = $this->_loadsWholeOnFirstRead || $this->_allLoaded;
         $this->objects = [];
+        $this->countHoldingReset();
         $this->_allLoaded = false;
         $this->_allowLazyLoading = $this->_lazyStrategy !== self::LAZY_STRATEGY_NONE;
     }
@@ -1431,6 +1456,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         $this->requireTestForgetAdmitted();
 
         $this->objects = [];
+        $this->countHoldingReset();
         $this->restoreMountState();
     }
 
@@ -1583,6 +1609,12 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         $this->_loadsWholeOnFirstRead = $this->databaseBacked && $this->_lazyStrategy === self::LAZY_STRATEGY_NONE;
     }
 
+    /** Records one drop or replacement of the whole held map, read by {@see self::holdingEpoch()}. */
+    private function countHoldingReset(): void
+    {
+        $this->holdingEpoch++;
+    }
+
     /**
      * The two guards every test-only forget entrance passes before it changes anything.
      *
@@ -1641,6 +1673,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
             $this->objects = $map;
             $this->_allLoaded = $allLoaded;
             $this->_allowLazyLoading = $allowLazyLoading;
+            $this->countHoldingReset();
             if ($this->getCollectionKey() === '') {
                 return;
             }

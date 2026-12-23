@@ -106,6 +106,44 @@ final class ObjectsReHydrateFullnessTest extends TestCase
         $this->assertSame(1, $collection->loadCount());
         $this->assertTrue($collection->isAllLoaded());
     }
+
+    /**
+     * A reader that keeps rows between reads learns from the count that they were dropped. The
+     * collection is lazy and cold, so the reset reads nothing and has to count on its own.
+     *
+     * @throws HilosException When the collection refuses to be loaded
+     */
+    public function testAReReadAndAClearMoveTheHoldingEpoch(): void
+    {
+        $collection = ReHydrateFullnessObjects::lazyWithTableRows([1, 2]);
+        $mounted = $collection->holdingEpoch();
+
+        $collection->reHydrate();
+        $reRead = $collection->holdingEpoch();
+        $this->assertSame(0, $collection->loadCount());
+        $this->assertGreaterThan($mounted, $reRead);
+
+        $collection->clearInMemory();
+        $this->assertGreaterThan($reRead, $collection->holdingEpoch());
+    }
+
+    /**
+     * One row coming or going leaves every other kept row where it was.
+     *
+     * @throws HilosException When the collection refuses a read or a write
+     */
+    public function testRowByRowChangesLeaveTheHoldingEpochStill(): void
+    {
+        $collection = ReHydrateFullnessObjects::lazyWithTableRows([1, 2]);
+        $mounted = $collection->holdingEpoch();
+
+        $this->assertNotNull($collection['1']);
+        $collection['3'] = ReHydrateFullnessObject::fromEntity(ReHydrateFullnessEntity::withId(3));
+        $collection['3'] = ReHydrateFullnessObject::fromEntity(ReHydrateFullnessEntity::withId(3));
+        unset($collection['1']);
+
+        $this->assertSame($mounted, $collection->holdingEpoch());
+    }
 }
 
 /**
@@ -210,6 +248,17 @@ final class ReHydrateFullnessObjects extends Objects
         }
 
         $this->_allLoaded = true;
+    }
+
+    /**
+     * @param int|string|null $key Row key asked for
+     * @return ?ReHydrateFullnessObject The fake table's row, or null when it has none
+     */
+    protected function lazyLoadObject(int|string|null $key): ?Object_
+    {
+        return in_array((int)$key, $this->tableRows, true)
+            ? ReHydrateFullnessObject::fromEntity(ReHydrateFullnessEntity::withId((int)$key))
+            : null;
     }
 
     /**

@@ -87,6 +87,8 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Actions\Item\UserActions;
@@ -556,6 +558,7 @@ abstract class AbstractUserAgent extends AbstractAgent
     /** The writes of the person's second factor, built on first use. */
     private ?SecondFactorPersonEdits $secondFactorEdits = null;
 
+    /** The person's profile reads, built when the first of them passes the admission. */
     private ?UserProfileMemory $profileMemory = null;
 
     /**
@@ -1591,17 +1594,21 @@ abstract class AbstractUserAgent extends AbstractAgent
      *
      * A project subclass that overrides this calls parent, so the stop still happens. Another
      * person's row, a child row, a merge row and an update of this row are ignored: one fact
-     * per person is enough, and the survivor of a merge is not this agent.
+     * per person is enough, and the survivor of a merge is not this agent. A profile memory already
+     * built hears every deletion and decides by its own rule.
      *
      * @param DbSyncDeletedSignalData $data Deleted row
-     * @param string $source Signal source (unused)
-     * @param string $name Signal name (unused)
+     * @param string $source Signal source
+     * @param string $name Signal name
+     * @throws HilosException When the parent DB deletion handler fails
      */
     public function onSignalDbSyncDeleted(DbSyncDeletedSignalData $data, string $source, string $name): void
     {
+        parent::onSignalDbSyncDeleted($data, $source, $name);
         if ($data->collectionKey === HilosDbContext::users && $this->isThisPerson($data->idString)) {
             $this->selfStop();
         }
+        $this->profileMemory?->noteChange($data->collectionKey, $data->idString, TableMutationType::Delete, $data->row, []);
     }
 
     /**
@@ -1609,17 +1616,39 @@ abstract class AbstractUserAgent extends AbstractAgent
      *
      * A project override calls parent so the source keeps its durable continuation. The row alone
      * never requests a stop: only the loser's cleanup does, once its receipt is committed.
-     * A row naming this person as survivor and every other collection are ignored.
+     * A row naming this person as survivor and every other collection are ignored by the finishing.
+     * A profile memory already built hears every creation: the process holds no copy of a row
+     * another node created, so its own bus stays silent about it.
      *
      * @param DbSyncCreatedSignalData $data Created row
-     * @param string $source Signal source (unused)
-     * @param string $name Signal name (unused)
+     * @param string $source Signal source
+     * @param string $name Signal name
+     * @throws HilosException When the parent DB creation handler fails
      */
     public function onSignalDbSyncCreated(DbSyncCreatedSignalData $data, string $source, string $name): void
     {
+        parent::onSignalDbSyncCreated($data, $source, $name);
         if ($data->collectionKey === HilosDbContext::userMerges && $this->isThisPerson($data->idString)) {
             $this->continueMergeFinishing();
         }
+        $this->profileMemory?->noteChange($data->collectionKey, $data->idString, TableMutationType::Create, $data->row, []);
+    }
+
+    /**
+     * Hands an updated row to the profile memory, when one is built; nothing else here follows updates.
+     *
+     * A project override calls parent, so a row that changed its person on another node still
+     * reaches the memory: the process applies no update to a row it does not hold.
+     *
+     * @param DbSyncUpdatedSignalData $data Changed columns with their previous values
+     * @param string $source Signal source
+     * @param string $name Signal name
+     * @throws HilosException When the parent DB update handler fails
+     */
+    public function onSignalDbSyncUpdated(DbSyncUpdatedSignalData $data, string $source, string $name): void
+    {
+        parent::onSignalDbSyncUpdated($data, $source, $name);
+        $this->profileMemory?->noteChange($data->collectionKey, $data->idString, TableMutationType::Update, $data->row, $data->previous);
     }
 
     /**
@@ -2701,17 +2730,45 @@ abstract class AbstractUserAgent extends AbstractAgent
     }
 
     /**
-     * SCAFFOLD: Production profile readers follow change delivery and recovery (HIL-2698).
+     * The person's profile, for a reader that is allowed to see it.
      *
-     * @return UserProfileMemory Profile memory for this agent's lifetime
+     * The person's row comes first and then the admission every edit of the person passes: a folded
+     * account, a begun erasure and an agent finishing its merge read no profile. A passed admission
+     * is remembered with the memory, so a repeated call reads nothing, until a fact about the person,
+     * their merge or their deletion questions it. Asked again and passed, it returns the same memory
+     * with the sets it has read; refused, it drops the memory, and the next call starts from the row.
+     * The agent lets go of the memory before it asks, so a database failure while asking drops it
+     * the same way. While the agent finishes a merge, or cannot tell whether it does, nothing
+     * remembered counts.
+     *
+     * SCAFFOLD: Nothing in production reads the profile yet; its first reader comes with HIL-2699.
+     *
+     * @return UserProfileMemory The agent's memory, built anew after an asking that did not pass
      * @throws ItemNotFoundException When this agent's person has no row
      * @throws LogicException When the people collection's class links are missing
      * @throws InvalidArgumentException When a loaded object has the wrong type
      * @throws DatabaseException When the person's row cannot be loaded
+     * @throws HilosException When the admission refuses the person or its facts cannot be read
+     * @throws JsonException When the preparation proofs of an unresolved merge cannot be decoded
      */
     protected function profileMemory(): UserProfileMemory
     {
-        return $this->profileMemory ??= new UserProfileMemory($this->userId, Hilos::$db->users[$this->userId]);
+        $memory = $this->profileMemory;
+        if ($memory !== null && $this->finishingOperationId === null && !$this->finishingLookupFailed && $memory->isAdmitted()) {
+            return $memory;
+        }
+
+        $this->profileMemory = null;
+        $epochs = UserProfileMemory::admissionEpochs();
+        $user = Hilos::$db->users[$this->userId];
+        $this->requireAddressablePerson();
+        if ($memory === null) {
+            $memory = new UserProfileMemory($this->userId, $user, $epochs[HilosDbContext::users]);
+            UserProfileMemoryChangeSubscriber::watch($memory);
+        }
+        $memory->admit($epochs);
+
+        return $this->profileMemory = $memory;
     }
 
     /**

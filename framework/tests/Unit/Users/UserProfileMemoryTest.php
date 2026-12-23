@@ -4,12 +4,29 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Users;
 
+use ArrayObject;
+use Closure;
 use Hilos\Auth\AccountOperation\AccountOperationKind;
 use Hilos\Auth\AccountOperation\AccountOperationOwnerAddress;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\AccountDeletion as EntityAccountDeletion;
+use Hilos\Database\Entity\Item\Identity as EntityIdentity;
+use Hilos\Database\Entity\Item\LegalAcceptance as EntityLegalAcceptance;
+use Hilos\Database\Entity\Item\NotificationPreference as EntityNotificationPreference;
+use Hilos\Database\Entity\Item\PasskeyCredential as EntityPasskeyCredential;
+use Hilos\Database\Entity\Item\PushSubscription as EntityPushSubscription;
+use Hilos\Database\Entity\Item\SecondFactor as EntitySecondFactor;
+use Hilos\Database\Entity\Item\SecondFactorBackupCode as EntitySecondFactorBackupCode;
+use Hilos\Database\Entity\Item\SecondFactorReset as EntitySecondFactorReset;
+use Hilos\Database\Entity\Item\SecondFactorSetting as EntitySecondFactorSetting;
+use Hilos\Database\Entity\Item\User as EntityUser;
+use Hilos\Database\Entity\Item\UserMerge as EntityUserMerge;
+use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Database\Object\Collection\SecondFactorTrusts as ObjectSecondFactorTrusts;
 use Hilos\Database\Object\Item\AccountDeletion as ObjectAccountDeletion;
 use Hilos\Database\Object\Item\Identity as ObjectIdentity;
@@ -30,6 +47,7 @@ use Hilos\Database\View\Collection\SecondFactorResets;
 use Hilos\Database\View\Collection\SecondFactorSettings;
 use Hilos\Database\View\Collection\SecondFactorTrusts;
 use Hilos\Database\View\Collection\SecondFactors;
+use Hilos\Database\View\Collection\UserMerges;
 use Hilos\Database\View\Collection\Users;
 use Hilos\Database\View\Item\AccountDeletion;
 use Hilos\Database\View\Item\DbItem;
@@ -43,6 +61,7 @@ use Hilos\Database\View\Item\SecondFactorBackupCode;
 use Hilos\Database\View\Item\SecondFactorReset;
 use Hilos\Database\View\Item\SecondFactorSetting;
 use Hilos\Database\View\Item\User;
+use Hilos\Database\View\Item\UserMerge;
 use Hilos\Hilos;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\Agent\UserProfileMemory;
@@ -50,23 +69,64 @@ use PHPUnit\Framework\TestCase;
 
 final class UserProfileMemoryTest extends TestCase
 {
+    /** Each set of a profile: the View class of its rows, the reader that hands it out, the column naming the person. */
+    private const array SETS = [
+        HilosDbContext::identities => [Identity::class, 'identities', EntityIdentity::user_id],
+        HilosDbContext::passkeyCredentials => [PasskeyCredential::class, 'passkeyCredentials', EntityPasskeyCredential::user_id],
+        HilosDbContext::secondFactors => [SecondFactor::class, 'secondFactors', EntitySecondFactor::user_id],
+        HilosDbContext::secondFactorBackupCodes => [
+            SecondFactorBackupCode::class, 'secondFactorBackupCodes', EntitySecondFactorBackupCode::user_id,
+        ],
+        HilosDbContext::secondFactorSettings => [SecondFactorSetting::class, 'secondFactorSettings', EntitySecondFactorSetting::user_id],
+        HilosDbContext::secondFactorResets => [SecondFactorReset::class, 'secondFactorResets', EntitySecondFactorReset::user_id],
+        HilosDbContext::accountDeletions => [AccountDeletion::class, 'accountDeletions', EntityAccountDeletion::user_id],
+        HilosDbContext::notificationPreferences => [
+            NotificationPreference::class, 'notificationPreferences', EntityNotificationPreference::user_id,
+        ],
+        HilosDbContext::pushSubscriptions => [PushSubscription::class, 'pushSubscriptions', EntityPushSubscription::user_id],
+        HilosDbContext::legalAcceptances => [LegalAcceptance::class, 'legalAcceptances', EntityLegalAcceptance::user_id],
+    ];
+
+    /** Rows an admission looks up, in its order: the person, their merge, their started deletion. */
+    private const array ADMISSION = [['users', 41], ['userMerges', 41], ['accountDeletions started', 41]];
+
     /** The normal startup path restores service work, leaving profile reads to the instance that asks. */
     public function testStartupAndIdleLeaveProfileMemoryUnread(): void
     {
         $people = [41 => $this->createStub(User::class), 42 => $this->createStub(User::class)];
         $userKeys = [];
+        $reads = [];
         $users = $this->createMock(Users::class);
-        $users->method('offsetGet')->willReturnCallback(static function (mixed $key) use ($people, &$userKeys): User {
+        $users->method('offsetExists')->willReturnCallback(static function (mixed $key) use ($people, &$reads): bool {
+            $reads[] = [HilosDbContext::users, 'offsetExists'];
+
+            return isset($people[$key]);
+        });
+        $users->method('offsetGet')->willReturnCallback(static function (mixed $key) use ($people, &$userKeys, &$reads): User {
             $userKeys[] = $key;
+            $reads[] = [HilosDbContext::users, 'offsetGet'];
 
             return $people[$key];
+        });
+        $merges = $this->createMock(UserMerges::class);
+        $merges->method('offsetExists')->willReturnCallback(static function () use (&$reads): bool {
+            $reads[] = [HilosDbContext::userMerges, 'offsetExists'];
+
+            return false;
+        });
+        $deletions = $this->createMock(AccountDeletions::class);
+        $deletions->method('startedOf')->willReturnCallback(static function () use (&$reads): null {
+            $reads[] = [HilosDbContext::accountDeletions, 'startedOf'];
+
+            return null;
         });
 
         $mergeSources = [];
         $receiptPages = [];
         $assignments = $this->createPartialMock(AccountOperationAssignments::class, ['mergeGiveOfLoser', 'openForOwner']);
-        $assignments->method('mergeGiveOfLoser')->willReturnCallback(static function (int $userId) use (&$mergeSources): null {
+        $assignments->method('mergeGiveOfLoser')->willReturnCallback(static function (int $userId) use (&$mergeSources, &$reads): null {
             $mergeSources[] = $userId;
+            $reads[] = [HilosDbContext::accountOperationAssignments, 'mergeGiveOfLoser'];
 
             return null;
         });
@@ -75,63 +135,62 @@ final class UserProfileMemoryTest extends TestCase
             AccountOperationOwnerAddress $owner,
             int $afterId,
             int $limit,
-        ) use ($assignments, &$receiptPages): AccountOperationAssignments {
+        ) use ($assignments, &$receiptPages, &$reads): AccountOperationAssignments {
             $receiptPages[] = [$kind, $owner->ownerType, $owner->ownerIndex, $afterId, $limit];
+            $reads[] = [HilosDbContext::accountOperationAssignments, 'openForOwner'];
 
             return $assignments::initEmpty();
         });
         $trustOwners = [];
         $trustRows = $this->createStub(ObjectSecondFactorTrusts::class);
-        $trustRows->method('owes')->willReturnCallback(static function (int $userId) use (&$trustOwners): bool {
+        $trustRows->method('owes')->willReturnCallback(static function (int $userId) use (&$trustOwners, &$reads): bool {
             $trustOwners[] = $userId;
+            $reads[] = [HilosDbContext::secondFactorTrusts, 'owes'];
 
             return false;
         });
         $trusts = SecondFactorTrusts::init();
         $trusts->setObjectCollection($trustRows);
 
-        $collections = [
+        $this->withProfileCollections([
             HilosDbContext::accountOperationAssignments => $assignments,
             HilosDbContext::secondFactorTrusts => $trusts,
             HilosDbContext::users => $users,
-        ];
-        $collectionReads = [];
-        $db = $this->getMockBuilder(HilosDbContext::class)->onlyMethods(['__get'])->getMock();
-        $db->method('__get')->willReturnCallback(static function (string $key) use ($collections, &$collectionReads): mixed {
-            $collectionReads[] = $key;
-
-            return $collections[$key];
-        });
-
-        $previousDb = Hilos::$db;
-        Hilos::$db = $db;
-        try {
+            HilosDbContext::userMerges => $merges,
+            HilosDbContext::accountDeletions => $deletions,
+        ], static function () use ($people, &$reads, &$userKeys, &$mergeSources, &$receiptPages, &$trustOwners): void {
+            $firstRead = [
+                [HilosDbContext::users, 'offsetGet'],
+                [HilosDbContext::users, 'offsetExists'],
+                [HilosDbContext::userMerges, 'offsetExists'],
+                [HilosDbContext::accountDeletions, 'startedOf'],
+            ];
             $memories = [];
             foreach ($people as $userId => $person) {
                 $agent = new ProfileMemoryUnitUserAgent((string)$userId);
-                self::assertSame([], $collectionReads, 'Construction leaves the database untouched');
+                self::assertSame([], $reads, 'Construction leaves the database untouched');
 
                 $agent->onStart();
                 self::assertSame([
-                    HilosDbContext::accountOperationAssignments,
-                    HilosDbContext::accountOperationAssignments,
-                    HilosDbContext::secondFactorTrusts,
-                ], $collectionReads, 'Startup reads merge finishing, open receipts and trust debt');
-                $collectionReads = [];
+                    [HilosDbContext::accountOperationAssignments, 'mergeGiveOfLoser'],
+                    [HilosDbContext::accountOperationAssignments, 'openForOwner'],
+                    [HilosDbContext::secondFactorTrusts, 'owes'],
+                ], $reads, 'Startup reads merge finishing, open receipts and trust debt');
+                $reads = [];
 
                 self::assertFalse($agent->hasWorkInFlight());
-                self::assertSame([], $collectionReads, 'Checking idle before a profile read leaves the database untouched');
+                self::assertSame([], $reads, 'Checking idle before a profile read leaves the database untouched');
 
                 $memories[$userId] = $agent->readProfileMemory();
                 self::assertSame($person, $memories[$userId]->user());
-                self::assertSame([HilosDbContext::users], $collectionReads);
-                $collectionReads = [];
+                self::assertSame($firstRead, $reads, 'The person comes first, then their admission');
+                $reads = [];
 
                 self::assertSame($memories[$userId], $agent->readProfileMemory());
                 self::assertSame($person, $agent->readProfileMemory()->user());
-                self::assertSame([], $collectionReads, 'Repeat reads use the retained row');
+                self::assertSame([], $reads, 'Repeat reads use the retained row and the remembered admission');
                 self::assertFalse($agent->hasWorkInFlight());
-                self::assertSame([], $collectionReads, 'Checking idle with a retained row leaves the database untouched');
+                self::assertSame([], $reads, 'Checking idle with a retained row leaves the database untouched');
             }
             self::assertSame([41, 42], $mergeSources);
             self::assertSame([
@@ -141,15 +200,13 @@ final class UserProfileMemoryTest extends TestCase
             self::assertSame([41, 42], $trustOwners);
 
             $newAgent = new ProfileMemoryUnitUserAgent('41');
-            self::assertSame([], $collectionReads);
+            self::assertSame([], $reads);
             $newMemory = $newAgent->readProfileMemory();
             self::assertNotSame($memories[41], $newMemory);
             self::assertSame($people[41], $newMemory->user());
-            self::assertSame([HilosDbContext::users], $collectionReads, 'A new instance looks up the row even if the ORM reuses its View');
+            self::assertSame($firstRead, $reads, 'A new instance looks up the row even if the ORM reuses its View');
             self::assertSame([41, 42, 41], $userKeys);
-        } finally {
-            Hilos::$db = $previousDb;
-        }
+        });
     }
 
     /** Each person retains independently requested reads, including empty sets and absent settings. */
@@ -168,6 +225,7 @@ final class UserProfileMemoryTest extends TestCase
 
             return $people[$key];
         });
+        $users->method('offsetExists')->willReturn(true);
         $identities = $this->createPartialMock(Identities::class, ['whereColumnIs']);
         $identitySets = [41 => $identities::fromSingleItem($identityA), 42 => $identities::fromSingleItem($identityB)];
         $identities->method('whereColumnIs')->willReturnCallback(static function (
@@ -255,6 +313,7 @@ final class UserProfileMemoryTest extends TestCase
         $credential = $this->profileRow(PasskeyCredential::class, 21, 41);
         $users = $this->createMock(Users::class);
         $users->expects(self::once())->method('offsetGet')->with(41)->willReturn($this->createStub(User::class));
+        $users->method('offsetExists')->willReturn(true);
         $identities = $this->createPartialMock(Identities::class, ['whereColumnIs']);
         $identities->expects(self::once())->method('whereColumnIs')->with(ObjectIdentity::userId, 41)
             ->willReturn($identities::fromSingleItem($identity));
@@ -326,6 +385,7 @@ final class UserProfileMemoryTest extends TestCase
 
         $users = $this->createMock(Users::class);
         $users->expects(self::once())->method('offsetGet')->with(41)->willReturn($this->createStub(User::class));
+        $users->method('offsetExists')->willReturn(true);
         $identities = $this->createPartialMock(Identities::class, ['whereColumnIs']);
         $staleIdentities = $identities::fromSingleItem($firstIdentity);
         $staleIdentities->add($staleIdentity);
@@ -356,7 +416,7 @@ final class UserProfileMemoryTest extends TestCase
         $currentResets->add($currentReset);
         $resets->expects(self::exactly(2))->method('whereColumnIs')->with(ObjectSecondFactorReset::userId, 41)
             ->willReturn($staleResets, $currentResets);
-        $deletions = $this->createPartialMock(AccountDeletions::class, ['whereColumnIs']);
+        $deletions = $this->createPartialMock(AccountDeletions::class, ['whereColumnIs', 'startedOf']);
         $staleDeletions = $deletions::fromSingleItem($firstDeletion);
         $staleDeletions->add($staleDeletion);
         $currentDeletions = $deletions::fromSingleItem($firstDeletion);
@@ -444,6 +504,322 @@ final class UserProfileMemoryTest extends TestCase
         });
     }
 
+    /** Every set follows its own collection: a row created for the person costs one read of that set and none of the others. */
+    public function testANewRowOfThePersonRereadsOnlyItsSet(): void
+    {
+        [$rows, $reads, $epochs] = [new ArrayObject(), new ArrayObject(), new ArrayObject()];
+        foreach (self::SETS as $collectionKey => [$class]) {
+            $rows[$collectionKey] = $collectionKey === HilosDbContext::secondFactorSettings ? [] : [$this->profileRow($class, 1, 41)];
+        }
+        $added = [];
+        foreach (self::SETS as $collectionKey => [$class]) {
+            $added[$collectionKey] = $this->profileRow($class, $collectionKey === HilosDbContext::secondFactorSettings ? 41 : 2, 41);
+        }
+
+        $this->withProfileCollections($this->recordedCollections($rows, $reads, $epochs), function () use ($rows, $reads, $added): void {
+            $memory = new UserProfileMemory(41, $this->createStub(User::class), 0);
+            $readAll = static function () use ($memory): array {
+                return array_map(static fn (array $set): mixed => $memory->{$set[1]}(), self::SETS);
+            };
+            $readAll();
+            self::assertCount(count(self::SETS), self::taken($reads));
+
+            foreach (self::SETS as $collectionKey => [, , $personColumn]) {
+                $row = $added[$collectionKey];
+                $rows[$collectionKey] = [...$rows[$collectionKey], $row];
+                $memory->noteChange($collectionKey, $row->getIdString(), TableMutationType::Create, [$personColumn => 41], []);
+                self::assertSame([], self::taken($reads), "Hearing about {$collectionKey} reads nothing");
+
+                $sets = $readAll();
+                self::assertSame([[$collectionKey, 41]], self::taken($reads));
+                self::assertSame(
+                    $collectionKey === HilosDbContext::secondFactorSettings ? $row : $rows[$collectionKey],
+                    $sets[$collectionKey],
+                );
+            }
+
+            $memory->noteChange(HilosDbContext::identities, '4', TableMutationType::Create, [ObjectIdentity::userId => 41], []);
+            $readAll();
+            self::assertSame([[HilosDbContext::identities, 41]], self::taken($reads), 'A collection announces a new row by its Object fields');
+
+            $memory->noteChange(HilosDbContext::identities, '3', TableMutationType::Create, [], []);
+            $readAll();
+            self::assertSame([[HilosDbContext::identities, 41]], self::taken($reads), 'A creation that does not name its person may be theirs');
+        });
+    }
+
+    /** A fact that leaves the retained rows the person's rows costs no read, however often it arrives. */
+    public function testFactsThatChangeNoMembershipReadNothing(): void
+    {
+        $identity = $this->profileRow(Identity::class, 11, 41);
+        [$rows, $reads, $epochs] = [new ArrayObject([HilosDbContext::identities => [$identity]]), new ArrayObject(), new ArrayObject()];
+
+        $this->withProfileCollections($this->recordedCollections($rows, $reads, $epochs), function () use ($identity, $reads): void {
+            $memory = new UserProfileMemory(41, $this->createStub(User::class), 0);
+            $memory->identities();
+            self::taken($reads);
+
+            foreach ([
+                'another person\'s new row' => ['12', TableMutationType::Create, [EntityIdentity::user_id => 42], []],
+                'another person\'s new row, announced from memory' => ['12', TableMutationType::Create, [ObjectIdentity::userId => 42], []],
+                'a new row without an owner' => ['13', TableMutationType::Create, [EntityIdentity::user_id => null], []],
+                'a row the set already holds' => ['11', TableMutationType::Create, [EntityIdentity::user_id => 41], []],
+                'a deletion outside the set' => ['12', TableMutationType::Delete, [EntityIdentity::user_id => 42], []],
+                'an edit that keeps the owner' => [
+                    '11', TableMutationType::Update, [EntityIdentity::identifier => 'new'], [EntityIdentity::identifier => 'old'],
+                ],
+                'an edit of a row outside the set' => [
+                    '12', TableMutationType::Update, [EntityIdentity::identifier => 'new'], [EntityIdentity::identifier => 'old'],
+                ],
+                'a move between two other people' => [
+                    '12', TableMutationType::Update, [EntityIdentity::user_id => 43], [EntityIdentity::user_id => 42],
+                ],
+            ] as $case => [$id, $type, $row, $previous]) {
+                $memory->noteChange(HilosDbContext::identities, $id, $type, $row, $previous);
+                self::assertSame([$identity], $memory->identities());
+                self::assertSame([], self::taken($reads), $case);
+            }
+
+            $memory->noteChange(HilosDbContext::passkeyCredentials, '21', TableMutationType::Create, [EntityPasskeyCredential::user_id => 41], []);
+            self::assertSame([$identity], $memory->identities());
+            self::assertSame([], self::taken($reads), 'A set nobody asked for stays unread');
+        });
+    }
+
+    /** An emptied set is an answer like any other, and a cleared collection questions even that one. */
+    public function testDeletingTheLastRowRemembersTheEmptySet(): void
+    {
+        $rows = new ArrayObject([HilosDbContext::identities => [$this->profileRow(Identity::class, 11, 41)]]);
+        [$reads, $epochs] = [new ArrayObject(), new ArrayObject()];
+        $later = $this->profileRow(Identity::class, 12, 41);
+
+        $this->withProfileCollections($this->recordedCollections($rows, $reads, $epochs), function () use ($rows, $reads, $later): void {
+            $memory = new UserProfileMemory(41, $this->createStub(User::class), 0);
+            self::assertCount(1, $memory->identities());
+            self::taken($reads);
+
+            $rows[HilosDbContext::identities] = [];
+            $memory->noteChange(HilosDbContext::identities, '11', TableMutationType::Delete, [], []);
+            self::assertSame([], $memory->identities());
+            self::assertSame([], $memory->identities());
+            self::assertSame([[HilosDbContext::identities, 41]], self::taken($reads));
+
+            $rows[HilosDbContext::identities] = [$later];
+            $memory->noteChange(HilosDbContext::identities, '', TableMutationType::Clear, [], []);
+            self::assertSame([$later], $memory->identities());
+            self::assertSame([[HilosDbContext::identities, 41]], self::taken($reads));
+        });
+    }
+
+    /** One moved row is lost by one profile and gained by the other, and the repeated fact finds both settled. */
+    public function testAMovedRowRereadsTheSetsOfBothPeople(): void
+    {
+        $kept = $this->profileRow(Identity::class, 12, 42);
+        $moved = $this->profileRow(Identity::class, 11, 42);
+        $rows = new ArrayObject([HilosDbContext::identities => [$this->profileRow(Identity::class, 11, 41), $kept]]);
+        [$reads, $epochs] = [new ArrayObject(), new ArrayObject()];
+
+        $this->withProfileCollections($this->recordedCollections($rows, $reads, $epochs), function () use ($rows, $reads, $kept, $moved): void {
+            $giver = new UserProfileMemory(41, $this->createStub(User::class), 0);
+            $taker = new UserProfileMemory(42, $this->createStub(User::class), 0);
+            self::assertCount(1, $giver->identities());
+            self::assertSame([$kept], $taker->identities());
+            self::taken($reads);
+
+            $rows[HilosDbContext::identities] = [$moved, $kept];
+            foreach (['the move' => [[HilosDbContext::identities, 41], [HilosDbContext::identities, 42]], 'its repeat' => []] as $case => $expected) {
+                foreach ([$giver, $taker] as $memory) {
+                    $memory->noteChange(
+                        HilosDbContext::identities, '11', TableMutationType::Update,
+                        [EntityIdentity::user_id => 42], [EntityIdentity::user_id => 41],
+                    );
+                }
+                self::assertSame([], $giver->identities());
+                self::assertSame([$moved, $kept], $taker->identities());
+                self::assertSame($expected, self::taken($reads), $case);
+            }
+        });
+    }
+
+    /** The settings row is keyed by its person, so its id alone decides whose it is. */
+    public function testTheSettingsRowIsFollowedByThePersonsKey(): void
+    {
+        $settings = $this->profileRow(SecondFactorSetting::class, 41, 41);
+        [$rows, $reads, $epochs] = [new ArrayObject(), new ArrayObject(), new ArrayObject()];
+
+        $this->withProfileCollections($this->recordedCollections($rows, $reads, $epochs), function () use ($rows, $reads, $settings): void {
+            $memory = new UserProfileMemory(41, $this->createStub(User::class), 0);
+            self::assertNull($memory->secondFactorSettings());
+            self::taken($reads);
+
+            foreach ([
+                'another person\'s first settings' => ['42', TableMutationType::Create, null, 0],
+                'a deletion while there is no row' => ['41', TableMutationType::Delete, null, 0],
+                'the person\'s first settings' => ['41', TableMutationType::Create, $settings, 1],
+                'the same creation again' => ['41', TableMutationType::Create, $settings, 0],
+                'another person\'s deletion' => ['42', TableMutationType::Delete, $settings, 0],
+                'the person\'s deletion' => ['41', TableMutationType::Delete, null, 1],
+            ] as $case => [$id, $type, $stored, $expectedReads]) {
+                $rows[HilosDbContext::secondFactorSettings] = $stored === null ? [] : [$stored];
+                $memory->noteChange(HilosDbContext::secondFactorSettings, $id, $type, [], []);
+                self::assertSame($stored, $memory->secondFactorSettings(), $case);
+                self::assertCount($expectedReads, self::taken($reads), $case);
+            }
+        });
+    }
+
+    /** Rows retained from a dropped copy are detached, so a moved count costs one new read of that set or of the person. */
+    public function testAResetCollectionRereadsItsSetAndThePersonsRow(): void
+    {
+        $before = $this->profileRow(Identity::class, 11, 41);
+        $after = $this->profileRow(Identity::class, 11, 41);
+        $credential = $this->profileRow(PasskeyCredential::class, 21, 41);
+        $personAfter = $this->profileRow(User::class, 41, 41);
+        $rows = new ArrayObject([HilosDbContext::identities => [$before], HilosDbContext::passkeyCredentials => [$credential]]);
+        [$reads, $epochs] = [new ArrayObject(), new ArrayObject()];
+
+        $this->withProfileCollections($this->recordedCollections($rows, $reads, $epochs), function () use (
+            $rows, $reads, $epochs, $before, $after, $credential, $personAfter,
+        ): void {
+            $person = $this->createStub(User::class);
+            $memory = new UserProfileMemory(41, $person, 0);
+            self::assertSame([$before], $memory->identities());
+            self::assertSame([$credential], $memory->passkeyCredentials());
+            self::assertSame($person, $memory->user());
+            self::taken($reads);
+
+            $rows[HilosDbContext::identities] = [$after];
+            $epochs[HilosDbContext::identities] = 1;
+            self::assertSame($after, $memory->identities()[0]);
+            self::assertSame($after, $memory->identities()[0]);
+            self::assertSame([$credential], $memory->passkeyCredentials());
+            self::assertSame($person, $memory->user());
+            self::assertSame([[HilosDbContext::identities, 41]], self::taken($reads));
+
+            $rows[HilosDbContext::users] = [$personAfter];
+            $epochs[HilosDbContext::users] = 1;
+            self::assertSame($personAfter, $memory->user());
+            self::assertSame($personAfter, $memory->user());
+            self::assertSame([[HilosDbContext::users, 41]], self::taken($reads));
+
+            $rows[HilosDbContext::identities] = static function () use ($epochs, $before): array {
+                $epochs[HilosDbContext::identities] = 3;
+
+                return [$before];
+            };
+            $epochs[HilosDbContext::identities] = 2;
+            self::assertSame($before, $memory->identities()[0]);
+            $rows[HilosDbContext::identities] = [$after];
+            self::assertSame($after, $memory->identities()[0], 'A reset during the read leaves nothing to trust');
+            self::taken($reads);
+
+            $rows[HilosDbContext::users] = [];
+            $epochs[HilosDbContext::users] = 2;
+            foreach (['first', 'second'] as $attempt) {
+                try {
+                    $memory->user();
+                    self::fail("The person is gone on the {$attempt} attempt");
+                } catch (ItemNotFoundException) {
+                    self::assertSame([[HilosDbContext::users, 41]], self::taken($reads));
+                }
+            }
+        });
+    }
+
+    /** The remembered admission stands until a fact or a reset may change it, and asking again keeps the sets already read. */
+    public function testTheAdmissionIsAskedAgainOnlyWhenItMayHaveChanged(): void
+    {
+        $identity = $this->profileRow(Identity::class, 11, 41);
+        $person = $this->profileRow(User::class, 41, 41);
+        $rows = new ArrayObject([
+            HilosDbContext::users => [$person],
+            HilosDbContext::identities => [$identity],
+        ]);
+        [$reads, $epochs] = [new ArrayObject(), new ArrayObject()];
+        $merge = $this->profileRow(UserMerge::class, 41, 41);
+        $lookupFails = false;
+        $assignments = $this->createMock(AccountOperationAssignments::class);
+        $assignments->method('mergeGiveOfLoser')->willReturnCallback(static function () use (&$lookupFails): null {
+            return $lookupFails ? throw new DatabaseException('Fixture merge lookup failed') : null;
+        });
+        $collections = [HilosDbContext::accountOperationAssignments => $assignments, ...$this->recordedCollections($rows, $reads, $epochs)];
+
+        $this->withProfileCollections($collections, static function () use (
+            $rows, $reads, $epochs, $identity, $person, $merge, &$lookupFails,
+        ): void {
+            $agent = new ProfileMemoryUnitUserAgent('41');
+            $memory = $agent->readProfileMemory();
+            self::assertSame(self::ADMISSION, self::taken($reads));
+            $memory->identities();
+            self::taken($reads);
+
+            [$users, $merges, $deletions] = [HilosDbContext::users, HilosDbContext::userMerges, HilosDbContext::accountDeletions];
+            [$create, $update, $delete, $clear] = [
+                TableMutationType::Create, TableMutationType::Update, TableMutationType::Delete, TableMutationType::Clear,
+            ];
+            foreach ([
+                'the person deleted' => [$users, '41', $delete, [], [], true],
+                'the people cleared' => [$users, '', $clear, [], [], true],
+                'the person merged' => [$merges, '41', $create, [EntityUserMerge::user_id => 41], [], true],
+                'a merge removed without saying whose' => [$merges, '41', $delete, [], [], true],
+                'a merge moved away from the person' => [
+                    $merges, '41', $update, [EntityUserMerge::user_id => 42], [EntityUserMerge::user_id => 41], true,
+                ],
+                'the merges cleared' => [$merges, '', $clear, [], [], true],
+                'a deletion started without saying whose' => [$deletions, '71', $update, [EntityAccountDeletion::started_at => 1], [], true],
+                'the deletions cleared' => [$deletions, '', $clear, [], [], true],
+                'the person edited' => [$users, '41', $update, [EntityUser::name => 'New'], [EntityUser::name => 'Old'], false],
+                'another person deleted' => [$users, '42', $delete, [], [], false],
+                'another person merged into this one' => [
+                    $merges, '42', $create, [EntityUserMerge::user_id => 42, EntityUserMerge::survivor_user_id => 41], [], false,
+                ],
+                'another person\'s deletion requested' => [$deletions, '72', $create, [EntityAccountDeletion::user_id => 42], [], false],
+                'a sign-in method moved elsewhere' => [
+                    HilosDbContext::identities, '12', $update, [EntityIdentity::user_id => 43], [EntityIdentity::user_id => 42], false,
+                ],
+            ] as $case => [$collectionKey, $id, $type, $row, $previous, $asks]) {
+                $memory->noteChange($collectionKey, $id, $type, $row, $previous);
+                self::assertSame($memory, $agent->readProfileMemory(), $case);
+                self::assertSame([$identity], $memory->identities(), $case);
+                self::assertSame($asks ? self::ADMISSION : [], self::taken($reads), $case);
+                $agent->readProfileMemory();
+                self::assertSame([], self::taken($reads), $case);
+                // The people facts that question the admission are the ones that take the person's row away.
+                self::assertSame($person, $memory->user(), $case);
+                self::assertSame($asks && $collectionKey === $users ? [[$users, 41]] : [], self::taken($reads), $case);
+            }
+
+            foreach ([$users, $merges, $deletions] as $collectionKey) {
+                $epochs[$collectionKey] = 1;
+                self::assertSame($memory, $agent->readProfileMemory());
+                self::assertSame(self::ADMISSION, self::taken($reads), "{$collectionKey} reset");
+            }
+
+            $rows[HilosDbContext::userMerges] = [$merge];
+            $memory->noteChange($merges, '41', $create, [EntityUserMerge::user_id => 41], []);
+            foreach (['first', 'second'] as $attempt) {
+                try {
+                    $agent->readProfileMemory();
+                    self::fail("A merged person has no profile on the {$attempt} attempt");
+                } catch (ValidationException) {
+                    self::assertSame([self::ADMISSION[0], self::ADMISSION[1]], self::taken($reads));
+                }
+            }
+            $rows[HilosDbContext::userMerges] = [];
+            $rebuilt = $agent->readProfileMemory();
+            self::assertNotSame($memory, $rebuilt, 'A refusal drops the memory');
+
+            $lookupFails = true;
+            $agent->onStart();
+            try {
+                $agent->readProfileMemory();
+                self::fail('An agent that cannot tell whether it finishes a merge remembers no admission');
+            } catch (DatabaseException $failure) {
+                self::assertSame('Fixture merge lookup failed', $failure->getMessage());
+            }
+        });
+    }
+
     /**
      * @template T of DbItem
      * @param class-string<T> $class View type to stand in for a loaded row
@@ -461,11 +837,108 @@ final class UserProfileMemoryTest extends TestCase
     }
 
     /**
-     * @param array<string, DbCollection> $collections View collections required by the case
+     * The people, the ten sets and the two collections of the admission over rows the case may replace.
+     *
+     * @param ArrayObject<string, list<DbItem>|Closure(): list<DbItem>> $rows Stored rows by collection
+     * @param ArrayObject<int, array{string, int}> $reads Filled with the collection and the person of every read
+     * @param ArrayObject<string, int> $epochs Holding counts by collection, zero when absent
+     * @return array<string, DbCollection> Collections by key
+     */
+    private function recordedCollections(ArrayObject $rows, ArrayObject $reads, ArrayObject $epochs): array
+    {
+        $read = static function (string $collectionKey, int $userId, ?string $as = null) use ($rows, $reads): array {
+            $reads[] = [$as ?? $collectionKey, $userId];
+            $stored = $rows[$collectionKey] ?? [];
+
+            return array_values(array_filter(
+                $stored instanceof Closure ? $stored() : $stored,
+                static fn (DbItem $row): bool => $row->userId === $userId,
+            ));
+        };
+
+        $collections = [];
+        foreach ([
+            HilosDbContext::identities => Identities::class,
+            HilosDbContext::passkeyCredentials => PasskeyCredentials::class,
+            HilosDbContext::secondFactorResets => SecondFactorResets::class,
+            HilosDbContext::accountDeletions => AccountDeletions::class,
+            HilosDbContext::notificationPreferences => NotificationPreferences::class,
+            HilosDbContext::pushSubscriptions => PushSubscriptions::class,
+            HilosDbContext::legalAcceptances => LegalAcceptances::class,
+        ] as $collectionKey => $class) {
+            $finder = $collectionKey === HilosDbContext::legalAcceptances ? 'ofUser' : 'whereColumnIs';
+            $collection = $this->createPartialMock($class, [
+                $finder, 'holdingEpoch', ...($collectionKey === HilosDbContext::accountDeletions ? ['startedOf'] : []),
+            ]);
+            $collection->method($finder)->willReturnCallback(static function (int|string ...$arguments) use (
+                $collection, $collectionKey, $read,
+            ): DbCollection {
+                $set = $collection::initEmpty();
+                foreach ($read($collectionKey, array_last($arguments)) as $row) {
+                    $set->add($row);
+                }
+
+                return $set;
+            });
+            $collections[$collectionKey] = $collection;
+        }
+        $collections[HilosDbContext::accountDeletions]->method('startedOf')->willReturnCallback(
+            static function (int $userId) use ($reads): null {
+                $reads[] = ['accountDeletions started', $userId];
+
+                return null;
+            },
+        );
+        foreach ([
+            HilosDbContext::secondFactors => SecondFactors::class,
+            HilosDbContext::secondFactorBackupCodes => SecondFactorBackupCodes::class,
+        ] as $collectionKey => $class) {
+            $collection = $this->createMock($class);
+            $collection->method('listByUser')->willReturnCallback(static fn (int $userId): array => $read($collectionKey, $userId));
+            $collections[$collectionKey] = $collection;
+        }
+        foreach ([
+            HilosDbContext::secondFactorSettings => SecondFactorSettings::class,
+            HilosDbContext::userMerges => UserMerges::class,
+        ] as $collectionKey => $class) {
+            $collection = $this->createMock($class);
+            $collection->method('offsetExists')->willReturnCallback(static fn (mixed $key): bool => $read($collectionKey, $key) !== []);
+            $collection->method('offsetGet')->willReturnCallback(static fn (): DbItem => $rows[$collectionKey][0]);
+            $collections[$collectionKey] = $collection;
+        }
+        $users = $this->createMock(Users::class);
+        $users->method('offsetExists')->willReturnCallback(static fn (): bool => $rows[HilosDbContext::users] !== []);
+        $users->method('offsetGet')->willReturnCallback(static fn (mixed $key): DbItem =>
+            $read(HilosDbContext::users, $key)[0] ?? throw new ItemNotFoundException(Users::class, $key));
+        $collections[HilosDbContext::users] = $users;
+
+        foreach ($collections as $collectionKey => $collection) {
+            $collection->method('holdingEpoch')->willReturnCallback(static fn (): int => $epochs[$collectionKey] ?? 0);
+        }
+
+        return $collections;
+    }
+
+    /**
+     * @param ArrayObject<int, array{string, int}> $reads Reads recorded so far, emptied here
+     * @return list<array{string, int}> Collection and person of each read since the last call
+     */
+    private static function taken(ArrayObject $reads): array
+    {
+        return $reads->exchangeArray([]);
+    }
+
+    /**
+     * @param array<string, DbCollection> $collections View collections required by the case; the person is
+     *     neither merged nor being erased unless the case says so
      * @param callable(): void $check Assertions run against the test context
      */
     private function withProfileCollections(array $collections, callable $check): void
     {
+        $collections += [
+            HilosDbContext::userMerges => $this->createStub(UserMerges::class),
+            HilosDbContext::accountDeletions => $this->createStub(AccountDeletions::class),
+        ];
         $db = $this->getMockBuilder(HilosDbContext::class)->onlyMethods(['__get'])->getMock();
         $db->method('__get')->willReturnCallback(static fn (string $key): DbCollection => $collections[$key]);
         $previousDb = Hilos::$db;

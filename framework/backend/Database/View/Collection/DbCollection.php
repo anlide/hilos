@@ -269,6 +269,17 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     }
 
     /**
+     * Passes on how often the object collection behind this one reset its holding, so a reader
+     * that keeps rows never reaches into the object layer; see {@see Objects::holdingEpoch()}.
+     *
+     * @return int The object collection's count, 0 for a manual collection, which has none
+     */
+    public function holdingEpoch(): int
+    {
+        return $this->getObjectCollection()?->holdingEpoch() ?? 0;
+    }
+
+    /**
      * Create DbItem instance from Object.
      * Uses DB_ITEM_CLASS and OBJECT_COLLECTION_CLASS constants defined by child classes.
      *

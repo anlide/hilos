@@ -301,11 +301,12 @@ An edit that moved travels in one shape, and the next ones follow it (HIL-1404):
 **A write claim proves neither that the set is loaded nor that it is
 complete.** The agent indexed by person id already owns its row and child
 sets for the [declared operations](truth-source.md#a-claim-over-a-set).
-The first internal profile read retains the person's row for the life of that
-agent instance. The memory loads sign-in methods, passkey credentials,
-authenticator enrolments, backup code rows, the optional second-factor settings
-row, reset requests, account-deletion requests, notification preferences,
-push subscriptions and legal acceptances independently on first use.
+The first internal profile read that passes the
+[admission](#who-may-be-read) retains the person's row in that agent instance.
+The memory loads sign-in methods, passkey credentials, authenticator
+enrolments, backup code rows, the optional second-factor settings row, reset
+requests, account-deletion requests, notification preferences, push
+subscriptions and legal acceptances independently on first use.
 The agent remains eligible for ordinary idle stop. A process may have seen only
 some rows of a [lazy collection](entity-libraries.md#reading-without-the-owner).
 Keep durable facts in `Hilos::$db` and live connection state in
@@ -320,8 +321,8 @@ keep their existing writers.
   profile accessor. Construction, startup, commands, and idle checks leave
   that accessor untouched.
 - Use `Hilos::$db` to read the required row by the person id in the agent's
-  address. A missing row raises `ItemNotFoundException` before any dependent
-  reads.
+  address. A missing row raises `ItemNotFoundException` before the admission
+  and any dependent reads.
 - Read sign-in methods and passkey credentials independently with the typed
   `Hilos::$db` column selection for the person id in the agent's address.
 - Read authenticators and backup code rows with their respective `listByUser()`
@@ -348,27 +349,62 @@ keep their existing writers.
   ownership mismatch raises an error and leaves that read unfinished for the
   next attempt. Independently loaded results remain available.
 - Return retained results on repeat reads in the same instance, including an
-  empty list or a missing settings row, without another query. Keep this
+  empty list or a missing settings row, without another query, until a
+  [fact or a reset](#what-keeps-the-memory-true) puts them in doubt. Keep this
   [rebuildable state](../framework-first.md) private to the owner instance.
-  A new instance looks up the person row on its first internal profile read
-  and starts with all dependent sets unread.
 
-`SourceChangeBus` delivers writes and rollback repairs to mirrors immediately.
-Reactions run after commit, or immediately outside a transaction. A rollback
-discards the pending reactions.
+### What keeps the memory true
 
-- Keep the row and sets in sync with committed inserts, updates and deletes
-  by the owner and other writers, covering both ends of a transfer and
-  publishing no rolled-back changes (not in the code yet — HIL-2698).
-- After a missed change, a new node session, sleep, relocation or restart,
-  confirm completeness again and rebuild lost state through `Hilos::$db`
-  before answering (not in the code yet — HIL-2698).
-- While completeness is uncertain, use the normal refusal and recovery path
-  without serving a partial list, substituting an empty list or reusing stale data
-  (not in the code yet — HIL-2698).
-- Refuse profile reads for the losing account after a merge and for an
-  erased account, even if the agent wakes to finish an operation
-  (not in the code yet — HIL-2698).
+A fact about a row reaches the memory by two entries, and both call
+`UserProfileMemory::noteChange()`:
+
+- **The bus of its own process.** `UserProfileMemoryChangeSubscriber` is a
+  [mirror](../orm/transactions.md#what-waits-for-the-commit-and-what-does-not):
+  it hears a write when it is made, inside an open transaction too, and a
+  rollback as a fact of its own.
+- **The DB sync handlers of its agent.** A lazy copy takes in no row created on
+  another node and no change of a row it does not hold, so the bus says nothing
+  about them; the worker hands every accepted fact to the agent all the same. A
+  project that overrides `onSignalDbSyncCreated()`, `onSignalDbSyncUpdated()` or
+  `onSignalDbSyncDeleted()` calls parent.
+
+One rule decides for a set, by the rows the read set holds, so a fact heard
+twice does nothing the second time. A set becomes unread when this person gets a
+new row it lacks, when a creation does not say whose the row is, when a row it
+holds is deleted, when a row enters or leaves it by a change of owner, or when
+the collection is cleared. The next request for that set reads it again; the
+other sets stay. An edit that keeps the owner costs no read, because the ORM
+changes the retained row in place. The person's row becomes unread when it is
+deleted, which a rollback does to a row its transaction was the first to read,
+or when the people are cleared.
+
+- **A missed change is found by the count.** Before answering, the memory
+  compares the collection's
+  [`holdingEpoch()`](entity-libraries.md#reading-without-the-owner) with the
+  value taken before the read. A moved count makes it read the set, or the
+  person's row, again before the answer.
+- **A new instance starts empty.** After a sleep, a relocation or a restart the
+  agent reads the person's row, the admission and every requested set anew.
+- **An uncertain set is never served.** A failed read raises its error and
+  leaves the set unread for the next request: no partial list, no empty list in
+  its place, no earlier rows.
+
+### Who may be read
+
+The profile accessor asks the admission every edit of the person passes:
+`AddressablePerson::require()` and the agent's own merge finishing. A folded
+account and one whose erasure has begun are refused in the same words as an edit.
+
+- A passed admission is remembered with the memory. It is asked again after the
+  deletion of the person's row, after a fact about a merge or a deletion request
+  that is this person's or does not say whose it is, and after a clear or a
+  moved `holdingEpoch()` of any of those three collections.
+- While the agent finishes a merge, or could not tell whether it does, the
+  remembered admission does not count: an agent woken to finish an operation
+  reads no profile.
+- A refusal drops the memory, and so does a database failure while asking,
+  because the agent lets go of the memory before it asks. The next call starts
+  from the person's row.
 
 ### What a subscription reads
 
@@ -592,7 +628,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-1989 | Owner-guarded atomic creation of enrollments, backup-code sets and reset requests; trust grant-or-renew with no holder fallback (built). |
 | HIL-1403 | A session has no instance owner today: standalone, written by the sessions holder; an agent per session keyed by its stable id is acceptable later (decided 2026-10-11, [Session Ownership](entity-libraries.md#session-ownership)). |
 | HIL-2697 | [Internal owner memory](#memory) for the person row, sign-in methods, passkey credentials, authenticator enrolments, backup code rows, optional second-factor settings, reset and account-deletion histories, notification preferences, push subscriptions and legal acceptances (built). |
-| HIL-2698 | Committed changes and recovery of complete sets (not in the code yet — HIL-2698). |
+| HIL-2698 | [Committed changes and recovery of complete sets](#what-keeps-the-memory-true), and the [admission](#who-may-be-read) of a profile read (built). |
 | HIL-2699 | Name and sign-in list sources (not in the code yet — HIL-2699). |
 | HIL-2700 | Shared second-factor source (not in the code yet — HIL-2700). |
 | HIL-2701 | Move the first [chat subscription](#what-a-subscription-reads), Overview, to the person's agent (not in the code yet — HIL-2701). |

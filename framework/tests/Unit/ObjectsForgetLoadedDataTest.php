@@ -14,6 +14,7 @@ use Hilos\Database\Object\FilteredCollection;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Transaction\TransactionLevel;
+use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -301,6 +302,42 @@ final class ObjectsForgetLoadedDataTest extends TestCase
     }
 
     /**
+     * The full read here is the real one, so the step it counts is its own.
+     *
+     * @param Closure(Objects): void $forget Entrance under test
+     * @throws HilosException When a collection read or reset refuses
+     */
+    #[DataProvider('directEntrances')]
+    public function testAFullReadAndAForgetEachMoveTheHoldingEpoch(Closure $forget): void
+    {
+        $objects = ForgetTestObjects::initDB(Objects::LAZY_STRATEGY_KEY);
+        $mounted = $objects->holdingEpoch();
+
+        $objects->loadAllFromDB();
+        $loaded = $objects->holdingEpoch();
+        self::assertGreaterThan($mounted, $loaded);
+
+        $forget($objects);
+        self::assertGreaterThan($loaded, $objects->holdingEpoch());
+    }
+
+    /**
+     * @throws HilosException When the collection refuses to be loaded
+     */
+    public function testAViewCollectionPassesTheHoldingEpochOnAndAManualOneHasNone(): void
+    {
+        $objects = ForgetTestObjects::initDB(Objects::LAZY_STRATEGY_KEY);
+        $view = ForgetTestViews::init();
+        $view->setObjectCollection($objects);
+
+        $objects->loadAllFromDB();
+
+        self::assertGreaterThan(0, $view->holdingEpoch());
+        self::assertSame($objects->holdingEpoch(), $view->holdingEpoch());
+        self::assertSame(0, ForgetTestViews::initEmpty()->holdingEpoch());
+    }
+
+    /**
      * @return iterable<string, array{?string, Closure(Objects): void}> Refused environments, including no accessor, per entrance
      */
     public static function refusedEnvironments(): iterable
@@ -375,6 +412,11 @@ final class ObjectsForgetLoadedDataTest extends TestCase
         $forget($objects);
         self::assertFalse(isset($objects[1]));
     }
+}
+
+/** Bare view collection, for what it passes on from the object collection behind it. */
+final class ForgetTestViews extends DbCollection
+{
 }
 
 /** Single-column row for the isolated loader counters. */
