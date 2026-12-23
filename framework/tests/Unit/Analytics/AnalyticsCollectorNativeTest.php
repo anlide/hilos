@@ -53,7 +53,7 @@ final class AnalyticsCollectorNativeTest extends TestCase
         $this->mount(ProtectedModeRuntime::PHASE_INACTIVE);
         $collector = Hilos::$ac = new AnalyticsCollector();
         $this->invoke('attachAnalyticsEventLoop');
-        $collector->startApiRequest(null, HttpConstants::METHOD_GET, '/health', null, null, null);
+        $collector->startApiRequest(null, HttpConstants::METHOD_GET, '/health', null, null, null, null);
         $this->assertNull($this->timer()->getDeadline());
         $reads = Hilos::$rt->reads;
         $this->invoke('dispatchAnalyticsFlush');

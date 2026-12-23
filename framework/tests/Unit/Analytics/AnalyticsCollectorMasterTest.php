@@ -118,7 +118,7 @@ final class AnalyticsCollectorMasterTest extends TestCase
     public function testOnlySynchronousCapturesPutKeysInSignalMeta(): void
     {
         $collector = new AnalyticsCollector();
-        $request = $collector->startApiRequest(null, 'GET', '/health', null, null, null);
+        $request = $collector->startApiRequest(null, 'GET', '/health', null, null, null, null);
         $this->assertSame([], $collector->captureSignalMeta());
         $collector->startApiRequestCapture($request);
         $this->assertSame([AnalyticsCollector::META_API_REQUEST_KEY => $request->key], $collector->captureSignalMeta());

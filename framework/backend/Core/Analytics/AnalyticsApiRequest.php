@@ -15,6 +15,7 @@ final readonly class AnalyticsApiRequest
      * @param ?array<string, mixed> $params Route parameters
      * @param ?string $userAgent User-Agent header
      * @param ?string $acceptLanguage Accept-Language header
+     * @param ?string $ip Client address of a request without a session token, or null
      * @param int $startedTs Request start time in milliseconds
      */
     public function __construct(
@@ -25,6 +26,7 @@ final readonly class AnalyticsApiRequest
         public ?array $params,
         public ?string $userAgent,
         public ?string $acceptLanguage,
+        public ?string $ip,
         public int $startedTs,
     ) {
     }

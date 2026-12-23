@@ -200,7 +200,10 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_agent_system_signal' => [],
             'hilos_analytics_agent_cron_signal' => [],
             'hilos_analytics_worker_system_signal' => [],
-            'hilos_analytics_api_request' => [],
+            'hilos_analytics_api_request' => [
+                'ipv4' => AnonymizationStrategy::NULLIFY,
+                'ipv6' => AnonymizationStrategy::NULLIFY,
+            ],
             'hilos_analytics_api_agent_action' => [],
             'hilos_analytics_journal_file' => [],
             'hilos_analytics_loss' => [],
@@ -339,8 +342,9 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'created_ts',
             ],
             // `request_key` is a random name a process drew in memory for one request, nothing more.
-            // `path` is the route a request took, not who took it; the caller is known
-            // through `browser_session_id`.
+            // `path` is the route a request took, not who took it. A caller without a session is
+            // named not by `browser_session_id` but by the two addresses in {@see self::pii()} and
+            // by the dictionary rows behind `user_agent_id` and `accept_language_id`.
             'hilos_analytics_api_request' => [
                 'id',
                 'request_key',
@@ -352,6 +356,8 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'duration_ms',
                 'started_ts',
                 'finished_ts',
+                'user_agent_id',
+                'accept_language_id',
             ],
             // `api_request_key` repeats the random name of the request it served, nothing more.
             'hilos_analytics_api_agent_action' => [

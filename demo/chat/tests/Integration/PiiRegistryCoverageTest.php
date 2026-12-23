@@ -174,29 +174,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
      */
     public function testPassStatementsExecute(): void
     {
-        $registry = PiiRegistry::collect();
-        $schemas = LiveSchemaReader::read(self::CONNECTION_INDEX);
-        $builder = new AnonymizationSqlBuilder(self::TEST_SALT);
-        $statements = [];
-        foreach ($registry->declaredTables(self::CONNECTION_INDEX) as $table) {
-            $schema = $schemas[$table] ?? null;
-            if ($schema === null) {
-                continue;
-            }
-            if ($registry->isPurged(self::CONNECTION_INDEX, $table)) {
-                $statements[] = $builder->purgeStatement($table);
-
-                continue;
-            }
-            $update = $builder->updateStatement(
-                $schema,
-                $registry->strategiesFor(self::CONNECTION_INDEX, $table) ?? [],
-            );
-            if ($update !== null) {
-                $statements[] = $update;
-            }
-        }
-
+        $statements = self::passStatements();
         $this->assertGreaterThanOrEqual(
             self::MIN_PASS_STATEMENT_COUNT,
             count($statements),
@@ -263,6 +241,64 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
 
             $this->assertSame([], Database::sql('SELECT `id` FROM `hilos_analytics_browser_entry` LIMIT 1')->rows());
             $this->assertSame($before, Database::sql($readConnection, [$connectionId])->row());
+        } finally {
+            Database::transactionRollback();
+        }
+    }
+
+    /** A request without a session loses its addresses and header texts, while its row and dictionary links stay. */
+    public function testAnonymizationClearsTheCallerOfRequestsWithoutSession(): void
+    {
+        $statements = self::passStatements();
+        Database::transactionStart();
+        try {
+            $dictionaryIds = [];
+            foreach ([
+                'hilos_analytics_user_agent' => 'PII probe browser/1.0',
+                'hilos_analytics_accept_language' => 'uk-UA,uk;q=0.9,x-pii-probe;q=0.1',
+            ] as $table => $value) {
+                Database::sql(
+                    "INSERT INTO `{$table}` (`sha1_hash`, `value`, `created_ts`) VALUES (UNHEX(SHA1(?)), ?, ?)",
+                    [$value, $value, 1700000000000],
+                );
+                $dictionaryIds[$table] = Database::lastInsertId();
+            }
+            $requestIds = [];
+            foreach ([['203.0.113.7', null], [null, '2001:db8::7']] as [$ipv4, $ipv6]) {
+                Database::sql(
+                    'INSERT INTO `hilos_analytics_api_request` '
+                    . '(`request_key`, `method`, `path`, `status_code`, `duration_ms`, `started_ts`, `finished_ts`, '
+                    . '`ipv4`, `ipv6`, `user_agent_id`, `accept_language_id`) '
+                    . 'VALUES (UNHEX(?), ?, ?, ?, ?, ?, ?, INET_ATON(?), INET6_ATON(?), ?, ?)',
+                    [
+                        RandomHelper::secureHex(16), 'GET', '/pii-probe', 200, 15, 1700000000000, 1700000000015,
+                        $ipv4, $ipv6, ...array_values($dictionaryIds),
+                    ],
+                );
+                $requestIds[] = Database::lastInsertId();
+            }
+            $readRequests = 'SELECT * FROM `hilos_analytics_api_request` WHERE `id` IN (?, ?) ORDER BY `id`';
+            $before = Database::sql($readRequests, $requestIds)->rows();
+            $this->assertSame([[3405803783, null], [null, inet_pton('2001:db8::7')]], array_map(
+                static fn (array $request): array => [$request['ipv4'] === null ? null : (int)$request['ipv4'], $request['ipv6']],
+                $before,
+            ));
+
+            foreach ($statements as $statement) {
+                Database::sqlRun($statement);
+            }
+
+            $this->assertSame(
+                array_map(static fn (array $request): array => array_replace($request, ['ipv4' => null, 'ipv6' => null]), $before),
+                Database::sql($readRequests, $requestIds)->rows(),
+            );
+            foreach ($dictionaryIds as $table => $id) {
+                $this->assertSame(
+                    BackupConstants::ANONYMIZATION_MASK,
+                    Database::sql("SELECT `value` FROM `{$table}` WHERE `id` = ?", [$id])->field('value'),
+                    $table,
+                );
+            }
         } finally {
             Database::transactionRollback();
         }
@@ -362,6 +398,41 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             Database::transactionRollback();
             Database::useConnection(self::CONNECTION_INDEX);
         }
+    }
+
+    /**
+     * Builds the pass over the primary connection exactly as a restore builds it.
+     *
+     * @return list<string> Statements in the registry's declaration order
+     * @throws AnonymizationConfigException When a strategy cannot be expressed for its column
+     * @throws DatabaseException When the live schema cannot be read
+     */
+    private static function passStatements(): array
+    {
+        $registry = PiiRegistry::collect();
+        $schemas = LiveSchemaReader::read(self::CONNECTION_INDEX);
+        $builder = new AnonymizationSqlBuilder(self::TEST_SALT);
+        $statements = [];
+        foreach ($registry->declaredTables(self::CONNECTION_INDEX) as $table) {
+            $schema = $schemas[$table] ?? null;
+            if ($schema === null) {
+                continue;
+            }
+            if ($registry->isPurged(self::CONNECTION_INDEX, $table)) {
+                $statements[] = $builder->purgeStatement($table);
+
+                continue;
+            }
+            $update = $builder->updateStatement(
+                $schema,
+                $registry->strategiesFor(self::CONNECTION_INDEX, $table) ?? [],
+            );
+            if ($update !== null) {
+                $statements[] = $update;
+            }
+        }
+
+        return $statements;
     }
 
     /**

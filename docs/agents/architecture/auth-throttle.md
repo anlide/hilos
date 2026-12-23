@@ -296,8 +296,8 @@ the TCP peer address is unavailable, the client address is unknown.
 different client address: a comma-separated list in CIDR notation, with a single
 address written as `/32` or `/128`. Host names are not accepted because resolving
 one would block the master's accept loop. The list is empty by default. In a
-cluster, configure each WebSocket endpoint with the networks of its immediate
-trusted proxies.
+cluster, configure each WebSocket and HTTP endpoint with the networks of its
+immediate trusted proxies.
 
 There is no wildcard, and `0.0.0.0/0` is not the missing one: it is refused by the
 parse, as is any entry whose prefix is zero bits long — `::/0` and `10.0.0.0/0`
@@ -322,8 +322,16 @@ The resolved address is carried by the WebSocket connection and its action frame
 consumers include the auth throttle's `ip` scope and the analytics open record.
 Changing `HILOS_TRUSTED_PROXIES` does not rewrite the address already attached to an
 open connection. The framework does not resolve the peer or forwarding header again
-for each frame, and a new WebSocket handshake resolves its own address. This rule
-covers WebSocket connections; it does not define the IP path for an `api_request`.
+for each frame, and a new WebSocket handshake resolves its own address.
+
+An HTTP request follows the same rule, through the same
+`AbstractClient::resolveClientIp()`, with two differences. The address is resolved for
+each request anew, because a proxy may send different visitors' requests down one
+kept connection. And it is resolved only while analytics collects, for the
+[`api_request` record](analytics.md#2-four-http-requests-without-a-session-token)
+alone: the `ip` scope counts WebSocket actions, and the resolved address is handed to
+no route handler and no agent. When a client resets its connection right after its request,
+the address is unknown and the request is still handled.
 
 `AnalyticsCollector::trackWsConnectionIpChange()` can record
 `ws_connection_ip_change`, but the current framework WebSocket flow does not call it
@@ -335,12 +343,12 @@ What a deployment has to do:
 - **Facing the network directly.** Nothing. The empty default is already correct,
   and it ignores an `X-Real-IP` a client sends of its own accord.
 - **Behind your own nginx.** Put the network of the nginx that connects to the
-  WebSocket listener in the variable, and set `X-Real-IP` to `$remote_addr` in its
-  WebSocket location (`proxy_set_header X-Real-IP $remote_addr;`).
+  WebSocket and HTTP listeners in the variable, and set `X-Real-IP` to `$remote_addr`
+  in every location it proxies to them (`proxy_set_header X-Real-IP $remote_addr;`).
 - **Behind someone else's proxy or a CDN.** Same variable, naming the network that
   actually connects to you. That immediate proxy must validate the client address,
   overwrite any incoming `X-Real-IP` with its verified address, and pass that value
-  to the WebSocket listener. If it receives a proxy chain, validating that chain
+  to the WebSocket and HTTP listeners. If it receives a proxy chain, validating that chain
   and selecting the client address are the proxy's responsibility.
 
 **A deployment that sits behind a proxy and leaves this empty gives every visitor it
@@ -436,7 +444,8 @@ theirs to document; these are signposts only.
 (`PageSignalRouterThrottlePoolTest`), the measure of the agent's silence
 (`AuthThrottleOutageGraceTest`), the agent-action guard rails
 (`AgentActionRailsTest`), the trusted-proxy list and the address the handshake
-settles on (`TrustedProxiesTest`, `WebSocketClientHandshakeClientIpTest`), and the
+settles on (`TrustedProxiesTest`, `WebSocketClientHandshakeClientIpTest`), the address
+an HTTP request is recorded under (`HttpClientClientAddressTest`), and the
 markdown rules that keep this file's links intact.
 The framework's `FrameworkAgentRouteMapTest` pins the throttle agent's signals
 and test-only reset command. In `demo/chat`, `composer run test:unit` checks the

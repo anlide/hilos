@@ -229,6 +229,7 @@ class HttpClient extends AbstractClient implements HttpClientInterface
      * @throws InvalidFormatException When the request query string carries a non-string value
      * @throws InvalidArgumentException When a parked request's signal cannot be named
      * @throws EventLoopException When the request head timer cannot be updated
+     * @throws EnvException When the trusted-proxy list cannot be read from the environment
      * @throws HilosException When a pipelined follow-up request refuses to become a response
      */
     protected function processReadBuffer(): void
@@ -270,6 +271,24 @@ class HttpClient extends AbstractClient implements HttpClientInterface
         $this->requestBodyLength = null;
         // One response per portion: its drain schedules the next request without recursion.
         $this->processSingleHttpRequest($rawHeaders, $body);
+    }
+
+    /**
+     * Peer address as it stands for the request in hand, or a blank string when the peer is gone.
+     *
+     * A client may reset the connection right after sending its request. That request is still
+     * routed and recorded, so a missing address stays an unknown one instead of a socket error.
+     *
+     * @return string Peer address (IPv4 or IPv6), or an empty string when there is none
+     */
+    protected function getClientIp(): string
+    {
+        $ip = '';
+
+        // warning-suppressed: a reset socket has no address, and the blank value it leaves in place says so
+        @socket_getpeername($this->socket, $ip);
+
+        return $ip;
     }
 
     /** @return bool Whether the request at the front of the buffer can proceed */
@@ -361,10 +380,14 @@ class HttpClient extends AbstractClient implements HttpClientInterface
     /**
      * Route one complete HTTP request and queue its response, or park it for the agent that answers it.
      *
+     * The client address is worked out for this request alone and only while analytics collects: on a
+     * connection a proxy keeps open, the next request may come from another visitor.
+     *
      * @param string $rawHeaders Raw request line and headers including the header/body delimiter
      * @param string $body Request body, exactly as many bytes as the request declared
      * @throws SocketException When outbound write fails while sending the response
      * @throws InvalidArgumentException When a parked request's signal cannot be named
+     * @throws EnvException When the trusted-proxy list cannot be read from the environment
      * @throws HilosException When a pipelined follow-up request refuses to become a response
      */
     private function processSingleHttpRequest(string $rawHeaders, string $body): void
@@ -376,7 +399,8 @@ class HttpClient extends AbstractClient implements HttpClientInterface
         );
 
         if ($this->router !== null) {
-            $response = $this->router->route($request);
+            $clientIp = Hilos::$ac === null ? null : $this->resolveClientIp($request[HttpConstants::REQUEST_KEY_HEADERS]);
+            $response = $this->router->route($request, $clientIp);
             if ($response instanceof ParkedHttpRequest) {
                 $this->park($response, $persistent);
 

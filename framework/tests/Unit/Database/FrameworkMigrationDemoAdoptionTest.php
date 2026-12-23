@@ -39,6 +39,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
 
     private const string BROWSER_ENTRY_CHANGE = '20261222121537514216_HIL-2662_browser_entry';
 
+    private const string API_REQUEST_CLIENT_CHANGE = '20261223145724237893_HIL-2663_api_request_client_details';
+
     private const string JOURNAL_MOMENTS_CHANGE = '20261110164648748072_HIL-1929_journal_moments';
 
     private const string JOURNAL_BATCHES_CHANGE = '20261129233819038309_HIL-2390_change_log_batches';
@@ -381,9 +383,12 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $mergeObservation = $this->assertMergeObservationPair($project->root, 28, $catalog, $schema);
                 $origins[] = $mergeObservation;
                 $coveredParts[] = $mergeObservation->parts[0];
-                $browserEntry = $this->browserEntryOrigin($project->root, 34, $catalog);
+                $browserEntry = $this->analyticsChangeOrigin($project->root, 34, self::BROWSER_ENTRY_CHANGE, $catalog);
                 $origins[] = $browserEntry;
                 $coveredParts[] = $browserEntry->parts[0];
+                $requestClient = $this->analyticsChangeOrigin($project->root, 35, self::API_REQUEST_CLIENT_CHANGE, $catalog);
+                $origins[] = $requestClient;
+                $coveredParts[] = $requestClient->parts[0];
                 $selectedUnits = array_column($schema->selectedUnits($project->facade), 'key');
                 self::assertSame(
                     $this->partRecords($catalog->partsForUnits($selectedUnits)),
@@ -1079,7 +1084,9 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $origins[] = $this->contactsInstallPair($project->root, $contactNumber, 'contact', $catalog, $schema);
             }
             $browserEntryIndices = [187, 143, 143, 124, 142, 126];
-            $origins[] = $this->browserEntryOrigin($project->root, $browserEntryIndices[$index], $catalog);
+            $origins[] = $this->analyticsChangeOrigin($project->root, $browserEntryIndices[$index], self::BROWSER_ENTRY_CHANGE, $catalog);
+            $requestClientIndices = [188, 144, 144, 125, 143, 127];
+            $origins[] = $this->analyticsChangeOrigin($project->root, $requestClientIndices[$index], self::API_REQUEST_CLIENT_CHANGE, $catalog);
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
         $this->assertLaterSecondFactorMomentTracks($projects, $catalog, $schema);
@@ -1564,7 +1571,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         ], glob($root . '/*.sql'));
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);
-        $momentChanges[] = $this->browserEntryOrigin($root, 28, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 28, self::BROWSER_ENTRY_CHANGE, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 29, self::API_REQUEST_CLIENT_CHANGE, $catalog);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -1839,7 +1847,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);
         self::assertContains('language', $selectedUnits);
-        $momentChanges[] = $this->browserEntryOrigin($root, 26, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 26, self::BROWSER_ENTRY_CHANGE, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 27, self::API_REQUEST_CLIENT_CHANGE, $catalog);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -1851,10 +1860,10 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         self::assertSame([], $catalog->missingParts($selectedUnits, [$origin, ...$momentChanges]));
     }
 
-    /** Reads the appended browser entry change independently of the historic baseline pair. */
-    private function browserEntryOrigin(string $root, int $index, FrameworkMigrationCatalog $catalog): FrameworkMigrationOrigin
+    /** Reads one appended analytics change independently of the historic baseline pair. */
+    private function analyticsChangeOrigin(string $root, int $index, string $change, FrameworkMigrationCatalog $catalog): FrameworkMigrationOrigin
     {
-        $base = $root . '/' . sprintf('%03d', $index) . '_framework_change_' . hash('sha256', self::BROWSER_ENTRY_CHANGE . '/analytics');
+        $base = $root . '/' . sprintf('%03d', $index) . '_framework_change_' . hash('sha256', $change . '/analytics');
 
         return $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
     }

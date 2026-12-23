@@ -182,6 +182,7 @@ class HttpRouter
      * a parked request is recorded by whoever writes the agent's reply.
      *
      * @param array<string, mixed> $request Request data (method, path, etc.)
+     * @param ?string $clientIp Address the request came from, for its analytics record alone; null when unknown or not recorded
      * @return array{status: int, headers: array<string, string>, body: string}|ParkedHttpRequest HTTP
      *     response payload, or the request to hand to the agent that declares the address
      * @throws InvalidFormatException When the request carries a query-string map it cannot read
@@ -189,7 +190,7 @@ class HttpRouter
      * @throws ClusterConfigurationException When a parked request reads this node's id and its config is invalid
      * @throws ClusterDisabledException When the cluster reports itself on and then refuses its identity
      */
-    public function route(array $request): array|ParkedHttpRequest
+    public function route(array $request, ?string $clientIp = null): array|ParkedHttpRequest
     {
         $method = $request[HttpConstants::REQUEST_KEY_METHOD] ?? HttpConstants::METHOD_GET;
         $path = $request[HttpConstants::REQUEST_KEY_PATH] ?? HttpConstants::PATH_ROOT;
@@ -211,6 +212,7 @@ class HttpRouter
             is_array($route['params'] ?? null) ? $route['params'] : null,
             $userAgent,
             $acceptLanguage,
+            $clientIp,
         );
 
         if ($route === null) {

@@ -487,7 +487,7 @@ refusal's words, the order of the reasons and what the removal itself checks:
 ## The Country Of A Connection
 
 The address of a connection is what `resolveClientIp()` in
-[`WebSocketClient`](../../../framework/backend/Socket/Client/WebSocketClient.php)
+[`AbstractClient`](../../../framework/backend/Socket/Client/AbstractClient.php)
 answers under `HILOS_TRUSTED_PROXIES`. That part is in the code.
 
 - The country of an address comes from an IP-to-country database file in the

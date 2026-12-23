@@ -350,13 +350,21 @@ CREATE TABLE `hilos_analytics_api_request` (
     `duration_ms` INT UNSIGNED DEFAULT NULL,
     `started_ts` BIGINT NOT NULL,
     `finished_ts` BIGINT DEFAULT NULL,
+    `ipv4` INT UNSIGNED DEFAULT NULL,
+    `ipv6` BINARY(16) DEFAULT NULL,
+    `user_agent_id` BIGINT UNSIGNED DEFAULT NULL,
+    `accept_language_id` BIGINT UNSIGNED DEFAULT NULL,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ha_api_request_key` (`request_key`),
     KEY `idx_ha_api_browser_ts` (`browser_session_id`, `started_ts`),
     KEY `idx_ha_api_path` (`path`),
     KEY `idx_ha_api_params` (`params_json_id`),
+    KEY `idx_ha_api_user_agent` (`user_agent_id`),
+    KEY `idx_ha_api_accept_language` (`accept_language_id`),
     CONSTRAINT `fk_ha_api_browser_session` FOREIGN KEY (`browser_session_id`) REFERENCES `hilos_analytics_browser_session` (`id`) ON DELETE SET NULL,
-    CONSTRAINT `fk_ha_api_params` FOREIGN KEY (`params_json_id`) REFERENCES `hilos_analytics_page_params` (`id`) ON DELETE SET NULL
+    CONSTRAINT `fk_ha_api_params` FOREIGN KEY (`params_json_id`) REFERENCES `hilos_analytics_page_params` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_ha_api_user_agent` FOREIGN KEY (`user_agent_id`) REFERENCES `hilos_analytics_user_agent` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_ha_api_accept_language` FOREIGN KEY (`accept_language_id`) REFERENCES `hilos_analytics_accept_language` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE `hilos_analytics_api_agent_action` (

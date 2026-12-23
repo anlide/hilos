@@ -593,6 +593,7 @@ final class AnalyticsCollector
      * @param ?array<string, mixed> $params Request params, ignored by analytics
      * @param ?string $userAgent Raw User-Agent header, or null
      * @param ?string $acceptLanguage Raw Accept-Language header, or null
+     * @param ?string $ip Client address, or null when unknown; kept only for a request without a token
      * @return AnalyticsApiRequest Description held by the caller until the request finishes
      */
     public function startApiRequest(
@@ -602,10 +603,13 @@ final class AnalyticsCollector
         ?array $params,
         ?string $userAgent,
         ?string $acceptLanguage,
+        ?string $ip,
     ): AnalyticsApiRequest {
+        $token = $sessionToken === '' ? null : $sessionToken;
+
         return new AnalyticsApiRequest(RandomHelper::hex(self::SESSION_KEY_BYTES),
-            $sessionToken === '' ? null : $sessionToken, $method, $path, null,
-            $userAgent, $acceptLanguage, $this->nowTs());
+            $token, $method, $path, null,
+            $userAgent, $acceptLanguage, $token === null ? $ip : null, $this->nowTs());
     }
 
     /**

@@ -240,15 +240,20 @@ headers selected only for delivery to the agent, and response body and headers
 are not recorded. `User-Agent` and `Accept-Language` follow their existing
 analytics handling.
 
-Without a valid token, `browser_session_id` is null. Available `User-Agent`
-and `Accept-Language` headers reach the journal but do not reach the database
-for this request. `api_request` carries no IP address. Recording the request
-creates no visitor, session, account, bot flag or personal export entry.
+Without a valid token, `browser_session_id` is null and the request row keeps
+the client details itself: the available `User-Agent` and `Accept-Language` as
+dictionary values and the address in `ipv4` or `ipv6`. Each detail is stored on
+its own, and one the request did not bring stays null. The address follows the
+[trusted proxy rule](auth-throttle.md#which-address-the-ip-scope-counts) and is
+resolved for every request anew, so two requests on one kept connection may
+carry two addresses. The details are fixed when the request arrives, so all four
+outcomes above carry them. Recording the request creates no visitor, session,
+account, bot flag or personal export entry.
 
-- For a request without a session, store the available browser, languages and
-  IPv4 or IPv6 address even with incomplete headers, choosing the address by
-  the [trusted proxy rule](auth-throttle.md#which-address-the-ip-scope-counts)
-  (not in the code yet — HIL-2663).
+With a valid token the browser and languages belong to the browser session, and
+these columns of the request row stay null. The collector puts no address into
+such a record.
+
 - Send one analytics fact for each
   [recognized Site MCP tool call](site-mcp.md#what-analytics-counts), separately
   from ordinary HTTP accounting (not in the code yet — HIL-2730).
@@ -315,15 +320,14 @@ Keep stored IP addresses off the analytics screen
   is insufficient. Browser entries do not create `person_event` rows or enter
   the personal copy. Guest activity, another person's activity and HTTP
   requests without a session stay out.
-- **[Anonymized restore](backup-anonymization.md)** nulls connection addresses,
-  masks User-Agent and language strings, hashes session tokens, aliases and
-  connection keys, and removes `hilos_analytics_browser_entry` and
-  `hilos_analytics_person_event` entirely.
+- **[Anonymized restore](backup-anonymization.md)** nulls the addresses of
+  connections and HTTP requests, masks User-Agent and language strings, hashes
+  session tokens, aliases and connection keys, and removes
+  `hilos_analytics_browser_entry` and `hilos_analytics_person_event` entirely.
 
 When adding fields, [classify them](backup-anonymization.md#adding-a-table-or-a-column)
 and provide compatible anonymization in the same schema change.
 
-- HTTP request details (not in the code yet — HIL-2663).
 - Saved setting changes (not in the code yet — HIL-2664).
 
 The collector omits bodies from new actions and signals without rewriting
@@ -363,7 +367,7 @@ at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 {"t":"page_session_update","key","params","ts"}
 {"t":"page_session_close","key","ts"}
 {"t":"user_action","key","acceptKey","pageKey","action","payload","ts"}
-{"t":"api_request","key","sessionToken","method","path","params","userAgent","acceptLanguage","startedTs","status","durationMs","ts"}
+{"t":"api_request","key","sessionToken","method","path","params","userAgent","acceptLanguage","ip","startedTs","status","durationMs","ts"}
 {"t":"browser_entry","entryKey","acceptKey","ts","referrerDomain","utmSource","utmMedium","utmCampaign","utmTerm","utmContent"}
 {"t":"ws_connection_attach","acceptKey","sessionToken","userAgent","acceptLanguage","ts"}
 {"t":"browser_session_rename","oldToken","newToken","ts"}
@@ -382,7 +386,9 @@ always write `payload: null`. An old payload that cannot be encoded travels as
 null and counts as `payload_dropped`.
 The master's `ip`, `pageKey`,
 `params`, `sessionToken`, `userAgent`, `acceptLanguage`, `status` and `durationMs`
-are nullable where their builders say so.
+are nullable where their builders say so. An `api_request` has an `ip` only
+without a `sessionToken`; a record that lacks the `ip` key altogether is read as
+one with an unknown address.
 
 **An action's page is the page of the frames before it.** In the connection
 journal (`page_session_*` and `user_action`), an action belongs to the last page

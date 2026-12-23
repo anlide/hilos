@@ -12,18 +12,19 @@ use Hilos\Utils\Logger;
 /**
  * TrustedProxies - the networks whose forwarded client address the framework believes (HIL-680).
  *
- * Read on every handshake ({@see fromEnv()}) and asked one question ({@see trusts()}):
- * does this TCP peer speak for someone else? Only a peer inside one of the configured
- * networks does, and only then is the X-Real-IP header of that handshake read at all.
+ * Read on every WebSocket handshake and on every HTTP request analytics records
+ * ({@see fromEnv()}), and asked one question ({@see trusts()}): does this TCP peer speak
+ * for someone else? Only a peer inside one of the configured networks does, and only then
+ * is the X-Real-IP header of that handshake or request read at all.
  *
  * The empty list is the default and answers no to everyone, which is the behavior of a
  * deployment that faces the network directly: a header nobody is trusted to send cannot
  * be used to choose the address the throttle counts by.
  *
- * Nothing is cached between handshakes. Splitting one to three entries and packing them
- * costs microseconds on the accept loop, while a cache would need invalidating whenever
+ * Nothing is cached between two readings. Splitting one to three entries and packing them
+ * costs microseconds on the master loop, while a cache would need invalidating whenever
  * the environment is re-read and would carry one test case's list into the next. The only
- * statics here are the flags that keep a misconfiguration from logging once per connection.
+ * statics here are the flags that keep a misconfiguration from logging on every reading.
  */
 final class TrustedProxies
 {

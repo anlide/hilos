@@ -36,8 +36,9 @@ final class DataExportTest extends IntegrationTestCase
     /** Analytics tables written by the fixture, children before their parents. */
     private const array ANALYTICS_CLEANUP_ORDER = [
         'hilos_analytics_browser_entry', 'hilos_analytics_ws_connection',
-        'hilos_analytics_person_event', 'hilos_analytics_browser_session',
+        'hilos_analytics_person_event', 'hilos_analytics_api_request', 'hilos_analytics_browser_session',
         'hilos_analytics_page', 'hilos_analytics_page_params', 'hilos_analytics_action_name',
+        'hilos_analytics_user_agent', 'hilos_analytics_accept_language',
     ];
 
     /** 2026-10-22T23:30:00Z: a moment whose date in Warsaw or Auckland is already the next day. */
@@ -281,6 +282,86 @@ final class DataExportTest extends IntegrationTestCase
                 }
             }
         }
+    }
+
+    /**
+     * A request without a session belongs to nobody, even when it came from the address of the person's own event.
+     *
+     * @throws HilosException When event storage or archive creation fails
+     * @throws JsonException When an archive part cannot be decoded
+     */
+    public function testArchiveOmitsARequestWithoutSessionFromThePersonsAddress(): void
+    {
+        $personId = $this->createUser('Exporting');
+        new AnalyticsStore()->insertPersonEvent(new AnalyticsPersonEvent(
+            'person-browser-' . bin2hex(random_bytes(8)), $personId, null, 11, AnalyticsPersonEvent::ACTION, 'person_action',
+            null, null, '203.0.113.7', self::EVENT_MOMENT_MS,
+        ));
+        $markers = $this->storeRequestWithoutSession('203.0.113.7', self::EVENT_MOMENT_MS + 1);
+        self::assertSame($markers, array_values(Database::sql(
+            'SELECT LOWER(HEX(r.`request_key`)) AS `request_key`, TRIM(LEADING \'/\' FROM r.`path`) AS `path`,
+                a.`value` AS `user_agent`, l.`value` AS `accept_language`
+             FROM `hilos_analytics_person_event` e
+             JOIN `hilos_analytics_api_request` r ON r.`ipv4` = e.`ipv4` AND r.`browser_session_id` IS NULL
+             JOIN `hilos_analytics_user_agent` a ON a.`id` = r.`user_agent_id`
+             JOIN `hilos_analytics_accept_language` l ON l.`id` = r.`accept_language_id`
+             WHERE e.`user_id` = ?',
+            [$personId],
+        )->row() ?? []));
+
+        $agent = $this->agent = new DataExportAgent();
+        $this->startAgent($agent);
+        ExecutionContext::run(new ExecutionFrame(agentId: $agent->getId()), static function () use ($agent, $personId): void {
+            Hilos::$db->dataExports->actions->order($personId, self::ORDERED_AT);
+            $agent->onTick();
+        });
+
+        $export = Hilos::$db->dataExports->ofUser($personId);
+        self::assertSame(DataExportState::READY, $export?->state);
+        $archive = new PharData($this->directory . '/exports/' . $export->storedName);
+        $events = json_decode($archive['analytics_person_000001.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame([['person_action', '203.0.113.7']], array_map(
+            static fn (array $event): array => [$event['name'], $event['address']],
+            $events,
+        ));
+        foreach (new RecursiveIteratorIterator($archive) as $file) {
+            foreach ($markers as $marker) {
+                self::assertStringNotContainsStringIgnoringCase($marker, $file->getContent(), $file->getFilename());
+            }
+        }
+    }
+
+    /**
+     * Written with raw SQL: the export must ignore the row whatever part of the analytics writes it.
+     *
+     * @param string $ipv4 Address the request came from
+     * @param int $ts Start moment in Unix milliseconds
+     * @return list<string> Request key, path without its slash, User-Agent and language to look for in the archive
+     * @throws HilosException When the request or its dictionary rows cannot be stored
+     */
+    private function storeRequestWithoutSession(string $ipv4, int $ts): array
+    {
+        $key = bin2hex(random_bytes(16));
+        $path = 'guest-path-' . $key;
+        $userAgent = 'guest-agent-' . $key;
+        $acceptLanguage = 'guest-language-' . $key;
+        $dictionaryIds = [];
+        foreach (['hilos_analytics_user_agent' => $userAgent, 'hilos_analytics_accept_language' => $acceptLanguage] as $table => $value) {
+            Database::sql(
+                "INSERT INTO `{$table}` (`sha1_hash`, `value`, `created_ts`) VALUES (UNHEX(SHA1(?)), ?, ?)",
+                [$value, $value, $ts],
+            );
+            $dictionaryIds[] = Database::lastInsertId();
+        }
+        Database::sql(
+            'INSERT INTO `hilos_analytics_api_request`
+                (`request_key`, `method`, `path`, `status_code`, `duration_ms`, `started_ts`, `finished_ts`,
+                 `ipv4`, `user_agent_id`, `accept_language_id`)
+             VALUES (UNHEX(?), ?, ?, ?, ?, ?, ?, INET_ATON(?), ?, ?)',
+            [$key, 'GET', '/' . $path, 200, 15, $ts, $ts + 15, $ipv4, ...$dictionaryIds],
+        );
+
+        return [$key, $path, $userAgent, $acceptLanguage];
     }
 
     /**

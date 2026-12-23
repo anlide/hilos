@@ -65,7 +65,8 @@ final class AnalyticsJournalLoader
     private const int METHOD_MAX_CHARS = 10;
 
     /**
-     * The fields every record type must carry, and of what kind; the type key itself aside.
+     * The fields every record type must carry, save its {@see self::OPTIONAL_FIELDS}, and of what kind;
+     * the type key itself aside.
      *
      * A value of the wrong kind - or too wide or too large for its column, which the database would refuse
      * and so refuse the whole file over and over - makes the record malformed.
@@ -201,6 +202,7 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_PARAMS => self::KIND_PAYLOAD,
             AnalyticsJournalRecord::KEY_USER_AGENT => self::KIND_NULLABLE_TEXT,
             AnalyticsJournalRecord::KEY_ACCEPT_LANGUAGE => self::KIND_NULLABLE_TEXT,
+            AnalyticsJournalRecord::KEY_IP => self::KIND_NULLABLE_TEXT,
             AnalyticsJournalRecord::KEY_STARTED_TS => self::KIND_MOMENT,
             AnalyticsJournalRecord::KEY_STATUS => self::KIND_NULLABLE_SMALL_UNSIGNED_INT,
             AnalyticsJournalRecord::KEY_DURATION_MS => self::KIND_NULLABLE_UNSIGNED_INT,
@@ -224,6 +226,15 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_FROM_TS => self::KIND_MOMENT,
             AnalyticsJournalRecord::KEY_TO_TS => self::KIND_MOMENT,
         ],
+    ];
+
+    /**
+     * The declared fields a record type may lack; present, they are held to their kind like the rest.
+     *
+     * @var array<string, list<string>>
+     */
+    private const array OPTIONAL_FIELDS = [
+        AnalyticsJournalRecord::TYPE_API_REQUEST => [AnalyticsJournalRecord::KEY_IP],
     ];
 
     /**
@@ -341,7 +352,7 @@ final class AnalyticsJournalLoader
             return AnalyticsJournalSkip::UNKNOWN_TYPE;
         }
 
-        if (!$this->isWellFormed($record, $fields)) {
+        if (!$this->isWellFormed($record, $fields, self::OPTIONAL_FIELDS[$type] ?? [])) {
             return AnalyticsJournalSkip::MALFORMED;
         }
         if ($type === AnalyticsJournalRecord::TYPE_PERSON_EVENT && !$this->isPersonEventShape($record)) {
@@ -686,6 +697,7 @@ final class AnalyticsJournalLoader
             $record[AnalyticsJournalRecord::KEY_SESSION_TOKEN], $record[AnalyticsJournalRecord::KEY_METHOD],
             $record[AnalyticsJournalRecord::KEY_PATH], $record[AnalyticsJournalRecord::KEY_PARAMS],
             $record[AnalyticsJournalRecord::KEY_USER_AGENT], $record[AnalyticsJournalRecord::KEY_ACCEPT_LANGUAGE],
+            $record[AnalyticsJournalRecord::KEY_IP] ?? null,
             $record[AnalyticsJournalRecord::KEY_STARTED_TS], $record[AnalyticsJournalRecord::KEY_STATUS],
             $record[AnalyticsJournalRecord::KEY_DURATION_MS], $record[AnalyticsJournalRecord::KEY_TS]);
         return null;
@@ -757,16 +769,24 @@ final class AnalyticsJournalLoader
     }
 
     /**
-     * Whether every field the type declares is present and of its kind.
+     * Whether every field the type declares is present, unless it is optional, and of its kind.
      *
      * @param array<mixed> $record Decoded record
      * @param array<string, string> $fields Field key to its kind
+     * @param list<string> $optional Field keys the record may lack
      * @return bool True when the record can be applied as it stands
      */
-    private function isWellFormed(array $record, array $fields): bool
+    private function isWellFormed(array $record, array $fields, array $optional): bool
     {
         foreach ($fields as $key => $kind) {
-            if (!array_key_exists($key, $record) || !$this->isOfKind($record[$key], $kind)) {
+            if (!array_key_exists($key, $record)) {
+                if (in_array($key, $optional, true)) {
+                    continue;
+                }
+
+                return false;
+            }
+            if (!$this->isOfKind($record[$key], $kind)) {
                 return false;
             }
         }

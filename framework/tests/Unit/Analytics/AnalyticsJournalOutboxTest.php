@@ -180,7 +180,7 @@ final class AnalyticsJournalOutboxTest extends TestCase
     public function testApiRequestOmitsBodyParameters(): void
     {
         $collector = new AnalyticsCollector();
-        $request = $collector->startApiRequest(null, 'POST', '/submit', ['password' => 'secret'], null, null);
+        $request = $collector->startApiRequest(null, 'POST', '/submit', ['password' => 'secret'], null, null, null);
         $collector->finishApiRequest($request, 200, 5);
         $collector->flush();
 
@@ -188,6 +188,27 @@ final class AnalyticsJournalOutboxTest extends TestCase
         $this->assertSame(AnalyticsJournalRecord::TYPE_API_REQUEST, $record['t']);
         $this->assertSame('/submit', $record['path']);
         $this->assertNull($record['params']);
+    }
+
+    /** Only a request that names no session carries the client address; the browser and languages always travel. */
+    public function testApiRequestCarriesTheClientAddressOnlyWithoutAToken(): void
+    {
+        $collector = new AnalyticsCollector();
+        foreach ([null, '', 'token'] as $token) {
+            $request = $collector->startApiRequest($token, 'GET', '/feed', null, 'UA/1.0', 'en', '203.0.113.7');
+            $collector->finishApiRequest($request, 200, 5);
+        }
+        $collector->flush();
+
+        $records = $this->batches()[0];
+        $this->assertSame([
+            't', 'key', 'sessionToken', 'method', 'path', 'params', 'userAgent', 'acceptLanguage', 'ip',
+            'startedTs', 'status', 'durationMs', 'ts',
+        ], array_keys($records[0]));
+        $this->assertSame([null, null, 'token'], array_column($records, 'sessionToken'));
+        $this->assertSame(['203.0.113.7', '203.0.113.7', null], array_column($records, 'ip'));
+        $this->assertSame(['UA/1.0', 'UA/1.0', 'UA/1.0'], array_column($records, 'userAgent'));
+        $this->assertSame(['en', 'en', 'en'], array_column($records, 'acceptLanguage'));
     }
 
     /**

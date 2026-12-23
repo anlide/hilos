@@ -718,6 +718,9 @@ final class AnalyticsStore
     /**
      * Writes one completed HTTP request and connects agent facts that reached the writer first.
      *
+     * A request without a session token keeps its address, browser and languages on its own row.
+     * With a token the browser and languages belong to the browser session, and these columns stay NULL.
+     *
      * @param string $key Request key
      * @param ?string $sessionToken Browser session token, or null
      * @param string $method HTTP method
@@ -725,6 +728,7 @@ final class AnalyticsStore
      * @param ?array<string, mixed> $params Route parameters
      * @param ?string $userAgent User-Agent header
      * @param ?string $acceptLanguage Accept-Language header
+     * @param ?string $ip Client address (IPv4 or IPv6), or null when unknown
      * @param int $startedTs Start moment in milliseconds
      * @param ?int $statusCode HTTP status, or null when the client left
      * @param ?int $durationMs Duration in milliseconds, or null
@@ -739,20 +743,34 @@ final class AnalyticsStore
         ?array $params,
         ?string $userAgent,
         ?string $acceptLanguage,
+        ?string $ip,
         int $startedTs,
         ?int $statusCode,
         ?int $durationMs,
         int $finishedTs,
     ): void {
-        $browserSessionId = $sessionToken === null || $sessionToken === ''
-            ? null : $this->ensureBrowserSession($sessionToken, $userAgent, $acceptLanguage, $startedTs);
+        $browserSessionId = null;
+        $userAgentId = null;
+        $acceptLanguageId = null;
+        $address = new ParsedIp(null, null);
+        if ($sessionToken === null || $sessionToken === '') {
+            $userAgentId = $this->ensureUserAgent($userAgent, $startedTs);
+            $acceptLanguageId = $this->ensureAcceptLanguage($acceptLanguage, $startedTs);
+            if ($ip !== null) {
+                $address = $this->parseIp($ip);
+            }
+        } else {
+            $browserSessionId = $this->ensureBrowserSession($sessionToken, $userAgent, $acceptLanguage, $startedTs);
+        }
+
         Database::sql(
             'INSERT INTO `hilos_analytics_api_request`
-                (`request_key`, `browser_session_id`, `method`, `path`, `params_json_id`, `status_code`,
-                 `duration_ms`, `started_ts`, `finished_ts`)
-             VALUES (UNHEX(?), ?, ?, ?, ?, ?, ?, ?, ?)
+                (`request_key`, `browser_session_id`, `ipv4`, `ipv6`, `user_agent_id`, `accept_language_id`,
+                 `method`, `path`, `params_json_id`, `status_code`, `duration_ms`, `started_ts`, `finished_ts`)
+             VALUES (UNHEX(?), ?, ?, UNHEX(?), ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE `id` = LAST_INSERT_ID(`id`)',
-            [$key, $browserSessionId, $method, $path, $this->ensurePageParams($params, $startedTs),
+            [$key, $browserSessionId, $address->ipv4, $address->ipv6Hex, $userAgentId, $acceptLanguageId,
+                $method, $path, $this->ensurePageParams($params, $startedTs),
                 $statusCode, $durationMs, $startedTs, $finishedTs],
         );
         $id = Database::lastInsertId();

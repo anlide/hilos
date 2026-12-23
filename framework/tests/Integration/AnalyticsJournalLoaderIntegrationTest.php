@@ -522,7 +522,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         $actionKey = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
         $requestKey = 'cccccccccccccccccccccccccccccccc';
         $request = new AnalyticsApiRequest(
-            $requestKey, self::TOKEN, 'GET', '/health', ['from' => 'test'], 'UA/1.0', 'en', self::STARTED_TS,
+            $requestKey, self::TOKEN, 'GET', '/health', ['from' => 'test'], 'UA/1.0', 'en', null, self::STARTED_TS,
         );
         $this->load([
             AnalyticsJournalRecord::wsConnectionAttach(self::ACCEPT_KEY, self::TOKEN, null, null, self::STARTED_TS),
@@ -553,6 +553,107 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         $this->assertSame([['127.0.0.2']], $this->rows(
             'SELECT INET_NTOA(`new_ipv4`) FROM `hilos_analytics_ws_connection_ipv4_change`',
         ));
+    }
+
+    /**
+     * @param string $ip Address the request came from
+     * @param ?string $ipv4 Address stored as IPv4
+     * @param ?string $ipv6 Address stored as IPv6
+     * @throws HilosException When a load fails
+     */
+    #[DataProvider('clientAddresses')]
+    public function testARequestWithoutASessionKeepsItsClientDetailsOnItsOwnRow(string $ip, ?string $ipv4, ?string $ipv6): void
+    {
+        $outcome = $this->load([$this->apiRequest(null, 'UA/1.0', 'en', $ip)]);
+
+        $this->assertSame([], $outcome->skipped);
+        $this->assertSame([[null, $ipv4, $ipv6, 'UA/1.0', 'en', '200']], $this->apiRequests());
+        foreach (['browser_session', 'ws_connection', 'person_event'] as $table) {
+            $this->assertSame([['0']], $this->rows("SELECT COUNT(*) FROM `hilos_analytics_{$table}`"));
+        }
+    }
+
+    /** @return iterable<string, array{string, ?string, ?string}> Address, and the column of its family that holds it */
+    public static function clientAddresses(): iterable
+    {
+        yield 'IPv4' => ['203.0.113.7', '203.0.113.7', null];
+        yield 'IPv6' => ['2001:db8::7', null, '2001:db8::7'];
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testClientDetailsARequestDidNotBringStayNull(): void
+    {
+        $outcome = $this->load([
+            $this->apiRequest(null, null, null, null),
+            $this->apiRequest(null, 'UA/1.0', null, null, self::ACTION_KEY),
+        ]);
+
+        $this->assertSame([], $outcome->skipped);
+        $this->assertSame([
+            [null, null, null, null, null, '200'],
+            [null, null, null, 'UA/1.0', null, '200'],
+        ], $this->apiRequests());
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testARequestRepeatedInAnotherFileLeavesItsRowAsItWas(): void
+    {
+        $this->load([$this->apiRequest(null, 'UA/1.0', 'en', '203.0.113.7')]);
+        $id = $this->rows('SELECT `id` FROM `hilos_analytics_api_request`');
+        $outcome = $this->load([$this->apiRequest(null, 'UA/2.0', 'de', '198.51.100.9')]);
+
+        $this->assertFalse($outcome->alreadyLoaded);
+        $this->assertSame([], $outcome->skipped);
+        $this->assertSame($id, $this->rows('SELECT `id` FROM `hilos_analytics_api_request`'));
+        $this->assertSame([[null, '203.0.113.7', null, 'UA/1.0', 'en', '200']], $this->apiRequests());
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testARequestRecordWithoutTheAddressKeyLoadsWithAnUnknownAddress(): void
+    {
+        $record = $this->apiRequest(null, 'UA/1.0', 'en', '203.0.113.7');
+        unset($record[AnalyticsJournalRecord::KEY_IP]);
+
+        $this->assertSame([], $this->load([$record])->skipped);
+        $this->assertSame([], $this->load([$record])->skipped);
+
+        $this->assertSame([[null, null, null, 'UA/1.0', 'en', '200']], $this->apiRequests());
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testARequestWithASessionLeavesItsClientDetailsToTheSession(): void
+    {
+        $outcome = $this->load([$this->apiRequest(self::TOKEN, 'UA/1.0', 'en', '203.0.113.7')]);
+
+        $this->assertSame([], $outcome->skipped);
+        $this->assertSame([[self::TOKEN, null, null, null, null, '200']], $this->apiRequests());
+        $this->assertSame([[self::TOKEN, 'UA/1.0', 'en']], $this->rows(
+            'SELECT b.`session_token`, u.`value`, l.`value` AS `languages` FROM `hilos_analytics_browser_session` b
+             JOIN `hilos_analytics_user_agent` u ON u.`id` = b.`current_user_agent_id`
+             JOIN `hilos_analytics_accept_language` l ON l.`id` = b.`current_accept_language_id`',
+        ));
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testARequestRecordWhoseAddressIsNoTextIsMalformedAndItsNeighborLoads(): void
+    {
+        $outcome = $this->load([
+            [...$this->apiRequest(null, 'UA/1.0', 'en', null, self::ACTION_KEY), AnalyticsJournalRecord::KEY_IP => 42],
+            $this->apiRequest(null, 'UA/1.0', 'en', '203.0.113.7'),
+        ]);
+
+        $this->assertSame([AnalyticsJournalSkip::MALFORMED->value => 1], $outcome->skipped);
+        $this->assertSame([[null, '203.0.113.7', null, 'UA/1.0', 'en', '200']], $this->apiRequests());
     }
 
     /**
@@ -604,7 +705,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         $this->assertSame([[null]], $this->rows('SELECT `user_action_id` FROM `hilos_analytics_agent_user_action`'));
         $this->assertSame([[null]], $this->rows('SELECT `api_request_id` FROM `hilos_analytics_api_agent_action`'));
 
-        $request = new AnalyticsApiRequest(self::REQUEST_KEY, null, 'GET', '/health', null, null, null, self::STARTED_TS);
+        $request = new AnalyticsApiRequest(self::REQUEST_KEY, null, 'GET', '/health', null, null, null, null, self::STARTED_TS);
         $this->load([
             AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS),
             AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'send', null, self::STARTED_TS),
@@ -619,7 +720,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
      */
     public function testAgentFactsLinkToCausesLoadedFirst(): void
     {
-        $request = new AnalyticsApiRequest(self::REQUEST_KEY, null, 'GET', '/health', null, null, null, self::STARTED_TS);
+        $request = new AnalyticsApiRequest(self::REQUEST_KEY, null, 'GET', '/health', null, null, null, null, self::STARTED_TS);
         $this->load([
             AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS),
             AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'send', null, self::STARTED_TS),
@@ -804,6 +905,44 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             FROM `hilos_analytics_browser_entry` e
             JOIN `hilos_analytics_ws_connection` c ON c.`id` = e.`ws_connection_id`
             ORDER BY e.`entry_key`');
+    }
+
+    /**
+     * @param ?string $token Session token of the request, or null
+     * @param ?string $userAgent User-Agent of the request, or null
+     * @param ?string $acceptLanguage Accept-Language of the request, or null
+     * @param ?string $ip Client address in the record, or null
+     * @param string $key Request key
+     * @return array<string, mixed> Record of a request answered with 200
+     */
+    private function apiRequest(
+        ?string $token,
+        ?string $userAgent,
+        ?string $acceptLanguage,
+        ?string $ip,
+        string $key = self::REQUEST_KEY,
+    ): array {
+        return AnalyticsJournalRecord::apiRequest(
+            new AnalyticsApiRequest($key, $token, 'GET', '/feed', null, $userAgent, $acceptLanguage, $ip, self::STARTED_TS),
+            200,
+            1,
+            self::STARTED_TS + 1,
+        );
+    }
+
+    /**
+     * @return list<list<?string>> Session token, addresses, browser, languages and status of every request, in load order
+     * @throws DatabaseException When the query fails
+     */
+    private function apiRequests(): array
+    {
+        return $this->rows('SELECT b.`session_token`, INET_NTOA(r.`ipv4`), INET6_NTOA(r.`ipv6`), u.`value`, l.`value` AS `languages`,
+                r.`status_code`
+            FROM `hilos_analytics_api_request` r
+            LEFT JOIN `hilos_analytics_browser_session` b ON b.`id` = r.`browser_session_id`
+            LEFT JOIN `hilos_analytics_user_agent` u ON u.`id` = r.`user_agent_id`
+            LEFT JOIN `hilos_analytics_accept_language` l ON l.`id` = r.`accept_language_id`
+            ORDER BY r.`id`');
     }
 
     /**

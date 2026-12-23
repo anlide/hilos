@@ -4527,39 +4527,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     }
 
     /**
-     * Decides the address this connection is answered for: the peer, or what a trusted peer forwards.
-     *
-     * {@see AbstractClient::getClientIp()} reports an unavailable peer as a blank string,
-     * and that blank is the end of the question rather than an invitation to read a
-     * header: with no peer to check against the list, nothing can be trusted, so the
-     * address is absent. A peer outside the configured networks is the address itself,
-     * which is what a deployment facing the network directly always gets. Only a peer
-     * inside them speaks for someone else, and only its X-Real-IP is read - a value that
-     * has to parse as an address, since anything else is a misconfigured proxy rather
-     * than a visitor.
-     *
-     * @param array<string, string> $headers HTTP headers from handshake request (lowercase header names)
-     * @return ?string Effective client IP (IPv4 or IPv6), or null when the peer name is unavailable
-     * @throws EnvException When the trusted-proxy list cannot be read from the environment
-     * @throws SocketException When the peer name cannot be read
-     */
-    private function resolveClientIp(array $headers): ?string
-    {
-        $peerIp = $this->getClientIp();
-        if ($peerIp === '') {
-            return null;
-        }
-
-        if (!TrustedProxies::fromEnv()->trusts($peerIp)) {
-            return $peerIp;
-        }
-
-        $forwarded = HttpHeaderHelper::get($headers, HttpConstants::HEADER_X_REAL_IP);
-
-        return $forwarded !== null && filter_var($forwarded, FILTER_VALIDATE_IP) !== false ? $forwarded : $peerIp;
-    }
-
-    /**
      * Repeats this socket's flag to the connection's owner when the runtime row this process holds disagrees.
      *
      * The rare repair of a transition the owner missed - stopped, restarted, or cut off from this

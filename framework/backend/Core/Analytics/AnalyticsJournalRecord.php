@@ -499,6 +499,7 @@ final class AnalyticsJournalRecord
             self::KEY_SESSION_TOKEN => $request->sessionToken, self::KEY_METHOD => $request->method,
             self::KEY_PATH => $request->path, self::KEY_PARAMS => $request->params,
             self::KEY_USER_AGENT => $request->userAgent, self::KEY_ACCEPT_LANGUAGE => $request->acceptLanguage,
+            self::KEY_IP => $request->ip,
             self::KEY_STARTED_TS => $request->startedTs, self::KEY_STATUS => $status,
             self::KEY_DURATION_MS => $durationMs, self::KEY_TS => $ts];
     }

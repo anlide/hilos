@@ -100,18 +100,18 @@ Follow one product read from the socket. The [existing HTTP trip](agent-http-rou
 reaches the agent that owns the address. Keep all product reads and writes
 [out of the master](../antipatterns/heavy-work-in-master.md).
 
-1. **Receive the bytes.** [`HttpClient::processReadBuffer()`](../../../framework/backend/Socket/Client/HttpClient.php#L234)
+1. **Receive the bytes.** [`HttpClient::processReadBuffer()`](../../../framework/backend/Socket/Client/HttpClient.php#L235)
    waits for the declared body before routing. The [request bounds](agent-http-routes.md#what-the-request-carries)
    apply before the router selects a handler.
 2. **Shared POST delivery.** The agent declares a POST path with its own
    [list of header names](agent-http-routes.md#declaring-an-address).
-   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L192)
+   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L193)
    parks the original body bytes and the selected headers with a null session token.
    The [DTO roundtrip](../../../framework/tests/Unit/Socket/HttpAgentRouteDtoTest.php#L209)
    checks the bytes and header map across worker messages and the peer DTO.
    The [GET download](../../../framework/backend/Files/Library/AbstractFilesLibraryAgent.php#L127)
    uses the GET request fields and the same return path.
-3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L407)
+3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L431)
    registers the hold by correlation ID before queuing `http_request`.
    [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L3852)
    selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4084)
@@ -141,7 +141,7 @@ picks the local connection or the origin node. For a remote origin the
 sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L8968)
 back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13271).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
-releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L434).
+releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L458).
 The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L938)
 and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L132).
 
@@ -154,7 +154,7 @@ and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientPa
   can wait across a cut within the same session. If the session ends after
   handoff, the outcome can be `unknown` and the caller can time out even
   though the work ran.
-- **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L645)
+- **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L669)
   abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L341)
   finds nobody to answer.
 
@@ -522,12 +522,12 @@ Check for no change receipt on reads or refusals (not in the code yet — HIL-27
 
 ## What Analytics Counts
 
-The [router](../../../framework/backend/API/Router/HttpRouter.php#L192) starts
-ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L585)
-ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L605)
+The [router](../../../framework/backend/API/Router/HttpRouter.php#L208) starts
+ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L599)
+ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L622)
 an [`api_request`](analytics.md#the-records) with status and duration. For a
-parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L443)
-or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L658).
+parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L467)
+or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L682).
 For an early HTTP refusal before any tool call is recognized, trace only the
 HTTP accounting reached. A parser refusal can precede the router altogether.
 

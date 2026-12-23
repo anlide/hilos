@@ -201,7 +201,7 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
             self::OLD_TOKEN, self::USER_ID, null, 11, AnalyticsPersonEvent::ACTION, 'old_action',
             null, null, null, 10,
         ));
-        $request = $collector->startApiRequest(self::OLD_TOKEN, 'GET', '/before-login', null, null, null);
+        $request = $collector->startApiRequest(self::OLD_TOKEN, 'GET', '/before-login', null, null, null, null);
         $collector->finishApiRequest($request, 200, 1);
         $this->loadJournal($collector, $loader);
         $collector->openWsConnection('new-connection', null);

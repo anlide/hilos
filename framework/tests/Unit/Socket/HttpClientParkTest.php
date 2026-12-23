@@ -929,6 +929,12 @@ final class HttpClientParkTestBufferedClient extends HttpClient
         return strlen($this->readBuffer);
     }
 
+    /** @return string Blank: the client stands on no socket, so it has no peer to name */
+    protected function getClientIp(): string
+    {
+        return '';
+    }
+
     protected function requestHeadNowMs(): int
     {
         return $this->now;
