@@ -20,9 +20,12 @@ standalone clusters, supply the same list separately to the external frontend
 build and daemon deployment. The list belongs to the installation's process
 environment, outside the database and node identity.
 
-Each subsystem still reads its existing configuration. Daemon startup checks
-required catalog keys, `DefaultLanguage`, `LanguageAddresses`, and
-`SessionCookieDomain`.
+`HILOS_ORIGINS` is required in `EnvCatalogStub`, and daemon startup enforces
+`InstallationOrigins::assertConfigured()` alongside required catalog keys,
+`DefaultLanguage`, `LanguageAddresses`, and `SessionCookieDomain` (backed by
+the shared `InstallationOrigins` / `InstallationOrigin` parser, host/origin
+matching contract, and `framework/tests/Fixtures/installation-origins.json`).
+Each subsystem still reads its existing configuration:
 
 - **WebSocket endpoint:** same-origin `/ws` on the page's address by default in
   Vue, React, and Angular. Vue and React builds accept `VITE_WS_URL` when the
@@ -110,10 +113,10 @@ test stack has no published browser HTTPS port and supplies only its test origin
 
 ## Rollout across upcoming changes
 
-The environment catalog and daemon startup validation for `HILOS_ORIGINS`
-land separately (not in the code yet — HIL-2812). Keep the per-feature
-keys listed under *Available in this version* set alongside the list until
-their readers switch as described below.
+`HILOS_ORIGINS` is required in the environment catalog (`EnvCatalogStub`) and
+validated at daemon startup (`InstallationOrigins::assertConfigured()`). Keep the
+per-feature keys listed under *Available in this version* set alongside the list
+until their readers switch as described below.
 
 Every statement, table row, or example caption in this chapter that describes
 behavior not yet in the codebase carries `(not in the code yet — HIL-<n>)`
@@ -146,12 +149,13 @@ For an external HTTPS port of 8443, include it in the value.
 HILOS_ORIGINS=https://app.example.org:8443
 ```
 
-Once startup enforcement is active, the daemon refuses to start before opening
-any entrances if `HILOS_ORIGINS` is missing or empty, contains a path, query,
-or fragment, has an invalid port, or uses `http` when `APP_ENV` is `prod` or
-`staging` (not in the code yet — HIL-2812). Use explicit `https://host` or
-`https://host:port` entries in `prod` and `staging` so they pass that check
-as written (not in the code yet — HIL-2812).
+At daemon startup, before claiming the log directory, opening log files, or
+opening any entrances, the daemon refuses to start if `HILOS_ORIGINS` is
+missing, empty, or whitespace-only, has spaces or uppercase scheme/host,
+contains userinfo, a path, query, or fragment, has an invalid port or
+non-canonical IP host, or uses `http` when `APP_ENV` is `prod` or `staging`. Use
+explicit lowercase `https://host` or `https://host:port` entries in `prod` and
+`staging` so they pass that check as written.
 
 On a single-origin site today, `VITE_WS_URL` and `HILOS_SESSION_COOKIE_DOMAIN`
 stay unset. Browsers open `/ws` on the page's own origin, sending
@@ -633,8 +637,8 @@ Header-forwarding and boundary rules:
 ## Final stage: HTTP and WebSocket host/origin enforcement
 
 Supply the same ordered list to the frontend build and every daemon node.
-Turn on HTTP and WebSocket host/origin refusals **last**, after startup
-validation (not in the code yet — HIL-2812), the link, auth, and build reader
+Turn on HTTP and WebSocket host/origin refusals **last** (`InstallationOrigins`
+startup validation is already active), after the link, auth, and build reader
 changes listed above, and proxy forwarding of external `Host` with port and
 `Origin` (not in the code yet — HIL-2817).
 

@@ -60,6 +60,42 @@ final class AgentHttpRouteRegistry
     }
 
     /**
+     * Returns agent-answered HTTP addresses declared as MCP endpoints by agent classes.
+     *
+     * @param array $agents Agent registry
+     * @return array<string, array<string, string>> Agent type keyed by method, then by path
+     */
+    public static function mcpRoutes(array $agents): array
+    {
+        $mcpRoutes = [];
+        foreach ($agents as $agentType => $registryEntry) {
+            $agentClass = AgentRegistry::workerClass($registryEntry);
+            if (!is_string($agentType) || $agentClass === null || !is_subclass_of($agentClass, AbstractAgent::class)) {
+                continue;
+            }
+
+            if ($agentClass::MCP_HTTP_ROUTES === []) {
+                continue;
+            }
+
+            $ownRoutes = self::routes([$agentType => $registryEntry]);
+            foreach ($agentClass::MCP_HTTP_ROUTES as $method => $paths) {
+                if (!is_string($method) || $method === '' || !is_array($paths) || !array_is_list($paths)) {
+                    continue;
+                }
+
+                foreach ($paths as $path) {
+                    if (is_string($path) && $path !== '' && isset($ownRoutes[$method][$path])) {
+                        $mcpRoutes[$method][$path] = $agentType;
+                    }
+                }
+            }
+        }
+
+        return $mcpRoutes;
+    }
+
+    /**
      * Reads the selected header names from the registered owner of a validated POST route.
      *
      * @internal For mounting agent routes at daemon boot.

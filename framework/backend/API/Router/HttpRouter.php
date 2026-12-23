@@ -54,6 +54,9 @@ class HttpRouter
     /** @var array<string, array<string, array{agentType: string, headers: array<int|string, true>}>> Agent addresses by method and path */
     private array $agentRoutes = [];
 
+    /** @var array<string, array<string, true>> Mounted MCP routes by method and exact path */
+    private array $mcpRoutes = [];
+
     /** @var RouteResolver Route resolver */
     private RouteResolver $resolver;
 
@@ -80,9 +83,9 @@ class HttpRouter
     /**
      * Registers HTTP route with method, path and handler.
      *
-     * A route on the method and path of an agent-declared address replaces it, the way any later
-     * route replaces an earlier one on the same address: the handler answers from now on, not the
-     * agent.
+     * A route on the method and path of an agent-declared address replaces it and clears any MCP
+     * mark on that address, the way any later route replaces an earlier one: the handler answers
+     * from now on, not the agent.
      *
      * @param string $method HTTP method (GET, POST, etc.)
      * @param string $path URL path
@@ -90,15 +93,16 @@ class HttpRouter
      */
     public function addRoute(string $method, string $path, callable $handler): void
     {
+        $method = strtoupper($method);
         $this->registry->register($method, $path, $handler);
-        unset($this->agentRoutes[strtoupper($method)][$path]);
+        unset($this->agentRoutes[$method][$path], $this->mcpRoutes[$method][$path]);
     }
 
     /**
      * Registers an address the given agent answers instead of a handler.
      *
      * The registry gets a marker in place of a handler. An agent's POST address matches literally,
-     * and a later route on the same address still replaces it.
+     * and a later route or re-registration on the same address replaces it and clears any MCP mark.
      *
      * @param string $method HTTP method
      * @param string $path Exact URL path, without placeholders
@@ -125,6 +129,7 @@ class HttpRouter
 
         $this->registry->register($method, $path, self::agentRouteMarker(...), exact: $post);
         $this->agentRoutes[$method][$path] = ['agentType' => $agentType, 'headers' => $allowedHeaders];
+        unset($this->mcpRoutes[$method][$path]);
     }
 
     /** @return HttpRouteTraffic Counts owned by this router */
@@ -141,6 +146,33 @@ class HttpRouter
     public function agentTypeAt(string $method, string $path): ?string
     {
         return $this->agentRoutes[strtoupper($method)][$path]['agentType'] ?? null;
+    }
+
+    /**
+     * Marks an already registered exact route as a mounted MCP endpoint.
+     *
+     * @param string $method Registered HTTP method
+     * @param string $path Registered exact URL path
+     * @throws LogicException When the method and path are not registered in the route registry
+     */
+    public function markMcpRoute(string $method, string $path): void
+    {
+        $method = strtoupper($method);
+        if (!isset($this->registry->getRoutes()[$method][$path])) {
+            throw new LogicException("Cannot mark unregistered HTTP route {$method} {$path} as an MCP route");
+        }
+
+        $this->mcpRoutes[$method][$path] = true;
+    }
+
+    /**
+     * @param string $method Registered HTTP method
+     * @param string $path Registered exact URL path
+     * @return bool True when the route is currently marked as a mounted MCP endpoint
+     */
+    public function isMcpRoute(string $method, string $path): bool
+    {
+        return isset($this->mcpRoutes[strtoupper($method)][$path]);
     }
 
     /**

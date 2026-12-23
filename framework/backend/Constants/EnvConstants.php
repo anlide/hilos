@@ -347,6 +347,12 @@ enum EnvConstants
      */
     case APP_ENV;
 
+    /**
+     * Comma-separated ordered list of public installation origins (`scheme://host[:port]`, no path).
+     * The first entry is the primary public origin of the installation.
+     */
+    case HILOS_ORIGINS;
+
     /** @var string Exact lowercase built-in language code for installations with i18n */
     case HILOS_DEFAULT_LANGUAGE;
 

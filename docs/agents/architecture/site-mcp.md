@@ -8,13 +8,16 @@ For the installation-wide origins list and the transition from existing
 per-feature settings, see the
 [installation address guide](../../new-project/installation-addresses.md).
 
-Today the environment has separate entries for [language hosts and their main
-host](../../../framework/backend/Constants/EnvConstants.php#L357) and
-[WebAuthn origins](../../../framework/backend/Constants/EnvConstants.php#L862).
-Neither supplies a general list of origins. The [MCP entries in the page
+[`HILOS_ORIGINS`](../../../framework/backend/Constants/EnvConstants.php#L354)
+is declared in [`EnvCatalogStub`](../../../framework/backend/Environment/EnvCatalogStub.php#L283)
+as a required cluster-wide string alongside the separate entries for
+[language hosts and their main host](../../../framework/backend/Constants/EnvConstants.php#L363)
+and [WebAuthn origins](../../../framework/backend/Constants/EnvConstants.php#L868)
+that those subsystems still read until their own cutovers. The [MCP entries in the page
 catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
-agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1578).
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1580)
+and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1588).
 The shop has no Site MCP endpoint in its current entry configuration.
 See the [local proxy map](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70)
 and the [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34)
@@ -27,11 +30,20 @@ HTTPS configurations.
    explicit project registration (not in the code yet — HIL-2724). Its
    shared HTTP entrance will use the installation's list for address
    checks (not in the code yet — HIL-2832).
-2. Verify at startup that entries use `scheme://host[:port]` without a path,
-   and that production and staging entries use HTTPS
-   (not in the code yet — HIL-2812).
-3. Check default and non-default ports with the installation's shared
-   origin comparison (not in the code yet — HIL-2812).
+2. [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L106)
+   and [`InstallationOrigins::assertConfigured()`](../../../framework/backend/Environment/InstallationOrigins.php#L139)
+   verify at startup (before log-root claim, log files, or socket creation)
+   that `HILOS_ORIGINS` is present and valid (`scheme://host[:port]` without
+   userinfo, path, query, or fragment) and that `prod` and `staging` entries
+   use HTTPS ([`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php),
+   [`InstallationOriginsDaemonStartupTest`](../../../framework/tests/Unit/Environment/InstallationOriginsDaemonStartupTest.php)).
+3. [`InstallationOrigins`](../../../framework/backend/Environment/InstallationOrigins.php)
+   canonicalizes default ports (`80` for `http`, `443` for `https`) and checks
+   default and non-default ports across `Host` and `Origin` headers via
+   [`isAllowedHost()`](../../../framework/backend/Environment/InstallationOrigins.php#L197)
+   and [`isAllowedOrigin()`](../../../framework/backend/Environment/InstallationOrigins.php#L248)
+   ([`installation-origins.json`](../../../framework/tests/Fixtures/installation-origins.json),
+   [`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php)).
 4. Compare the client's external `Host` with what the daemon receives through
    the local, ordinary and cluster proxies, including the port
    (not in the code yet — HIL-2817).
@@ -58,8 +70,24 @@ even if its path is `/mcp` (not in the code yet — HIL-2832).
 | Allowed | Absent | Continue to protocol checks (not in the code yet — HIL-2832) |
 | Allowed | Allowed | Continue to protocol checks (not in the code yet — HIL-2832) |
 
-Once the shared comparison from HIL-2812 is available, check all six
-decisions at the modern Site entry (not in the code yet — HIL-2724).
+The shared `Host`/`Origin` comparison and `421`/`403` status selection
+([`InstallationOrigins::httpRefusalStatus()`](../../../framework/backend/Environment/InstallationOrigins.php#L317),
+[`HttpConstants::HTTP_MISDIRECTED_REQUEST`](../../../framework/backend/Constants/HttpConstants.php#L78),
+[`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php))
+and mounted MCP route marking
+([`AbstractAgent::MCP_HTTP_ROUTES`](../../../framework/backend/Core/Agent/AbstractAgent.php#L288),
+[`AgentHttpRouteRegistry::mcpRoutes()`](../../../framework/backend/Core/Topology/AgentHttpRouteRegistry.php#L68),
+[`Hilos::getMcpHttpAgentRoutes()`](../../../framework/backend/Hilos.php#L1134),
+[`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3643),
+[`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L158) /
+[`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L173),
+[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1588),
+covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L137),
+[`AgentHttpRouteRegistryTest`](../../../framework/tests/Unit/AgentHttpRouteRegistryTest.php#L56),
+and [`TopologyValidatorTest`](../../../framework/tests/Unit/TopologyValidatorTest.php#L574))
+are in the code; wire the HTTP entry gate (not in the code yet — HIL-2832)
+and check all six decisions at the modern Site entry
+(not in the code yet — HIL-2724).
 For guest rights with a browser cookie in either exchange, see the
 [caller check](#from-a-tool-to-an-operation).
 
@@ -77,7 +105,7 @@ reaches the agent that owns the address. Keep all product reads and writes
    apply before the router selects a handler.
 2. **Shared POST delivery.** The agent declares a POST path with its own
    [list of header names](agent-http-routes.md#declaring-an-address).
-   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L157)
+   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L192)
    parks the original body bytes and the selected headers with a null session token.
    The [DTO roundtrip](../../../framework/tests/Unit/Socket/HttpAgentRouteDtoTest.php#L209)
    checks the bytes and header map across worker messages and the peer DTO.
@@ -106,21 +134,21 @@ reaches the agent that owns the address. Keep all product reads and writes
 
 ### What The HTTP Return Already Proves
 
-[`replyToHttpRequest()`](../../../framework/backend/Core/Agent/AbstractAgent.php#L921)
+[`replyToHttpRequest()`](../../../framework/backend/Core/Agent/AbstractAgent.php#L928)
 queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core/Router/SignalRouter.php#L3861)
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
 sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L8968)
-back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13264).
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13271).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
 releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L434).
 The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L938)
 and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L132).
 
-- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14298)
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14306)
   with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L363).
   When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
-  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13602)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13607)
   if no link writer ever took the request.
 - **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
   can wait across a cut within the same session. If the session ends after
@@ -494,7 +522,7 @@ Check for no change receipt on reads or refusals (not in the code yet — HIL-27
 
 ## What Analytics Counts
 
-The [router](../../../framework/backend/API/Router/HttpRouter.php#L157) starts
+The [router](../../../framework/backend/API/Router/HttpRouter.php#L192) starts
 ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L585)
 ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L605)
 an [`api_request`](analytics.md#the-records) with status and duration. For a

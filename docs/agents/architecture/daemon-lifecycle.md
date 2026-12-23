@@ -21,7 +21,9 @@ is the daemon's own check of required names, in step 1, after the prelude.
 
 1. `DaemonApplication::run()` checks the process environment against the project's env
    catalog and refuses to start when a required value has no answer, naming **every**
-   missing name in one `MissingRequiredEnvironmentException`. Reading a value only when
+   missing name in one `MissingRequiredEnvironmentException` — including required
+   cluster-wide keys such as [`HILOS_ORIGINS`](../../../framework/backend/Constants/EnvConstants.php#L354)
+   in [`EnvCatalogStub`](../../../framework/backend/Environment/EnvCatalogStub.php#L283). Reading a value only when
    the code touches it names one variable per launch and stays silent until the code gets
    there, so an operator setting up a node learns the set one restart at a time. The check
    runs ahead of `Logger::setLogFile()` — `DAEMON_LOG_FILE` is itself required and may be
@@ -71,6 +73,16 @@ is the daemon's own check of required names, in step 1, after the prelude.
    registration. The master handles that exit through the normal `WorkerServer`
    pool path; a persistent bad environment can cause repeated refusals. The CLI
    does not run this guard, so an operator can still use it to repair the environment.
+
+   Right after `SessionCookieDomain::assertConfigured()` and **ahead of**
+   `LogRootOwnershipGuard::claimLogRoot()` and `Logger::setLogFile()`,
+   [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L106)
+   calls [`InstallationOrigins::assertConfigured()`](../../../framework/backend/Environment/InstallationOrigins.php#L139)
+   to parse and validate `HILOS_ORIGINS` (`scheme://host[:port]`, rejecting `http`
+   under `APP_ENV` `prod` or `staging`), throwing `EnvInvalidValueException` to
+   stdout/stderr before any log-directory claim, log file, or network entrance opens;
+   neither `CliApplication` nor `WorkerApplication` runs this gate
+   ([`InstallationOriginsDaemonStartupTest`](../../../framework/tests/Unit/Environment/InstallationOriginsDaemonStartupTest.php)).
 3. `LogRootOwnershipGuard::claimLogRoot()` claims this daemon as the owner of the log
    directory, or refuses the start when a marker already names another environment or
    node, or cannot be read. It runs after the required-environment check — `APP_ENV` and

@@ -280,6 +280,7 @@ final class EnvCatalogStub implements CatalogProviderInterface
             // command on a port that authenticates nobody. Refusing to start instead costs a
             // named variable in each deployment and says exactly what is missing.
             EnvConstants::APP_ENV->name => self::required(EnvCatalogConstants::TYPE_STRING),
+            EnvConstants::HILOS_ORIGINS->name => self::required(EnvCatalogConstants::TYPE_STRING),
             EnvConstants::HILOS_DEFAULT_LANGUAGE->name => self::entry(EnvCatalogConstants::TYPE_STRING, ''),
             // Per node: every node mounts the shared volume at a path of its own (names, never paths).
             EnvConstants::HILOS_IP_COUNTRY_DIR->name => self::entry(EnvCatalogConstants::TYPE_STRING, '', perNode: true),

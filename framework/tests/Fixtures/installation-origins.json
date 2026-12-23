@@ -1,0 +1,509 @@
+{
+  "valid": [
+    {
+      "name": "single https origin with default port",
+      "appEnv": "prod",
+      "input": "https://example.org",
+      "primaryOrigin": "https://example.org",
+      "origins": [
+        "https://example.org"
+      ],
+      "entries": [
+        {
+          "scheme": "https",
+          "host": "example.org",
+          "port": 443,
+          "origin": "https://example.org"
+        }
+      ]
+    },
+    {
+      "name": "single https origin with custom port",
+      "appEnv": "prod",
+      "input": "https://app.example.org:8443",
+      "primaryOrigin": "https://app.example.org:8443",
+      "origins": [
+        "https://app.example.org:8443"
+      ],
+      "entries": [
+        {
+          "scheme": "https",
+          "host": "app.example.org",
+          "port": 8443,
+          "origin": "https://app.example.org:8443"
+        }
+      ]
+    },
+    {
+      "name": "explicit default https port canonicalized and duplicate collapsed",
+      "appEnv": "prod",
+      "input": "https://example.org:443,https://www.example.org,https://example.org",
+      "primaryOrigin": "https://example.org",
+      "origins": [
+        "https://example.org",
+        "https://www.example.org"
+      ],
+      "entries": [
+        {
+          "scheme": "https",
+          "host": "example.org",
+          "port": 443,
+          "origin": "https://example.org"
+        },
+        {
+          "scheme": "https",
+          "host": "www.example.org",
+          "port": 443,
+          "origin": "https://www.example.org"
+        }
+      ]
+    },
+    {
+      "name": "explicit default http port canonicalized and duplicate collapsed",
+      "appEnv": "dev",
+      "input": "http://localhost:80,http://127.0.0.1:8080,http://localhost",
+      "primaryOrigin": "http://localhost",
+      "origins": [
+        "http://localhost",
+        "http://127.0.0.1:8080"
+      ],
+      "entries": [
+        {
+          "scheme": "http",
+          "host": "localhost",
+          "port": 80,
+          "origin": "http://localhost"
+        },
+        {
+          "scheme": "http",
+          "host": "127.0.0.1",
+          "port": 8080,
+          "origin": "http://127.0.0.1:8080"
+        }
+      ]
+    },
+    {
+      "name": "multi-origin list with language hosts and separate socket origin",
+      "appEnv": "prod",
+      "input": "https://app.example.org:8443,https://www.example.org,https://de.example.org,https://ws.example.org:8443",
+      "primaryOrigin": "https://app.example.org:8443",
+      "origins": [
+        "https://app.example.org:8443",
+        "https://www.example.org",
+        "https://de.example.org",
+        "https://ws.example.org:8443"
+      ],
+      "entries": [
+        {
+          "scheme": "https",
+          "host": "app.example.org",
+          "port": 8443,
+          "origin": "https://app.example.org:8443"
+        },
+        {
+          "scheme": "https",
+          "host": "www.example.org",
+          "port": 443,
+          "origin": "https://www.example.org"
+        },
+        {
+          "scheme": "https",
+          "host": "de.example.org",
+          "port": 443,
+          "origin": "https://de.example.org"
+        },
+        {
+          "scheme": "https",
+          "host": "ws.example.org",
+          "port": 8443,
+          "origin": "https://ws.example.org:8443"
+        }
+      ]
+    },
+    {
+      "name": "custom-port pair forward order",
+      "appEnv": "staging",
+      "input": "https://app.example.org:8443,https://www.example.org",
+      "primaryOrigin": "https://app.example.org:8443",
+      "origins": [
+        "https://app.example.org:8443",
+        "https://www.example.org"
+      ],
+      "entries": [
+        {
+          "scheme": "https",
+          "host": "app.example.org",
+          "port": 8443,
+          "origin": "https://app.example.org:8443"
+        },
+        {
+          "scheme": "https",
+          "host": "www.example.org",
+          "port": 443,
+          "origin": "https://www.example.org"
+        }
+      ]
+    },
+    {
+      "name": "custom-port pair reversed order changes primary origin",
+      "appEnv": "staging",
+      "input": "https://www.example.org,https://app.example.org:8443",
+      "primaryOrigin": "https://www.example.org",
+      "origins": [
+        "https://www.example.org",
+        "https://app.example.org:8443"
+      ],
+      "entries": [
+        {
+          "scheme": "https",
+          "host": "www.example.org",
+          "port": 443,
+          "origin": "https://www.example.org"
+        },
+        {
+          "scheme": "https",
+          "host": "app.example.org",
+          "port": 8443,
+          "origin": "https://app.example.org:8443"
+        }
+      ]
+    },
+    {
+      "name": "local http dev server origin",
+      "appEnv": "local",
+      "input": "http://localhost:5173",
+      "primaryOrigin": "http://localhost:5173",
+      "origins": [
+        "http://localhost:5173"
+      ],
+      "entries": [
+        {
+          "scheme": "http",
+          "host": "localhost",
+          "port": 5173,
+          "origin": "http://localhost:5173"
+        }
+      ]
+    },
+    {
+      "name": "dev ipv4 and ipv6 origins",
+      "appEnv": "dev",
+      "input": "http://127.0.0.1:5173,http://[::1]:5173,https://[2001:db8::1]",
+      "primaryOrigin": "http://127.0.0.1:5173",
+      "origins": [
+        "http://127.0.0.1:5173",
+        "http://[::1]:5173",
+        "https://[2001:db8::1]"
+      ],
+      "entries": [
+        {
+          "scheme": "http",
+          "host": "127.0.0.1",
+          "port": 5173,
+          "origin": "http://127.0.0.1:5173"
+        },
+        {
+          "scheme": "http",
+          "host": "[::1]",
+          "port": 5173,
+          "origin": "http://[::1]:5173"
+        },
+        {
+          "scheme": "https",
+          "host": "[2001:db8::1]",
+          "port": 443,
+          "origin": "https://[2001:db8::1]"
+        }
+      ]
+    },
+    {
+      "name": "test single-label container host and localhost",
+      "appEnv": "test",
+      "input": "https://chat-nginx-test,https://localhost:8138,http://localhost:8090",
+      "primaryOrigin": "https://chat-nginx-test",
+      "origins": [
+        "https://chat-nginx-test",
+        "https://localhost:8138",
+        "http://localhost:8090"
+      ],
+      "entries": [
+        {
+          "scheme": "https",
+          "host": "chat-nginx-test",
+          "port": 443,
+          "origin": "https://chat-nginx-test"
+        },
+        {
+          "scheme": "https",
+          "host": "localhost",
+          "port": 8138,
+          "origin": "https://localhost:8138"
+        },
+        {
+          "scheme": "http",
+          "host": "localhost",
+          "port": 8090,
+          "origin": "http://localhost:8090"
+        }
+      ]
+    },
+    {
+      "name": "non-default cross-scheme ports preserved in dev",
+      "appEnv": "dev",
+      "input": "http://localhost:443,https://localhost:80",
+      "primaryOrigin": "http://localhost:443",
+      "origins": [
+        "http://localhost:443",
+        "https://localhost:80"
+      ],
+      "entries": [
+        {
+          "scheme": "http",
+          "host": "localhost",
+          "port": 443,
+          "origin": "http://localhost:443"
+        },
+        {
+          "scheme": "https",
+          "host": "localhost",
+          "port": 80,
+          "origin": "https://localhost:80"
+        }
+      ]
+    },
+    {
+      "name": "http allowed when appEnv is null",
+      "appEnv": null,
+      "input": "http://localhost:8080",
+      "primaryOrigin": "http://localhost:8080",
+      "origins": [
+        "http://localhost:8080"
+      ],
+      "entries": [
+        {
+          "scheme": "http",
+          "host": "localhost",
+          "port": 8080,
+          "origin": "http://localhost:8080"
+        }
+      ]
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty string",
+      "appEnv": "dev",
+      "input": ""
+    },
+    {
+      "name": "whitespace only",
+      "appEnv": "dev",
+      "input": "   "
+    },
+    {
+      "name": "leading comma",
+      "appEnv": "dev",
+      "input": ",https://example.org"
+    },
+    {
+      "name": "trailing comma",
+      "appEnv": "dev",
+      "input": "https://example.org,"
+    },
+    {
+      "name": "double comma",
+      "appEnv": "dev",
+      "input": "https://example.org,,https://www.example.org"
+    },
+    {
+      "name": "leading space around entry",
+      "appEnv": "dev",
+      "input": " https://example.org"
+    },
+    {
+      "name": "space after comma",
+      "appEnv": "dev",
+      "input": "https://example.org, https://www.example.org"
+    },
+    {
+      "name": "trailing space around entry",
+      "appEnv": "dev",
+      "input": "https://example.org "
+    },
+    {
+      "name": "tab control byte in entry",
+      "appEnv": "dev",
+      "input": "https://example.org\t"
+    },
+    {
+      "name": "missing scheme",
+      "appEnv": "dev",
+      "input": "example.org"
+    },
+    {
+      "name": "ws scheme",
+      "appEnv": "dev",
+      "input": "ws://ws.example.org"
+    },
+    {
+      "name": "wss scheme",
+      "appEnv": "prod",
+      "input": "wss://ws.example.org"
+    },
+    {
+      "name": "uppercase scheme",
+      "appEnv": "dev",
+      "input": "HTTPS://example.org"
+    },
+    {
+      "name": "uppercase host",
+      "appEnv": "dev",
+      "input": "https://Example.org"
+    },
+    {
+      "name": "leading dot in host",
+      "appEnv": "dev",
+      "input": "https://.example.org"
+    },
+    {
+      "name": "trailing dot in host",
+      "appEnv": "dev",
+      "input": "https://example.org."
+    },
+    {
+      "name": "leading hyphen in host label",
+      "appEnv": "dev",
+      "input": "https://-app.example.org"
+    },
+    {
+      "name": "host label exceeding 63 characters",
+      "appEnv": "dev",
+      "input": "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org"
+    },
+    {
+      "name": "userinfo in origin",
+      "appEnv": "dev",
+      "input": "https://user:pass@example.org"
+    },
+    {
+      "name": "path in origin",
+      "appEnv": "dev",
+      "input": "https://example.org/chat"
+    },
+    {
+      "name": "trailing slash in origin",
+      "appEnv": "dev",
+      "input": "https://example.org/"
+    },
+    {
+      "name": "query in origin",
+      "appEnv": "dev",
+      "input": "https://example.org?lang=en"
+    },
+    {
+      "name": "fragment in origin",
+      "appEnv": "dev",
+      "input": "https://example.org#top"
+    },
+    {
+      "name": "backslash in origin",
+      "appEnv": "dev",
+      "input": "https://example.org\\chat"
+    },
+    {
+      "name": "empty port",
+      "appEnv": "dev",
+      "input": "https://example.org:"
+    },
+    {
+      "name": "port zero",
+      "appEnv": "dev",
+      "input": "https://example.org:0"
+    },
+    {
+      "name": "leading zero in port",
+      "appEnv": "dev",
+      "input": "https://example.org:0443"
+    },
+    {
+      "name": "signed port",
+      "appEnv": "dev",
+      "input": "https://example.org:+443"
+    },
+    {
+      "name": "port above 65535",
+      "appEnv": "dev",
+      "input": "https://example.org:65536"
+    },
+    {
+      "name": "non-numeric port",
+      "appEnv": "dev",
+      "input": "https://example.org:https"
+    },
+    {
+      "name": "http in prod as first entry",
+      "appEnv": "prod",
+      "input": "http://example.org"
+    },
+    {
+      "name": "http in prod as second entry",
+      "appEnv": "prod",
+      "input": "https://example.org,http://www.example.org"
+    },
+    {
+      "name": "http in staging as first entry",
+      "appEnv": "staging",
+      "input": "http://staging.example.org"
+    },
+    {
+      "name": "http in staging as second entry",
+      "appEnv": "staging",
+      "input": "https://staging.example.org,http://ws.staging.example.org"
+    },
+    {
+      "name": "non-canonical ipv4 with leading zero",
+      "appEnv": "dev",
+      "input": "http://127.0.0.01:8080"
+    },
+    {
+      "name": "non-canonical short ipv4",
+      "appEnv": "dev",
+      "input": "http://127.1:8080"
+    },
+    {
+      "name": "numeric-only non-ipv4 host",
+      "appEnv": "dev",
+      "input": "http://12345:8080"
+    },
+    {
+      "name": "non-canonical expanded ipv6",
+      "appEnv": "dev",
+      "input": "http://[0:0:0:0:0:0:0:1]:8080"
+    },
+    {
+      "name": "non-canonical ipv6 with leading zero",
+      "appEnv": "dev",
+      "input": "http://[2001:0db8::1]:8080"
+    },
+    {
+      "name": "uppercase ipv6",
+      "appEnv": "dev",
+      "input": "http://[2001:DB8::1]:8080"
+    },
+    {
+      "name": "ipv6 with zone identifier",
+      "appEnv": "dev",
+      "input": "http://[fe80::1%eth0]:8080"
+    },
+    {
+      "name": "unbracketed ipv6",
+      "appEnv": "dev",
+      "input": "http://::1"
+    },
+    {
+      "name": "ipv4 inside ipv6 brackets",
+      "appEnv": "dev",
+      "input": "http://[127.0.0.1]:8080"
+    }
+  ]
+}

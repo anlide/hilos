@@ -1124,6 +1124,19 @@ abstract class Hilos implements TruthSourceOwner
     }
 
     /**
+     * Returns the agent answering each agent-declared MCP HTTP address, by method and path.
+     *
+     * Aggregated from MCP_HTTP_ROUTES declared by registered agent classes, restricted to addresses
+     * each agent also declares in its own AGENT_HTTP_ROUTES.
+     *
+     * @return array<string, array<string, string>> Agent type keyed by method, then by path
+     */
+    public static function getMcpHttpAgentRoutes(): array
+    {
+        return AgentHttpRouteRegistry::mcpRoutes(static::AGENTS);
+    }
+
+    /**
      * Returns agent-owned command inner payload DTO classes.
      *
      * List-style command name entries declare routing only. Map-style entries with

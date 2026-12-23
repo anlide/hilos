@@ -1525,9 +1525,10 @@ abstract class DaemonManager extends BaseManager implements
      * Called once by {@see DaemonApplication} after the facade is initialized: it
      * registers the servers from {@see createServers()}, builds the HTTP router with a
      * default GET / hint ({@see RootInfoHandler}), the addresses registered agents declare to
-     * answer ({@see AbstractAgent::AGENT_HTTP_ROUTES}) plus the routes from {@see httpRoutes()}
-     * (a demo route on / overrides the hint, and one on an agent's address overrides the agent),
-     * and registers each active module from
+     * answer ({@see AbstractAgent::AGENT_HTTP_ROUTES}), marking those declared in
+     * {@see AbstractAgent::MCP_HTTP_ROUTES}, plus the routes from {@see httpRoutes()}
+     * (a demo route on / overrides the hint, and one on an agent's address overrides the agent
+     * and clears any MCP mark), and registers each active module from
      * {@see modules()}. The
      * order is fixed — core servers, then router, then opt-in modules — so a module can
      * rely on the core servers already being present. Finally it registers the
@@ -1542,6 +1543,7 @@ abstract class DaemonManager extends BaseManager implements
      * @throws ClusterConfigurationException When a cluster policy is registered after the transport took it
      * @throws EnvException When a backup env value or the daemon log path cannot be read
      * @throws InvalidArgumentException When an agent route's header list is invalid
+     * @throws LogicException When a declared MCP route is not registered in the HTTP router
      * @throws HilosException When a daemon module fails its activation check or its registration
      * @throws ProtectedModeFreezeUnreadableException When a freeze was left on disk and cannot be read
      * @throws RtActionsCollectionNameNullException When the freeze row has no collection name to sync under
@@ -1581,6 +1583,11 @@ abstract class DaemonManager extends BaseManager implements
                     ? AgentHttpRouteRegistry::postHeaders($appClass::AGENTS, $agentType, $path)
                     : [];
                 $router->addAgentRoute($method, $path, $agentType, $headers);
+            }
+        }
+        foreach ($appClass::getMcpHttpAgentRoutes() as $method => $paths) {
+            foreach (array_keys($paths) as $path) {
+                $router->markMcpRoute($method, $path);
             }
         }
         foreach ($this->httpRoutes($context) as [$method, $path, $handler]) {

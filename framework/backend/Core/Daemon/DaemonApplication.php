@@ -21,6 +21,7 @@ use Hilos\Database\Schema\JournalCoverageGuard;
 use Hilos\Database\Schema\MountedCollectionKeyGuard;
 use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Environment\Exception\MissingRequiredEnvironmentException;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\I18n\DefaultLanguage;
 use Hilos\I18n\LanguageAddresses;
@@ -102,6 +103,7 @@ final class DaemonApplication
             DefaultLanguage::assertConfiguredFor($hilosClass);
             LanguageAddresses::assertConfiguredFor($hilosClass);
             SessionCookieDomain::assertConfigured();
+            InstallationOrigins::assertConfigured();
 
             // A refusal that the log directory belongs to another daemon cannot be written into
             // that daemon's journal. Logger without a file writes to stdout/stderr — a terminal, or

@@ -281,6 +281,13 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     public const array AGENT_HTTP_ROUTES = [];
 
     /**
+     * @var array<string, list<string>> Subset of this agent's own AGENT_HTTP_ROUTES that serve as
+     *     mounted MCP endpoints, keyed by HTTP method with a list of exact paths. Validated at
+     *     startup against the agent's own declared HTTP routes.
+     */
+    public const array MCP_HTTP_ROUTES = [];
+
+    /**
      * @var array<string, class-string<ActionPayloadDTO>> Client-action payload DTOs owned directly by this
      *     agent, keyed by action name. The page-independent counterpart to Page::ACTIONS: an action listed
      *     here is routed straight to {@see self::onAgentAction()} from any subscribed page (or none).

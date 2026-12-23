@@ -229,6 +229,7 @@ final class TopologyValidator
         $this->validateAgentCommandRoutes($agents, $commandAgentRoutes, $errors);
         $this->validateProtectedModeInitiators($agents, $commandAgentRoutes, $errors);
         $this->validateAgentHttpRoutes($agents, $errors);
+        $this->validateAgentMcpHttpRoutes($agents, $errors);
         $this->validatePageTables($pages, $tables, $browserSources, $pageTables, self::SECTION_PAGE_TABLES, $errors);
         $this->validatePageTables($pages, $tables, $browserSources, $pageLists, self::SECTION_PAGE_LISTS, $errors);
         $this->validatePageTables($pages, $tables, $browserSources, $pageData, self::SECTION_PAGE_DATA, $errors);
@@ -3625,6 +3626,68 @@ final class TopologyValidator
                     }
 
                     $declaredRoutes[$method][$path] = $agentType;
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates MCP_HTTP_ROUTES declarations against each agent's own HTTP routes.
+     *
+     * Every entry must map a non-empty HTTP method key to a list of unique non-empty paths
+     * declared in the same agent's AGENT_HTTP_ROUTES.
+     *
+     * @param array $agents Agent registry
+     * @param list<string> $errors Validation error accumulator
+     */
+    private function validateAgentMcpHttpRoutes(array $agents, array &$errors): void
+    {
+        foreach ($agents as $agentType => $registryEntry) {
+            $agentClass = AgentRegistry::workerClass($registryEntry);
+            if (!is_string($agentType) || $agentClass === null || !is_subclass_of($agentClass, AbstractAgent::class)) {
+                continue;
+            }
+
+            if ($agentClass::MCP_HTTP_ROUTES === []) {
+                continue;
+            }
+
+            $ownRoutes = AgentHttpRouteRegistry::routes([$agentType => $registryEntry]);
+            foreach ($agentClass::MCP_HTTP_ROUTES as $method => $paths) {
+                $declaration = "AGENTS[{$agentType}] class {$agentClass} MCP_HTTP_ROUTES[{$method}]";
+                $reason = match (true) {
+                    !is_string($method) || $method === '' => 'must use a non-empty string HTTP method key (got '
+                        . (is_string($method) ? var_export($method, true) : get_debug_type($method)) . ')',
+                    !is_array($paths) || !array_is_list($paths) => 'must be a list of paths',
+                    default => null,
+                };
+                if ($reason !== null) {
+                    $recognizedPaths = self::agentHttpDeclarationPaths($paths);
+                    if ($recognizedPaths !== []) {
+                        $declaration .= ' path ' . implode(', ', $recognizedPaths);
+                    }
+                    $errors[] = "{$declaration} {$reason}";
+                    continue;
+                }
+
+                /** @var array<string, true> $seenPaths */
+                $seenPaths = [];
+                foreach ($paths as $path) {
+                    if (!is_string($path) || $path === '') {
+                        $errors[] = "{$declaration} must contain only non-empty string paths"
+                            . ' (got ' . (is_string($path) ? var_export($path, true) : get_debug_type($path)) . ')';
+                        continue;
+                    }
+
+                    if (isset($seenPaths[$path])) {
+                        $errors[] = "{$declaration} path {$path} is duplicated";
+                        continue;
+                    }
+
+                    $seenPaths[$path] = true;
+                    if (!isset($ownRoutes[$method][$path])) {
+                        $errors[] = "{$declaration} path {$path} is not declared in this agent's AGENT_HTTP_ROUTES";
+                    }
                 }
             }
         }

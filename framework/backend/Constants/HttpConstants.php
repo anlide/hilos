@@ -74,6 +74,9 @@ final class HttpConstants
     /** @var int HTTP status code for a request body larger than the server accepts */
     public const int HTTP_PAYLOAD_TOO_LARGE = 413;
 
+    /** @var int HTTP status code for a request directed to an origin this server does not serve */
+    public const int HTTP_MISDIRECTED_REQUEST = 421;
+
     /** @var int HTTP status code for a request head larger than the server accepts */
     public const int HTTP_REQUEST_HEADER_FIELDS_TOO_LARGE = 431;
 
@@ -104,6 +107,7 @@ final class HttpConstants
         self::HTTP_GONE => 'Gone',
         self::HTTP_LENGTH_REQUIRED => 'Length Required',
         self::HTTP_PAYLOAD_TOO_LARGE => 'Payload Too Large',
+        self::HTTP_MISDIRECTED_REQUEST => 'Misdirected Request',
         self::HTTP_REQUEST_HEADER_FIELDS_TOO_LARGE => 'Request Header Fields Too Large',
         self::HTTP_INTERNAL_ERROR => 'Internal Server Error',
         self::HTTP_SERVICE_UNAVAILABLE => 'Service Unavailable',

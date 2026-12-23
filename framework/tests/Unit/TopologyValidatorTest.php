@@ -571,6 +571,110 @@ final class TopologyValidatorTest extends TestCase
         }
     }
 
+    public function testAgentMcpHttpRoutesAcceptValidGetAndPostSubset(): void
+    {
+        TopologyValidMcpHttpRouteHilos::validateTopology();
+
+        $this->assertSame([
+            HttpConstants::METHOD_GET => [
+                '/_test/mcp-stream' => TopologyValidMcpHttpRouteAgent::AGENT_TYPE,
+            ],
+            HttpConstants::METHOD_POST => [
+                '/_test/mcp' => TopologyValidMcpHttpRouteAgent::AGENT_TYPE,
+            ],
+        ], TopologyValidMcpHttpRouteHilos::getMcpHttpAgentRoutes());
+    }
+
+    public function testAgentMcpHttpRoutesRefuseMalformedShapesAndDuplicates(): void
+    {
+        try {
+            TopologyInvalidMcpHttpRouteShapeHilos::validateTopology();
+            $this->fail('Expected topology validation to reject malformed and duplicate MCP_HTTP_ROUTES');
+        } catch (InvalidTopologyException $e) {
+            $message = $e->getMessage();
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_method_and_list_agent] class ' . TopologyInvalidMcpMethodAndListAgent::class
+                . ' MCP_HTTP_ROUTES[0] path /_test/mcp-get must use a non-empty string HTTP method key (got int)',
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_method_and_list_agent] class ' . TopologyInvalidMcpMethodAndListAgent::class
+                . " MCP_HTTP_ROUTES[] path /_test/mcp-get must use a non-empty string HTTP method key (got '')",
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_method_and_list_agent] class ' . TopologyInvalidMcpMethodAndListAgent::class
+                . ' MCP_HTTP_ROUTES[GET] path /_test/mcp-get must be a list of paths',
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_method_and_list_agent] class ' . TopologyInvalidMcpMethodAndListAgent::class
+                . ' MCP_HTTP_ROUTES[POST] path /_test/mcp-post must be a list of paths',
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_path_and_duplicate_agent] class ' . TopologyInvalidMcpPathAndDuplicateAgent::class
+                . " MCP_HTTP_ROUTES[GET] must contain only non-empty string paths (got '')",
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_path_and_duplicate_agent] class ' . TopologyInvalidMcpPathAndDuplicateAgent::class
+                . ' MCP_HTTP_ROUTES[GET] must contain only non-empty string paths (got int)',
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_path_and_duplicate_agent] class ' . TopologyInvalidMcpPathAndDuplicateAgent::class
+                . ' MCP_HTTP_ROUTES[GET] path /_test/mcp-get-dup is duplicated',
+                $message,
+            );
+            $this->assertStringContainsString(
+                'AGENTS[invalid_mcp_path_and_duplicate_agent] class ' . TopologyInvalidMcpPathAndDuplicateAgent::class
+                . ' MCP_HTTP_ROUTES[POST] path /_test/mcp-post-dup is duplicated',
+                $message,
+            );
+            $this->assertSame(2, substr_count($message, 'must use a non-empty string HTTP method key'));
+            $this->assertSame(2, substr_count($message, 'must be a list of paths'));
+            $this->assertSame(2, substr_count($message, 'must contain only non-empty string paths'));
+            $this->assertSame(2, substr_count($message, 'is duplicated'));
+        }
+    }
+
+    public function testAgentMcpHttpRoutesRefuseRoutesOutsideOwnAgentHttpRoutes(): void
+    {
+        try {
+            TopologyUndeclaredMcpHttpRouteHilos::validateTopology();
+            $this->fail('Expected topology validation to reject MCP_HTTP_ROUTES outside the declaring agent');
+        } catch (InvalidTopologyException $e) {
+            $message = $e->getMessage();
+            $prefix = 'AGENTS[mcp_route_borrower_agent] class ' . TopologyMcpRouteBorrowerAgent::class;
+            $this->assertStringContainsString(
+                "{$prefix} MCP_HTTP_ROUTES[GET] path /_test/missing-get is not declared in this agent's AGENT_HTTP_ROUTES",
+                $message,
+            );
+            $this->assertStringContainsString(
+                "{$prefix} MCP_HTTP_ROUTES[GET] path /_test/owner-get is not declared in this agent's AGENT_HTTP_ROUTES",
+                $message,
+            );
+            $this->assertStringContainsString(
+                "{$prefix} MCP_HTTP_ROUTES[GET] path /_test/own-post-only is not declared in this agent's AGENT_HTTP_ROUTES",
+                $message,
+            );
+            $this->assertStringContainsString(
+                "{$prefix} MCP_HTTP_ROUTES[POST] path /_test/missing-post is not declared in this agent's AGENT_HTTP_ROUTES",
+                $message,
+            );
+            $this->assertStringContainsString(
+                "{$prefix} MCP_HTTP_ROUTES[POST] path /_test/owner-post is not declared in this agent's AGENT_HTTP_ROUTES",
+                $message,
+            );
+            $this->assertStringContainsString(
+                "{$prefix} MCP_HTTP_ROUTES[POST] path /_test/own-get-only is not declared in this agent's AGENT_HTTP_ROUTES",
+                $message,
+            );
+            $this->assertSame(6, substr_count($message, "is not declared in this agent's AGENT_HTTP_ROUTES"));
+        }
+    }
+
     public function testIndexedAgentSignalPassesValidation(): void
     {
         TopologyIndexedAgentSignalHilos::validateTopology();
@@ -3486,6 +3590,85 @@ final class TopologySecondAgentHttpRouteAgent extends TopologyTestAgent
     ];
 }
 
+final class TopologyMcpHttpRouteAgentDaemon extends TopologyTestAgentDaemon
+{
+}
+
+final class TopologyValidMcpHttpRouteAgent extends TopologyTestAgent
+{
+    public const string AGENT_TYPE = 'valid_mcp_http_route_agent';
+
+    public const array AGENT_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['/_test/mcp-stream', '/_test/ordinary-get'],
+        HttpConstants::METHOD_POST => [
+            '/_test/mcp' => ['MCP-Protocol-Version'],
+            '/_test/ordinary-post' => [],
+        ],
+    ];
+
+    public const array MCP_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['/_test/mcp-stream'],
+        HttpConstants::METHOD_POST => ['/_test/mcp'],
+    ];
+}
+
+final class TopologyInvalidMcpMethodAndListAgent extends TopologyTestAgent
+{
+    public const string AGENT_TYPE = 'invalid_mcp_method_and_list_agent';
+
+    public const array AGENT_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['/_test/mcp-get'],
+        HttpConstants::METHOD_POST => ['/_test/mcp-post' => []],
+    ];
+
+    public const array MCP_HTTP_ROUTES = [
+        0 => ['/_test/mcp-get'],
+        '' => ['/_test/mcp-get'],
+        HttpConstants::METHOD_GET => '/_test/mcp-get',
+        HttpConstants::METHOD_POST => ['/_test/mcp-post' => []],
+    ];
+}
+
+final class TopologyInvalidMcpPathAndDuplicateAgent extends TopologyTestAgent
+{
+    public const string AGENT_TYPE = 'invalid_mcp_path_and_duplicate_agent';
+
+    public const array AGENT_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['/_test/mcp-get-dup'],
+        HttpConstants::METHOD_POST => ['/_test/mcp-post-dup' => []],
+    ];
+
+    public const array MCP_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['', 123, '/_test/mcp-get-dup', '/_test/mcp-get-dup'],
+        HttpConstants::METHOD_POST => ['/_test/mcp-post-dup', '/_test/mcp-post-dup'],
+    ];
+}
+
+final class TopologyMcpRouteOwnerAgent extends TopologyTestAgent
+{
+    public const string AGENT_TYPE = 'mcp_route_owner_agent';
+
+    public const array AGENT_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['/_test/owner-get'],
+        HttpConstants::METHOD_POST => ['/_test/owner-post' => []],
+    ];
+}
+
+final class TopologyMcpRouteBorrowerAgent extends TopologyTestAgent
+{
+    public const string AGENT_TYPE = 'mcp_route_borrower_agent';
+
+    public const array AGENT_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['/_test/own-get-only'],
+        HttpConstants::METHOD_POST => ['/_test/own-post-only' => []],
+    ];
+
+    public const array MCP_HTTP_ROUTES = [
+        HttpConstants::METHOD_GET => ['/_test/missing-get', '/_test/owner-get', '/_test/own-post-only'],
+        HttpConstants::METHOD_POST => ['/_test/missing-post', '/_test/owner-post', '/_test/own-get-only'],
+    ];
+}
+
 final class TopologyValidTable extends TableDefinition
 {
     /**
@@ -4333,6 +4516,78 @@ final class TopologyDuplicateAgentHttpRouteHilos extends HilosFacade
         TopologySecondAgentHttpRouteAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => TopologySecondAgentHttpRouteAgent::class,
             AgentRegistryKey::DAEMON => TopologySecondAgentHttpRouteAgentDaemon::class,
+        ],
+    ];
+
+    /**
+     * Creates a no-op DB context for tests.
+     *
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new TopologyTestDbContext();
+    }
+}
+
+final class TopologyValidMcpHttpRouteHilos extends HilosFacade
+{
+    public const array AGENTS = [
+        TopologyValidMcpHttpRouteAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyValidMcpHttpRouteAgent::class,
+            AgentRegistryKey::DAEMON => TopologyMcpHttpRouteAgentDaemon::class,
+        ],
+        TopologyMcpRouteOwnerAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyMcpRouteOwnerAgent::class,
+            AgentRegistryKey::DAEMON => TopologyMcpHttpRouteAgentDaemon::class,
+        ],
+    ];
+
+    /**
+     * Creates a no-op DB context for tests.
+     *
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new TopologyTestDbContext();
+    }
+}
+
+final class TopologyInvalidMcpHttpRouteShapeHilos extends HilosFacade
+{
+    public const array AGENTS = [
+        TopologyInvalidMcpMethodAndListAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyInvalidMcpMethodAndListAgent::class,
+            AgentRegistryKey::DAEMON => TopologyMcpHttpRouteAgentDaemon::class,
+        ],
+        TopologyInvalidMcpPathAndDuplicateAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyInvalidMcpPathAndDuplicateAgent::class,
+            AgentRegistryKey::DAEMON => TopologyMcpHttpRouteAgentDaemon::class,
+        ],
+    ];
+
+    /**
+     * Creates a no-op DB context for tests.
+     *
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new TopologyTestDbContext();
+    }
+}
+
+final class TopologyUndeclaredMcpHttpRouteHilos extends HilosFacade
+{
+    public const array AGENTS = [
+        TopologyMcpRouteOwnerAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyMcpRouteOwnerAgent::class,
+            AgentRegistryKey::DAEMON => TopologyMcpHttpRouteAgentDaemon::class,
+        ],
+        TopologyMcpRouteBorrowerAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => TopologyMcpRouteBorrowerAgent::class,
+            AgentRegistryKey::DAEMON => TopologyMcpHttpRouteAgentDaemon::class,
         ],
     ];
 
