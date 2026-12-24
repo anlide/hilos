@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Core\CLI\Commands;
 
 use Hilos\API\AsyncCommandClient;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Constants\TimeConstants;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -41,6 +43,8 @@ trait CommandChannelClientTrait
     /** @var string What a refusal is called when the daemon answered with one and worded no reason */
     private const string UNWORDED_REFUSAL = 'unknown error';
 
+    private const int MAX_TCP_PORT = 65535;
+
     /**
      * Sends one command over the channel and waits for its reply.
      *
@@ -57,6 +61,9 @@ trait CommandChannelClientTrait
     ): CommandChannelResult {
         $host = Hilos::$env[EnvConstants::HILOS_DAEMON_HOST]->string();
         $port = Hilos::$env[EnvConstants::COMMAND_PORT]->int();
+        if ($command === CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST && ($port <= 0 || $port > self::MAX_TCP_PORT)) {
+            throw new EnvInvalidValueException('COMMAND_PORT is outside the TCP port range');
+        }
         $address = "{$host}:{$port}";
 
         $client = new AsyncCommandClient($host, $port);

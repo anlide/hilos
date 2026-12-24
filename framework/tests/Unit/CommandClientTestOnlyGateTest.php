@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\CLI\Exception\TestOnlyCommandOnProductionException;
@@ -258,6 +259,53 @@ final class CommandClientTestOnlyGateTest extends TestCase
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
+    /** @return iterable<string, array{?string, bool}> Environments and their sessionless probe admission */
+    public static function sessionlessProbeEnvironments(): iterable
+    {
+        foreach (['test', 'dev', 'local'] as $env) {
+            yield $env => [$env, true];
+        }
+        foreach (['prod', 'staging', 'unknown'] as $env) {
+            yield $env => [$env, false];
+        }
+        yield 'unset' => [null, false];
+    }
+
+    /**
+     * @param ?string $env APP_ENV value the node reports, or null when unset
+     * @param bool $admitted Whether the command reaches the routing queue
+     */
+    #[DataProvider('sessionlessProbeEnvironments')]
+    public function testSessionlessRequestProbePassesThroughTheSharedEnvironmentGate(?string $env, bool $admitted): void
+    {
+        Hilos::$sr = new SignalRouter();
+        $command = CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST;
+        $client = $this->clientOn($env);
+        $client->feed([
+            'correlationId' => 'sessionless-probe-gate',
+            'command' => $command,
+            'payload' => [
+                'probeId' => '0123456789abcdef0123456789abcdef',
+                'expectedIpSha256' => '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            ],
+        ]);
+
+        if ($admitted) {
+            self::assertSame([], $client->lastReply());
+            $queued = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($queued);
+            self::assertSame(SignalTypeConstants::COMMAND_REQUEST, $queued->signalType->getType());
+            self::assertSame($command, $queued->signalName->getName());
+        } else {
+            self::assertSame([
+                'correlationId' => 'sessionless-probe-gate',
+                'status' => CommandConstants::STATUS_ERROR,
+                'payload' => ['message' => TestOnlyCommandOnProductionException::message($command)],
+            ], $client->lastReply());
+        }
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
     /**
      * @param string $env Process environment
      * @param array<string, mixed> $payload Exact daemon or worker target
@@ -351,13 +399,13 @@ final class CommandClientTestOnlyGateTest extends TestCase
     /**
      * Builds a command client over a socket pair the test owns, on the named environment.
      *
-     * @param string $appEnv APP_ENV value the node reports
+     * @param ?string $appEnv APP_ENV value the node reports, or null when unset
      * @param ?CommandServer $server Optional server with a wired master door
      * @return CommandClientTestOnlyGateTestClient Client under test
      */
-    private function clientOn(string $appEnv, ?CommandServer $server = null): CommandClientTestOnlyGateTestClient
+    private function clientOn(?string $appEnv, ?CommandServer $server = null): CommandClientTestOnlyGateTestClient
     {
-        putenv("APP_ENV={$appEnv}");
+        putenv($appEnv === null ? 'APP_ENV' : "APP_ENV={$appEnv}");
         Hilos::$env = new EnvAccessor();
 
         $pair = [];

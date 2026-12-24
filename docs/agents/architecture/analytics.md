@@ -262,6 +262,39 @@ such a record.
   from ordinary HTTP accounting (not in the code yet — HIL-2730).
   Storage and reporting for that fact are tracked in HIL-2346.
 
+For a test probe, generate a `probeId` from 16 random bytes as lowercase hex
+and send one `GET /_hilos-test/analytics/<probeId>` with `User-Agent: HilosTest/1.0`
+and `Accept-Language: en-US,en;q=0.8`. Omit the token, cookies, query, body and
+`X-Real-IP`. The path has no registered route. The router returns 404 and
+records the path with its own request key. Use a direct HTTP connection to the
+chosen node on the stand network and take the source address from the local
+end of that connection.
+
+The analytics agent looks for that exact path in the loaded rows. It expects
+lowercase hex SHA-256 of the 32 ASCII bytes of `probeId`, a zero byte and the
+address as four IPv4 or sixteen IPv6 network-order bytes.
+In the stand's CLI container, set `HILOS_DAEMON_HOST` to the chosen node's
+address and run the check with the same identifier and digest:
+
+```text
+php backend/Bootstrap/cli.php test:analytics:sessionless-request "$probeId" "$expectedIpSha256"
+```
+
+The command sends only `probeId` and the digest; it accepts no raw address,
+alternate path, time window or visitor filter. The reply gives `absent` for no
+row, `duplicate` for two or more, and `match` when the single row carries the
+expected method, status, headers and address with no browser session. Any
+other single row gives `mismatch`.
+
+The CLI prints one JSON line, for example `{"result":"match"}`, and exits 0
+for each recognized observation. Only `match` satisfies the probe. Missing,
+extra or invalid arguments and undeclared options exit 2. A missing or
+invalid channel configuration exits 3. A refusal, missing reply or invalid
+reply exits 1.
+Diagnostics go to stderr and these errors produce no JSON result. The command
+and its test-only gate are listed under [Analytics sessionless request
+probe](../cli/commands.md#analytics-sessionless-request-probe).
+
 ### 3. Saving two settings
 
 The page router records an authenticated action as a `person_event` after the

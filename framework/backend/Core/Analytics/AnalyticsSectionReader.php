@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Analytics;
 
+use Hilos\Constants\HttpConstants;
+use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
@@ -12,6 +14,7 @@ use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\SqlSortDirection;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Throwable;
 
 /** Exact overview aggregates and bounded detail windows over loaded analytics facts. */
 final class AnalyticsSectionReader
@@ -37,6 +40,63 @@ final class AnalyticsSectionReader
     private const int MAX_SAFE_SESSION_ID = 9007199254740991;
 
     private const int MAX_SAFE_COUNT = 9007199254740991;
+
+    private const string SESSIONLESS_PATH_PREFIX = '/_hilos-test/analytics/';
+
+    private const string SESSIONLESS_USER_AGENT = 'HilosTest/1.0';
+
+    private const string SESSIONLESS_ACCEPT_LANGUAGE = 'en-US,en;q=0.8';
+
+    /**
+     * @param AnalyticsSessionlessRequestCommandData $probe Identifier and expected address digest of the test request
+     * @return AnalyticsSessionlessRequestResult Outcome without any recorded client details
+     * @throws Throwable When the analytics read fails
+     */
+    public function sessionlessRequestProbe(AnalyticsSessionlessRequestCommandData $probe): AnalyticsSessionlessRequestResult
+    {
+        $path = self::SESSIONLESS_PATH_PREFIX . $probe->probeId;
+        $rows = Database::withoutReconnectRetries(
+            static function () use ($path): array {
+                Database::sql(
+                    'SELECT r.`method`, r.`status_code`, r.`browser_session_id` IS NULL AS `sessionless`,
+                            r.`ipv4`, r.`ipv6`, u.`value` AS `user_agent`, l.`value` AS `accept_language`
+                     FROM `hilos_analytics_api_request` r
+                     LEFT JOIN `hilos_analytics_user_agent` u ON u.`id` = r.`user_agent_id`
+                     LEFT JOIN `hilos_analytics_accept_language` l ON l.`id` = r.`accept_language_id`
+                     WHERE r.`path` = ? AND CAST(r.`path` AS BINARY) = CAST(? AS BINARY) LIMIT 2',
+                    [$path, $path],
+                );
+
+                return Database::rows();
+            },
+            Database::getCurrentIndex(),
+        );
+        if ($rows === []) {
+            return AnalyticsSessionlessRequestResult::ABSENT;
+        }
+        if (isset($rows[1])) {
+            return AnalyticsSessionlessRequestResult::DUPLICATE;
+        }
+
+        $row = $rows[0];
+        $ipv4 = $row['ipv4'];
+        $ipv6 = $row['ipv6'];
+        if (
+            $row['method'] !== HttpConstants::METHOD_GET
+            || (int)$row['status_code'] !== HttpConstants::HTTP_NOT_FOUND
+            || !(bool)$row['sessionless']
+            || $row['user_agent'] !== self::SESSIONLESS_USER_AGENT
+            || $row['accept_language'] !== self::SESSIONLESS_ACCEPT_LANGUAGE
+            || ($ipv4 === null) === ($ipv6 === null)
+        ) {
+            return AnalyticsSessionlessRequestResult::MISMATCH;
+        }
+
+        $address = $ipv4 === null ? $ipv6 : pack('N', (int)$ipv4);
+        $digest = hash('sha256', $probe->probeId . "\x00" . $address);
+
+        return $digest === $probe->expectedIpSha256 ? AnalyticsSessionlessRequestResult::MATCHED : AnalyticsSessionlessRequestResult::MISMATCH;
+    }
 
     /**
      * @param int $browserSessionId Numeric analytics row key, never a browser token

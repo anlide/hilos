@@ -7,6 +7,7 @@ namespace Hilos\Constants;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgent;
+use Hilos\Core\Agent\Hilos\AbstractHilosAnalyticsAgent;
 use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -539,6 +540,15 @@ final class CliCommands
      * @var string Command: Rotate this node's open analytics journal file now (test-only)
      */
     public const string ANALYTICS_TEST_ROTATE = 'test:analytics:rotate';
+
+    /**
+     * Compare a loaded sessionless HTTP request with a test probe.
+     *
+     * Doubles as the command-channel wire name routed to {@see AbstractHilosAnalyticsAgent}.
+     *
+     * @var string Command: Compare a loaded sessionless HTTP request with a test probe
+     */
+    public const string ANALYTICS_TEST_SESSIONLESS_REQUEST = 'test:analytics:sessionless-request';
 
     /**
      * Enter protected mode through the live initiator agent (test-only).

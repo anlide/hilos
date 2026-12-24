@@ -18,6 +18,7 @@ use Hilos\Core\CLI\Commands\AdminGrantCommand;
 use Hilos\Core\CLI\Commands\AdminRevokeCommand;
 use Hilos\Core\CLI\Commands\AdminViewModeTestCommand;
 use Hilos\Core\CLI\Commands\AnalyticsTestRotateCommand;
+use Hilos\Core\CLI\Commands\AnalyticsTestSessionlessRequestCommand;
 use Hilos\Core\CLI\Commands\BackupTestAgeCommand;
 use Hilos\Core\CLI\Commands\BackupTestPruneCommand;
 use Hilos\Core\CLI\Commands\BackupTestShipCommand;
@@ -300,6 +301,7 @@ class CliManager
         $this->commands[CliCommands::LOGS_TEST_ROTATE] = new LogsTestRotateCommand();
         $this->commands[CliCommands::LOGS_TEST_WALK] = new LogsTestWalkCommand();
         $this->commands[CliCommands::ANALYTICS_TEST_ROTATE] = new AnalyticsTestRotateCommand();
+        $this->commands[CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST] = new AnalyticsTestSessionlessRequestCommand();
         $this->commands[CliCommands::ADMIN_GRANT] = new AdminGrantCommand();
         $this->commands[CliCommands::ADMIN_REVOKE] = new AdminRevokeCommand();
         $this->commands[CliCommands::ADMIN_CREATE] = new AdminCreateCommand();
@@ -525,6 +527,12 @@ class CliManager
         $unknown = array_diff(array_keys($this->options), $command::OPTIONS);
         if ($unknown === []) {
             return null;
+        }
+
+        if ($this->command === CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST) {
+            $this->writeToStandardError('This command does not accept options');
+
+            return ExitCode::INVALID_ARGUMENT;
         }
 
         $names = [];

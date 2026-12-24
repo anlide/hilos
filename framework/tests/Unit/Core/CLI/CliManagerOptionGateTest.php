@@ -203,6 +203,26 @@ final class CliManagerOptionGateTest extends TestCase
         );
     }
 
+    public function testAnalyticsSessionlessRequestReportsUnknownOptionWithoutItsName(): void
+    {
+        $manager = $this->manager([CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST, '--verbose']);
+        [$answered, $stdout] = $this->capture(fn (): ?int => $manager->answerWithoutRunning());
+
+        self::assertSame(ExitCode::INVALID_ARGUMENT, $answered);
+        self::assertSame('', $stdout);
+        self::assertSame(['This command does not accept options'], $manager->standardError);
+    }
+
+    public function testAnalyticsSessionlessRequestHelpTakesPrecedenceOverUnknownOptions(): void
+    {
+        $manager = $this->manager([CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST, '--verbose', '--help']);
+        [$answered, $stdout] = $this->capture(fn (): ?int => $manager->answerWithoutRunning());
+
+        self::assertSame(ExitCode::SUCCESS, $answered);
+        self::assertStringContainsString('Command: test:analytics:sessionless-request', $stdout);
+        self::assertSame([], $manager->standardError);
+    }
+
     public function testBaselineHelpDoesNotNeedConfiguredSourcesOrFacade(): void
     {
         $appClass = new ReflectionProperty(Hilos::class, 'appClass');

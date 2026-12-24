@@ -323,6 +323,23 @@ cleanup on source stop or a lifecycle barrier. If the CLI caller disconnects,
 the master abandons its reply wait; the probe is not durable or automatically
 rebound.
 
+### Analytics sessionless request probe
+
+| Command | Site | Description |
+|---|---|---|
+| `test:analytics:sessionless-request <probeId> <expectedIpSha256>` | `daemon` | Compare one sessionless HTTP request with a probe-bound client address digest |
+
+```text
+test:analytics:sessionless-request <probeId> <expectedIpSha256>
+```
+
+The command accepts exactly two positional arguments: a 32-character lowercase
+hex `probeId` and a 64-character lowercase hex `expectedIpSha256`. It is
+test-only, available in `test`, `dev` and `local`, and sends the probe to the
+Analytics agent; the CLI does not read analytics rows. See the [sessionless HTTP
+request example](../architecture/analytics.md#2-four-http-requests-without-a-session-token)
+for the request setup, digest, observation results and errors.
+
 ### Fixture account and session commands
 
 | Command | Site | Description |
@@ -898,7 +915,8 @@ settings library answers and writes, and the CLI process has nothing to read or 
 HIL-1856 and HIL-1886),
 `test:account:force-purge`, `test:account:operation-probe` (the master routes it
 to the worker running an existing local agent; the CLI does not read or write
-database state), `test:verification:sweep`,
+database state), `test:analytics:sessionless-request` (the CLI sends the probe to
+the Analytics agent; database reads stay in the daemon), `test:verification:sweep`,
 `test:legal:hold` (the users library creates the held acceptance if missing without publication,
 then the personal owner removes later rows; the library checks the result before publishing),
 `test:i18n:language:on <code>`, `test:i18n:language:off <code>`,

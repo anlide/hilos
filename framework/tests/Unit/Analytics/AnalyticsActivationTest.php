@@ -4,17 +4,23 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Analytics;
 
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Agent\Hilos\AbstractHilosAnalyticsAgent;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\Analytics\AnalyticsSectionReader;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Feature\Definition\AnalyticsFeature;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Hilos;
@@ -31,6 +37,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Command\TestOnlyCommandRegistry;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -39,6 +46,11 @@ use PHPUnit\Framework\TestCase;
  */
 final class AnalyticsActivationTest extends TestCase
 {
+    private const array SESSIONLESS_PROBE = [
+        'probeId' => '0123456789abcdef0123456789abcdef',
+        'expectedIpSha256' => '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    ];
+
     protected function tearDown(): void
     {
         Hilos::$ac = null;
@@ -133,6 +145,89 @@ final class AnalyticsActivationTest extends TestCase
         self::assertSame('probe-unknown', $agent->replies[0]->correlationId);
         self::assertFalse($agent->replies[0]->isOk());
         self::assertStringContainsString('Unknown command', $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE]);
+    }
+
+    public function testSessionlessRequestProbeRoutesAndHydratesItsTwoFields(): void
+    {
+        $command = CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST;
+        self::assertSame('test:analytics:sessionless-request', $command);
+        self::assertTrue(TestOnlyCommandRegistry::isTestOnly($command));
+        self::assertSame(HilosAgentType::HILOS_ANALYTICS, AnalyticsProbeValidationHilos::getCommandAgentRoutes()[$command]);
+        self::assertSame(AnalyticsSessionlessRequestCommandData::class, AnalyticsProbeValidationHilos::getCommandDtoRoutes()[$command]);
+        self::assertArrayNotHasKey($command, AnalyticsProbeValidationHilos::getCommandAddressRoutes());
+
+        $request = new CommandRequestDTO('sessionless-probe', $command, array_reverse(self::SESSIONLESS_PROBE));
+        $parsed = new AnalyticsProbeValidationRouter()->createCommandPayloadDTO($command, $request);
+        self::assertSame($request->correlationId, $parsed->correlationId);
+        self::assertSame($request->toArray(), $parsed->toArray());
+        self::assertInstanceOf(AnalyticsSessionlessRequestCommandData::class, $parsed->parsedPayload);
+        self::assertSame(self::SESSIONLESS_PROBE, $parsed->parsedPayload->toArray());
+        self::assertSame(
+            self::SESSIONLESS_PROBE,
+            AnalyticsSessionlessRequestCommandData::fromArray($parsed->parsedPayload->toArray())->toArray(),
+        );
+    }
+
+    /** @param array<string, mixed> $payload Probe with an ordinary format mistake */
+    #[DataProvider('malformedSessionlessProbes')]
+    public function testSessionlessRequestProbeRefusesMalformedPayloadWithoutEchoingIt(array $payload): void
+    {
+        $command = CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST;
+        $request = new CommandRequestDTO('sessionless-invalid', $command, $payload);
+        try {
+            new AnalyticsProbeValidationRouter()->createCommandPayloadDTO($command, $request);
+            self::fail('A malformed probe must be refused before it reaches the agent');
+        } catch (InvalidCommandPayloadException $exception) {
+            self::assertInstanceOf(InvalidFormatException::class, $exception->getPrevious());
+            self::assertSame('Invalid sessionless request probe payload', $exception->getPrevious()->getMessage());
+            self::assertSame(
+                'Invalid payload type for ' . $command . ': expected ' . AnalyticsSessionlessRequestCommandData::class
+                . ', got array; fromArray failed: ' . InvalidFormatException::class . ': Invalid sessionless request probe payload',
+                $exception->getMessage(),
+            );
+        }
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> Mistakes in each part of the probe payload */
+    public static function malformedSessionlessProbes(): iterable
+    {
+        yield 'missing id' => [['expectedIpSha256' => self::SESSIONLESS_PROBE['expectedIpSha256']]];
+        yield 'missing digest' => [['probeId' => self::SESSIONLESS_PROBE['probeId']]];
+        yield 'extra field' => [self::SESSIONLESS_PROBE + ['testLabel' => 'test-only marker']];
+        yield 'mistyped key' => [[
+            'probeID' => self::SESSIONLESS_PROBE['probeId'],
+            'expectedIpSha256' => self::SESSIONLESS_PROBE['expectedIpSha256'],
+        ]];
+        foreach (self::SESSIONLESS_PROBE as $key => $value) {
+            foreach ([
+                'type' => 7,
+                'uppercase' => strtoupper($value),
+                'too short' => substr($value, 1),
+                'too long' => $value . 'a',
+                'non-hex' => 'g' . substr($value, 1),
+                'trailing newline' => $value . "\n",
+            ] as $mistake => $invalid) {
+                yield "{$key} {$mistake}" => [[$key => $invalid] + self::SESSIONLESS_PROBE];
+            }
+        }
+    }
+
+    public function testSessionlessRequestProbeRequiresItsParsedPayloadBeforeReading(): void
+    {
+        foreach ([null, new CommandRequestDTO('other', 'other')] as $parsedPayload) {
+            $agent = new AnalyticsProbeValidationAgent();
+            $agent->onSignalCommand(new CommandRequestDTO(
+                'sessionless-unparsed',
+                CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST,
+                self::SESSIONLESS_PROBE,
+                parsedPayload: $parsedPayload,
+            ), '', '');
+
+            self::assertCount(1, $agent->replies);
+            self::assertSame('sessionless-unparsed', $agent->replies[0]->correlationId);
+            self::assertFalse($agent->replies[0]->isOk());
+            self::assertSame(['message' => 'Invalid analytics sessionless request probe'], $agent->replies[0]->payload);
+        }
     }
 
     public function testTheRegistryKnowsTheFeature(): void
@@ -337,6 +432,21 @@ abstract class AnalyticsActivationOldPrivacyHilos extends AnalyticsActivationHil
 abstract class AnalyticsActivationDeclaredHilos extends AnalyticsActivationHilos
 {
     protected const ?string LEGAL_CATALOG = AnalyticsActivationDeclaredPrivacyCatalog::class;
+}
+
+/** Topology fixture that inherits the framework's actual probe declaration. */
+abstract class AnalyticsProbeValidationHilos extends Hilos
+{
+    public const array AGENTS = [HilosAgentType::HILOS_ANALYTICS => [AgentRegistryKey::WORKER => AnalyticsProbeValidationAgent::class]];
+}
+
+final class AnalyticsProbeValidationRouter extends SignalRouter
+{
+    /** @return class-string<Hilos> Facade that registers the analytics agent */
+    protected function hilosClass(): string
+    {
+        return AnalyticsProbeValidationHilos::class;
+    }
 }
 
 /** A malformed probe must answer before it reaches the database. */
