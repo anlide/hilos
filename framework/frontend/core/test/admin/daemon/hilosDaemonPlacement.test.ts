@@ -566,6 +566,29 @@ describe('daemon placement view', () => {
     h.view.dispose()
   })
 
+  it.each(['window', 'removal'] as const)(
+    'returns a row that left by %s collapsed and with nothing to open',
+    (departure) => {
+      const h = stubView()
+      h.view.openCell('chat_room', 'n1')
+      if (departure === 'window') h.serve([])
+      else {
+        h.view.controller.ingestDelta({
+          kind: 'row_removed',
+          rowKey: 'chat_room',
+          reason: 'deleted',
+        })
+        h.view.controller.apply()
+      }
+      h.window()
+      const [returned] = h.view.controller.rows.get()
+      expect(returned?.rowKey).toBe('chat_room')
+      expect(returned?.expanded).toBe(false)
+      expect(returned?.expandable).toBe(false)
+      h.view.dispose()
+    },
+  )
+
   it.each(['removed', 'silent', 'unreported', 'unknown'] as const)(
     'forgets selection when the node is %s and cannot reopen old ids',
     (state) => {
@@ -650,6 +673,31 @@ describe('daemon placement view', () => {
       h.view.openCell('chat_room', 'n1')
       h.window()
       expect(h.view.selectedCell.get()).toBeNull()
+      h.view.dispose()
+    },
+  )
+
+  it.each(['freeze', 'node loss'] as const)(
+    'measures the open row when %s closes it and drops its old height',
+    (state) => {
+      const h = stubView()
+      h.view.openCell('chat_room', 'n1')
+      const capture = vi.fn(() => ({ records: [] }))
+      const mount = h.view.controller.geometry.register(capture)
+      const measurement = mount.measurement('chat_room', 'wide')
+      if (measurement === null) throw new Error('The open row has no record')
+      mount.measure({
+        measurement,
+        extent: { main: 40, work: 0, detail: 300, gap: 0, total: 340 },
+        workGap: 0,
+      })
+      expect(mount.record('chat_room', 'wide')?.live?.detail).toBe(300)
+      if (state === 'freeze') h.view.controller.ingestFrozen(123)
+      else h.overview.set({ ...viewPicture(), nodes: [] })
+      expect(h.view.controller.rows.get()[0]?.expanded).toBe(false)
+      expect(capture).toHaveBeenCalledTimes(1)
+      expect(mount.record('chat_room', 'wide')?.live).toBeNull()
+      mount.dispose()
       h.view.dispose()
     },
   )

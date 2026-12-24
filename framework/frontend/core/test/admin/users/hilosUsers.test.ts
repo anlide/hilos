@@ -4352,6 +4352,37 @@ describe('createHilosUsersTable', () => {
     },
   )
 
+  it('refuses the whole-list reset from its own notification and takes it afterwards', () => {
+    const { table, sent } = usersTable({ lapsed: 'terms' })
+    table.start()
+    table.controller.ingestSubscriptionWindow(
+      [],
+      0,
+      true,
+      null,
+      null,
+      25,
+      undefined,
+      { lapsed: 'terms' },
+      [],
+    )
+    const stop = subscribeSignal(table.controller.frozenSince, () =>
+      table.controller.resetFilters(),
+    )
+
+    expect(() => table.controller.ingestFrozen(5)).toThrow(
+      "setFilters is refused: it was called from inside this table's own notification",
+    )
+    expect(table.controller.filter.get()).toEqual({ lapsed: 'terms' })
+    expect(sent).toEqual([])
+
+    stop()
+    table.controller.resetFilters()
+    expect(table.controller.filter.get()).toEqual({})
+    expect(sent).toHaveLength(1)
+    table.dispose()
+  })
+
   it.each([undefined, { idInName: true }])(
     'offers the filter in the bar and ignores a tail it does not know with options %j',
     (options) => {

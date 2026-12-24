@@ -321,7 +321,15 @@ export function createHilosDaemonPlacementView(
       if (teardown.length > 0) return
       teardown.push(
         subscribeSignal(valid, (current) => {
-          if (!current) closeCell()
+          const cell = chosen.get()
+          if (current || cell === null) return
+          // Forget the cell only: a row without it is not expandable, and the
+          // controller drops the expansion of such a row itself. It does so
+          // without a presentation boundary, so the boundary is opened here.
+          controller.withPresentationUpdate(
+            { kind: 'rows', rowKeys: [cell.rowKey] },
+            () => chosen.set(null),
+          )
         }),
       )
       table.start()

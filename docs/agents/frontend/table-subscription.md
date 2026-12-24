@@ -2191,6 +2191,18 @@ core, with a thin per-framework view on top
 ([multiframework-core.md](multiframework-core.md)). The view renders rows, bars,
 and badges and emits user intents; it holds no table logic of its own.
 
+### A notification is not a place to command the table
+
+The controller notifies the listeners of its signals synchronously, in the
+middle of the command or delivery that changes them. A listener of those
+signals, directly or through a derived signal, may read the controller but must
+not call an input that changes it — a command, an `ingest*` delivery,
+`resetWindowRequests()`, `dispose()`: called inside the notification, the input
+throws an `Error` that names it. React by writing state of your own, or call the
+input after the notification has ended. The rule is per controller: another
+table's inputs are not inside this one's notification, and neither is an input
+called from the `sendViewport` call a command ends with.
+
 ## Stable selectors (data-id)
 
 The view exposes stable `data-id` selectors for e2e (Playwright's

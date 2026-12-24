@@ -200,6 +200,7 @@ class BrowserSessionListViewportController extends TableViewportController<Hilos
 
   /** Restore the original opening only when the retained current Period addresses this route. */
   override restoreWindow(continuation: TableWindowContinuation): void {
+    this.refuseInsideNotification('restoreWindow')
     const route = this.address.currentRoute.get()
     if (
       route.page !== HilosPages.ANALYTICS_BROWSER_SESSIONS ||

@@ -668,6 +668,29 @@ describe('moderation Rules', () => {
     },
   )
 
+  it.each(['ingestWindow', 'ingestRefusal'] as const)(
+    'refuses %s from its own notification even for an answer it would ignore',
+    (input) => {
+      const h = setup()
+      h.start()
+      h.answer([wireRule()], 1)
+      const { controller } = h.rules
+      const ignored = () =>
+        input === 'ingestWindow'
+          ? controller.ingestWindow([], 0, true, null, null, 25, null, 'late')
+          : controller.ingestRefusal('internal_error', 'late')
+      cleanups.push(subscribeSignal(controller.frozenSince, ignored))
+
+      expect(() => controller.ingestFrozen(5)).toThrow(
+        `${input} is refused: it was called from inside this table's own notification`,
+      )
+
+      ignored()
+      expect(controller.rows.get()).toHaveLength(1)
+      expect(controller.frame.refusal.get()).toBeNull()
+    },
+  )
+
   it('holds the visible rule through two edits in the same delivered slot', () => {
     const h = setup()
     h.start()

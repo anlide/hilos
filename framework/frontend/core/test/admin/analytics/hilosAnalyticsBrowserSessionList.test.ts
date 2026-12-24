@@ -40,7 +40,7 @@ import { createAppPageRouter } from '../../../src/routing/appPageRouter.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
-import { createSignal } from '../../../src/state/signal.js'
+import { createSignal, subscribeSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { createTableWindowServer } from '../../../src/testing/index.js'
 import { hilosTimeZone } from '../../../src/timeZone/timeZoneState.js'
@@ -895,6 +895,29 @@ describe('Analytics browser-session list controller', () => {
       expect(replacement.sent).toEqual([])
     },
   )
+
+  it('refuses a retained opening from its own notification even where it would ignore it', () => {
+    vi.useFakeTimers()
+    const source = stubTable('/today')
+    source.table.start()
+    source.coldWindow(
+      windowSection({ filter: { ...CONTEXT, period: 'today' } }),
+    )
+    const retained = source.table.controller.retainWindow()!
+    const { controller } = stubTable('/this-hour').table
+    const seed = controller.filter.get()
+    const stop = subscribeSignal(controller.frozenSince, () =>
+      controller.restoreWindow(retained),
+    )
+
+    expect(() => controller.ingestFrozen(5)).toThrow(
+      "restoreWindow is refused: it was called from inside this table's own notification",
+    )
+
+    stop()
+    controller.restoreWindow(retained)
+    expect(controller.filter.get()).toEqual(seed)
+  })
 
   it('ignores another page while its scope is leaving', () => {
     const fixture = stubTable()

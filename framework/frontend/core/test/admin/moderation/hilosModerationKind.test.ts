@@ -5,7 +5,7 @@ import {
 } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
-import { createSignal } from '../../../src/state/signal.js'
+import { createSignal, subscribeSignal } from '../../../src/state/signal.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import {
   bindPageScope,
@@ -162,6 +162,30 @@ describe('moderation kind detail', () => {
       },
     })
   })
+
+  it.each(['ingestWindow', 'ingestRefusal'] as const)(
+    'refuses %s from its own notification even for an answer it would ignore',
+    (input) => {
+      const h = setup()
+      h.detail.start()
+      h.answer()
+      const { controller } = h.detail
+      const late = () =>
+        input === 'ingestWindow'
+          ? controller.ingestWindow([], 0, true, null, null, 1, null, 'late')
+          : controller.ingestRefusal('internal_error', 'late')
+      const stop = subscribeSignal(controller.frozenSince, late)
+
+      expect(() => controller.ingestFrozen(5)).toThrow(
+        `${input} is refused: it was called from inside this table's own notification`,
+      )
+
+      stop()
+      late()
+      expect(h.detail.row.get()?.kind).toBe('first')
+      expect(h.detail.unavailable.get()).toBe(false)
+    },
+  )
 
   it('corrects a cold unscoped window without exposing its metadata row', () => {
     const { detail, receive, sent } = setup()

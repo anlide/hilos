@@ -25,6 +25,7 @@ import {
   serviceKeysPage,
   setAction,
 } from '../../../../test-support/integrationsServiceKeysFixtures.js'
+import { applyingTableWindow } from '../../../src/table/tableWindowApplication.js'
 import { turnThePage } from '../../routing/turnThePage.js'
 
 const envKey = { ...providerKey, source: 'env' } satisfies HilosServiceKeyRow
@@ -58,6 +59,38 @@ function mountTable(backend: ReturnType<typeof serviceKeysBackend>) {
   const view = prepareTable(backend)
   view.table.start()
   return view
+}
+
+type ServiceKeysController = ReturnType<typeof prepareTable>['controller']
+
+/**
+ * Act once while the window holding this key is being applied: its rows are published,
+ * its revision is not. The measuring view hears of the rows there, outside the table's
+ * own notification, from which every table input is refused.
+ *
+ * @param controller The table whose window is watched.
+ * @param key The row that names the awaited window.
+ * @param act What happens in between.
+ */
+function whileApplying(
+  controller: ServiceKeysController,
+  key: HilosServiceKeyRow,
+  act: () => void,
+) {
+  const geometry = controller.geometry.register(() => ({ records: [] }))
+  let acted = false
+  releases.push(
+    subscribeSignal(geometry.revision, () => {
+      if (
+        acted ||
+        !controller[applyingTableWindow].get() ||
+        !controller.rows.get().some(({ rowKey }) => rowKey === key.code)
+      )
+        return
+      acted = true
+      act()
+    }),
+  )
 }
 
 describe('Service key windows', () => {
@@ -661,15 +694,14 @@ describe('Service key windows', () => {
       backend.freezeWindow(20)
 
       const view = prepareTable(backend)
-      releases.push(
-        subscribeSignal(view.controller.rows, (rows) => {
-          if (rows.some(({ rowKey }) => rowKey === providerKey.code)) {
-            view.windows.openReset(providerKey.code)
-            expect(backend.actionsSent()).toHaveLength(0)
-          }
-        }),
-      )
+      const opened = vi.fn(() => {
+        view.windows.openReset(providerKey.code)
+        expect(view.windows.resetting.get()).toEqual(providerKey)
+        expect(backend.actionsSent()).toHaveLength(0)
+      })
+      whileApplying(view.controller, providerKey, opened)
       view.table.start()
+      expect(opened).toHaveBeenCalledTimes(1)
 
       expect(view.controller.rows.get().map(({ row }) => row)).toEqual([
         providerKey,
@@ -713,15 +745,11 @@ describe('Service key windows', () => {
     releases.push(
       backend.context.connection.on('tableWindow', first.table.start),
     )
-    releases.push(
-      subscribeSignal(first.controller.rows, (rows) => {
-        if (rows.some(({ rowKey }) => rowKey === providerKey.code))
-          next.table.start()
-      }),
-    )
+    whileApplying(first.controller, providerKey, next.table.start)
 
     backend.answerWindow([providerKey], null)
 
+    expect(first.controller.appliedWindowRevision.get()).toBe(0)
     expect(next.controller.rows.get().map(({ row }) => row)).toEqual([
       providerKey,
     ])
@@ -1371,26 +1399,32 @@ describe('Service key windows', () => {
   })
 
   it.each(['full window', 'standalone snapshot'] as const)(
-    'reads only after the new %s when its rows open Reset synchronously',
+    'reads only after the new %s when Reset opens on its rows before its revision',
     (delivery) => {
       const { backend, controller, windows } = harness([otherKey])
-      let duringPublication: number | undefined
-      releases.push(
-        subscribeSignal(controller.rows, (rows) => {
-          if (
-            duringPublication !== undefined ||
-            !rows.some(({ rowKey }) => rowKey === providerKey.code)
-          )
-            return
-          windows.openReset(providerKey.code)
-          duringPublication = backend.actionsSent().length
-        }),
-      )
+      let duringApplication: number | undefined
+      const open = () => {
+        windows.openReset(providerKey.code)
+        duringApplication = backend.actionsSent().length
+      }
 
-      if (delivery === 'full window') backend.answer([providerKey])
-      else backend.answerWindow([providerKey], null)
+      if (delivery === 'full window') {
+        // A page answer keeps the measuring view waiting until its whole frame is out.
+        // Between the rows and the revision the table declares its options again.
+        vi.spyOn(
+          backend.context.connection,
+          'sendTableFacets',
+        ).mockImplementation(() => {
+          if (controller.rows.get()[0]?.rowKey === providerKey.code) open()
+          return true
+        })
+        backend.answer([providerKey])
+      } else {
+        whileApplying(controller, providerKey, open)
+        backend.answerWindow([providerKey], null)
+      }
 
-      expect(duringPublication).toBe(0)
+      expect(duringApplication).toBe(0)
       expect(backend.actionsSent()).toHaveLength(1)
       expect(controller.appliedWindowRevision.get()).toBe(2)
     },

@@ -116,6 +116,7 @@ class ModerationRulesViewportController extends TableViewportController<HilosMod
       TableViewportController<HilosModerationRuleRow>['ingestWindow']
     >
   ): void {
+    this.refuseInsideNotification('ingestWindow')
     if (!this.acceptsWindowResponse(args[7]) || !this.matches(args[0])) return
     super.ingestWindow(...args)
     this.accept()
@@ -126,6 +127,7 @@ class ModerationRulesViewportController extends TableViewportController<HilosMod
       TableViewportController<HilosModerationRuleRow>['ingestRefusal']
     >
   ): void {
+    this.refuseInsideNotification('ingestRefusal')
     if (!this.acceptsWindowResponse(args[1])) return
     super.ingestRefusal(...args)
     this.accept()

@@ -739,8 +739,18 @@ type WindowEntry =
     }
 
 export class TableViewportController<R> implements TableWindowSink {
+  /**
+   * Writes to this table's own signals that are running their subscribers right now.
+   *
+   * Above zero is the notification itself: subscribers run synchronously inside the
+   * write, while the command that wrote still has the rest of its work to do.
+   */
+  private notificationDepth = 0
+
   private readonly geometryOwner = new TableViewportGeometry()
-  private readonly textExpansionOwner = new TableTextExpansion()
+  private readonly textExpansionOwner = new TableTextExpansion((initial) =>
+    this.createOwnSignal(initial),
+  )
   /** A reset may leave outgoing rows visible until the next snapshot. */
   private textWindowActive = true
   private readonly subscriptions: Unsubscribe[] = []
@@ -763,7 +773,7 @@ export class TableViewportController<R> implements TableWindowSink {
   private readonly viewSignal: WritableSignal<HilosTableView>
 
   /** Counts beside the options of the dropdown filters, by filter key, laid over one frame at a time. */
-  private readonly facetCountsSignal = createSignal<
+  private readonly facetCountsSignal = this.createOwnSignal<
     Readonly<Record<string, HilosTableFacets>>
   >({})
 
@@ -786,7 +796,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * number is read out of that instead, and this is left to the one case with no place to
    * read — a total that stopped at its ceiling, where there are no page numbers anyway.
    */
-  private readonly pageSignal = createSignal(0)
+  private readonly pageSignal = this.createOwnSignal(0)
 
   /**
    * Rows of the set standing before the window, or null when the window reported no place.
@@ -795,7 +805,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * above the window does not move it, or the footer would travel under a reader who
    * pressed nothing. The next window is what makes it true again.
    */
-  private readonly rowsBeforeSignal = createSignal<number | null>(null)
+  private readonly rowsBeforeSignal = this.createOwnSignal<number | null>(null)
 
   /**
    * Whether rows of the set stand before this window: the server's word, as the last
@@ -807,7 +817,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * stays, but Back must find that row — and an exact total of zero, a refusal and a new
    * address write it false.
    */
-  private readonly hasRowsBeforeSignal = createSignal(false)
+  private readonly hasRowsBeforeSignal = this.createOwnSignal(false)
 
   /**
    * Whether rows of the set stand after this window: the server's word.
@@ -819,12 +829,11 @@ export class TableViewportController<R> implements TableWindowSink {
    * and a new address write it false. The table never works it out of the place, the count
    * or the size of the window.
    */
-  private readonly hasRowsAfterSignal = createSignal(false)
+  private readonly hasRowsAfterSignal = this.createOwnSignal(false)
 
   /** Keep the displayed footer while a snapshot replaces its rows and paging metadata. */
-  private readonly heldFooterSignal = createSignal<HilosTableFooter | null>(
-    null,
-  )
+  private readonly heldFooterSignal =
+    this.createOwnSignal<HilosTableFooter | null>(null)
 
   /**
    * The address the window is asked by: the anchor and the side of it the window is taken
@@ -834,7 +843,8 @@ export class TableViewportController<R> implements TableWindowSink {
    * A signal, and written whole: {@link paging} is derived from it, and over plain fields
    * that state would stand at the address before the last press.
    */
-  private readonly addressSignal = createSignal<TablePagingAddress>(SET_START)
+  private readonly addressSignal =
+    this.createOwnSignal<TablePagingAddress>(SET_START)
 
   /** Whether the accepted window reads back from its anchor and evicts at the top. */
   private windowEvictsTop = false
@@ -846,13 +856,17 @@ export class TableViewportController<R> implements TableWindowSink {
    * It is a place and not a row: it stays when the row it was read from leaves the screen,
    * so Back still has somewhere to be asked from.
    */
-  private readonly firstAnchorSignal = createSignal<TableAnchor | null>(null)
+  private readonly firstAnchorSignal = this.createOwnSignal<TableAnchor | null>(
+    null,
+  )
 
   /** Place the last row of the window sits at, kept the way {@link firstAnchorSignal} is. */
-  private readonly lastAnchorSignal = createSignal<TableAnchor | null>(null)
+  private readonly lastAnchorSignal = this.createOwnSignal<TableAnchor | null>(
+    null,
+  )
 
   /** Membership and the queue shown on those occurrences share one publication. */
-  private readonly presentationSignal = createSignal<{
+  private readonly presentationSignal = this.createOwnSignal<{
     readonly rows: readonly WindowEntry[]
     readonly pending: ReadonlyMap<string, WindowPending<R>>
   }>({ rows: [], pending: new Map() })
@@ -861,16 +875,16 @@ export class TableViewportController<R> implements TableWindowSink {
     () => this.presentationSignal.get().rows,
   )
 
-  private readonly totalCountSignal = createSignal(0)
+  private readonly totalCountSignal = this.createOwnSignal(0)
 
   /** Whether the total is the size of the set rather than the ceiling the count stopped at. */
-  private readonly totalExactSignal = createSignal(true)
+  private readonly totalExactSignal = this.createOwnSignal(true)
 
   /** False until the first window arrives — lets the view tell "loading" from "empty". */
-  private readonly loadedSignal = createSignal(false)
+  private readonly loadedSignal = this.createOwnSignal(false)
 
-  private readonly appliedWindowRevisionSignal = createSignal(0)
-  private readonly tableWindowApplying = createSignal(false)
+  private readonly appliedWindowRevisionSignal = this.createOwnSignal(0)
+  private readonly tableWindowApplying = this.createOwnSignal(false)
   private windowApplication?: TableWindowApplication & { applied: boolean }
   private appliedWindowOwner?: () => boolean
 
@@ -892,17 +906,17 @@ export class TableViewportController<R> implements TableWindowSink {
 
   private windowRequestPending = false
 
-  private readonly lastAppliedWindowRequestIdSignal = createSignal<
+  private readonly lastAppliedWindowRequestIdSignal = this.createOwnSignal<
     string | null
   >(null)
 
   private disposed = false
 
   /** The refusal code the table is standing in, or null while a window holds. */
-  private readonly refusalSignal = createSignal<string | null>(null)
+  private readonly refusalSignal = this.createOwnSignal<string | null>(null)
 
   /** Server milliseconds the window froze at, or null while its live changes arrive. */
-  private readonly frozenSinceSignal = createSignal<number | null>(null)
+  private readonly frozenSinceSignal = this.createOwnSignal<number | null>(null)
 
   /**
    * The row keys the reader marked, held RAW — keys that left the window are not
@@ -915,9 +929,9 @@ export class TableViewportController<R> implements TableWindowSink {
    * the same way, and the counter falls by itself because it counts that same
    * intersection.
    */
-  private readonly selectedKeysSignal = createSignal<ReadonlySet<string>>(
-    new Set(),
-  )
+  private readonly selectedKeysSignal = this.createOwnSignal<
+    ReadonlySet<string>
+  >(new Set())
 
   /**
    * The row keys whose panel of details the reader opened, held the same way the
@@ -931,48 +945,49 @@ export class TableViewportController<R> implements TableWindowSink {
    * There is no ceiling on how many rows are open at once: a reader opens two records
    * precisely to read them side by side.
    */
-  private readonly expandedKeysSignal = createSignal<ReadonlySet<string>>(
-    new Set(),
-  )
+  private readonly expandedKeysSignal = this.createOwnSignal<
+    ReadonlySet<string>
+  >(new Set())
 
   /**
    * Whether the choice is the filter CONDITION rather than a list of keys — the
    * second kind of selection, entered by its own button and never by paging.
    */
-  private readonly allByFilterSignal = createSignal(false)
+  private readonly allByFilterSignal = this.createOwnSignal(false)
 
   /** Counts of the rows announced to this window, by place; rebuilt from the two sets below. */
-  private readonly announcedSignal = createSignal<TableViewportAnnounced>({
-    above: 0,
-    inside: 0,
-    total: 0,
-  })
+  private readonly announcedSignal =
+    this.createOwnSignal<TableViewportAnnounced>({
+      above: 0,
+      inside: 0,
+      total: 0,
+    })
 
   /** The bar of work running on the table as a whole, or null when none is. */
   private readonly tableProgressSignal =
-    createSignal<HilosTableProgress | null>(null)
+    this.createOwnSignal<HilosTableProgress | null>(null)
 
   /** The bar of a bulk action running over the marked rows, or null when none is. */
-  private readonly bulkProgressSignal = createSignal<HilosTableProgress | null>(
-    null,
-  )
+  private readonly bulkProgressSignal =
+    this.createOwnSignal<HilosTableProgress | null>(null)
 
   /** The bars of work running over single rows, by row key. */
-  private readonly rowProgressSignal = createSignal<
+  private readonly rowProgressSignal = this.createOwnSignal<
     ReadonlyMap<string, HilosTableProgress>
   >(new Map())
 
   /** How the last bulk run on this table ended, or null while none has. */
-  private readonly bulkReportSignal = createSignal<HilosTableBulkReport | null>(
-    null,
-  )
+  private readonly bulkReportSignal =
+    this.createOwnSignal<HilosTableBulkReport | null>(null)
 
   /** The run the reader started from this table, or null while none is running. */
   private readonly bulkStartedSignal =
-    createSignal<HilosTableBulkStarted | null>(null)
+    this.createOwnSignal<HilosTableBulkStarted | null>(null)
 
   /** Request id of the last own-create ingested, or null when it was not tracked. */
-  private readonly ownCreateRequestIdSignal = createSignal<string | null>(null)
+  private readonly ownCreateRequestIdSignal = this.createOwnSignal<
+    string | null
+  >(null)
 
   private readonly searchSignal: ReadonlySignal<string>
 
@@ -984,7 +999,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * quantity is how a footer comes to count rows a window never had. It is a signal because
    * the page count and the footer are computed from it.
    */
-  private readonly pageSizeSignal = createSignal(1)
+  private readonly pageSizeSignal = this.createOwnSignal(1)
 
   /**
    * The order the table opened in, as the first window that arrived said it was.
@@ -997,13 +1012,13 @@ export class TableViewportController<R> implements TableWindowSink {
   private openingOrder: TableSortOrder | undefined = undefined
 
   /** Whether {@link openingOrder} has been read off a window yet. */
-  private readonly openingOrderKnown = createSignal(false)
+  private readonly openingOrderKnown = this.createOwnSignal(false)
 
   /** Opening identity; initialization may differ from the reset baseline. */
   private openingFilter: Readonly<Record<string, unknown>>
 
   /** The projection held for the current entry while the binder normalizes a delta. */
-  private readonly preparedProjectionSignal = createSignal<
+  private readonly preparedProjectionSignal = this.createOwnSignal<
     | {
         readonly entry: WindowEntry
         readonly projection: HeldRowProjection<R>
@@ -1080,7 +1095,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * holds the screen still under the reader's hands, and the dialog over the row is not the
    * screen — it has to hear the change the moment it lands.
    */
-  private readonly focusBodySignal = createSignal<TableRow | null>(null)
+  private readonly focusBodySignal = this.createOwnSignal<TableRow | null>(null)
 
   /**
    * Keys of the rows announced above this window, and of those announced inside it.
@@ -1096,9 +1111,9 @@ export class TableViewportController<R> implements TableWindowSink {
   private readonly announcedInside = new Set<string>()
 
   /** Row keys marked as just changed; the views paint them and the timers below clear them. */
-  private readonly highlightedKeysSignal = createSignal<ReadonlySet<string>>(
-    new Set(),
-  )
+  private readonly highlightedKeysSignal = this.createOwnSignal<
+    ReadonlySet<string>
+  >(new Set())
 
   /** The running countdown of each highlighted row, so a re-highlight restarts one timer, not two. */
   private readonly highlightTimers = new Map<
@@ -1114,7 +1129,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * window arrives with the page itself (HIL-642), so "no window yet" is a state a reader
    * practically never sees. The skeleton is for a window CHANGE, and this is its sign.
    */
-  private readonly windowPendingSignal = createSignal(false)
+  private readonly windowPendingSignal = this.createOwnSignal(false)
 
   /** The countdown to {@link windowPendingSignal}, or null while no window change is unanswered. */
   private windowSkeletonTimer: ReturnType<typeof setTimeout> | null = null
@@ -1283,8 +1298,61 @@ export class TableViewportController<R> implements TableWindowSink {
     })
   }
 
+  /**
+   * Refuse an input that arrived from a subscriber of this very table while the table
+   * is notifying it.
+   *
+   * RULE: every public input that changes the controller begins with this call, before
+   * any early return, so the refusal never depends on the state the table is in. An
+   * override that returns before it reaches the base input makes the same call first.
+   * Reads carry no check, and neither does {@link withPresentationUpdate}, which only
+   * frames the work of its caller.
+   *
+   * The command that wrote the signal has not finished: an input let in here would
+   * change the state under it, and the command would go on with what it read before.
+   * Once the notification is over the same input passes. The controller's own
+   * subscribers run inside the same writes, so they use private bodies and never a
+   * public input.
+   *
+   * @param input The public name of the input, for the message.
+   * @throws Error While a write to one of this table's own signals runs its subscribers.
+   */
+  protected refuseInsideNotification(input: string): void {
+    if (this.notificationDepth > 0) {
+      throw new Error(
+        `${input} is refused: it was called from inside this table's own notification`,
+      )
+    }
+  }
+
+  /**
+   * Create a signal this table owns: every write to it raises {@link notificationDepth}
+   * for as long as its subscribers run, whatever one of them throws.
+   *
+   * Every signal the controller writes is made here; a bare `createSignal` would notify
+   * past {@link refuseInsideNotification}.
+   *
+   * @param initial The starting value.
+   */
+  private createOwnSignal<T>(initial: T): WritableSignal<T> {
+    const signal = createSignal(initial)
+
+    return {
+      get: () => signal.get(),
+      set: (next) => {
+        this.notificationDepth += 1
+        try {
+          signal.set(next)
+        } finally {
+          this.notificationDepth -= 1
+        }
+      },
+    }
+  }
+
   /** Release local numeric registrations and row payloads on controller replacement. */
   dispose(): void {
+    this.refuseInsideNotification('dispose')
     this.disposed = true
     this.resetWindowRequests()
     for (const unsubscribe of this.subscriptions.splice(0)) {
@@ -1301,10 +1369,12 @@ export class TableViewportController<R> implements TableWindowSink {
 
   constructor(private readonly options: TableViewportControllerOptions<R>) {
     this.openingFilter = { ...(options.initialFilter ?? {}) }
-    this.filterSignal = createSignal<Record<string, unknown>>({
+    this.filterSignal = this.createOwnSignal<Record<string, unknown>>({
       ...this.openingFilter,
     })
-    this.orderSignal = createSignal<TableSortOrder | undefined>(undefined)
+    this.orderSignal = this.createOwnSignal<TableSortOrder | undefined>(
+      undefined,
+    )
     this.searchSignal = computedSignal(() => {
       const value = this.filterSignal.get()[SEARCH_FILTER_KEY]
 
@@ -1429,7 +1499,7 @@ export class TableViewportController<R> implements TableWindowSink {
     // subscriptions behind. Later dynamic columns pass the same validation.
     let previousTextColumns = textColumnLayout(columns.get())
     this.views = resolvedFrame.get().views
-    this.viewSignal = createSignal(this.views?.order[0] ?? 'table')
+    this.viewSignal = this.createOwnSignal(this.views?.order[0] ?? 'table')
     this.renderedKeys = computedSignal(() =>
       hilosTableRenderedKeys(columns.get()),
     )
@@ -1846,6 +1916,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @throws TypeError If the requested view is not declared.
    */
   setView(view: HilosTableView): void {
+    this.refuseInsideNotification('setView')
     if (
       this.views === undefined
         ? view !== 'table'
@@ -1950,6 +2021,7 @@ export class TableViewportController<R> implements TableWindowSink {
     options: TableWindowApplication,
     update: () => void,
   ): void {
+    this.refuseInsideNotification('applyTableWindow')
     const previous = this.windowApplication
     const application = { ...options, applied: false }
     this.windowApplication = application
@@ -2000,6 +2072,7 @@ export class TableViewportController<R> implements TableWindowSink {
     opening?: { sort: TableSortOrder | undefined; limit: number },
     requestId?: string,
   ): boolean {
+    this.refuseInsideNotification('correctTableWindow')
     if (requestId !== undefined) this.completeWindowRequest(requestId, false)
     if (this.windowRequestPending || this.disposed) return true
     if (!this.openingOrderKnown.get()) {
@@ -2028,6 +2101,7 @@ export class TableViewportController<R> implements TableWindowSink {
 
   /** Cancel waiting without replaying an ask; the subscription delivers the desired window. */
   resetWindowRequests(): void {
+    this.refuseInsideNotification('resetWindowRequests')
     this.windowRequestEpoch += 1
     this.catchUpSorted = null
     this.latestWindowRequest = null
@@ -2063,6 +2137,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * has no deltas of its own. A table on a live source never needs this.
    */
   refresh(): void {
+    this.refuseInsideNotification('refresh')
     if (!this.windowControlsAvailable.get()) return
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       this.geometryOwner.invalidateWindow()
@@ -2082,6 +2157,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * themselves all go, and the server's answer is the whole truth again.
    */
   show(): void {
+    this.refuseInsideNotification('show')
     if (!this.windowControlsAvailable.get()) return
     this.changeWindow()
   }
@@ -2094,6 +2170,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param query The raw search text.
    */
   setSearch(query: string): void {
+    this.refuseInsideNotification('setSearch')
     if (!this.windowControlsAvailable.get()) return
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       const filter = { ...this.filterSignal.get() }
@@ -2123,6 +2200,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param value The new value, or null/undefined/'' to clear the key.
    */
   setFilter(key: string, value: unknown): void {
+    this.refuseInsideNotification('setFilter')
     this.setFilters({ [key]: value })
   }
 
@@ -2135,6 +2213,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param filter The full expected filter map; undefined object members are absent on the wire.
    */
   initializeFilter(filter: Readonly<Record<string, unknown>>): void {
+    this.refuseInsideNotification('initializeFilter')
     if (this.disposed || this.openingOrderKnown.get()) return
     this.openingFilter = { ...filter }
     this.filterSignal.set({ ...filter })
@@ -2152,6 +2231,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param values The filter-map entries to write; a null/undefined/'' value clears its key.
    */
   setFilters(values: Record<string, unknown>): void {
+    this.refuseInsideNotification('setFilters')
     if (!this.windowControlsAvailable.get()) return
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       const filter = { ...this.filterSignal.get() }
@@ -2179,6 +2259,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * same map — and "Nothing found" names the query and the filters together.
    */
   resetFilters(): void {
+    this.refuseInsideNotification('resetFilters')
     if (!this.windowControlsAvailable.get()) return
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       this.filterSignal.set({ ...(this.options.initialFilter ?? {}) })
@@ -2203,6 +2284,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param field The field key to sort by.
    */
   setSort(field: string): void {
+    this.refuseInsideNotification('setSort')
     if (!this.windowControlsAvailable.get()) return
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       const current = this.orderSignal.get()
@@ -2243,6 +2325,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param order The order to run the window in.
    */
   setOrder(order: TableSortOrder): void {
+    this.refuseInsideNotification('setOrder')
     if (!this.windowControlsAvailable.get()) return
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       this.orderSignal.set(order)
@@ -2258,6 +2341,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * here; a page is free to call it from a reset control of its own.
    */
   resetOrder(): void {
+    this.refuseInsideNotification('resetOrder')
     if (!this.windowControlsAvailable.get()) return
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       this.orderSignal.set(this.openingOrder)
@@ -2281,6 +2365,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param page The requested zero-based page index.
    */
   setPage(page: number): void {
+    this.refuseInsideNotification('setPage')
     if (!this.windowControlsAvailable.get()) return
     const pageCount = this.pageCount.get()
     if (pageCount === null) {
@@ -2307,6 +2392,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * press cannot ask for anything the control did not offer.
    */
   nextPage(): void {
+    this.refuseInsideNotification('nextPage')
     const address = this.paging.get().next
     if (address === null) {
       return
@@ -2325,6 +2411,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * The address sent is exactly the one that state holds ({@link previousAddress}).
    */
   prevPage(): void {
+    this.refuseInsideNotification('prevPage')
     const address = this.paging.get().previous
     if (address === null) {
       return
@@ -2418,6 +2505,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param requestId Request this refusal answers, absent for an untracked delivery.
    */
   ingestRefusal(errorCode: string, requestId?: string): void {
+    this.refuseInsideNotification('ingestRefusal')
     if (!this.acceptsWindowResponse(requestId)) {
       return
     }
@@ -2464,6 +2552,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param since Server milliseconds of the first failure.
    */
   ingestFrozen(since: number): void {
+    this.refuseInsideNotification('ingestFrozen')
     if (
       this.refusalSignal.get() !== null ||
       this.frozenSinceSignal.get() !== null
@@ -2523,6 +2612,7 @@ export class TableViewportController<R> implements TableWindowSink {
     order?: TableWindowOrder,
     subscriptionSorted?: boolean,
   ): void {
+    this.refuseInsideNotification('ingestWindow')
     if (!this.acceptsWindowResponse(requestId)) {
       return
     }
@@ -2680,6 +2770,7 @@ export class TableViewportController<R> implements TableWindowSink {
     rowsBefore: number | null = null,
     edges: TableWindowEdges = NO_ROWS_BEYOND,
   ): void {
+    this.refuseInsideNotification('ingestSubscriptionWindow')
     if (!this.acceptsWindowResponse()) {
       return
     }
@@ -2805,6 +2896,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param facets The counts the frame carried, by filter key.
    */
   ingestFacetCounts(facets: TableFacetCountsByFilter): void {
+    this.refuseInsideNotification('ingestFacetCounts')
     const held = { ...this.facetCountsSignal.get() }
     for (const [filterKey, facet] of Object.entries(facets)) {
       held[filterKey] = {
@@ -2841,6 +2933,7 @@ export class TableViewportController<R> implements TableWindowSink {
     totalExact: boolean,
     hasRowsAfter?: boolean,
   ): void {
+    this.refuseInsideNotification('ingestCount')
     if (this.refusalSignal.get() !== null) {
       return
     }
@@ -2878,6 +2971,7 @@ export class TableViewportController<R> implements TableWindowSink {
     totalCount: number,
     totalExact: boolean,
   ): void {
+    this.refuseInsideNotification('ingestAnnounce')
     if (this.refusalSignal.get() !== null) {
       return
     }
@@ -2906,6 +3000,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param rowKey Key of the deleted row.
    */
   ingestUnannounce(rowKey: string): void {
+    this.refuseInsideNotification('ingestUnannounce')
     if (this.refusalSignal.get() !== null) {
       return
     }
@@ -2940,6 +3035,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param frame The bar as it arrived.
    */
   ingestProgress(frame: HilosTableProgressFrame): void {
+    this.refuseInsideNotification('ingestProgress')
     this.withPresentationUpdate(
       {
         kind: 'rows',
@@ -3022,6 +3118,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param report The outcome as it arrived.
    */
   ingestBulkReport(report: HilosTableBulkReport): void {
+    this.refuseInsideNotification('ingestBulkReport')
     this.bulkReportSignal.set(report)
   }
 
@@ -3045,6 +3142,7 @@ export class TableViewportController<R> implements TableWindowSink {
     firstAnchor: TableAnchor | null,
     lastAnchor: TableAnchor | null,
   ): void {
+    this.refuseInsideNotification('ingestAppend')
     this.withPresentationUpdate({ kind: 'rows', rowKeys: [row.rowKey] }, () => {
       if (this.refusalSignal.get() !== null) {
         return
@@ -3128,6 +3226,7 @@ export class TableViewportController<R> implements TableWindowSink {
     lastAnchor: TableAnchor | null,
     requestId?: string | null,
   ): void {
+    this.refuseInsideNotification('ingestOwnCreate')
     this.withPresentationUpdate({ kind: 'window' }, () => {
       if (this.refusalSignal.get() !== null) {
         return
@@ -3217,6 +3316,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param delta The normalized viewport delta.
    */
   ingestDelta(delta: TableViewportDelta): void {
+    this.refuseInsideNotification('ingestDelta')
     this.withPresentationUpdate(
       { kind: 'rows', rowKeys: [delta.rowKey] },
       () => {
@@ -3513,6 +3613,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * slots remain even when no live members remain.
    */
   apply(): void {
+    this.refuseInsideNotification('apply')
     if (this.pendingCount.get() === 0) {
       return
     }
@@ -3549,6 +3650,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param rowKey The row whose fresh view-model the dialog needs.
    */
   applyAndResolve(rowKey: string): R | null {
+    this.refuseInsideNotification('applyAndResolve')
     const raw = this.freshRow(rowKey)
 
     return raw === null ? null : this.options.resolve(raw)
@@ -3572,6 +3674,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param rowKey The row the dialog opens over.
    */
   focusRow(rowKey: string): R | null {
+    this.refuseInsideNotification('focusRow')
     if (this.options.sendFocus === undefined) {
       throw new Error(
         `Row ${rowKey} cannot be taken into focus: this table wires no sendFocus`,
@@ -3593,6 +3696,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * {@link focusedRow} reads undefined from here. Nothing to do while no row is in focus.
    */
   releaseFocus(): void {
+    this.refuseInsideNotification('releaseFocus')
     if (this.focusKey === null) {
       return
     }
@@ -3662,6 +3766,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param selected The state the checkbox is now in.
    */
   selectRow(rowKey: string, selected: boolean): void {
+    this.refuseInsideNotification('selectRow')
     if (!this.selectionState.enabled || !this.isLiveRow(rowKey)) {
       return
     }
@@ -3706,6 +3811,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param expanded Whether the panel is now open.
    */
   expandRow(rowKey: string, expanded: boolean): void {
+    this.refuseInsideNotification('expandRow')
     this.withPresentationUpdate({ kind: 'rows', rowKeys: [rowKey] }, () => {
       if (
         !this.isLiveRow(rowKey) ||
@@ -3757,6 +3863,7 @@ export class TableViewportController<R> implements TableWindowSink {
     columnKey: string,
     expanded: boolean,
   ): void {
+    this.refuseInsideNotification('expandText')
     const current = (): boolean =>
       this.isTextRecordCurrent(record) &&
       this.frame.columns
@@ -3797,6 +3904,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param selected Whether the window's rows are being marked or unmarked.
    */
   selectWindow(selected: boolean): void {
+    this.refuseInsideNotification('selectWindow')
     if (!this.selectionState.enabled) {
       return
     }
@@ -3820,6 +3928,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * Silent on a table that declared no bulk operations.
    */
   selectAllByFilter(): void {
+    this.refuseInsideNotification('selectAllByFilter')
     if (!this.selectionState.enabled) {
       return
     }
@@ -3832,10 +3941,19 @@ export class TableViewportController<R> implements TableWindowSink {
    * panel, which is one button on the mockup and answers for both the list of
    * keys and the condition.
    *
-   * The one input of the four that needs no guard: on a table with no bulk
-   * operations there is nothing marked, and clearing it changes nothing.
+   * The one input of the four that does not ask whether the table declared bulk
+   * operations: with none there is nothing marked, and clearing it changes nothing.
    */
   clearSelection(): void {
+    this.refuseInsideNotification('clearSelection')
+    this.dropSelection()
+  }
+
+  /**
+   * The body of {@link clearSelection}, for {@link changeWindow}: the controller's own
+   * subscriber to the declared frame reaches it inside a notification.
+   */
+  private dropSelection(): void {
     this.allByFilterSignal.set(false)
     this.selectedKeysSignal.set(new Set())
   }
@@ -3855,6 +3973,7 @@ export class TableViewportController<R> implements TableWindowSink {
     action: HilosTableBulkAction,
     target: HilosTableSelectionTarget,
   ): ActionHandle<HilosTableBulkAccepted> {
+    this.refuseInsideNotification('runBulk')
     const handle = action.run(target)
     handle.done.then(
       (result) => {
@@ -3880,6 +3999,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param progressKey The key of the run whose report is being dismissed.
    */
   dismissBulkReport(progressKey: string): void {
+    this.refuseInsideNotification('dismissBulkReport')
     if (this.bulkReportSignal.get()?.progressKey === progressKey) {
       this.bulkReportSignal.set(null)
     }
@@ -4710,7 +4830,7 @@ export class TableViewportController<R> implements TableWindowSink {
       this.clearPending(true)
       this.publishWindow()
       this.clearAnnounced()
-      this.clearSelection()
+      this.dropSelection()
       this.clearExpanded()
       this.send()
     })
@@ -4911,6 +5031,7 @@ export class TableViewportController<R> implements TableWindowSink {
 
   /** Restore controls for the same route before consuming its retained window. */
   restoreWindow({ current, opening }: TableWindowContinuation): void {
+    this.refuseInsideNotification('restoreWindow')
     if (this.disposed || !sameJsonValue(opening.filter, this.openingFilter))
       return
     this.filterSignal.set({ ...current.filter })

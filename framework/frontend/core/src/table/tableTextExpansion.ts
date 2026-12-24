@@ -1,4 +1,8 @@
-import { createSignal, type ReadonlySignal } from '../state/signal.js'
+import {
+  createSignal,
+  type ReadonlySignal,
+  type WritableSignal,
+} from '../state/signal.js'
 
 /**
  * Logical text intent for one browser controller. The controller validates
@@ -8,12 +12,22 @@ import { createSignal, type ReadonlySignal } from '../state/signal.js'
  * (runtime/rt-context.md and architecture/truth-source.md).
  */
 export class TableTextExpansion {
-  private readonly expandedSignal = createSignal<
+  private readonly expandedSignal: WritableSignal<
     ReadonlyMap<number, ReadonlySet<string>>
-  >(new Map())
+  >
 
   readonly expanded: ReadonlySignal<ReadonlyMap<number, ReadonlySet<string>>> =
     { get: () => this.expandedSignal.get() }
+
+  /**
+   * @param create How the intent signal is made. A controller passes its own factory, so
+   *   that a write here counts as that controller's notification.
+   */
+  constructor(create: typeof createSignal = createSignal) {
+    this.expandedSignal = create<ReadonlyMap<number, ReadonlySet<string>>>(
+      new Map(),
+    )
+  }
 
   /** Set one validated occurrence/column pair; repeating an intent is inert. */
   setExpanded(occurrence: number, columnKey: string, expanded: boolean): void {

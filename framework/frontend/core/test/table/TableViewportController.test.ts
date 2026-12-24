@@ -20,6 +20,11 @@ import {
 } from '../../src/table/TableViewportController.js'
 import { HILOS_TABLE_OPENING_ORDER_KEY } from '../../src/table/tableSortOrder.js'
 import { type TableGeometryCaptureRequest } from '../../src/table/tableViewportGeometry.js'
+import {
+  applyTableWindow,
+  correctTableWindow,
+  matchesRetainedWindow,
+} from '../../src/table/tableWindowApplication.js'
 import { ingest } from '../../src/state/normalizer.js'
 import {
   deliveryCases,
@@ -173,8 +178,16 @@ describe('TableViewportController', () => {
     open([{ rowKey: 'a', slots: {} }], 1)
     const revision = controller.appliedWindowRevision.get()
     controller.refresh()
-    const stop = subscribeSignal(controller.rows, (rows) => {
-      if (rows[0]?.rowKey === 'b' && sent.length === 1) controller.refresh()
+    // The measuring view hears of the new rows after they are published and before
+    // the window's request is completed, outside the table's own notification.
+    const { revision: measured } = controller.geometry.register(() => ({
+      records: [],
+    }))
+    let asked = false
+    const stop = subscribeSignal(measured, () => {
+      if (asked || controller.rows.get()[0]?.rowKey !== 'b') return
+      asked = true
+      controller.refresh()
     })
 
     controller.ingestWindow(
@@ -200,6 +213,600 @@ describe('TableViewportController', () => {
     expect(controller.hasPendingWindowRequest).toBe(false)
     expect(controller.lastAppliedWindowRequestId.get()).toBe(next)
     controller.dispose()
+  })
+
+  describe('inputs called from its own notification', () => {
+    type Controller = TableViewportController<TableRow>
+    type PublicMethod = {
+      [Key in keyof Controller]: Controller[Key] extends (
+        ...args: never[]
+      ) => unknown
+        ? Key
+        : never
+    }[keyof Controller]
+    /** Reads, and the frame around the work of its caller: these carry no check. */
+    type UncheckedMethod =
+      | 'acceptsWindowResponse'
+      | 'descriptor'
+      | 'isTextRecordCurrent'
+      | 'retainWindow'
+      | 'withPresentationUpdate'
+      | typeof matchesRetainedWindow
+
+    const REPORT = {
+      progressKey: 'finished',
+      touched: 1,
+      untouched: [],
+      untouchedOmitted: 0,
+    }
+    const row = (rowKey: string, slots = {}): TableRow => ({ rowKey, slots })
+    const refusal = (input: string) =>
+      `${input} is refused: it was called from inside this table's own notification`
+
+    /** A table on which every input has something to change. */
+    function busyTable(opened = true) {
+      const sent: TableViewportDescriptor[] = []
+      const run = vi.fn((): ActionHandle<HilosTableBulkAccepted> => ({
+        requestId: 'remove-request',
+        loading: createSignal(false),
+        done: Promise.resolve({}),
+      }))
+      const bulk: HilosTableBulkAction = {
+        key: 'remove',
+        label: 'Remove',
+        refusalTitle: "Couldn't remove",
+        run,
+      }
+      const controller: Controller = new TableViewportController<TableRow>({
+        resolve: (raw) => raw,
+        sendViewport: (descriptor) => sent.push(descriptor),
+        sendFocus: () => {},
+        frame: {
+          columns: [
+            { key: 'picture', label: 'Picture' },
+            {
+              key: 'name',
+              label: 'Name',
+              sortable: true,
+              heightContent: 'text',
+            },
+          ],
+          rowHeight: { mode: 'lines', count: 3 },
+          views: {
+            tableKey: 'items',
+            order: ['table', 'tiles'],
+            imageColumn: 'picture',
+          },
+          filters: [
+            {
+              key: 'kind',
+              kind: 'select',
+              label: 'Kind',
+              options: () => [{ value: 'full', label: 'Full' }],
+            },
+          ],
+          bulkActions: [bulk],
+        },
+      })
+      const geometry = controller.geometry.register(() => ({ records: [] }))
+      if (opened) {
+        controller.ingestSubscriptionWindow(
+          [row('a'), row('b')],
+          30,
+          true,
+          { id: 1 },
+          { id: 2 },
+          2,
+          undefined,
+          {},
+          [],
+          null,
+          { hasRowsBefore: true, hasRowsAfter: true },
+        )
+      }
+
+      return {
+        controller,
+        sent,
+        bulk,
+        record: () => geometry.measurement('a', 'wide')!.record,
+        state: () => ({
+          rows: controller.rows.get(),
+          view: controller.frame.view.get(),
+          footer: controller.frame.footer.get(),
+          body: controller.frame.body.get(),
+          filters: controller.frame.filters.get(),
+          descriptor: controller.descriptor(),
+          marked: controller.selection.target.get(),
+          expandedText: controller.expandedText.get(),
+          focused: controller.focusedRow.get(),
+          announced: controller.announced.get(),
+          progress: controller.progress.table.get(),
+          report: controller.bulk.report.get(),
+          frozenSince: controller.frozenSince.get(),
+          waiting: controller.hasPendingWindowRequest,
+          sent: sent.length,
+          ran: run.mock.calls.length,
+        }),
+      }
+    }
+
+    type BusyTable = ReturnType<typeof busyTable>
+    interface InputCase {
+      readonly call: (table: BusyTable) => unknown
+      /** What the table must hold for the input to have something to change. */
+      readonly arrange?: (table: BusyTable) => void
+      /** The input acts only while no window has taught the table its controls. */
+      readonly cold?: true
+    }
+    const removal = ({ controller }: BusyTable) =>
+      controller.ingestDelta({
+        kind: 'row_removed',
+        rowKey: 'b',
+        reason: 'deleted',
+      })
+    const opening: TableViewportDescriptor = {
+      filter: {},
+      sort: null,
+      limit: 2,
+      anchor: null,
+      anchorDirection: 'after',
+      pageIndex: null,
+    }
+
+    // Keyed by the type, so a public method added to the controller does not compile
+    // here until it is named an input or a read.
+    const inputs: Record<Exclude<PublicMethod, UncheckedMethod>, InputCase> = {
+      dispose: { call: ({ controller }) => controller.dispose() },
+      setView: { call: ({ controller }) => controller.setView('tiles') },
+      [applyTableWindow]: {
+        call: ({ controller }) =>
+          controller[applyTableWindow]({ isCurrent: () => true }, () =>
+            controller.ingestCount(9, true),
+          ),
+      },
+      [correctTableWindow]: {
+        call: ({ controller }) => controller[correctTableWindow](),
+      },
+      resetWindowRequests: {
+        arrange: ({ controller }) => controller.refresh(),
+        call: ({ controller }) => controller.resetWindowRequests(),
+      },
+      refresh: { call: ({ controller }) => controller.refresh() },
+      show: { call: ({ controller }) => controller.show() },
+      setSearch: { call: ({ controller }) => controller.setSearch('camera') },
+      setFilter: {
+        call: ({ controller }) => controller.setFilter('kind', 'full'),
+      },
+      initializeFilter: {
+        cold: true,
+        call: ({ controller }) => controller.initializeFilter({ kind: 'full' }),
+      },
+      setFilters: {
+        call: ({ controller }) => controller.setFilters({ kind: 'full' }),
+      },
+      resetFilters: { call: ({ controller }) => controller.resetFilters() },
+      setSort: { call: ({ controller }) => controller.setSort('name') },
+      setOrder: {
+        call: ({ controller }) =>
+          controller.setOrder([{ field: 'name', direction: 'desc' }]),
+      },
+      resetOrder: { call: ({ controller }) => controller.resetOrder() },
+      setPage: { call: ({ controller }) => controller.setPage(3) },
+      nextPage: { call: ({ controller }) => controller.nextPage() },
+      prevPage: { call: ({ controller }) => controller.prevPage() },
+      ingestRefusal: {
+        call: ({ controller }) => controller.ingestRefusal('internal_error'),
+      },
+      ingestFrozen: { call: ({ controller }) => controller.ingestFrozen(5) },
+      ingestWindow: {
+        call: ({ controller }) =>
+          controller.ingestWindow([row('c')], 1, true, null, null, 2),
+      },
+      ingestSubscriptionWindow: {
+        call: ({ controller }) =>
+          controller.ingestSubscriptionWindow(
+            [row('c')],
+            1,
+            true,
+            null,
+            null,
+            2,
+            undefined,
+            {},
+            [],
+          ),
+      },
+      ingestFacetCounts: {
+        call: ({ controller }) =>
+          controller.ingestFacetCounts({
+            kind: {
+              any: { count: 30, exact: true },
+              options: { full: { count: 4, exact: true } },
+            },
+          }),
+      },
+      ingestCount: {
+        call: ({ controller }) => controller.ingestCount(9, true),
+      },
+      ingestAnnounce: {
+        call: ({ controller }) =>
+          controller.ingestAnnounce('new', 'above', 31, true),
+      },
+      ingestUnannounce: {
+        arrange: ({ controller }) =>
+          controller.ingestAnnounce('new', 'above', 31, true),
+        call: ({ controller }) => controller.ingestUnannounce('new'),
+      },
+      ingestProgress: {
+        call: ({ controller }) =>
+          controller.ingestProgress({
+            scope: 'table',
+            progressKey: 'import',
+            current: 1,
+          }),
+      },
+      ingestBulkReport: {
+        call: ({ controller }) =>
+          controller.ingestBulkReport({ ...REPORT, touched: 2 }),
+      },
+      ingestAppend: {
+        call: ({ controller }) =>
+          controller.ingestAppend(row('c'), 31, true, null, null),
+      },
+      ingestOwnCreate: {
+        call: ({ controller }) =>
+          controller.ingestOwnCreate(row('c'), 0, 31, true, null, null),
+      },
+      ingestDelta: {
+        call: ({ controller }) =>
+          controller.ingestDelta({
+            kind: 'row_updated',
+            rowKey: 'a',
+            row: row('a', { name: 'renamed' }),
+          }),
+      },
+      apply: {
+        arrange: removal,
+        call: ({ controller }) => controller.apply(),
+      },
+      applyAndResolve: {
+        arrange: removal,
+        call: ({ controller }) => controller.applyAndResolve('a'),
+      },
+      focusRow: { call: ({ controller }) => controller.focusRow('a') },
+      releaseFocus: {
+        arrange: ({ controller }) => controller.focusRow('a'),
+        call: ({ controller }) => controller.releaseFocus(),
+      },
+      selectRow: { call: ({ controller }) => controller.selectRow('a', true) },
+      expandRow: { call: ({ controller }) => controller.expandRow('a', true) },
+      expandText: {
+        call: ({ controller, record }) =>
+          controller.expandText(record(), 'name', true),
+      },
+      selectWindow: { call: ({ controller }) => controller.selectWindow(true) },
+      selectAllByFilter: {
+        call: ({ controller }) => controller.selectAllByFilter(),
+      },
+      clearSelection: {
+        arrange: ({ controller }) => controller.selectRow('a', true),
+        call: ({ controller }) => controller.clearSelection(),
+      },
+      runBulk: {
+        call: ({ controller, bulk }) =>
+          controller.runBulk(bulk, { kind: 'rows', rowKeys: ['a'] }),
+      },
+      dismissBulkReport: {
+        call: ({ controller }) =>
+          controller.dismissBulkReport(REPORT.progressKey),
+      },
+      restoreWindow: {
+        call: ({ controller }) =>
+          controller.restoreWindow({
+            opening,
+            current: { ...opening, pageIndex: 4 },
+          }),
+      },
+    }
+    const cases = Reflect.ownKeys(inputs).map(
+      (key) =>
+        [
+          typeof key === 'symbol' ? key.description! : key,
+          inputs[key as keyof typeof inputs],
+        ] as const,
+    )
+
+    it.each(cases)(
+      'refuses %s, changes nothing by it, and takes it once the notification is over',
+      (input, { call, arrange, cold }) => {
+        vi.useFakeTimers()
+        const table = busyTable(!cold)
+        arrange?.(table)
+        const notified: Array<{
+          held: unknown
+          left: unknown
+          answer: unknown
+        }> = []
+        const stop = subscribeSignal(table.controller.bulk.report, () => {
+          const held = table.state()
+          let answer: unknown = 'accepted'
+          try {
+            call(table)
+          } catch (error) {
+            answer = error instanceof Error ? error.message : error
+          }
+          notified.push({ held, left: table.state(), answer })
+        })
+        table.controller.ingestBulkReport(REPORT)
+        stop()
+
+        expect(notified).toHaveLength(1)
+        expect(notified[0]?.answer).toBe(refusal(input))
+        expect(notified[0]?.left).toEqual(notified[0]?.held)
+
+        const before = table.state()
+        call(table)
+        expect(table.state()).not.toEqual(before)
+        table.controller.dispose()
+      },
+    )
+
+    it.each(['rows', 'body'] as const)(
+      'refuses an input from a subscriber of the derived %s and ends the command that wrote them',
+      (derived) => {
+        const { controller, sent } = busyTable()
+        const source =
+          derived === 'rows' ? controller.rows : controller.frame.body
+        const stop = subscribeSignal<unknown>(source, () =>
+          controller.refresh(),
+        )
+
+        expect(() =>
+          controller.ingestWindow([], 0, true, null, null, 2),
+        ).toThrow(refusal('refresh'))
+        expect(sent).toHaveLength(0)
+
+        stop()
+        controller.refresh()
+        expect(sent).toHaveLength(1)
+        controller.dispose()
+      },
+    )
+
+    it('lets a subscriber call the inputs of a neighbor table', () => {
+      const { controller } = busyTable()
+      const neighbor = busyTable()
+      const stop = subscribeSignal(controller.frozenSince, () =>
+        neighbor.controller.setSearch('camera'),
+      )
+      controller.ingestFrozen(5)
+      stop()
+
+      expect(neighbor.sent.map(({ filter }) => filter)).toEqual([
+        { search: 'camera' },
+      ])
+      controller.dispose()
+      neighbor.controller.dispose()
+    })
+
+    it('takes the answer a sender lays down before its own request returns', () => {
+      const controller: Controller = new TableViewportController<TableRow>({
+        resolve: (raw) => raw,
+        sendViewport: ({ filter, requestId }) =>
+          controller.ingestWindow(
+            [row(String(filter.search))],
+            1,
+            true,
+            null,
+            null,
+            10,
+            null,
+            requestId,
+          ),
+        frame: { columns: [] },
+      })
+      controller.ingestSubscriptionWindow(
+        [],
+        0,
+        true,
+        null,
+        null,
+        10,
+        undefined,
+        {},
+        [],
+      )
+      controller.setSearch('camera')
+
+      expect(controller.rows.get().map(({ rowKey }) => rowKey)).toEqual([
+        'camera',
+      ])
+      expect(controller.hasPendingWindowRequest).toBe(false)
+      controller.dispose()
+    })
+
+    it('lets a sender complete the filter of the request it was handed', () => {
+      const sent: Array<Readonly<Record<string, unknown>>> = []
+      const controller: Controller = new TableViewportController<TableRow>({
+        resolve: (raw) => raw,
+        sendViewport: ({ filter }) => {
+          if (filter.timeZone === undefined) {
+            controller.setFilters({ timeZone: 'UTC' })
+            return
+          }
+          sent.push(filter)
+        },
+        frame: { columns: [] },
+      })
+      controller.ingestSubscriptionWindow(
+        [],
+        0,
+        true,
+        null,
+        null,
+        10,
+        undefined,
+        {},
+        [],
+      )
+      controller.setFilter('from', '2026-12-01')
+
+      expect(sent).toEqual([{ from: '2026-12-01', timeZone: 'UTC' }])
+      controller.dispose()
+    })
+
+    it('answers reads and frames foreign work while it notifies', () => {
+      const { controller, record, sent } = busyTable()
+      const shown = record()
+      const read: unknown[] = []
+      const stop = subscribeSignal(controller.frozenSince, (since) => {
+        read.push(
+          since,
+          controller.rows.get().length,
+          controller.descriptor()?.limit,
+          controller.retainWindow()?.opening.limit,
+          controller.acceptsWindowResponse(),
+          controller[matchesRetainedWindow](controller.descriptor()),
+          controller.isTextRecordCurrent(shown),
+          controller.withPresentationUpdate({ kind: 'window' }, () => 'framed'),
+        )
+      })
+      controller.ingestFrozen(5)
+      stop()
+
+      expect(read).toEqual([5, 2, 2, 2, true, true, true, 'framed'])
+      expect(sent).toHaveLength(0)
+      controller.dispose()
+    })
+
+    it('takes the next input after a subscriber failed on its own', () => {
+      const { controller, sent } = busyTable()
+      const stop = subscribeSignal(controller.frozenSince, () => {
+        throw new Error('the view failed')
+      })
+      expect(() => controller.ingestFrozen(5)).toThrow('the view failed')
+      stop()
+
+      controller.refresh()
+      expect(sent).toHaveLength(1)
+      controller.dispose()
+    })
+
+    it('keeps refusing after its own subscriber wrote inside the same notification', () => {
+      const controller: Controller = new TableViewportController<TableRow>({
+        resolve: (raw) => raw,
+        sendViewport: () => {},
+        expandable: (raw) => raw.slots.detail !== undefined,
+        frame: { columns: [] },
+      })
+      controller.ingestSubscriptionWindow(
+        [row('a', { detail: 'open' }), row('b')],
+        2,
+        true,
+        null,
+        null,
+        10,
+        [{ field: 'name', direction: 'asc' }],
+        {},
+        [],
+      )
+      controller.expandRow('a', true)
+      controller.ingestDelta({
+        kind: 'row_moved',
+        rowKey: 'a',
+        row: row('a'),
+        position: 1,
+      })
+      // Applying the move takes the detail away: the table closes the row by itself
+      // while its rows are still being announced to the subscribers after it.
+      const seen: unknown[] = []
+      const stop = subscribeSignal(controller.pendingCount, () => {
+        seen.push(controller.rows.get().some(({ expanded }) => expanded))
+        controller.refresh()
+      })
+
+      expect(() => controller.apply()).toThrow(refusal('refresh'))
+      expect(seen).toEqual([false])
+      stop()
+      controller.dispose()
+    })
+
+    it('drops its order and asks again by itself when a subscriber takes the column away', () => {
+      const columns = createSignal<readonly HilosTableColumn[]>([
+        { key: 'name', label: 'Name' },
+        { key: 'node', label: 'Node', sortable: true },
+      ])
+      const sent: TableViewportDescriptor[] = []
+      const controller: Controller = new TableViewportController<TableRow>({
+        resolve: (raw) => raw,
+        sendViewport: (descriptor) => sent.push(descriptor),
+        frame: {
+          columns: () => columns.get(),
+          bulkActions: [busyTable().bulk],
+        },
+      })
+      controller.ingestSubscriptionWindow(
+        [row('a')],
+        1,
+        true,
+        null,
+        null,
+        10,
+        undefined,
+        {},
+        [],
+      )
+      controller.setOrder([{ field: 'node', direction: 'asc' }])
+      controller.selectRow('a', true)
+      const stop = subscribeSignal(controller.rows, (rows) => {
+        if (rows[0]?.rowKey === 'b') {
+          columns.set([{ key: 'name', label: 'Name' }])
+        }
+      })
+      controller.ingestWindow(
+        [row('b')],
+        1,
+        true,
+        null,
+        null,
+        10,
+        0,
+        sent[0]?.requestId,
+      )
+      stop()
+
+      expect(sent.map(({ sort }) => sort)).toEqual([
+        [{ field: 'node', direction: 'asc' }],
+        null,
+      ])
+      expect(controller.order.get()).toBeUndefined()
+      // The window being applied does not answer the ask made while it was applied.
+      expect(controller.hasPendingWindowRequest).toBe(true)
+      expect(controller.acceptsWindowResponse(sent[1]?.requestId)).toBe(true)
+      expect(controller.rows.get()[0]?.rowKey).toBe('b')
+      controller.dispose()
+    })
+
+    it('refuses an input from a subscriber of the opened text', () => {
+      const { controller, record } = busyTable()
+      const { occurrence } = record()
+      const stop = subscribeSignal(controller.expandedText, () =>
+        controller.expandText(record(), 'name', false),
+      )
+
+      expect(() => controller.expandText(record(), 'name', true)).toThrow(
+        refusal('expandText'),
+      )
+      expect(controller.expandedText.get()).toEqual(
+        new Map([[occurrence, new Set(['name'])]]),
+      )
+
+      stop()
+      controller.expandText(record(), 'name', false)
+      expect(controller.expandedText.get().size).toBe(0)
+      controller.dispose()
+    })
   })
 
   it('ends old epochs without replay and keeps request identities unique across resets and mounts', () => {
