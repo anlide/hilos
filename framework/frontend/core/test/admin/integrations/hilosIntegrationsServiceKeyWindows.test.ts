@@ -971,6 +971,174 @@ describe('Service key windows', () => {
     expect(backend.actionsSent()).toHaveLength(1)
   })
 
+  it.each(['ready', 'frozen', 'reopened'] as const)(
+    'shows a %s window under a replaced ask and confirms it with one of its own',
+    (status) => {
+      const { backend, controller } = harness([providerKey, otherKey])
+      if (status === 'frozen') backend.freezeWindow()
+      if (status === 'reopened') {
+        backend.context.connection.close()
+        backend.connect()
+      }
+      controller.setSearch('Google')
+      const replaced = backend.lastViewport()
+      const asks = backend.viewports().length
+
+      const next = mountTable(backend)
+      if (status === 'reopened') backend.answer([providerKey, otherKey])
+      expect(next.controller.rows.get().map(({ row }) => row)).toEqual([
+        providerKey,
+        otherKey,
+      ])
+      expect(next.controller.frozenSince.get()).toBeNull()
+      expect(next.controller.appliedWindowRevision.get()).toBe(0)
+      next.windows.openReset(providerKey.code)
+      expect(backend.actionsSent()).toEqual([])
+      expect(backend.viewports()).toHaveLength(asks + 1)
+      const own = backend.lastViewport()
+      expect(own?.filter).toBeUndefined()
+
+      backend.answerWindow([providerKey], replaced)
+      expect(next.controller.rows.get()).toHaveLength(2)
+      expect(next.controller.appliedWindowRevision.get()).toBe(0)
+      expect(backend.actionsSent()).toEqual([])
+
+      backend.answerWindow([providerKey, otherKey], own)
+      expect(next.controller.appliedWindowRevision.get()).toBe(1)
+      expect(backend.actionsSent()).toMatchObject([
+        { action: resetInfoAction, data: { code: providerKey.code } },
+      ])
+      expect(backend.viewports()).toHaveLength(asks + 1)
+    },
+  )
+
+  it.each([
+    ['before', 'an access wait'],
+    ['after', 'an access wait'],
+    ['after', 'two access waits'],
+    ['after', 'a page refusal'],
+  ] as const)(
+    'shows a repeated cold refusal to a table mounted %s it through %s',
+    (mount, wait) => {
+      const backend = serviceKeysBackend()
+      releases.push(backend.dispose)
+      backend.refuseSubscription()
+      const first = mountTable(backend)
+      expect(first.controller.frame.refusal.get()).toBe('internal_error')
+
+      if (wait === 'a page refusal') backend.pages.denyCurrentPage()
+      else backend.pages.awaitPageAnswer()
+      if (wait === 'two access waits') backend.pages.awaitPageAnswer()
+      const next = prepareTable(backend)
+      if (mount === 'before') next.table.start()
+      backend.refuseSubscription()
+      if (mount === 'after') next.table.start()
+
+      expect(next.controller.frame.refusal.get()).toBe('internal_error')
+      expect(backend.viewports()).toEqual([])
+      backend.answerWindow([providerKey], null)
+      expect(next.controller.frame.refusal.get()).toBeNull()
+      expect(next.controller.rows.get().map(({ row }) => row)).toEqual([
+        providerKey,
+      ])
+      expect(next.controller.appliedWindowRevision.get()).toBe(1)
+      next.windows.openReset(providerKey.code)
+      expect(backend.actionsSent()).toHaveLength(1)
+      expect(backend.viewports()).toEqual([])
+    },
+  )
+
+  it('takes the first window of an opening whose answer came after an access wait', () => {
+    const backend = serviceKeysBackend()
+    releases.push(backend.dispose)
+    backend.pages.awaitPageAnswer()
+    backend.answer([providerKey])
+
+    const { controller, windows } = mountTable(backend)
+    expect(controller.appliedWindowRevision.get()).toBe(1)
+    windows.openReset(providerKey.code)
+    expect(backend.actionsSent()).toHaveLength(1)
+    expect(backend.viewports()).toEqual([])
+  })
+
+  it('keeps the inherited window ready under an ask for the same controls', () => {
+    const { backend, controller } = harness()
+    controller.refresh()
+    const asks = backend.viewports().length
+
+    const next = mountTable(backend)
+    expect(next.controller.appliedWindowRevision.get()).toBe(1)
+    next.windows.openReset(providerKey.code)
+    expect(backend.actionsSent()).toHaveLength(1)
+    expect(backend.viewports()).toHaveLength(asks)
+  })
+
+  it('draws neither an inherited refusal nor its older rows under a replaced ask', () => {
+    const { backend, controller } = harness()
+    controller.refresh()
+    backend.refuseWindow()
+    controller.setSearch('Google')
+    const asks = backend.viewports().length
+
+    const next = mountTable(backend)
+    expect(next.controller.frame.refusal.get()).toBeNull()
+    expect(next.controller.rows.get()).toEqual([])
+    expect(backend.viewports()).toHaveLength(asks + 1)
+    expect(backend.lastViewport()?.filter).toBeUndefined()
+    backend.refuseWindow()
+    expect(next.controller.frame.refusal.get()).toBe('internal_error')
+    expect(next.controller.appliedWindowRevision.get()).toBe(0)
+  })
+
+  it.each(['a second wait', 'an ask before the first answer'] as const)(
+    'still asks for its restored controls after an access wait with %s',
+    (history) => {
+      const known = harness([providerKey, otherKey])
+      known.controller.setSearch('Google')
+      const continuation = known.controller.retainWindow()
+      if (!continuation) throw new Error('Expected known controls')
+      let { backend } = known
+      if (history === 'an ask before the first answer') {
+        backend = serviceKeysBackend()
+        releases.push(backend.dispose)
+        const { controller, table } = prepareTable(backend)
+        controller.restoreWindow(continuation)
+        table.start()
+        controller.refresh()
+      }
+      const asks = backend.viewports().length
+      backend.pages.awaitPageAnswer()
+      if (history === 'a second wait') backend.pages.awaitPageAnswer()
+      const full = backend.answerFrame([providerKey], { search: 'Google' })
+      backend.receive(full.type, full.data)
+
+      const { controller } = mountTable(backend)
+      expect(controller.appliedWindowRevision.get()).toBe(0)
+      expect(backend.viewports()).toHaveLength(asks + 1)
+      expect(backend.lastViewport()?.filter).toEqual({ search: 'Google' })
+    },
+  )
+
+  it('shows a window refused after a page refusal and asks once it recovers', () => {
+    const { backend } = harness()
+    backend.pages.denyCurrentPage()
+    backend.pages.awaitPageAnswer()
+    backend.refuseSubscription()
+
+    const { controller, windows } = mountTable(backend)
+    expect(controller.frame.refusal.get()).toBe('internal_error')
+    expect(backend.viewports()).toEqual([])
+
+    backend.answerWindow([providerKey], null)
+    expect(controller.appliedWindowRevision.get()).toBe(0)
+    expect(backend.viewports()).toHaveLength(1)
+    backend.answerWindow([providerKey])
+    expect(controller.frame.refusal.get()).toBeNull()
+    expect(controller.appliedWindowRevision.get()).toBe(1)
+    windows.openReset(providerKey.code)
+    expect(backend.actionsSent()).toHaveLength(1)
+  })
+
   it.each([
     ['before', 'filter'],
     ['after', 'filter'],

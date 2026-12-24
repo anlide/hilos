@@ -260,10 +260,12 @@ export interface RetainedTableWindow {
 }
 
 interface PageWindowReceivers {
+  /** Unconfirmed: a request in flight may have moved the server off the result's controls. */
   answer(
     signal: ProjectSignal,
     isCurrent: () => boolean,
     result?: RetainedTableWindow,
+    unconfirmed?: boolean,
   ): void
   window(
     signal: TableWindowSignal,
@@ -771,6 +773,14 @@ export class HilosConnection {
   private readonly pageFrames = new Map<string, ProjectSignal>()
   private retainedServiceKeysWindow?: RetainedTableWindow
   private serviceKeysViewportRequest?: ServiceKeysViewportRequest
+  /**
+   * The openings whose Service keys window is no longer cold: the tab sent its controls,
+   * or a window arrived. It belongs to the opening rather than to the result above, so an
+   * access wait or a page refusal that drops the result leaves this knowledge standing.
+   */
+  private readonly warmServiceKeysOpenings = new WeakSet<
+    NonNullable<PageSubscriptionAttempt['serviceKeys']>
+  >()
 
   constructor(options: HilosConnectionOptions) {
     this.url = options.url
@@ -1098,7 +1108,10 @@ export class HilosConnection {
         ownsWindow() &&
         isSection() &&
         (!retained || currentResult() === retained)
-      receive.answer(signal, isCurrent, retained)
+      const unconfirmed =
+        retained?.descriptor !== undefined &&
+        this.knownServiceKeysDescriptor(retained) === undefined
+      receive.answer(signal, isCurrent, retained, unconfirmed)
       if (isCurrent() && currentResult()?.answer === signal) {
         this.clearTableWindowContinuation(tableKey, source)
       }
@@ -1451,6 +1464,9 @@ export class HilosConnection {
     return {
       descriptor: snapshot,
       remember: () => {
+        if (attempt.serviceKeys) {
+          this.warmServiceKeysOpenings.add(attempt.serviceKeys)
+        }
         if (
           !isCurrent() ||
           this.currentServiceKeysViewportRequest() !== previous
@@ -1997,11 +2013,17 @@ export class HilosConnection {
       previous?.opening ??
       serviceKeys?.opening ??
       (window && { sort: window.sort, limit: window.limit })
+    const isCold =
+      serviceKeys !== undefined &&
+      serviceKeys.reported === undefined &&
+      !this.warmServiceKeysOpenings.has(serviceKeys)
     const requested = previous
       ? this.knownServiceKeysDescriptor(previous)
-      : serviceKeys?.isOpening()
-        ? (serviceKeys.reported ?? null)
-        : undefined
+      : isCold
+        ? null
+        : serviceKeys?.isOpening()
+          ? (serviceKeys.reported ?? null)
+          : undefined
     const applied = window && {
       filter: window.filter,
       sort: window.sort,
@@ -2016,6 +2038,9 @@ export class HilosConnection {
             pageIndex: null,
           }
         : requested
+    if (serviceKeys && descriptor !== null) {
+      this.warmServiceKeysOpenings.add(serviceKeys)
+    }
     this.retainedServiceKeysWindow = {
       answer,
       opening,
@@ -2056,7 +2081,16 @@ export class HilosConnection {
     const descriptor = this.knownServiceKeysDescriptor(result)
     this.retainedServiceKeysWindow =
       descriptor === undefined
-        ? { ...result, window: undefined, status: { kind: 'awaitingWindow' } }
+        ? {
+            ...result,
+            // A table whose refusal named no opening learns here what to ask with.
+            opening: result.opening ?? {
+              sort: signal.data.sort,
+              limit: signal.data.limit,
+            },
+            window: undefined,
+            status: { kind: 'awaitingWindow' },
+          }
         : {
             ...result,
             window: signal.data,

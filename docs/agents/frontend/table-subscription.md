@@ -176,6 +176,11 @@ filter must structurally match the new controller's `openingFilter`, while the
 current filter may include a user search or period. Navigation and refusal
 discard the continuation. If the mounted controller consumes the answer before
 unmount, the connection clears the continuation. No additional store is used.
+The Service keys table can also inherit the window. While a request for other
+controls is in flight, the new table draws matching inherited rows without
+publishing `appliedWindowRevision` and confirms them with one request of its own.
+An opening that neither sent controls nor received a window stays cold through
+the wait: a repeated refusal is shown as one, and a server `table_window` ends it.
 
 Initial facet and rendered declarations use the existing hooks once when the
 opening is accepted, including recovery after a first refusal. A mismatched

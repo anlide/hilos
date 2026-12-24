@@ -280,6 +280,7 @@ export function bindTableViewportInternal(
     signal: ProjectSignal,
     ownsDelivery = () => true,
     retained?: RetainedTableWindow,
+    unconfirmed = false,
   ) => {
     if (signal.type !== SIGNAL_TYPE_PAGE_RESPONSE) return
     const data = signal.data as PageResponseWire
@@ -303,9 +304,14 @@ export function bindTableViewportInternal(
     if (!section && !sectionRefusal) return
 
     const matches = !retained || matchesWindow(retained)
-    const recovery = matches ? retained?.window : undefined
-    const status = matches ? retained?.status : undefined
-    const refusal = matches
+    // Rows for these controls stay on screen, but only this table's own request
+    // can say which window the server holds after the request in flight.
+    const showsUnconfirmed =
+      unconfirmed && matches && retained?.status.kind !== 'refused'
+    const isResult = matches && !unconfirmed
+    const recovery = isResult || showsUnconfirmed ? retained?.window : undefined
+    const status = isResult ? retained?.status : undefined
+    const refusal = isResult
       ? status?.kind === 'refused'
         ? status.errorCode
         : sectionRefusal?.errorCode
@@ -313,8 +319,8 @@ export function bindTableViewportInternal(
     const window = recovery ?? section
     const controls = (recovery && retained?.descriptor) || section
     let mode: TableWindowApplication['mode']
-    if (display) mode = 'display'
-    else if (section && !matches) mode = 'correct'
+    if (display || showsUnconfirmed) mode = 'display'
+    else if (section && !isResult) mode = 'correct'
     else if (section && refusal !== undefined) mode = 'controls'
     const correction =
       mode === 'correct' && retained ? openingControls(retained) : undefined
@@ -365,8 +371,16 @@ export function bindTableViewportInternal(
         }
         if (!isCurrent()) return
         if (!recovery && refusal !== undefined) sink.ingestRefusal(refusal)
-        if (isCurrent() && sectionRefusal && retained && !matches) {
-          sink[correctTableWindow]?.(openingControls(retained))
+        if (
+          isCurrent() &&
+          retained &&
+          (showsUnconfirmed || (sectionRefusal && !isResult))
+        ) {
+          const asked = sink[correctTableWindow]?.(openingControls(retained))
+          // A cold table that cannot ask would wait forever: the refusal is its answer.
+          if (asked === false && sectionRefusal) {
+            sink.ingestRefusal(sectionRefusal.errorCode)
+          }
         }
         if (!subscriptionConfirmed && isCurrent()) {
           connection.clearTableWindowContinuation?.(address.tableKey, sink)

@@ -450,7 +450,7 @@ export interface TableWindowSink extends TableWindowDescriptorSource {
   [correctTableWindow]?(
     opening?: { sort: TableSortOrder | undefined; limit: number },
     requestId?: string,
-  ): void
+  ): boolean
   /** Reject stale tracked replies before any normalization or presentation writes. */
   acceptsWindowResponse?(requestId?: string): boolean
   /** End the local request epoch when its socket, scope or mount leaves. */
@@ -1991,19 +1991,24 @@ export class TableViewportController<R> implements TableWindowSink {
     )
   }
 
-  /** Request this controller's controls after a result it cannot apply. */
+  /**
+   * Request this controller's controls after a result it cannot apply.
+   *
+   * @return False only when a cold controller has no opening order and size to ask with.
+   */
   [correctTableWindow](
     opening?: { sort: TableSortOrder | undefined; limit: number },
     requestId?: string,
-  ): void {
+  ): boolean {
     if (requestId !== undefined) this.completeWindowRequest(requestId, false)
-    if (this.windowRequestPending || this.disposed) return
+    if (this.windowRequestPending || this.disposed) return true
     if (!this.openingOrderKnown.get()) {
-      if (!opening) return
+      if (!opening) return false
       this.learnOpeningControls(opening.sort, opening.limit)
       this.openingOrderKnown.set(true)
     }
     if (this.windowApplication?.isCurrent() !== false) this.send()
+    return true
   }
 
   /** Whether the current viewport request still awaits its matching outcome. */
