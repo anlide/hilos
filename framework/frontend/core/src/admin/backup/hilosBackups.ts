@@ -23,7 +23,7 @@ import {
 import { type HilosConnection } from '../../connection/HilosConnection.js'
 import { formatBytes } from '../../format/bytes.js'
 import { formatDurationShort } from '../../format/duration.js'
-import { formatMoment } from '../../format/moment.js'
+import { formatCalendarMonth, formatMoment } from '../../format/moment.js'
 import { resolveHilosPath } from '../../routing/hilosAdmin.js'
 import { HilosPages } from '../../routing/hilosPages.js'
 import {
@@ -796,8 +796,9 @@ export function isBackupShipFailed(row: HilosBackupRow): boolean {
 
 /**
  * A completed full copy published without one or more journal archive months — the
- * only status the views mark beside the success badge, with the button that opens the
- * list of those months. The single source the three share.
+ * only status the views put a second badge to, beside the success one or under it. That
+ * badge is itself the button that opens the list of those months. The single source the
+ * three share.
  *
  * @param row The backup row to test.
  */
@@ -806,19 +807,66 @@ export function isBackupJournalArchiveIncomplete(row: HilosBackupRow): boolean {
 }
 
 /**
- * One line of the journal archive dialog: the month as its `YYYY-MM` key, kept
- * verbatim — it is a UTC calendar month, not a moment to format for the reader —
- * and why its file was not taken. Shared by the three views so the list cannot
- * drift between them.
+ * The visible caption of the journal badge: how many archive months the copy is short
+ * of, behind a minus sign (U+2212) rather than a hyphen.
  *
- * @param omission The omitted month to describe.
+ * @param row The backup row the badge stands in.
  */
-export function formatBackupJournalArchiveOmission(
+export function formatBackupJournalArchiveBadge(row: HilosBackupRow): string {
+  const count = row.journalArchiveOmissions.length
+
+  return `−${count} journal ${count === 1 ? 'month' : 'months'}`
+}
+
+/**
+ * The accessible name of the journal badge and its tooltip, one sentence for both: the
+ * visible caption, then what pressing it does.
+ *
+ * @param row The backup row the badge stands in.
+ */
+export function formatBackupJournalArchiveBadgeName(
+  row: HilosBackupRow,
+): string {
+  return `${formatBackupJournalArchiveBadge(row)}: show which are missing`
+}
+
+/**
+ * The paragraph that opens the journal dialog: the copy is good, and what a restore
+ * from it leaves the system without.
+ *
+ * @param row The backup row the dialog was opened from.
+ */
+export function formatBackupJournalArchiveNotice(row: HilosBackupRow): string {
+  const count = row.journalArchiveOmissions.length
+  const missing =
+    count === 1
+      ? '1 month of the journal archive is not in it'
+      : `${count} months of the journal archive are not in it`
+
+  return `This copy is intact and can be restored. But ${missing}: after a restore from this copy, the system will not have ${count === 1 ? 'it' : 'them'} either.`
+}
+
+/**
+ * The omitted month in words. It is a UTC calendar month, not a moment, so no time zone
+ * applies; a key that does not read as `YYYY-MM` is shown as it came.
+ *
+ * @param omission The omitted month to name.
+ */
+export function formatBackupJournalArchiveMonth(
   omission: HilosBackupJournalArchiveOmission,
 ): string {
-  const cause = omission.reason === 'damaged' ? 'file damaged' : 'file missing'
+  return formatCalendarMonth(omission.month) ?? omission.month
+}
 
-  return `${omission.month} — Not included (${cause})`
+/**
+ * Why the copy did not take the file of an omitted month, in words.
+ *
+ * @param omission The omitted month to explain.
+ */
+export function formatBackupJournalArchiveReason(
+  omission: HilosBackupJournalArchiveOmission,
+): string {
+  return omission.reason === 'damaged' ? 'file damaged' : 'file missing'
 }
 
 /**
@@ -1123,7 +1171,6 @@ const BACKUPS_COLUMNS: HilosTableColumnOf<HilosBackupRow>[] = [
     key: BACKUP_CREATED_AT_FIELD,
     label: 'Date',
     sortable: true,
-    cellClass: 'text-nowrap',
     // The node holding an archive out of reach is named here; every other cell grays
     // out by the same field, and one column naming it is what the comparison needs.
     reads: [BACKUP_HOLDER_NODE_FIELD, BACKUP_HOLDER_NODE_NAME_FIELD],
@@ -1161,7 +1208,8 @@ const BACKUPS_COLUMNS: HilosTableColumnOf<HilosBackupRow>[] = [
     key: BACKUP_STATUS_FIELD,
     label: 'Status',
     sortable: true,
-    // The months a completed full copy was published without, behind a button beside the badge.
+    // The months a completed full copy was published without, behind the badge that is a
+    // button and stands beside the status or under it.
     reads: [BACKUP_FINISHED_FIELD, BACKUP_JOURNAL_ARCHIVE_OMISSIONS_FIELD],
   },
   {

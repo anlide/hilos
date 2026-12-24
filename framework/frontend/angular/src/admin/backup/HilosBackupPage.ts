@@ -43,7 +43,11 @@ import {
   createHilosBackupsTable,
   formatBackupDuration,
   formatBackupChecksum,
-  formatBackupJournalArchiveOmission,
+  formatBackupJournalArchiveBadge,
+  formatBackupJournalArchiveBadgeName,
+  formatBackupJournalArchiveMonth,
+  formatBackupJournalArchiveNotice,
+  formatBackupJournalArchiveReason,
   formatBackupOutOfReach,
   formatBackupShipping,
   formatBackupRunCaption,
@@ -247,8 +251,9 @@ import {
             [class.text-body-secondary]="isOutOfReach(row)"
             data-id="hilos-backup-created-at"
           >
-            {{ formatTime(row.createdAt) }}
+            <span class="text-nowrap">{{ formatTime(row.createdAt) }}</span>
             @if (row.holderNode !== null) {
+              {{ ' ' }}
               <span
                 class="badge text-bg-secondary"
                 [attr.title]="formatOutOfReach(row)"
@@ -309,25 +314,27 @@ import {
           }}</span>
         </ng-template>
         <ng-template hilosTableCell="status" let-row>
-          <div
-            style="min-width: 10rem"
-            [class.text-body-secondary]="isOutOfReach(row)"
-          >
-            @if (row.finished === true) {
-              <span class="badge text-bg-success">{{ row.status }}</span>
-            } @else {
-              <span class="badge text-bg-danger">{{ row.status }}</span>
-            }
-            @if (isJournalArchiveIncomplete(row)) {
-              <button
-                type="button"
-                class="btn btn-sm btn-outline-secondary ms-1"
-                [attr.data-id]="'hilos-backup-journal-archive-' + row.id"
-                (click)="openJournalArchive(row)"
-              >
-                Journal archive incomplete
-              </button>
-            }
+          <div [class.text-body-secondary]="isOutOfReach(row)">
+            <span class="d-inline-flex flex-wrap align-items-center gap-1">
+              @if (row.finished === true) {
+                <span class="badge text-bg-success">{{ row.status }}</span>
+              } @else {
+                <span class="badge text-bg-danger">{{ row.status }}</span>
+              }
+              @if (isJournalArchiveIncomplete(row)) {
+                <button
+                  type="button"
+                  class="badge text-bg-warning border-0"
+                  [attr.title]="formatJournalArchiveBadgeName(row)"
+                  [attr.aria-label]="formatJournalArchiveBadgeName(row)"
+                  [attr.data-id]="'hilos-backup-journal-archive-' + row.id"
+                  (click)="openJournalArchive(row)"
+                >
+                  <i class="bi bi-journal-x me-1" aria-hidden="true"></i
+                  >{{ formatJournalArchiveBadge(row) }}
+                </button>
+              }
+            </span>
           </div>
         </ng-template>
         <ng-template hilosTableCell="restoreOutcome" let-row>
@@ -562,14 +569,26 @@ import {
         [title]="journalArchiveTitle()"
         initialFocus="dialog"
       >
-        <ul class="mb-0" data-id="hilos-backup-journal-archive-months">
-          @for (
-            omission of journalArchiveRow()?.journalArchiveOmissions ?? [];
-            track omission.month
-          ) {
-            <li>{{ formatJournalArchiveOmission(omission) }}</li>
-          }
-        </ul>
+        @if (journalArchiveRow(); as row) {
+          <p class="mb-2">{{ formatJournalArchiveNotice(row) }}</p>
+          <ul class="list-group" data-id="hilos-backup-journal-archive-months">
+            @for (
+              omission of row.journalArchiveOmissions;
+              track omission.month
+            ) {
+              <li
+                class="list-group-item d-flex justify-content-between gap-3 px-2 py-1"
+              >
+                <span class="fw-medium">{{
+                  formatJournalArchiveMonth(omission)
+                }}</span>
+                <span class="text-body-secondary text-end">{{
+                  formatJournalArchiveReason(omission)
+                }}</span>
+              </li>
+            }
+          </ul>
+        }
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
@@ -815,8 +834,14 @@ export class HilosBackupPage {
   protected readonly isShipFailed = isBackupShipFailed
   protected readonly isJournalArchiveIncomplete =
     isBackupJournalArchiveIncomplete
-  protected readonly formatJournalArchiveOmission =
-    formatBackupJournalArchiveOmission
+  protected readonly formatJournalArchiveBadge = formatBackupJournalArchiveBadge
+  protected readonly formatJournalArchiveBadgeName =
+    formatBackupJournalArchiveBadgeName
+  protected readonly formatJournalArchiveNotice =
+    formatBackupJournalArchiveNotice
+  protected readonly formatJournalArchiveMonth = formatBackupJournalArchiveMonth
+  protected readonly formatJournalArchiveReason =
+    formatBackupJournalArchiveReason
   protected readonly isOutOfReach = isBackupOutOfReach
   protected readonly formatOutOfReach = formatBackupOutOfReach
   protected readonly formatNodeLabel = formatHilosNodeLabel
@@ -900,16 +925,14 @@ export class HilosBackupPage {
   })
 
   // Journal archive dialog: the months a completed full copy was published without,
-  // each with why its file was not taken. The status stays success; the button beside
-  // it is what says the copy is short of them.
+  // each with why its file was not taken. The status stays success; the badge beside it
+  // or under it, itself the button, is what says the copy is short of them.
   protected readonly journalArchiveOpen = signal(false)
   protected readonly journalArchiveRow = signal<HilosBackupRow | null>(null)
   protected readonly journalArchiveTitle = computed(() => {
     const row = this.journalArchiveRow()
 
-    return row
-      ? `Journal archive incomplete · ${row.id}`
-      : 'Journal archive incomplete'
+    return row ? `Journal incomplete · ${row.id}` : 'Journal incomplete'
   })
 
   // Restore dialog: the destructive one. Confirmation is typing the archive's id —

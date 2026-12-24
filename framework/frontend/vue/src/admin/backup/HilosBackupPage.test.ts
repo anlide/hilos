@@ -963,9 +963,12 @@ describe('HilosBackupPage journal archive incomplete', () => {
     const row = `table [data-id="hilos-table-row-${INCOMPLETE_ID}"]`
     const card = `[data-id="hilos-table-card-${INCOMPLETE_ID}"]`
     for (const projection of [row, card]) {
-      expect(opener(projection, INCOMPLETE_ID)?.textContent?.trim()).toBe(
-        'Journal archive incomplete',
+      const badge = opener(projection, INCOMPLETE_ID)
+      expect(badge?.textContent?.trim()).toBe('−2 journal months')
+      expect(badge?.getAttribute('aria-label')).toBe(
+        '−2 journal months: show which are missing',
       )
+      expect(badge?.title).toBe(badge?.getAttribute('aria-label'))
       expect(document.querySelector(projection)?.textContent).toContain(
         'success',
       )
@@ -995,18 +998,23 @@ describe('HilosBackupPage journal archive incomplete', () => {
 
       const dialog = modal()
       expect(dialog?.getAttribute('aria-label')).toBe(
-        `Journal archive incomplete · ${INCOMPLETE_ID}`,
+        `Journal incomplete · ${INCOMPLETE_ID}`,
       )
       expect(document.activeElement).toBe(dialog)
+      expect(dialog?.textContent).toContain(
+        'This copy is intact and can be restored. But 2 months of the journal archive are not in it: after a restore from this copy, the system will not have them either.',
+      )
       expect(
         [
           ...(dialog?.querySelectorAll(
             '[data-id="hilos-backup-journal-archive-months"] li',
           ) ?? []),
-        ].map((item) => item.textContent?.trim()),
+        ].map((item) =>
+          [...item.children].map((part) => part.textContent?.trim()),
+        ),
       ).toEqual([
-        '2026-03 — Not included (file missing)',
-        '2026-07 — Not included (file damaged)',
+        ['March 2026', 'file missing'],
+        ['July 2026', 'file damaged'],
       ])
       ;(
         dialog?.querySelector(

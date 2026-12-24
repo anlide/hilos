@@ -10,7 +10,11 @@ import {
   formatBackupShipping,
   formatBackupDuration,
   formatBackupEta,
-  formatBackupJournalArchiveOmission,
+  formatBackupJournalArchiveBadge,
+  formatBackupJournalArchiveBadgeName,
+  formatBackupJournalArchiveMonth,
+  formatBackupJournalArchiveNotice,
+  formatBackupJournalArchiveReason,
   formatBackupProgressLabel,
   formatBackupRunCaption,
   formatBackupRunTitle,
@@ -1906,20 +1910,47 @@ describe('isBackupJournalArchiveIncomplete', () => {
   })
 })
 
-describe('formatBackupJournalArchiveOmission', () => {
-  it('names the month as it is and the reason its file was not taken', () => {
+describe('the words of an incomplete journal archive', () => {
+  const missing = { month: '2026-03', reason: 'missing' } as const
+  const damaged = { month: '2026-07', reason: 'damaged' } as const
+  const shortOfOne = row({ journalArchiveOmissions: [missing] })
+  const shortOfTwo = row({ journalArchiveOmissions: [missing, damaged] })
+
+  it('counts the omitted months on the badge', () => {
+    expect(formatBackupJournalArchiveBadge(shortOfOne)).toBe('−1 journal month')
+    expect(formatBackupJournalArchiveBadge(shortOfTwo)).toBe(
+      '−2 journal months',
+    )
+  })
+
+  it('names the badge by its caption and what pressing it shows', () => {
+    expect(formatBackupJournalArchiveBadgeName(shortOfOne)).toBe(
+      '−1 journal month: show which are missing',
+    )
+    expect(formatBackupJournalArchiveBadgeName(shortOfTwo)).toBe(
+      '−2 journal months: show which are missing',
+    )
+  })
+
+  it('says what a restore leaves the system without, for one month and for several', () => {
+    expect(formatBackupJournalArchiveNotice(shortOfOne)).toBe(
+      'This copy is intact and can be restored. But 1 month of the journal archive is not in it: after a restore from this copy, the system will not have it either.',
+    )
+    expect(formatBackupJournalArchiveNotice(shortOfTwo)).toBe(
+      'This copy is intact and can be restored. But 2 months of the journal archive are not in it: after a restore from this copy, the system will not have them either.',
+    )
+  })
+
+  it('names the month in words, and a key it cannot read as it came', () => {
+    expect(formatBackupJournalArchiveMonth(missing)).toBe('March 2026')
     expect(
-      formatBackupJournalArchiveOmission({
-        month: '2026-03',
-        reason: 'missing',
-      }),
-    ).toBe('2026-03 — Not included (file missing)')
-    expect(
-      formatBackupJournalArchiveOmission({
-        month: '2026-07',
-        reason: 'damaged',
-      }),
-    ).toBe('2026-07 — Not included (file damaged)')
+      formatBackupJournalArchiveMonth({ month: '2026-3', reason: 'missing' }),
+    ).toBe('2026-3')
+  })
+
+  it('names why the file of the month was not taken', () => {
+    expect(formatBackupJournalArchiveReason(missing)).toBe('file missing')
+    expect(formatBackupJournalArchiveReason(damaged)).toBe('file damaged')
   })
 })
 

@@ -47,7 +47,11 @@ import {
   formatBackupChecksum,
   formatBackupShipping,
   formatBackupDuration,
-  formatBackupJournalArchiveOmission,
+  formatBackupJournalArchiveBadge,
+  formatBackupJournalArchiveBadgeName,
+  formatBackupJournalArchiveMonth,
+  formatBackupJournalArchiveNotice,
+  formatBackupJournalArchiveReason,
   formatBackupOutOfReach,
   formatBackupRunCaption,
   formatBackupRunTitle,
@@ -159,8 +163,9 @@ function progressBar(
 
 /**
  * The backup status cell: a success badge or a failure badge, every row having ended,
- * and beside the success of a full copy published without journal archive months the
- * button that lists them.
+ * and beside the success of a full copy published without journal archive months, or
+ * under it where the cell is tight, the badge that says how many and, being a button,
+ * lists them.
  *
  * @param row The backup row to draw.
  * @param openJournalArchive Opens the dialog listing the months the copy left out.
@@ -170,7 +175,7 @@ function statusCell(
   openJournalArchive: (row: HilosBackupRow) => void,
 ) {
   return (
-    <>
+    <span className="d-inline-flex flex-wrap align-items-center gap-1">
       {row.finished === true ? (
         <span className="badge text-bg-success">{row.status}</span>
       ) : (
@@ -179,14 +184,17 @@ function statusCell(
       {isBackupJournalArchiveIncomplete(row) ? (
         <button
           type="button"
-          className="btn btn-sm btn-outline-secondary ms-1"
+          className="badge text-bg-warning border-0"
+          title={formatBackupJournalArchiveBadgeName(row)}
+          aria-label={formatBackupJournalArchiveBadgeName(row)}
           data-id={`hilos-backup-journal-archive-${row.id}`}
           onClick={() => openJournalArchive(row)}
         >
-          Journal archive incomplete
+          <i className="bi bi-journal-x me-1" aria-hidden="true" />
+          {formatBackupJournalArchiveBadge(row)}
         </button>
       ) : null}
-    </>
+    </span>
   )
 }
 
@@ -330,8 +338,8 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
   }
 
   // Journal archive dialog: the months a completed full copy was published without,
-  // each with why its file was not taken. The status stays success; the button beside
-  // it is what says the copy is short of them.
+  // each with why its file was not taken. The status stays success; the badge beside it
+  // or under it, itself the button, is what says the copy is short of them.
   const [journalArchiveOpen, setJournalArchiveOpen] = useState(false)
   const [journalArchiveRow, setJournalArchiveRow] =
     useState<HilosBackupRow | null>(null)
@@ -543,7 +551,9 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
               className={outOfReachClass(row)}
               data-id="hilos-backup-created-at"
             >
-              {formatMoment(row.createdAt, { kind: 'dateTime' }) ?? '—'}
+              <span className="text-nowrap">
+                {formatMoment(row.createdAt, { kind: 'dateTime' }) ?? '—'}
+              </span>
               {row.holderNode !== null ? (
                 <>
                   {' '}
@@ -620,7 +630,7 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
             </span>
           ),
           [BACKUP_STATUS_FIELD]: (row) => (
-            <div className={outOfReachClass(row)} style={{ minWidth: '10rem' }}>
+            <div className={outOfReachClass(row)}>
               {statusCell(row, openJournalArchive)}
             </div>
           ),
@@ -831,8 +841,8 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
         open={journalArchiveOpen}
         title={
           journalArchiveRow
-            ? `Journal archive incomplete · ${journalArchiveRow.id}`
-            : 'Journal archive incomplete'
+            ? `Journal incomplete · ${journalArchiveRow.id}`
+            : 'Journal incomplete'
         }
         initialFocus="dialog"
         onClose={() => setJournalArchiveOpen(false)}
@@ -847,15 +857,31 @@ export function HilosBackupPage({ context }: HilosBackupPageProps) {
           </button>
         )}
       >
-        <ul className="mb-0" data-id="hilos-backup-journal-archive-months">
-          {(journalArchiveRow?.journalArchiveOmissions ?? []).map(
-            (omission) => (
-              <li key={omission.month}>
-                {formatBackupJournalArchiveOmission(omission)}
-              </li>
-            ),
-          )}
-        </ul>
+        {journalArchiveRow !== null ? (
+          <>
+            <p className="mb-2">
+              {formatBackupJournalArchiveNotice(journalArchiveRow)}
+            </p>
+            <ul
+              className="list-group"
+              data-id="hilos-backup-journal-archive-months"
+            >
+              {journalArchiveRow.journalArchiveOmissions.map((omission) => (
+                <li
+                  key={omission.month}
+                  className="list-group-item d-flex justify-content-between gap-3 px-2 py-1"
+                >
+                  <span className="fw-medium">
+                    {formatBackupJournalArchiveMonth(omission)}
+                  </span>
+                  <span className="text-body-secondary text-end">
+                    {formatBackupJournalArchiveReason(omission)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
       </HilosModal>
 
       <HilosModal

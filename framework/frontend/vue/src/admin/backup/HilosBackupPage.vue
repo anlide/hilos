@@ -38,7 +38,11 @@ import {
   formatBackupDuration,
   formatBackupProgressLabel,
   formatBackupRunCaption,
-  formatBackupJournalArchiveOmission,
+  formatBackupJournalArchiveBadge,
+  formatBackupJournalArchiveBadgeName,
+  formatBackupJournalArchiveMonth,
+  formatBackupJournalArchiveNotice,
+  formatBackupJournalArchiveReason,
   formatBackupRunTitle,
   formatBackupSize,
   formatRestoreCliCommand,
@@ -307,8 +311,8 @@ function openShipError(row: HilosBackupRow): void {
 }
 
 // Journal archive dialog: the months a completed full copy was published without,
-// each with why its file was not taken. The status stays success; the button beside
-// it is what says the copy is short of them.
+// each with why its file was not taken. The status stays success; the badge beside it
+// or under it, itself the button, is what says the copy is short of them.
 const journalArchiveOpen = ref(false)
 const journalArchiveRow = ref<HilosBackupRow | null>(null)
 
@@ -496,8 +500,9 @@ function openOutcome(row: HilosBackupRow): void {
       }}</template>
       <template #cell-createdAt="{ row }">
         <span :class="outOfReachClass(row)" data-id="hilos-backup-created-at">
-          {{ time(row.createdAt) }}
+          <span class="text-nowrap">{{ time(row.createdAt) }}</span>
           <template v-if="row.holderNode !== null">
+            {{ ' ' }}
             <span
               class="badge text-bg-secondary"
               :title="formatBackupOutOfReach(row) ?? undefined"
@@ -563,20 +568,25 @@ function openOutcome(row: HilosBackupRow): void {
         }}</span>
       </template>
       <template #cell-status="{ row }">
-        <div style="min-width: 10rem" :class="outOfReachClass(row)">
-          <span v-if="row.finished === true" class="badge text-bg-success">{{
-            row.status
-          }}</span>
-          <span v-else class="badge text-bg-danger">{{ row.status }}</span>
-          <button
-            v-if="isBackupJournalArchiveIncomplete(row)"
-            type="button"
-            class="btn btn-sm btn-outline-secondary ms-1"
-            :data-id="`hilos-backup-journal-archive-${row.id}`"
-            @click="openJournalArchive(row)"
-          >
-            Journal archive incomplete
-          </button>
+        <div :class="outOfReachClass(row)">
+          <span class="d-inline-flex flex-wrap align-items-center gap-1">
+            <span v-if="row.finished === true" class="badge text-bg-success">{{
+              row.status
+            }}</span>
+            <span v-else class="badge text-bg-danger">{{ row.status }}</span>
+            <button
+              v-if="isBackupJournalArchiveIncomplete(row)"
+              type="button"
+              class="badge text-bg-warning border-0"
+              :title="formatBackupJournalArchiveBadgeName(row)"
+              :aria-label="formatBackupJournalArchiveBadgeName(row)"
+              :data-id="`hilos-backup-journal-archive-${row.id}`"
+              @click="openJournalArchive(row)"
+            >
+              <i class="bi bi-journal-x me-1" aria-hidden="true"></i
+              >{{ formatBackupJournalArchiveBadge(row) }}
+            </button>
+          </span>
         </div>
       </template>
       <template #cell-restoreOutcome="{ row }">
@@ -792,19 +802,30 @@ function openOutcome(row: HilosBackupRow): void {
       v-model="journalArchiveOpen"
       :title="
         journalArchiveRow
-          ? `Journal archive incomplete · ${journalArchiveRow.id}`
-          : 'Journal archive incomplete'
+          ? `Journal incomplete · ${journalArchiveRow.id}`
+          : 'Journal incomplete'
       "
       initial-focus="dialog"
     >
-      <ul class="mb-0" data-id="hilos-backup-journal-archive-months">
-        <li
-          v-for="omission in journalArchiveRow?.journalArchiveOmissions ?? []"
-          :key="omission.month"
-        >
-          {{ formatBackupJournalArchiveOmission(omission) }}
-        </li>
-      </ul>
+      <template v-if="journalArchiveRow">
+        <p class="mb-2">
+          {{ formatBackupJournalArchiveNotice(journalArchiveRow) }}
+        </p>
+        <ul class="list-group" data-id="hilos-backup-journal-archive-months">
+          <li
+            v-for="omission in journalArchiveRow.journalArchiveOmissions"
+            :key="omission.month"
+            class="list-group-item d-flex justify-content-between gap-3 px-2 py-1"
+          >
+            <span class="fw-medium">{{
+              formatBackupJournalArchiveMonth(omission)
+            }}</span>
+            <span class="text-body-secondary text-end">{{
+              formatBackupJournalArchiveReason(omission)
+            }}</span>
+          </li>
+        </ul>
+      </template>
       <template #actions="{ requestClose }">
         <button
           type="button"
