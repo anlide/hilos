@@ -8,6 +8,7 @@ use Hilos\Auth\Session\SessionCookieName;
 use Hilos\Auth\Session\SessionToken;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\HilosHttpHeaders;
 use Hilos\Constants\TimeConstants;
@@ -36,7 +37,8 @@ use Throwable;
  * in may not touch. The router answers it with a {@see ParkedHttpRequest} instead of a response,
  * and the connection parks until the agent's reply arrives
  * (docs/agents/architecture/agent-http-routes.md). A mounted MCP address parks only what was sent
- * to an address of this installation; the rest the router refuses itself.
+ * to an address of this installation; the rest the router refuses itself. The same goes for a GET or
+ * DELETE to the mounted Site MCP address that no route of the project answers.
  */
 class HttpRouter
 {
@@ -187,6 +189,10 @@ class HttpRouter
      * parking it: a Host outside the list is answered 421, a listed Host with an Origin outside the
      * list 403, and the agent receives neither. The list is parsed from the environment in memory.
      *
+     * A GET or DELETE without a route is answered 404 except at the mounted Site MCP address: there
+     * the same check comes first, and a request that passes it is answered 405 with the methods the
+     * address does serve.
+     *
      * @param array<string, mixed> $request Request data (method, path, etc.)
      * @param ?string $clientIp Address the request came from, for its analytics record alone; null when unknown or not recorded
      * @return array{status: int, headers: array<string, string>, body: string}|ParkedHttpRequest HTTP
@@ -223,37 +229,23 @@ class HttpRouter
         );
 
         if ($route === null) {
-            $response = [
+            $response = $this->siteMcpMethodRefusal($method, $path, $headers) ?? [
                 HttpConstants::RESPONSE_KEY_STATUS => HttpConstants::HTTP_NOT_FOUND,
                 HttpConstants::RESPONSE_KEY_HEADERS => [HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON],
                 HttpConstants::RESPONSE_KEY_BODY => json_encode(['error' => 'Not Found']),
             ];
-            Hilos::$ac?->finishApiRequest($analytics, HttpConstants::HTTP_NOT_FOUND, 0);
-            $this->traffic->recordUnrouted(HttpConstants::HTTP_NOT_FOUND, 0, time());
+            Hilos::$ac?->finishApiRequest($analytics, $response[HttpConstants::RESPONSE_KEY_STATUS], 0);
+            $this->traffic->recordUnrouted($response[HttpConstants::RESPONSE_KEY_STATUS], 0, time());
             return $response;
         }
 
         $agentRoute = $this->agentRoutes[$route['method']][$route['path']] ?? null;
         if ($agentRoute !== null) {
-            $refusalStatus = $this->isMcpRoute($route['method'], $route['path'])
-                ? InstallationOrigins::fromEnv()->httpRefusalStatus(
-                    HttpHeaderHelper::get($headers, HttpConstants::HEADER_HOST),
-                    HttpHeaderHelper::get($headers, HttpConstants::HEADER_ORIGIN),
-                    true,
-                )
-                : null;
-            if ($refusalStatus !== null) {
-                $response = [
-                    HttpConstants::RESPONSE_KEY_STATUS => $refusalStatus,
-                    HttpConstants::RESPONSE_KEY_HEADERS => [
-                        HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON,
-                        HttpConstants::HEADER_CACHE_CONTROL => HttpConstants::CACHE_CONTROL_NO_STORE,
-                    ],
-                    HttpConstants::RESPONSE_KEY_BODY => json_encode(['error' => HttpConstants::HTTP_STATUS_TEXTS[$refusalStatus]]),
-                ];
-                Hilos::$ac?->finishApiRequest($analytics, $refusalStatus, 0);
-                $this->traffic->record($route['method'], $route['path'], $refusalStatus, 0, time());
-                return $response;
+            $refusal = $this->isMcpRoute($route['method'], $route['path']) ? self::mcpAddressRefusal($headers) : null;
+            if ($refusal !== null) {
+                Hilos::$ac?->finishApiRequest($analytics, $refusal[HttpConstants::RESPONSE_KEY_STATUS], 0);
+                $this->traffic->record($route['method'], $route['path'], $refusal[HttpConstants::RESPONSE_KEY_STATUS], 0, time());
+                return $refusal;
             }
 
             $post = $route['method'] === HttpConstants::METHOD_POST;
@@ -308,6 +300,77 @@ class HttpRouter
         } finally {
             Hilos::$ac?->clearApiRequestCapture();
         }
+    }
+
+    /**
+     * Answers a GET or DELETE that no route claims at the address where the Site MCP server is mounted.
+     *
+     * The server speaks only in answers to POST: it opens no event stream and issues no session to end.
+     *
+     * @param string $method Request method
+     * @param string $path Request path
+     * @param array<string, mixed> $headers Request headers
+     * @return array{status: int, headers: array<string, string>, body: string}|null Refusal of the address or of the
+     *     method, or null when the request is not a GET or DELETE to that server
+     * @throws EnvException When HILOS_ORIGINS or APP_ENV cannot be read
+     */
+    private function siteMcpMethodRefusal(string $method, string $path, array $headers): ?array
+    {
+        if (
+            !in_array(strtoupper($method), [HttpConstants::METHOD_GET, HttpConstants::METHOD_DELETE], true)
+            || !$this->isMcpRoute(HttpConstants::METHOD_POST, $path)
+            || $this->agentTypeAt(HttpConstants::METHOD_POST, $path) !== HilosAgentType::HILOS_SITE_MCP
+        ) {
+            return null;
+        }
+
+        return self::mcpAddressRefusal($headers) ?? [
+            HttpConstants::RESPONSE_KEY_STATUS => HttpConstants::HTTP_METHOD_NOT_ALLOWED,
+            HttpConstants::RESPONSE_KEY_HEADERS => [
+                HttpConstants::HEADER_ALLOW => implode(', ', $this->methodsAt($path)),
+                HttpConstants::HEADER_CACHE_CONTROL => HttpConstants::CACHE_CONTROL_NO_STORE,
+            ],
+            HttpConstants::RESPONSE_KEY_BODY => '',
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $headers Headers of a request to a mounted MCP address
+     * @return array{status: int, headers: array<string, string>, body: string}|null Refusal of a Host or Origin outside
+     *     HILOS_ORIGINS, or null when the request names this installation
+     * @throws EnvException When HILOS_ORIGINS or APP_ENV cannot be read
+     */
+    private static function mcpAddressRefusal(array $headers): ?array
+    {
+        $status = InstallationOrigins::fromEnv()->httpRefusalStatus(
+            HttpHeaderHelper::get($headers, HttpConstants::HEADER_HOST),
+            HttpHeaderHelper::get($headers, HttpConstants::HEADER_ORIGIN),
+            true,
+        );
+
+        return $status === null ? null : [
+            HttpConstants::RESPONSE_KEY_STATUS => $status,
+            HttpConstants::RESPONSE_KEY_HEADERS => [
+                HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON,
+                HttpConstants::HEADER_CACHE_CONTROL => HttpConstants::CACHE_CONTROL_NO_STORE,
+            ],
+            HttpConstants::RESPONSE_KEY_BODY => json_encode(['error' => HttpConstants::HTTP_STATUS_TEXTS[$status]]),
+        ];
+    }
+
+    /**
+     * @param string $path Request path
+     * @return list<string> Methods with a route that matches the path, a template included, in alphabetical order
+     */
+    private function methodsAt(string $path): array
+    {
+        $methods = array_filter(
+            array_keys($this->registry->getRoutes()),
+            fn (string $method): bool => $this->registry->match($method, $path) !== null,
+        );
+        sort($methods);
+
+        return $methods;
     }
 
     /**

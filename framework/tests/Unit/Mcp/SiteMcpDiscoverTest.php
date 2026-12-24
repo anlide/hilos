@@ -19,7 +19,7 @@ final class SiteMcpDiscoverTest extends TestCase
         $reply = SiteMcpFixtureRequest::modern(McpRpcMethod::SERVER_DISCOVER)->answerFrom(new SiteMcpFixtureAgent());
 
         self::assertSame(
-            '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},'
+            '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{},'
             . '"ttlMs":3600000,"cacheScope":"public","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"hilos","version":"'
             . self::packageVersion() . '"}}}}',
             $reply->body,

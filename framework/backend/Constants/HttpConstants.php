@@ -44,6 +44,9 @@ final class HttpConstants
     /** @var int HTTP status code for success */
     public const int HTTP_OK = 200;
 
+    /** @var int HTTP status code for a message taken in without an answer in the body */
+    public const int HTTP_ACCEPTED = 202;
+
     /** @var int HTTP status code for switching protocols (WebSocket handshake) */
     public const int HTTP_STATUS_SWITCHING_PROTOCOLS = 101;
 
@@ -61,6 +64,9 @@ final class HttpConstants
 
     /** @var int HTTP status code for not found */
     public const int HTTP_NOT_FOUND = 404;
+
+    /** @var int HTTP status code for a method the address does not serve */
+    public const int HTTP_METHOD_NOT_ALLOWED = 405;
 
     /** @var int HTTP status code for conflict */
     public const int HTTP_CONFLICT = 409;
@@ -98,11 +104,13 @@ final class HttpConstants
     /** @var array<int, string> HTTP status code to reason phrase map */
     public const array HTTP_STATUS_TEXTS = [
         self::HTTP_OK => 'OK',
+        self::HTTP_ACCEPTED => 'Accepted',
         self::HTTP_STATUS_SWITCHING_PROTOCOLS => self::HTTP_REASON_SWITCHING_PROTOCOLS,
         self::HTTP_BAD_REQUEST => 'Bad Request',
         self::HTTP_UNAUTHORIZED => 'Unauthorized',
         self::HTTP_FORBIDDEN => 'Forbidden',
         self::HTTP_NOT_FOUND => 'Not Found',
+        self::HTTP_METHOD_NOT_ALLOWED => 'Method Not Allowed',
         self::HTTP_CONFLICT => 'Conflict',
         self::HTTP_GONE => 'Gone',
         self::HTTP_LENGTH_REQUIRED => 'Length Required',
@@ -169,6 +177,9 @@ final class HttpConstants
 
     /** @var string HTTP header Origin */
     public const string HEADER_ORIGIN = 'Origin';
+
+    /** @var string HTTP header Allow */
+    public const string HEADER_ALLOW = 'Allow';
 
     /** @var string HTTP header Vary */
     public const string HEADER_VARY = 'Vary';

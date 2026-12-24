@@ -15,11 +15,11 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use stdClass;
 
-/** What the Site MCP server tells a client whose request does not follow the 2026-07-28 revision. */
+/** What the Site MCP server tells a client whose request does not follow the revision it is made in. */
 final class SiteMcpRequestChecksTest extends TestCase
 {
-    /** Revision of a client that was not updated yet. */
-    private const string EARLIER_VERSION = '2025-11-25';
+    /** Revision older than both the server speaks, from a client that was not updated yet. */
+    private const string EARLIER_VERSION = '2025-06-18';
 
     /** @return iterable<string, array{string}> Bodies that are not JSON */
     public static function unreadableBodies(): iterable
@@ -45,7 +45,7 @@ final class SiteMcpRequestChecksTest extends TestCase
         yield 'JSON-RPC version as a number' => ['{"jsonrpc":2.0,"id":1,"method":"server/discover"}'];
         yield 'no method' => ['{"jsonrpc":"2.0","id":1}'];
         yield 'method as a number' => ['{"jsonrpc":"2.0","id":1,"method":7}'];
-        yield 'notification' => ['{"jsonrpc":"2.0","method":"notifications/initialized"}'];
+        yield 'notification' => ['{"jsonrpc":"2.0","method":"notifications/progress"}'];
         yield 'null id' => ['{"jsonrpc":"2.0","id":null,"method":"server/discover"}'];
         yield 'fractional id' => ['{"jsonrpc":"2.0","id":1.5,"method":"server/discover"}'];
         yield 'result beside the method' => ['{"jsonrpc":"2.0","id":1,"method":"server/discover","result":null}'];
@@ -74,7 +74,7 @@ final class SiteMcpRequestChecksTest extends TestCase
     {
         $error = self::assertRefused(400, -32020, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
 
-        self::assertSame("The {$header} header is required. Supported protocol versions: 2026-07-28.", $error['message']);
+        self::assertSame("The {$header} header is required. Supported protocol versions: 2026-07-28, 2025-11-25.", $error['message']);
     }
 
     /** @return iterable<string, array{SiteMcpFixtureRequest}> Requests whose params lack a required field */
@@ -113,6 +113,10 @@ final class SiteMcpRequestChecksTest extends TestCase
             self::discover()->withHeader(McpHttpHeader::PROTOCOL_VERSION, self::EARLIER_VERSION),
             'MCP-Protocol-Version',
         ];
+        yield 'version left from the negotiated exchange' => [
+            self::discover()->withHeader(McpHttpHeader::PROTOCOL_VERSION, McpProtocolVersion::REVISION_2025_11_25),
+            'MCP-Protocol-Version',
+        ];
         yield 'another method' => [self::discover()->withHeader(McpHttpHeader::METHOD, 'tools/list'), 'Mcp-Method'];
         yield 'method in another case' => [self::discover()->withHeader(McpHttpHeader::METHOD, 'Server/Discover'), 'Mcp-Method'];
         yield 'another tool' => [self::callTool('find_product')->withHeader(McpHttpHeader::NAME, 'find_order'), 'Mcp-Name'];
@@ -124,6 +128,32 @@ final class SiteMcpRequestChecksTest extends TestCase
         yield 'plain text in the Base64 form' => [
             self::callTool('find_product')->withHeader(McpHttpHeader::NAME, '=?base64?find_product?='),
             'Mcp-Name',
+        ];
+        yield 'negotiated: another method' => [
+            SiteMcpFixtureRequest::negotiated('tools/list')->withHeader(McpHttpHeader::METHOD, 'tools/call'),
+            'Mcp-Method',
+        ];
+        yield 'negotiated: empty method' => [
+            SiteMcpFixtureRequest::negotiated('tools/list')->withHeader(McpHttpHeader::METHOD, ''),
+            'Mcp-Method',
+        ];
+        yield 'negotiated: another tool' => [
+            SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_CALL, ['name' => 'find_product'])
+                ->withHeader(McpHttpHeader::NAME, 'find_order'),
+            'Mcp-Name',
+        ];
+        yield 'negotiated: another tool in the Base64 form' => [
+            SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_CALL, ['name' => 'find_product'])
+                ->withHeader(McpHttpHeader::NAME, '=?base64?' . base64_encode('find_order') . '?='),
+            'Mcp-Name',
+        ];
+        yield 'negotiated: modern version in the body' => [
+            SiteMcpFixtureRequest::negotiated('tools/list', ['_meta' => SiteMcpFixtureRequest::meta()]),
+            'MCP-Protocol-Version',
+        ];
+        yield 'negotiated: null version in the body' => [
+            SiteMcpFixtureRequest::negotiated('tools/list', ['_meta' => [McpMetaKey::PROTOCOL_VERSION => null]]),
+            'MCP-Protocol-Version',
         ];
     }
 
@@ -141,7 +171,7 @@ final class SiteMcpRequestChecksTest extends TestCase
             McpRpcMethod::SERVER_DISCOVER,
             id: 'call-1',
             version: self::EARLIER_VERSION,
-        )->answerFrom(new SiteMcpFixtureAgent()), ['supported' => ['2026-07-28'], 'requested' => '2025-11-25']);
+        )->answerFrom(new SiteMcpFixtureAgent()), ['supported' => ['2026-07-28', '2025-11-25'], 'requested' => '2025-06-18']);
 
         self::assertStringNotContainsString(self::EARLIER_VERSION, $error['message']);
     }
@@ -195,6 +225,76 @@ final class SiteMcpRequestChecksTest extends TestCase
         self::assertRefused(404, -32601, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
     }
 
+    /** @return iterable<string, array{SiteMcpFixtureRequest}> Requests for a method only the other revision has */
+    public static function requestsForAMethodOfTheOtherRevision(): iterable
+    {
+        yield 'initialize in the modern exchange' => [
+            SiteMcpFixtureRequest::modern(McpRpcMethod::INITIALIZE, SiteMcpFixtureRequest::introduction()),
+        ];
+        yield 'ping in the modern exchange' => [SiteMcpFixtureRequest::modern(McpRpcMethod::PING)];
+        yield 'discovery in the negotiated exchange' => [SiteMcpFixtureRequest::negotiated(McpRpcMethod::SERVER_DISCOVER)];
+        yield 'discovery that names the negotiated version everywhere' => [
+            SiteMcpFixtureRequest::modern(McpRpcMethod::SERVER_DISCOVER, version: McpProtocolVersion::REVISION_2025_11_25),
+        ];
+    }
+
+    #[DataProvider('requestsForAMethodOfTheOtherRevision')]
+    public function testAMethodIsUnknownOutsideItsRevision(SiteMcpFixtureRequest $request): void
+    {
+        self::assertRefused(404, -32601, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
+    }
+
+    /** @return iterable<string, array{string}> Method a client calls after initialize */
+    public static function methodsAfterInitialize(): iterable
+    {
+        yield 'ping' => [McpRpcMethod::PING];
+        yield 'tools/list' => ['tools/list'];
+    }
+
+    #[DataProvider('methodsAfterInitialize')]
+    public function testANegotiatedVersionIsNotRememberedForARequestWithoutItsHeader(string $method): void
+    {
+        $agent = new SiteMcpFixtureAgent();
+        self::assertSame(200, SiteMcpFixtureRequest::initialize()->answerFrom($agent)->status);
+        self::assertSame(202, SiteMcpFixtureRequest::initialized()->answerFrom($agent)->status);
+
+        $error = self::assertRefused(
+            400,
+            -32020,
+            1,
+            SiteMcpFixtureRequest::negotiated($method)->withoutHeader(McpHttpHeader::PROTOCOL_VERSION)->answerFrom($agent),
+        );
+
+        self::assertStringStartsWith('The MCP-Protocol-Version header is required.', $error['message']);
+    }
+
+    /** @return iterable<string, array{SiteMcpFixtureRequest, int}> Request that would pass as an earlier one, and the code of its refusal */
+    public static function modernRequestsWithAMistake(): iterable
+    {
+        yield 'initialize with the modern version header' => [
+            SiteMcpFixtureRequest::initialize()->withHeader(McpHttpHeader::PROTOCOL_VERSION, McpProtocolVersion::REVISION_2026_07_28),
+            -32020,
+        ];
+        yield 'initialize with an empty version header' => [
+            SiteMcpFixtureRequest::initialize()->withHeader(McpHttpHeader::PROTOCOL_VERSION, ''),
+            -32020,
+        ];
+        yield 'initialize without the modern metadata' => [
+            SiteMcpFixtureRequest::modern(McpRpcMethod::INITIALIZE)->withParams(SiteMcpFixtureRequest::introduction()),
+            -32602,
+        ];
+        yield 'ping without the modern metadata' => [
+            SiteMcpFixtureRequest::modern(McpRpcMethod::PING)->withParams(new stdClass()),
+            -32602,
+        ];
+    }
+
+    #[DataProvider('modernRequestsWithAMistake')]
+    public function testARefusedModernRequestIsNotTriedAsAnEarlierOne(SiteMcpFixtureRequest $request, int $code): void
+    {
+        self::assertRefused(400, $code, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
+    }
+
     public function testClientInfoChangesNothing(): void
     {
         $agent = new SiteMcpFixtureAgent();
@@ -217,7 +317,7 @@ final class SiteMcpRequestChecksTest extends TestCase
             -32022,
             1,
             SiteMcpFixtureRequest::modern(McpRpcMethod::SERVER_DISCOVER, version: self::EARLIER_VERSION)->answerFrom($agent),
-            ['supported' => ['2026-07-28'], 'requested' => '2025-11-25'],
+            ['supported' => ['2026-07-28', '2025-11-25'], 'requested' => '2025-06-18'],
         );
 
         self::assertEquals($first, self::discover()->answerFrom($agent));

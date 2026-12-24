@@ -12,6 +12,7 @@ use Hilos\Hilos;
 use Hilos\Mcp\Protocol\McpHttpHeader;
 use Hilos\Mcp\Protocol\McpMetaKey;
 use Hilos\Mcp\Protocol\McpProtocolVersion;
+use Hilos\Mcp\Protocol\McpRpcMethod;
 use Hilos\Mcp\Site\AbstractSiteMcpAgent;
 use Hilos\Mcp\Site\SiteMcpHttp;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
@@ -20,7 +21,10 @@ use PHPUnit\Framework\Assert;
 use stdClass;
 
 /**
- * One POST of a 2026-07-28 client: the headers and the JSON-RPC body that agree with each other.
+ * One POST of an MCP client: the headers and the JSON-RPC body that agree with each other.
+ *
+ * modern() writes everything the 2026-07-28 revision requires. initialize(), initialized() and
+ * negotiated() write the 2025-11-25 exchange and nothing that only the modern one has.
  *
  * Each with*() returns a changed copy and leaves the other half as it was, so a test states only
  * what its client got wrong.
@@ -63,8 +67,57 @@ final readonly class SiteMcpFixtureRequest
     }
 
     /**
+     * @param string $version Protocol version proposed in the body; the first request has no version header
+     * @param string|int $id Request id
+     * @return self Request that opens the 2025-11-25 exchange
+     */
+    public static function initialize(string $version = McpProtocolVersion::REVISION_2025_11_25, string|int $id = 1): self
+    {
+        return self::negotiated(McpRpcMethod::INITIALIZE, self::introduction($version), $id)
+            ->withoutHeader(McpHttpHeader::PROTOCOL_VERSION);
+    }
+
+    /** @return self Notification that the client of the 2025-11-25 exchange is ready */
+    public static function initialized(): self
+    {
+        return new self(
+            [McpHttpHeader::PROTOCOL_VERSION => McpProtocolVersion::REVISION_2025_11_25],
+            json_encode(['jsonrpc' => '2.0', 'method' => McpRpcMethod::INITIALIZED], JSON_THROW_ON_ERROR),
+        );
+    }
+
+    /**
+     * @param string $method JSON-RPC method
+     * @param array<string, mixed>|null $params Parameters, or null for a request without them
+     * @param string|int $id Request id
+     * @return self Request a client sends after it has negotiated the 2025-11-25 revision
+     */
+    public static function negotiated(string $method, ?array $params = null, string|int $id = 1): self
+    {
+        $message = ['jsonrpc' => '2.0', 'id' => $id, 'method' => $method] + ($params === null ? [] : ['params' => $params]);
+
+        return new self(
+            [McpHttpHeader::PROTOCOL_VERSION => McpProtocolVersion::REVISION_2025_11_25],
+            json_encode($message, JSON_THROW_ON_ERROR),
+        );
+    }
+
+    /**
+     * @param string $version Protocol version the client proposes
+     * @return array<string, mixed> Required parameters of initialize
+     */
+    public static function introduction(string $version = McpProtocolVersion::REVISION_2025_11_25): array
+    {
+        return [
+            'protocolVersion' => $version,
+            'capabilities' => new stdClass(),
+            'clientInfo' => ['name' => 'Example', 'version' => '1.0'],
+        ];
+    }
+
+    /**
      * @param string $version Protocol version
-     * @return array<string, mixed> The two fields every request carries in params._meta
+     * @return array<string, mixed> The two fields every modern request carries in params._meta
      */
     public static function meta(string $version = McpProtocolVersion::REVISION_2026_07_28): array
     {

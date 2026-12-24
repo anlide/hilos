@@ -716,7 +716,9 @@ Today only a mounted MCP route has this check. When the project mounts `POST /mc
 `HttpRouter::route()` (`framework/backend/API/Router/HttpRouter.php`) refuses
 requests to it whose `Host` or `Origin` falls outside `HILOS_ORIGINS`
 (`framework/tests/Unit/HttpRouterMcpAddressTest.php`), so the proxy in front of
-that route has to preserve both headers from the start. For every other request
+that route has to preserve both headers from the start. A `GET` or `DELETE` to
+`/mcp` that no route of the project answers takes the same check first, and only
+a request that passes it gets HTTP `405 Method Not Allowed`. For every other request
 neither `HttpClient::processSingleHttpRequest()`
 (`framework/backend/Socket/Client/HttpClient.php`) nor
 `WebSocketClient::handleHandshake()`
@@ -734,6 +736,10 @@ final-stage enforcement lands:
 
 ### HTTP and WebSocket response summary
 
+In the table and the rules below it, a mounted `POST /mcp` stands also for a `GET`
+or `DELETE` to that address without a route of its own. When a project route
+matches such a request, it is one of the other HTTP routes.
+
 | Surface and route | Incoming `Host` | Incoming `Origin` | Daemon response / next step |
 |---|---|---|---|
 | Mounted `POST /mcp` | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before agent parking; `Host` takes priority over `Origin` |
@@ -742,7 +748,7 @@ final-stage enforcement lands:
 | HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused immediately with HTTP `421 Misdirected Request` before route handling (not in the code yet — HIL-2832) |
 | Opt-in `POST /mcp` route when mounted by the project | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Narrow exception: refused with HTTP `403 Forbidden` instead of `421` (applies only when the project mounts `POST /mcp`) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
-| Mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Absent, or present and matching the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to the MCP protocol checks; `200` is not guaranteed |
+| Mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Absent, or present and matching the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to the MCP protocol checks; `200` is not guaranteed. A `GET` or `DELETE` without a route of its own gets `405` here |
 | HTTP routes other than a mounted `POST /mcp` (including `GET /.well-known/webauthn` (not in the code yet — HIL-2820)) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary WebSocket upgrade and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
 | HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, matches the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |

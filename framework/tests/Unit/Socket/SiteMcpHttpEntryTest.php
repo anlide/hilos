@@ -140,6 +140,56 @@ final class SiteMcpHttpEntryTest extends TestCase
         self::assertSame(self::discoveryResponse(), $this->receive(), 'the corrected client is served on the same connection');
     }
 
+    public function testTheLegacyExchangeRunsOverOneConnection(): void
+    {
+        $host = [HttpConstants::HEADER_HOST => 'example.org'];
+        $initialize = SiteMcpFixtureRequest::initialize();
+        $initialized = SiteMcpFixtureRequest::initialized();
+        $ping = SiteMcpFixtureRequest::negotiated(McpRpcMethod::PING, id: 2);
+
+        $this->send($host + $initialize->headers, $initialize->body);
+        $this->letTheAgentAnswer();
+        self::assertSame(
+            self::jsonResponse(
+                '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},'
+                . '"serverInfo":{"name":"hilos","version":"' . McpServerInfo::describe()['version'] . '"}}}',
+            ),
+            $this->receive(),
+        );
+
+        $this->send($host + $initialized->headers, $initialized->body);
+        $this->letTheAgentAnswer();
+        self::assertSame(
+            "HTTP/1.1 202 Accepted\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+            $this->receive(),
+        );
+
+        $this->send($host + $ping->headers, $ping->body);
+        $this->letTheAgentAnswer();
+        self::assertSame(self::jsonResponse('{"jsonrpc":"2.0","id":2,"result":{}}'), $this->receive());
+    }
+
+    public function testAGetForAnEventStreamIsRefusedAndTheAgentIsNotAsked(): void
+    {
+        $this->send(
+            [HttpConstants::HEADER_HOST => 'example.org', 'Accept' => 'text/event-stream'],
+            '',
+            HttpConstants::METHOD_GET,
+        );
+
+        self::assertSame(
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nCache-Control: no-store\r\n"
+            . "Connection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+            $this->receive(),
+        );
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal(), 'no request left for the agent');
+
+        $call = SiteMcpFixtureRequest::modern(McpRpcMethod::SERVER_DISCOVER);
+        $this->send([HttpConstants::HEADER_HOST => 'example.org'] + $call->headers, $call->body);
+        $this->letTheAgentAnswer();
+        self::assertSame(self::discoveryResponse(), $this->receive(), 'the next POST is served on the same connection');
+    }
+
     /** @return HttpRouter Agent addresses and MCP marks of the fixture project, mounted in the daemon's order */
     private static function router(): HttpRouter
     {
@@ -166,23 +216,33 @@ final class SiteMcpHttpEntryTest extends TestCase
     /** @return string Whole response to server/discover */
     private static function discoveryResponse(): string
     {
-        $body = '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},'
+        return self::jsonResponse(
+            '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{},'
             . '"ttlMs":3600000,"cacheScope":"public","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"hilos","version":"'
-            . McpServerInfo::describe()['version'] . '"}}}}';
+            . McpServerInfo::describe()['version'] . '"}}}}',
+        );
+    }
 
+    /**
+     * @param string $body JSON-RPC message
+     * @return string Whole response that carries it
+     */
+    private static function jsonResponse(string $body): string
+    {
         return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
             . "Connection: keep-alive\r\nContent-Length: " . strlen($body) . "\r\n\r\n" . $body;
     }
 
     /**
-     * Sends one POST to the MCP address and lets the master read it.
+     * Sends one request to the MCP address and lets the master read it.
      *
      * @param array<string, string> $headers Header values by the name the client writes
      * @param string $body Request body
+     * @param string $method HTTP method
      */
-    private function send(array $headers, string $body): void
+    private function send(array $headers, string $body, string $method = HttpConstants::METHOD_POST): void
     {
-        $bytes = 'POST ' . SiteMcpHttp::PATH . " HTTP/1.1\r\n";
+        $bytes = $method . ' ' . SiteMcpHttp::PATH . " HTTP/1.1\r\n";
         foreach ($headers + [HttpConstants::HEADER_CONTENT_LENGTH => (string)strlen($body)] as $name => $value) {
             $bytes .= "{$name}: {$value}\r\n";
         }

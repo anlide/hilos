@@ -49,7 +49,10 @@ before `httpRoutes()`, taking each POST header list from its registered
 owner. Agent POST paths match literally, including dots. A project route
 on the same method and path replaces the agent route and its header
 selection. An unmatched method and path gets the ordinary 404, including
-`HEAD` when the project has no handler for it.
+`HEAD` when the project has no handler for it. The one exception is an
+unmatched `GET` or `DELETE` at the address of a mounted Site MCP server: the
+router checks its `Host` and `Origin` and answers 405
+([Site MCP](site-mcp.md#2025-11-25)).
 
 ## What The Request Carries
 

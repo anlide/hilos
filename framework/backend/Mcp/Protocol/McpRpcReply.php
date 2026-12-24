@@ -9,18 +9,19 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\Mcp\Exception\McpRpcRefusedException;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
+use stdClass;
 
-/** Builds the HTTP answer to one JSON-RPC request: a single JSON object that no cache may keep. */
+/** Builds the HTTP answer to one JSON-RPC message: a single JSON object or an empty body that no cache may keep. */
 final class McpRpcReply
 {
     /**
      * @param HttpRequestDTO $http Request being answered
      * @param string|int $id JSON-RPC id, returned in the type it came in
-     * @param array<string, mixed> $result Result of the method
+     * @param array<string, mixed>|stdClass $result Result of the method; an empty one must be an object
      * @return HttpReplyDTO Reply with status 200
      * @throws LogicException When the result cannot be encoded
      */
-    public static function success(HttpRequestDTO $http, string|int $id, array $result): HttpReplyDTO
+    public static function success(HttpRequestDTO $http, string|int $id, array|stdClass $result): HttpReplyDTO
     {
         return self::reply($http, HttpConstants::HTTP_OK, ['id' => $id, 'result' => $result]);
     }
@@ -44,6 +45,21 @@ final class McpRpcReply
             $http,
             $refusal->error->httpStatus(),
             ($refusal->requestId === null ? [] : ['id' => $refusal->requestId]) + ['error' => $error],
+        );
+    }
+
+    /**
+     * @param HttpRequestDTO $http Notification being answered
+     * @param McpInitializedNotification $notification How it was judged
+     * @return HttpReplyDTO Reply with an empty body and no content type
+     */
+    public static function notification(HttpRequestDTO $http, McpInitializedNotification $notification): HttpReplyDTO
+    {
+        return HttpReplyDTO::response(
+            $http,
+            $notification->httpStatus(),
+            [HttpConstants::HEADER_CACHE_CONTROL => HttpConstants::CACHE_CONTROL_NO_STORE],
+            '',
         );
     }
 
