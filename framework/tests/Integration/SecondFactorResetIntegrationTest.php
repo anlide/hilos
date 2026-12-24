@@ -30,10 +30,13 @@ use Hilos\Auth\SecondFactor\SecondFactorSettingsCatalog;
 use Hilos\Auth\SecondFactor\Totp;
 use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Auth\StepUp\StepUpOperationKey;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Execution\ExecutionContext;
@@ -41,7 +44,12 @@ use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
+use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\Destination\Destination;
+use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
@@ -61,15 +69,24 @@ use Hilos\HilosException;
 use Hilos\Log\AgentLogStream;
 use Hilos\Notification\DTO\NotificationEmitSignalData;
 use Hilos\Notification\HilosNotifier;
+use Hilos\Pages\AbstractHilosProfileSectionPage;
+use Hilos\Pages\AbstractHilosProfileSecurityPage;
+use Hilos\Pages\AbstractHilosProfileSignInPage;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Collection\HilosSessionConnections;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Runtime\State\Item\RtState;
+use Hilos\Runtime\View\Collection\HilosSessionConnections as ViewHilosSessionConnections;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Runtime\View\Item\HilosSessionConnection as ViewHilosSessionConnection;
 use Hilos\Users\Agent\AbstractUserAgent;
+use Hilos\Users\Agent\UserProfileMemoryChangeSubscriber;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
+use Hilos\Tests\Fixtures\TestProjectSignalRouter;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
@@ -959,6 +976,75 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
     }
 
     /**
+     * A chosen wait is fanned once, to the person's two tabs and to no neighbor, and says what each page, served by the
+     * person's agent, answers after it (HIL-2700). The tabs joined the group by their pages' answers alone.
+     */
+    public function testAChosenWaitReachesBothPagesServedByThePersonsAgent(): void
+    {
+        $previousApp = Hilos::appClass();
+        $previousBrowser = Hilos::$browser;
+        SourceChangeBus::subscribe(new UserProfileMemoryChangeSubscriber());
+        Hilos::$sr = new TestProjectSignalRouter(SecondFactorResetTestApp::class);
+        $rt = new SecondFactorResetTabsTestRtContext();
+        $rt->configure();
+        $rt->bindStateCollectionNames();
+        Hilos::$rt = $rt;
+        SecondFactorResetTestApp::initBrowser(new SecondFactorResetTestBrowser());
+        $neighborId = SecondFactorResetTabsTestRtContext::NEIGHBOR_ID;
+        Database::sqlRun("INSERT INTO `hilos_user` (`id`, `name`) VALUES (?, 'Neighbor')", [$neighborId]);
+        $this->seedWireAppAndCodes();
+        $socket = new GroupSocketFixture();
+        try {
+            foreach ([self::ACCEPT_KEY, SecondFactorResetTabsTestRtContext::SIGN_IN_TAB, SecondFactorResetTabsTestRtContext::NEIGHBOR_TAB] as $tab) {
+                $socket->open($tab);
+            }
+            $security = $this->answeredSection($socket, SecondFactorResetSecurityTestPage::class, self::ACCEPT_KEY, self::USER_ID);
+            $signIn = $this->answeredSection(
+                $socket, SecondFactorResetSignInTestPage::class, SecondFactorResetTabsTestRtContext::SIGN_IN_TAB, self::USER_ID,
+            );
+            $this->answeredSection($socket, SecondFactorResetSecurityTestPage::class, SecondFactorResetTabsTestRtContext::NEIGHBOR_TAB, $neighborId);
+            self::assertSame($security, $signIn);
+            self::assertCount(1, $security[SecondFactorStateSignalData::authenticators]);
+            self::assertSame(8, $security[SecondFactorStateSignalData::resetWait][SecondFactorStateSignalData::days]);
+
+            $this->setWait(20);
+
+            $published = array_values(array_filter(
+                $socket->drain(),
+                static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_SECOND_FACTOR_STATE,
+            ));
+            self::assertCount(1, $published);
+            self::assertInstanceOf(WebSocketSignalData::class, $published[0]->data);
+            self::assertSame(SecondFactorGroup::forUser(self::USER_ID), $published[0]->data->targetGroup);
+            self::assertEqualsCanonicalizing(
+                [self::ACCEPT_KEY, SecondFactorResetTabsTestRtContext::SIGN_IN_TAB],
+                array_map(static function (Destination $destination): string {
+                    self::assertInstanceOf(WebSocketDestination::class, $destination);
+
+                    return $destination->acceptKey;
+                }, $socket->router->localClientDestinations($published[0])),
+            );
+
+            $changed = $security;
+            $changed[SecondFactorStateSignalData::resetWait][SecondFactorStateSignalData::days] = 20;
+            self::assertSame($changed, $published[0]->data->data->toArray());
+            self::assertSame(
+                $changed,
+                $this->answeredSection($socket, SecondFactorResetSecurityTestPage::class, self::ACCEPT_KEY, self::USER_ID),
+            );
+            self::assertSame($changed, $this->answeredSection(
+                $socket, SecondFactorResetSignInTestPage::class, SecondFactorResetTabsTestRtContext::SIGN_IN_TAB, self::USER_ID,
+            ));
+        } finally {
+            $socket->close();
+            $previousApp::initBrowser($previousBrowser);
+            if ($previousBrowser === null) {
+                Hilos::resetBrowser();
+            }
+        }
+    }
+
+    /**
      * While the administrator has the second factor turned off, the section refuses every action of
      * its own with one sentence, and only calling off the removal under way still works (HIL-1303).
      *
@@ -1313,6 +1399,34 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
     }
 
     /**
+     * Subscribes a tab to a profile page at its person's own agent and applies what the answer queued, its join included.
+     *
+     * @param GroupSocketFixture $socket Socket master the tab is open at
+     * @param class-string<AbstractHilosProfileSectionPage> $pageClass Page to subscribe to
+     * @param string $acceptKey Tab that subscribes
+     * @param int $userId Person behind it, whose agent serves the page
+     * @return array<string, mixed> Second-factor section of the one page answer
+     */
+    private function answeredSection(GroupSocketFixture $socket, string $pageClass, string $acceptKey, int $userId): array
+    {
+        $this->asPerson(
+            $userId,
+            static fn (AbstractUserAgent $agent) => new $pageClass($agent)->onSubscribe($acceptKey, new PageRouteParams([])),
+        );
+        $answers = array_values(array_filter(
+            $socket->drain(),
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE,
+        ));
+        self::assertCount(1, $answers);
+        self::assertInstanceOf(WebSocketSignalData::class, $answers[0]->data);
+        self::assertSame($acceptKey, $answers[0]->data->targetAcceptKey);
+        self::assertInstanceOf(PageResponseSignalData::class, $answers[0]->data->data);
+        self::assertSame($pageClass::PAGE, $answers[0]->data->data->pageKey);
+
+        return $answers[0]->data->data->payload->toArray()[PagePayload::data][AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION];
+    }
+
+    /**
      * Runs one action of the profile or the link the way the dispatcher runs a tracked one, the
      * person's agent writing what it asks.
      *
@@ -1599,6 +1713,83 @@ final class SecondFactorResetTestRtContext extends RtContext
         $connections->add(SecondFactorResetTestConnection::create('accept-profile', 88, 'cc00000000000000000000000000cc94'));
         $this->_stateCollections[SecondFactorResetTestConnections::RT_COLLECTION] = $connections;
     }
+}
+
+/**
+ * Runtime with two tabs of the person under test and one of a neighbor, and the view a group join reads them by.
+ */
+final class SecondFactorResetTabsTestRtContext extends RtContext
+{
+    public const string SIGN_IN_TAB = 'accept-profile-sign-in';
+    public const string NEIGHBOR_TAB = 'accept-profile-neighbor';
+    public const int NEIGHBOR_ID = 89;
+
+    public function configure(): void
+    {
+        $connections = SecondFactorResetTestConnections::init();
+        $connections->add(SecondFactorResetTestConnection::create('accept-profile', 88, 'cc00000000000000000000000000cc94'));
+        $connections->add(SecondFactorResetTestConnection::create(self::SIGN_IN_TAB, 88, 'cc00000000000000000000000000cc94'));
+        $connections->add(SecondFactorResetTestConnection::create(self::NEIGHBOR_TAB, self::NEIGHBOR_ID));
+        $this->_stateCollections[SecondFactorResetTestConnections::RT_COLLECTION] = $connections;
+        $this->setRepresent(SecondFactorResetTestConnections::RT_COLLECTION, SecondFactorResetTestConnectionsView::class);
+    }
+}
+
+/**
+ * Read-only view of the connections of the fixture project.
+ */
+final class SecondFactorResetTestConnectionsView extends ViewHilosSessionConnections
+{
+    /**
+     * @param RtState $state Backing state row
+     * @return SecondFactorResetTestConnectionItem View item over the row
+     */
+    protected function createRtItem(RtState $state): SecondFactorResetTestConnectionItem
+    {
+        /** @var SecondFactorResetTestConnection $state */
+        return new SecondFactorResetTestConnectionItem($state);
+    }
+}
+
+/** @extends ViewHilosSessionConnection<SecondFactorResetTestConnection> */
+final class SecondFactorResetTestConnectionItem extends ViewHilosSessionConnection
+{
+}
+
+/**
+ * Resolves the person behind a tab from its connection row.
+ */
+final class SecondFactorResetTestBrowser extends BrowserContext
+{
+    /**
+     * @param string $acceptKey Connection
+     * @return ConnectionIdentity Person its row names
+     */
+    protected function resolveConnectionIdentity(string $acceptKey): ConnectionIdentity
+    {
+        return ConnectionIdentity::resolved(Hilos::$rt?->connectionsRegistry()[$acceptKey]?->userId);
+    }
+}
+
+/**
+ * Serves the two profile sections the person's tabs are open on.
+ */
+abstract class SecondFactorResetTestApp extends Hilos
+{
+    public const array PAGES = [
+        SecondFactorResetSecurityTestPage::PAGE => SecondFactorResetSecurityTestPage::class,
+        SecondFactorResetSignInTestPage::PAGE => SecondFactorResetSignInTestPage::class,
+    ];
+}
+
+final class SecondFactorResetSecurityTestPage extends AbstractHilosProfileSecurityPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+}
+
+final class SecondFactorResetSignInTestPage extends AbstractHilosProfileSignInPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
 }
 
 /**

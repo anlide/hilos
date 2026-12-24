@@ -423,9 +423,13 @@ method. Some projects also join the DB name to `selfConnection` on Overview
 and Sessions. Keep the same fields, joins and connection scope on changes
 and full resends.
 
-`SecondFactorStateProjector` reads the person's DB facts, current policy and
-time. After the answer each section joins the person's `SecondFactorGroup`
-for updates.
+`SecondFactorStateProjector` computes `secondFactor` from the person's facts,
+the current policy and the time of the build, and keeps nothing between two
+builds. Its two entries differ only in where the facts come from: `stateFor()`
+reads the collections, `fromProfile()` takes them from the memory of the
+person's agent. After the answer each section joins the person's
+`SecondFactorGroup`. An update published to that group is built by
+`stateFor()`, so an answer and an update share one computation.
 
 - On a page the person's agent serves, the name where bound, the sign-in
   methods, the passkeys and their labels come from the owner's memory: on the
@@ -436,9 +440,14 @@ for updates.
   the person's own row of `users`. Another person's id, another collection and a
   page at the shared agent keep the read of the collections. A person the
   [admission](#who-may-be-read) refuses fails the page whole.
-- Supply personal second-factor facts from that memory for every section,
-  recomputing state with current settings and time without caching an access
-  verdict (not in the code yet — HIL-2700).
+- On a page the person's agent serves, `secondFactor` of every section comes
+  from the same memory. `AbstractHilosProfileSectionPage` asks the serving
+  agent through `AbstractUserAgent::profileSecondFactorState()`, which answers
+  for its own person alone. For another person's id and for a page at the shared
+  agent the facts are read from the collections. The settings, the time and,
+  where only administrators must use a second factor, their circle are asked
+  anew on every build. A person the [admission](#who-may-be-read) refuses fails
+  the page whole here too.
 
 Changing a read source does not reroute a page. The last column names the
 leaf for moving each chat subscription to the person's agent. See
@@ -636,7 +645,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2697 | [Internal owner memory](#memory) for the person row, sign-in methods, passkey credentials, authenticator enrolments, backup code rows, optional second-factor settings, reset and account-deletion histories, notification preferences, push subscriptions and legal acceptances (built). |
 | HIL-2698 | [Committed changes and recovery of complete sets](#what-keeps-the-memory-true), and the [admission](#who-may-be-read) of a profile read (built). |
 | HIL-2699 | [Name and sign-in list sources](#what-a-subscription-reads) of a page the person's agent serves (built). |
-| HIL-2700 | Shared second-factor source (not in the code yet — HIL-2700). |
+| HIL-2700 | [Second-factor source](#what-a-subscription-reads) of a page the person's agent serves, and one computation for its answers and updates (built). |
 | HIL-2701 | Move the first [chat subscription](#what-a-subscription-reads), Overview, to the person's agent (not in the code yet — HIL-2701). |
 | HIL-2710 | Route `hilos_link_oauth_start` through the tab's live Ways to sign in subscription in chat to start a provider link (not in the code yet — HIL-2710). |
 | HIL-2711 | Route `hilos_legal_revision_text` through the tab's live Revision history subscription in chat to read the selected text (not in the code yet — HIL-2711). |

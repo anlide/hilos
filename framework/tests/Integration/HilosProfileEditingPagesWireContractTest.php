@@ -33,6 +33,7 @@ abstract class ProfileEditingPagesWireEnvironment extends StubTablesRollbackEnvi
     protected const string FIXTURE_WRITER = 'profile-editing-wire-test';
 
     private const array TABLES = [
+        'hilos_user_merge',
         'hilos_account_merge_fence',
         'hilos_account_deletion',
         'hilos_second_factor',

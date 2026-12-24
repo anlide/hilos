@@ -57,7 +57,9 @@ use Hilos\Auth\Identity\IdentityPersonEdits;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;
 use Hilos\Auth\Library\Command\AuthMessages;
+use Hilos\Auth\SecondFactor\DTO\SecondFactorStateSignalData;
 use Hilos\Auth\SecondFactor\SecondFactorPersonEdits;
+use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
 use Hilos\Auth\SecurityNotice\SecurityNotifier;
 use Hilos\Auth\Session\BrowserTimeZone;
 use Hilos\Auth\StepUp\StepUpConfirmations;
@@ -252,7 +254,8 @@ use Throwable;
  * created here from caller-verified material; new-account creation remains at the users library.
  * Creating an enrolment, a set of backup codes or a removal stays with its existing library.
  * To a page it serves the agent hands over the person's ways of signing in, passkeys and own row
- * from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699).
+ * from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699), and the second-factor
+ * section computed from the same memory ({@see profileSecondFactorState()}, HIL-2700).
  *
  * The agent follows the state of its person (HIL-1939). Open: every frame is served. Erasure
  * begun - the person's deletion request is marked started, the first step of the agent's part in
@@ -665,6 +668,30 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
                 [HilosDbContext::users, ObjectUser::id] => [$this->profileMemory()->user()],
                 default => null,
             };
+        } catch (JsonException $failure) {
+            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
+        }
+    }
+
+    /**
+     * Answers the profile's second-factor section of the person from the profile memory.
+     *
+     * Whose section is asked for is settled first: another person's is null, with no memory built
+     * and no admission asked. A refusal of the admission or a failed read keeps its type.
+     *
+     * @param int $userId Person whose section the page shows
+     * @return ?SecondFactorStateSignalData The section as it stands now; null when the person is not this agent's
+     * @throws InvalidJsonException When the preparation proofs of an unresolved merge cannot be decoded
+     * @throws HilosException When the admission refuses the person, or a fact, a setting or the administrators cannot be read
+     */
+    public function profileSecondFactorState(int $userId): ?SecondFactorStateSignalData
+    {
+        if ($userId !== $this->userId) {
+            return null;
+        }
+
+        try {
+            return SecondFactorStateProjector::fromProfile($this->profileMemory());
         } catch (JsonException $failure) {
             throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
         }

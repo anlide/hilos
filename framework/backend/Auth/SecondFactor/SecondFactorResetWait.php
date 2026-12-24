@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Auth\SecondFactor;
 
 use Hilos\Constants\TimeConstants;
+use Hilos\Database\View\Item\SecondFactorSetting;
 use Hilos\Hilos;
 use Hilos\HilosException;
 
@@ -42,16 +43,21 @@ final readonly class SecondFactorResetWait
      */
     public static function of(int $userId): self
     {
-        if (!isset(Hilos::$db->secondFactorSettings[$userId])) {
-            return new self(null, null, null);
-        }
+        return self::fromSetting(Hilos::$db->secondFactorSettings[$userId] ?? null);
+    }
 
-        $setting = Hilos::$db->secondFactorSettings[$userId];
-
+    /**
+     * Takes the choice from a settings row already read.
+     *
+     * @param ?SecondFactorSetting $setting The person's settings row, or null when they have none
+     * @return self The choice as stored, or the administrator's default when there is no row
+     */
+    public static function fromSetting(?SecondFactorSetting $setting): self
+    {
         return new self(
-            $setting->resetWaitDays,
-            $setting->pendingResetWaitDays,
-            $setting->pendingResetWaitFrom,
+            $setting?->resetWaitDays,
+            $setting?->pendingResetWaitDays,
+            $setting?->pendingResetWaitFrom,
         );
     }
 
