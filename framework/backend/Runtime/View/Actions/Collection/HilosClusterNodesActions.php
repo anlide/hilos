@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Actions\Collection;
 
+use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
@@ -46,6 +47,8 @@ final class HilosClusterNodesActions extends RtActions
      * @param ?string $address Address peers dial to reach the node, or null
      * @param bool $online Whether the node is currently connected
      * @param float $lastSeen Microtime the node was last observed
+     * @param string $placementMode Last known placement mode value
+     * @param bool $placementConfirmed Whether the node confirms that mode on its current session
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtActionsStateCollectionNullException When runtime state collection is unavailable
      * @throws HilosException Whatever preparing the RT write's immutable operation raises
@@ -62,13 +65,25 @@ final class HilosClusterNodesActions extends RtActions
         ?string $address,
         bool $online,
         float $lastSeen,
+        string $placementMode = NodePlacementMode::Open->value,
+        bool $placementConfirmed = false,
     ): void {
         $this->ensureCanWrite();
 
         $state = $this->stateCollection->get($nodeId);
         if ($state === null) {
             $this->addStateToCollection(
-                StateHilosClusterNode::create($nodeId, $name, $role, $capabilities, $address, $online, $lastSeen),
+                StateHilosClusterNode::create(
+                    $nodeId,
+                    $name,
+                    $role,
+                    $capabilities,
+                    $address,
+                    $online,
+                    $lastSeen,
+                    $placementMode,
+                    $placementConfirmed,
+                ),
             );
 
             return;
@@ -81,6 +96,8 @@ final class HilosClusterNodesActions extends RtActions
             StateHilosClusterNode::address => $address,
             StateHilosClusterNode::online => $online,
             StateHilosClusterNode::lastSeen => $lastSeen,
+            StateHilosClusterNode::placementMode => $placementMode,
+            StateHilosClusterNode::placementConfirmed => $placementConfirmed,
         ]);
     }
 }

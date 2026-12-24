@@ -91,6 +91,7 @@ final class ScriptedPeerNetwork
      * @param ?int $resendWindowBytes Override for this node's configured resend window
      * @param array<string, string> $startupSettings Process settings for constructing this node's server and links
      * @param ?string $logFile File receiving this node's logger output during its turns
+     * @param ?string $stateDirectory Directory of this node's daemon log, kept across its restarts
      */
     public function addNode(
         string $nodeId,
@@ -103,12 +104,14 @@ final class ScriptedPeerNetwork
         ?int $resendWindowBytes = null,
         array $startupSettings = [],
         ?string $logFile = null,
+        ?string $stateDirectory = null,
     ): void {
         if (isset($this->nodes[$nodeId])) {
             throw new InvalidArgumentException("Node '{$nodeId}' already exists");
         }
         $this->nodes[$nodeId] = new ScriptedPeerNode(
             $nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow, $resendWindowBytes, $startupSettings, $logFile,
+            $stateDirectory,
         );
     }
 
@@ -184,6 +187,7 @@ final class ScriptedPeerNetwork
         $replacement = new ScriptedPeerNode(
             $nodeId, $old->role, $capabilities ?? $old->capabilities, null, $rt, $requestNowMs,
             resendWindowBytes: $old->resendWindowBytes, startupSettings: $old->startupSettings, logFile: $old->logFile,
+            stateDirectory: $old->stateDirectory,
         );
         try {
             $old->within($silently ? $old->vanish(...) : $old->disconnect(...));

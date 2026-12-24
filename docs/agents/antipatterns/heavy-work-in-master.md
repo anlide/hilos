@@ -155,18 +155,31 @@ artifacts. Reading `dist/build-timestamp.txt` once at startup to set
 `HILOS_BUILD_TIMESTAMP` is fine: it runs once, not on the event loop. The rule
 targets the runtime path, not bootstrap.
 
-One file write on the runtime path is excepted by name: the master itself
-synchronously writes the file with its voter set, term and vote, because an
-answer of "saved" has to survive a restart (not in the code yet — HIL-2783).
-The project owner weighed this and decided it on 2026-12-22 for that file alone.
-The price is a pause of the loop on every write, measured on the test box:
-median 12 ms, maximum 37 ms; see
+Two file writes on the runtime path are excepted, each by name.
+
+The master itself synchronously writes the file with its voter set, term and
+vote, because an answer of "saved" has to survive a restart
+(not in the code yet — HIL-2783). The project owner weighed this and decided it
+on 2026-12-22 for that file alone. The price is a pause of the loop on every
+write, measured on the test box: median 12 ms, maximum 37 ms; see
 [Owner Decisions And Cost](../architecture/voter-set-change.md#owner-decisions-and-cost).
-The precedent is the freeze row, which each node's master writes to disk on
-every phase change; see
+
+A node's master synchronously writes `placement-mode.state.json`, the file with
+that node's placement mode, when it takes an order with a later revision than
+the node is at, and at no other time: the node's answer is the leader's
+confirmation, so the mode and its revision have to be on disk before the answer
+leaves. Such an order need not change the mode: ordering a lost `open` back to
+its node writes the file once or twice, and the node stays `open` throughout.
+The project owner decided it on 2026-12-24 for that file alone. The price is a
+pause of the loop on each of these writes; it has not been measured for this
+file. See the placement block in
+[daemon-lifecycle.md](../architecture/daemon-lifecycle.md#r4-operations).
+
+The precedent for both is the freeze row, which each node's master writes to
+disk on every phase change; see
 [The Freeze Survives A Restart And A Leader Change](../architecture/protected-mode.md#the-freeze-survives-a-restart-and-a-leader-change).
-Neither one permits another file write in the master: every other write stays
-under the Core Rule, and so does proposing one.
+None of the three permits another file write in the master: every other write
+stays under the Core Rule, and so does proposing one.
 
 ## Validation
 

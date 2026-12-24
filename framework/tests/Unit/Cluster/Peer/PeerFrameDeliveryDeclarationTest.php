@@ -13,6 +13,8 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementModeStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
@@ -34,6 +36,7 @@ use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
+use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -60,6 +63,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             PeerCommandReplyDTO::class,
             PeerDbSyncDTO::class,
             PeerPlaceAgentDTO::class,
+            PeerPlacementModeDTO::class,
             PeerStopAgentDTO::class,
             PeerRtReplicaOfferDTO::class,
             PeerSignalDTO::class,
@@ -82,7 +86,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertSame(45, $count, 'Concrete peer frame count changed');
+        self::assertSame(47, $count, 'Concrete peer frame count changed');
     }
 
     /**
@@ -182,6 +186,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             'placement verdict reply' => [
                 new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $verdict),
                 new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Agent]),
+            ],
+            'placement mode reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO(NodePlacementMode::Blocked, 3)),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             ],
             'upload reservation' => [
                 $upload,

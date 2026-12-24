@@ -11,6 +11,8 @@ use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeState;
 use Throwable;
 use Random\RandomException;
 
@@ -26,15 +28,21 @@ final class MembershipTopic
 
     /**
      * @param PeerNodeEntry $local Local identity at startup
+     * @param NodePlacementModeState $placement Placement mode the local node starts in
      * @param Closure(PeerNodeSession): bool $isCurrent Checks the peer server's live session for this owner
      * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string): bool $send Admits a publication to its exact session
      */
-    public function __construct(PeerNodeEntry $local, private readonly Closure $isCurrent, Closure $send)
-    {
+    public function __construct(
+        PeerNodeEntry $local,
+        NodePlacementModeState $placement,
+        private readonly Closure $isCurrent,
+        Closure $send,
+    ) {
         $this->localNodeId = $local->nodeId;
         $this->firstHand = [$local->nodeId => $local];
         $leadership = $local->role === NodeRole::Master ? new MembershipLeadershipClaim(0, false) : null;
-        $this->publisher = new PeerTopicPublisher(PeerTopicName::Membership, new MembershipPicture([$local], $leadership, null), $send);
+        $picture = new MembershipPicture([$local], $leadership, null, new MembershipPlacement($placement->mode, $placement->revision));
+        $this->publisher = new PeerTopicPublisher(PeerTopicName::Membership, $picture, $send);
     }
 
     /** @return PeerNodeEntry The local record a fresh or replacement writer can advertise in its handshake */
@@ -137,6 +145,18 @@ final class MembershipTopic
         }
     }
 
+    /**
+     * @param PeerNodeSession $owner Session of the node that states its mode
+     * @return ?MembershipPlacement What the node stated on this very session, null while its copy is missing or stale
+     */
+    public function freshPlacementOf(PeerNodeSession $owner): ?MembershipPlacement
+    {
+        $copy = $this->copies[$owner->nodeId] ?? null;
+        $picture = $copy?->isFreshFor($owner) === true ? $copy->picture : null;
+
+        return $picture instanceof MembershipPicture ? $picture->placement : null;
+    }
+
     /** @param PeerNodeSession $source Session whose membership copy is to be retired by the transport */
     public function markStale(PeerNodeSession $source): void
     {
@@ -184,6 +204,25 @@ final class MembershipTopic
             return;
         }
         $this->publish(new MembershipChange(new MembershipLeadershipClaim($term, $leads)));
+    }
+
+    /**
+     * The node publishes here once it has written an ordered mode to its disk.
+     *
+     * @param NodePlacementMode $mode Placement mode the local node is in
+     * @param int $revision Number of the change that set the mode
+     * @throws ClusterException When the membership change cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishPlacement(NodePlacementMode $mode, int $revision): void
+    {
+        /** @var MembershipPicture $picture */
+        $picture = $this->publisher->snapshot()->picture;
+        $current = $picture->placement;
+        if ($current->mode === $mode && $current->revision === $revision) {
+            return;
+        }
+        $this->publish(new MembershipChange(new MembershipPlacement($mode, $revision)));
     }
 
     /**

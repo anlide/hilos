@@ -81,6 +81,9 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     /** @var float Process-clock seconds after which a leader sends its next heartbeat */
     private float $heartbeatDueAt = 0.0;
 
+    /** @var int Heartbeats this node has sent as a leader, in every term it led */
+    private int $heartbeatsSent = 0;
+
     /** @var list<string> Distinct grants received in the current term, including the self-vote */
     private array $votesReceived = [];
 
@@ -211,6 +214,17 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     public function term(): int
     {
         return $this->currentTerm;
+    }
+
+    /**
+     * Counts the heartbeats of this node as a leader, so that a caller can tell a heartbeat sent after a
+     * moment it remembers: a master follows a leader, and takes its orders, only once it heard one.
+     *
+     * @return int Heartbeats sent so far, in every term this node led
+     */
+    public function heartbeatsSent(): int
+    {
+        return $this->heartbeatsSent;
     }
 
     /**
@@ -698,6 +712,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
                 $this->webSocketOpen,
             ));
             $this->heartbeatDueAt = $now + $this->config->heartbeatIntervalMs / TimeConstants::MS_PER_SECOND;
+            ++$this->heartbeatsSent;
         }
     }
 

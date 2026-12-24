@@ -532,14 +532,15 @@ final class PeerServerMembershipTest extends TestCase
         $this->feed($link, $far, PeerTestMembership::snapshot(), PeerTestMembership::change(2, $renamed));
 
         $this->assertSame(['node-b'], $observer->joined);
-        $this->assertSame($version + 1, Hilos::$cluster->registry()->version());
+        // The snapshot confirmed the placement mode, the change renamed the node.
+        $this->assertSame($version + 2, Hilos::$cluster->registry()->version());
         $nodes = array_column(Hilos::$cluster->registry()->snapshot(), null, 'nodeId');
         $this->assertSame('Renamed peer', $nodes['node-b']->name);
         $this->assertTrue($nodes['node-b']->online);
         $observer->joined = [];
         $this->feed($link, $far, PeerTestMembership::change(3, $renamed));
         $this->assertSame([], $observer->joined);
-        $this->assertSame($version + 1, Hilos::$cluster->registry()->version());
+        $this->assertSame($version + 2, Hilos::$cluster->registry()->version());
     }
 
     /**

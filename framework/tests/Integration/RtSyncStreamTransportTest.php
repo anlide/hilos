@@ -173,6 +173,7 @@ use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Tests\Unit\Cluster\Peer\NamedPeerTestTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerSourceInterestFrames;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestSession;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestStart;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
@@ -4524,6 +4525,7 @@ final class RtSyncStreamTransportTest extends TestCase
     {
         $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture(
             [new PeerNodeEntry($owner, $owner, NodeRole::Master, [], null, $ownerStart)], new MembershipLeadershipClaim(0, false), null,
+            PeerTestMembership::open(),
         ));
         $change = new PeerTopicChangeDTO(PeerTopicName::Membership, 2, new MembershipChange(
             new PeerNodeEntry($peer, $peer, NodeRole::Master, [], null, $peerStart),

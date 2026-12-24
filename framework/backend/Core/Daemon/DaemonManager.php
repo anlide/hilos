@@ -73,6 +73,7 @@ use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Cluster\Peer\Session\PeerUploadActionReply;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
@@ -18891,8 +18892,9 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Requests a roster pass for a new or changed offline record. Overrides must
-     * call the parent first and keep their work non-blocking on the master loop.
+     * Requests a roster pass for a record that changed without a join or a departure: one of an
+     * offline node, or of any node whose placement mode or its confirmation changed. Overrides
+     * must call the parent first and keep their work non-blocking on the master loop.
      *
      * @param ClusterNode $node Current record from the local registry
      */
@@ -20231,6 +20233,8 @@ abstract class DaemonManager extends BaseManager implements
                     null,
                     true,
                     microtime(true),
+                    NodePlacementMode::Open->value,
+                    true,
                 );
 
                 return;
@@ -20251,6 +20255,8 @@ abstract class DaemonManager extends BaseManager implements
                     $node->address?->toString(),
                     $node->online,
                     $node->lastSeen,
+                    $node->placementMode->value,
+                    $node->placementConfirmed(),
                 );
             }
 

@@ -179,6 +179,7 @@ final class MalformedInputMarkerRule implements CodeStyleRule
             'ClusterConfigurationException',
             'ClusterDisabledException',
             'ClusterException',
+            'NodePlacementModeUnreadableException',
             'PlacementCapabilityException',
         ],
         'the local event loop could not register a waiting placement deadline' => ['PlacementRetryRegistrationException'],

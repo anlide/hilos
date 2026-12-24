@@ -20,6 +20,8 @@ use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodePlacementModeControl;
+use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\NullPlacementObserver;
 use Hilos\Cluster\Placement\NullPlacementRestartSink;
 use Hilos\Cluster\Placement\PlacementExecutor;
@@ -80,6 +82,9 @@ final class ClusterContext
     /** @var ?LocalNodeAnnouncer Peer-mesh announcer for local node changes, registered by the transport at start. */
     private ?LocalNodeAnnouncer $localAnnouncer = null;
 
+    /** @var ?NodePlacementModeState Placement mode this node was left with, null when its mode was never changed. */
+    private ?NodePlacementModeState $localPlacementMode = null;
+
     /** @var ?Leadership Local node's leadership seam, built on first access from the current mode. */
     private ?Leadership $leadership = null;
 
@@ -112,6 +117,9 @@ final class ClusterContext
 
     /** @var ?ClusterPlacement Agent-placement coordinator, registered by the peer transport at start. */
     private ?ClusterPlacement $placement = null;
+
+    /** @var ?NodePlacementModeControl Command of the leader that changes the placement mode of a node, once registered */
+    private ?NodePlacementModeControl $placementModeControl = null;
 
     /** @var ?ProtectedModeSwitch Protected-mode request seam, registered at start by whichever topology this node runs. */
     private ?ProtectedModeSwitch $protectedMode = null;
@@ -260,7 +268,7 @@ final class ClusterContext
 
         if ($this->registry === null) {
             $this->registry = new ClusterRegistry();
-            $this->registry->seedLocal($this->identity(), microtime(true));
+            $this->registry->seedLocal($this->identity(), $this->localPlacementMode(), microtime(true));
         }
 
         return $this->registry;
@@ -277,6 +285,41 @@ final class ClusterContext
     public function registerLocalAnnouncer(LocalNodeAnnouncer $announcer): void
     {
         $this->localAnnouncer = $announcer;
+    }
+
+    /**
+     * Records the placement mode the local node is in.
+     *
+     * The peer module calls this at composition with what the node was left with on disk, and the peer
+     * server with every order it has written there. A local record already in the registry takes the
+     * mode at once, and the membership observer hears of it.
+     *
+     * @param NodePlacementModeState $state Mode and revision of the local node
+     */
+    public function registerLocalPlacementMode(NodePlacementModeState $state): void
+    {
+        $this->localPlacementMode = $state;
+        if ($this->registry === null || $this->identity === null || !$this->registry->seedLocal($this->identity, $state, microtime(true))) {
+            return;
+        }
+
+        $record = $this->registry->node($this->identity->nodeId);
+        if ($record !== null) {
+            $this->notifyNodeRecordChanged($record);
+        }
+    }
+
+    /**
+     * Returns the placement mode of the local node.
+     *
+     * The peer server opens its membership picture with it, compares the revision of an order with it and
+     * announces it after one, and the registry seeds the local record.
+     *
+     * @return NodePlacementModeState Registered state, or open at revision 0 when none is registered
+     */
+    public function localPlacementMode(): NodePlacementModeState
+    {
+        return $this->localPlacementMode ?? NodePlacementModeState::initial();
     }
 
     /**
@@ -370,7 +413,7 @@ final class ClusterContext
      * The daemon registers itself at start so peer membership observations reach
      * its project-overridable hooks. Symmetric to {@see registerLocalAnnouncer()}.
      *
-     * @param MembershipObserver $observer Observer of joins, departures and accepted offline records
+     * @param MembershipObserver $observer Observer of joins, departures and other accepted record changes
      */
     public function registerMembershipObserver(MembershipObserver $observer): void
     {
@@ -557,6 +600,30 @@ final class ClusterContext
     public function placement(): ?ClusterPlacement
     {
         return $this->placement;
+    }
+
+    /**
+     * Installs the command that changes the placement mode of a node.
+     *
+     * The peer transport builds it at start on every clustered node; only on the leader does it order.
+     *
+     * @param NodePlacementModeControl $control Command to install
+     */
+    public function registerPlacementModeControl(NodePlacementModeControl $control): void
+    {
+        $this->placementModeControl = $control;
+    }
+
+    /**
+     * Returns the command that changes the placement mode of a node, or null off-cluster.
+     *
+     * The peer transport asks here on every turn of the master, for the restoring of a lost mode.
+     *
+     * @return ?NodePlacementModeControl Command of this node, or null without a peer transport
+     */
+    public function placementModeControl(): ?NodePlacementModeControl
+    {
+        return $this->placementModeControl;
     }
 
     /**
@@ -1082,7 +1149,9 @@ final class ClusterContext
     }
 
     /**
-     * Forwards an accepted offline record to the registered observer, if any.
+     * Forwards an accepted record that is neither a join nor a departure to the registered observer, if any.
+     *
+     * It is a record of an offline node, or of any node whose placement mode or its confirmation changed.
      *
      * @param ClusterNode $node Current record from the local registry
      */

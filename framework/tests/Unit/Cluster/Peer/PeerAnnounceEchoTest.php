@@ -95,6 +95,8 @@ final class PeerAnnounceEchoTest extends TestCase
 
         // node-b retells node-c's make-up while this node holds its own link to node-c.
         $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $this->assertSame([Hilos::$cluster->registry()->node('node-b')], $observer->recordsChanged, 'node-b confirmed its placement mode');
+        $observer->recordsChanged = [];
         $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-c', ['gpu-local'])));
 
         $this->assertSame([], $server->nodeCapabilities('node-c'), 'A linked node told its make-up itself');
@@ -114,6 +116,8 @@ final class PeerAnnounceEchoTest extends TestCase
 
         // A peer speaks authoritatively about itself, so its own new make-up is merged.
         $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $this->assertSame([Hilos::$cluster->registry()->node('node-b')], $observer->recordsChanged, 'node-b confirmed its placement mode');
+        $observer->recordsChanged = [];
         $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-b', ['gpu-local'])));
 
         $this->assertSame(['gpu-local'], $server->nodeCapabilities('node-b'));
@@ -136,7 +140,8 @@ final class PeerAnnounceEchoTest extends TestCase
         $this->assertNotNull($first);
         $this->assertSame('Node ' . $nodeId, $first->name);
         $this->assertFalse($first->online);
-        $this->assertSame([$first], $observer->recordsChanged);
+        $this->assertSame([$first, $registry->node('node-b')], $observer->recordsChanged, 'node-b confirmed its placement mode after its roster');
+        $observer->recordsChanged = [$first];
 
         $renamed = PeerNodeEntry::fromIdentity(NodeIdentity::of($nodeId, 'Renamed node', NodeRole::Master, []));
         $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $renamed));
@@ -164,6 +169,8 @@ final class PeerAnnounceEchoTest extends TestCase
         $server = $this->makeServer($policy);
         [$link] = $this->makeHandshakedLink($server, 'node-b');
         $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot());
+        self::assertSame([Hilos::$cluster->registry()->node('node-b')], $observer->recordsChanged, 'node-b confirmed its placement mode');
+        $observer->recordsChanged = [];
 
         $node = NodeIdentity::of('node-d', 'Offline node', NodeRole::Slave, [], PeerAddress::fromString('10.0.0.4:7000'));
         $entry = PeerNodeEntry::fromIdentity($node);

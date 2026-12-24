@@ -271,6 +271,26 @@ final class ClusterCoordinatorTest extends TestCase
         $this->assertFalse($coordinator->leaderWebSocketOpen(), 'A leader does not follow its own heartbeat');
     }
 
+    public function testTheHeartbeatsOfALeaderAreCountedAndAFollowerAddsNone(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $coordinator = $this->electedLeader($mesh, new RecordingLeadershipObserver());
+        $this->assertSame(0, $coordinator->heartbeatsSent());
+
+        $coordinator->tick(1.1);
+        $this->assertSame(1, $coordinator->heartbeatsSent());
+        $coordinator->tick(1.15);
+        $this->assertSame(1, $coordinator->heartbeatsSent(), 'No heartbeat was due');
+        $coordinator->tick(1.3);
+        $this->assertSame(2, $coordinator->heartbeatsSent());
+        $this->assertCount(2, $mesh->heartbeats());
+
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(2, 'b', false));
+        $coordinator->tick(1.5);
+        $this->assertFalse($coordinator->amLeader());
+        $this->assertSame(2, $coordinator->heartbeatsSent());
+    }
+
     public function testOpenWebSocketWordBelongsOnlyToTheCurrentLeader(): void
     {
         $coordinator = new ClusterCoordinator(

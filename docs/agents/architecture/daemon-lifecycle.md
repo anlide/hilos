@@ -143,9 +143,9 @@ is the daemon's own check of required names, in step 1, after the prelude.
    start whose migrations opened the gap — `docker.php` applies them before this runs.
 9. `DaemonManager::__construct()` → `Hilos::initSignalRouter()`, creates `AgentManagerDaemon`
 10. `daemon.php` registers servers: `HttpServer`, `WorkerServer`, `WebSocketServer` (optionally `FrontendHtmlServer`);
-   in cluster mode `PeerModule` reads the database marker, the marker of every cluster
-   directory and the admin view mode variable before the peer port opens
-   (*The database both ends read* below)
+   in cluster mode `PeerModule` reads the node's [placement mode](#r4-operations), the
+   database marker, the marker of every cluster directory and the admin view mode
+   variable before the peer port opens (*The database both ends read* below)
 11. The end of `DaemonManager::boot()` decides the admin view mode of the node
    (`AdminViewModeStartup`, HIL-1249) and writes it into the node-local runtime row
    `hilosAdminViewModeRuntime` — before the first socket is bound and the first worker
@@ -573,8 +573,12 @@ The registry stores the records and the observer runs on the master loop.
   work. `ClusterContext::notifyNodeRecordChanged(ClusterNode $node): void` forwards
   the immutable `ClusterNode` from the local registry. If a subsequent membership
   step throws an ordinary exception, the current offline record is still reported
-  before the failure propagates. The default only requests a list publication pass.
-  Join and departure duties belong to the first two hooks.
+  before the failure propagates. The same hook reports a change of a node's
+  [placement mode](#r4-operations) or of its confirmation that comes with no join
+  or departure, for an online node and this one included. The default only
+  requests a list publication pass. Join and departure duties belong to the first
+  two hooks, and the records they receive always say `open` at revision 0: read a
+  node's mode from the registry.
 
 Direct implementations of `MembershipObserver` must implement `onNodeRecordChanged()`.
 `DaemonManager` subclasses inherit the public implementation. Keep overrides
@@ -612,7 +616,10 @@ replacement link brings it back online. A resumed session keeps its membership c
 
 In cluster mode, each node's master with an RT context publishes its local registry
 to `hilosClusterNodes`. The rows carry `nodeId`, `name`, `role`, `capabilities`,
-`address`, `online` and `lastSeen`. After their other duties, the base `onNodeJoined()`
+`address`, `online`, `lastSeen`, `placementMode` and `placementConfirmed`: the last
+[placement mode](#r4-operations) this master knows of the node, and whether the node
+confirms it, always true in the master's own row. Outside cluster mode the single
+row says `open`, confirmed. After their other duties, the base `onNodeJoined()`
 and `onNodeLeft()` hooks attempt to publish the applied registry before returning.
 On success, a project override sees the applied changes immediately after calling
 the parent hook. If publication is already running, a nested request stays pending.
@@ -1194,7 +1201,8 @@ Placement state is **not** persisted (MySQL is kept out of coordination).
 A new leader starts from its local hosting facts, the fresh copies of
 `hosted_agents` on the exact peer sessions and the best confirmed placement
 registry it already has. Cluster singletons are launched fresh (see HIL-341
-below).
+below). A node's [placement mode](#r4-operations) is no part of that state: the
+node keeps its own in a file, and no other node writes it down.
 
 Policy, probe fleet, project pools and addressed placement all wait per agent.
 A live session with an unresolved possible former host keeps that address
@@ -1647,22 +1655,95 @@ implementation responsible for that rule.
 
 | Operation | Requester → decision maker and conditions | Completion, refusal and safe retry |
 |---|---|---|
-| **Block new placements** | Operator → current leader with quorum, for a known node (not in the code yet — HIL-2777) | Read back that node's confirmed mode before retrying, expecting a block on success and the prior mode on refusal (not in the code yet — HIL-2777) |
+| **Block new placements** | Operator → current leader with quorum (not in the code yet — HIL-2788). The leader blocks only a node whose own statement of its mode it holds on the current session, and refuses otherwise | Read back that node's confirmed mode before retrying, expecting a block on success and the prior mode on refusal |
 | **Drain** | Operator → current leader with quorum, even for a first request on a node that still allows new placements (not in the code yet — HIL-2780). The leader allows at most one active drain per node, and an accepted drain establishes or keeps the placement block before any moves (not in the code yet — HIL-2780). Administrator → same operation after confirmation (not in the code yet — HIL-2798) | After a lost reply or a leader change, repeat the same request with the current leader to check the original drain for completion with no moves left, partial progress, refusal to begin or a still unknown outcome (not in the code yet — HIL-2780). The repeat returns the original drain's confirmed outcome once known, even after completion, without starting a second drain (not in the code yet — HIL-2780) |
 | **Lift the block** | Operator → current leader with quorum, without silently cancelling an active drain (not in the code yet — HIL-2789) | Verify the block is lifted on the same node and confirm a previously drained master's return to the shared browser entrance separately (not in the code yet — HIL-2789). On conflict with an active drain, read back both the placement mode and the drain outcome before retrying (not in the code yet — HIL-2789) |
 | **Admit a node** | Operator → current leader with quorum after successful normal startup, topology validation and peer handshake (not in the code yet — HIL-2782) | Check for acceptance of the current start before retrying and correct any failed prerequisite on refusal (not in the code yet — HIL-2782) |
 | **Change one vote** | Operator → current leader with a majority at each step, adding one ready candidate or removing one voter (not in the code yet — HIL-2784) | Reject competing changes (not in the code yet — HIL-2784). Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum (not in the code yet — HIL-2784). A refusal leaves the previously accepted voter set in force (not in the code yet — HIL-2784) |
 
-**Placement block.** Keep the confirmed block through restart and leadership
-change until explicitly lifted (not in the code yet — HIL-2777). The block
-alone leaves running agents, existing browser connections and the node's
-vote intact (not in the code yet — HIL-2777). Exclude blocked nodes both
+**Placement block.** A node's placement mode is `open` or `blocked`, with a
+revision that orders its changes, 0 until the first one. The node owns the
+mode and keeps both in `placement-mode.state.json` beside `DAEMON_LOG_FILE`,
+published through a temp file and never removed, not even once the block is
+lifted. A clustered daemon reads the file once at startup, before the peer port
+opens: no file means `open` at revision 0, a file it cannot understand refuses
+the startup, and a node that comes up `blocked` logs a warning. A block thus
+stays through restarts and leadership changes until it is explicitly lifted.
+The block alone leaves leadership, running agents, existing browser connections
+and the node's vote intact. Exclude blocked nodes both
 when choosing a host and when accepting new work, including named targets,
 queued requests, ordinary retries, failover and orders already in flight
 (not in the code yet — HIL-2778). Refuse new work while the mode is unknown
 (not in the code yet — HIL-2778). Once unblocked, a node that passes the
 placement checks can take new and waiting work without pulling running
 agents back, even at 9/1 (not in the code yet — HIL-2789).
+
+A master's registry reads a node as `open`, `blocked` or `unknown`
+(`ClusterRegistry::placementReading()`). Only the node's own word counts: it
+travels in that node's [membership picture](transport.md#four-delivery-classes),
+and no neighbor retells it. The node is `unknown` while the master holds no
+statement of its mode on the current session — before the first one, after a missed
+membership version or an announced leave, and once the session ends — or while
+the stated revision is below one this master has already seen from that node.
+The last mode and revision stay known; only the confirmation goes. A cut link
+inside a live session takes nothing away. A master needs no session for its own
+node, which is always confirmed.
+
+Only a leader that sees a quorum changes a mode, in either direction, through
+`NodePlacementModeControl::change()`; the one order it gives without a command
+brings back a mode the node has lost, as described below. The command orders the
+node with the revision after
+the highest one it has seen from it, and the node's answer is the confirmation.
+The node takes an order of its current leader with a revision above its own: it
+writes the file, changes the mode, announces it to its peers and answers with
+its state. A failed write refuses the order and keeps the mode. An order no
+later than the node's revision changes nothing and is answered with the present
+state, so a repeated or late order has no effect. The command is refused as
+`not_leader`, `no_quorum`, `unknown_node`, `mode_unconfirmed` (no statement of
+the node on the current session), `busy` (an order to that node, of a command
+or of a restoring, has not ended) or `node_refused`. For a node that already confirms the requested mode
+it succeeds with no order and no new revision. An order that ends `unknown`,
+`not_delivered` or `expired` leaves the result unknown and the leader does not
+repeat it: the caller reads the mode back and repeats the command. The leader
+changes its own node by the same steps with no frame.
+
+A new leader needs nothing handed over: it takes each mode from that node's own
+statement on its session with it, and a node refuses an order of a former
+leader. A restarted node comes back in the mode its file says. A node that has
+lost the file states `open` at revision 0. A master that has seen a later
+revision reads it as `unknown` until the node states one at least that high.
+
+A leader that sees a quorum and remembers that later revision orders it back by
+itself (`NodePlacementModeControl::restoreLostModes()`, on the master's ordinary
+turn): when such a statement reaches it, and when it wins a term with such a
+node in its registry. It orders the remembered mode and revision once per
+session of the node; a link dialed again inside the session is no new session.
+The one attempt is spent when an order was handed to the session, whatever the
+answer; a leader without a quorum, or with another order on its way to the
+node, waits and spends nothing. A master is ordered only after a heartbeat that
+followed the moment the leader noticed it, because a master takes orders from
+the leader it has heard a heartbeat of. An order that does not bring the node
+into the mode logs a warning and leaves the node `unknown`, and the leader does
+not repeat it on that session.
+
+The leader never opens by restoring a node that states `blocked` (owner decision
+of 2026-12-24): with `open` remembered and `blocked` stated it sends no order,
+logs a warning once per session, and the node stays `unknown` until a command
+decides. To a node that states `open` a remembered `open` goes in two orders,
+the first at the revision after the stated one: the statement may be behind the
+node, and a node that an earlier leader has blocked meanwhile is already at that
+revision or past it, so it answers with its block untouched. Only a node that
+took the first order gets the remembered revision. When the remembered revision
+is the one right after the stated one, the first order already carries it and is
+the only one. A remembered `blocked` is ordered as it is, and that errs to the
+safe side: a leader that remembers a later `blocked` orders it back also to a
+node that a leader which did not remember that revision has opened since, and
+the next command opens it. A command to a node that states less than the leader
+remembers is allowed and orders the revision after the remembered one.
+
+A master that remembers no later revision, such as a leader restarted since the
+block, reads a node that lost its file as `open` and restores nothing: masters
+do not exchange the revisions they remember.
 
 Once the block is lifted on a previously drained master, restore routing of
 new browser connections through the shared entrance to that master when it

@@ -87,6 +87,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\NodeCapacities;
+use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -609,7 +610,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertFalse($recovery->canceled);
 
         $membership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
-            new MembershipPicture([], new MembershipLeadershipClaim(2, true), null));
+            new MembershipPicture([], new MembershipLeadershipClaim(2, true), null, PeerTestMembership::open()));
         socket_write($new[1], $this->peerSession->lines($new[0], $membership, $oldPicture)
             . $this->peerSession->requestLine($new[0], $stop, $secondRequest));
         $new[0]->read();
@@ -625,7 +626,11 @@ final class ProtectedModePeerFrameTest extends TestCase
         $executor = $this->createMock(PlacementExecutor::class);
         $executor->expects(self::exactly(2))->method('revokePlacement');
         $executor->method('placementProfile')->willReturn(ResourceProfile::none());
-        Hilos::$cluster->registry()->seedLocal(NodeIdentity::of('node-a', 'Local node', NodeRole::Slave, ['slots=10']), microtime(true));
+        Hilos::$cluster->registry()->seedLocal(
+            NodeIdentity::of('node-a', 'Local node', NodeRole::Slave, ['slots=10']),
+            NodePlacementModeState::initial(),
+            microtime(true),
+        );
         $placement = new ClusterPlacement('node-a', $server, $executor);
         Closure::bind(static function () use ($server, $placement): void {
             $server->placement = $placement;
@@ -664,7 +669,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         }
         $source = $oldLink ?? $peer;
         $oldMembership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
-            new MembershipPicture([], new MembershipLeadershipClaim(7, true), null));
+            new MembershipPicture([], new MembershipLeadershipClaim(7, true), null, PeerTestMembership::open()));
         $oldPicture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$oldRefusal]));
         $stale = $this->peerSession->lines($source[0], $oldMembership, $oldPicture)
             . $this->peerSession->requestLine($source[0], $oldStop, new PeerRequestWire(3, PHP_INT_MAX))
@@ -1003,7 +1008,11 @@ final class ProtectedModePeerFrameTest extends TestCase
      */
     private function leadProtectedModePeer(PeerServer $server, ClusterProtectedMode $sync, EventLoop $loop): int
     {
-        Hilos::$cluster->registry()->seedLocal(NodeIdentity::of('node-a', 'Local node', NodeRole::Master, []), microtime(true));
+        Hilos::$cluster->registry()->seedLocal(
+            NodeIdentity::of('node-a', 'Local node', NodeRole::Master, []),
+            NodePlacementModeState::initial(),
+            microtime(true),
+        );
         $observer = $this->createStub(LeadershipObserver::class);
         $observer->method('onBecameLeader')->willReturnCallback($sync->onBecameLeader(...));
         $observer->method('onLostLeadership')->willReturnCallback($sync->onLostLeadership(...));

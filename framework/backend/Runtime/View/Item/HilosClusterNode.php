@@ -29,6 +29,8 @@ use Hilos\HilosException;
  * @property-read ?string $address Address peers dial to reach the node, or null
  * @property-read bool $online Whether the master saw the node as connected when it last published
  * @property-read float $lastSeen Microtime the node was last observed
+ * @property-read string $placementMode Last known placement mode of the node, a NodePlacementMode value
+ * @property-read bool $placementConfirmed Whether the node states that mode on its current session and has stated no later one
  */
 final class HilosClusterNode extends RtItem
 {
@@ -57,6 +59,8 @@ final class HilosClusterNode extends RtItem
             StateHilosClusterNode::address => $this->_state->address,
             StateHilosClusterNode::online => $this->_state->online,
             StateHilosClusterNode::lastSeen => $this->_state->lastSeen,
+            StateHilosClusterNode::placementMode => $this->_state->placementMode,
+            StateHilosClusterNode::placementConfirmed => $this->_state->placementConfirmed,
             default => parent::__get($name),
         };
     }

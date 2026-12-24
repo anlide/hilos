@@ -46,8 +46,11 @@ node).
 
 The cost of a shared directory is three facts. The directory holds
 `protected-mode.state.json`, which the daemon reads on start before any server
-binds, and which can refuse that start: a shared directory means one
-environment's freeze comes up in another. Live stream names (`daemon.log`,
+binds, and `placement-mode.state.json`, the node's
+[placement mode](daemon-lifecycle.md#r4-operations), which a clustered daemon
+reads before its peer port opens. Either can refuse that start: a shared
+directory means one environment's freeze or block comes up in another. Live
+stream names (`daemon.log`,
 `daemon-error.log`, `worker-<type>-<n>.log`, `agent-<id>.log`) do not carry the
 environment, so two daemons write the same files. Rotation, staging and the
 archive walk the directory as a whole: one environment's carrier takes the

@@ -9,6 +9,9 @@ use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerAddress;
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeState;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -19,7 +22,7 @@ final class ClusterRegistryTest extends TestCase
     public function testSeedLocalHoldsTheLocalNodeOnline(): void
     {
         $registry = new ClusterRegistry();
-        $registry->seedLocal(NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, ['gpu-local']), 100.0);
+        $registry->seedLocal(NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, ['gpu-local']), NodePlacementModeState::initial(), 100.0);
 
         $snapshot = $registry->snapshot();
 
@@ -34,6 +37,7 @@ final class ClusterRegistryTest extends TestCase
         $registry = new ClusterRegistry();
         $registry->seedLocal(
             NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, [], PeerAddress::fromString('10.0.0.1:8095')),
+            NodePlacementModeState::initial(),
             100.0,
         );
 
@@ -43,7 +47,7 @@ final class ClusterRegistryTest extends TestCase
     public function testRecordPeerAddsAndDedupesIdenticalRefresh(): void
     {
         $registry = new ClusterRegistry();
-        $registry->seedLocal(NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []), 100.0);
+        $registry->seedLocal(NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []), NodePlacementModeState::initial(), 100.0);
         $registry->recordPeer(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, ['cpu']), 101.0);
 
         $this->assertCount(2, $registry->snapshot());
@@ -230,6 +234,138 @@ final class ClusterRegistryTest extends TestCase
         $this->assertFalse($offline->online);
         $this->assertSame(120.0, $offline->lastSeen);
         $this->assertSame(4, $registry->version());
+    }
+
+    public function testANodesStatementConfirmsItsPlacementMode(): void
+    {
+        $registry = new ClusterRegistry();
+        $registry->recordPeer(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []), 100.0);
+        $this->assertSame(NodePlacementReading::Unknown, $registry->placementReading('node-b'), 'A handshake says nothing of the mode');
+
+        $this->assertTrue($registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 101.0));
+
+        $this->assertSame(NodePlacementReading::Blocked, $registry->placementReading('node-b'));
+        $this->assertSame(4, $this->findNode($registry, 'node-b')->placementRevision);
+        $this->assertSame(101.0, $this->findNode($registry, 'node-b')->lastSeen);
+        $this->assertSame(2, $registry->version());
+
+        $this->assertFalse($registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 102.0));
+        $this->assertSame(2, $registry->version());
+
+        $this->assertTrue($registry->notePlacementMode('node-b', NodePlacementMode::Open, 5, 103.0));
+        $this->assertSame(NodePlacementReading::Open, $registry->placementReading('node-b'));
+        $this->assertSame(3, $registry->version());
+    }
+
+    public function testADepartureKeepsThePlacementModeAndTakesItsConfirmation(): void
+    {
+        $registry = new ClusterRegistry();
+        $peer = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []);
+        $registry->recordPeer($peer, 100.0);
+        $registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 101.0);
+
+        $registry->markOffline('node-b', 110.0);
+        $this->assertBlockedWithoutConfirmation($registry);
+
+        $registry->recordPeer($peer, 120.0);
+        $this->assertTrue($registry->isOnline('node-b'));
+        $this->assertBlockedWithoutConfirmation($registry);
+
+        $registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 121.0);
+        $registry->merge($peer, false, 130.0);
+        $this->assertBlockedWithoutConfirmation($registry);
+    }
+
+    public function testAnEarlierRevisionThanTheOneKnownIsNoConfirmation(): void
+    {
+        $registry = new ClusterRegistry();
+        $registry->recordPeer(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []), 100.0);
+        $registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 101.0);
+
+        $this->assertTrue($registry->notePlacementMode('node-b', NodePlacementMode::Open, 3, 102.0));
+
+        $this->assertBlockedWithoutConfirmation($registry);
+        $this->assertSame(3, $this->findNode($registry, 'node-b')->placementStatedRevision);
+        $this->assertEquals(
+            new NodePlacementModeState(NodePlacementMode::Open, 3),
+            $this->findNode($registry, 'node-b')->placementStatement(),
+            'What the node states instead is kept beside the mode it once stated',
+        );
+
+        $this->assertTrue($registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 3, 103.0), 'Another mode is another statement');
+        $this->assertSame(NodePlacementMode::Blocked, $this->findNode($registry, 'node-b')->placementStatedMode);
+        $this->assertBlockedWithoutConfirmation($registry);
+
+        $registry->markOffline('node-b', 110.0);
+        $this->assertNull($this->findNode($registry, 'node-b')->placementStatement(), 'The statement goes with its session');
+    }
+
+    public function testAWithdrawnStatementLeavesTheModeKnown(): void
+    {
+        $registry = new ClusterRegistry();
+        $registry->recordPeer(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []), 100.0);
+        $registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 101.0);
+
+        $this->assertTrue($registry->withdrawPlacementStatement('node-b'));
+
+        $this->assertBlockedWithoutConfirmation($registry);
+        $this->assertTrue($registry->isOnline('node-b'));
+        $this->assertSame(3, $registry->version());
+        $this->assertFalse($registry->withdrawPlacementStatement('node-b'));
+        $this->assertSame(3, $registry->version());
+    }
+
+    public function testNewsOfWhatANodeIsMadeOfTouchesNoPlacementMode(): void
+    {
+        $registry = new ClusterRegistry();
+        $registry->mergeMembership(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []), 100.0);
+        // The first picture of a session can come before its handshake completes.
+        $registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 101.0);
+
+        $registry->merge(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []), true, 102.0);
+        $this->assertSame(NodePlacementReading::Blocked, $registry->placementReading('node-b'));
+
+        $registry->mergeMembership(NodeIdentity::of('node-b', 'Renamed', NodeRole::Slave, ['gpu-local']), 103.0);
+        $this->assertSame('Renamed', $this->findNode($registry, 'node-b')->name);
+        $this->assertSame(NodePlacementReading::Blocked, $registry->placementReading('node-b'));
+        $this->assertSame(4, $this->findNode($registry, 'node-b')->placementRevision);
+    }
+
+    public function testAnUnknownNodeHasNoPlacementMode(): void
+    {
+        $registry = new ClusterRegistry();
+
+        $this->assertFalse($registry->notePlacementMode('node-x', NodePlacementMode::Open, 1, 100.0));
+        $this->assertFalse($registry->withdrawPlacementStatement('node-x'));
+
+        $this->assertSame(NodePlacementReading::Unknown, $registry->placementReading('node-x'));
+        $this->assertSame([], $registry->snapshot());
+        $this->assertSame(0, $registry->version());
+    }
+
+    public function testTheLocalNodeAlwaysConfirmsItsPlacementMode(): void
+    {
+        $registry = new ClusterRegistry();
+        $self = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
+
+        $this->assertTrue($registry->seedLocal($self, new NodePlacementModeState(NodePlacementMode::Blocked, 4), 100.0));
+        $this->assertSame(NodePlacementReading::Blocked, $registry->placementReading('node-a'));
+        $this->assertFalse($registry->seedLocal($self, new NodePlacementModeState(NodePlacementMode::Blocked, 4), 101.0));
+        $this->assertSame(1, $registry->version());
+
+        $this->assertTrue($registry->seedLocal($self, new NodePlacementModeState(NodePlacementMode::Open, 5), 102.0));
+        $this->assertSame(NodePlacementReading::Open, $registry->placementReading('node-a'));
+        $this->assertSame(5, $this->findNode($registry, 'node-a')->placementRevision);
+        $this->assertSame(2, $registry->version());
+    }
+
+    private function assertBlockedWithoutConfirmation(ClusterRegistry $registry): void
+    {
+        $node = $this->findNode($registry, 'node-b');
+        $this->assertSame(NodePlacementMode::Blocked, $node->placementMode);
+        $this->assertSame(4, $node->placementRevision);
+        $this->assertFalse($node->placementConfirmed());
+        $this->assertSame(NodePlacementReading::Unknown, $registry->placementReading('node-b'));
     }
 
     private function findNode(ClusterRegistry $registry, string $nodeId): ClusterNode

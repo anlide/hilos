@@ -11,7 +11,9 @@ use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\MembershipPlacement;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Placement\NodePlacementMode;
 
 /** Versioned membership frames for a simulated peer. */
 final class PeerTestMembership
@@ -23,16 +25,23 @@ final class PeerTestMembership
      */
     public static function snapshot(array $nodes = [], ?MembershipLeadershipClaim $leadership = null): PeerTopicSnapshotDTO
     {
-        return new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture($nodes, $leadership, null));
+        return new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture($nodes, $leadership, null, self::open()));
+    }
+
+    /** @return MembershipPlacement Placement mode of a peer nobody has blocked yet */
+    public static function open(): MembershipPlacement
+    {
+        return new MembershipPlacement(NodePlacementMode::Open, 0);
     }
 
     /**
      * @param int $version Version assigned by the simulated peer
-     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving $value Fact supplied by the topic owner
+     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement $value Fact supplied by the topic owner
      * @return PeerTopicChangeDTO Numbered membership change
      */
-    public static function change(int $version, PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving $value): PeerTopicChangeDTO
-    {
+    public static function change(
+        int $version, PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement $value,
+    ): PeerTopicChangeDTO {
         return new PeerTopicChangeDTO(PeerTopicName::Membership, $version, new MembershipChange($value));
     }
 }

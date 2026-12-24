@@ -6,6 +6,7 @@ namespace Hilos\Runtime\State\Item;
 
 use Generator;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\Row\HilosClusterNodeRowCodec;
 use Hilos\Runtime\Row\RtRowKind;
@@ -41,6 +42,10 @@ use LogicException;
  *
  * The non-empty name follows the node's re-read configuration, while its id stays stable.
  *
+ * `placementMode` is the last mode known of the node, and `placementConfirmed` says whether it may
+ * be relied on: the node itself states it on its current session, and the master has seen no later
+ * one from it. The row of this very node is always confirmed.
+ *
  * With clustering off the collection is not empty either - the master publishes itself as the
  * single row - so a reader never needs a branch for the standalone case. Its non-empty id is
  * the configured CLUSTER_NODE_ID or the stable standalone default.
@@ -64,6 +69,8 @@ final class HilosClusterNode extends RtState
     public const string address = 'address';
     public const string online = 'online';
     public const string lastSeen = 'lastSeen';
+    public const string placementMode = 'placementMode';
+    public const string placementConfirmed = 'placementConfirmed';
 
     /** Fixed row schema; variable values live in segmented pages. */
     private const array FIELD_TYPES = [
@@ -74,6 +81,8 @@ final class HilosClusterNode extends RtState
         self::address => '?text',
         self::online => 'bool',
         self::lastSeen => 'float',
+        self::placementMode => 'text',
+        self::placementConfirmed => 'bool',
     ];
 
     /** Application property defaults, not defaults for missing required incoming fields. */
@@ -85,6 +94,8 @@ final class HilosClusterNode extends RtState
         self::address => null,
         self::online => false,
         self::lastSeen => 0.0,
+        self::placementMode => NodePlacementMode::Open->value,
+        self::placementConfirmed => false,
     ];
 
     /** Exactly the fields accepted by the legacy patch door. */
@@ -95,6 +106,8 @@ final class HilosClusterNode extends RtState
         self::address => true,
         self::online => true,
         self::lastSeen => true,
+        self::placementMode => true,
+        self::placementConfirmed => true,
     ];
 
     /** Id of the node this row describes, and the row id. */
@@ -170,6 +183,24 @@ final class HilosClusterNode extends RtState
         }
     }
 
+    /** Last known placement mode of the node, a {@see NodePlacementMode} value. */
+    public string $placementMode {
+        get => isset($this->rowValues()[self::placementMode])
+            ? $this->rowValues()[self::placementMode]->toNative()
+            : self::FIELD_DEFAULTS[self::placementMode];
+        set {
+            $this->setRowValue(self::placementMode, RtRowValues::fromNative($value));
+        }
+    }
+
+    /** Whether the node states that mode on its current session and has stated no later one. */
+    public bool $placementConfirmed {
+        get => $this->rowValues()[self::placementConfirmed] ?? self::FIELD_DEFAULTS[self::placementConfirmed];
+        set {
+            $this->setRowValue(self::placementConfirmed, $value);
+        }
+    }
+
     /**
      * Builds a row for a node the master has just seen for the first time.
      *
@@ -180,6 +211,8 @@ final class HilosClusterNode extends RtState
      * @param ?string $address Address peers dial to reach the node, or null
      * @param bool $online Whether the node is currently connected
      * @param float $lastSeen Microtime the node was last observed
+     * @param string $placementMode Last known placement mode value
+     * @param bool $placementConfirmed Whether the node confirms that mode on its current session
      * @return static Fresh node row
      */
     public static function create(
@@ -190,6 +223,8 @@ final class HilosClusterNode extends RtState
         ?string $address,
         bool $online,
         float $lastSeen,
+        string $placementMode = NodePlacementMode::Open->value,
+        bool $placementConfirmed = false,
     ): static {
         $instance = new static();
         $instance->nodeId = $nodeId;
@@ -199,6 +234,8 @@ final class HilosClusterNode extends RtState
         $instance->address = $address;
         $instance->online = $online;
         $instance->lastSeen = $lastSeen;
+        $instance->placementMode = $placementMode;
+        $instance->placementConfirmed = $placementConfirmed;
         $instance->markRtSyncBaseline();
 
         return $instance;
@@ -219,6 +256,8 @@ final class HilosClusterNode extends RtState
         $instance->address = self::optionalString($row, self::address);
         $instance->online = self::requireBool($row, self::online);
         $instance->lastSeen = self::requireFloat($row, self::lastSeen);
+        $instance->placementMode = self::requireString($row, self::placementMode);
+        $instance->placementConfirmed = self::requireBool($row, self::placementConfirmed);
         $instance->markRtSyncBaseline();
 
         return $instance;
@@ -227,9 +266,10 @@ final class HilosClusterNode extends RtState
     /**
      * Applies an inbound RT sync diff to this row.
      *
-     * Everything but the node id can move: a node goes offline and comes back, and a restart
+     * Everything but the node id can move: a node goes offline and comes back, a restart
      * with a re-read configuration can change its name, role, capabilities and the address it
-     * advertises. The id is not read here because it is the key the diff arrived under.
+     * advertises, and a node can be blocked and opened again. The id is not read here because
+     * it is the key the diff arrived under.
      *
      * @param array<string, mixed> $diff Changed fields and values from another process
      * @throws InvalidFormatException When the diff carries a field as the wrong type
@@ -242,6 +282,8 @@ final class HilosClusterNode extends RtState
         $this->address = self::patchOptionalString($diff, self::address, $this->address);
         $this->online = self::patchBool($diff, self::online, $this->online);
         $this->lastSeen = self::patchFloat($diff, self::lastSeen, $this->lastSeen);
+        $this->placementMode = self::patchString($diff, self::placementMode, $this->placementMode);
+        $this->placementConfirmed = self::patchBool($diff, self::placementConfirmed, $this->placementConfirmed);
     }
 
     /**
@@ -273,6 +315,8 @@ final class HilosClusterNode extends RtState
             self::address => $this->address,
             self::online => $this->online,
             self::lastSeen => $this->lastSeen,
+            self::placementMode => $this->placementMode,
+            self::placementConfirmed => $this->placementConfirmed,
         ];
     }
 

@@ -11,6 +11,7 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\ClientSocketDetacher;
 use Hilos\Core\Router\SignalRouter;
@@ -46,6 +47,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      * @param ?int $resendWindowBytes Override for this node's configured resend window
      * @param array<string, string> $startupSettings Process settings for constructing this node's server and links
      * @param ?string $logFile File receiving this node's logger output during its turns
+     * @param ?string $stateDirectory Directory of this node's daemon log during its turns, where its placement mode is kept
      */
     public function __construct(
         public readonly string $id,
@@ -58,6 +60,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         public readonly ?int $resendWindowBytes = null,
         public readonly array $startupSettings = [],
         public readonly ?string $logFile = null,
+        public readonly ?string $stateDirectory = null,
     ) {
         $name = 'Node ' . $id;
         $settings = $startupSettings + [
@@ -79,6 +82,11 @@ final class ScriptedPeerNode implements ClientSocketDetacher
             $this->cluster = new ClusterContext();
             $this->within(function () use ($id, $name, $role, $capabilities, $requestNowMs, $rtSnapshotNow): void {
                 $this->cluster->identity();
+                // The node is built past the peer module, so the mode it was left with is read here.
+                $left = $this->stateDirectory === null ? null : new NodePlacementModeStore()->load();
+                if ($left !== null) {
+                    $this->cluster->registerLocalPlacementMode($left);
+                }
                 $this->membership = new RecordingMembershipObserver();
                 $this->cluster->registerMembershipObserver($this->membership);
                 $this->identity = NodeIdentity::of($id, $name, $role, $capabilities);
@@ -114,9 +122,16 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         Hilos::$cluster = $this->cluster;
         Hilos::$sr = $this->router;
         Hilos::$rt = $this->rt;
+        $daemonLog = getenv(EnvConstants::DAEMON_LOG_FILE->name);
+        if ($this->stateDirectory !== null) {
+            putenv(EnvConstants::DAEMON_LOG_FILE->name . '=' . $this->stateDirectory . '/daemon.log');
+        }
         try {
             return $work();
         } finally {
+            if ($this->stateDirectory !== null) {
+                putenv($daemonLog === false ? EnvConstants::DAEMON_LOG_FILE->name : EnvConstants::DAEMON_LOG_FILE->name . '=' . $daemonLog);
+            }
             Hilos::$cluster = $cluster;
             Hilos::$sr = $router;
             Hilos::$rt = $rt;

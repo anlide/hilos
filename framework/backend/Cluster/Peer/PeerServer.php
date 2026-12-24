@@ -134,6 +134,8 @@ use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementModeStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
@@ -151,6 +153,10 @@ use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
+use Hilos\Cluster\Placement\NodePlacementModeControl;
+use Hilos\Cluster\Placement\NodePlacementModeMesh;
+use Hilos\Cluster\Placement\NodePlacementModeState;
+use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Probe\AddresseeProbeAgent;
 use Hilos\Cluster\Probe\ClusterProbe;
@@ -210,6 +216,8 @@ use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Database\ReHydrateBarrierSink;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Fs\Exception\FileMoveException;
+use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Hilos;
 use Hilos\Files\Upload\DTO\UploadStateSignalData;
 use Hilos\Files\Upload\DTO\UploadOwnerCheckResultSignalData;
@@ -305,6 +313,7 @@ final class PeerServer extends AbstractTlsServer implements
     LocalNodeAnnouncer,
     ConsensusMesh,
     PlacementMesh,
+    NodePlacementModeMesh,
     ProtectedModeMesh,
     RtClaimMesh,
     RtSyncMesh,
@@ -683,6 +692,7 @@ final class PeerServer extends AbstractTlsServer implements
         $server = WeakReference::create($this);
         $this->membershipTopic = new MembershipTopic(
             PeerNodeEntry::fromIdentity($localIdentity, $this->localStart),
+            Hilos::$cluster?->localPlacementMode() ?? NodePlacementModeState::initial(),
             static fn (PeerNodeSession $held): bool => $server->get()?->isCurrentPeerSession($held) ?? false,
             static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
                 $server->get()?->sendMembershipFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
@@ -954,6 +964,8 @@ final class PeerServer extends AbstractTlsServer implements
         // routes the freeze frames here and drives its leader-side role from the daemon's leadership
         // hooks; a node that never mounted the runtime item simply writes nothing.
         if (Hilos::$cluster !== null) {
+            // Every clustered node carries the command: the leader orders through it, any other node refuses.
+            Hilos::$cluster->registerPlacementModeControl(new NodePlacementModeControl($this->localIdentity->nodeId, $this));
             $this->reportProtectedModeFreshness(false);
             $protectedMode = new ClusterProtectedMode(
                 $this->localIdentity->nodeId,
@@ -1204,6 +1216,8 @@ final class PeerServer extends AbstractTlsServer implements
             $this->placement?->detachEventLoop();
             throw $failure;
         }
+        // After the consensus duty on purpose: a leader that has just told its masters it leads orders them here.
+        Hilos::$cluster?->placementModeControl()?->restoreLostModes();
         $now = microtime(true);
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler && $this->protectedMode->hasSlaveSyncReadyWork()) {
             $this->protectedMode->dispatchSlaveSyncReady(budget: $this->freezeTopic->syncBudget());
@@ -2220,6 +2234,10 @@ final class PeerServer extends AbstractTlsServer implements
 
         $now = microtime(true);
         $changed = $registry->merge($remote, true, $now);
+        if ($held !== null) {
+            // Before the online row is remembered below: a statement replaces the row, and a replaced row ends the join.
+            $this->alignPlacementStatement($held);
+        }
         // Once accepted, membership and numbered placement belong to the live session across a writer cut.
         $online = $held === null ? null : $this->onlineNodeById($registry, $remote->nodeId);
         $canCompleteJoin = fn (): bool => $held === null || ($this->isCurrentMembershipObservation($held, $registry, $online)
@@ -3746,6 +3764,7 @@ final class PeerServer extends AbstractTlsServer implements
         foreach ($picture->nodes as $entry) {
             $this->acceptMembershipEntry($held, $entry);
         }
+        $this->alignPlacementStatement($held);
         if ($picture->leadership !== null) {
             $this->applyPlacementClaim($held, $picture->leadership, $revokedTerm, snapshot: true);
         }
@@ -3766,6 +3785,7 @@ final class PeerServer extends AbstractTlsServer implements
         $revokedTerm = $this->placementReleaseTerm($held, $frame);
         $change = $copy->applyChange($held, $frame);
         $value = $change instanceof MembershipChange ? $change->value : null;
+        $this->alignPlacementStatement($held);
         if (!$copy->fresh) {
             $this->forgetRtClaimRefusalVersion($held);
         }
@@ -3929,6 +3949,32 @@ final class PeerServer extends AbstractTlsServer implements
         $this->membershipTopic->recordFirstHand($held, $entry);
         if ($this->isCurrentPeerSession($held)) {
             $this->mergeEntry($held, $entry);
+        }
+    }
+
+    /**
+     * Brings what the registry holds as the node's own statement of its placement mode in line with
+     * the picture of its current session.
+     *
+     * The statement goes when that session has nothing to rely on: no snapshot yet, a gap in the
+     * versions - the lost change may have been the mode - or an announced leave. A node that comes
+     * back after its leave on the same session sends no second snapshot, so the statement returns
+     * from the picture already held. The end of the session is not told here ({@see self::departNode()}).
+     *
+     * @param PeerNodeSession $held Session of the node; one that is no longer current changes nothing
+     */
+    private function alignPlacementStatement(PeerNodeSession $held): void
+    {
+        $registry = $this->registry();
+        if ($registry === null || !$this->isCurrentPeerSession($held)) {
+            return;
+        }
+        $stated = $held->announcedLeave ? null : $this->membershipTopic->freshPlacementOf($held);
+        $changed = $stated === null
+            ? $registry->withdrawPlacementStatement($held->nodeId)
+            : $registry->notePlacementMode($held->nodeId, $stated->mode, $stated->revision, microtime(true));
+        if ($changed) {
+            $this->notifyRecordChanged($registry, $held->nodeId);
         }
     }
 
@@ -4207,6 +4253,8 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->wakeNodeDials($held->nodeId);
                 $this->notifyLeft($identity, $now);
             }
+            // A node that leaves before its handshake completed is offline here already, and still holds its statement.
+            $this->alignPlacementStatement($held);
         }
 
         if ($successor === $this->localIdentity->nodeId && $this->isCurrentPeerSession($held)) {
@@ -4255,6 +4303,163 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         $this->placement->onStopAgent($held->nodeId, $frame, $reply);
+    }
+
+    /**
+     * Carries out a placement mode order of the leader and answers with the mode this node is in.
+     *
+     * A node that prepares to stop, a node without placement and a sender that is not the leader of
+     * the term it names are refused as not from a leader, and nothing is written.
+     *
+     * @param PeerNodeSession $held Authenticated source generation
+     * @param PeerPlacementModeDTO $frame Received placement mode order
+     * @param PeerRequestReply $reply Answer on the requesting session
+     * @throws PeerTransportException When the request outcome cannot carry the placement mode status
+     */
+    private function onPlacementModeReceived(PeerNodeSession $held, PeerPlacementModeDTO $frame, PeerRequestReply $reply): void
+    {
+        if ($this->placement?->acceptsLeaderCommand($held->nodeId, $frame->authorityTerm) !== true) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
+            return;
+        }
+        $outcome = $this->carryOutPlacementMode($frame, $held->nodeId);
+        try {
+            $this->announcePlacementMode();
+        } catch (RandomException) {
+            // The journal has it. Left to travel, it would stop nobody: the reply answers what its handler
+            // throws with a refusal, and a refusal says that the mode did not change.
+        }
+        if ($outcome->reason === null) {
+            $reply->done($outcome->reply);
+        } else {
+            $reply->refuse($outcome->reason);
+        }
+    }
+
+    /**
+     * Brings this node into the ordered placement mode, for a received order and for the leader's own node alike.
+     *
+     * An order no later than the revision this node is at changes nothing and is answered with the
+     * present state. A later one is written to disk first; a failed write leaves the mode as it was
+     * and refuses the order. Once the file is written the mode has changed: the memory of the node
+     * follows, and the answer is the new state. Announcing it ({@see self::announcePlacementMode()}) is
+     * left to the caller, because no failure of it may change this answer.
+     *
+     * @param PeerPlacementModeDTO $order Mode, revision and authority term of the order
+     * @param string $leaderId Leader that ordered, for the log
+     * @return PeerRequestOutcome Done with the state this node is in, or the refusal
+     */
+    private function carryOutPlacementMode(PeerPlacementModeDTO $order, string $leaderId): PeerRequestOutcome
+    {
+        if ($this->preparingShutdown || $this->placement === null || Hilos::$cluster === null) {
+            return new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader);
+        }
+        $state = Hilos::$cluster->localPlacementMode();
+        if ($order->revision > $state->revision) {
+            $ordered = new NodePlacementModeState($order->mode, $order->revision);
+            $by = "by order of leader '{$leaderId}', term {$order->authorityTerm}";
+            try {
+                new NodePlacementModeStore()->save($ordered);
+            } catch (EnvException | FileWriteException | FileMoveException | JsonException $failure) {
+                Logger::warning(
+                    "Placement mode: this node stays {$state->mode->value}, revision {$state->revision}: "
+                    . "{$ordered->mode->value}, revision {$ordered->revision}, {$by} could not be written down: {$failure->getMessage()}",
+                );
+                return new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed);
+            }
+            Hilos::$cluster->registerLocalPlacementMode($ordered);
+            Logger::info(
+                "Placement mode: this node went from {$state->mode->value} to {$ordered->mode->value}, revision {$ordered->revision}, {$by}",
+            );
+            $state = $ordered;
+        }
+
+        return new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO($state->mode, $state->revision));
+    }
+
+    /**
+     * Publishes the placement mode this node is in. A mode already published is not published again, so an
+     * order that was refused or changed nothing announces nothing.
+     *
+     * Every failure is written to the log, and only an entropy refusal goes on to the caller.
+     *
+     * @throws RandomException When the end of a recipient's session cannot obtain entropy
+     */
+    private function announcePlacementMode(): void
+    {
+        $state = Hilos::$cluster?->localPlacementMode() ?? NodePlacementModeState::initial();
+        try {
+            $this->membershipTopic->publishPlacement($state->mode, $state->revision);
+        } catch (ClusterException | RandomException $failure) {
+            Logger::warning(
+                "Placement mode: this node is {$state->mode->value}, revision {$state->revision}, "
+                . "and could not announce it to its peers: {$failure->getMessage()}",
+            );
+            if ($failure instanceof RandomException) {
+                throw $failure;
+            }
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @param string $nodeId Node whose placement mode is ordered
+     * @param PeerPlacementModeDTO $order Mode, revision and authority term of the order
+     * @param Closure(PeerRequestOutcome): void $onOutcome Told once, on a later master turn
+     * @param Closure(): bool $mayAdmit Whether the leader that decided the order still stands behind it
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
+     */
+    public function orderPlacementMode(string $nodeId, PeerPlacementModeDTO $order, Closure $onOutcome, Closure $mayAdmit): void
+    {
+        $held = $this->sessions[$nodeId] ?? null;
+        $this->request(
+            $nodeId,
+            $order,
+            $onOutcome,
+            fn (): bool => !$this->preparingShutdown && $held !== null && $this->isCurrentPeerSession($held) && $mayAdmit(),
+        );
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @param string $nodeId Node to ask about
+     * @return ?object The same object for as long as that session lives, null without a session
+     */
+    public function placementModeSession(string $nodeId): ?object
+    {
+        $held = $this->sessions[$nodeId] ?? null;
+
+        return $held !== null && $this->isCurrentPeerSession($held) ? $held : null;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @return int Heartbeats sent so far, in every term this node led; 0 on a node with no consensus
+     */
+    public function leaderHeartbeatsSent(): int
+    {
+        return $this->coordinator?->heartbeatsSent() ?? 0;
+    }
+
+    /**
+     * Carries the order out on this node and announces the mode, then tells the outcome. An entropy refusal of
+     * the announcement goes on up to stop the node, after the outcome was told.
+     *
+     * @param PeerPlacementModeDTO $order Mode, revision and authority term of the order
+     * @param Closure(PeerRequestOutcome): void $onOutcome Told once, inside this call
+     * @throws RandomException When announcing the new mode to the peers cannot obtain entropy
+     */
+    public function applyPlacementModeOrder(PeerPlacementModeDTO $order, Closure $onOutcome): void
+    {
+        $outcome = $this->carryOutPlacementMode($order, $this->localIdentity->nodeId);
+        try {
+            $this->announcePlacementMode();
+        } finally {
+            $onOutcome($outcome);
+        }
     }
 
     /**
@@ -5232,6 +5437,9 @@ final class PeerServer extends AbstractTlsServer implements
             $notify(fn () => $this->coordinator?->noteMembershipChanged());
             $notify(fn () => $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, false, $now)));
             $notify(fn () => $this->notifyLeft($remote, $now));
+        } elseif ($registry->withdrawPlacementStatement($remote->nodeId)) {
+            // The session ended before its handshake completed, so the node was never online on it.
+            $notify(fn () => $this->notifyRecordChanged($registry, $remote->nodeId));
         }
 
         // Fast-path leader-loss: the end of the node's session marks it offline at once, so
@@ -5272,6 +5480,20 @@ final class PeerServer extends AbstractTlsServer implements
     private function notifyLeft(NodeIdentity $identity, float $now): void
     {
         Hilos::$cluster?->notifyNodeLeft(ClusterNode::fromIdentity($identity, false, $now));
+    }
+
+    /**
+     * Reports a stored record whose placement mode or its confirmation changed; neither a join nor a departure.
+     *
+     * @param ClusterRegistry $registry Registry that holds the record
+     * @param string $nodeId Node whose record changed
+     */
+    private function notifyRecordChanged(ClusterRegistry $registry, string $nodeId): void
+    {
+        $record = $registry->node($nodeId);
+        if ($record !== null) {
+            Hilos::$cluster?->notifyNodeRecordChanged($record);
+        }
     }
 
     /**
@@ -5703,6 +5925,9 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerTopicChangeDTO => $this->onTopicChangeReceived($held, $frame),
             $frame instanceof PeerPlaceAgentDTO => $this->onPlaceAgentReceived($held, $frame, $reply),
             $frame instanceof PeerStopAgentDTO => $this->onStopAgentReceived($held, $frame, $reply),
+            $frame instanceof PeerPlacementModeDTO => $this->onPlacementModeReceived(
+                $held, $frame, $reply ?? throw new PeerTransportException('Placement mode order has no request'),
+            ),
             $frame instanceof PeerTopicResyncDTO => $this->onPlacementTopicResyncReceived($held, $frame),
             $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequestReceived($held, $frame, $reply),
             $frame instanceof PeerAgentRestartDTO => $this->onAgentRestartReceived($held, $frame, $reply),

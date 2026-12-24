@@ -83,11 +83,13 @@ namespace Hilos\Cluster\Peer;
  * 59 — browser_connections carries releasePage orders for an exact page opening (HIL-2631).
  *      An identity relay carries the socket node and start. The receiving master sends relayProbe to
  *      that node. Only relayGranted allows the first worker IPC byte. A relayRefused ends the attempt.
+ * 60 — membership carries the owner's placement mode; peer_placement_mode orders a change of it, with
+ *      peer_placement_mode_status nested in the outcome (HIL-2777).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 59;
+    public const int VERSION = 60;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

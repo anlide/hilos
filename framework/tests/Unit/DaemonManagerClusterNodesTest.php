@@ -14,6 +14,9 @@ use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\MembershipPlacement;
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
@@ -114,6 +117,8 @@ final class DaemonManagerClusterNodesTest extends TestCase
         $this->assertTrue($row->online, 'The node publishing the row is by definition up');
         $this->assertSame([], $row->capabilities);
         $this->assertNull($row->address, 'There is no mesh to advertise an address to');
+        $this->assertSame('open', $row->placementMode, 'No leader is there to block a node on its own');
+        $this->assertTrue($row->placementConfirmed);
     }
 
     public function testWithoutClusteringTheRowIsPublishedOnlyOnce(): void
@@ -174,8 +179,98 @@ final class DaemonManagerClusterNodesTest extends TestCase
         $this->assertSame(self::PEER_ADDRESS, $row->address);
         $this->assertTrue($row->online);
         $this->assertSame($seenAt, $row->lastSeen);
+        $this->assertSame('open', $row->placementMode);
+        $this->assertFalse($row->placementConfirmed, 'The node has not stated its mode yet');
         $this->assertFalse(Hilos::$rt->hilosClusterNodes[$offline->nodeId]?->online);
         $this->assertSame([], $this->recordingRouter()->rtFrames, 'Neither new row should cause an update to an existing row');
+    }
+
+    /** A block set on a node that stays online is no join, and its row has to learn of it all the same. */
+    public function testAPlacementModeStatedOnALiveSessionReachesTheRow(): void
+    {
+        $manager = new ClusterNodesTestManager();
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        $network = new ScriptedPeerNetwork();
+        $rt = Hilos::$rt;
+
+        try {
+            $network->addNode(self::SELF, router: $this->recordingRouter());
+            $network->addNode(self::PEER);
+            $network->link(self::PEER, self::SELF);
+            $network->run();
+            $network->within(self::SELF, function () use ($manager, $network, $rt): void {
+                Hilos::$rt = $rt;
+                $this->startMaster($manager);
+                Hilos::$cluster->registerMembershipObserver($manager);
+                $row = Hilos::$rt->hilosClusterNodes[self::PEER];
+                $this->assertSame('open', $row?->placementMode);
+                $this->assertTrue($row?->placementConfirmed);
+                $this->recordingRouter()->rtFrames = [];
+
+                $server = $network->server(self::SELF);
+                $link = array_values($server->getClients())[0];
+                $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot());
+                $server->onTopicChangeReceived($link, PeerTestMembership::change(2, new MembershipPlacement(NodePlacementMode::Blocked, 1)));
+                $this->assertSame('open', $row->placementMode, 'The row waits for the publication pass');
+                $this->runMasterIteration($manager);
+
+                $this->assertSame('blocked', $row->placementMode);
+                $this->assertTrue($row->placementConfirmed);
+                $this->assertTrue($row->online);
+                $frames = $this->recordingRouter()->rtFrames;
+                $this->assertCount(1, $frames);
+                $this->assertInstanceOf(RtSyncUpdatedSignalData::class, $frames[0]);
+                $this->assertSame(self::PEER, $frames[0]->stateId);
+                $this->assertSame([
+                    StateHilosClusterNode::lastSeen => $row->lastSeen,
+                    StateHilosClusterNode::placementMode => 'blocked',
+                ], $frames[0]->row);
+
+                // The copy missed a version, and the lost change may have been the mode.
+                $server->onTopicChangeReceived($link, PeerTestMembership::change(4, new MembershipPlacement(NodePlacementMode::Open, 2)));
+                $this->runMasterIteration($manager);
+
+                $this->assertSame('blocked', $row->placementMode);
+                $this->assertFalse($row->placementConfirmed);
+                $this->assertTrue($row->online);
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testThePlacementModeOfThisVeryNodeReachesItsRowAndIsAlwaysConfirmed(): void
+    {
+        $this->enableCluster();
+        $manager = new ClusterNodesTestManager();
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Blocked, 4));
+
+        try {
+            $this->startMaster($manager);
+            Hilos::$cluster->registerMembershipObserver($manager);
+            $row = Hilos::$rt->hilosClusterNodes[self::SELF];
+            $this->assertSame('blocked', $row?->placementMode, 'The node came up in the mode it was left with');
+            $this->assertTrue($row?->placementConfirmed);
+
+            Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Open, 5));
+            $this->runMasterIteration($manager);
+
+            $this->assertSame('open', $row->placementMode);
+            $this->assertTrue($row->placementConfirmed);
+
+            putenv('CLUSTER_NODE_CAPABILITIES=gpu');
+            Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Blocked, 6));
+            Hilos::$cluster->reload();
+            $this->assertSame(['gpu'], $row->capabilities);
+            $this->assertSame('blocked', $row->placementMode, 'A re-read configuration says nothing of the mode');
+            $this->assertTrue($row->placementConfirmed);
+        } finally {
+            $loop->close();
+        }
     }
 
     /** Offline rows share a publication pass up to the join in a mixed snapshot. */
@@ -259,7 +354,7 @@ final class DaemonManagerClusterNodesTest extends TestCase
                         PeerNodeEntry::fromIdentity($beforeJoin),
                         PeerNodeEntry::fromIdentity($updatedPeer),
                         PeerNodeEntry::fromIdentity($afterJoin),
-                    ], null, null),
+                    ], null, null, PeerTestMembership::open()),
                 ));
 
                 $this->assertNotNull($rowAtJoin, 'The live record update called the join hook');
@@ -293,6 +388,8 @@ final class DaemonManagerClusterNodesTest extends TestCase
             '10.0.0.1:7000',
             true,
             $beforeRename->lastSeen,
+            NodePlacementMode::Open->value,
+            true,
         );
 
         $this->assertCount(1, Hilos::$rt->hilosClusterNodes);

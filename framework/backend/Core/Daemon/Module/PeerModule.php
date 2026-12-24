@@ -8,9 +8,12 @@ use Hilos\Utils\Helpers\UtcMoment;
 use Closure;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
+use Hilos\Cluster\Exception\NodePlacementModeUnreadableException;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Cluster\Tls\ClusterTlsConfig;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonContext;
@@ -66,7 +69,8 @@ final class PeerModule implements DaemonModule
      * Builds the peer transport server from the CLUSTER_* env and registers it.
      *
      * The node's TLS files are checked first ({@see ClusterTlsConfig::fromEnv()}), then the node
-     * reads the markers it names to its peers on every handshake - the database marker
+     * reads the placement mode it was left with ({@see NodePlacementModeStore}), and then
+     * the markers it names to its peers on every handshake - the database marker
      * ({@see DatabaseMarker}), the marker of every cluster directory of `$fs`
      * ({@see ClusterDirectoryMarker}), each written here by the first node to start, and the
      * admin view mode variable, the project time zone, plus the default language variable when the project declares
@@ -76,7 +80,8 @@ final class PeerModule implements DaemonModule
      * {@see DaemonManager::run()}, which the rule against heavy work in the master allows
      * (docs/agents/antipatterns/heavy-work-in-master.md, *Exceptions*), as it allows the
      * anonymization gate's schema read and the admin view mode latch. The handshake itself
-     * touches neither the database nor the disk: the markers live in memory from here on.
+     * touches neither the database nor the disk: the placement mode and the markers live in memory
+     * from here on.
      *
      * @param DaemonManager $daemon Daemon to register the peer server on
      * @param DaemonContext $context Resolved path context (unused; peer wiring is env-driven)
@@ -84,7 +89,9 @@ final class PeerModule implements DaemonModule
      * @throws RandomException When upload server registration cannot mint its master ledger incarnation
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When enabled but node config or its TLS files are missing or invalid
-     * @throws EnvException When a cluster env value, the default language or the project time zone cannot be read
+     * @throws NodePlacementModeUnreadableException When a placement mode was left on disk and cannot be understood
+     * @throws EnvException When a cluster env value, the daemon log path, the default language or the project time zone
+     *     cannot be read
      * @throws EnvInvalidValueException When I18N is declared and the default language code is absent or unknown
      * @throws DatabaseException When the database marker cannot be read or written
      * @throws DirectoryCreateException When a cluster directory is absent and cannot be created
@@ -97,6 +104,7 @@ final class PeerModule implements DaemonModule
         // Checked before the peer port opens: a node whose files cannot carry the channel does
         // not start, and says why.
         $tls = ClusterTlsConfig::fromEnv(Hilos::$cluster->identity());
+        self::restorePlacementMode();
 
         $peerServer = new PeerServer(
             Hilos::$env[EnvConstants::CLUSTER_PEER_HOST]->string(),
@@ -109,6 +117,29 @@ final class PeerModule implements DaemonModule
             $daemon,
         );
         $daemon->registerServer($peerServer);
+    }
+
+    /**
+     * Reads the placement mode this node was left with into the cluster context.
+     *
+     * A node whose mode was never changed has no file and keeps the default of the context, open at
+     * revision 0. A node that comes up blocked says so in its log, because the block was set before
+     * this start; an open one writes nothing.
+     *
+     * @throws EnvException When the daemon log path the mode is stored beside cannot be read
+     * @throws NodePlacementModeUnreadableException When a mode was left on disk and cannot be understood
+     */
+    private static function restorePlacementMode(): void
+    {
+        $state = new NodePlacementModeStore()->load();
+        if ($state === null) {
+            return;
+        }
+
+        Hilos::$cluster->registerLocalPlacementMode($state);
+        if ($state->mode === NodePlacementMode::Blocked) {
+            Logger::warning("Placement mode: this node came up {$state->mode->value}, revision {$state->revision}");
+        }
     }
 
     /**

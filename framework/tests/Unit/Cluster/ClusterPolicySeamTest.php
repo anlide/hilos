@@ -8,6 +8,7 @@ use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\Exception\NodePlacementModeUnreadableException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\ConnectionPolicy;
@@ -16,7 +17,11 @@ use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Topic\MembershipPlacement;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeControl;
+use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\ResourceProfile;
@@ -34,6 +39,7 @@ use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Server\ServerInterface;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -46,6 +52,10 @@ use ReflectionProperty;
  * daemon asks the project at boot and hands the answer to the facade, the peer transport takes
  * it from there, and the policy is the one actually consulted where a dial target and a hosting
  * node are chosen.
+ *
+ * The same module reads the placement mode the node was left with before it builds the server
+ * (HIL-2777), so the cases about that read stand here too, and the one about the command that
+ * changes the mode, which the started server registers.
  */
 final class ClusterPolicySeamTest extends TestCase
 {
@@ -60,6 +70,9 @@ final class ClusterPolicySeamTest extends TestCase
 
     /** @var list<string> TLS files of the node, issued for each test and removed after it */
     private array $tlsFiles = [];
+
+    /** Daemon log directory of the node, where its placement mode is kept */
+    private string $logDirectory = '';
 
     protected function setUp(): void
     {
@@ -92,6 +105,12 @@ final class ClusterPolicySeamTest extends TestCase
         putenv('CLUSTER_TLS_CERT_FILE=' . $this->writeTlsFile(ClusterCertificateIssuer::issueNode('node-a', $authorityPem)));
         putenv('CLUSTER_TLS_CA_FILE=' . $this->writeTlsFile(ClusterCertificateIssuer::trustOf($authorityPem)));
 
+        // The module reads the placement mode kept beside the daemon log (HIL-2777).
+        $this->logDirectory = (string)tempnam(sys_get_temp_dir(), 'hilos-policy-seam-logs');
+        unlink($this->logDirectory);
+        mkdir($this->logDirectory);
+        putenv('DAEMON_LOG_FILE=' . $this->logDirectory . '/daemon.log');
+
         Hilos::$cluster = new ClusterContext();
     }
 
@@ -116,9 +135,16 @@ final class ClusterPolicySeamTest extends TestCase
             'CLUSTER_SLAVE_WORK_GRACE_MS',
             'CLUSTER_TLS_CERT_FILE',
             'CLUSTER_TLS_CA_FILE',
+            'DAEMON_LOG_FILE',
         ] as $key) {
             putenv($key);
         }
+
+        Logger::resetLogFile();
+        foreach ((array)glob($this->logDirectory . '/*') as $leftover) {
+            unlink((string)$leftover);
+        }
+        rmdir($this->logDirectory);
 
         foreach ($this->tlsFiles as $file) {
             if (is_file($file)) {
@@ -185,6 +211,93 @@ final class ClusterPolicySeamTest extends TestCase
         $placement->tick($now);
         $this->assertNull($placement->placeAgentOnBestNode('render', null));
         $this->assertSame(1, $policy->asked, 'the project policy is what ranked the candidate nodes');
+    }
+
+    public function testAStartedPeerServerCarriesTheCommandOfPlacementModes(): void
+    {
+        $server = $this->peerServerBuiltWith();
+        $this->assertNull(Hilos::$cluster->placementModeControl());
+
+        new ReflectionMethod($server, 'onStart')->invoke($server);
+
+        $this->assertInstanceOf(NodePlacementModeControl::class, Hilos::$cluster->placementModeControl());
+    }
+
+    public function testANodeLeftBlockedComesUpBlockedAndSaysSo(): void
+    {
+        $this->leavePlacementMode('{"version":1,"mode":"blocked","revision":3}');
+
+        $this->peerServerBuiltWith();
+
+        $state = Hilos::$cluster->localPlacementMode();
+        $this->assertSame(NodePlacementMode::Blocked, $state->mode);
+        $this->assertSame(3, $state->revision);
+        $this->assertStringContainsString('WARNING: Placement mode: this node came up blocked, revision 3', $this->writtenLog());
+    }
+
+    public function testTheFirstMembershipPictureStatesTheModeTheNodeWasLeftWith(): void
+    {
+        $this->leavePlacementMode('{"version":1,"mode":"blocked","revision":3}');
+
+        $topic = new ReflectionProperty(PeerServer::class, 'membershipTopic')->getValue($this->peerServerBuiltWith());
+
+        $snapshot = $topic->publisher->snapshot();
+        $this->assertSame(1, $snapshot->version);
+        $this->assertEquals(new MembershipPlacement(NodePlacementMode::Blocked, 3), $snapshot->picture->placement);
+    }
+
+    public function testANodeLeftOpenKeepsItsRevisionAndWritesNoLine(): void
+    {
+        $this->leavePlacementMode('{"version":1,"mode":"open","revision":4}');
+
+        $this->peerServerBuiltWith();
+
+        $state = Hilos::$cluster->localPlacementMode();
+        $this->assertSame(NodePlacementMode::Open, $state->mode);
+        $this->assertSame(4, $state->revision);
+        $this->assertStringNotContainsString('Placement mode', $this->writtenLog());
+    }
+
+    public function testANodeWhoseModeWasNeverChangedComesUpOpenAtRevisionZero(): void
+    {
+        $this->peerServerBuiltWith();
+
+        $state = Hilos::$cluster->localPlacementMode();
+        $this->assertSame(NodePlacementMode::Open, $state->mode);
+        $this->assertSame(0, $state->revision);
+    }
+
+    public function testAPlacementModeThatCannotBeUnderstoodRefusesTheStartBeforeThePeerServerIsBuilt(): void
+    {
+        $this->leavePlacementMode('');
+        $daemon = new PolicySeamTestManager();
+
+        try {
+            new PeerModule(static fn (): PeerMarkers => PeerTestMarkers::shared())->register($daemon, $this->context());
+            $this->fail('A placement mode that cannot be understood must refuse the start');
+        } catch (NodePlacementModeUnreadableException) {
+            $this->assertNull($daemon->captured, 'no peer server is built on a refused start');
+        }
+    }
+
+    /**
+     * Leaves a placement mode on the node's disk, and turns the daemon log on to read its lines back.
+     *
+     * @param string $contents What the state file holds
+     */
+    private function leavePlacementMode(string $contents): void
+    {
+        file_put_contents($this->logDirectory . '/' . NodePlacementModeStore::FILE_NAME, $contents);
+        file_put_contents($this->logDirectory . '/daemon.log', '');
+        Logger::setLogFile($this->logDirectory . '/daemon.log');
+    }
+
+    /**
+     * @return string Everything the daemon log holds so far
+     */
+    private function writtenLog(): string
+    {
+        return (string)file_get_contents($this->logDirectory . '/daemon.log');
     }
 
     /**

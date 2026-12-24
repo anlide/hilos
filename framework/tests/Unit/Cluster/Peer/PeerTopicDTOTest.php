@@ -52,6 +52,7 @@ use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\MembershipPlacement;
 use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
@@ -63,6 +64,7 @@ use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\Topic\SourceInterestChange;
+use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
@@ -196,7 +198,8 @@ final class PeerTopicDTOTest extends TestCase
     public function testSnapshotCarriesTheCurrentVersionAndTheCompletePicture(): void
     {
         $node = new PeerNodeEntry('b', 'Bee', NodeRole::Slave, [], null);
-        $picture = new MembershipPicture([$node], new MembershipLeadershipClaim(0, false), new MembershipLeaving(null));
+        $placement = new MembershipPlacement(NodePlacementMode::Blocked, 3);
+        $picture = new MembershipPicture([$node], new MembershipLeadershipClaim(0, false), new MembershipLeaving(null), $placement);
         $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 9, $picture);
         $wire = json_decode($frame->toJson(), true, flags: JSON_THROW_ON_ERROR);
         self::assertSame([
@@ -207,6 +210,7 @@ final class PeerTopicDTOTest extends TestCase
                 'nodes' => [$node->toArray()],
                 'leadership' => ['term' => 0, 'leads' => false],
                 'leaving' => ['successor' => null],
+                'placement' => ['mode' => 'blocked', 'revision' => 3],
             ],
         ], $wire);
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
@@ -214,8 +218,11 @@ final class PeerTopicDTOTest extends TestCase
 
     public function testSlaveSnapshotCanHaveNeitherLeadershipNorDeparture(): void
     {
-        $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null));
-        self::assertSame(['nodes' => [], 'leadership' => null, 'leaving' => null], $frame->toArray()['picture']);
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null, PeerTestMembership::open()));
+        self::assertSame(
+            ['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]],
+            $frame->toArray()['picture'],
+        );
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
     }
 
@@ -227,6 +234,14 @@ final class PeerTopicDTOTest extends TestCase
         yield 'leadership' => [new MembershipChange(new MembershipLeadershipClaim(2, true)), ['kind' => 'leadership', 'term' => 2, 'leads' => true]];
         yield 'leaving' => [new MembershipChange(new MembershipLeaving('b')), ['kind' => 'leaving', 'successor' => 'b']];
         yield 'leaving without successor' => [new MembershipChange(new MembershipLeaving(null)), ['kind' => 'leaving', 'successor' => null]];
+        yield 'placement block' => [
+            new MembershipChange(new MembershipPlacement(NodePlacementMode::Blocked, 3)),
+            ['kind' => 'placement', 'mode' => 'blocked', 'revision' => 3],
+        ];
+        yield 'placement never changed' => [
+            new MembershipChange(new MembershipPlacement(NodePlacementMode::Open, 0)),
+            ['kind' => 'placement', 'mode' => 'open', 'revision' => 0],
+        ];
     }
 
     #[DataProvider('changeKinds')]
@@ -240,7 +255,7 @@ final class PeerTopicDTOTest extends TestCase
 
     public function testBothFramesDeclareStateAndTakeTheirOrderFromTheTopic(): void
     {
-        $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null));
+        $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null, PeerTestMembership::open()));
         $change = new PeerTopicChangeDTO(PeerTopicName::Membership, 2, new MembershipChange(new MembershipLeaving(null)));
         foreach ([$snapshot, $change] as $frame) {
             self::assertEquals(new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, false, []), $frame::delivery());
@@ -760,7 +775,7 @@ final class PeerTopicDTOTest extends TestCase
             $frame = new PeerTopicSnapshotDTO($topic, 1, $body);
             $wire = ['type' => 'peer_topic_snapshot', 'topic' => $wireTopic, 'version' => 1, 'picture' => $expected];
             $bodyField = PeerTopicSnapshotDTO::FIELD_PICTURE;
-            $otherBody = new MembershipPicture([], null, null);
+            $otherBody = new MembershipPicture([], null, null, PeerTestMembership::open());
         } else {
             $frame = new PeerTopicChangeDTO($topic, 2, $body);
             $wire = ['type' => 'peer_topic_change', 'topic' => $wireTopic, 'version' => 2, 'change' => $expected];
@@ -921,7 +936,7 @@ final class PeerTopicDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
         PeerDTO::fromWire(json_encode([
             'type' => PeerTopicSnapshotDTO::MESSAGE_TYPE, 'topic' => $topic, 'version' => $version,
-            'picture' => ['nodes' => [], 'leadership' => null, 'leaving' => null],
+            'picture' => ['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]],
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -930,6 +945,11 @@ final class PeerTopicDTOTest extends TestCase
     #[TestWith(['membership', 2, ['kind' => 'roster']])]
     #[TestWith(['membership', 2, ['kind' => 'leadership', 'term' => 1]])]
     #[TestWith(['membership', 2, ['kind' => 'leaving']])]
+    #[TestWith(['membership', 2, ['kind' => 'placement', 'revision' => 1]])]
+    #[TestWith(['membership', 2, ['kind' => 'placement', 'mode' => 'closed', 'revision' => 1]])]
+    #[TestWith(['membership', 2, ['kind' => 'placement', 'mode' => 'blocked']])]
+    #[TestWith(['membership', 2, ['kind' => 'placement', 'mode' => 'blocked', 'revision' => '1']])]
+    #[TestWith(['membership', 2, ['kind' => 'placement', 'mode' => 'blocked', 'revision' => -1]])]
     public function testChangeRequiresAKnownTopicVersionAndTypedFact(string $topic, int $version, array $change): void
     {
         $this->expectException(PeerTransportException::class);
@@ -938,9 +958,16 @@ final class PeerTopicDTOTest extends TestCase
         ], JSON_THROW_ON_ERROR));
     }
 
-    #[TestWith([['nodes' => ['b'], 'leadership' => null, 'leaving' => null]])]
-    #[TestWith([['nodes' => [], 'leadership' => ['term' => 0, 'leads' => 0], 'leaving' => null]])]
-    #[TestWith([['nodes' => [], 'leadership' => null]])]
+    #[TestWith([['nodes' => ['b'], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]]])]
+    #[TestWith([['nodes' => [], 'leadership' => ['term' => 0, 'leads' => 0], 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'placement' => ['mode' => 'open', 'revision' => 0]]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => null]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'closed', 'revision' => 0]]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => true, 'revision' => 0]]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open']]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => '0']]])]
+    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => -1]]])]
     public function testIncompletePictureIsRefusedAsAWhole(array $picture): void
     {
         $this->expectException(PeerTransportException::class);

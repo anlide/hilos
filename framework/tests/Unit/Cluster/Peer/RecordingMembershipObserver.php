@@ -8,7 +8,7 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\MembershipObserver;
 
 /**
- * Records joins, departures and accepted offline records from a real peer server.
+ * Records joins, departures and the other accepted record changes from a real peer server.
  */
 final class RecordingMembershipObserver implements MembershipObserver
 {
@@ -18,7 +18,7 @@ final class RecordingMembershipObserver implements MembershipObserver
     /** @var list<string> Node ids reported left */
     public array $left = [];
 
-    /** @var list<ClusterNode> Accepted offline records in notification order */
+    /** @var list<ClusterNode> Records changed without a join or a departure, in notification order */
     public array $recordsChanged = [];
 
     /**
@@ -38,7 +38,7 @@ final class RecordingMembershipObserver implements MembershipObserver
     }
 
     /**
-     * @param ClusterNode $node Accepted offline record
+     * @param ClusterNode $node Record changed without a join or a departure
      */
     public function onNodeRecordChanged(ClusterNode $node): void
     {

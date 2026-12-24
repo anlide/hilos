@@ -196,6 +196,12 @@ a fact that has one owner.
 - Membership and announced RT claims are copied across the mesh. Any master
   may become leader and needs the claims at once, and a slave needs to know
   its leader. An addressed topic has one recipient per picture.
+- A membership picture is `{nodes, leadership, leaving, placement}`: the nodes
+  its owner knows, the owner's leadership claim, its announced departure, and
+  `placement` as `{mode, revision}`, the
+  [placement mode](daemon-lifecycle.md#r4-operations) of the owner itself and
+  of no other node. A change of the mode carries `kind: "placement"` with the
+  same two fields.
 - Only `hosted_agents` and `placement_view` repair a gap with a numbered
   `peer_topic_resync` and a correcting snapshot on the same live session.
   [Repair On A Live Session](#repair-on-a-live-session) specifies its version
@@ -529,7 +535,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `59`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `60`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -552,7 +558,10 @@ The order names a page opening by `agentId`, `page` and `deliveryId`.
 Version 59 also carries the socket master's node and process start on an
 identity relay. The receiving master sends a direct `relayProbe` in
 `peer_client_signal`. The socket master answers with `relayGranted` or
-`relayRefused` in `peer_signal` on that session.
+`relayRefused` in `peer_signal` on that session. Version 60 adds the required
+`placement` part to the membership picture, the `placement` kind to its
+changes, and the `peer_placement_mode` request with its nested
+`peer_placement_mode_status` reply.
 Upgrade all nodes together for the new version.
 
 **Exact page release.** The receiving master remembers the opening
@@ -1170,9 +1179,10 @@ lets it conclude something different:
 
 On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
-`peer_place_agent`, `peer_stop_agent`, and `peer_agent_restart` frames are
-numbered requests with a deadline. A `peer_place_agent` `done` carries the
-initial `started` or `failed` status for that exact order. A
+`peer_place_agent`, `peer_stop_agent`, `peer_agent_restart` and
+`peer_placement_mode` frames are numbered requests with a deadline. A
+`peer_place_agent` `done` carries the initial `started` or `failed` status for
+that exact order. A
 `peer_stop_agent` `done` carries `stopped` after the worker and its RT writes
 have finished. A stop marked `planned: true` can instead return `refused` with
 `busy` and `until`, and then the agent keeps running there. Any other stop
@@ -1183,8 +1193,14 @@ It leaves after the `hosted_agents` facts the host has published for that agent
 by then, so the facts of an in-place restart are on the wire before it.
 Its command result returns separately in `peer_command_reply`. A
 `peer_placement_request` returns its typed
-`peer_placement_verdict` in `reply`. A protected-mode enable returns
-`peer_protected_mode_ready` with the closed generation in `reply`. A disable's
+`peer_placement_verdict` in `reply`. A leader's `peer_placement_mode` carries
+`mode`, a `revision` of 1 or above and `authorityTerm`, and its `done` returns
+`peer_placement_mode_status` in `reply`, the `mode` and `revision` the node is
+at. That answer shares the `placement` group with the node's membership, so
+the leader applies the node's announcement of a new mode before it. What the
+node does with the order is in
+[Placement block](daemon-lifecycle.md#r4-operations). A protected-mode enable
+returns `peer_protected_mode_ready` with the closed generation in `reply`. A disable's
 `done` confirms publication of the release. Each node applies the decision
 through the freeze topic. A confirmed agent signal can return all
 five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
@@ -2297,6 +2313,8 @@ The ordinary session ACK covers the numbered position.
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
 | `peer_request_working` | carries the live signal request's `requestId` and the declared `until` while the terminal outcome is still owed | `reliable` | `control` | no | — | today |
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
+| `peer_placement_mode` | a numbered request with a deadline: the leader's order of a node's placement mode. Without an answer the leader reports the result as unknown and does not repeat the order | `request` | `control` | yes | `placement` | today |
+| `peer_placement_mode_status` | only the typed reply to `peer_placement_mode` inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
 | `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. `actionPageDeliveryId` optionally correlates an action with its exact in-flight ordinary page attempt. A returned related attempt stops the action before admission; proven non-delivery can return `action_error` only with `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
 | `peer_signal`, the portion of an upload | unacknowledged portions replay on a replacement link within the same session | `reliable`, inside the upload's stream | `data` | no | — | today |

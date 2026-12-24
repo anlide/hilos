@@ -21,11 +21,14 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * A peer frame is newline-delimited JSON tagged with a `type`; this base uses that tag to
  * dispatch a raw frame to the right concrete DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};
  * the topic frames ({@see PeerTopicSnapshotDTO}, {@see PeerTopicChangeDTO})
- * carry membership entries, leadership, planned departure and the browser connection index; the consensus frames ({@see PeerRequestVoteDTO},
+ * carry membership entries, leadership, planned departure, the owner's placement mode and the browser
+ * connection index; the consensus frames ({@see PeerRequestVoteDTO},
  * {@see PeerVoteReplyDTO}, {@see PeerHeartbeatDTO}) carry election terms; the
  * placement requests ({@see PeerPlaceAgentDTO}, {@see PeerStopAgentDTO}) launch and stop exact
  * orders. Their outcomes can carry {@see PeerAgentStatusDTO} as a nested reply. The hosted-agents
  * and placement-view topics publish each node's facts and the leader's routing picture.
+ * {@see PeerPlacementModeDTO} orders a node to open or block itself for new placed work, and
+ * {@see PeerPlacementModeStatusDTO} is the nested reply naming the mode the node is in.
  * {@see PeerPlacementRequestDTO} asks the leader to place an agent somebody just addressed, and the verdict
  * frame
  * ({@see PeerPlacementVerdictDTO}) is the leader's answer to that ask; the signal-forward frame
@@ -134,6 +137,8 @@ abstract class PeerDTO extends BaseDTO
             PeerHeartbeatDTO::MESSAGE_TYPE => PeerHeartbeatDTO::fromArray($data),
             PeerPlaceAgentDTO::MESSAGE_TYPE => PeerPlaceAgentDTO::fromArray($data),
             PeerStopAgentDTO::MESSAGE_TYPE => PeerStopAgentDTO::fromArray($data),
+            PeerPlacementModeDTO::MESSAGE_TYPE => PeerPlacementModeDTO::fromArray($data),
+            PeerPlacementModeStatusDTO::MESSAGE_TYPE => PeerPlacementModeStatusDTO::fromArray($data),
             PeerPlacementRequestDTO::MESSAGE_TYPE => PeerPlacementRequestDTO::fromArray($data),
             PeerAgentRestartDTO::MESSAGE_TYPE => PeerAgentRestartDTO::fromArray($data),
             PeerPlacementVerdictDTO::MESSAGE_TYPE => PeerPlacementVerdictDTO::fromArray($data),

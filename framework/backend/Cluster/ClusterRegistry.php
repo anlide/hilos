@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeState;
+use Hilos\Cluster\Placement\NodePlacementReading;
+
 /**
  * Master-owned, in-memory registry of the live cluster membership.
  *
@@ -14,7 +18,9 @@ namespace Hilos\Cluster;
  * complete and marked offline when their sessions end or they announce their leave;
  * a cut link alone changes nothing here. A node heard of only from a
  * neighbour's gossip lies here offline, with its membership current, until this
- * node's own handshake with it (HIL-1059). `version()` bumps on every
+ * node's own handshake with it (HIL-1059). The placement mode of a node is taken from
+ * that node alone, and the node's statement of it holds for the session that carried
+ * it: the mode outlives the session, the confirmation does not. `version()` bumps on every
  * change so a future master->browser projection (HIL-337) can detect updates and
  * mirror snapshots downstream without the registry becoming a second source of
  * truth. Time is passed in by the caller so the registry stays testable without
@@ -32,14 +38,29 @@ final class ClusterRegistry
     private int $version = 0;
 
     /**
-     * Records the local node as an online member.
+     * Records the local node as an online member in the placement mode it is in.
+     *
+     * The local node needs no session to state its mode, so its record is always confirmed. A repeated
+     * call takes the new identity and the new mode.
      *
      * @param NodeIdentity $self Local node identity
+     * @param NodePlacementModeState $placement Placement mode the local node is in
      * @param float $now Current microtime
+     * @return bool True when the record is new or changed
      */
-    public function seedLocal(NodeIdentity $self, float $now): void
+    public function seedLocal(NodeIdentity $self, NodePlacementModeState $placement, float $now): bool
     {
-        $this->merge($self, true, $now);
+        $existing = $this->nodes[$self->nodeId] ?? null;
+        $incoming = ClusterNode::fromIdentity($self, true, $now)
+            ->withPlacement($placement->mode, $placement->revision, $placement, $now);
+
+        if ($existing !== null && !self::isMeaningfulChange($existing, $incoming) && !self::isPlacementChange($existing, $incoming)) {
+            return false;
+        }
+
+        $this->storeNode($incoming, $existing === null);
+
+        return true;
     }
 
     /**
@@ -60,7 +81,8 @@ final class ClusterRegistry
      * node itself. Gossip about a node goes through {@see mergeMembership()} instead,
      * which never touches liveness. A change of name, role, capabilities, address, or online
      * status counts; a repeated identical record does not. `lastSeen` alone is never a
-     * meaningful change.
+     * meaningful change. What an online node stated about its placement mode is kept: this method
+     * cannot tell a new session from the one that carried the statement.
      *
      * @param NodeIdentity $node Node identity to upsert
      * @param bool $online Whether the node is currently online
@@ -76,7 +98,8 @@ final class ClusterRegistry
             return false;
         }
 
-        $this->storeNode($incoming, $existing === null);
+        $record = $existing === null ? $incoming : self::keepPlacement($existing, $incoming);
+        $this->storeNode($online ? $record : $record->asOffline($now), $existing === null);
 
         return true;
     }
@@ -87,7 +110,8 @@ final class ClusterRegistry
      * An unknown node is recorded offline - known, not yet seen - with `lastSeen` set to
      * the moment this node learned of it. A known node takes the new name, role, capabilities
      * or address and keeps the `online` and `lastSeen` it had: liveness is taken only
-     * from this node's own link (HIL-1059). A repeated identical record changes nothing,
+     * from this node's own link (HIL-1059). Its placement mode is not touched either: gossip
+     * does not carry it. A repeated identical record changes nothing,
      * so membership gossip converges instead of echoing forever.
      *
      * @param NodeIdentity $node Node identity the gossip carries
@@ -105,13 +129,17 @@ final class ClusterRegistry
             return false;
         }
 
-        $this->storeNode($incoming, $existing === null);
+        $this->storeNode($existing === null ? $incoming : self::keepPlacement($existing, $incoming), $existing === null);
 
         return true;
     }
 
     /**
      * Marks a known node offline; no-op when it is unknown or already offline.
+     *
+     * The node's statement of its placement mode goes with it. A node already offline may still
+     * hold one, from a session that ended before its handshake completed: see
+     * {@see withdrawPlacementStatement()}.
      *
      * @param string $nodeId Node id that went offline
      * @param float $now Current microtime
@@ -128,6 +156,71 @@ final class ClusterRegistry
         $this->version++;
 
         return true;
+    }
+
+    /**
+     * Takes what a node states about its own placement mode on its current session.
+     *
+     * A revision not below the highest one stated before is the node's present mode, and the node
+     * confirms it. A lower one means that the node has forgotten a change it once stated: the later
+     * mode stays known, the node does not confirm it, and what it states instead is kept beside it.
+     * The caller answers for the statement being the node's own and for its session being the current one.
+     *
+     * @param string $nodeId Node that states its mode
+     * @param NodePlacementMode $mode Mode the node states
+     * @param int $revision Revision the node states
+     * @param float $now Current microtime
+     * @return bool True when the record changed; false for an unknown node and for a repeated statement
+     */
+    public function notePlacementMode(string $nodeId, NodePlacementMode $mode, int $revision, float $now): bool
+    {
+        $node = $this->nodes[$nodeId] ?? null;
+        if ($node === null) {
+            return false;
+        }
+
+        $stated = new NodePlacementModeState($mode, $revision);
+
+        return $this->storePlacement($node, $revision >= $node->placementRevision
+            ? $node->withPlacement($mode, $revision, $stated, $now)
+            : $node->withPlacement($node->placementMode, $node->placementRevision, $stated, $now));
+    }
+
+    /**
+     * Drops the statement a node made of its placement mode; the mode and its revision stay known.
+     *
+     * @param string $nodeId Node whose session no longer vouches for its mode
+     * @return bool True when there was a statement to drop
+     */
+    public function withdrawPlacementStatement(string $nodeId): bool
+    {
+        $node = $this->nodes[$nodeId] ?? null;
+        if ($node === null) {
+            return false;
+        }
+
+        return $this->storePlacement($node, $node->withPlacement($node->placementMode, $node->placementRevision, null, $node->lastSeen));
+    }
+
+    /**
+     * Answers whether a node is open to new placed work, blocked, or not to be relied on in either sense.
+     *
+     * SCAFFOLD: no caller yet - choosing a node for an agent asks here once it consults the mode (HIL-2778).
+     *
+     * @param string $nodeId Node to ask about
+     * @return NodePlacementReading Mode the node confirms, or Unknown without a confirmation and for an unknown node
+     */
+    public function placementReading(string $nodeId): NodePlacementReading
+    {
+        $node = $this->nodes[$nodeId] ?? null;
+        if ($node === null || !$node->placementConfirmed()) {
+            return NodePlacementReading::Unknown;
+        }
+
+        return match ($node->placementMode) {
+            NodePlacementMode::Open => NodePlacementReading::Open,
+            NodePlacementMode::Blocked => NodePlacementReading::Blocked,
+        };
     }
 
     /**
@@ -220,6 +313,54 @@ final class ClusterRegistry
         }
         $this->nodes[$node->nodeId] = $node;
         ++$this->version;
+    }
+
+    /**
+     * @param ClusterNode $existing Current node record
+     * @param ClusterNode $incoming The same record with another placement mode or statement
+     * @return bool True when the two differ, and the incoming one is installed
+     */
+    private function storePlacement(ClusterNode $existing, ClusterNode $incoming): bool
+    {
+        if (!self::isPlacementChange($existing, $incoming)) {
+            return false;
+        }
+
+        $this->storeNode($incoming, false);
+
+        return true;
+    }
+
+    /**
+     * @param ClusterNode $existing Current node record
+     * @param ClusterNode $incoming Record built from an identity, which knows nothing of the placement mode
+     * @return ClusterNode Incoming record with the placement mode known before it
+     */
+    private static function keepPlacement(ClusterNode $existing, ClusterNode $incoming): ClusterNode
+    {
+        return $incoming->withPlacement(
+            $existing->placementMode,
+            $existing->placementRevision,
+            $existing->placementStatement(),
+            $incoming->lastSeen,
+        );
+    }
+
+    /**
+     * Reports whether what is known of a node's placement mode differs between two records.
+     *
+     * No part of a meaningful change: a mode is neither a join nor a reason to count the quorum again.
+     *
+     * @param ClusterNode $existing Current node record
+     * @param ClusterNode $incoming Candidate node record
+     * @return bool True when the mode, its revision or the node's statement differs
+     */
+    private static function isPlacementChange(ClusterNode $existing, ClusterNode $incoming): bool
+    {
+        return $existing->placementMode !== $incoming->placementMode
+            || $existing->placementRevision !== $incoming->placementRevision
+            || $existing->placementStatedRevision !== $incoming->placementStatedRevision
+            || $existing->placementStatedMode !== $incoming->placementStatedMode;
     }
 
     /**
