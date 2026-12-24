@@ -553,9 +553,12 @@ The rule builds a program per root and so costs more than the lexical checks. A
 declaration file the roots share — the standard library, a dependency's types —
 is parsed once per scan and handed to every program that reads it, and a call is
 resolved only when its callee carries a standard `Intl.DateTimeFormat`
-signature. The rule runs inside the shared guard test, whose ceiling
-(`GUARD_TIMEOUT_MS` in `guard.test.ts`) was raised for it; the comment above
-the constant keeps the measurements behind the number.
+signature. The rule runs inside the shared guard test. `GUARD_TIMEOUT_MS` in
+`guard.test.ts` is that test's ceiling on an unloaded box, with the measurements
+behind it in the comment above; `guardCeiling.ts` multiplies it by the factor
+the e2e timeouts take from the host, up to 4. The guard's log line
+`Code style guard ceiling:` names the ceiling the run reached, the readings
+behind it and the time the guard took.
 
 `NUMBER-FORMAT` is judged by the same walk: `momentFormat.ts` exports it as
 `judgeSource()`, `judgeSourceRoot()` and `judgeRepository()` over a rule — its

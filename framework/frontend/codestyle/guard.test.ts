@@ -49,6 +49,11 @@ import {
   E2E_PAGE_GOTO_RULE_ID,
 } from './e2eGoto.js'
 import {
+  describeGuardRun,
+  GUARD_CEILING_MAX_SCALE,
+  GuardCeilingRun,
+} from './guardCeiling.js'
+import {
   checkRepository as checkIconNameExists,
   ICON_NAME_EXISTS_RULE_ID,
 } from './iconNameExists.js'
@@ -176,6 +181,13 @@ const EXPLANATION =
  * This whole-tree scan runs every rule over SDK and demo sources, including
  * typed roots, so it needs a ceiling above the 5s default.
  *
+ * The number is the ceiling of an unloaded box. Under load guardCeiling.ts
+ * multiplies it by the factor the e2e timeouts are stretched by, up to
+ * GUARD_CEILING_MAX_SCALE; the header of that module keeps the runs the rule
+ * was replayed on. Vitest takes a timeout before the test starts, so it is
+ * handed the number times that limit, and the test itself compares the time it
+ * took with the ceiling its run reached.
+ *
  * A seven-lane full run on the test box (run 3188, e4b058a91) measured the
  * optimized guard at 271,122 ms, with 90,208.357 ms in the shared modal check.
  * Under peak load (one-minute load average 74 to 85) the same guard ran
@@ -192,7 +204,18 @@ const GUARD_TIMEOUT_MS = 720_000
 it(
   'carries no code-style violation the baseline does not already own',
   () => {
-    const reported = reportedViolations()
+    const startedAt = performance.now()
+    const ceilingRun = new GuardCeilingRun(GUARD_TIMEOUT_MS)
+    let reported: ReportedViolations
+    let elapsedMs: number
+    try {
+      reported = reportedViolations(ceilingRun)
+    } finally {
+      elapsedMs = performance.now() - startedAt
+      console.info(
+        `Code style guard ceiling: ${describeGuardRun(ceilingRun.reached, elapsedMs)}`,
+      )
+    }
     const baseline = Baseline.fromText(baselineText())
 
     if (process.env[BASELINE_UPDATE_FLAG] === '1') {
@@ -205,14 +228,20 @@ it(
     }
 
     expect(baseline.reconcile(reported), EXPLANATION).toEqual([])
+    expect(
+      elapsedMs,
+      'No code-style violation was found; the guard ran longer than its ceiling: ' +
+        describeGuardRun(ceilingRun.reached, elapsedMs),
+    ).toBeLessThanOrEqual(ceilingRun.reached.ceilingMs)
   },
-  GUARD_TIMEOUT_MS,
+  GUARD_TIMEOUT_MS * GUARD_CEILING_MAX_SCALE,
 )
 
 /**
+ * @param ceilingRun Ceiling of this run; the host is read again after every rule
  * @returns Violation lines of every rule, keyed by `<rule id> <path>`
  */
-function reportedViolations(): ReportedViolations {
+function reportedViolations(ceilingRun: GuardCeilingRun): ReportedViolations {
   const reported: ReportedViolations = {}
 
   for (const { id, check } of RULES) {
@@ -223,6 +252,7 @@ function reportedViolations(): ReportedViolations {
     } finally {
       const elapsedMs = performance.now() - startedAt
       console.info(`Code style timing ${id}: ${elapsedMs.toFixed(3)} ms`)
+      ceilingRun.sample()
     }
 
     for (const line of lines) {

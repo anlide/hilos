@@ -2415,7 +2415,9 @@ memory sets a floor under that (2.0 under 2 GiB, 3.0 under 1 GiB), because a box
 about to swap costs far more than its load average admits. An unmeasurable host
 resolves to 1.0, and a runaway one is capped at 4.0 so a genuine hang ends. This
 is the one path there is: the heuristic runs the same inside the full run and
-under Playwright started by hand.
+under Playwright started by hand. The factor also has a consumer outside
+Playwright, the ceiling of the code-style guard
+([automated-checks.md](../code-style/automated-checks.md)).
 
 Each demo config passes its initial factor as `metadata.hilosTimeoutScale` to
 the local test entry's `withAdaptiveTimeouts` fixture. The automatic fixture is
