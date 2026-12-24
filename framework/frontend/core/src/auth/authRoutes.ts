@@ -2,18 +2,19 @@
 // client, a provider's redirect after an OAuth consent screen, and the "it was not
 // me" link of a second-factor removal (HIL-494). All are entered by something
 // outside the app — an email, a provider — so both halves have to agree on the
-// path, and until now the frontend carried it as a literal while the backend
-// carried its own default.
+// path.
 //
 // They are paths and not page keys: nothing subscribes here. Each is a relay that
 // dispatches once and says or navigates on, which is why none appears in HilosPages.
-// A deployment that serves them elsewhere overrides the backend redirect/link
-// settings and registers its own routes; these are what the framework's own defaults
-// point at.
+// The magic link has no setting of its own: its letter always opens the path below on
+// the installation's primary address, the first entry of HILOS_ORIGINS. A deployment
+// that serves either of the other two elsewhere overrides its backend redirect/link
+// setting and registers its own route.
 
 /**
- * Where a magic-link email lands (backend default:
- * `EnvCatalogStub` `HILOS_AUTH_MAGIC_LINK_URL`).
+ * Where a magic-link email lands: this path on the installation's primary
+ * address, the first entry of `HILOS_ORIGINS`. The backend holds the same path
+ * as `MagicLinkUrl::PATH`.
  */
 export const AUTH_MAGIC_LINK_PATH = '/auth/magic'
 

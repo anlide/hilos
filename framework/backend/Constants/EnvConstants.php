@@ -476,20 +476,10 @@ enum EnvConstants
     case HILOS_VERIFICATION_SEND_CAP_SMS;
 
     /**
-     * Absolute address of the screen a magic link comes back to (HIL-417). The
-     * issued token and the address it was issued for are appended to it as query
-     * params, and the result is what the letter carries - so a relative path
-     * would not survive the mail client. The framework knows no base URL of its
-     * own, which is why this is the project's to set, symmetric with the OAuth
-     * redirect URI.
-     */
-    case HILOS_MAGIC_LINK_URL;
-
-    /**
      * Absolute address of the screen the "it was not me" link of a second-factor removal opens
      * (HIL-494). The link's token is appended as a query param, and the result is what every
-     * announcement of the removal carries - the letter, the SMS, the push and the bell - so,
-     * like the magic link, it has to survive leaving the application and is the project's to set.
+     * announcement of the removal carries - the letter, the SMS, the push and the bell - so
+     * it has to survive leaving the application and is the project's to set.
      */
     case HILOS_SECOND_FACTOR_CANCEL_URL;
 

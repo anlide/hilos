@@ -21,6 +21,7 @@ use Hilos\Database\Object\Collection\UserVerifications as ObjectUserVerification
 use Hilos\Database\Object\Item\UserVerification as ObjectUserVerification;
 use Hilos\Database\Verification\VerificationType;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
@@ -75,8 +76,8 @@ class VerificationService
      * @throws RandomException When the platform CSPRNG cannot produce a code
      * @throws DatabaseException When a verification query fails
      * @throws LogicException When the verifications object collection is unavailable
-     * @throws EnvException When a send-gate, challenge or magic-link env key is missing,
-     *   outside the catalog, or of the wrong type
+     * @throws EnvException When a send-gate or challenge env key is missing, outside the catalog,
+     *   or of the wrong type, or when a magic link finds HILOS_ORIGINS or APP_ENV unreadable or invalid
      * @throws ValidationException When the code was issued for a target the transport refuses
      * @throws InvalidArgumentException When the transport's send signal cannot be named or queued
      * @throws SourceChangeSubscriberException Whatever a subscriber to the store announcement raises
@@ -755,8 +756,7 @@ class VerificationService
      * @param string $secret Freshly minted token or code
      * @param ?string $companionCode Magic-link companion code, or null for every other type
      * @return VerificationDeliverable What the transport delivers: a lone code, or link plus code
-     * @throws EnvException When the magic-link return address is missing, outside the
-     *   catalog, or not a string
+     * @throws EnvException When a magic link finds HILOS_ORIGINS or APP_ENV missing or invalid
      */
     private function deliverableFor(
         string $identifier,
@@ -769,7 +769,7 @@ class VerificationService
 
         return VerificationDeliverable::magicLink(
             MagicLinkUrl::build(
-                Hilos::$env[EnvConstants::HILOS_MAGIC_LINK_URL]->string(),
+                InstallationOrigins::fromEnv()->primaryOrigin(),
                 $identifier,
                 $secret,
             ),

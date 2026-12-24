@@ -65,12 +65,33 @@ import {
 const RECOVERED_PASSWORD = 'a whole new passphrase'
 
 /**
+ * Read the sign-in link out of the letter and prove it is whole: it opens the
+ * return route on the address this page stands on, with the member's own email
+ * encoded in the query and a token beside it.
+ *
+ * @param page A page standing on the stand's primary address.
+ * @param email The address the letter was sent to.
+ * @returns The sign-in URL exactly as the letter spells it.
+ */
+async function readPrimaryLinkUrl(page: Page, email: string): Promise<string> {
+  const url = await readMagicLinkUrl(email)
+  const parsed = new URL(url)
+  expect(parsed.origin).toBe(new URL(page.url()).origin)
+  expect(parsed.pathname).toBe('/auth/magic')
+  expect(parsed.search).toContain(`email=${encodeURIComponent(email)}`)
+  expect(parsed.searchParams.get('email')).toBe(email)
+  expect(parsed.searchParams.get('token')).toBeTruthy()
+
+  return url
+}
+
+/**
  * The path and query of a sign-in link, as the address bar should hold it.
  *
- * The letter carries an absolute URL built from `HILOS_MAGIC_LINK_URL`, which is
- * the address a real deployment publishes and NOT the stand's own base — opening
- * it verbatim would leave the stand entirely. Only the path and query belong to
- * the click; the host is the deployment's business.
+ * The letter carries an absolute URL on the installation's primary address, the
+ * first one in `HILOS_ORIGINS`, which is the address the stand itself is opened
+ * on. {@link readPrimaryLinkUrl} proves that on the letter as it arrived; what is
+ * left for the click is the path and query.
  *
  * @param url The sign-in URL exactly as the letter spells it.
  * @returns Its path and query, for `gotoAuthReturn`.
@@ -540,7 +561,7 @@ test('signs a member in by clicking the link in the letter, from a cold load', a
     await gotoAuthReturn(
       expect,
       page,
-      returnPath(await readMagicLinkUrl(email)),
+      returnPath(await readPrimaryLinkUrl(page, email)),
       'auth-magic',
     )
 
@@ -632,7 +653,7 @@ test('turns a tampered sign-in link down on its own screen', async ({
   // A token nobody minted. The point is WHICH screen answers: a refusal that
   // reached the server looks like this, and a click that reached nobody used to
   // look exactly the same — which is what made the defect invisible.
-  const tampered = new URL(await readMagicLinkUrl(email))
+  const tampered = new URL(await readPrimaryLinkUrl(page, email))
   tampered.searchParams.set('token', 'not-the-token-that-was-mailed')
   await gotoAuthReturn(
     expect,

@@ -339,11 +339,6 @@ final class EnvCatalogStub implements CatalogProviderInterface
             EnvConstants::HILOS_VERIFICATION_SEND_WINDOW_SEC->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 3600, emptyIsMissing: true),
             EnvConstants::HILOS_VERIFICATION_SEND_CAP->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 5, emptyIsMissing: true),
             EnvConstants::HILOS_VERIFICATION_SEND_CAP_SMS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 3, emptyIsMissing: true),
-            EnvConstants::HILOS_MAGIC_LINK_URL->name => self::entry(
-                EnvCatalogConstants::TYPE_STRING,
-                'http://localhost:5173/auth/magic',
-                emptyIsMissing: true,
-            ),
             EnvConstants::HILOS_SECOND_FACTOR_CANCEL_URL->name => self::entry(
                 EnvCatalogConstants::TYPE_STRING,
                 'http://localhost:5173/auth/second-factor/cancel',

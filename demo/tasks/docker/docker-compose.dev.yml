@@ -129,10 +129,10 @@ services:
       # from the environment, not from a switch in the client. OpenSSL reads this file
       # beside the system's certificate directory, so every other peer stays trusted.
       - SSL_CERT_FILE=/hilos/framework/docker/stand-gateway/tls/ca.pem
-      # Where a mailed sign-in link comes back to (HIL-417). This stack serves no
-      # frontend, but the framework default names port 5173 - the chat demo's - so
-      # the link names this demo's own local dev server instead of another application.
-      - HILOS_MAGIC_LINK_URL=${HILOS_MAGIC_LINK_URL:-http://localhost:5174/auth/magic}
+      # Where the "it was not me" link of a second-factor removal comes back to (HIL-494).
+      # This stack serves no frontend, but the framework default names port 5173 - the chat
+      # demo's - so the link names this demo's own local dev server instead of another
+      # application.
       - HILOS_SECOND_FACTOR_CANCEL_URL=${HILOS_SECOND_FACTOR_CANCEL_URL:-http://localhost:5174/auth/second-factor/cancel}
     command: ["php", "backend/Bootstrap/docker.php"]
     stop_grace_period: 25s

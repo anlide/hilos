@@ -26,6 +26,7 @@ import {
   clickSubmit,
   typeInto,
   expectPageRefused,
+  gotoAuthReturn,
   gotoPage,
   PAGE_READY,
   createTestUser,
@@ -33,7 +34,11 @@ import {
 } from '../../../../../framework/frontend/e2e/index.js'
 import { DATA_EXPORT_DOWNLOAD_PATH } from '../../../../../framework/frontend/core/src/base/index.js'
 import { setAdmin } from '../../../../../framework/frontend/scripts/adminGrant.mjs'
-import { readRegisterCode } from '../../../../../framework/frontend/scripts/mail.mjs'
+import {
+  readMagicLinkCode,
+  readMagicLinkUrl,
+  readRegisterCode,
+} from '../../../../../framework/frontend/scripts/mail.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 import { logout } from '../helpers/session.js'
 
@@ -54,7 +59,10 @@ import { logout } from '../helpers/session.js'
 //   - the browser's own time zone named on every socket, a guest's and a
 //     signed-in person's alike (HIL-1582);
 //   - keeping the session across rotation, reload, and page-host downloads when
-//     the socket uses another host on the same site (HIL-2559).
+//     the socket uses another host on the same site (HIL-2559);
+//   - a sign-in letter ordered on the installation's additional address: the link
+//     leads to the primary one and signs in there, the code signs in where it was
+//     asked for. This stand serves two independent addresses, as the case needs.
 
 test('registers with stable steps and resumes the gated profile on registration and login', async ({
   page,
@@ -562,4 +570,98 @@ test('keeps the session across rotation, reload, and page-host downloads when th
   expect(filename).toMatch(/^your-data-\d{4}-\d{2}-\d{2}\.zip$/)
   expect(bytes.length).toBeGreaterThan(0)
   expect(bytes.subarray(0, 2).toString()).toBe('PK')
+})
+
+/** The stand's primary address: the first one in its `HILOS_ORIGINS`. */
+const PRIMARY_PAGE_ORIGIN = 'https://chat-nginx-test'
+
+/**
+ * Order the sign-in letter for a member with a password, from the sign-in surface
+ * the page already shows.
+ *
+ * @param page The page asking for the letter.
+ * @param email The member's address.
+ */
+async function orderSignInLetter(page: Page, email: string): Promise<void> {
+  await typeInto(page.getByTestId('auth-identifier'), email)
+  await expect(page.getByTestId('auth-password')).toBeVisible()
+  await clickSubmit(expect, page.getByTestId('auth-icon-magic-link'))
+  await expect(page.getByTestId('auth-code')).toBeVisible()
+}
+
+/**
+ * Read the sign-in link out of the letter and prove it is whole: it opens the
+ * return route on the primary address, wherever the letter was ordered, with the
+ * member's own email encoded in the query and a token beside it.
+ *
+ * @param email The address the letter was sent to.
+ * @returns The sign-in URL exactly as the letter spells it.
+ */
+async function readPrimaryLinkUrl(email: string): Promise<string> {
+  const url = await readMagicLinkUrl(email)
+  const parsed = new URL(url)
+  expect(parsed.origin).toBe(PRIMARY_PAGE_ORIGIN)
+  expect(parsed.pathname).toBe('/auth/magic')
+  expect(parsed.search).toContain(`email=${encodeURIComponent(email)}`)
+  expect(parsed.searchParams.get('email')).toBe(email)
+  expect(parsed.searchParams.get('token')).toBeTruthy()
+
+  return url
+}
+
+test('finishes a sign-in letter ordered on the additional address: the link on the primary one, the code where it was asked for', async ({
+  page,
+  context,
+}) => {
+  await gotoPage(expect, page, `${SPLIT_PAGE_ORIGIN}/profile`)
+  await expect(page.getByTestId('auth-surface')).toBeVisible()
+
+  await test.step('the link signs in on the primary address and leaves the asking tab a guest', async () => {
+    const member = await seedTestUser({ email: uniqueEmail() })
+    await orderSignInLetter(page, member.email)
+    const linkUrl = await readPrimaryLinkUrl(member.email)
+
+    // The same browser, so the two tabs differ by the address alone: a session
+    // the installation shared between its addresses would show up here.
+    const primaryPage = await context.newPage()
+    const sockets = watchOpenedSockets(primaryPage)
+    await gotoAuthReturn(expect, primaryPage, linkUrl, 'auth-magic')
+    await expect(primaryPage.getByTestId('auth-magic')).toHaveCount(0)
+    // The sign-in rotates the session: the guest's socket, then the one that
+    // collects the new cookie. Leaving before it is welcomed would drop the cookie.
+    await expectWelcomedSockets(expect, sockets, 2)
+
+    await gotoPage(
+      expect,
+      primaryPage,
+      `${PRIMARY_PAGE_ORIGIN}/profile`,
+      PAGE_READY,
+    )
+    await expect(primaryPage.getByTestId('profile-name')).toHaveText(
+      member.name,
+    )
+    expect(new URL(primaryPage.url()).origin).toBe(PRIMARY_PAGE_ORIGIN)
+
+    await expect(page.getByTestId('auth-surface')).toBeVisible()
+    await expect(page.getByTestId('profile-name')).toHaveCount(0)
+    expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+  })
+
+  await test.step('the code signs in on the additional address, in the tab that asked', async () => {
+    // Another member: a second letter to one address is held for a minute.
+    const member = await seedTestUser({ email: uniqueEmail() })
+    await clickSubmit(expect, page.getByTestId('auth-restart'))
+    await orderSignInLetter(page, member.email)
+    await readPrimaryLinkUrl(member.email)
+
+    await typeInto(
+      page.getByTestId('auth-code'),
+      await readMagicLinkCode(member.email),
+    )
+    await clickSubmit(expect, page.getByTestId('auth-submit'))
+    await continueFromDone(expect, page)
+    await expect(page.getByTestId('profile-name')).toHaveText(member.name)
+    expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+    expect(new URL(page.url()).pathname).toBe('/profile')
+  })
 })

@@ -40,9 +40,9 @@ Each subsystem still reads its existing configuration:
   origins) and `HILOS_WEBAUTHN_RP_ID` (bare relying-party domain without scheme
   or port).
 - **Outbound email links, OAuth callback overrides, and Angular SEO origin:**
-  magic-link and second-factor cancellation links use their existing variables
-  (`HILOS_MAGIC_LINK_URL`, `HILOS_SECOND_FACTOR_CANCEL_URL`); Status subscription
-  links use `/status` on the first `HILOS_ORIGINS` entry. OAuth callback
+  magic sign-in links use `/auth/magic` and Status subscription links use
+  `/status`, both on the first `HILOS_ORIGINS` entry. Second-factor cancellation
+  links use their existing variable (`HILOS_SECOND_FACTOR_CANCEL_URL`). OAuth callback
   overrides use `OAUTH_REDIRECT_URI` and the OAuth redirect setting. Angular
   builds use their static SEO files.
 
@@ -142,10 +142,11 @@ and `/ws` WebSocket upgrades from a single public HTTPS address.
 Write `HILOS_ORIGINS` as one comma-separated list of public
 `scheme://host[:port]` origins with the primary address first. Omit spaces,
 credentials, paths, trailing slashes, query strings, and fragments. Include
-the external HTTPS port when it is non-standard. Status subscription links use
-`/status` on the first entry, and the Vue and React prerender reads the site
-address from it; *Subsystem transition and expected outputs* lists the changes
-that move the other readers to it.
+the external HTTPS port when it is non-standard. Magic sign-in links use
+`/auth/magic` and Status subscription links use `/status`, both on the first
+entry, and the Vue and React prerender reads the site address from it;
+*Subsystem transition and expected outputs* lists the changes that move the
+other readers to it.
 
 On the standard HTTPS port, set the following value.
 
@@ -226,12 +227,11 @@ primary-origin links:
   Choosing a language without a dedicated host of its own saves the ordinary
   preference (on the session for a guest, on the account for a signed-in user)
   and sends the browser to `HILOS_LANGUAGE_MAIN_HOST` (`www.example.org`).
-- **Outbound email links:** Status subscription confirmation and unsubscribe
-  links use `/status` on the first entry of `HILOS_ORIGINS`
-  (`https://app.example.org`). Magic sign-in links (not in the code yet —
-  HIL-2814) and second-factor removal cancellation links (not in the code yet —
-  HIL-2815) will use that origin when their builders move from
-  `HILOS_MAGIC_LINK_URL` and `HILOS_SECOND_FACTOR_CANCEL_URL`.
+- **Outbound email links:** Magic sign-in links use `/auth/magic`, and Status
+  subscription confirmation and unsubscribe links use `/status`, on the first
+  entry of `HILOS_ORIGINS` (`https://app.example.org`). Second-factor removal
+  cancellation links will use that origin when their builder moves from
+  `HILOS_SECOND_FACTOR_CANCEL_URL` (not in the code yet — HIL-2815).
 - **Startup check against `HILOS_ORIGINS`:** Verifying at startup that
   `HILOS_LANGUAGE_MAIN_HOST` and every host in `HILOS_LANGUAGE_HOSTS` are
   covered by `HILOS_ORIGINS`, and logging a startup diagnostic line for that
@@ -389,7 +389,7 @@ Use the following order when moving an existing installation from
    - Check the resulting URLs and documents across every subsystem against the
      full new primary origin `https://new.example.net:8443` (including `:8443`),
      comparing them with the transition tables below — including
-     `https://new.example.net:8443/auth/magic?...` (not in the code yet — HIL-2814),
+     `https://new.example.net:8443/auth/magic?...`,
      `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831),
      `https://new.example.net:8443/sitemap.xml` in Vue/React prerender, the same
      URL in Angular static SEO builds (not in the code yet — HIL-2823), and
@@ -410,7 +410,7 @@ in `<angle-brackets>` and `user%40example.org` are synthetic placeholders.
 
 | Outbound link | Active source today | Transition status | Expected output for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
-| Magic sign-in link | `HILOS_MAGIC_LINK_URL` (`VerificationService` + `MagicLinkUrl::build()`) | Retired when the magic-link builder derives `/auth/magic` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2814) | `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>` (not in the code yet — HIL-2814) |
+| Magic sign-in link | First entry of `HILOS_ORIGINS` plus `/auth/magic` (`VerificationService` + `MagicLinkUrl::build()`) | Active | `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>` |
 | Second-factor removal cancel link ("it was not me") | `HILOS_SECOND_FACTOR_CANCEL_URL` (`SecondFactorResetNotifier::cancelUrl()`) | Retired when the cancel-link builder derives `/auth/second-factor/cancel` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2815) | `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>` (not in the code yet — HIL-2815) |
 | Status subscription confirm and unsubscribe links | First entry of `HILOS_ORIGINS` plus `/status` (`StatusSubscriptionLink::fromEnvironment()`) | Active; token stays in the URL fragment | `https://new.example.net:8443/status#status-confirm=<64-hex-token>` and `https://new.example.net:8443/status#status-unsubscribe=<64-hex-token>` |
 
@@ -418,7 +418,7 @@ Path, parameter, and session rules:
 
 - **Preserved parameters and fragments:** Magic sign-in links keep the existing
   RFC-3986-encoded `email` (normalized lowercase address) and `token` query
-  parameters on `/auth/magic` (`AUTH_MAGIC_LINK_PATH`) (not in the code yet — HIL-2814).
+  parameters on `/auth/magic` (`AUTH_MAGIC_LINK_PATH`).
   Second-factor removal cancellation links keep the `token` query parameter on
   `/auth/second-factor/cancel` (`AUTH_SECOND_FACTOR_CANCEL_PATH`) and work
   without an authenticated session because the token in the link is the whole
@@ -430,9 +430,8 @@ Path, parameter, and session rules:
   carries both a clickable link and a 6-digit companion code for the same
   sign-in request (`confirmMagicLink` vs. `confirmMagicLinkCode`):
   - **Open the link on the primary site:** Clicking the link opens `/auth/magic`
-    on the primary origin (`https://new.example.net:8443` once migrated (not in the code yet — HIL-2814),
-    or `HILOS_MAGIC_LINK_URL` today) and signs in the session of that browser
-    tab on the primary site.
+    on the primary origin (`https://new.example.net:8443`) and signs in the
+    session of that browser tab on the primary site.
   - **Enter the code in the originating tab:** Typing the 6-digit companion code
     into the waiting screen completes sign-in directly inside the originating
     tab on the address where the user started.

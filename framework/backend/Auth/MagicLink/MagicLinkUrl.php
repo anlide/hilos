@@ -5,25 +5,24 @@ declare(strict_types=1);
 namespace Hilos\Auth\MagicLink;
 
 use Hilos\Auth\Verification\VerificationService;
-use Hilos\Constants\EnvConstants;
+use Hilos\Environment\InstallationOrigins;
 
 /**
  * MagicLinkUrl - assembles the clickable address a magic-link letter carries (HIL-417).
  *
- * Until now the magic-link token travelled to the mail template bare, because
- * nothing owned the other half of a link: the framework knows no base URL of its
- * own, so the return screen is the project's {@see EnvConstants::HILOS_MAGIC_LINK_URL}.
- * This puts the two together, and it does so as a pure function of the base URL so
- * the assembly can be read and tested without an environment behind it - the
- * env is read one level up, by {@see VerificationService::issue()}, which is also
+ * The link opens the fixed {@see self::PATH} on the installation's primary address
+ * ({@see InstallationOrigins::primaryOrigin()}), its port included. The assembly is a pure
+ * function of that origin, so it can be read and tested without an environment behind it:
+ * the origins are read one level up, by {@see VerificationService::issue()}, which is also
  * where the token exists.
  *
- * Both params are RFC-3986 encoded, and a base URL that already carries a query
- * keeps it: a return screen is free to be a path, a query-routed page, or a
- * deep-link with its own params, and none of those may be broken by appending.
+ * Both params are RFC-3986 encoded.
  */
 final class MagicLinkUrl
 {
+    /** Path of the screen the link opens; AUTH_MAGIC_LINK_PATH on the frontend. */
+    public const string PATH = '/auth/magic';
+
     /** Query param carrying the address the link was issued for. */
     public const string PARAM_EMAIL = 'email';
 
@@ -31,14 +30,14 @@ final class MagicLinkUrl
     public const string PARAM_TOKEN = 'token';
 
     /**
-     * Appends the address and its token to the configured return screen.
+     * Builds the sign-in link on the primary origin from the address and its token.
      *
-     * @param string $baseUrl Absolute address of the return screen (HILOS_MAGIC_LINK_URL)
+     * @param string $primaryOrigin Canonical primary origin, without a path or a query
      * @param string $email Normalized address the token was issued for
      * @param string $token Plaintext sign-in token
      * @return string Clickable magic-link URL
      */
-    public static function build(string $baseUrl, string $email, string $token): string
+    public static function build(string $primaryOrigin, string $email, string $token): string
     {
         $query = http_build_query(
             [
@@ -50,8 +49,6 @@ final class MagicLinkUrl
             PHP_QUERY_RFC3986,
         );
 
-        $separator = str_contains($baseUrl, '?') ? '&' : '?';
-
-        return $baseUrl . $separator . $query;
+        return $primaryOrigin . self::PATH . '?' . $query;
     }
 }

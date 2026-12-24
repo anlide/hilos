@@ -628,27 +628,29 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     /** Orders the letter from the users library and reads consent and send gate outcomes. */
     public function testRequestMagicLinkWireContract(): void
     {
-        $action = HilosSignalConstants::HILOS_REQUEST_MAGIC_LINK;
-        $data = ['email' => self::EMAIL, 'acceptedRevisions' => self::ACCEPTED_REVISIONS];
-        $unpublished = $this->reply($action, $data);
-        $empty = $this->reply($action, [...$data, 'email' => ' ']);
-        AuthActionWirePublishedProject::initBrowser(Hilos::$browser);
-        $required = $this->reply($action, ['email' => self::EMAIL]);
-        $revised = $this->reply($action, ['email' => self::EMAIL, 'acceptedRevisions' => ['terms' => 'earlier-terms']]);
-        $sent = $this->reply($action, $data, 1, MailTemplateCatalogConstants::AUTH_MAGIC_LINK);
-        $cooldown = $this->reply($action, $data, 0, MailTemplateCatalogConstants::AUTH_MAGIC_LINK);
-        $this->seedSendCap(VerificationType::MAGIC_LINK);
-        $capped = $this->reply($action, $data, 0, MailTemplateCatalogConstants::AUTH_MAGIC_LINK);
+        $this->withInstallationOrigins(function (): void {
+            $action = HilosSignalConstants::HILOS_REQUEST_MAGIC_LINK;
+            $data = ['email' => self::EMAIL, 'acceptedRevisions' => self::ACCEPTED_REVISIONS];
+            $unpublished = $this->reply($action, $data);
+            $empty = $this->reply($action, [...$data, 'email' => ' ']);
+            AuthActionWirePublishedProject::initBrowser(Hilos::$browser);
+            $required = $this->reply($action, ['email' => self::EMAIL]);
+            $revised = $this->reply($action, ['email' => self::EMAIL, 'acceptedRevisions' => ['terms' => 'earlier-terms']]);
+            $sent = $this->reply($action, $data, 1, MailTemplateCatalogConstants::AUTH_MAGIC_LINK);
+            $cooldown = $this->reply($action, $data, 0, MailTemplateCatalogConstants::AUTH_MAGIC_LINK);
+            $this->seedSendCap(VerificationType::MAGIC_LINK);
+            $capped = $this->reply($action, $data, 0, MailTemplateCatalogConstants::AUTH_MAGIC_LINK);
 
-        $this->proveAction(WireContract::read('action/hilos_request_magic_link.json'), $action, $data, RequestMagicLinkActionDTO::class, [
-            'terms-unpublished' => $unpublished,
-            'empty-email' => $empty,
-            'consent-required' => $required,
-            'consent-revised' => $revised,
-            'link-sent' => $sent,
-            'cooldown' => $cooldown,
-            'send-cap-reached' => $capped,
-        ]);
+            $this->proveAction(WireContract::read('action/hilos_request_magic_link.json'), $action, $data, RequestMagicLinkActionDTO::class, [
+                'terms-unpublished' => $unpublished,
+                'empty-email' => $empty,
+                'consent-required' => $required,
+                'consent-revised' => $revised,
+                'link-sent' => $sent,
+                'cooldown' => $cooldown,
+                'send-cap-reached' => $capped,
+            ]);
+        });
     }
 
     /** Opening a link goes back to the address on expiry and can land or sign in an account. */
@@ -1135,6 +1137,19 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         $name = EnvConstants::HILOS_WEBAUTHN_CHALLENGE_SECRET->name;
         $previous = getenv($name);
         putenv($name . '=fixture-passkey-signing-secret');
+        try {
+            $prove();
+        } finally {
+            putenv($previous === false ? $name : $name . '=' . $previous);
+        }
+    }
+
+    /** @param callable(): void $prove Request whose letter carries a link on the primary origin */
+    private function withInstallationOrigins(callable $prove): void
+    {
+        $name = EnvConstants::HILOS_ORIGINS->name;
+        $previous = getenv($name);
+        putenv($name . '=https://online-testing.example.test');
         try {
             $prove();
         } finally {
