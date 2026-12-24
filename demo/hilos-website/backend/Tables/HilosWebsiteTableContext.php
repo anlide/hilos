@@ -26,6 +26,10 @@ use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
 use Hilos\Tables\Logs\HilosLogWorkersTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
+use Hilos\Tables\Status\HilosStatusComponentsTable;
+use Hilos\Tables\Status\HilosStatusHistoryTable;
+use Hilos\Tables\Status\HilosStatusSubscribersTable;
+use Hilos\Tables\Status\HilosStatusWorksTable;
 
 /**
  * HilosWebsiteTableContext - table bindings for this demo's admin sections.
@@ -50,6 +54,10 @@ use Hilos\Tables\Settings\HilosSettingsTable;
  * @property-read HilosDaemonEnvMismatchTable $hilosDaemonEnvMismatch
  * @property-read HilosDaemonHttpRoutesTable $hilosDaemonHttpRoutes
  * @property-read HilosDaemonPlacementTable $hilosDaemonPlacement
+ * @property-read HilosStatusComponentsTable $hilosStatusComponents
+ * @property-read HilosStatusSubscribersTable $hilosStatusSubscribers
+ * @property-read HilosStatusWorksTable $hilosStatusWorks
+ * @property-read HilosStatusHistoryTable $hilosStatusHistory
  */
 final class HilosWebsiteTableContext extends TableContext
 {
@@ -73,6 +81,10 @@ final class HilosWebsiteTableContext extends TableContext
     public const string hilosDaemonEnvMismatch = HilosDaemonEnvMismatchTable::TABLE;
     public const string hilosDaemonHttpRoutes = HilosDaemonHttpRoutesTable::TABLE;
     public const string hilosDaemonPlacement = HilosDaemonPlacementTable::TABLE;
+    public const string hilosStatusComponents = HilosStatusComponentsTable::TABLE;
+    public const string hilosStatusSubscribers = HilosStatusSubscribersTable::TABLE;
+    public const string hilosStatusWorks = HilosStatusWorksTable::TABLE;
+    public const string hilosStatusHistory = HilosStatusHistoryTable::TABLE;
 
     /**
      * Registers table definitions from the project topology registry.

@@ -80,7 +80,7 @@ services:
     entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
     environment:
       - HILOS_TEST_OWNER_ROOT=/app
-      - HILOS_TEST_WRITE_DIRS=/app/data /var/log/hilos /app/vendor /app/tests/.phpunit.cache /app/data/data_export /app/data/mail
+      - HILOS_TEST_WRITE_DIRS=/app/data /var/log/hilos /app/vendor /app/tests/.phpunit.cache /app/data/data_export /app/data/mail /app/data/status
       - HOME=/tmp
       - APP_ENV=test
       # The nightly rotation carries daemon.log away under a run; a test that needs a rotation calls it itself.
@@ -151,7 +151,7 @@ services:
     command: ["php", "backend/Bootstrap/docker.php"]
     environment:
       - HILOS_TEST_OWNER_ROOT=/app
-      - HILOS_TEST_WRITE_DIRS=/app/data /var/log/hilos /app/vendor /app/tests/.phpunit.cache /app/data/data_export /app/data/mail
+      - HILOS_TEST_WRITE_DIRS=/app/data /var/log/hilos /app/vendor /app/tests/.phpunit.cache /app/data/data_export /app/data/mail /app/data/status
       - HOME=/tmp
       - APP_ENV=test
       # Where the daemon answers, so a command that writes state the daemon owns can ask

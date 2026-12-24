@@ -12,8 +12,8 @@ use PHPUnit\Framework\TestCase;
 /**
  * Unit tests for the hilos-website filesystem context (HIL-1240).
  *
- * The directories the project registers keeps the account exports, and the export agent may
- * move between nodes, so the directory is the cluster's and the start accepts the declaration.
+ * The export agent and the Status publisher may move between nodes, so the directories they write
+ * are the cluster's and the start accepts the declaration; the analytics journal stays on its node.
  */
 final class HilosWebsiteFsContextTest extends TestCase
 {
@@ -23,7 +23,7 @@ final class HilosWebsiteFsContextTest extends TestCase
         $context->configure();
 
         self::assertSame(
-            [FsContext::ANALYTICS_JOURNAL, FsContext::DATA_EXPORT],
+            [FsContext::ANALYTICS_JOURNAL, FsContext::DATA_EXPORT, FsContext::STATUS],
             array_keys($context->getDirectories()),
         );
         self::assertSame(DirectoryScope::NODE, $context->getDirectory(FsContext::ANALYTICS_JOURNAL)->getScope());
@@ -31,14 +31,19 @@ final class HilosWebsiteFsContextTest extends TestCase
         self::assertSame([], $context->declarationErrors());
     }
 
-    public function testStatusIsNotRegistered(): void
+    public function testStatusUsesItsOwnSharedDataDirectory(): void
     {
         $context = new HilosWebsiteFsContext();
         $context->configure();
 
-        self::assertFalse($context->hasDirectory(FsContext::STATUS));
+        self::assertTrue($context->hasDirectory(FsContext::STATUS));
+        self::assertSame(dirname(__DIR__, 2) . '/data/status', $context->status->getPath());
+        self::assertSame(DirectoryScope::CLUSTER, $context->status->getScope());
         self::assertSame(
-            [FsContext::DATA_EXPORT => dirname(__DIR__, 2) . '/data/data_export'],
+            [
+                FsContext::DATA_EXPORT => dirname(__DIR__, 2) . '/data/data_export',
+                FsContext::STATUS => dirname(__DIR__, 2) . '/data/status',
+            ],
             $context->clusterDirectories(),
         );
     }

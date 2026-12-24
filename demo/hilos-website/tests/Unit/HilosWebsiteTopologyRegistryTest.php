@@ -85,6 +85,11 @@ use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonPlacementPage;
 use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWebsocketsPage;
 use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWorkersPage;
 use Demo\HilosWebsite\Pages\Hilos\PublicContactsPage;
+use Demo\HilosWebsite\Pages\Hilos\Status\StatusComponentsPage;
+use Demo\HilosWebsite\Pages\Hilos\Status\StatusHistoryPage;
+use Demo\HilosWebsite\Pages\Hilos\Status\StatusPage;
+use Demo\HilosWebsite\Pages\Hilos\Status\StatusSubscribersPage;
+use Demo\HilosWebsite\Pages\Hilos\Status\StatusWorksPage;
 use Demo\HilosWebsite\Hilos;
 use Hilos\Tests\Unit\ProjectAgentRoutes;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
@@ -154,6 +159,7 @@ use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
 use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
 use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
@@ -173,6 +179,8 @@ use Hilos\Database\Schema\FrameworkExtensionGuard;
 use Hilos\DataExport\DataExportAgentDaemon;
 use Hilos\DataExport\DataExportHttp;
 use Hilos\HilosException;
+use Hilos\Status\StatusAgent;
+use Hilos\Status\StatusSettingsCatalog;
 use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
@@ -198,6 +206,10 @@ use Hilos\Tables\Daemon\HilosDaemonEnvOrphansTable;
 use Hilos\Tables\Daemon\HilosDaemonHttpRoutesTable;
 use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
 use Hilos\Tables\Daemon\HilosDaemonWorkersTable;
+use Hilos\Tables\Status\HilosStatusComponentsTable;
+use Hilos\Tables\Status\HilosStatusHistoryTable;
+use Hilos\Tables\Status\HilosStatusSubscribersTable;
+use Hilos\Tables\Status\HilosStatusWorksTable;
 use Hilos\Pages\Daemon\DTO\HilosDaemonAgentRestartActionDTO;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Pages\DTO\SettingPresetApplyActionDTO;
@@ -582,6 +594,11 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             DaemonEnvPage::PAGE => DaemonEnvPage::class,
             DaemonEnvOrphansPage::PAGE => DaemonEnvOrphansPage::class,
             DaemonEnvMismatchPage::PAGE => DaemonEnvMismatchPage::class,
+            StatusPage::PAGE => StatusPage::class,
+            StatusComponentsPage::PAGE => StatusComponentsPage::class,
+            StatusSubscribersPage::PAGE => StatusSubscribersPage::class,
+            StatusWorksPage::PAGE => StatusWorksPage::class,
+            StatusHistoryPage::PAGE => StatusHistoryPage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
             SettingsPage::PAGE => SettingsPage::class,
             ContactsPage::PAGE => ContactsPage::class,
@@ -652,6 +669,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             AgentType::HILOS_DAEMON,
             HilosAgentType::HILOS_DAEMON_NODE,
             HilosAgentType::HILOS_DAEMON_COLLECTOR,
+            HilosAgentType::HILOS_STATUS,
             HilosAgentType::HILOS_LOG_STORE,
             HilosAgentType::HILOS_LOG_CARRIER,
             HilosAgentType::HILOS_LOG_AGGREGATOR,
@@ -738,6 +756,11 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
     {
         $hilosPages = [
             DashboardPage::class,
+            StatusPage::class,
+            StatusComponentsPage::class,
+            StatusSubscribersPage::class,
+            StatusWorksPage::class,
+            StatusHistoryPage::class,
             CommunicationsDeliveriesPage::class,
             SettingsPage::class,
             ContactsPage::class,
@@ -798,6 +821,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosFeature::ANALYTICS,
             HilosFeature::LOGS,
             HilosFeature::DAEMON,
+            HilosFeature::STATUS,
             HilosFeature::NOTIFICATIONS,
             HilosFeature::NOTIFICATION_DELIVERY,
             HilosFeature::CONTACTS,
@@ -882,6 +906,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosWebsiteTableContext::hilosDaemonEnvMismatch => HilosDaemonEnvMismatchTable::class,
             HilosWebsiteTableContext::hilosDaemonHttpRoutes => HilosDaemonHttpRoutesTable::class,
             HilosWebsiteTableContext::hilosDaemonPlacement => HilosDaemonPlacementTable::class,
+            HilosWebsiteTableContext::hilosStatusComponents => HilosStatusComponentsTable::class,
+            HilosWebsiteTableContext::hilosStatusSubscribers => HilosStatusSubscribersTable::class,
+            HilosWebsiteTableContext::hilosStatusWorks => HilosStatusWorksTable::class,
+            HilosWebsiteTableContext::hilosStatusHistory => HilosStatusHistoryTable::class,
         ], Hilos::TABLES);
         $this->assertSame([], Hilos::BROWSER_TABLES);
         $this->assertSame([], Hilos::BROWSER_DATA);
@@ -904,6 +932,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             DaemonEnvPage::PAGE,
             DaemonEnvOrphansPage::PAGE,
             DaemonEnvMismatchPage::PAGE,
+            StatusComponentsPage::PAGE,
+            StatusSubscribersPage::PAGE,
+            StatusWorksPage::PAGE,
+            StatusHistoryPage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
             SettingsPage::PAGE,
             TermsHistoryPage::PAGE,
@@ -929,6 +961,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
                 ],
                 DeliveryLogSettingsCatalog::getCatalog(),
                 LogSettingsCatalog::getCatalog(),
+                StatusSettingsCatalog::getCatalog(),
                 AnalyticsSettingsCatalog::getCatalog(),
                 AuthThrottleSettingsCatalog::getCatalog(),
                 ContactsSettingsCatalog::getCatalog(),
@@ -1339,6 +1372,65 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         self::assertArrayNotHasKey(DaemonPage::PAGE, Hilos::PAGE_TABLES);
         self::assertArrayNotHasKey(DaemonNodePage::PAGE, Hilos::PAGE_TABLES);
         self::assertArrayNotHasKey(DaemonWebsocketsPage::PAGE, Hilos::PAGE_TABLES);
+    }
+
+    /** The five Status pages, their tables, the owner pair, the settings fragment and the site's own component. */
+    public function testStatusAdminFeatureIsActivated(): void
+    {
+        self::assertContains(HilosFeature::STATUS, Hilos::features());
+
+        foreach ([
+            StatusPage::class,
+            StatusComponentsPage::class,
+            StatusSubscribersPage::class,
+            StatusWorksPage::class,
+            StatusHistoryPage::class,
+        ] as $pageClass) {
+            self::assertSame($pageClass, Hilos::PAGES[$pageClass::PAGE]);
+            self::assertSame(PageAccessLevel::ADMIN, $pageClass::ACCESS_LEVEL);
+            self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[$pageClass::PAGE]);
+        }
+
+        $owner = Hilos::AGENTS[HilosAgentType::HILOS_STATUS];
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($owner));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($owner));
+        self::assertFalse(AgentRegistry::requiresIndex($owner));
+        self::assertNull(AgentRegistry::idleTimeout($owner));
+        self::assertSame(
+            StatusAgent::class,
+            TopologyAgentFactory::createWorker(Hilos::class, HilosAgentType::HILOS_STATUS, null)::class,
+        );
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, HilosAgentType::HILOS_STATUS, null);
+        self::assertSame(StatusAgentDaemon::class, $daemon::class);
+        self::assertFalse($daemon->requiresMonopolisticProcess());
+
+        foreach ([
+            StatusComponentsPage::PAGE => [HilosWebsiteTableContext::hilosStatusComponents, HilosStatusComponentsTable::class],
+            StatusSubscribersPage::PAGE => [HilosWebsiteTableContext::hilosStatusSubscribers, HilosStatusSubscribersTable::class],
+            StatusWorksPage::PAGE => [HilosWebsiteTableContext::hilosStatusWorks, HilosStatusWorksTable::class],
+            StatusHistoryPage::PAGE => [HilosWebsiteTableContext::hilosStatusHistory, HilosStatusHistoryTable::class],
+        ] as $page => [$table, $tableClass]) {
+            self::assertSame($tableClass, Hilos::TABLES[$table]);
+            self::assertSame([$table => []], Hilos::PAGE_TABLES[$page]);
+        }
+        self::assertArrayNotHasKey(StatusPage::PAGE, Hilos::PAGE_TABLES);
+
+        self::assertSame(
+            StatusSettingsCatalog::getCatalog(),
+            array_intersect_key(HilosWebsiteSettingsCatalog::getCatalog(), StatusSettingsCatalog::getCatalog()),
+        );
+
+        // Without its own declaration the site would start all the same and show the fallback
+        // "Service" component, watched on the index agent instead of the public pages' agent.
+        $components = iterator_to_array(Hilos::statusComponentsOf(Hilos::class));
+        self::assertSame(['website'], array_keys($components));
+        $website = $components['website'];
+        self::assertSame('website', $website->componentKey);
+        self::assertSame('Website', $website->name);
+        self::assertSame('Public pages of the Hilos website.', $website->description);
+        self::assertSame(AgentType::WEBSITE, $website->agentType);
+        self::assertSame(AgentScope::CLUSTER, $website->scope);
+        self::assertSame(AgentPlacement::LEADER, $website->placement);
     }
 
     /** The restart action and its page-owned reply resolve through the computed topology. */

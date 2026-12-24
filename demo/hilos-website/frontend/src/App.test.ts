@@ -26,6 +26,13 @@ import {
   HilosDaemonWebsocketsPage,
   HilosDaemonWorkersPage,
 } from '@hilos/vue/admin/daemon'
+import {
+  HilosStatusComponentsPage,
+  HilosStatusHistoryPage,
+  HilosStatusPage,
+  HilosStatusSubscribersPage,
+  HilosStatusWorksPage,
+} from '@hilos/vue/admin/status'
 import { hilosRouterKey } from '@hilos/vue/base'
 import { enableAutoUnmount, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -226,6 +233,39 @@ const daemonAdminViews = [
   ],
 ] as const
 
+const statusAdminViews = [
+  [
+    '/hilos/status',
+    HilosPages.STATUS,
+    HilosStatusPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/status/components',
+    HilosPages.STATUS_COMPONENTS,
+    HilosStatusComponentsPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/status/subscribers',
+    HilosPages.STATUS_SUBSCRIBERS,
+    HilosStatusSubscribersPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/status/works',
+    HilosPages.STATUS_WORKS,
+    HilosStatusWorksPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/status/history',
+    HilosPages.STATUS_HISTORY,
+    HilosStatusHistoryPage,
+    { scopes, connection, actions },
+  ],
+] as const
+
 describe('App header menu', () => {
   it('links to the five site pages in order', () => {
     const { links } = mountMenu('/')
@@ -308,6 +348,36 @@ describe('App Daemon admin views', () => {
       if (nodeId) {
         expect(match.params.nodeId).toBe(nodeId)
       }
+
+      const pages = mountAppPages()
+      const entry = pages[pageKey]
+      expect(isLazyPageView(entry)).toBe(true)
+      if (!isLazyPageView(entry)) {
+        return
+      }
+
+      const loaded = await entry.load()
+      const pageWrapper = shallowMount(loaded)
+      const sdkPage = pageWrapper.getComponent(expectedComponent)
+      const context: Record<string, unknown> = { ...sdkPage.props('context') }
+
+      expect(Object.keys(context).sort()).toEqual(
+        Object.keys(expectedContext).sort(),
+      )
+      for (const [key, dependency] of Object.entries(expectedContext)) {
+        expect(context[key]).toBe(dependency)
+      }
+    },
+  )
+})
+
+describe('App Status admin views', () => {
+  it.each(statusAdminViews)(
+    'lazily mounts %s (%s) with its SDK page component and site context',
+    async (path, pageKey, expectedComponent, expectedContext) => {
+      const match = router.match(path)
+      expect(match.page).toBe(pageKey)
+      expect(match.admin).toBe(true)
 
       const pages = mountAppPages()
       const entry = pages[pageKey]

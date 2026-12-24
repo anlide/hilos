@@ -68,11 +68,11 @@ const props = defineProps<{ authGate: AuthGate }>()
 // history page, the demo catalog, the video and the four pages of its factory
 // section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
-// backend serves (Hilos.php PAGES): the Analytics, Settings, Logs, Daemon and Contacts
-// sections and the delivery journal — mapped by the site itself, because those
-// pages need the project's context and hilosAdminViews leaves them out — the
-// profile pages, the public Contacts page the header links to, and the footer
-// pages whose text is this site's.
+// backend serves (Hilos.php PAGES): the Analytics, Settings, Logs, Daemon,
+// Status and Contacts sections and the delivery journal — mapped by the site
+// itself, because those pages need the project's context and hilosAdminViews
+// leaves them out — the profile pages, the public Contacts page the header
+// links to, and the footer pages whose text is this site's.
 // Each descriptor is created once for this App instance; selecting a page
 // loads only its project wrapper and SDK section. The prose pages stay eager.
 const pages: Record<string, PageView<Component>> = {
@@ -138,6 +138,21 @@ const pages: Record<string, PageView<Component>> = {
   ),
   [HilosPages.DAEMON_ENV_MISMATCH]: lazyPage(() =>
     import('./views/Hilos/Daemon/EnvMismatch.vue').then((m) => m.default),
+  ),
+  [HilosPages.STATUS]: lazyPage(() =>
+    import('./views/Hilos/Status/Status.vue').then((m) => m.default),
+  ),
+  [HilosPages.STATUS_COMPONENTS]: lazyPage(() =>
+    import('./views/Hilos/Status/Components.vue').then((m) => m.default),
+  ),
+  [HilosPages.STATUS_SUBSCRIBERS]: lazyPage(() =>
+    import('./views/Hilos/Status/Subscribers.vue').then((m) => m.default),
+  ),
+  [HilosPages.STATUS_WORKS]: lazyPage(() =>
+    import('./views/Hilos/Status/Works.vue').then((m) => m.default),
+  ),
+  [HilosPages.STATUS_HISTORY]: lazyPage(() =>
+    import('./views/Hilos/Status/History.vue').then((m) => m.default),
   ),
   [HilosPages.CONTACTS]: lazyPage(() =>
     import('./views/Hilos/Contacts/Contacts.vue').then((m) => m.default),
