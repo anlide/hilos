@@ -476,6 +476,8 @@ describe('HilosDaemonPlacementPage live windows', () => {
               rows,
               totalCount: 2,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               limit: 25,

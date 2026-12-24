@@ -88,6 +88,8 @@
                 "limit": 10,
                 "totalCount": 3,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "key": "example_integer" },
                 "lastAnchor": { "key": "moderation.text.provider" },
                 "rowsBefore": 0

@@ -74,7 +74,7 @@ function rawRow(slot: unknown = SESSION, rowKey = '9'): TableRow {
 function windowSection(
   changes: Partial<TableWindowSectionWire> = {},
 ): TableWindowSectionWire {
-  return {
+  const section = {
     filter: {},
     rows: [],
     totalCount: 0,
@@ -83,8 +83,14 @@ function windowSection(
     firstAnchor: null,
     lastAnchor: null,
     rowsBefore: 0,
-    sort: [{ field: 'lastSeenTs', direction: 'desc' }],
+    sort: [{ field: 'lastSeenTs', direction: 'desc' as const }],
     ...changes,
+  }
+  const rowsBefore = section.rowsBefore ?? 0
+  return {
+    hasRowsBefore: rowsBefore > 0,
+    hasRowsAfter: rowsBefore + section.rows.length < section.totalCount,
+    ...section,
   }
 }
 
@@ -769,7 +775,7 @@ describe('Analytics browser-session list controller', () => {
       })
       reply(currentWindow)
       c.setPage(2)
-      reply({ ...currentWindow, rowsBefore: 50 })
+      reply({ ...currentWindow, rowsBefore: 50, hasRowsBefore: true })
       expect(address.replacePath).toHaveBeenCalledExactlyOnceWith(
         `${ROOT}/this-week`,
       )
@@ -790,7 +796,7 @@ describe('Analytics browser-session list controller', () => {
       })
       pages.awaitPageAnswer()
       table.dispose()
-      answer({ ...currentWindow, rowsBefore: 50 })
+      answer({ ...currentWindow, rowsBefore: 50, hasRowsBefore: true })
       const before = viewports().length
       const replacement = create()
       const ingest = replacement.controller.ingestSubscriptionWindow.bind(
@@ -819,7 +825,7 @@ describe('Analytics browser-session list controller', () => {
         rendered: retained.current.rendered,
         requestId: expect.any(String),
       })
-      reply({ ...currentWindow, rowsBefore: 50 })
+      reply({ ...currentWindow, rowsBefore: 50, hasRowsBefore: true })
       replacement.controller.resetOrder()
       expect(viewports().at(-1)?.sort).toEqual([
         { field: 'lastSeenTs', direction: 'desc' },
@@ -1015,7 +1021,7 @@ describe('Analytics browser-session list controller', () => {
     })
     expect(table.controller.descriptor()).toMatchObject({
       filter: CONTEXT,
-      sort: null,
+      sort: [{ field: 'lastSeenTs', direction: 'desc' }],
       facets: { period: ['this-hour', 'today', 'this-week'] },
     })
     fixture.coldWindow(windowSection({ filter: CONTEXT }))

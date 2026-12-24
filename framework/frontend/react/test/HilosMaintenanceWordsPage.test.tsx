@@ -120,6 +120,8 @@ function seededContext(initial: HilosMaintenanceWordsRow[] = []) {
           rows: rows.map(wireRow),
           totalCount: rows.length,
           totalExact: true,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
           firstAnchor: null,
           lastAnchor: null,
           rowsBefore: 0,

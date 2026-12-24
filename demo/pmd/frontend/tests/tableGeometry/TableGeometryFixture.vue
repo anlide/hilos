@@ -625,6 +625,7 @@ function deliver(reconnect = false): void {
       {},
       [],
       0,
+      { hasRowsBefore: false, hasRowsAfter: snapshot.value === 'capacity' },
     )
   } else {
     // A requested window completes only with its request id. Later synthetic
@@ -639,6 +640,10 @@ function deliver(reconnect = false): void {
       limit,
       snapshot.value === 'capacity' ? 6 : 0,
       controller.value.acceptsWindowResponse(requestId) ? requestId : undefined,
+      {
+        hasRowsBefore: snapshot.value === 'capacity',
+        hasRowsAfter: snapshot.value === 'capacity',
+      },
     )
   }
   revision.value++

@@ -160,6 +160,8 @@ async function mountPage(
               })),
               totalCount: rows.length,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: rows[0]
                 ? { position: rows[0].position, id: rows[0].id }
                 : null,
@@ -633,6 +635,8 @@ it('refuses to open delete confirmation on a category with remaining products', 
               })),
               totalCount: 2,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: {
                 position: stockedCategory.position,
                 id: stockedCategory.id,

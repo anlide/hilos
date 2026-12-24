@@ -92,6 +92,8 @@ function openEdit(units: number) {
             rows: [stockRow(units)],
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: anchor,
             lastAnchor: anchor,
             limit: 25,

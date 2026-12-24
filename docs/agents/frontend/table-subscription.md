@@ -15,12 +15,12 @@ A table belongs to exactly one page, and a page may host many tables (1:1 and
 durable primitive; the lighter list and append-stream primitives are in
 [data-model.md](data-model.md).
 
-What a table *looks* like is not here. The approved surface — cards on a narrow
-screen, the four empty states, the highlight as a Bootstrap contextual class, the
-appearance of the selection panel and of the progress bars — is the approved table
-mockup, handed in with the task rather than kept in this repository, and this
-document points at it instead of restating it. Here: subscription mechanics, live
-changes, and the wire contract.
+Use the approved table mockup supplied with the task for cards on a narrow
+screen, Bootstrap highlights, the selection panel and progress bars. This
+document covers subscription mechanics, live changes and the wire contract.
+For the pager and the exits on an empty page, follow
+[Paging in each direction](#paging-in-each-direction) and the body states
+in [What the page declares](#what-the-page-declares).
 
 ## The rule everything follows from
 
@@ -61,16 +61,13 @@ a **viewport descriptor**. It has two forms, and a frame carries exactly one:
 { page, tableKey, filter, sort, limit, pageIndex }                 a jump
 ```
 
-`sort` is the order the window runs in: the **list** of its `{field, direction}`
-components in the sequence they apply, one of them for a click on a column header
-and more for an order the table declared. An empty list and a missing key both
-mean no order. `anchor` is an open map of the sort key's values, the primary key
-included;
-`anchorDirection` is `after` or `before`; `anchor: null` asks for the edge the
-direction points away from — the start of the set with `after`, its end with
-`before`. There is **no** `offset` in either form, and a frame carrying both
-forms is refused rather than resolved: either reading of it is a window the
-client did not ask for.
+`sort` requests an order as a **list** of `{field, direction}` components in
+the sequence they apply. A single column takes one component and a declared
+order can take several. An empty list and a missing key both mean no order
+in a request. `anchor` is an open map of the sort key's values, including the
+primary key. With `anchor: null`, `anchorDirection` selects the start of the
+set with `after` or its end with `before`. Neither form takes an `offset`.
+The server refuses a descriptor that combines the two addresses.
 
 The window is taken by key — "give me twenty rows after this one" — and not by
 offset — "skip two hundred thousand, give me twenty". A key window costs the same
@@ -78,28 +75,26 @@ at any depth and does not shift because somebody deleted a row above it. The
 price is the page number and the exact total, and the count section below says
 what the table shows instead.
 
-**The answer says where the window sits**, as `rowsBefore` — how many rows of the
-set stand before its first row — and the client reads the page number and the
-footer range out of that. With live rows, `firstRow = rowsBefore + 1`; with no
-live rows, the range is `0–0` even while retained departed slots keep the body
-visible. The page is `floor(rowsBefore / limit)`. This is the other half of
-addressing by key. The address says which rows to serve and cannot say where they
-landed, and a client that counted its own presses of Next instead would be
-telling the reader about presses rather than about the set: a row created above
-a standing window moves it through the set with nobody touching anything, and no
-count of presses knows of it (HIL-1093).
-The place is a **report**, never an address — there is still no `offset` in the
-descriptor, and a window is never asked for by the place it should land at.
+**The address asks for rows.** A jump by number (`setPage`) sends a zero-based
+`pageIndex`. The server turns that index into a skip, counting from the nearer
+end when it knows the size of the set. Back and Next use the addresses in
+[Paging in each direction](#paging-in-each-direction).
 
-`pageIndex` is the one address a key cannot express: page seven has no anchor
-until somebody has shown it. It exists because the mockup has numbered pages, and
-it lives exactly where the count is exact — the count section below is what
-decides that. The server, not the client, turns the number into rows to skip: only
-it knows the total at the moment of the request, and it counts from whichever end
-of the set is nearer, so the worst skip is half the set and the last page costs
-what the first does. Ask for a neighbouring page this way and the count is paid for
-nothing — its boundary is already in hand, which is what `nextPage` / `prevPage`
-use and what `setPage` does not.
+**The answer reports the window's place.** When supplied, `rowsBefore` counts
+the rows before the window. With live rows and a positive total, the footer
+range starts at `rowsBefore + 1` and spans the live rows. With no live rows or
+a zero total it reads `0–0`, even when retained slots keep the body visible.
+For an anchored window with a reported place and a positive limit, the
+zero-based page is `floor(rowsBefore / limit)`.
+A numbered jump uses the requested index, including while the old range is
+still on screen. An empty page has no current number. See
+[The count and its ceiling](#the-count-and-its-ceiling) for a missing place.
+
+**The server reports both edges and the applied order on every window.**
+`page_response.data.payload.windows[tableKey]` and `table_window.data` require
+two booleans, `hasRowsBefore` and `hasRowsAfter`, and the actual `sort` list
+(`[]` for no order). The booleans say whether rows of the set stand on each
+side. The tab uses them even when the total is inexact.
 
 ### The first window reports its applied filter
 
@@ -140,14 +135,15 @@ it learns the returned `sort` and `limit` even when the filter differs. Once
 controls are known, a mismatch leaves the current filter, order, size, and
 address in place. A matching reply normally ingests its rows and progress.
 
-`windowControlsAvailable` is `openingOrderKnown` for every controller. Until a
-successful subscription window supplies both its size and order, ordinary user
+`windowControlsAvailable` is `openingOrderKnown` for every controller. Until the
+controller learns the opening size and order, ordinary user
 search, filter, order, paging, Show, refresh, reset, `setFilter()`, and
 `setFilters()` actions are no-ops. A refusal may end the skeleton and set
-`loaded=true`, but supplies no size or order. A standalone `table_window`
-without order metadata also cannot establish an unknown order. A successful
-window with no sort is known-unsorted and enables controls. After metadata is
-known, a later refusal preserves controls and explicit retry. The views disable
+`loaded=true`, but supplies no size or order. A standalone `ingestWindow()`
+can update the current order without establishing the opening controls.
+An opening subscription with `sort: []` tells the controller that the table
+opened unsorted and enables controls. Once the opening controls are known,
+a later refusal preserves them and allows explicit retry. The views disable
 the corresponding search, filter, and order controls while metadata is unknown;
 paging is unavailable, and the empty-state copy explains when controls become
 available. Initial facet and rendered declarations wait for the accepted-window
@@ -195,13 +191,11 @@ stands on. Which orders a table may declare, what it must refuse when asked for
 another, and what it answers instead, is
 [table-sort-orders.md](table-sort-orders.md).
 
-The subscription remembers **two** things and needs both:
-
-- the **place** of each row it delivered: the edges of the window (`firstAnchor`,
-  `lastAnchor`) are the places of the first and the last row it shows now —
-  without them there is nothing to judge an arriving row against;
-- the **rows it actually rendered** — without them there is nothing to compare a
-  change against, and a delta would be about the entity instead of the screen.
+For live row comparisons the server keeps each delivered row's **place**
+and **digests** of its contents. `firstAnchor()` and `lastAnchor()` read the
+places of the first and last rows the server holds now. When the window
+empties, `emptiedFrame()` can still supply the frame from the build. The tab
+keeps its own [anchors for paging](#paging-in-each-direction).
 
 What of a row is rendered, the client says: a descriptor may carry `rendered`, the
 fields inside the row's slots the table draws. The core builds the list from the
@@ -237,10 +231,11 @@ about what that connection shows, not about every change to the table.
 
 ### The window changes only by explicit user action
 
-`filter`, `sort`, `anchor`, and `limit` change **only** by an explicit user
-action — filter, sort, paginate, navigate, or press Show on the announcement bar —
-except that a page header withdrawing a declared filter or sortable column clears
-the now unavailable value and asks for the updated window.
+The reader requests a window by filtering, sorting, paging, navigating
+or pressing Show on the announcement bar. A page header withdrawing
+a declared filter or sortable column also clears the now unavailable value
+and asks for the updated window. The server may narrow the requested order
+to the fields the viewer can see.
 Nothing on the live stream moves the window: the catch-up of a window that froze
 (HIL-1139) re-sends the same window with its rows read again, not another one.
 The same holds for the catch-up of a refused window.
@@ -267,15 +262,29 @@ viewport subscription.
 `TableViewportController.acceptsWindowResponse(requestId?)` admits a tracked
 reply only while its id is the latest outstanding request. The subscription
 binding checks it before row normalization or store writes, and the controller
-checks again in `ingestWindow(..., requestId?)` and
+checks again in `ingestWindow()` and
 `ingestRefusal(errorCode, requestId?)`; an old or unknown tracked id is ignored.
 An accepted matching window or refusal completes that request, and the
 read-only `ReadonlySignal<string | null>`
 `lastAppliedWindowRequestId` changes only after the controller has applied the
 update. A latest refusal is terminal for that ask. When reading fails after the server
 installs the requested descriptor, the server still owes that descriptor's
-window. An authoritative snapshot without an id can replace the held window
-while a tracked ask is outstanding. Only a matching id acknowledges that ask.
+window. Only a matching id acknowledges that ask.
+
+`bindTableViewport` passes both edges and the served order through
+`receiveWindow` and `receivePageWindow`. The controller adopts the order of
+an accepted subscription window or standalone reply. The header arrows and
+the “Order” menu follow it. An empty list clears the current order. While a
+tracked request is outstanding, a window without an id can still replace
+the rows and both edges, but the reader's choice of order stands until the
+matching reply. Replaying a subscription for display alone preserves that
+choice too.
+
+The connection's `TableWindowSnapshot` retains both flags and the served order.
+The internal `ingestWindow()` arguments `edges` and `order` are optional.
+Omitting `edges` closes both directions and omitting `order` preserves the
+current choice. Keep the evidence for placing live row changes
+(`deliveredSorted`, see [Apply](#apply)) separate from paging.
 
 `HilosConnection.sendTableViewport()` sends the id on the one request. The
 descriptor reported by `tableWindowDescriptors()` and the `tableWindows` map in
@@ -406,16 +415,17 @@ on a narrow screen is a fourth and has its own section below:
   the declared `empty` and `mainAction`, or the page's own words where nothing
   is declared — the `empty` slot in Vue, the `empty` prop in React, the `#empty`
   template in Angular.
-  `empty_page` is about the WINDOW rather than the set: the window came back
-  empty while the count says the set has rows — its address landed past the
-  end, or the rows moved out from under it. Saying "nothing here yet" there
-  tells the reader the set is gone beside a footer counting it, and offering to
-  create a row answers a question nobody asked; what it offers instead is the
-  way back to the rows, which is `prevPage()` — the same thing Back does
-  (HIL-1093). Retained departed slots keep the body in `rows` after its last live
-  row leaves; a zero count alone does not make this window `empty` or
-  `empty_filtered`. Those states describe a fresh empty window without retained
-  slots.
+  `empty_page` means the window has no slots and the count is positive.
+  Keep the footer and show “Nothing on this page” and “These rows moved while
+  the page was open.” Use the [same directions as the footer](#paging-in-each-direction).
+  Show “Back to the rows” for `hasPreviousPage` and “Forward to the rows” for
+  `hasNextPage`, in that order. The buttons call `prevPage()` and `nextPage()`
+  respectively. Use `bi-arrow-left-circle` for Back alone,
+  `bi-arrow-right-circle` for Forward alone and `bi-arrow-left-right` for
+  both or neither. With neither direction available, omit both buttons.
+  Retained departed slots keep the body in `rows` after its last live row
+  leaves. A zero count alone cannot turn that body into `empty` or
+  `empty_filtered`. Those states require a window without retained slots.
   `unavailable` is the sixth: the server refused this table's window — a
   `table_window_refused` frame, or the `refusedWindows` section of the page
   answer. The body draws the "List unavailable" tile; the way out is the next
@@ -1018,10 +1028,10 @@ not by the end of the list. Four outcomes:
 
 | Where it falls under the current order | What the reader sees |
 |---|---|
-| **At the end of the window**, the window holds the end of the set and has room, and the server's word is not `hasRowsAfter: true` | it **arrives on its own**, moving nothing: below it there is space (`table_viewport_append`) |
+| **At the end of the window**, when the server finds room, `reachesEnd()` holds and the server's live `hasRowsAfter()` is false or unknown | it **arrives on its own** (`table_viewport_append`) without moving any row |
 | **Inside the window**, between shown rows | it is **announced** — inserting it would shift everything below |
 | **Above the window's first row** | it is **announced** — otherwise the window would silently drift from the set |
-| **Below the window**, on a later page | **the count changes and, while exact, says `hasRowsAfter: true`** (`table_viewport_count`); the shown rows are not concerned |
+| **Below the window**, on a later page | the shown rows stay put. While the new count is exact, `table_viewport_count` carries `hasRowsAfter: true`. [Above the ceiling](#above-the-ceiling) the count gives no new edge. |
 
 A window that shows no row is judged against the place right before it, as its
 build named it: a row not below that place is *above* the window, and a window
@@ -1035,17 +1045,17 @@ what Show will do with the row: Show asks for the window again at the same
 address (*The viewport descriptor*), so the address decides, and each of its
 three forms decides differently (HIL-1026):
 
-- **Rows after a key** — the first page, taken from the start of the set, and
-  every page reached by Next, whose key is the last row of the page before. A
-  row that fell before the key stays outside, and the window's rows stay where
+- **Rows after a key** — the first window taken from the start of the set
+  or a window requested after the preceding window's last anchor. A row
+  that fell before the key stays outside, and the window's rows stay where
   they are. A row that fell after it — inside the window, or above its first
   shown row but still after the key — comes in: the rows below it move down by
   one, and on a full window the last leaves for the next page.
-- **Rows before a key** — a page reached by Back, whose key is the first row of
-  the page the reader came from. A row above the first shown row stays outside,
+- **Rows before a key** — for example, Back from the first anchor of the
+  current window. A row above the first shown row stays outside,
   and the window's rows stay where they are. A row inside the window comes in:
   the rows above it move up by one, and the first leaves for the previous page.
-- **A page number** (`pageIndex`), where the server skips that many rows. Any
+- **A page number** (`pageIndex`), where the server skips whole pages. Any
   row above the first shown row moves every row of the window down by one: the
   last row of the page before comes in at the top — or the new row itself, when
   it fell right before the first shown row — and on a full window the last
@@ -1063,7 +1073,7 @@ row source has said the row is in its set (`containsRow`, the same question the
 count asks — see *What moves the count while the window sits there*). Placing a
 row that is not in the set against the rows that are would invent a place, so
 the set is settled first and the order second; a row outside the set reaches
-that window as nothing at all. A window that asked for no order, one showing a
+that window as nothing at all. A window served without an order, one showing a
 row whose place is not known, and a filtered window whose table cannot answer
 the question, cannot read a place: the row reaches them as the count only.
 
@@ -1072,11 +1082,12 @@ the question, cannot read a place: the row reaches them as the count only.
 the window, or at the tail of a last page with room, is announced by the same
 frame as `inside`, with the total unchanged, and never arrives on its own: a row
 that left the page earlier may still stand on the screen with its mark, and
-would stand twice. Above the window nothing is sent — without its past the row
-may have stood there before the edit too. Below the window, when the word was
-that none follow, a count frame carries the same total and `hasRowsAfter: true`;
-above or inside, when the word was that some follow, the recount at the end of
-the batch settles the word (HIL-1160). With a filter the source must say the
+would stand twice. Above the window there is no announcement — without its past
+the row may have stood there before the edit too. For an unfiltered ordered
+window with a known live edge, a row moving below it can change
+`hasRowsAfter` from false to true at the same exact total. A row moving
+above or inside when the live edge was true triggers a recount at the end
+of the batch (HIL-1160). With a filter the source must say the
 row is in the set; without one, only the table's own "not in the set" keeps
 the window silent.
 
@@ -1093,20 +1104,18 @@ rows.
   the window again at the same address, and a row announced *above* may come
   into it (HIL-1026).
 - **Show is an ordinary window change.** It re-asks for the window with the
-  current filter, sort, and anchor: what was waiting is discarded, and the window
+  current filter, sort, and address. What was waiting is discarded, and the window
   that arrives is identical to a cold load. This is the same authoritative path
   as any explicit change — see *The window changes only by explicit user action*.
 - **A dropped connection resolves the same way.** Filter, sort, and page come
   back, everything that accumulated before the break is gone, and the arriving
   window is the truth.
-- **After Show the page number names where the window sits, not how many times
-  Next was pressed.** Where Show leaves the rows in place (see *Where an
-  arriving row lands*), the set beneath them has still grown, and the window
-  that held rows 11 to 20 of twenty now holds rows 12 to 21 of twenty-one. The
-  footer says so, Next goes out on a window that ends the set, and Back reaches
-  the row Show was pressed for. The window's place (`rowsBefore`, see *The
-  viewport descriptor*) is what makes all three true; a press counter made all
-  three wrong at once (HIL-1093).
+- **Show can change the range without changing the rows.** Suppose a window
+  of ten held rows 11–20 of 20 and a row arrived above its anchor. After Show
+  the same rows occupy 12–21 of 21. The reported `rowsBefore` of 11 places
+  the first row on page two of three. Next is disabled because the server
+  says `hasRowsAfter: false`. Back is available because `hasRowsBefore` is
+  true and the window has a first anchor (HIL-1093).
 - **Where Show changes the rows, they move by one** — down or up, as the form of
   the address says (see *Where an arriving row lands*). That movement happens on
   the reader's press, which is exactly where the waiting rule lets the list move
@@ -1114,49 +1123,19 @@ rows.
   rows changes, the list waits for the person); under a reader who pressed
   nothing it never happens (HIL-1026).
 
-**A live frame does not move the place.** A row announced above the window, a
-count that moved, a row appended at the tail — none of them rewrite `rowsBefore`.
-An announcement or count does not move the boundary anchors either; an append and
-an own create do move them, and none of these frames moves the delivered place.
-Otherwise the footer would travel under a reader who pressed nothing. The next
-window is what makes the place true again. **Next reads the server's word on the
-edge**, not that delivered place against a live count (HIL-1153): those numbers
-describe different moments. An exact, nonempty, bounded, ordered window
-establishes `hasRowsAfter` from its own `rowsBefore + rows.length < totalCount`.
-The sort declared on an accepted subscription snapshot establishes its order
-even when the snapshot has no request id. A standalone `table_window` without
-an id can carry a catch-up or answer an untracked request for the same table.
-Both can send identical frames, so Next uses the fallback for that snapshot.
-The footer publishes the accepted range and navigation together, and the
-tracked request keeps waiting for its own answer. Sort evidence used to place
-later row deltas follows the delivered and superseded descriptors separately.
-A live count replaces it only when it carries the key. An announcement above or
-inside, an append, and an in-window delete leave it alone; an own create that
-pushes a row out below the window sets it to true. An own create on a full Back
-window instead pushes its top row out, leaves Next alone, and enables Back to
-reach that row while the delivered place stays put. This is the same side Show
-uses for a window taken before a key. Both live row frames carry `firstAnchor`
-and `lastAnchor` after the change; the keys are present even when their values
-are null. An inexact total clears it, whichever frame carried the total, as do a
-refusal, a count of zero, and resetting the address. With no edge
-known, Next uses the page count, or the full-window rule when the count is
-inexact. An unordered window has no edge to read. The server holds the same word
-on each window and moves it by these rules; an edit that carries a row the window
-does not hold across that window moves the word too (HIL-1160).
+The announcement travels as `table_viewport_announce` with `placement` set to
+`above` or `inside`. See [the frame list](#backend-contract-surface-the-gate).
 
-On the wire this is `table_viewport_announce` (page, tableKey, rowKey, placement,
-totalCount, totalExact, pageCount), where `placement` is `above` or `inside`.
-
-The word has a mirror. When a row the window does not hold is deleted, the server
+When a row the window does not hold is deleted, the server
 sends `table_viewport_unannounce` (page, tableKey, rowKey) and the core takes the
 key back from whichever place holds it, so the bar names rows Show will actually
 bring. The server keeps no memory of what it announced to whom, so the frame goes
 to every window that does not hold the row; a key the core was never told about is
 dropped without touching the bar. The frame carries no count: the total of the
-delete travels on `table_viewport_count`. For a bounded ordered window with an
-edge, that count comes from the recount at the end of the flush and
-carries `hasRowsAfter` when its exact, addressed snapshot establishes it; the
-unannounce goes immediately. Each edit that leaves an announced row inside sends
+delete travels separately on `table_viewport_count` when the total or the
+live edge changes. The unannounce goes immediately, even when the count
+awaits [a recount](#what-moves-the-count-while-the-window-sits-there).
+Each edit that leaves an announced row inside sends
 its frame again, and the core counts the key once;
 a row a later edit takes elsewhere is not taken back and stays on the bar until
 Show — only a delete has a mirror.
@@ -1181,14 +1160,13 @@ Apply resolves the waiting moves and removals on the rows already shown.
   accepted window through Apply and requests for a replacement. An accepted
   snapshot replaces that evidence, and a matching refusal clears the rows and
   their evidence. Sort evidence belongs to the server's descriptor and can
-  survive the refusal. A subscription snapshot names that descriptor's sort.
-  A correlated standalone answer identifies the request, whose sort may have
-  been narrowed to the viewer's visible fields. A catch-up carries forward the
-  evidence for the descriptor it recovers when its source is known. An
-  ambiguous no-id snapshot still replaces the window and establishes its
-  recorded row indexes. A move on that window confirms that its descriptor
-  sorts the rows. Value updates can confirm a computed position once both
-  its sort and that occurrence's recorded index are established.
+  survive the refusal. A subscription snapshot and a standalone answer both
+  name the sort of their delivered rows, including any default the table
+  supplied or any order it stripped. A standalone answer without a request id
+  also describes its own rows. A move can establish the sort evidence where
+  an internal ingest did not supply an order. Value updates can confirm a
+  computed position once both its sort and that occurrence's recorded index
+  are established.
 - A **removal** leaves a **data-free placeholder** in the row's slot until the
   replacement window arrives. An Apply consisting only of removals leaves the
   remaining live rows in place. Apply does not move the window, pull a row up
@@ -1380,8 +1358,8 @@ window. After the final removal is applied, the body remains `rows` with the
 truthful zero count and `0–0` range until that window is replaced; there is no
 empty tile or no-op Apply. The Vue, React, and Angular
 [`HilosTableFooter`](../../../framework/frontend/angular/src/HilosTableFooter.ts)
-components stay visible for `rows` even when `firstRow` is zero, while a fresh
-empty snapshot still has no footer. An eligible unfiltered tail append may follow
+components stay visible for `rows` and `empty_page` even when `firstRow` is
+zero. An eligible unfiltered tail append may follow
 retained slots; those slots are not live members and consume no capacity.
 Existing append/own-create deduplication,
 fresh occurrence identities, anchors, and own-create edge eviction determine
@@ -1671,31 +1649,16 @@ no longer overflows.
 
 ## The count and its ceiling
 
-The window reply carries `totalCount` and `totalExact`.
+Both window replies carry `totalCount` and `totalExact`. The controller
+derives the number of pages from an exact total and the page size, with a
+minimum of one. A capped total reads “500+” and has no page numbers.
 
-- **`totalExact: true`** — the count is exact and **page numbers appear**
-  ("1 – 20 of 128", pages 1 2 3).
-- **`totalExact: false`** — the count is a ceiling, shown as "500+", `pageCount`
-  is not sent at all, and there are no page numbers: only Back and Next.
-- **A set that fits on one page** receives no pager at all when the count is
-  exact: the count label stays ("1 – 2 of 2"), while the buttons and numbers are
-  dropped altogether. When the count is inexact the arrows stay always, because
-  whether a next page exists cannot be known.
-
-**`rowsBefore` travels exactly where the page numbers do, and for the same
-reason.** With an exact count it is on every window; with a ceiling it is absent
-from the frame altogether rather than sent as zero, because "no place" and "the
-window starts the set" are two different things and a client told zero would draw
-the first page over a window that is nowhere near it. Where it is absent the
-client falls back to counting its presses — the only thing left, and no worse
-than what the whole table did before it existed.
-
-This is not a second mode of the table. It is the consequence of whether the
-number is known: "page 7 of 512" over a large set means nothing and costs a full
-pass over the database. Where the count is a ceiling there is no page to jump to,
-so `pageIndex` does not arise and jumping deep is done by value — a date in the
-filter. Where it is exact, the numbers are real and a jump by number is what
-serves them.
+A window with a capped count omits `rowsBefore`. Zero would mean the window
+starts the set. Where a build gives no place, the controller falls back to
+its local page index for display. It estimates the number of preceding rows
+as the index times the page size, bounded for an exact count by the space
+left in the set after accounting for the shown rows. This fallback has no
+say in whether Back or Next is available.
 
 **The ceiling is 500** and is a framework constant, settable by neither a table
 nor a project: one behavior always. It applies only to a **windowed** query. A
@@ -1707,6 +1670,90 @@ would be a lie.
 The count is taken by counting **to the ceiling plus one**. That one extra row
 is what tells "exactly 500" apart from "more than 500"; without it an exact set
 of exactly the ceiling would be reported as approximate.
+
+### Paging in each direction
+
+**The server decides whether rows precede or follow the window.**
+`BrowserContext::buildTableWindow()` records the build and reads
+`windowHasRowsBefore()` and `windowHasRowsAfter()` from that record.
+`BrowserTableWindow` carries both answers and the served order to either
+serializer. When the router defers a page answer's effects, the build goes
+on a copy and the subscription adopts its record when the answer goes out.
+Neither edge needs another table query.
+
+The server uses the first applicable rule.
+
+1. A zero total closes both sides.
+2. A window built empty over a nonempty set has rows on the side opposite
+   the request. Reading after an anchor or requesting a numbered page past
+   the first leaves rows before the window. Reading before an anchor leaves
+   rows after it. Reading from a null anchor or requesting page index zero
+   closes both sides.
+3. If the build supplied a frame, each adjacent place in that frame proves
+   rows on its side. A missing place closes that side, even on a full window.
+4. Without a frame, an exact total and a known place give
+   `rowsBefore > 0` and `rowsBefore + builtRowCount < totalCount`.
+5. Otherwise use the subscription's `reachesStart()` and `reachesEnd()`
+   tests on the address and build size. Each end reached closes its side.
+
+**Give each direction one address or none.** Once controls are available,
+`TableViewportController.paging` holds `previous` and `next`. A direction
+requires both a true edge flag and a usable address. The tab never infers
+an edge from the count, window size, sort, page index or number of presses.
+The footer and the empty-page buttons read `hasPreviousPage` and `hasNextPage`
+from those addresses. `prevPage()` and `nextPage()` send the corresponding
+address, so an enabled button always requests rows.
+
+- **Next** asks for rows after `lastAnchor`. Without it, read the request's
+  anchor forward or advance its `pageIndex` by one. An empty window requested
+  from the start by null anchor has no forward address.
+- **Back** asks for the start of the set when a known `rowsBefore` is less
+  than one page. Otherwise ask for rows before `firstAnchor`. Without it,
+  reverse the request's anchor direction or use the preceding `pageIndex`
+  (at least zero). With neither address available the direction is closed.
+
+Keep the last supplied anchors when their rows leave the screen. They hold
+the sort values needed to page. Next can therefore skip a new row between
+the last remaining row and the departed anchor. Back from the next window
+can show it. The server still judges arrivals and recounts against the rows
+it currently holds.
+
+**Keep the footer only for `rows` and `empty_page`, including a zero range.**
+Hide it for `empty`, `empty_filtered`, `loading` and `unavailable`, even when
+`firstRow` is positive. While `loading` shows the skeleton, keep it hidden;
+show it again when the accepted window is `rows` or `empty_page`.
+
+Use `HilosTableFooter.paginated` for the whole navigation group. It requires
+available controls and at least one destination — Back, Next or a numbered
+jump when the exact count gives more than one page. A single counted page
+can still have an available direction. With nowhere to go, omit the group
+and its wrapper and keep the count.
+
+On `empty_page`, `HilosTableFooter.page` is `null`. Every visible page number
+is clickable and none has `aria-current`. Show all numbers up to seven
+pages. For a longer run an empty page has no current page or neighbors to
+keep, so show the first and last numbers with a gap between them.
+
+### Between windows
+
+The controller publishes the new range and navigation together. A paging
+request or a freeze leaves the edge flags in place. Changing the search,
+filter or order resets the address to the start and closes both directions
+until the answer. A refusal clears the boundary anchors, place and flags.
+A catch-up supplies a whole window again.
+
+- A live `table_viewport_count` replaces `hasRowsAfter` only when it carries
+  the key. It leaves `hasRowsBefore` alone. **An exact zero closes both
+  sides immediately**, even while a row awaits removal or a departed slot
+  stays on screen.
+- An announcement, an append and a row's departure leave the flags alone.
+  When the reader's own creation evicts a row, the controller sets the flag
+  on the side it left. A window taken before a key evicts at the top
+  (`hasRowsBefore`). Other windows evict at the bottom (`hasRowsAfter`).
+- Append and own-create frames supply both `firstAnchor` and `lastAnchor`
+  after the change, including null values. Keep the displayed window's
+  `rowsBefore` as rows arrive, even when the count changes. The next
+  window reports its place afresh.
 
 ### What moves the count while the window sits there
 
@@ -1728,27 +1775,23 @@ The question is put once per change, whichever of the two needs it first.
 - **A change or a removal of a row the window is holding** — the window is part
   of the set, so the row was in it. A removal takes one off; a change takes one
   off only if the row has left the set.
-- **A change or a removal of a row outside the window** — nobody can count it.
-  Whether it was in the set before the change is a question about its previous
-  state, and no previous state is kept: a source update carries the changed
-  columns and a delete need carry no row at all. The window is marked for a single
-  recount at the end of the flush, and a `table_viewport_count` frame is sent when
-  the total moved or the word on the edge did. The past is needed for the number,
-  not for the place: an edited row that now stands inside the window is still
-  announced (see *Where an arriving row lands*).
+- **A change or removal outside a filtered or searched window** can require
+  the row's previous values to decide membership. A source update carries
+  the changed columns and a delete need carry no row at all. Recount once at
+  the end of the flush. An edit that brings a row inside the window can still
+  be announced (see [Where an arriving row lands](#where-an-arriving-row-lands)).
 - **A removal outside an ordered window with an edge** needs that recount even
   without a filter (HIL-1153). The delete carries no row, so arithmetic can take
   one off but cannot say whether any rows remain after the window. A create whose
-  place cannot be read takes the same road; one placed below the window says
-  `hasRowsAfter: true` without another query.
-- **An edit of a row outside an ordered window with an edge and no filter**
-  (owner decision 28.09.2026, HIL-1160). Below the window, a word of none
-  becomes some, with no query, and a word of some changes nothing. Above or
-  inside, a word of some recounts; there and at the tail, a word of none changes
-  nothing. A place that cannot be read recounts. There is no check that the
-  edit touched a sort field: an edit names the source's fields, the window
-  orders by the table row's fields, and nothing in general ties the two — a
-  user's presence is read from sessions.
+  place cannot be read takes the same road. One placed below the window
+  gives `hasRowsAfter: true` without another query while the new total is exact.
+- **An edit outside a bounded ordered window without a filter or search**
+  uses the server's live `hasRowsAfter()` when the window has an edge and
+  that value is known (HIL-1160). A row now below the window can turn false
+  to true without a query. A row above or inside triggers a recount when the
+  value was true. An unknown placement also triggers a recount. The source
+  and the table can name different fields, so do this even when the edit
+  names no sort field.
 - **A table that does not implement the question** answers "cannot say", and
   marks the window for that same single recount at the end of the flush (at most
   once per window per flush, rather than on every change). That is what the default
@@ -1762,21 +1805,36 @@ over the database — at most once per flush per window. That cost is accepted
 because the reload rule (*F5 is not a way to learn the truth*, line 38) ranks
 above economizing queries (owner decision 24.09.2026, HIL-1089).
 
-The recount answers the total and the edge with **one query**. For a bounded
-ordered window with an edge it asks for rows **after the place of the last
-row it shows now**, with a limit of the number of rows the window holds plus one.
-A shown row can lie after that place too, so only a returned row the window
-does not hold means `hasRowsAfter: true`. A window that shows no row asks after
-the place right before it, as its build named it, or from the start of the set
-when it was built from there. The key is sent only when the answer has an exact
-total above zero and either `rowsBefore` or no rows: an empty set has no row to
-follow, and rows without `rowsBefore` may be the first of the set, the address
-ignored. Other windows keep their original query and send no edge key. A frame
-with the same total goes out only when its key differs from the word the server
-last told this window (`TableViewportSubscription`).
+For a bounded ordered window, `BrowserContext::viewportFilteredTotal()`
+can settle the total and `hasRowsAfter` in **one query**. It asks after the
+last row the server holds now, with a limit of the number of held rows
+plus one. If the window has emptied and still has its frame, it asks after
+the place just before it, or from the start if the frame has no preceding
+place. Without a usable edge the recount keeps the original query and
+reports only the total and its precision.
 
-The added cost is one recount per such window per batch with an outside delete,
-including windows with no filter — fifty deletes cost one query, not fifty.
+Report `hasRowsAfter` from that query only with a positive exact count and
+either `rowsBefore` or no rows. Rows returned without a place can mean the
+source ignored the address. The flag is true if at least one returned row
+lies outside the held set, false otherwise.
+
+For a **bounded window without an order**, including a viewer whose order
+was removed, `sendViewportTotal()` uses
+`TableViewportSubscription::hasRowsAfterByCount()`. With a positive exact
+total and a known place from the build the server tests
+`rowsBefore + limit < totalCount`. On the first page of size 20, row 21
+opens Next if the tab has an address. The server keeps this place through
+`withRendered()`. The count frame carries no place.
+
+Keep the server's optional live `hasRowsAfter()` separate from the two
+required window flags. `recordTotal()` keeps the last live answer when a
+positive exact count omits it and clears it at zero or an inexact count.
+`sendViewportTotal()` sends a frame when the total or its precision changes
+or a supplied `hasRowsAfter` differs from the recorded value. An unchanged
+total can therefore travel with a changed edge.
+
+An ordered window with an edge needs one recount per batch with an outside
+delete, even without a filter. Fifty such deletes cost one table query.
 In-memory tables count their already assembled set; database tables count the
 indexed set (owner decision 26.09.2026, HIL-1153). Filtered windows already paid
 that recount under HIL-1089. A window with no filter also pays one recount per
@@ -1785,15 +1843,17 @@ batch in which a row above it was edited while its word was that some follow
 
 ### Above the ceiling
 
-While `totalExact` is false, **a create sends no count frame at all**: "at least 500"
-plus one row is still "at least 500". A removal or an update marks the window for
-recount at the end of the flush; if the set has fallen below the ceiling, the count
-returns to exact and emits `table_viewport_count` with `pageCount`.
+When the count crosses the ceiling, the server sends the ceiling and
+`totalExact: false`. An inexact count frame omits both `pageCount` and
+`hasRowsAfter`. The tab keeps its edge flags. A full last window whose frame
+showed no following row keeps Next disabled. If somebody adds a row beyond
+that window while the count stays capped, Next can stay disabled until a
+new window arrives.
 
-The one crossing that does travel is **upward**: an exact count that grows past
-the ceiling sends one frame — `totalCount` = the ceiling, `totalExact: false`,
-no `pageCount` — and then goes quiet. Without it the pager would sit on an exact
-number it has outgrown.
+While `totalExact` is false, a create sends no separate count frame. A
+removal or update marks the window for recount at the end of the flush.
+If the total returns to the ceiling or below, the exact count travels in
+`table_viewport_count` with `pageCount`.
 
 Delivery of rows is not affected by any of this. A tail append and an own-create
 still arrive over a set whose count stopped at the ceiling; what they carry is
@@ -1801,11 +1861,11 @@ the ceiling with `totalExact: false` and no `pageCount`.
 
 ### Jumping by number without an exact count
 
-The client shows no page numbers and sends no `pageIndex` while the count is
-inexact. The backend is honest without it anyway: a `pageIndex` that arrives is
-counted **from the start of the set**, because "the nearer end" is derived from
-the exact total. For the same reason no page is refused as lying past the end —
-there is no known end — and an empty window is a legitimate answer.
+While the count is inexact the tab hides page numbers and `setPage()` does
+nothing. Use a filter such as a date to jump deep into the set. A numbered
+address can still survive a change in precision. For an inexact count
+`TableWindowPlan::forQuery()` counts a numbered page **from the start of
+the set**. An empty window is a legitimate answer.
 
 ## Facet counts
 
@@ -2214,7 +2274,8 @@ Everything inside the root keeps the `hilos-table-*` prefix:
   `hilos-table-empty` with `hilos-table-empty-title`, `hilos-table-empty-hint`
   and `hilos-table-empty-action`; `hilos-table-no-matches` with
   `hilos-table-no-matches-terms` and `hilos-table-no-matches-reset`;
-  `hilos-table-empty-page` with `hilos-table-empty-page-back`;
+  `hilos-table-empty-page` with `hilos-table-empty-page-back` and
+  `hilos-table-empty-page-forward` for the available directions,
   `hilos-table-unavailable` with `hilos-table-unavailable-title` and
   `hilos-table-unavailable-hint`;
 - **a source that went quiet:** `hilos-table-stale` — the bar,
@@ -2276,16 +2337,16 @@ addressed to the one connection it concerns:
 | Frame | Direction | Carries |
 |---|---|---|
 | `page_subscribe` | client → server | `page`, `params`, and an optional `tableWindows`: a map of `tableKey` → the body of a `table_viewport` frame without its address, `rendered` included — the windows this tab is already holding |
-| `page_response` | server → client, complete subscription answer or data-only live publication | a complete answer carries the page payload and a `windows` map of `tableKey` → `rows`, `sort`, required object `filter`, `limit`, `totalCount`, `totalExact`, `firstAnchor`, `lastAnchor`, `rowsBefore`, `progress` — the first window of each viewport table, its actual applied filter, and its running work — plus an optional `refusedWindows` map of `tableKey` → `{ errorCode }`; a live data publication carries only changed `payload.data`, with no window section |
+| `page_response` | server → client, complete subscription answer or data-only live publication | Each `payload.windows[tableKey]` carries `rows`, required applied `sort`, required object `filter`, `limit`, `totalCount`, `totalExact`, required booleans `hasRowsBefore` and `hasRowsAfter`, `firstAnchor`, `lastAnchor`, optional `rowsBefore` and optional `progress`. A complete answer may also map refused table keys to `{ errorCode }` in `refusedWindows`. A live data publication carries only changed `payload.data`, with no window section. |
 | `table_viewport` | client → server | `page`, `tableKey`, `filter`, `sort` (a **list** of `{field, direction}`, in the sequence they apply), `limit`, an optional non-empty `requestId` (absent for untracked callers), an optional `rendered` (the fields inside the row slots the table draws; absent, rows are compared whole), and then either `anchor` + `anchorDirection` or `pageIndex` — never both |
 | `table_rendered` | client → server | `page`, `tableKey`, `rendered` (required, may be empty) — declares the fields inside row slots that the table draws; a mismatched opening carries it on the corrective `table_viewport` instead, so no extra `table_rendered` is needed; nothing is sent back |
 | `table_row_focus` | client → server | `page`, `tableKey`, `rowKey` (required; empty releases the focus) — the row a tab holds in focus for an open dialog, sent on open, on close, and again with every window the tab receives; nothing is sent back while the window holds the row, and one `table_viewport_delta` of kind `row_removed` when it does not — with the row's body, or without one when the row is gone |
-| `table_window` | server → client, reply or catch-up of a window owed whole (see below) | `page`, `tableKey`, `rows`, `limit`, `totalCount`, `totalExact`, `pageCount`, `firstAnchor`, `lastAnchor`, `rowsBefore` (absent when the count is not exact, as `pageCount` is), and the optional `requestId` only when answering a tracked `table_viewport` |
+| `table_window` | server → client, reply or catch-up of a window owed whole (see below) | `page`, `tableKey`, `rows`, `totalCount`, `totalExact`, `limit`, required booleans `hasRowsBefore` and `hasRowsAfter`, required applied `sort`, `firstAnchor`, `lastAnchor` and optional `rowsBefore`. Only a reply to a tracked `table_viewport` carries `requestId`. |
 | `table_window_refused` | server → client, reply only | `page`, `tableKey`, `errorCode` (`internal_error` / `table_not_served`), and the optional `requestId` only when refusing a tracked `table_viewport` |
 | `table_viewport_frozen` | server → client, live | `page`, `tableKey`, `since` (server ms of the first failure) — sent once per freeze |
 | `table_viewport_delta` | server → client, live | `page`, `tableKey`, `kind` (`row_updated` / `row_moved` / `row_removed` / `row_stale`), `rowKey`, `row` (on `row_removed` only for the row the tab holds in focus, and only while it is alive), `position` (`row_moved` only, absent when the table could not name the slot), `own` (set for the connection that authored the change), `reason` (`row_removed` only: `deleted` / `left_set` / `moved_out` — the row was deleted, left the filtered set, or moved past an edge of the window), `staleSources` (`row_stale` only, in place of `row`) |
 | `table_viewport_append` | server → client, live | `page`, `tableKey`, `row`, `totalCount`, `totalExact`, `pageCount`, `firstAnchor`, `lastAnchor` — sent **only** when the row's place is the end of the window and the window has room; the anchors name the window after the append |
-| `table_viewport_count` | server → client, live | `page`, `tableKey`, `totalCount`, `totalExact`, `pageCount`, `hasRowsAfter` (absent when the count is inexact or zero, or the server did not settle the edge; a frame may carry an unchanged total when only this word changed) |
+| `table_viewport_count` | server → client, live | `page`, `tableKey`, `totalCount`, `totalExact`, `pageCount` for an exact count and optional boolean `hasRowsAfter` for a positive exact count when the server can settle the edge, including a bounded unordered window with a known place. The edge alone can change. |
 | `table_viewport_own_create` | server → client, live | `page`, `tableKey`, `row`, `position`, `totalCount`, `totalExact`, `pageCount`, `firstAnchor`, `lastAnchor`, `requestId` — the row takes the place the sort gives it, not the tail; the anchors name the re-selected window |
 | `table_viewport_announce` | server → client, live | `page`, `tableKey`, `rowKey`, `placement` (`above` / `inside`), `totalCount`, `totalExact`, `pageCount` |
 | `table_viewport_unannounce` | server → client, live | `page`, `tableKey`, `rowKey` |
@@ -2336,13 +2397,15 @@ because the run outlives the timeout the reply is bound by. That frame is a
 report and never a window — it carries no rows, only how many were touched and
 which were not.
 
-The `windows` section adds `sort` and `filter` to the `table_window` reply. The
-order names how the window ran, including a known empty sort. The required
-object `filter` names the complete applied filter after the server resolves a
-reported descriptor, a held viewport, or the table's cold declaration, then
-applies viewer policy. `{}` means no filters; `[]`, `null`, a scalar, or a
-missing key is invalid. The page payload serializer preserves the object shape
-of an empty map across IPC. `refusedWindows` remains `{ errorCode }` because a
+Both window forms require `sort`, the list of `{field, direction}` components
+in the order the server applied them (`asc` or `desc`), or `[]` for no order.
+Both omit `rowsBefore` when the total is inexact. The page answer also
+requires the `filter` object. It reports the complete filter the server
+applied after resolving a reported descriptor, a held viewport or the
+table's cold declaration and applying viewer policy. `{}` means no filters.
+An array, `null`, a scalar or a missing key is invalid. The page payload
+serializer preserves the object shape of an empty map across IPC.
+`refusedWindows` remains `{ errorCode }` because a
 refusal is not a window, and a data-only `page_response` has no `windows` section.
 
 Naming a frame here does not clear the gate. The leaf that implements one still

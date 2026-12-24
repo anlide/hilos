@@ -1176,6 +1176,8 @@ describe('logsOverviewThresholdPassed and its note', () => {
               limit: 1,
               totalCount: 2,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: { nodeId: 'node-1' },
               lastAnchor: { nodeId: 'node-1' },
               sort: [{ field: 'nodeId', direction: 'asc' }],

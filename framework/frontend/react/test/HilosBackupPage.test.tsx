@@ -23,6 +23,7 @@ import {
   type HilosTableProgressFrame,
 } from '@hilos/core/base'
 import {
+  BACKUP_CREATED_AT_FIELD,
   BACKUP_RESTORE_PROGRESS_SIGNAL,
   type HilosRestoreStatus,
 } from '@hilos/core/admin/backup'
@@ -46,6 +47,9 @@ import { readerTimeZone } from './readerTimeZone.js'
 
 const BACKUPS_TABLE = 'hilosBackups'
 const ARCHIVE_ID = '2026-09-10_03-00-00'
+const BACKUP_INITIAL_SORT = [
+  { field: BACKUP_CREATED_AT_FIELD, direction: 'desc' },
+] as const
 
 function router(): HilosRouter {
   return {
@@ -214,6 +218,12 @@ function seededContext(
       lastAnchor: null,
       offset: 0,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort:
+        descriptor === undefined
+          ? BACKUP_INITIAL_SORT
+          : (descriptor.sort ?? []),
     }
     for (const listener of windowListeners) {
       listener({ data })
@@ -232,7 +242,7 @@ function seededContext(
         null,
         null,
         10,
-        [{ field: 'createdAt', direction: 'desc' }],
+        BACKUP_INITIAL_SORT,
         options.appliedFilter ?? {},
         options.progress ?? [],
       )
@@ -706,6 +716,14 @@ describe('HilosBackupPage reader-zone moments', () => {
         to: '2026-01-04',
         timeZone: nextZone,
       })
+      expect(
+        container
+          .querySelector(
+            `[data-id="hilos-table-sort-${BACKUP_CREATED_AT_FIELD}"]`,
+          )
+          ?.closest('th')
+          ?.getAttribute('aria-sort'),
+      ).toBe('descending')
       expect(registrations).toHaveBeenCalledTimes(1)
     } finally {
       cleanup()

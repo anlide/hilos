@@ -8,6 +8,7 @@ use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Database\Database;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Backup\Anonymization\PiiRegistry;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableSortDTO;
@@ -34,6 +35,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTableRow;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Fixtures\TriggerCatalog;
+use Hilos\Utils\Helpers\TimeHelper;
 
 /** The three registered viewport tables read real journal data through the section reader. */
 final class ChangeLogTablesIntegrationTest extends IntegrationTestCase
@@ -170,7 +172,9 @@ final class ChangeLogTablesIntegrationTest extends IntegrationTestCase
         Database::sql('SELECT `id` FROM `hilos_setting` WHERE `key` = ?', [$key]);
         $recordId = (int)Database::field('id');
         $receiptIds = [];
-        foreach (['second', 'third', 'fourth', 'fifth'] as $value) {
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        $moment = TimeHelper::nowMs() - TimeConstants::MS_PER_SECOND;
+        foreach (['second' => $moment - 2, 'third' => $moment - 1, 'fourth' => $moment, 'fifth' => $moment] as $value => $createdAt) {
             $receiptIds[] = JournalReceiptScope::run(
                 JournalReceiptData::web($this->actorId, null, 31, 'setting.update', 'table-test'),
                 static function () use ($key, $value): ?int {
@@ -178,6 +182,8 @@ final class ChangeLogTablesIntegrationTest extends IntegrationTestCase
                     return JournalReceiptScope::currentId();
                 },
             );
+            Database::sqlRun("UPDATE {$journal}.`hilos_change_log_receipt` SET `created_at` = ? WHERE `id` = ?",
+                [$createdAt, $receiptIds[array_key_last($receiptIds)]]);
         }
         Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
             [self::KEY_PREFIX . 'bare', 'string', 'outside']);
@@ -194,6 +200,15 @@ final class ChangeLogTablesIntegrationTest extends IntegrationTestCase
         self::assertSame(0, $first->rowsBefore);
         self::assertSame(['receipt:' . $receiptIds[3], 'receipt:' . $receiptIds[2]], self::feedKeys($first->rows));
         self::assertSame(['createdAt', 'kind', 'id'], array_keys($first->lastAnchor->values));
+        self::assertSame($moment, $first->firstAnchor->values['createdAt']);
+        self::assertSame($moment, $first->lastAnchor->values['createdAt']);
+        $newestFirst = [['field' => 'createdAt', 'direction' => 'desc']];
+        self::assertSame($newestFirst, $first->appliedQuery?->sort?->toArray());
+        $ascending = TableSortOrderDTO::of(new TableSortDTO(HilosChangeLogFeedTableRow::createdAt, TableConstants::ORDER_ASC));
+        $askedAscending = $feed->getPage(new TableQueryDTO(search: $query->search, sort: $ascending, filter: $filter, limit: 2));
+        self::assertSame($newestFirst, $askedAscending->appliedQuery?->sort?->toArray());
+        self::assertSame(self::feedKeys($first->rows), self::feedKeys($askedAscending->rows));
+        self::assertSame($first->lastAnchor->values, $askedAscending->lastAnchor->values);
         $next = $feed->getPage(new TableQueryDTO(
             search: '#' . $this->actorId, filter: $filter, limit: 2, anchor: $first->lastAnchor,
         ));
@@ -204,6 +219,7 @@ final class ChangeLogTablesIntegrationTest extends IntegrationTestCase
             anchor: $next->firstAnchor, anchorDirection: TableAnchorDirection::Before,
         ));
         self::assertSame(self::feedKeys($first->rows), self::feedKeys($previous->rows));
+        self::assertSame($newestFirst, $previous->appliedQuery?->sort?->toArray());
         $numbered = $feed->getPage(new TableQueryDTO(search: '#' . $this->actorId, filter: $filter, limit: 2, pageIndex: 1));
         self::assertSame(self::feedKeys($next->rows), self::feedKeys($numbered->rows));
         self::assertSame(2, $numbered->rowsBefore);
@@ -245,6 +261,7 @@ final class ChangeLogTablesIntegrationTest extends IntegrationTestCase
         ));
         self::assertSame('create', $oldest->rows[0]->mutation);
         self::assertSame(5, $oldest->totalCount);
+        self::assertSame($ascending->toArray(), $oldest->appliedQuery?->sort?->toArray());
     }
 
     public function testInvalidRecordLengthRefusesHistoryWindow(): void

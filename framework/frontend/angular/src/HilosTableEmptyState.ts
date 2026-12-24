@@ -29,6 +29,7 @@ import {
 import type { TemplateRef } from '@angular/core'
 import { hilosReaderDisplay, subscribeSignal } from '@hilos/core/base'
 import type {
+  HilosTableFooter as HilosTableFooterState,
   HilosTableFilterView,
   TableViewportController,
 } from '@hilos/core/base'
@@ -89,21 +90,38 @@ import { hilosSignal } from './hilosSignal.js'
         data-id="hilos-table-empty-page"
       >
         <i
-          class="bi bi-arrow-left-circle fs-1 text-body-secondary mb-2 d-block"
+          class="bi fs-1 text-body-secondary mb-2 d-block"
+          [class.bi-arrow-left-circle]="hasPreviousPage() && !hasNextPage()"
+          [class.bi-arrow-right-circle]="!hasPreviousPage() && hasNextPage()"
+          [class.bi-arrow-left-right]="hasPreviousPage() === hasNextPage()"
           aria-hidden="true"
         ></i>
         <div class="fw-semibold small mb-1">Nothing on this page</div>
         <p class="small text-body-secondary mb-3">
           These rows moved while the page was open.
         </p>
-        <button
-          type="button"
-          class="btn btn-sm btn-outline-secondary"
-          data-id="hilos-table-empty-page-back"
-          (click)="controller().prevPage()"
-        >
-          Back to the rows
-        </button>
+        <div class="d-flex flex-wrap justify-content-center gap-2">
+          @if (hasPreviousPage()) {
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-secondary"
+              data-id="hilos-table-empty-page-back"
+              (click)="controller().prevPage()"
+            >
+              Back to the rows
+            </button>
+          }
+          @if (hasNextPage()) {
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-secondary"
+              data-id="hilos-table-empty-page-forward"
+              (click)="controller().nextPage()"
+            >
+              Forward to the rows
+            </button>
+          }
+        </div>
       </div>
     } @else if (kind() === 'unavailable') {
       <div
@@ -217,6 +235,13 @@ export class HilosTableEmptyState<R> {
   }
 
   protected readonly controlsAvailable = signal(true)
+  private readonly footer = signal<HilosTableFooterState | null>(null)
+  protected readonly hasPreviousPage = computed(
+    () => this.footer()?.hasPreviousPage ?? false,
+  )
+  protected readonly hasNextPage = computed(
+    () => this.footer()?.hasNextPage ?? false,
+  )
   private readonly search = signal('')
   private readonly filters = signal<readonly HilosTableFilterView[]>([])
 
@@ -240,6 +265,11 @@ export class HilosTableEmptyState<R> {
   })
 
   constructor() {
+    effect((onCleanup) => {
+      const footer = this.controller().frame.footer
+      this.footer.set(footer.get())
+      onCleanup(subscribeSignal(footer, (value) => this.footer.set(value)))
+    })
     // The controller arrives via input (not at construction) and carries core
     // signals, so the search and the filters are mirrored once it is bound; the
     // cleanup drops the subscriptions if the controller is replaced.

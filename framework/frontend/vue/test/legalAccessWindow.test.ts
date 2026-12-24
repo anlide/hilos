@@ -142,21 +142,23 @@ function accessWindowHarness(admin: boolean, table: TableCase) {
     },
     global: { provide: { [hilosRouterKey as symbol]: router } },
   })
-  const window = (
-    rows: readonly TableRow[],
-    metadata: WindowMetadata = {},
-  ) => ({
-    filter: { document: 'terms' },
-    rows,
-    totalCount: rows.length,
-    totalExact: true,
-    limit: 25,
-    sort: table.sort,
-    firstAnchor: rows[0] ? { rowKey: rows[0].rowKey } : null,
-    lastAnchor: rows.at(-1) ? { rowKey: rows.at(-1)!.rowKey } : null,
-    rowsBefore: 0,
-    ...metadata,
-  })
+  const window = (rows: readonly TableRow[], metadata: WindowMetadata = {}) => {
+    const { totalCount = rows.length, rowsBefore = 0 } = metadata
+    return {
+      filter: { document: 'terms' },
+      rows,
+      totalCount,
+      totalExact: true,
+      hasRowsBefore: rowsBefore > 0,
+      hasRowsAfter: rowsBefore + rows.length < totalCount,
+      limit: 25,
+      sort: table.sort,
+      firstAnchor: rows[0] ? { rowKey: rows[0].rowKey } : null,
+      lastAnchor: rows.at(-1) ? { rowKey: rows.at(-1)!.rowKey } : null,
+      rowsBefore,
+      ...metadata,
+    }
+  }
   return {
     view,
     frames,
@@ -361,19 +363,20 @@ describe.each(cases)('Legal held $tableKey after access re-answer', (table) => {
         test.window(table.rows, { totalCount: 75, rowsBefore: 25 })
         await nextTick()
         expect(test.view.get('[aria-current="page"]').text()).toBe('2')
-        // The next click returns to the original server opening order, even though
-        // the replacement's first answer arrived in the reader's chosen order.
+        // The accepted window named the opening order again. The next click starts a
+        // new order from that server state, and the request carries the order just chosen.
         await test.view.get(sort).trigger('click')
+        const chosenOrder = [{ field: table.field, direction: 'asc' }]
         expect(test.frames.at(-1)).toMatchObject({
           type: 'table_viewport',
           filter: held!.filter,
-          ...(table.sort.length > 0 ? { sort: table.sort } : {}),
+          sort: chosenOrder,
           anchor: null,
           anchorDirection: 'after',
         })
         expect(
           test.connection.tableWindowDescriptors()[test.tableKey]?.sort,
-        ).toEqual(table.sort.length > 0 ? table.sort : null)
+        ).toEqual(chosenOrder)
       } finally {
         test.dispose()
       }

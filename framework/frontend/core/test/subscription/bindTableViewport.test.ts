@@ -19,6 +19,8 @@ import {
   type TableFacetCountsByFilter,
   type TableSortOrder,
   type TableViewportDelta,
+  type TableWindowEdges,
+  type TableWindowOrder,
   type TableWindowSink,
 } from '../../src/table/TableViewportController.js'
 import { type HilosTableBulkReport } from '../../src/table/tableBulk.js'
@@ -265,6 +267,8 @@ function fakeSink(): TableWindowSink & {
     lastAnchor: TableAnchor | null
     limit: number
     sort: TableSortOrder | undefined
+    edges: TableWindowEdges | undefined
+    order: TableWindowOrder | undefined
   }>
   filters: Readonly<Record<string, unknown>>[]
   deltas: TableViewportDelta[]
@@ -311,6 +315,8 @@ function fakeSink(): TableWindowSink & {
     lastAnchor: TableAnchor | null
     limit: number
     sort: TableSortOrder | undefined
+    edges: TableWindowEdges | undefined
+    order: TableWindowOrder | undefined
   }> = []
   const deltas: TableViewportDelta[] = []
   const counts: Array<{
@@ -374,6 +380,10 @@ function fakeSink(): TableWindowSink & {
       firstAnchor,
       lastAnchor,
       limit,
+      _rowsBefore,
+      _requestId,
+      edges,
+      order,
     ): void {
       windows.push({
         rows,
@@ -382,7 +392,9 @@ function fakeSink(): TableWindowSink & {
         firstAnchor,
         lastAnchor,
         limit,
-        sort: undefined,
+        sort: order?.sort,
+        edges,
+        order,
       })
     },
     ingestSubscriptionWindow(
@@ -395,6 +407,8 @@ function fakeSink(): TableWindowSink & {
       sort,
       filter,
       bars,
+      _rowsBefore,
+      edges,
     ): void {
       filters.push(filter)
       snapshots.push(bars)
@@ -406,6 +420,8 @@ function fakeSink(): TableWindowSink & {
         lastAnchor,
         limit,
         sort,
+        edges,
+        order: undefined,
       })
     },
     descriptor: () => null,
@@ -488,18 +504,95 @@ describe('bindTableViewport', () => {
       totalCount: 12,
       totalExact: true,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+      sort: [],
       firstAnchor: { id: 1 },
       lastAnchor: { id: 10 },
     })
 
     expect(sink.windows).toHaveLength(1)
     expect(sink.windows[0]?.totalCount).toBe(12)
+    expect(sink.windows[0]?.edges).toEqual({
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+    })
+    expect(sink.windows[0]?.order).toEqual({ sort: undefined })
     expect(sink.windows[0]?.rows[0]).toEqual({
       rowKey: 'a',
       slots: { user: { type: 'user', id: 7 } },
     })
     const ref = sink.windows[0]?.rows[0]?.slots['user'] as EntityRef
     expect(scopes.entitySignal(ref).get()?.fields['name']).toBe('Ada')
+  })
+
+  it('adopts the served order of a matching response and keeps the chosen order during the wait', () => {
+    const connection = fakeConnection()
+    const scopes = new ScopeManager()
+    scopes.openPage(ADDRESS.page)
+    const sent: TableViewportDescriptor[] = []
+    const controller = new TableViewportController<TableRow>({
+      resolve: (row) => row,
+      sendViewport: (descriptor) => sent.push(descriptor),
+      sendFocus: () => {},
+      frame: { columns: [] },
+    })
+    const unbind = bind(connection, scopes, controller)
+    const newest: TableWindowSignal['data']['sort'] = [
+      { field: 'name', direction: 'desc' },
+    ]
+    const oldest = [{ field: 'name', direction: 'asc' }] as const
+    const window = {
+      rows: [{ rowKey: 'b', slots: {} }],
+      totalCount: 2,
+      totalExact: true,
+      limit: 1,
+      firstAnchor: { key: 'b' },
+      lastAnchor: { key: 'b' },
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+    }
+    connection.emitPageResponse({
+      page: ADDRESS.page,
+      payload: {
+        windows: { [ADDRESS.tableKey]: { ...window, sort: [], filter: {} } },
+      },
+    })
+    expect(controller.order.get()).toBeUndefined()
+    controller.setSearch('renamed')
+    expect(sent.at(-1)?.sort).toBeNull()
+    connection.emitWindow({
+      ...ADDRESS,
+      ...window,
+      sort: newest,
+      requestId: sent.at(-1)?.requestId,
+    })
+    expect(controller.order.get()).toEqual(newest)
+
+    controller.setOrder(oldest)
+    const requestId = sent.at(-1)?.requestId
+    const intermediate = {
+      ...ADDRESS,
+      ...window,
+      rows: [{ rowKey: 'a', slots: {} }],
+      firstAnchor: { key: 'a' },
+      lastAnchor: { key: 'a' },
+      hasRowsBefore: true,
+      hasRowsAfter: false,
+      sort: newest,
+    }
+    connection.emitWindow(intermediate)
+    expect(controller.rows.get().map((row) => row.rowKey)).toEqual(['a'])
+    expect(controller.frame.footer.get()).toMatchObject({
+      hasPreviousPage: true,
+      hasNextPage: false,
+    })
+    expect(controller.order.get()).toEqual(oldest)
+    connection.emitWindow({ ...intermediate, requestId, sort: [] })
+    expect(controller.lastAppliedWindowRequestId.get()).toBe(requestId)
+    expect(controller.order.get()).toBeUndefined()
+    unbind()
+    controller.dispose()
   })
 
   it.each([
@@ -515,6 +608,9 @@ describe('bindTableViewport', () => {
       totalCount: 1,
       totalExact: true,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
       firstAnchor: { id: 1 },
       lastAnchor: { id: 1 },
     }
@@ -572,6 +668,8 @@ describe('bindTableViewport', () => {
             limit: 25,
             totalCount: 12,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: true,
             firstAnchor: { key: 'a' },
             lastAnchor: { key: 'a' },
           },
@@ -585,6 +683,10 @@ describe('bindTableViewport', () => {
     expect(sink.windows).toHaveLength(1)
     expect(sink.windows[0]?.limit).toBe(25)
     expect(sink.windows[0]?.sort).toEqual([{ field: 'key', direction: 'asc' }])
+    expect(sink.windows[0]?.edges).toEqual({
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+    })
     const ref = sink.windows[0]?.rows[0]?.slots['user'] as EntityRef
     expect(scopes.entitySignal(ref).get()?.fields['name']).toBe('Ada')
   })
@@ -639,6 +741,8 @@ describe('bindTableViewport', () => {
             limit: 10,
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: { id: 1 },
             lastAnchor: { id: 1 },
           },
@@ -757,6 +861,8 @@ describe('bindTableViewport', () => {
             limit: 10,
             totalCount: 0,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
           },
@@ -1022,6 +1128,9 @@ describe('bindTableViewport', () => {
       totalCount: 0,
       totalExact: true,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
       firstAnchor: { id: 1 },
       lastAnchor: { id: 10 },
     })
@@ -1043,6 +1152,9 @@ describe('bindTableViewport', () => {
       totalCount: 0,
       totalExact: true,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
       firstAnchor: { id: 1 },
       lastAnchor: { id: 10 },
     })
@@ -1066,6 +1178,9 @@ describe('bindTableViewport', () => {
       totalCount: 0,
       totalExact: true,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
       firstAnchor: { id: 1 },
       lastAnchor: { id: 10 },
     })
@@ -1088,6 +1203,9 @@ describe('bindTableViewport', () => {
       totalCount: 0,
       totalExact: true,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
       firstAnchor: { id: 1 },
       lastAnchor: { id: 10 },
     })
@@ -1381,6 +1499,8 @@ describe('bindTableViewport', () => {
             limit: 25,
             totalCount: 0,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             progress: [
@@ -1433,6 +1553,8 @@ describe('bindTableViewport', () => {
             limit: 25,
             totalCount: 0,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
           },
@@ -1700,6 +1822,9 @@ describe('bindTableViewport presentation ingress', () => {
       totalCount: 1,
       totalExact: true,
       limit: 2,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
       firstAnchor: null,
       lastAnchor: null,
     }
@@ -1749,6 +1874,8 @@ describe('bindTableViewport presentation ingress', () => {
             rows: [{ rowKey: 'restored', slots: {} }],
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             limit: 2,
             sort: [],
             firstAnchor: null,
@@ -1808,6 +1935,9 @@ describe('bindTableViewport presentation ingress', () => {
             ...counts,
             rows: [row],
             limit: 2,
+            hasRowsBefore: false,
+            hasRowsAfter: true,
+            sort: [],
           })
           break
         case 'page':
@@ -1819,6 +1949,8 @@ describe('bindTableViewport presentation ingress', () => {
                   ...counts,
                   rows: [row],
                   limit: 2,
+                  hasRowsBefore: false,
+                  hasRowsAfter: true,
                   sort: [],
                   filter: {},
                 },
@@ -1912,6 +2044,8 @@ describe('bindTableViewport presentation ingress', () => {
             limit: 2,
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
           },

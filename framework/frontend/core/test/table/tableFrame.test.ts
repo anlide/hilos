@@ -6,7 +6,10 @@ import {
 import { type ActionHandle } from '../../src/connection/actionLifecycle.js'
 import { type TableRow } from '../../src/state/TableRowsStore.js'
 import { type HilosTableColumn } from '../../src/table/hilosTableColumn.js'
-import { TableViewportController } from '../../src/table/TableViewportController.js'
+import {
+  type TableWindowEdges,
+  TableViewportController,
+} from '../../src/table/TableViewportController.js'
 import { type HilosTableBulkAccepted } from '../../src/table/tableBulk.js'
 import { createSignal, subscribeSignal } from '../../src/state/signal.js'
 import { hilosTableCard } from '../../src/table/tableCard.js'
@@ -38,6 +41,7 @@ function makeController(
     totalExact = true,
     firstAnchor: TableAnchor | null = null,
     lastAnchor: TableAnchor | null = null,
+    edges: TableWindowEdges = { hasRowsBefore: false, hasRowsAfter: false },
   ): void => {
     if (!controller.loaded.get()) {
       controller.ingestSubscriptionWindow(
@@ -50,6 +54,8 @@ function makeController(
         undefined,
         initialFilter ?? {},
         [],
+        null,
+        edges,
       )
       return
     }
@@ -60,6 +66,9 @@ function makeController(
       firstAnchor,
       lastAnchor,
       pageSize,
+      null,
+      undefined,
+      edges,
     )
   }
 
@@ -270,12 +279,25 @@ describe('TableViewportController frame declaration', () => {
       undefined,
       {},
       [],
+      null,
+      { hasRowsBefore: false, hasRowsAfter: true },
     )
     controller.setSearch('camera')
     controller.setFilter('kind', 'full')
     controller.setOrder([{ field: 'name', direction: 'desc' }])
-    controller.nextPage()
-    controller.ingestWindow(rows, 30, true, { id: 1 }, { id: 2 }, 10)
+    controller.setPage(1)
+    controller.ingestWindow(
+      rows,
+      30,
+      true,
+      { id: 1 },
+      { id: 2 },
+      10,
+      10,
+      sent.at(-1)?.requestId,
+      { hasRowsBefore: true, hasRowsAfter: true },
+      { sort: [{ field: 'name', direction: 'desc' }] },
+    )
     controller.selectRow('a', true)
     controller.expandRow('a', true)
     controller.focusRow('a')
@@ -802,7 +824,17 @@ describe('TableViewportController frame filters', () => {
 
   it('returns a window change to the first page and drops the anchor', () => {
     const { controller, sent, open } = makeController(backupsFrame)
-    open([], 50, true, null, null)
+    open(
+      rows(10),
+      50,
+      true,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
     controller.setPage(2)
     controller.setFilters({ kind: 'full' })
 
@@ -1026,7 +1058,17 @@ describe('TableViewportController frame facets', () => {
 describe('TableViewportController frame footer', () => {
   it('numbers the shown rows from one, and says a first page has nothing before it', () => {
     const { controller, open } = makeController(backupsFrame)
-    open(rows(10), 128, true, null, null)
+    open(
+      rows(10),
+      128,
+      true,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
 
     expect(controller.frame.footer.get()).toEqual({
       firstRow: 1,
@@ -1052,9 +1094,29 @@ describe('TableViewportController frame footer', () => {
 
   it('moves the range with the page and opens the way back', () => {
     const { controller, open } = makeController(backupsFrame)
-    open(rows(10), 128, true, null, null)
+    open(
+      rows(10),
+      128,
+      true,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
     controller.setPage(2)
-    open(rows(10, 20), 128, true, null, null)
+    open(
+      rows(10, 20),
+      128,
+      true,
+      { id: 21 },
+      { id: 30 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
 
     const footer = controller.frame.footer.get()
     expect([footer.firstRow, footer.lastRow]).toEqual([21, 30])
@@ -1074,7 +1136,17 @@ describe('TableViewportController frame footer', () => {
 
   it('passes an inexact count on with no page count behind it', () => {
     const { controller, open } = makeController(backupsFrame)
-    open(rows(10), 500, false, null, null)
+    open(
+      rows(10),
+      500,
+      false,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
 
     const footer = controller.frame.footer.get()
     expect(footer.totalExact).toBe(false)
@@ -1121,6 +1193,7 @@ describe('TableViewportController frame body', () => {
     open([], 21, true, null, null)
 
     expect(controller.frame.body.get()).toBe('empty_page')
+    expect(controller.frame.footer.get().page).toBeNull()
   })
 
   it('keeps the rows body for retained placeholders over an empty set', () => {

@@ -44,6 +44,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "nodeId": "node-1" },
                 "lastAnchor": { "nodeId": "node-1" },
                 "rowsBefore": 0

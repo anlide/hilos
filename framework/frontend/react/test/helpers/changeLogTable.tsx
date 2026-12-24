@@ -227,7 +227,7 @@ export function tableHarness(
     subscription = false,
     extra: Record<string, unknown> = {},
   ) {
-    const window = {
+    const section = {
       filter: { table: BOT.name },
       rows,
       totalCount: rows.length,
@@ -238,6 +238,12 @@ export function tableHarness(
       limit: 25,
       sort: [],
       ...extra,
+    }
+    const rowsBefore = Number(section.rowsBefore)
+    const window = {
+      hasRowsBefore: rowsBefore > 0,
+      hasRowsAfter: rowsBefore + rows.length < Number(section.totalCount),
+      ...section,
     }
     if (subscription) {
       emit('projectSignal', {

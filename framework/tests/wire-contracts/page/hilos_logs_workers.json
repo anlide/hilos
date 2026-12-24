@@ -40,6 +40,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "bytes": 512, "rowKey": "node-1:worker-0.log" },
                 "lastAnchor": { "bytes": 512, "rowKey": "node-1:worker-0.log" },
                 "rowsBefore": 0

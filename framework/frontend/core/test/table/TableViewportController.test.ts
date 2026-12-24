@@ -14,6 +14,7 @@ import { type HilosTableBulkAction } from '../../src/table/tableFrame.js'
 import { type HilosTableProgressFrame } from '../../src/table/tableProgress.js'
 import { createSignal, subscribeSignal } from '../../src/state/signal.js'
 import {
+  type TableWindowEdges,
   type TableSortOrder,
   TableViewportController,
 } from '../../src/table/TableViewportController.js'
@@ -50,6 +51,7 @@ function makeController(
     firstAnchor: TableAnchor | null = null,
     lastAnchor: TableAnchor | null = null,
     progress: readonly HilosTableProgressFrame[] = [],
+    edges: TableWindowEdges = { hasRowsBefore: false, hasRowsAfter: false },
   ): void =>
     controller.ingestSubscriptionWindow(
       rows,
@@ -61,6 +63,8 @@ function makeController(
       initialOrder,
       {},
       progress,
+      null,
+      edges,
     )
 
   return { controller, sent, open }
@@ -1003,7 +1007,7 @@ describe('TableViewportController', () => {
       )
       expect(controller.appliedWindowRevision.get()).toBe(revision + 1)
       expect(controller.order.get()).toEqual([
-        { field: 'actual', direction: 'asc' },
+        { field: 'name', direction: 'asc' },
       ])
       expect(controller.rows.get()[0]?.rowKey).toBe('accepted')
     } finally {
@@ -1786,7 +1790,7 @@ describe('TableViewportController', () => {
       pageIndex: null,
       rendered: [],
     })
-    expect(controller.frame.footer.get().page).toBe(0)
+    expect(controller.frame.footer.get().page).toBeNull()
   })
 
   it('a header click leaves a composite order rather than adding to it', () => {
@@ -2056,7 +2060,18 @@ describe('TableViewportController', () => {
 
   it('nextPage asks for the rows after the window rather than for a page number', () => {
     const { controller, sent, open } = makeController()
-    open([], 50, true, { id: 1 }, { id: 10 }) // 5 pages of 10
+    open(
+      Array.from({ length: 10 }, (_, index) => ({
+        rowKey: `row-${index + 1}`,
+        slots: {},
+      })),
+      50,
+      true,
+      { id: 1 },
+      { id: 10 },
+      [],
+      { hasRowsBefore: false, hasRowsAfter: true },
+    )
 
     controller.nextPage()
 
@@ -2070,13 +2085,19 @@ describe('TableViewportController', () => {
 
   it('prevPage asks for the rows before the window', () => {
     const { controller, sent, open } = makeController()
-    open([], 50, true, { id: 1 }, { id: 10 }) // 5 pages of 10
+    open([], 50, true, { id: 1 }, { id: 10 }, [], {
+      hasRowsBefore: true,
+      hasRowsAfter: true,
+    })
     controller.setPage(3)
-    open([], 50, true, { id: 31 }, { id: 40 })
+    open([], 50, true, { id: 31 }, { id: 40 }, [], {
+      hasRowsBefore: true,
+      hasRowsAfter: true,
+    })
 
     controller.prevPage()
 
-    expect(controller.frame.footer.get().page).toBe(2)
+    expect(controller.frame.footer.get().page).toBeNull()
     expect(sent.at(-1)).toMatchObject({
       anchor: { id: 31 },
       anchorDirection: 'before',
@@ -2086,12 +2107,15 @@ describe('TableViewportController', () => {
 
   it('neither neighbour is asked for past the edge of the set', () => {
     const { controller, sent, open } = makeController()
-    open([], 10, true, { id: 1 }, { id: 10 }) // one page
+    open([], 10, true, { id: 1 }, { id: 10 }, [], {
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+    })
 
     controller.prevPage()
     controller.nextPage()
 
-    expect(controller.frame.footer.get().page).toBe(0)
+    expect(controller.frame.footer.get().page).toBeNull()
     expect(sent).toEqual([])
   })
 
@@ -2101,17 +2125,20 @@ describe('TableViewportController', () => {
 
     controller.nextPage()
 
-    expect(controller.frame.footer.get().page).toBe(0)
+    expect(controller.frame.footer.get().page).toBeNull()
     expect(sent).toEqual([])
   })
 
   it('a new filter sends the window back to the start of the set', () => {
     const { controller, sent, open } = makeController()
-    open([], 50, true, { id: 1 }, { id: 10 })
+    open([], 50, true, { id: 1 }, { id: 10 }, [], {
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+    })
     controller.nextPage()
     controller.setFilter('status', 'failed')
 
-    expect(controller.frame.footer.get().page).toBe(0)
+    expect(controller.frame.footer.get().page).toBeNull()
     expect(sent.at(-1)).toMatchObject({
       anchor: null,
       anchorDirection: 'after',
@@ -3623,6 +3650,8 @@ describe('TableViewportController', () => {
         { id: 9 },
         3,
         6,
+        undefined,
+        { hasRowsBefore: true, hasRowsAfter: true },
       )
       controller.prevPage()
       controller.ingestWindow(
@@ -3633,6 +3662,8 @@ describe('TableViewportController', () => {
         { id: 6 },
         3,
         3,
+        undefined,
+        { hasRowsBefore: true, hasRowsAfter: true },
       )
       controller.ingestDelta({
         kind: 'row_moved',
@@ -5042,6 +5073,8 @@ describe('TableViewportController', () => {
       'empty catch-up',
       'subscription reply',
       'reset reply',
+      'server adds order',
+      'server clears order',
     ] as const)(
       'uses the accepted sort to decide whether a value update confirms the first server slot (%s)',
       (request) => {
@@ -5066,6 +5099,35 @@ describe('TableViewportController', () => {
           null,
           sent.at(-1)?.requestId,
         )
+        if (
+          request === 'server adds order' ||
+          request === 'server clears order'
+        ) {
+          if (request === 'server adds order') controller.resetOrder()
+          else controller.setSearch('asked with order')
+
+          const ask = sent.at(-1)
+          expect(ask?.sort).toEqual(
+            request === 'server adds order' ? null : nameOrder,
+          )
+          const sort = request === 'server adds order' ? nameOrder : undefined
+          controller.ingestWindow(
+            rows,
+            rows.length,
+            true,
+            null,
+            null,
+            10,
+            null,
+            ask?.requestId,
+            undefined,
+            { sort },
+          )
+          expect(controller.lastAppliedWindowRequestId.get()).toBe(
+            ask?.requestId,
+          )
+          expect(controller.order.get()).toEqual(sort)
+        }
         if (request === 'empty catch-up') {
           for (const row of rows)
             controller.ingestDelta(removed(row.rowKey, true))
@@ -5134,7 +5196,9 @@ describe('TableViewportController', () => {
         })
         expect(first).toEqual({
           views: [
-            ...(request === 'reset reply' || request === 'subscription reply'
+            ...(request === 'reset reply' ||
+            request === 'subscription reply' ||
+            request === 'server clears order'
               ? [
                   ['e', 'Aardwolf', null],
                   ['c', 'Aaa', null],
@@ -6926,6 +6990,10 @@ describe('TableViewportController window place', () => {
       rowsBefore: number | null,
       firstAnchor: TableAnchor | null = null,
       lastAnchor: TableAnchor | null = null,
+      edges: TableWindowEdges = {
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+      },
     ): void =>
       controller.ingestSubscriptionWindow(
         rows,
@@ -6938,6 +7006,7 @@ describe('TableViewportController window place', () => {
         {},
         [],
         rowsBefore,
+        edges,
       )
 
     return { controller, sent, open }
@@ -6958,7 +7027,17 @@ describe('TableViewportController window place', () => {
   it('turns Next off on a window that ends the set, however it got there', () => {
     const { controller, open } = makePlaced()
 
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
 
     // Eleven before it and ten in it is the whole set: there is nothing behind this window,
     // even though its place is not the last page number the count allows.
@@ -6970,7 +7049,17 @@ describe('TableViewportController window place', () => {
     const { controller, open, sent } = makePlaced()
     const firstPage = rowsFrom(1, PAGE_SIZE)
     const lastPage = rowsFrom(11, 6)
-    open(firstPage, 16, 0, { id: 1 }, { id: 10 })
+    open(
+      firstPage,
+      16,
+      0,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
     controller.nextPage()
     const next = sent.at(-1)?.requestId
     expect(next).toEqual(expect.any(String))
@@ -6983,6 +7072,7 @@ describe('TableViewportController window place', () => {
       10,
       10,
       next,
+      { hasRowsBefore: true, hasRowsAfter: false },
     )
     expect(controller.frame.footer.get().hasNextPage).toBe(false)
 
@@ -7000,7 +7090,17 @@ describe('TableViewportController window place', () => {
     })
     // An ASC catch-up and an unsorted untracked reply can deliver this same
     // frame. The latest Search still owns its request id in both cases.
-    controller.ingestWindow(lastPage, 13, true, { id: 11 }, { id: 16 }, 10, 7)
+    controller.ingestWindow(
+      lastPage,
+      13,
+      true,
+      { id: 11 },
+      { id: 16 },
+      10,
+      7,
+      undefined,
+      { hasRowsBefore: true, hasRowsAfter: true },
+    )
     stop()
     expect(controller.frozenSince.get()).toBeNull()
     expect(controller.lastAppliedWindowRequestId.get()).toBe(next)
@@ -7029,6 +7129,7 @@ describe('TableViewportController window place', () => {
       10,
       0,
       latest,
+      { hasRowsBefore: false, hasRowsAfter: true },
     )
     expect(controller.lastAppliedWindowRequestId.get()).toBe(latest)
     expect(controller.acceptsWindowResponse(latest)).toBe(false)
@@ -7040,7 +7141,17 @@ describe('TableViewportController window place', () => {
     (recovery) => {
       const { controller, open, sent } = makePlaced()
       const lastPage = rowsFrom(11, 6)
-      open(lastPage, 16, 10, { id: 11 }, { id: 16 })
+      open(
+        lastPage,
+        16,
+        10,
+        { id: 11 },
+        { id: 16 },
+        {
+          hasRowsBefore: true,
+          hasRowsAfter: false,
+        },
+      )
       if (recovery === 'freeze') {
         controller.ingestFrozen(1)
       } else {
@@ -7054,7 +7165,17 @@ describe('TableViewportController window place', () => {
       const latest = sent.at(-1)?.requestId
       expect(latest).toEqual(expect.any(String))
 
-      controller.ingestWindow(lastPage, 13, true, { id: 11 }, { id: 16 }, 10, 7)
+      controller.ingestWindow(
+        lastPage,
+        13,
+        true,
+        { id: 11 },
+        { id: 16 },
+        10,
+        7,
+        undefined,
+        { hasRowsBefore: true, hasRowsAfter: true },
+      )
 
       expect(controller.frame.footer.get()).toMatchObject({
         firstRow: 8,
@@ -7068,10 +7189,74 @@ describe('TableViewportController window place', () => {
     },
   )
 
+  it('keeps the chosen order across an untracked subscription window until its reply names one', () => {
+    const { controller, sent, open } = makePlaced()
+    const initialOrder = [{ field: 'id', direction: 'asc' }] as const
+    const chosenOrder = [{ field: 'id', direction: 'desc' }] as const
+    open(
+      rowsFrom(1, PAGE_SIZE),
+      20,
+      0,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
+
+    controller.setOrder(chosenOrder)
+    const requestId = sent.at(-1)?.requestId
+    expect(requestId).toEqual(expect.any(String))
+    expect(sent.at(-1)?.sort).toEqual(chosenOrder)
+
+    controller.ingestSubscriptionWindow(
+      rowsFrom(11, PAGE_SIZE),
+      20,
+      true,
+      { id: 11 },
+      { id: 20 },
+      PAGE_SIZE,
+      initialOrder,
+      controller.filter.get(),
+      [],
+      10,
+      { hasRowsBefore: true, hasRowsAfter: false },
+    )
+    expect(controller.order.get()).toEqual(chosenOrder)
+    expect(controller.hasPendingWindowRequest).toBe(true)
+
+    controller.ingestWindow(
+      rowsFrom(1, PAGE_SIZE),
+      20,
+      true,
+      { id: 1 },
+      { id: 10 },
+      PAGE_SIZE,
+      0,
+      requestId,
+      { hasRowsBefore: false, hasRowsAfter: true },
+      { sort: undefined },
+    )
+
+    expect(controller.order.get()).toBeUndefined()
+    expect(controller.hasPendingWindowRequest).toBe(false)
+  })
+
   it('confirms the exact tail edge from a declared sort and from live counts', () => {
     const { controller, open, sent } = makePlaced()
     const lastPage = rowsFrom(11, 6)
-    open(rowsFrom(1, 10), 16, 0, { id: 1 }, { id: 10 })
+    open(
+      rowsFrom(1, 10),
+      16,
+      0,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
     controller.ingestFrozen(1)
     controller.setSearch('first')
     controller.setSearch('latest')
@@ -7093,6 +7278,7 @@ describe('TableViewportController window place', () => {
       controller.filter.get(),
       [],
       7,
+      { hasRowsBefore: true, hasRowsAfter: false },
     )
 
     stop()
@@ -7118,13 +7304,23 @@ describe('TableViewportController window place', () => {
       lastRow: 13,
       totalCount: 13,
       totalExact: false,
-      hasNextPage: false,
+      hasNextPage: true,
     })
   })
 
   it('confirms the Next word for an explicitly sorted short Back window', () => {
     const { controller, open, sent } = makePlaced()
-    open(rowsFrom(11, 6), 16, 10, { id: 11 }, { id: 16 })
+    open(
+      rowsFrom(11, 6),
+      16,
+      10,
+      { id: 11 },
+      { id: 16 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
     controller.prevPage()
     const back = sent.at(-1)?.requestId
     expect(back).toEqual(expect.any(String))
@@ -7141,8 +7337,19 @@ describe('TableViewportController window place', () => {
       10,
       0,
       back,
+      { hasRowsBefore: false, hasRowsAfter: true },
     )
-    open(rowsFrom(5, 6), 9, 0, { id: 5 }, { id: 10 })
+    open(
+      rowsFrom(5, 6),
+      9,
+      0,
+      { id: 5 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
 
     expect(controller.frame.footer.get()).toMatchObject({
       firstRow: 1,
@@ -7161,7 +7368,8 @@ describe('TableViewportController window place', () => {
       exact: true,
       limit: 10,
       before: 7,
-      next: true,
+      hasRowsAfter: true,
+      next: false,
     },
     {
       snapshot: 'unbounded',
@@ -7170,6 +7378,7 @@ describe('TableViewportController window place', () => {
       exact: true,
       limit: 0,
       before: 0,
+      hasRowsAfter: true,
       next: true,
     },
     {
@@ -7179,6 +7388,7 @@ describe('TableViewportController window place', () => {
       exact: false,
       limit: 10,
       before: 0,
+      hasRowsAfter: false,
       next: false,
     },
     {
@@ -7188,13 +7398,24 @@ describe('TableViewportController window place', () => {
       exact: true,
       limit: 10,
       before: null,
+      hasRowsAfter: true,
       next: true,
     },
   ])(
-    'uses the fallback for a recovered snapshot that is $snapshot',
-    ({ shown, total, exact, limit, before, next }) => {
+    'reads the server word and the address for a recovered $snapshot snapshot',
+    ({ shown, total, exact, limit, before, hasRowsAfter, next }) => {
       const { controller, open } = makePlaced()
-      open(rowsFrom(1, 10), 16, 0, { id: 1 }, { id: 10 })
+      open(
+        rowsFrom(1, 10),
+        16,
+        0,
+        { id: 1 },
+        { id: 10 },
+        {
+          hasRowsBefore: false,
+          hasRowsAfter: true,
+        },
+      )
       controller.ingestFrozen(1)
       controller.setSearch('first')
       controller.setSearch('latest')
@@ -7207,6 +7428,8 @@ describe('TableViewportController window place', () => {
         shown === 0 ? null : { id: shown },
         limit,
         before,
+        undefined,
+        { hasRowsBefore: false, hasRowsAfter },
       )
 
       expect(controller.frame.footer.get().hasNextPage).toBe(next)
@@ -7221,7 +7444,17 @@ describe('TableViewportController window place', () => {
           ? [{ field: 'id', direction: 'asc' }]
           : [],
       )
-      open(rowsFrom(11, 6), 16, 10, { id: 11 }, { id: 16 })
+      open(
+        rowsFrom(11, 6),
+        16,
+        10,
+        { id: 11 },
+        { id: 16 },
+        {
+          hasRowsBefore: true,
+          hasRowsAfter: false,
+        },
+      )
       if (order === 'requested') {
         controller.setOrder([{ field: 'id', direction: 'asc' }])
         controller.ingestRefusal('internal_error')
@@ -7242,6 +7475,8 @@ describe('TableViewportController window place', () => {
         { id: 16 },
         10,
         7,
+        undefined,
+        { hasRowsBefore: true, hasRowsAfter: true },
       )
 
       expect(controller.frame.footer.get()).toMatchObject({
@@ -7255,7 +7490,17 @@ describe('TableViewportController window place', () => {
 
   it('keeps Next off when rows are announced above or inside a tail window', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
 
     controller.ingestAnnounce('new-above', 'above', 22, true)
     expect(controller.frame.footer.get().hasNextPage).toBe(false)
@@ -7267,7 +7512,17 @@ describe('TableViewportController window place', () => {
 
   it('keeps Next available after deletes above it when the server still finds rows after it', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 23, 10, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      23,
+      10,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
 
     controller.ingestCount(20, true, true)
@@ -7279,7 +7534,17 @@ describe('TableViewportController window place', () => {
 
   it('turns Next on and off when a count keeps the total and only the edge changes', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
     expect(controller.frame.footer.get().hasNextPage).toBe(false)
 
     // The total is the one the window already holds. Next follows the word in the frame.
@@ -7296,7 +7561,17 @@ describe('TableViewportController window place', () => {
 
   it('does not change the edge for an in-window removal, before or after Apply', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, 10, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      10,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
 
     controller.ingestCount(20, true)
     controller.ingestDelta({
@@ -7311,7 +7586,17 @@ describe('TableViewportController window place', () => {
 
   it('opens Next when an own create pushes a row beyond the window', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
     expect(controller.frame.footer.get().hasNextPage).toBe(false)
 
     controller.ingestOwnCreate(
@@ -7319,8 +7604,8 @@ describe('TableViewportController window place', () => {
       0,
       22,
       true,
-      null,
-      null,
+      { id: 12 },
+      { id: 20 },
     )
 
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
@@ -7328,7 +7613,17 @@ describe('TableViewportController window place', () => {
 
   it('keeps a tail append in the window without inventing rows after it', () => {
     const { controller, open } = makePlaced()
-    open(tail().slice(0, 5), 16, 11, { id: 12 }, { id: 16 })
+    open(
+      tail().slice(0, 5),
+      16,
+      11,
+      { id: 12 },
+      { id: 16 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
 
     controller.ingestAppend({ rowKey: 'new', slots: {} }, 17, true, null, null)
 
@@ -7337,7 +7632,17 @@ describe('TableViewportController window place', () => {
 
   it('pages after the last appended row when more rows arrive', () => {
     const { controller, sent, open } = makePlaced()
-    open(tail().slice(0, 5), 16, 11, { id: 12 }, { id: 16 })
+    open(
+      tail().slice(0, 5),
+      16,
+      11,
+      { id: 12 },
+      { id: 16 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
 
     controller.ingestAppend(
       { rowKey: 'row-17', slots: {} },
@@ -7357,7 +7662,17 @@ describe('TableViewportController window place', () => {
 
   it('pages from the new last row after an own create pushes the old last row down', () => {
     const { controller, sent, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
 
     controller.ingestOwnCreate(
       { rowKey: 'new', slots: {} },
@@ -7377,8 +7692,19 @@ describe('TableViewportController window place', () => {
 
   it('pages back from the new first row after an own create at an after-anchor window', () => {
     const { controller, sent, open } = makePlaced()
-    open(tail(), 31, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      31,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     controller.nextPage()
+    const next = sent.at(-1)?.requestId
     const nextRows = Array.from({ length: PAGE_SIZE }, (_, index) => ({
       rowKey: `row-${index + 22}`,
       slots: {},
@@ -7391,6 +7717,8 @@ describe('TableViewportController window place', () => {
       { id: 31 },
       PAGE_SIZE,
       21,
+      next,
+      { hasRowsBefore: true, hasRowsAfter: false },
     )
 
     controller.ingestOwnCreate(
@@ -7415,8 +7743,19 @@ describe('TableViewportController window place', () => {
       rowKey: `row-${index + 11}`,
       slots: {},
     }))
-    open(secondPage, 20, 10, { id: 11 }, { id: 20 })
+    open(
+      secondPage,
+      20,
+      10,
+      { id: 11 },
+      { id: 20 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
     controller.prevPage()
+    const previous = sent.at(-1)?.requestId
     const firstPage = Array.from({ length: PAGE_SIZE }, (_, index) => ({
       rowKey: `row-${index + 1}`,
       slots: {},
@@ -7429,6 +7768,8 @@ describe('TableViewportController window place', () => {
       { id: 10 },
       PAGE_SIZE,
       0,
+      previous,
+      { hasRowsBefore: false, hasRowsAfter: true },
     )
     expect(controller.frame.footer.get().hasPreviousPage).toBe(false)
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
@@ -7465,9 +7806,20 @@ describe('TableViewportController window place', () => {
   })
 
   it('does not evict a row from a short Back window', () => {
-    const { controller, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    const { controller, open, sent } = makePlaced()
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     controller.prevPage()
+    const previous = sent.at(-1)?.requestId
     controller.ingestWindow(
       tail().slice(0, 5),
       16,
@@ -7476,6 +7828,8 @@ describe('TableViewportController window place', () => {
       { id: 11 },
       PAGE_SIZE,
       6,
+      previous,
+      { hasRowsBefore: true, hasRowsAfter: true },
     )
 
     controller.ingestOwnCreate(
@@ -7508,9 +7862,20 @@ describe('TableViewportController window place', () => {
       slots: {},
     }))
     const createPushed = () => {
-      const { controller, open } = makePlaced()
-      open(secondPage, 20, 10, { id: 11 }, { id: 20 })
+      const { controller, open, sent } = makePlaced()
+      open(
+        secondPage,
+        20,
+        10,
+        { id: 11 },
+        { id: 20 },
+        {
+          hasRowsBefore: true,
+          hasRowsAfter: false,
+        },
+      )
       controller.prevPage()
+      const previous = sent.at(-1)?.requestId
       controller.ingestWindow(
         firstPage,
         20,
@@ -7519,6 +7884,8 @@ describe('TableViewportController window place', () => {
         { id: 10 },
         PAGE_SIZE,
         0,
+        previous,
+        { hasRowsBefore: false, hasRowsAfter: true },
       )
       controller.ingestOwnCreate(
         { rowKey: 'new', slots: {} },
@@ -7541,6 +7908,8 @@ describe('TableViewportController window place', () => {
       { id: 10 },
       PAGE_SIZE,
       0,
+      undefined,
+      { hasRowsBefore: false, hasRowsAfter: true },
     )
     expect(afterWindow.frame.footer.get().hasPreviousPage).toBe(false)
 
@@ -7553,77 +7922,153 @@ describe('TableViewportController window place', () => {
     expect(afterReset.frame.footer.get().hasPreviousPage).toBe(false)
   })
 
-  it('forgets the edge when a count becomes inexact and uses the full-window rule', () => {
+  it('keeps the last edge word when an inexact count arrives without one', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
-    expect(controller.frame.footer.get().hasNextPage).toBe(false)
-
-    controller.ingestCount(500, false, false)
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
-    controller.ingestCount(21, true, false)
-    expect(controller.frame.footer.get().hasNextPage).toBe(false)
 
-    open(tail().slice(0, 5), 30, 11, { id: 12 }, { id: 16 })
+    controller.ingestCount(500, false)
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
-    controller.ingestCount(500, false, true)
-    expect(controller.frame.footer.get().hasNextPage).toBe(false)
+    controller.ingestCount(500, false)
+    expect(controller.frame.footer.get().hasNextPage).toBe(true)
   })
 
-  it('forgets the edge when an arrival carries an inexact count', () => {
+  it('keeps the edge word when append and own-create carry an inexact count', () => {
     const { controller, open } = makePlaced()
-    open(tail().slice(0, 9), 20, 11, { id: 12 }, { id: 20 })
+    open(
+      tail().slice(0, 9),
+      20,
+      11,
+      { id: 12 },
+      { id: 20 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     controller.ingestAppend(
       { rowKey: 'new', slots: {} },
       500,
       false,
-      null,
-      null,
+      { id: 12 },
+      { id: 21 },
     )
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
 
-    // A partial window used to have rows after it; an inexact own-create frame must
-    // drop that word too, so the short-window rule takes over.
-    open(tail().slice(0, 5), 30, 11, { id: 12 }, { id: 16 })
+    open(
+      tail().slice(0, 5),
+      30,
+      11,
+      { id: 12 },
+      { id: 16 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     controller.ingestOwnCreate(
       { rowKey: 'own', slots: {} },
       0,
       500,
       false,
-      null,
-      null,
+      { id: 12 },
+      { id: 16 },
     )
-    expect(controller.frame.footer.get().hasNextPage).toBe(false)
+    expect(controller.frame.footer.get().hasNextPage).toBe(true)
   })
 
-  it('keeps the page-count rule for a window with no order', () => {
-    const { controller, open } = makePlaced([])
-    open(tail(), 21, 11)
+  it('clears Next when an unordered window says no rows stand after it', () => {
+    const { controller, open } = makePlaced()
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
 
-    controller.ingestCount(20, true)
+    controller.ingestWindow(
+      tail(),
+      21,
+      true,
+      { id: 12 },
+      { id: 21 },
+      PAGE_SIZE,
+      11,
+      undefined,
+      { hasRowsBefore: true, hasRowsAfter: false },
+      { sort: undefined },
+    )
+
     expect(controller.frame.footer.get().hasNextPage).toBe(false)
+    expect(controller.order.get()).toBeUndefined()
   })
 
   it('forgets the edge with the address when the order changes', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
-    expect(controller.frame.footer.get().hasNextPage).toBe(false)
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
+    expect(controller.frame.footer.get().hasNextPage).toBe(true)
 
     controller.setOrder([{ field: 'id', direction: 'desc' }])
-    expect(controller.frame.footer.get().hasNextPage).toBe(true)
+    expect(controller.frame.footer.get().hasNextPage).toBe(false)
   })
 
   it('keeps Back on wherever anything stands to the left', () => {
     const { controller, open } = makePlaced()
 
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
 
     expect(controller.frame.footer.get().hasPreviousPage).toBe(true)
   })
 
   it('pages back from the window standing between two pages by its own first row', () => {
     const { controller, sent, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
 
     controller.prevPage()
 
@@ -7634,7 +8079,17 @@ describe('TableViewportController window place', () => {
   it('asks for the start of the set when less than a page stands to the left', () => {
     const { controller, sent, open } = makePlaced()
     // The window one press back from the tail: rows 2 through 11, one row to its left.
-    open(tail(), 21, 1, { id: 2 }, { id: 11 })
+    open(
+      tail(),
+      21,
+      1,
+      { id: 2 },
+      { id: 11 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
 
     controller.prevPage()
 
@@ -7647,11 +8102,24 @@ describe('TableViewportController window place', () => {
 
   it('pages back from an empty numbered page by number, that address having no anchor', () => {
     const { controller, sent, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
     controller.setPage(2)
     // The rows the third page held went away while it was being asked for, so what comes
     // back is empty and sits where that page would have begun.
-    open([], 21, 20)
+    open([], 21, 20, null, null, {
+      hasRowsBefore: true,
+      hasRowsAfter: false,
+    })
 
     controller.prevPage()
 
@@ -7665,11 +8133,24 @@ describe('TableViewportController window place', () => {
       rowKey: `row-${index + 1}`,
       slots: {},
     }))
-    open(first, 21, 0, { id: 1 }, { id: 10 })
+    open(
+      first,
+      21,
+      0,
+      { id: 1 },
+      { id: 10 },
+      {
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+      },
+    )
     controller.nextPage()
     // Asked for the rows after row 10 and given none: an address past the end of the set
     // stands behind the whole of it.
-    open([], 21, 21)
+    open([], 21, 21, null, null, {
+      hasRowsBefore: true,
+      hasRowsAfter: false,
+    })
 
     controller.prevPage()
 
@@ -7683,11 +8164,24 @@ describe('TableViewportController window place', () => {
       rowKey: `row-${index + 11}`,
       slots: {},
     }))
-    open(second, 21, 10, { id: 11 }, { id: 20 })
+    open(
+      second,
+      21,
+      10,
+      { id: 11 },
+      { id: 20 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
     controller.prevPage()
     // Asked for the rows before row 11 and given none — somebody deleted the first page
     // while it was being asked for. Nothing stands to the left of an address like that.
-    open([], 11, 0)
+    open([], 11, 0, null, null, {
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+    })
 
     expect(controller.frame.footer.get().hasPreviousPage).toBe(false)
     expect(controller.frame.footer.get().hasNextPage).toBe(true)
@@ -7700,7 +8194,17 @@ describe('TableViewportController window place', () => {
 
   it('leaves the place where the window put it when a row is announced above it', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, 11, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      11,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: false,
+      },
+    )
 
     controller.ingestAnnounce('row-1', 'above', 22, true)
 
@@ -7710,13 +8214,12 @@ describe('TableViewportController window place', () => {
     expect(controller.frame.footer.get().firstRow).toBe(12)
   })
 
-  it('leaves Next off on an empty window with nothing to page from', () => {
+  it('keeps both sides closed when their server words have no address', () => {
     const { controller, sent, open } = makePlaced()
-    // The first window of the set came back empty while the count still says the set has
-    // rows — it raced a delete. Its address is the start of the set, so neither control has
-    // an anchor or a page number to move to, and an offer that cannot be taken is worse
-    // than no offer: the place says where this window sits, not what lies behind it.
-    open([], 4, 0)
+    open([], 21, null, null, null, {
+      hasRowsBefore: true,
+      hasRowsAfter: true,
+    })
     const asked = sent.length
 
     expect(controller.frame.footer.get().hasNextPage).toBe(false)
@@ -7729,11 +8232,111 @@ describe('TableViewportController window place', () => {
 
   it('counts presses where the window reports no place at all', () => {
     const { controller, open } = makePlaced()
-    open(tail(), 21, null, { id: 12 }, { id: 21 })
+    open(
+      tail(),
+      21,
+      null,
+      { id: 12 },
+      { id: 21 },
+      {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      },
+    )
 
     expect(controller.rowsBefore.get()).toBeNull()
     expect(controller.frame.footer.get().page).toBe(0)
     expect(controller.frame.footer.get().firstRow).toBe(1)
+  })
+
+  it.each([
+    { direction: 'Next', edge: 'last', side: 'after' },
+    { direction: 'Back', edge: 'first', side: 'before' },
+  ] as const)(
+    'keeps the $edge address after its row leaves for $direction',
+    ({ direction, side }) => {
+      const { controller, sent, open } = makeController(1, [
+        { field: 'id', direction: 'asc' },
+      ])
+      open([{ rowKey: 'only', slots: {} }], 8, true, { id: 8 }, { id: 8 }, [], {
+        hasRowsBefore: true,
+        hasRowsAfter: true,
+      })
+      controller.ingestDelta({
+        kind: 'row_removed',
+        rowKey: 'only',
+        reason: 'deleted',
+      })
+      controller.apply()
+
+      if (direction === 'Next') controller.nextPage()
+      else controller.prevPage()
+
+      expect(sent.at(-1)).toMatchObject({
+        anchor: { id: 8 },
+        anchorDirection: side,
+      })
+    },
+  )
+
+  it('clears both edge words at exact zero and keeps them clear through a pending removal and one append', () => {
+    const { controller, open } = makePlaced()
+    open(
+      [{ rowKey: 'only', slots: { name: 'still here until Apply' } }],
+      2,
+      0,
+      {
+        id: 1,
+      },
+      { id: 1 },
+      { hasRowsBefore: false, hasRowsAfter: true },
+    )
+    controller.ingestDelta({
+      kind: 'row_removed',
+      rowKey: 'only',
+      reason: 'deleted',
+    })
+    expect(controller.pendingCount.get()).toBe(1)
+
+    controller.ingestCount(0, true)
+    expect(controller.rows.get()[0]?.row?.slots).toEqual({
+      name: 'still here until Apply',
+    })
+    expect(controller.frame.footer.get()).toMatchObject({
+      totalCount: 0,
+      hasPreviousPage: false,
+      hasNextPage: false,
+    })
+    expect(controller.pendingCount.get()).toBe(1)
+
+    controller.ingestAppend(
+      { rowKey: 'replacement', slots: {} },
+      1,
+      true,
+      { id: 2 },
+      { id: 2 },
+    )
+    expect(controller.frame.footer.get()).toMatchObject({
+      totalCount: 1,
+      hasPreviousPage: false,
+      hasNextPage: false,
+    })
+    expect(controller.pendingCount.get()).toBe(1)
+
+    controller.apply()
+
+    expect(
+      controller.rows.get().map((row) => [row.rowKey, row.placeholder]),
+    ).toEqual([
+      ['only', true],
+      ['replacement', false],
+    ])
+    expect(controller.frame.footer.get()).toMatchObject({
+      totalCount: 1,
+      hasPreviousPage: false,
+      hasNextPage: false,
+    })
+    expect(controller.pendingCount.get()).toBe(0)
   })
 })
 
@@ -8227,15 +8830,21 @@ describe('TableViewportController retained presentation', () => {
       })
       controller.ingestCount(0, true)
     }
-    controller.ingestAppend({ rowKey: 'a', slots: {} }, 1, false, null, null)
+    controller.ingestAppend(
+      { rowKey: 'a', slots: {} },
+      1,
+      false,
+      { id: 1 },
+      { id: 1 },
+    )
     expect(controller.frame.footer.get().hasNextPage).toBe(false)
     controller.ingestOwnCreate(
       { rowKey: 'c', slots: {} },
       1,
       2,
       false,
-      null,
-      null,
+      { id: 1 },
+      { id: 2 },
     )
     expect(controller.rows.get()).toHaveLength(27)
     expect(
@@ -8244,14 +8853,14 @@ describe('TableViewportController retained presentation', () => {
         .slice(-2)
         .map((row) => row.rowKey),
     ).toEqual(['a', 'c'])
-    expect(controller.frame.footer.get().hasNextPage).toBe(true)
+    expect(controller.frame.footer.get().hasNextPage).toBe(false)
     controller.ingestOwnCreate(
       { rowKey: 'b', slots: {} },
       1,
       3,
       true,
-      null,
-      null,
+      { id: 1 },
+      { id: 2 },
     )
     expect(controller.rows.get()).toHaveLength(27)
     expect(
@@ -8260,6 +8869,7 @@ describe('TableViewportController retained presentation', () => {
         .slice(-2)
         .map((row) => row.rowKey),
     ).toEqual(['a', 'b'])
+    expect(controller.frame.footer.get().hasNextPage).toBe(true)
     expect(controller.rows.get().filter((row) => row.placeholder)).toHaveLength(
       25,
     )
@@ -8280,6 +8890,8 @@ describe('TableViewportController retained presentation', () => {
       true,
       { id: 3 },
       { id: 4 },
+      [],
+      { hasRowsBefore: true, hasRowsAfter: true },
     )
     controller.setPage(2)
     controller.ingestWindow(
@@ -8290,6 +8902,8 @@ describe('TableViewportController retained presentation', () => {
       { id: 6 },
       2,
       4,
+      undefined,
+      { hasRowsBefore: true, hasRowsAfter: true },
     )
     controller.prevPage()
     controller.ingestWindow(
@@ -8300,6 +8914,8 @@ describe('TableViewportController retained presentation', () => {
       { id: 4 },
       2,
       2,
+      undefined,
+      { hasRowsBefore: true, hasRowsAfter: true },
     )
     controller.ingestDelta({
       kind: 'row_removed',
@@ -8974,6 +9590,8 @@ describe('TableViewportController live metadata boundaries', () => {
       { id: 8 },
       1,
       7,
+      undefined,
+      { hasRowsBefore: false, hasRowsAfter: false },
     )
     controller.ingestDelta({
       kind: 'row_removed',

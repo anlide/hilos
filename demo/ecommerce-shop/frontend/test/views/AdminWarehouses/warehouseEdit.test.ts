@@ -126,6 +126,8 @@ function firstWindow(productCount?: number): void {
             ],
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: { name: OPENING_NAME, id: 1 },
             lastAnchor: { name: OPENING_NAME, id: 1 },
             limit: 25,

@@ -168,6 +168,9 @@ function seededContext(
         lastAnchor: null,
         offset: 0,
         limit: 10,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       }
       for (const listener of windowListeners) {
         listener({ data })
@@ -189,6 +192,9 @@ function seededContext(
       lastAnchor: null,
       offset: 0,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
     }
     for (const listener of windowListeners) {
       listener({ data })

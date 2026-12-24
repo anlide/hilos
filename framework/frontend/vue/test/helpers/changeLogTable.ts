@@ -287,6 +287,9 @@ function harness(section: unknown = BOT) {
         lastAnchor: null,
         offset: 0,
         limit: 25,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       },
     })
   }
@@ -302,6 +305,8 @@ function harness(section: unknown = BOT) {
               rows: [],
               totalCount: 0,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               offset: 0,
@@ -321,7 +326,7 @@ function harness(section: unknown = BOT) {
     subscription = false,
     extra: Record<string, unknown> = {},
   ) {
-    const window = {
+    const section = {
       filter: { table: BOT.name },
       rows,
       totalCount: rows.length,
@@ -332,6 +337,12 @@ function harness(section: unknown = BOT) {
       limit: 25,
       sort: [],
       ...extra,
+    }
+    const rowsBefore = Number(section.rowsBefore)
+    const window = {
+      hasRowsBefore: rowsBefore > 0,
+      hasRowsAfter: rowsBefore + rows.length < Number(section.totalCount),
+      ...section,
     }
     if (subscription) {
       emit('projectSignal', {

@@ -6,6 +6,8 @@ namespace Hilos\Core\Router;
 
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Table\DTO\TableAnchorDTO;
+use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\DTO\TableSortDTO;
 use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableWindowFrameDTO;
 use Hilos\Core\Table\TableAnchorDirection;
@@ -44,10 +46,8 @@ use stdClass;
  * after it was served, and edges remembered from the build would go on describing rows that are
  * no longer on the screen.
  *
- * The descriptor is immutable; the delivered rows with their places, the total count with the
- * word on how exact it is, the word on whether rows stand after the window and the two places
- * framing it are updated as windows are served, and all of them but the frame as rows arrive,
- * change and leave.
+ * The descriptor is immutable. A delivered window records the order its table used beside
+ * its rows, places, total and frame. Live changes use that order to interpret those places.
  */
 final class TableViewportSubscription
 {
@@ -61,6 +61,9 @@ final class TableViewportSubscription
 
     /** @var array<string, ?TableAnchorDTO> Place each delivered row stood at, keyed by row-id key, in display order */
     private array $rowAnchors = [];
+
+    /** Order of the delivered rows, initialized from the descriptor before the first build. */
+    private ?TableSortOrderDTO $appliedSort;
 
     /** Total rows matching the filter at the last window build. */
     private int $totalCount = 0;
@@ -76,6 +79,9 @@ final class TableViewportSubscription
 
     /** Whether the server last told this window that unheld rows follow it, or null when it has not said. */
     private ?bool $hasRowsAfter = null;
+
+    /** Rows of the set standing before the last served window, or null when its build did not say. */
+    private ?int $rowsBefore = null;
 
     /** Identity shared by the viewport and its rendered-field refinements. */
     private object $windowIdentity;
@@ -104,7 +110,14 @@ final class TableViewportSubscription
         public readonly array $rendered = [],
         public readonly ?array $shownFields = null,
     ) {
+        $this->appliedSort = $sort;
         $this->windowIdentity = new stdClass();
+    }
+
+    /** @return ?TableSortOrderDTO Order used for the recorded window, or null for source order */
+    public function appliedSort(): ?TableSortOrderDTO
+    {
+        return $this->appliedSort;
     }
 
     /**
@@ -114,10 +127,15 @@ final class TableViewportSubscription
      * not report one included: a frame is a snapshot of the build it came with, and one left over
      * from an earlier build would frame a window that is no longer there.
      *
-     * The word on rows after the window is taken by the same rule the client uses. An exact total,
-     * a known number of rows before the window, a non-empty window, an order and a limit settle it
-     * as whether those rows before it plus the rows it holds fall short of the total. Anything else
-     * leaves the word unknown.
+     * The word on rows after a window that has an order is settled by an exact total, a known
+     * number of rows before the window, a non-empty window and a limit, as whether those rows before
+     * it plus the rows it holds fall short of the total. Anything else leaves the word unknown. A
+     * window served in source order takes the word off the count ({@see self::hasRowsAfterByCount()}),
+     * the way every later count of it does, so a count that changed nothing finds the word it would
+     * bring already here.
+     *
+     * The rows standing before the window are kept as the build named them: they are the place a
+     * window with no order counts its pages from.
      *
      * @param array<string, array{rowKey: int|string, slots: array<string, mixed>, staleSources?: list<string>}> $wireRows Wire rows
      *     delivered in the window, keyed by row-id key, in display order
@@ -128,6 +146,7 @@ final class TableViewportSubscription
      * @param ?TableWindowFrameDTO $frame Places standing right outside the window, or null when its source did not
      *     report them
      * @param ?int $rowsBefore Rows of the set standing before the window, or null when the build did not say
+     * @param ?TableQueryDTO $query Query used to build these rows, or null to use the descriptor's order
      */
     public function recordWindow(
         array $wireRows,
@@ -136,6 +155,7 @@ final class TableViewportSubscription
         array $rowAnchors = [],
         ?TableWindowFrameDTO $frame = null,
         ?int $rowsBefore = null,
+        ?TableQueryDTO $query = null,
     ): void {
         $this->rowDigests = array_map(self::digest(...), $wireRows);
         $this->renderedDigests = $this->rendered === [] ? [] : array_map($this->renderedDigest(...), $wireRows);
@@ -144,13 +164,52 @@ final class TableViewportSubscription
         $this->totalExact = $totalExact;
         $this->builtRowCount = count($wireRows);
         $this->frame = $frame;
-        $this->hasRowsAfter = $totalExact
-            && $rowsBefore !== null
-            && $wireRows !== []
-            && $this->sort !== null
-            && $this->limit !== TableConstants::NO_LIMIT
-            ? $rowsBefore + count($wireRows) < $totalCount
-            : null;
+        $this->rowsBefore = $rowsBefore;
+
+        $sort = $query === null ? $this->sort : $query->sort;
+        // A live re-query passes the table's field gate again, so its order uses the table's input fields.
+        $this->appliedSort = $sort?->toArray() === $this->sort?->toArray()
+            ? $this->sort
+            : $sort?->withComponents(array_map(
+                static fn(TableSortDTO $component): TableSortDTO => new TableSortDTO($component->field, $component->direction),
+                $sort->components,
+            ));
+
+        if ($this->appliedSort === null) {
+            $this->hasRowsAfter = $this->hasRowsAfterByCount($totalCount, $totalExact);
+        } else {
+            $this->hasRowsAfter = $totalExact
+                && $rowsBefore !== null
+                && $wireRows !== []
+                && $this->limit !== TableConstants::NO_LIMIT
+                ? $rowsBefore + count($wireRows) < $totalCount
+                : null;
+        }
+    }
+
+    /**
+     * Takes over what a build recorded on a copy of this window.
+     *
+     * A page answer records nothing on the window until its main frame leaves the worker, while the
+     * words the window travels with are read off the window as that build leaves it. The build is
+     * therefore recorded on a copy, and this is how the window itself receives the same record once
+     * the answer is on its way. Everything {@see self::recordWindow()} writes is taken and nothing
+     * else: the descriptor is the same on both by construction.
+     *
+     * @param self $built Copy of this window that the build was recorded on
+     */
+    public function adoptRecord(self $built): void
+    {
+        $this->rowDigests = $built->rowDigests;
+        $this->renderedDigests = $built->renderedDigests;
+        $this->rowAnchors = $built->rowAnchors;
+        $this->appliedSort = $built->appliedSort;
+        $this->totalCount = $built->totalCount;
+        $this->totalExact = $built->totalExact;
+        $this->builtRowCount = $built->builtRowCount;
+        $this->frame = $built->frame;
+        $this->rowsBefore = $built->rowsBefore;
+        $this->hasRowsAfter = $built->hasRowsAfter;
     }
 
     /**
@@ -237,11 +296,13 @@ final class TableViewportSubscription
         $declared->windowIdentity = $this->windowIdentity;
         $declared->rowDigests = $this->rowDigests;
         $declared->rowAnchors = $this->rowAnchors;
+        $declared->appliedSort = $this->appliedSort;
         $declared->totalCount = $this->totalCount;
         $declared->totalExact = $this->totalExact;
         $declared->hasRowsAfter = $this->hasRowsAfter;
         $declared->builtRowCount = $this->builtRowCount;
         $declared->frame = $this->frame;
+        $declared->rowsBefore = $this->rowsBefore;
         if ($rendered === []) {
             return $declared;
         }
@@ -411,15 +472,49 @@ final class TableViewportSubscription
     /**
      * Whether the server last told this window that unheld rows follow it.
      *
-     * Null is "not said": an inexact total, a total of zero, a window with no order or no limit, a
-     * window built empty, or a build that did not report how many rows stand before it. The client
-     * reads the same three answers off the same rule.
+     * Null is "not said": an inexact total, a total of zero, a window with no limit, a build that
+     * did not report how many rows stand before it, or a window with an order that was built empty.
+     *
+     * This is the word a count moves between two windows, and it is kept apart from the words a
+     * window travels with ({@see self::windowHasRowsBefore()}, {@see self::windowHasRowsAfter()}):
+     * those always say yes or no, this one may not have been said.
      *
      * @return ?bool Whether unheld rows follow the window, or null when the server has not said
      */
     public function hasRowsAfter(): ?bool
     {
         return $this->hasRowsAfter;
+    }
+
+    /**
+     * The word on rows after a window that asked for no order, read off a count.
+     *
+     * Such a window has no place after which a table could be asked for the rows that follow, so
+     * the word is whether the count holds a page past the one the window stands on: the rows before
+     * it, as its build named them, plus its size fall short of the total. The twenty-first row of a
+     * set lights the way forward for a window of twenty, and a set that fits the window does not.
+     *
+     * Null is "not said", on the terms of {@see self::recordTotal()}: an inexact total and a total
+     * of zero carry no word. A window with no limit holds its set and has no page to count, and a
+     * build that did not name its place leaves nothing to count from. A window that has an order is
+     * not answered here at all - its word is settled against the rows it shows.
+     *
+     * @param int $totalCount Total rows matching the filter
+     * @param bool $totalExact Whether that total is the size of the set rather than the ceiling the count stopped at
+     * @return ?bool Whether the count holds rows past the window's page, or null when it cannot say
+     */
+    public function hasRowsAfterByCount(int $totalCount, bool $totalExact): ?bool
+    {
+        if ($this->appliedSort !== null
+            || $this->limit === TableConstants::NO_LIMIT
+            || $this->rowsBefore === null
+            || !$totalExact
+            || $totalCount === 0
+        ) {
+            return null;
+        }
+
+        return $this->rowsBefore + $this->limit < $totalCount;
     }
 
     /**
@@ -583,6 +678,74 @@ final class TableViewportSubscription
     }
 
     /**
+     * Whether rows of the set stand before the window, as its last build left it.
+     *
+     * This is the server's word on the near edge of a window, and it travels with every window: the
+     * tab does not work the edge out for itself. It is the build's answer and is read right after
+     * the build - rows that arrive, change and leave afterwards are not followed here.
+     *
+     * The sources are asked in one order, and the first that answers settles it. An empty set has
+     * no row on either side. A window built empty over a set that is not empty is read off its
+     * address ({@see self::builtEmptyFacing()}). A build that reported its frame says whether a
+     * place stands right before the window. Without a frame an exact total and the number of rows
+     * before the window settle it by count. Failing all of these the answer is the one the server
+     * already gives on whether the window holds the start of the set ({@see self::reachesStart()}).
+     *
+     * No table is asked anything for this word.
+     *
+     * @return bool Whether rows of the set stand before the window
+     */
+    public function windowHasRowsBefore(): bool
+    {
+        if ($this->totalCount === 0) {
+            return false;
+        }
+        if ($this->builtRowCount === 0) {
+            return $this->builtEmptyFacing() === TableAnchorDirection::After;
+        }
+        if ($this->frame !== null) {
+            return $this->frame->before !== null;
+        }
+        if ($this->totalExact && $this->rowsBefore !== null) {
+            return $this->rowsBefore > 0;
+        }
+
+        return !$this->reachesStart();
+    }
+
+    /**
+     * Whether rows of the set stand after the window, as its last build left it.
+     *
+     * The twin of {@see self::windowHasRowsBefore()}, read off the same sources in the same order:
+     * the empty set, the address of a window built empty, the place the frame names right after the
+     * window, the count - the rows before the window plus the rows the build delivered falling short
+     * of an exact total - and at last the answer on whether the window holds the end of the set
+     * ({@see self::reachesEnd()}).
+     *
+     * It is not the word a count moves between two windows ({@see self::hasRowsAfter()}): that one
+     * may be unsaid and this one never is.
+     *
+     * @return bool Whether rows of the set stand after the window
+     */
+    public function windowHasRowsAfter(): bool
+    {
+        if ($this->totalCount === 0) {
+            return false;
+        }
+        if ($this->builtRowCount === 0) {
+            return $this->builtEmptyFacing() === TableAnchorDirection::Before;
+        }
+        if ($this->frame !== null) {
+            return $this->frame->after !== null;
+        }
+        if ($this->totalExact && $this->rowsBefore !== null) {
+            return $this->rowsBefore + $this->builtRowCount < $this->totalCount;
+        }
+
+        return !$this->reachesEnd();
+    }
+
+    /**
      * Digest of one delivered wire row, or null when it cannot be encoded.
      *
      * The freshness list is dropped before the row is hashed. The digest answers one question -
@@ -618,6 +781,26 @@ final class TableViewportSubscription
         return array_slice($rows, 0, $position, preserve_keys: true)
             + $movedRow
             + array_slice($rows, $position, preserve_keys: true);
+    }
+
+    /**
+     * The side a window built empty over a set that is not empty was looking to, or null from the start of the set.
+     *
+     * The rows the window asked for were not there, so none stand on the side its address looked
+     * to, and the set, which is not empty, stands on the opposite one. A window asked forward from
+     * a place, and one that jumped to a numbered page past the first, looked forward. A window asked
+     * back from a place looked back. A window asked from the edge of the set without a place, and
+     * the first numbered page, started the set and found nothing: no row stands on either side.
+     *
+     * @return ?TableAnchorDirection Side the address looked to, or null when the window started the set
+     */
+    private function builtEmptyFacing(): ?TableAnchorDirection
+    {
+        if ($this->pageIndex !== null) {
+            return $this->pageIndex > 0 ? TableAnchorDirection::After : null;
+        }
+
+        return $this->anchor === null ? null : $this->anchorDirection;
     }
 
     /**

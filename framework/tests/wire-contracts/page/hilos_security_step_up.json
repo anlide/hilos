@@ -57,6 +57,8 @@
                 "limit": 2,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "operationKey": "change_email"
                 },

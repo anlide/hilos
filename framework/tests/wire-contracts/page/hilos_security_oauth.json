@@ -55,6 +55,8 @@
                 "limit": 1,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "rowKey": "oauth_redirect_uri"
                 },
@@ -91,6 +93,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "providerKey": "oauth:github"
                 },

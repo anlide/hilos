@@ -71,6 +71,8 @@
                 "limit": 10,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "name": "Helper Bot",
                   "id": 1

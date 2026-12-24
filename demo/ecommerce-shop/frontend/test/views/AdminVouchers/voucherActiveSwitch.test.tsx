@@ -146,6 +146,8 @@ async function mount(admin: boolean) {
               })),
               totalCount: 2,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: anchor,
               lastAnchor: { code: otherVoucher.code, id: otherVoucher.id },
               limit: 25,

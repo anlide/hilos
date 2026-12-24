@@ -1137,6 +1137,8 @@ describe('table viewport send', () => {
                     rows: mismatched ? [{ rowKey: 'wrong', slots: {} }] : [],
                     totalCount: mismatched ? 999 : 0,
                     totalExact: true,
+                    hasRowsBefore: mismatched,
+                    hasRowsAfter: mismatched,
                     limit: 37,
                     sort: [{ field: 'id', direction: 'asc' }],
                     firstAnchor: mismatched ? { id: 1 } : null,
@@ -1189,6 +1191,8 @@ describe('table viewport send', () => {
                     rows: [],
                     totalCount: 0,
                     totalExact: true,
+                    hasRowsBefore: false,
+                    hasRowsAfter: false,
                     limit: 10,
                     sort: [],
                     firstAnchor: null,
@@ -1375,6 +1379,8 @@ describe('table viewport send', () => {
       rows: [{ rowKey: 'initial', slots: {} }],
       totalCount: 1,
       totalExact: true,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
       limit: 10,
       sort: [],
       firstAnchor: null,
@@ -1521,6 +1527,8 @@ describe('table viewport send', () => {
       rows: [{ rowKey: 'first', slots: {} }],
       totalCount: 3,
       totalExact: true,
+      hasRowsBefore: false,
+      hasRowsAfter: true,
       limit: 1,
       sort: [{ field: 'id', direction: 'asc' }],
       firstAnchor: { id: 1 },
@@ -2006,7 +2014,7 @@ describe('page frame buffer', () => {
   const WINDOW_ANSWER =
     '{"type":"page_response","data":{"page":"hilos_settings","payload":{"windows":' +
     '{"settings":{"filter":{},"rows":[],"sort":[],"limit":10,"totalCount":0,"totalExact":true,' +
-    '"firstAnchor":null,"lastAnchor":null}}}}}'
+    '"hasRowsBefore":false,"hasRowsAfter":false,"firstAnchor":null,"lastAnchor":null}}}}}'
 
   function connected(): HilosConnection {
     const { connection } = createConnection({ projectSchemas: PAGE_SCHEMAS })
@@ -2197,6 +2205,8 @@ describe('page frame buffer', () => {
               limit: 10,
               totalCount: 0,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
             },

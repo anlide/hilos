@@ -76,6 +76,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "columnKey": "hilos_user.last_activity"
                 },

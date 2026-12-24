@@ -152,6 +152,7 @@ export function checkWindow<R extends { rowKey: string }>(
       filter,
       [],
       0,
+      { hasRowsBefore: false, hasRowsAfter: false },
     )
     expect(table.controller.frame.body.get()).toBe('rows')
     expect(table.controller.rows.get().map((entry) => entry.row)).toEqual(rows)

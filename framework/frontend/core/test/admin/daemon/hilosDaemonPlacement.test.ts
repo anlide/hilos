@@ -738,6 +738,8 @@ describe('Placement table address', () => {
       rows: [rawRow('x', { agentType: 'x' })],
       totalCount: 1,
       totalExact: true,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
       firstAnchor: null,
       lastAnchor: null,
       limit: 25,

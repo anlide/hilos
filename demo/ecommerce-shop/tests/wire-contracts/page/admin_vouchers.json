@@ -43,6 +43,8 @@
                 "limit": 0,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "code": "HIL2595QUIET", "id": 12 },
                 "lastAnchor": { "code": "HIL2595SPRING", "id": 11 },
                 "rowsBefore": 0

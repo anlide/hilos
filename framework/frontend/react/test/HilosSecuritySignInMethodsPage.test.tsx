@@ -92,6 +92,9 @@ function makeConnection(): {
                 slots: { method },
               })),
               totalCount: slots.length,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
+              sort: [],
             },
           })
         }

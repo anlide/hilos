@@ -130,6 +130,8 @@ function seededContext(initial: HilosMaintenanceNodeRow[] = []) {
           rows: rows.map(wireRow),
           totalCount: rows.length,
           totalExact: true,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
           firstAnchor: rows.length
             ? { nodeName: rows[0].nodeName, nodeId: rows[0].nodeId }
             : null,

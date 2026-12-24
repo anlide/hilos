@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, type App } from 'vue'
 import {
   registerTableFooterCases,
@@ -71,4 +71,4 @@ async function mountFooter(input: TableFooterInput): Promise<TableFooterView> {
   }
 }
 
-registerTableFooterCases('Vue', { describe, it, expect }, mountFooter)
+registerTableFooterCases('Vue', { describe, it, expect, vi }, mountFooter)

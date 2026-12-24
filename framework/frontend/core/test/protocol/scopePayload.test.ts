@@ -163,6 +163,8 @@ describe('scopePayloadSchema', () => {
       limit: 2,
       totalCount: 0,
       totalExact: true,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
       firstAnchor: null,
       lastAnchor: null,
     }

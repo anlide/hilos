@@ -42,6 +42,7 @@
                   } }
                 }],
                 "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "hasRowsBefore": false, "hasRowsAfter": false,
                 "firstAnchor": { "rowKey": "REGION" }, "lastAnchor": { "rowKey": "REGION" }, "rowsBefore": 0
               }
             }

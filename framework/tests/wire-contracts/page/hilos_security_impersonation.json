@@ -105,6 +105,8 @@
                 "limit": 7,
                 "totalCount": 7,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "rowKey": "auth.impersonation.allowed"
                 },

@@ -140,6 +140,10 @@ final class BrowserContextTableWindowTest extends TestCase
                 TableWindowSignalData::totalCount => 3,
                 TableWindowSignalData::totalExact => true,
                 TableWindowSignalData::limit => 1,
+                // The middle row of three: its build framed it by a place on either side.
+                TableWindowSignalData::hasRowsBefore => true,
+                TableWindowSignalData::hasRowsAfter => true,
+                TableWindowSignalData::sort => [],
                 TableWindowSignalData::firstAnchor => ['key' => 'b'],
                 TableWindowSignalData::lastAnchor => ['key' => 'b'],
                 TableWindowSignalData::rowsBefore => 1,
@@ -185,6 +189,64 @@ final class BrowserContextTableWindowTest extends TestCase
         $this->assertInstanceOf(TableWindowSignalData::class, $signal->data->data);
         $this->assertSame([], $signal->data->data->rows);
         $this->assertSame(3, $signal->data->data->rowsBefore);
+        // An empty window reports no frame; asked forward from a place, it has the set behind it and nothing ahead.
+        $this->assertTrue($signal->data->data->hasRowsBefore);
+        $this->assertFalse($signal->data->data->hasRowsAfter);
+    }
+
+    /**
+     * @param int $limit Window size
+     * @param ?string $after Key of the row the window is asked forward from, or null for the start of the set
+     * @param bool $before Whether the frame says rows stand before the window
+     * @param bool $following Whether the frame says rows stand after the window
+     */
+    #[DataProvider('windowsOverThreeRows')]
+    public function testTheWindowFrameSaysWhichOfItsSidesHasRowsStandingBeyondIt(
+        int $limit,
+        ?string $after,
+        bool $before,
+        bool $following,
+    ): void {
+        Hilos::$sr = new SignalRouter();
+        Hilos::$sr->subscribeToPage(
+            TableWindowUnitBrowserContext::PAGE,
+            new WebSocketPageSubscribeSignalDTO('ak-1', TableWindowUnitBrowserContext::PAGE),
+        );
+        Hilos::$table = new TableWindowUnitTableContext([
+            new TableWindowUnitRow('a', 'Alpha'),
+            new TableWindowUnitRow('b', 'Beta'),
+            new TableWindowUnitRow('c', 'Gamma'),
+        ]);
+        Hilos::$table->configure();
+
+        new TableWindowUnitBrowserContext()->sendTableWindow(
+            TableWindowUnitBrowserContext::PAGE,
+            'ak-1',
+            new TableViewportSubscription(
+                tableKey: TableWindowUnitTable::TABLE,
+                limit: $limit,
+                anchor: $after === null ? null : new TableAnchorDTO(['key' => $after]),
+            ),
+        );
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertInstanceOf(WebSocketSignalData::class, $signal?->data);
+        $this->assertInstanceOf(TableWindowSignalData::class, $signal->data->data);
+        $this->assertSame($before, $signal->data->data->hasRowsBefore);
+        $this->assertSame($following, $signal->data->data->hasRowsAfter);
+    }
+
+    /**
+     * @return array<string, array{int, ?string, bool, bool}> Windows over a set of three rows, with the words each travels with
+     */
+    public static function windowsOverThreeRows(): array
+    {
+        return [
+            'the first page of two' => [2, null, false, true],
+            'the last row, asked forward' => [2, 'b', true, false],
+            'a window the whole set fits' => [3, null, false, false],
+            'a full window that ends the set' => [2, 'a', true, false],
+        ];
     }
 
     public function testSendTableWindowRefusesATableThatIsNotServed(): void

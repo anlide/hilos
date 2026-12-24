@@ -301,6 +301,8 @@ final class HilosChangeLogTableColumnsTableTest extends TestCase
             $first = $table->getPage(new TableQueryDTO(sort: $sort, limit: 1, filter: ['table' => 'sample']));
             self::assertSame(['z_first'], self::keys($first->rows));
             self::assertSame(['name' => 'z_first'], $first->lastAnchor?->toArray());
+            self::assertNotNull($first->appliedQuery);
+            self::assertNull($first->appliedQuery->sort);
             $next = $table->getPage(new TableQueryDTO(
                 sort: $sort, limit: 1, filter: ['table' => 'sample'], anchor: $first->lastAnchor, shownFields: ['name'],
             ));

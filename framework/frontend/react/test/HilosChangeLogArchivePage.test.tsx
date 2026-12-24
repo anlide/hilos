@@ -202,6 +202,8 @@ function mountPage({
                 rows: windowRows,
                 totalCount: windowRows.length,
                 totalExact: true,
+                hasRowsBefore: false,
+                hasRowsAfter: false,
                 firstAnchor: null,
                 lastAnchor: null,
                 offset: 0,

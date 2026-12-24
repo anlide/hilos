@@ -213,16 +213,84 @@ final class BrowserContextViewportCountTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
+    public function testTheCountOfAWindowWithNoOrderSaysAPageFollowsOnceTheSetOutgrowsTheWindow(): void
+    {
+        // Ten rows fit a window of ten that starts the set; the eleventh is a page of its own.
+        $viewport = $this->searchingViewport(10, rowsBefore: 0);
+        $context = $this->boot($viewport, inSet: ['alpha', 'delta']);
+
+        $this->assertFalse($viewport->hasRowsAfter());
+
+        $context->record(SourceChange::dbCreated(CountingUnitTable::SOURCE_KEY, 'delta', ['key' => 'delta']));
+        $context->flushToSignalRouter();
+
+        $count = $this->nextCount();
+        $this->assertSame(11, $count->totalCount);
+        $this->assertSame(2, $count->pageCount);
+        $this->assertTrue($count->hasRowsAfter);
+        $this->assertTrue($viewport->hasRowsAfter());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testTheCountOfAWindowWithNoOrderSaysNoPageFollowsOnceTheSetFitsTheWindow(): void
+    {
+        $viewport = $this->searchingViewport(11, window: ['alpha', 'beta'], rowsBefore: 0);
+        $context = $this->boot($viewport, inSet: ['alpha']);
+
+        $this->assertTrue($viewport->hasRowsAfter());
+
+        $context->record(SourceChange::dbDeleted(CountingUnitTable::SOURCE_KEY, 'beta'));
+        $context->flushToSignalRouter();
+
+        $count = $this->nextCount();
+        $this->assertSame(10, $count->totalCount);
+        $this->assertFalse($count->hasRowsAfter);
+        $this->assertFalse($viewport->hasRowsAfter());
+    }
+
+    public function testARecountThatMovesNeitherTheTotalNorTheWordOfAWindowWithNoOrderSendsNothing(): void
+    {
+        // The build already recorded the word this count would bring, so the same number is not news.
+        $viewport = $this->searchingViewport(40, rowsBefore: 0);
+        $context = $this->boot($viewport, inSet: ['alpha'], totalCount: 40);
+
+        $context->record(SourceChange::dbUpdated(CountingUnitTable::SOURCE_KEY, 'gamma', ['label' => 'Gamma']));
+        $context->flushToSignalRouter();
+
+        $this->assertSame(1, $this->table()->queryCount);
+        $this->assertTrue($viewport->hasRowsAfter());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testTheCountOfAWindowWithNoOrderThatDoesNotKnowItsPlaceCarriesNoWord(): void
+    {
+        $viewport = $this->searchingViewport(10);
+        $context = $this->boot($viewport, inSet: ['alpha', 'delta']);
+
+        $context->record(SourceChange::dbCreated(CountingUnitTable::SOURCE_KEY, 'delta', ['key' => 'delta']));
+        $context->flushToSignalRouter();
+
+        $count = $this->nextCount();
+        $this->assertSame(11, $count->totalCount);
+        $this->assertNull($count->hasRowsAfter);
+        $this->assertNull($viewport->hasRowsAfter());
+    }
+
     /**
      * Builds a viewport whose window is addressed under an active search.
      *
      * @param int $totalCount Total recorded for the window
      * @param list<string> $window Row-id keys the connection is holding
      * @param bool $totalExact Whether the recorded total is the size of the set
+     * @param ?int $rowsBefore Rows the build named before the window, or null when it named no place
      * @return TableViewportSubscription Recorded viewport
      */
-    private function searchingViewport(int $totalCount, array $window = ['alpha'], bool $totalExact = true): TableViewportSubscription
-    {
+    private function searchingViewport(
+        int $totalCount,
+        array $window = ['alpha'],
+        bool $totalExact = true,
+        ?int $rowsBefore = null,
+    ): TableViewportSubscription {
         $viewport = new TableViewportSubscription(
             tableKey: CountingUnitTable::TABLE,
             filter: [TableConstants::FILTER_KEY_SEARCH => 'a'],
@@ -235,7 +303,7 @@ final class BrowserContextViewportCountTest extends TestCase
                 $window,
             ),
         );
-        $viewport->recordWindow($window, $totalCount, $totalExact);
+        $viewport->recordWindow($window, $totalCount, $totalExact, rowsBefore: $rowsBefore);
 
         return $viewport;
     }
@@ -278,10 +346,10 @@ final class BrowserContextViewportCountTest extends TestCase
         return $table;
     }
 
-    /** @return SignalDTO Exact count signal after a recount */
+    /** @return SignalDTO Exact count signal after a recount of a window with no order that starts the set */
     private function exactRecountSignal(): SignalDTO
     {
-        $viewport = $this->searchingViewport(40);
+        $viewport = $this->searchingViewport(40, rowsBefore: 0);
         $context = $this->boot($viewport, inSet: ['alpha'], totalCount: 41);
 
         $context->record(SourceChange::dbUpdated(CountingUnitTable::SOURCE_KEY, 'gamma', ['label' => 'Gamma']));
@@ -293,6 +361,7 @@ final class BrowserContextViewportCountTest extends TestCase
         $this->assertSame(41, $count->totalCount);
         $this->assertTrue($count->totalExact);
         $this->assertSame(5, $count->pageCount);
+        $this->assertTrue($count->hasRowsAfter);
         $this->assertSame(41, $viewport->totalCount());
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
 

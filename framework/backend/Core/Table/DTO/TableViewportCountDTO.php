@@ -24,8 +24,11 @@ use Hilos\Core\Table\TableConstants;
  * would read as a table with no pages at all.
  *
  * hasRowsAfter says whether rows remain after this window that it does not already hold.
- * It is absent when the server did not settle that question, with a total of zero, and with an
- * inexact total: a count stopped at the ceiling cannot establish where the set ends.
+ * A window that has an order is answered against the rows it shows. A window served in no order
+ * has no such edge to ask about, and its word is read off the count: whether the total holds a
+ * page past the one the window stands on. The key is absent when the server did not settle that
+ * question, with a total of zero, and with an inexact total: a count stopped at the ceiling
+ * cannot establish where the set ends.
  */
 final class TableViewportCountDTO extends BaseDTO implements SignalDataInterface
 {

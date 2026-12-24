@@ -1990,6 +1990,27 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
+    public function testAWindowWithNoOrderThatKnowsItsPlaceTakesNoRowOfItsOwnEither(): void
+    {
+        $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, self::anchorsAt(['alpha']), null, 0);
+        $context = $this->bootWithViewport(
+            [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
+            $viewport,
+        );
+
+        $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['key' => 'beta', 'label' => 'Beta']));
+        $context->flushToSignalRouter();
+
+        // The word such a window holds - no page after it, by its count - is not a tail to append
+        // at: the row still arrives as a number, and the number says the set still fits the window.
+        $count = $this->nextCount();
+        $this->assertSame(2, $count->totalCount);
+        $this->assertFalse($count->hasRowsAfter);
+        $this->assertFalse($viewport->hasRow('beta'));
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
     public function testAWindowWhoseTableWillNotAnswerTakesNoRowOfItsOwn(): void
     {
         $viewport = new TableViewportSubscription(
@@ -2866,6 +2887,29 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'zed', ['label' => 'Beta']));
         $context->flushToSignalRouter();
 
+        $this->assertFalse($viewport->hasRow('zed'));
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testAWindowWithNoOrderToldThatAPageFollowsIsStillToldNothingAboutAnEditedRow(): void
+    {
+        // Two rows of three in a window of two that starts the set: by its count a page follows.
+        $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 2);
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 3, true, [], null, 0);
+        $context = $this->bootWithViewport(
+            [self::row('alpha', 'Alpha'), self::row('gamma', 'Gamma'), self::row('zed', 'Beta')],
+            $viewport,
+        );
+
+        $this->assertTrue($viewport->hasRowsAfter());
+
+        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'zed', ['label' => 'Beta']));
+        $context->flushToSignalRouter();
+
+        // The word is the count's and names no edge, so an edit outside the window asks for no recount.
+        $table = Hilos::$table?->get(ViewportDeltaUnitTable::TABLE);
+        $this->assertInstanceOf(ViewportDeltaUnitTable::class, $table);
+        $this->assertSame([], $table->queries);
         $this->assertFalse($viewport->hasRow('zed'));
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }

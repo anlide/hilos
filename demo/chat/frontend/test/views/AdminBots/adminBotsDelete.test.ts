@@ -234,6 +234,8 @@ async function emitBotsPageResponse(rows: BotSeed[]) {
             rows: rows.map((row) => wireRow(row)),
             totalCount: rows.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: rows[0]
               ? { name: rows[0].name, id: rows[0].id }
               : null,

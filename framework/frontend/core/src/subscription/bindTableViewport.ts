@@ -43,6 +43,7 @@ import { subscribeSignal, type WritableSignal } from '../state/signal.js'
 import {
   type TableSortOrder,
   type TableViewportDelta,
+  type TableWindowEdges,
   type TableWindowSink,
 } from '../table/TableViewportController.js'
 import { type HilosTableProgressFrame } from '../table/tableProgress.js'
@@ -209,6 +210,9 @@ export function bindTableViewportInternal(
         const rows = normalizeRows(scope, data.rows, isCurrent)
         if (!rows || sink.acceptsWindowResponse?.(data.requestId) === false)
           return
+        // The frame names the order it ran in, which may be narrower than the one the
+        // descriptor asked for.
+        const sort = toSortOrder(data.sort)
         if (retained?.descriptor && sink.descriptor() === null) {
           sink.ingestSubscriptionWindow(
             rows,
@@ -217,10 +221,11 @@ export function bindTableViewportInternal(
             data.firstAnchor,
             data.lastAnchor,
             data.limit,
-            toSortOrder(retained.descriptor.sort),
+            sort,
             retained.descriptor.filter,
             [],
             data.rowsBefore ?? null,
+            toEdges(data),
           )
           return
         }
@@ -234,6 +239,8 @@ export function bindTableViewportInternal(
           data.limit,
           data.rowsBefore ?? null,
           data.requestId,
+          toEdges(data),
+          { sort },
         )
       })
     })
@@ -335,10 +342,11 @@ export function bindTableViewportInternal(
               window.firstAnchor,
               window.lastAnchor,
               correction?.limit ?? window.limit,
-              correction ? correction.sort : toSortOrder(controls.sort),
+              correction ? correction.sort : toSortOrder(window.sort),
               controls.filter,
               recovery ? [] : toProgressFrames(section?.progress),
               window.rowsBefore ?? null,
+              toEdges(window),
             )
           } else {
             sink.ingestWindow(
@@ -349,6 +357,9 @@ export function bindTableViewportInternal(
               window.lastAnchor,
               window.limit,
               window.rowsBefore ?? null,
+              undefined,
+              toEdges(window),
+              { sort: toSortOrder(window.sort) },
             )
           }
         }
@@ -610,6 +621,19 @@ function toProgressFrames(
   return (progress ?? [])
     .filter((bar) => bar.scope !== 'row' || bar.rowKey !== undefined)
     .map(toProgressFrame)
+}
+
+/**
+ * Read the server's word on the two edges of a window off the frame or section carrying it.
+ *
+ * @param window The window as it arrived.
+ * @return The two words, in the shape the controller takes them.
+ */
+function toEdges(window: TableWindowEdges): TableWindowEdges {
+  return {
+    hasRowsBefore: window.hasRowsBefore,
+    hasRowsAfter: window.hasRowsAfter,
+  }
 }
 
 /**

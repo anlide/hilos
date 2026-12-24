@@ -98,6 +98,9 @@ function harness() {
             firstAnchor: null,
             lastAnchor: null,
             limit: 25,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         } as never)
     },

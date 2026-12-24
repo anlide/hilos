@@ -39,6 +39,7 @@
                   }
                 }],
                 "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "hasRowsBefore": false, "hasRowsAfter": false,
                 "firstAnchor": { "rowKey": "room:12" }, "lastAnchor": { "rowKey": "room:12" }, "rowsBefore": 0
               }
             }

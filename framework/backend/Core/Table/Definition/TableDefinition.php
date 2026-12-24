@@ -573,7 +573,12 @@ abstract class TableDefinition implements ArrayAccess
         $this->holdSearchFields($rows, $query);
 
         return InMemoryTableFilter::apply(
-            $rows, $query, $keyField, $this->inMemoryNullsLast(), $this->inMemoryCompareComponent(...),
+            $rows,
+            $query,
+            $keyField,
+            $this->inMemoryNullsLast(),
+            $this->inMemoryCompareComponent(...),
+            checkSortFields: $query->sort !== null && $this->sortableFields() === [],
         );
     }
 
@@ -724,7 +729,7 @@ abstract class TableDefinition implements ArrayAccess
      * and no others.
      *
      * @param TableQueryDTO $query Window query parameters
-     * @return TableSnapshotDTO Window snapshot with typed rows and metadata
+     * @return TableSnapshotDTO Window snapshot with typed rows, metadata and the query used to build it
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws HilosException When the concrete table cannot read its row source
      */
@@ -733,25 +738,8 @@ abstract class TableDefinition implements ArrayAccess
         $sortableFields = $this->sortableFields();
         $sort = TableSortWhitelist::holdComposite($query->sort, $this->sortOrders(), $sortableFields, static::class);
         $sort = TableSortWhitelist::resolve($sort, $sortableFields, static::class);
-        if ($query->shownFields !== null) {
-            // The window of a viewer of the admin view mode already comes without the order over a field
-            // hidden from them; this is the second lock, for a query that did not come through it (HIL-1250).
-            $sort = $sort?->within($query->shownFields);
-        }
-        if ($sort !== $query->sort) {
-            $query = new TableQueryDTO(
-                search: $query->search,
-                sort: $sort,
-                limit: $query->limit,
-                filter: $query->filter,
-                anchor: $query->anchor,
-                anchorDirection: $query->anchorDirection,
-                pageIndex: $query->pageIndex,
-                shownFields: $query->shownFields,
-            );
-        }
-
-        $result = $this->query($this->scopeSearch($query));
+        $query = $this->scopeSearch($query->withVisibleSort($sort));
+        $result = $this->query($query);
 
         return new TableSnapshotDTO(
             rows: $this->makeRows($result->rows),
@@ -762,6 +750,7 @@ abstract class TableDefinition implements ArrayAccess
             lastAnchor: $result->lastAnchor,
             rowsBefore: $result->rowsBefore,
             frame: $result->frame,
+            appliedQuery: $result->appliedQuery ?? $query,
         );
     }
 

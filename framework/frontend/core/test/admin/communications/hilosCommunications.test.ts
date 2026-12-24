@@ -416,6 +416,8 @@ describe('createHilosChannelFields', () => {
                 sort: [],
                 totalCount: 1,
                 totalExact: true,
+                hasRowsBefore: false,
+                hasRowsAfter: false,
                 firstAnchor: { key: rowKey },
                 lastAnchor: { key: rowKey },
                 limit: 10,

@@ -85,6 +85,8 @@ function makeConnection(): {
                   rows: [],
                   totalCount: 0,
                   totalExact: true,
+                  hasRowsBefore: false,
+                  hasRowsAfter: false,
                   limit: 25,
                   sort: [{ field: 'bytes', direction: 'desc' }],
                   firstAnchor: null,
@@ -136,6 +138,9 @@ function makeConnection(): {
               slots: { stream: slot },
             })),
             totalCount: rows.length,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         })
       }

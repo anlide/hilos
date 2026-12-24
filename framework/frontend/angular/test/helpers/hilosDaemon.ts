@@ -213,6 +213,8 @@ export function daemonHarness<T>(
                   rows,
                   totalCount: rows.length,
                   totalExact: true,
+                  hasRowsBefore: false,
+                  hasRowsAfter: false,
                   firstAnchor: null,
                   lastAnchor: null,
                   limit: 25,
@@ -237,6 +239,9 @@ export function daemonHarness<T>(
           firstAnchor: null,
           lastAnchor: null,
           limit: 25,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
+          sort: sendViewport.mock.calls.at(-1)?.[2].sort ?? [],
         },
       })
       fixture.detectChanges()

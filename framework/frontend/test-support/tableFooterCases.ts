@@ -14,7 +14,7 @@ export interface TableFooterView {
   unmount(): Promise<void> | void
 }
 
-type Runner = Pick<typeof Vitest, 'describe' | 'it' | 'expect'>
+type Runner = Pick<typeof Vitest, 'describe' | 'it' | 'expect' | 'vi'>
 type Mount = (input: TableFooterInput) => Promise<TableFooterView>
 interface FooterFixture {
   controller: TableViewportController<unknown>
@@ -27,10 +27,10 @@ interface Resources {
 
 const FRAME = { title: 'Backups', columns: [{ key: 'name', label: 'Name' }] }
 
-function window(size: number): TableRow[] {
+function window(size: number, offset = 0): TableRow[] {
   return Array.from({ length: size }, (_unused, index) => ({
-    rowKey: `row-${index}`,
-    slots: { name: `Row ${index}` },
+    rowKey: `row-${index + offset}`,
+    slots: { name: `Row ${index + offset}` },
   }))
 }
 
@@ -38,8 +38,11 @@ function window(size: number): TableRow[] {
 function ingestPage(
   controller: TableViewportController<unknown>,
   totalCount: number,
+  pageIndex = 0,
+  requestId?: string,
 ): void {
-  const rows = window(20)
+  const rows = window(20, pageIndex * 20)
+  const rowsBefore = pageIndex * 20
   controller.ingestWindow(
     rows,
     totalCount,
@@ -47,6 +50,12 @@ function ingestPage(
     { rowKey: rows[0]?.rowKey },
     { rowKey: rows[rows.length - 1]?.rowKey },
     20,
+    rowsBefore,
+    requestId,
+    {
+      hasRowsBefore: rowsBefore > 0,
+      hasRowsAfter: rowsBefore + rows.length < totalCount,
+    },
   )
 }
 
@@ -134,6 +143,11 @@ async function withResources(
         errors.push(error)
       }
     }
+    try {
+      runner.vi.useRealTimers()
+    } catch (error) {
+      errors.push(error)
+    }
   }
   if (errors.length === 1) throw errors[0]
   if (errors.length > 1)
@@ -146,7 +160,7 @@ export function registerTableFooterCases(
   runner: Runner,
   mount: Mount,
 ): void {
-  const { describe, it, expect } = runner
+  const { describe, it, expect, vi } = runner
   function scenario(
     name: string,
     steps: (resources: Resources) => Promise<void>,
@@ -181,7 +195,7 @@ export function registerTableFooterCases(
         ingestPage(fixture.controller, 128)
         const view = await resources.mount(fixture)
         await view.change(() => button(view.root, 'hilos-table-next').click())
-        await view.change(() => ingestPage(fixture.controller, 128))
+        await view.change(() => ingestPage(fixture.controller, 128, 1))
         expect(count(view.root)).toBe('21 – 40 of 128')
       },
     )
@@ -194,6 +208,8 @@ export function registerTableFooterCases(
         const view = await resources.mount(fixture)
         expect(byId(view.root, 'hilos-table-count')).toBeNull()
         expect(byId(view.root, 'hilos-table-prev')).toBeNull()
+        expect(byId(view.root, 'hilos-table-next')).toBeNull()
+        expect(view.root.querySelector('[aria-label="Pagination"]')).toBeNull()
       },
     )
 
@@ -276,13 +292,33 @@ export function registerTableFooterCases(
       async (resources) => {
         const fixture = resources.create()
         const { controller } = fixture
-        controller.ingestWindow(window(20), 21, true, null, null, 20)
+        controller.ingestWindow(
+          window(20),
+          21,
+          true,
+          { rowKey: 'row-0' },
+          { rowKey: 'row-19' },
+          20,
+          0,
+          undefined,
+          { hasRowsBefore: false, hasRowsAfter: true },
+        )
         const view = await resources.mount(fixture)
         expect(button(view.root, 'hilos-table-prev').disabled).toBe(true)
         expect(button(view.root, 'hilos-table-next').disabled).toBe(false)
         await view.change(() => {
           controller.setPage(1)
-          controller.ingestWindow(window(1), 21, true, null, null, 20)
+          controller.ingestWindow(
+            window(1, 20),
+            21,
+            true,
+            { rowKey: 'row-20' },
+            { rowKey: 'row-20' },
+            20,
+            20,
+            fixture.sent.at(-1)?.requestId,
+            { hasRowsBefore: true, hasRowsAfter: false },
+          )
         })
         expect(button(view.root, 'hilos-table-next').disabled).toBe(true)
       },
@@ -323,7 +359,17 @@ export function registerTableFooterCases(
       'D10 offers no page numbers while the count stands at its ceiling',
       async (resources) => {
         const fixture = resources.create()
-        fixture.controller.ingestWindow(window(20), 500, false, null, null, 20)
+        fixture.controller.ingestWindow(
+          window(20),
+          500,
+          false,
+          { rowKey: 'row-0' },
+          { rowKey: 'row-19' },
+          20,
+          0,
+          undefined,
+          { hasRowsBefore: false, hasRowsAfter: true },
+        )
         const view = await resources.mount(fixture)
         expect(pageNumbers(view.root)).toEqual([])
         expect(button(view.root, 'hilos-table-prev').textContent?.trim()).toBe(
@@ -405,7 +451,7 @@ export function registerTableFooterCases(
         const view = await resources.mount(fixture)
         await view.change(() => button(view.root, 'hilos-table-next').click())
         expect(fixture.sent).toHaveLength(1)
-        await view.change(() => ingestPage(fixture.controller, 128))
+        await view.change(() => ingestPage(fixture.controller, 128, 1))
         await view.change(() => button(view.root, 'hilos-table-prev').click())
         expect(fixture.sent).toHaveLength(2)
       },
@@ -459,6 +505,113 @@ export function registerTableFooterCases(
         expect(controller.pendingCount.get()).toBe(0)
         expect(controller.rows.get()[0]?.placeholder).toBe(true)
         expect(count(view.root)).toBe('0 – 0 of 0')
+      },
+    )
+
+    scenario(
+      'D18 counts an empty page and leaves every page number available',
+      async (resources) => {
+        const fixture = resources.create()
+        ingestPage(fixture.controller, 21)
+        fixture.controller.setPage(1)
+        const requestId = fixture.sent.at(-1)?.requestId
+        fixture.controller.ingestWindow(
+          [],
+          21,
+          true,
+          null,
+          null,
+          20,
+          20,
+          requestId,
+          { hasRowsBefore: true, hasRowsAfter: false },
+        )
+        const view = await resources.mount(fixture)
+        expect(count(view.root)).toBe('0 – 0 of 21')
+        expect(button(view.root, 'hilos-table-prev').disabled).toBe(false)
+        expect(button(view.root, 'hilos-table-next').disabled).toBe(true)
+        expect(pageNumbers(view.root)).toEqual(['1', '2'])
+        for (const number of ['1', '2']) {
+          const page = button(view.root, `hilos-table-page-${number}`)
+          expect(page.disabled).toBe(false)
+          expect(page.getAttribute('aria-current')).toBeNull()
+        }
+      },
+    )
+
+    scenario(
+      'D19 draws the pager when the controller offers a next window inside one counted page',
+      async (resources) => {
+        const fixture = resources.create()
+        fixture.controller.ingestWindow(
+          window(1),
+          1,
+          true,
+          { rowKey: 'row-0' },
+          { rowKey: 'row-0' },
+          20,
+          0,
+          undefined,
+          { hasRowsBefore: false, hasRowsAfter: true },
+        )
+        const view = await resources.mount(fixture)
+        expect(count(view.root)).toBe('1 – 1 of 1')
+        expect(button(view.root, 'hilos-table-next').disabled).toBe(false)
+        expect(fixture.sent).toEqual([])
+
+        await view.change(() => button(view.root, 'hilos-table-next').click())
+        expect(fixture.sent.at(-1)).toMatchObject({
+          anchor: { rowKey: 'row-0' },
+          anchorDirection: 'after',
+          pageIndex: null,
+        })
+      },
+    )
+
+    scenario(
+      'D20 hides a retained footer during a delayed next window and restores it on reply',
+      async (resources) => {
+        vi.useFakeTimers()
+        const fixture = resources.create()
+        const { controller, sent } = fixture
+        ingestPage(controller, 128)
+        const view = await resources.mount(fixture)
+        expect(controller.frame.body.get()).toBe('rows')
+        expect(count(view.root)).toBe('1 – 20 of 128')
+        expect(button(view.root, 'hilos-table-next').disabled).toBe(false)
+
+        await view.change(() => button(view.root, 'hilos-table-next').click())
+        expect(controller.frame.body.get()).toBe('rows')
+        expect(count(view.root)).toBe('1 – 20 of 128')
+        const request = sent.at(-1)
+        expect(request).toMatchObject({
+          anchor: { rowKey: 'row-19' },
+          anchorDirection: 'after',
+          pageIndex: null,
+        })
+        expect(request?.requestId).toBeDefined()
+
+        await view.change(() => vi.advanceTimersByTime(399))
+        expect(controller.frame.body.get()).toBe('rows')
+        expect(count(view.root)).toBe('1 – 20 of 128')
+
+        await view.change(() => vi.advanceTimersByTime(1))
+        expect(controller.frame.body.get()).toBe('loading')
+        expect(controller.frame.footer.get()).toMatchObject({
+          firstRow: 1,
+          lastRow: 20,
+        })
+        expect(count(view.root)).toBeUndefined()
+        expect(view.root.querySelector('[aria-label="Pagination"]')).toBeNull()
+
+        await view.change(() =>
+          ingestPage(controller, 128, 1, request?.requestId),
+        )
+        expect(controller.frame.body.get()).toBe('rows')
+        expect(count(view.root)).toBe('21 – 40 of 128')
+        expect(
+          view.root.querySelector('[aria-label="Pagination"]'),
+        ).not.toBeNull()
       },
     )
   })

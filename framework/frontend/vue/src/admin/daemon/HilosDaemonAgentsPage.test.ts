@@ -106,6 +106,9 @@ function harness() {
               slots: { agent },
             })),
             totalCount: rows.length,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         })
       }
@@ -371,6 +374,9 @@ function restartHarness(clustered = false, placement = 'node', viewer = false) {
               },
             ],
         totalCount: absent ? 0 : 1,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       },
     })
   window()

@@ -304,6 +304,8 @@ describe('hilosAnalyticsBrowserSessions viewport', () => {
           limit: 25,
           totalCount: 0,
           totalExact: true,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
           firstAnchor: null,
           lastAnchor: null,
           rowsBefore: 0,

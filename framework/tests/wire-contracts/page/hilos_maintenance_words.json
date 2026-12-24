@@ -70,6 +70,8 @@
                 "limit": 25,
                 "totalCount": 3,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "operation": "default" },
                 "lastAnchor": { "operation": "restore" },
                 "rowsBefore": 0

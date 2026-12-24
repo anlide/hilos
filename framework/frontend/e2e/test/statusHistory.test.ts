@@ -40,13 +40,18 @@ const catalog = {
   components: [{ componentKey: 'settings', name: 'Settings library' }],
 }
 const row = (fact = incident) => ({ rowKey: fact.id, slots: { history: fact } })
-const window = (rows = [row(), row(maintenance)]) => ({
+const counts = (rows = [row(), row(maintenance)]) => ({
   rows,
   totalCount: rows.length,
   totalExact: true,
   limit: 25,
   firstAnchor: null,
   lastAnchor: null,
+})
+const window = (rows?: ReturnType<typeof row>[]) => ({
+  ...counts(rows),
+  hasRowsBefore: false,
+  hasRowsAfter: false,
 })
 const opening = (data: unknown = catalog, rows = window().rows) => ({
   type: 'page_response',
@@ -76,7 +81,7 @@ const update = (type = 'table_window', extra = {}) => ({
   data: {
     page: 'hilos_status_history',
     tableKey: 'hilosStatusHistory',
-    ...window(),
+    ...(type === 'table_window' ? { ...window(), sort: [] } : counts()),
     ...extra,
   },
 })

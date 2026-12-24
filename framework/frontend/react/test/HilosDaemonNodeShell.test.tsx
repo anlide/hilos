@@ -713,6 +713,8 @@ describe('HilosDaemonNodeShell', () => {
               rows,
               totalCount: 1,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               limit: 25,
@@ -733,6 +735,9 @@ describe('HilosDaemonNodeShell', () => {
           firstAnchor: null,
           lastAnchor: null,
           limit: 25,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
+          sort: [],
           rowsBefore: 0,
         },
       })

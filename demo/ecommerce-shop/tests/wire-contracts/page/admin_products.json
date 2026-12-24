@@ -56,6 +56,8 @@
                 "limit": 0,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "id": 31 },
                 "lastAnchor": { "id": 31 },
                 "rowsBefore": 0

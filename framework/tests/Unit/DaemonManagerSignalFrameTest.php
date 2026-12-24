@@ -154,6 +154,8 @@ final class DaemonManagerSignalFrameTest extends TestCase
             TableWindowSignalData::limit => 20,
             TableWindowSignalData::totalCount => 0,
             TableWindowSignalData::totalExact => true,
+            TableWindowSignalData::hasRowsBefore => false,
+            TableWindowSignalData::hasRowsAfter => false,
             TableWindowSignalData::firstAnchor => null,
             TableWindowSignalData::lastAnchor => null,
             TableWindowSignalData::rowsBefore => 0,
@@ -250,7 +252,7 @@ final class DaemonManagerSignalFrameTest extends TestCase
             [HilosIntegrationsServiceKeysTableRow::sectionParams] = ['first'];
         unset($rows['missing field'][PagePayload::slots][HilosIntegrationsServiceKeysTable::ROW_SLOT]
             [HilosIntegrationsServiceKeysTableRow::sectionParams]);
-        $window = new TableWindowSignalData($page, $table, array_values($rows), count($rows), true, 20, rowsBefore: 0);
+        $window = new TableWindowSignalData($page, $table, array_values($rows), count($rows), true, 20, false, false, null, rowsBefore: 0);
 
         yield 'page response with flat filter' => [SignalTypeConstants::PAGE_RESPONSE, new PageResponseSignalData(
             $page,
@@ -328,6 +330,8 @@ final class DaemonManagerSignalFrameTest extends TestCase
             TableWindowSignalData::limit => 20,
             TableWindowSignalData::totalCount => 0,
             TableWindowSignalData::totalExact => true,
+            TableWindowSignalData::hasRowsBefore => false,
+            TableWindowSignalData::hasRowsAfter => false,
             TableWindowSignalData::firstAnchor => null,
             TableWindowSignalData::lastAnchor => null,
             TableWindowSignalData::rowsBefore => 0,
@@ -402,6 +406,8 @@ final class DaemonManagerSignalFrameTest extends TestCase
                 TableWindowSignalData::limit => 20,
                 TableWindowSignalData::totalCount => 0,
                 TableWindowSignalData::totalExact => true,
+                TableWindowSignalData::hasRowsBefore => false,
+                TableWindowSignalData::hasRowsAfter => false,
                 TableWindowSignalData::firstAnchor => null,
                 TableWindowSignalData::lastAnchor => null,
                 TableWindowSignalData::rowsBefore => 0,

@@ -393,9 +393,15 @@ nobody is asked*).
   fields (a single component left is served, two or more left of a longer
   order are no order at all), and the search reads only the searched fields
   the viewer is shown — with none of them shown the window is served
-  unsearched rather than refused. The window section of the page answer names
-  the order actually served. The place a tab pages on from stays: a table
-  compares it only over the fields of the order it serves. The filters are not
+  unsearched rather than refused. Both the page answer
+  (`page_response.data.payload.windows[tableKey].sort`) and a standalone
+  window (`table_window.data.sort`) report the order actually served, with
+  `[]` for no order. The header arrows and the “Order” menu follow the
+  [accepted order](../frontend/table-subscription.md#correlating-a-requested-window).
+  A sortable header stays clickable when the server removes its hidden
+  field from the order, and the reply leaves that header without an arrow.
+  The tab keeps its paging anchor. The table compares it only over the
+  fields of the order it serves. The filters are not
   touched: no filter stands on a personal column. Unlike the question below,
   this narrowing is remembered with the window: a window remembered before a
   grant or a revoke keeps its scope until the page is subscribed again, which

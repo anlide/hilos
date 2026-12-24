@@ -437,6 +437,7 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
         self::assertSame([], $response->payload->refusedWindows);
         self::assertSame([
             'rows' => [], 'sort' => [], 'limit' => 25, 'totalCount' => 0, 'totalExact' => true,
+            'hasRowsBefore' => false, 'hasRowsAfter' => false,
             'firstAnchor' => null, 'lastAnchor' => null, 'rowsBefore' => 0,
         ], $this->windowWithoutFilter(
             $response->payload->windows[ChatTableContext::hilosChangeLogTableTriggers],

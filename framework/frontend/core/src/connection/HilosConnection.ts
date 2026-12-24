@@ -239,6 +239,9 @@ type TableWindowSnapshot = Pick<
   | 'lastAnchor'
   | 'limit'
   | 'rowsBefore'
+  | 'hasRowsBefore'
+  | 'hasRowsAfter'
+  | 'sort'
 >
 
 /** One result based on the current Service keys section of a full page answer. */

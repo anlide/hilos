@@ -354,6 +354,9 @@ function harness(
       lastAnchor: null,
       offset: 0,
       limit: 25,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
     }
     for (const listener of listeners) listener({ data })
   }

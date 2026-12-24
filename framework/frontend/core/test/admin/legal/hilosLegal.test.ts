@@ -216,6 +216,8 @@ function documentWindow(
             rows,
             totalCount: rows.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             limit: 25,
@@ -1020,6 +1022,8 @@ describe('document tab table lifecycle', () => {
             rows: [],
             totalCount: 0,
             rowsBefore: 0,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             requestId: h.frames.at(-1)?.requestId,
           },
         })
@@ -1106,6 +1110,7 @@ describe('document tab table lifecycle', () => {
         test.direction,
       )
       opening.data.payload.windows[test.table].totalCount = 101
+      opening.data.payload.windows[test.table].hasRowsAfter = true
       h.navigate(test.page, { documentKey: 'terms' })
       h.project(opening)
       const departing = test.create(h.context, createSignal('terms'))
@@ -1119,6 +1124,7 @@ describe('document tab table lifecycle', () => {
             page: test.page,
             tableKey: test.table,
             rowsBefore: 50,
+            hasRowsBefore: true,
             requestId: h.frames.at(-1)?.requestId,
           },
         })
@@ -2043,6 +2049,8 @@ describe('legal table controllers', () => {
               ],
               totalCount: 1,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               limit: 25,

@@ -6,6 +6,7 @@
 import { z } from 'zod'
 import { protectedModeBlockSchema } from './protectedMode.js'
 import { SIGNAL_TYPE_SIGNAL_BATCH } from './constants.js'
+import { tableWindowSortSchema } from './scopePayload.js'
 
 /**
  * Abstract envelope of every server→client frame:
@@ -170,6 +171,15 @@ const tableRowFragmentSchema = z.looseObject({
  * presses of Next, which is what keeps them true after a row appears above the window. It
  * travels only under an exact total, and is absent otherwise for the same reason page
  * numbers are.
+ *
+ * `hasRowsBefore` and `hasRowsAfter` are the server's word on the two edges of the window:
+ * whether rows of the set stand before it and after it. They travel on every window, under
+ * an exact total and an inexact one alike, and are what Back and Next are read from — the
+ * tab does not work an edge out of the place, the count or the size of the window.
+ *
+ * `sort` is the order the window actually ran in, which is not always the one that was asked
+ * for: a viewer's field scope may narrow the requested sort before it is stored. An empty
+ * list is a window that ran in no order.
  */
 export const tableWindowSignalDataSchema = z.looseObject({
   page: z.string(),
@@ -179,6 +189,9 @@ export const tableWindowSignalDataSchema = z.looseObject({
   totalCount: z.number().int(),
   totalExact: z.boolean(),
   limit: z.number().int(),
+  hasRowsBefore: z.boolean(),
+  hasRowsAfter: z.boolean(),
+  sort: tableWindowSortSchema,
   firstAnchor: z.record(z.string(), z.unknown()).nullable(),
   lastAnchor: z.record(z.string(), z.unknown()).nullable(),
   rowsBefore: z.number().int().optional(),

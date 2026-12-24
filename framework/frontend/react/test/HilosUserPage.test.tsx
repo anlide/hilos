@@ -234,6 +234,9 @@ function userContext(
         lastAnchor: null,
         offset: 0,
         limit: 10,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       },
     }
     for (const listener of tableWindowListeners) {

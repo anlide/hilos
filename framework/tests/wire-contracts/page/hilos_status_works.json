@@ -69,6 +69,8 @@
                 "limit": 32,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "starts_at": 1925089445000, "id": 7 },
                 "lastAnchor": { "starts_at": 1925089445000, "id": 7 },
                 "rowsBefore": 0

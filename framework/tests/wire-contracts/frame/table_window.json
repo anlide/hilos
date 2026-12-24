@@ -30,6 +30,9 @@
           "totalCount": 2,
           "totalExact": true,
           "limit": 10,
+          "hasRowsBefore": false,
+          "hasRowsAfter": false,
+          "sort": [],
           "firstAnchor": {
             "key": "a"
           },
@@ -71,6 +74,9 @@
           "totalCount": 2,
           "totalExact": true,
           "limit": 10,
+          "hasRowsBefore": false,
+          "hasRowsAfter": false,
+          "sort": [],
           "firstAnchor": {
             "key": "a"
           },

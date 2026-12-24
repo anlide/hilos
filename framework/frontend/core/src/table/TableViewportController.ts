@@ -31,7 +31,6 @@
 
 import {
   type TableAnchor,
-  type TableAnchorDirection,
   type TableViewportDescriptor,
   type TableWindowContinuation,
   type TableWindowDescriptorSource,
@@ -132,6 +131,65 @@ export interface TableSort {
  * an order of more is one the table declared, picked whole.
  */
 export type TableSortOrder = readonly TableSort[]
+
+/**
+ * The server's word on the two edges of a window: whether rows of the set stand on that
+ * side of it. Every window frame carries both, and the table reads Back and Next from them
+ * rather than working an edge out of the place, the count or the size of the window.
+ */
+export interface TableWindowEdges {
+  /** Whether rows of the set stand before the window. */
+  readonly hasRowsBefore: boolean
+  /** Whether rows of the set stand after the window. */
+  readonly hasRowsAfter: boolean
+}
+
+/**
+ * The order a `table_window` frame says it ran in.
+ *
+ * A wrapper on purpose. An absent order is a value here: the window ran in none, and the
+ * table's own order goes with it. An ingest that names no order at all is a different
+ * thing and leaves the table's order alone — with a bare optional order the two would be
+ * one `undefined`.
+ */
+export interface TableWindowOrder {
+  /** The order the window ran in, or undefined when it ran in none. */
+  readonly sort: TableSortOrder | undefined
+}
+
+/**
+ * Where a press of Back or Next sends the window: the part of a viewport descriptor that
+ * says where the window sits.
+ */
+type TablePagingAddress = Pick<
+  TableViewportDescriptor,
+  'anchor' | 'anchorDirection' | 'pageIndex'
+>
+
+/**
+ * The paging state of a table: for each side, the address a press asks the next window
+ * by, or null where there is nowhere to go.
+ */
+interface TablePaging {
+  readonly previous: TablePagingAddress | null
+  readonly next: TablePagingAddress | null
+}
+
+/** The word of a window that names no edges: no rows of the set on either side of it. */
+const NO_ROWS_BEYOND: TableWindowEdges = {
+  hasRowsBefore: false,
+  hasRowsAfter: false,
+}
+
+/** The address of the start of the set: no anchor, read forward, no page asked for. */
+const SET_START: TablePagingAddress = {
+  anchor: null,
+  anchorDirection: 'after',
+  pageIndex: null,
+}
+
+/** The paging state of a table with nowhere to go on either side. */
+const NO_PAGING: TablePaging = { previous: null, next: null }
 
 /** Generic filter-map key the search box writes; matches the backend `FILTER_KEY_SEARCH`. */
 const SEARCH_FILTER_KEY = 'search'
@@ -411,6 +469,8 @@ export interface TableWindowSink extends TableWindowDescriptorSource {
     limit: number,
     rowsBefore?: number | null,
     requestId?: string,
+    edges?: TableWindowEdges,
+    order?: TableWindowOrder,
   ): void
   ingestSubscriptionWindow(
     rows: readonly TableRow[],
@@ -423,6 +483,7 @@ export interface TableWindowSink extends TableWindowDescriptorSource {
     filter: Readonly<Record<string, unknown>>,
     progress: readonly HilosTableProgressFrame[],
     rowsBefore?: number | null,
+    edges?: TableWindowEdges,
   ): void
   ingestDelta(delta: TableViewportDelta): void
   ingestProgress(frame: HilosTableProgressFrame): void
@@ -737,40 +798,58 @@ export class TableViewportController<R> implements TableWindowSink {
   private readonly rowsBeforeSignal = createSignal<number | null>(null)
 
   /**
-   * Whether unheld rows follow this window, or null when its edge is unknown.
+   * Whether rows of the set stand before this window: the server's word, as the last
+   * window said it.
    *
-   * The delivered ordered window establishes it; a live count replaces it only when
-   * the server says so. A frame without that word leaves it alone, because a count
-   * alone does not locate a changed row. An unordered or inexact window has no edge
-   * to read, so it keeps the page-count or full-window rule instead.
+   * No frame between two windows carries it, so it stands as delivered until the next
+   * window. What moves it in between is what the table sees for itself: an own create
+   * that pushes the top row of a Back window out writes it true — the delivered place
+   * stays, but Back must find that row — and an exact total of zero, a refusal and a new
+   * address write it false.
    */
-  private readonly hasRowsAfterSignal = createSignal<boolean | null>(null)
+  private readonly hasRowsBeforeSignal = createSignal(false)
+
+  /**
+   * Whether rows of the set stand after this window: the server's word.
+   *
+   * Every window names it, and between windows a live count replaces it only when it
+   * carries the word: a count alone does not locate a changed row, so a frame without it
+   * leaves the word standing, under an inexact total as much as under an exact one. An own
+   * create that pushes the last row out writes it true; an exact total of zero, a refusal
+   * and a new address write it false. The table never works it out of the place, the count
+   * or the size of the window.
+   */
+  private readonly hasRowsAfterSignal = createSignal(false)
 
   /** Keep the displayed footer while a snapshot replaces its rows and paging metadata. */
   private readonly heldFooterSignal = createSignal<HilosTableFooter | null>(
     null,
   )
 
-  /** An own create pushed a row above the window; its delivered place stays, but Back must find that row. */
-  private readonly pushedAboveSignal = createSignal(false)
-
-  /** Place the window is asked from, or null for the edge {@link anchorDirection} points away from. */
-  private anchor: TableAnchor | null = null
-
-  /** Side of the anchor the window is asked from. */
-  private anchorDirection: TableAnchorDirection = 'after'
-
-  /** Page a jump asks for, or null while the window is paged by anchor. */
-  private pageIndex: number | null = null
+  /**
+   * The address the window is asked by: the anchor and the side of it the window is taken
+   * from — a null anchor being the edge that side points away from — or the page a jump
+   * asks for, null while the window is paged by anchor.
+   *
+   * A signal, and written whole: {@link paging} is derived from it, and over plain fields
+   * that state would stand at the address before the last press.
+   */
+  private readonly addressSignal = createSignal<TablePagingAddress>(SET_START)
 
   /** Whether the accepted window reads back from its anchor and evicts at the top. */
   private windowEvictsTop = false
 
-  /** Place the first row held by the window sits at, or null while it is empty. */
-  private firstAnchor: TableAnchor | null = null
+  /**
+   * Place the first row of the window sits at, as the server last named it, or null for a
+   * window that came empty.
+   *
+   * It is a place and not a row: it stays when the row it was read from leaves the screen,
+   * so Back still has somewhere to be asked from.
+   */
+  private readonly firstAnchorSignal = createSignal<TableAnchor | null>(null)
 
-  /** Place the last row held by the window sits at, or null while it is empty. */
-  private lastAnchor: TableAnchor | null = null
+  /** Place the last row of the window sits at, kept the way {@link firstAnchorSignal} is. */
+  private readonly lastAnchorSignal = createSignal<TableAnchor | null>(null)
 
   /** Membership and the queue shown on those occurrences share one publication. */
   private readonly presentationSignal = createSignal<{
@@ -1077,32 +1156,37 @@ export class TableViewportController<R> implements TableWindowSink {
   private readonly pageNumber: ReadonlySignal<number>
 
   /**
-   * Whether there is a page after this one to go to.
+   * The paging state: for each side, the address a press asks the next window by, or null
+   * where there is nowhere to go.
    *
-   * An ordered window with a known edge reads the server's word that unheld rows follow
-   * it. Its delivered place and a live count describe different moments and cannot
-   * answer that together. Without that word it is the page number against the page
-   * count. Without an exact total there is no last page to compare against, so the
-   * answer is read off the window itself: a window filled to its size has rows behind it,
-   * and a short one is the end of the set.
+   * The one reading of where the table can go. Whether the pager group is shown, whether
+   * the arrows of the footer and the buttons of the empty page are enabled, and the
+   * address {@link nextPage} and {@link prevPage} send are all read from it, so a control
+   * cannot be live over an address that is not there, nor an address be sent from a
+   * control that was off.
+   *
+   * A side is open when the server said rows stand on it and the table has an address to
+   * ask for them by ({@link previousAddress}, {@link nextAddress}); the word "none" closes
+   * the side whatever address is in hand. The words stand until the next window or count
+   * says otherwise, and a press of the pager does not put them out, so the arrows do not
+   * blink while a page is being turned. Both sides are closed until the first window
+   * teaches the table its size and order.
    */
+  private readonly paging: ReadonlySignal<TablePaging>
+
+  /** Whether there is a page after this one to go to: the next side of {@link paging}. */
   private readonly hasNextPage: ReadonlySignal<boolean>
 
-  /**
-   * Whether there is a page before this one to go to.
-   *
-   * Where the window reports its place, anything standing to the left is a way back —
-   * including from a window that came back empty, which is reached from the address it was
-   * asked by rather than from rows it does not have. Otherwise it is the count of presses.
-   */
+  /** Whether there is a page before this one to go to: the previous side of {@link paging}. */
   private readonly hasPreviousPage: ReadonlySignal<boolean>
 
   /**
-   * Whether the pager has anywhere to lead: false when the whole set fits on one page.
+   * Whether the pager has anywhere to lead: a side of {@link paging} is open, or the exact
+   * count holds more than one page, so there is a number to jump to.
    *
-   * A set that fits on one page renders a lone number and two disabled arrows: that is
-   * the appearance of navigation rather than navigation. An inexact count keeps the pager
-   * always, because whether a next page exists cannot be known.
+   * With neither there is a lone number between two disabled arrows, which is the
+   * appearance of navigation rather than navigation. An inexact count has no page numbers
+   * to offer, so there the sides alone decide.
    */
   private readonly paginated: ReadonlySignal<boolean>
 
@@ -1283,40 +1367,38 @@ export class TableViewportController<R> implements TableWindowSink {
     )
     this.rowsBefore = this.rowsBeforeSignal
     this.pageNumber = computedSignal(() => {
+      // A numbered address is already the page the reader asked for. Until its
+      // answer supplies a new range, the old window's rowsBefore still belongs
+      // to the old page and must not pull the pager back to it.
+      if (this.addressSignal.get().pageIndex !== null) {
+        return this.pageSignal.get()
+      }
       const rowsBefore = this.rowsBeforeSignal.get()
 
       return rowsBefore === null
         ? this.pageSignal.get()
         : Math.floor(rowsBefore / this.pageSizeSignal.get())
     })
-    this.hasNextPage = computedSignal(() => {
-      if (!this.windowControlsAvailable.get()) return false
-      const hasRowsAfter = this.hasRowsAfterSignal.get()
-      const shown = this.liveRowKeys().length
-      // An empty answer has no edge to page from; its address and page count decide.
-      if (hasRowsAfter !== null && this.windowSignal.get().length > 0) {
-        return hasRowsAfter
+    this.paging = computedSignal<TablePaging>(() => {
+      if (!this.windowControlsAvailable.get()) return NO_PAGING
+
+      return {
+        previous: this.hasRowsBeforeSignal.get()
+          ? this.previousAddress()
+          : null,
+        next: this.hasRowsAfterSignal.get() ? this.nextAddress() : null,
       }
-      const pageCount = this.pageCount.get()
-
-      return pageCount === null
-        ? shown >= this.pageSizeSignal.get()
-        : this.pageNumber.get() < pageCount - 1
     })
-    this.hasPreviousPage = computedSignal(() => {
-      if (!this.windowControlsAvailable.get()) return false
-      const rowsBefore = this.rowsBeforeSignal.get()
-
-      return (
-        this.pushedAboveSignal.get() ||
-        (rowsBefore === null ? this.pageSignal.get() > 0 : rowsBefore > 0)
-      )
-    })
+    this.hasNextPage = computedSignal(() => this.paging.get().next !== null)
+    this.hasPreviousPage = computedSignal(
+      () => this.paging.get().previous !== null,
+    )
     this.paginated = computedSignal(() => {
       if (!this.windowControlsAvailable.get()) return false
+      if (this.hasPreviousPage.get() || this.hasNextPage.get()) return true
       const pageCount = this.pageCount.get()
 
-      return pageCount === null || pageCount > 1
+      return pageCount !== null && pageCount > 1
     })
     this.pendingCount = computedSignal(
       () => this.presentationSignal.get().pending.size,
@@ -1555,6 +1637,12 @@ export class TableViewportController<R> implements TableWindowSink {
         },
       ),
     )
+    // An empty window over a set that is not empty. Read by the body and by the footer, so
+    // the two cannot disagree about whether the page is the thing with nothing on it.
+    const emptyPage = computedSignal(
+      () =>
+        this.windowSignal.get().length === 0 && this.totalCountSignal.get() > 0,
+    )
     this.frameState = {
       declaration,
       columns,
@@ -1622,7 +1710,8 @@ export class TableViewportController<R> implements TableWindowSink {
           lastRow: shown === 0 ? 0 : firstRow + shown - 1,
           totalCount: this.totalCountSignal.get(),
           totalExact: this.totalExactSignal.get(),
-          page,
+          // An empty page stands on none of the set's pages: no number is the current one.
+          page: emptyPage.get() ? null : page,
           pageCount: this.pageCount.get(),
           hasPreviousPage: this.hasPreviousPage.get(),
           hasNextPage: this.hasNextPage.get(),
@@ -1642,7 +1731,7 @@ export class TableViewportController<R> implements TableWindowSink {
         // An empty window over a set that is not empty: the page is what has nothing on it,
         // not the table. Saying "nothing here yet" beside a footer counting 21 rows tells
         // the reader the set is gone when it is only this window that missed it.
-        if (this.totalCountSignal.get() > 0) {
+        if (emptyPage.get()) {
           return 'empty_page'
         }
 
@@ -2195,90 +2284,119 @@ export class TableViewportController<R> implements TableWindowSink {
     this.withPresentationUpdate({ kind: 'reset' }, () => {
       const target = Math.min(Math.max(0, page), Math.max(0, pageCount - 1))
       this.pageSignal.set(target)
-      this.anchor = null
-      this.anchorDirection = 'after'
-      this.pageIndex = target
+      this.addressSignal.set({
+        anchor: null,
+        anchorDirection: 'after',
+        pageIndex: target,
+      })
       this.changeWindow()
     })
   }
 
   /**
-   * Go to the next page — the rows after the window's last one — then request it. Does
-   * nothing where there is nothing after the window to ask for.
+   * Go to the next page, then request it. Does nothing where the next side of
+   * {@link paging} is closed, which is also what the view disables the control by — one
+   * state, read in one place.
    *
-   * Whether there is a next page is {@link hasNextPage}, which is also what the view
-   * disables the control by — one rule, read in one place. An empty window is no longer
-   * refused outright: the address it was ASKED by is still in hand, so there is somewhere
-   * to page from even with no rows to page off. Where even that address has nothing to
-   * move — the start of the set — nothing happens, and {@link hasNextPage} is what keeps
-   * the control off there rather than live and inert.
+   * The address sent is exactly the one that state holds ({@link nextAddress}), so the
+   * press cannot ask for anything the control did not offer.
    */
   nextPage(): void {
-    if (!this.windowControlsAvailable.get()) return
-    if (!this.hasNextPage.get()) {
+    const address = this.paging.get().next
+    if (address === null) {
       return
     }
     this.withPresentationUpdate({ kind: 'reset' }, () => {
-      if (this.lastAnchor !== null) {
-        this.anchor = this.lastAnchor
-        this.anchorDirection = 'after'
-        this.pageIndex = null
-        this.pageSignal.set(this.pageSignal.get() + 1)
-      } else if (this.anchor !== null) {
-        this.anchorDirection = 'after'
-        this.pageIndex = null
-        this.pageSignal.set(this.pageSignal.get() + 1)
-      } else if (this.pageIndex !== null) {
-        this.pageIndex += 1
-        this.pageSignal.set(this.pageSignal.get() + 1)
-      } else {
-        // Nothing to move: the address is the start of the set and the window came back
-        // empty anyway. Asking for the same window again is not paging, and the rule that
-        // an empty window is not paged from is older than this leaf.
-        return
-      }
+      this.addressSignal.set(address)
+      this.pageSignal.set(this.pageSignal.get() + 1)
       this.changeWindow()
     })
   }
 
   /**
-   * Go to the previous page — the rows before the window's first one — then request it.
-   * Does nothing where nothing stands to the left, which is {@link hasPreviousPage}.
+   * Go to the previous page, then request it. Does nothing where the previous side of
+   * {@link paging} is closed.
+   *
+   * The address sent is exactly the one that state holds ({@link previousAddress}).
+   */
+  prevPage(): void {
+    const address = this.paging.get().previous
+    if (address === null) {
+      return
+    }
+    this.withPresentationUpdate({ kind: 'reset' }, () => {
+      this.addressSignal.set(address)
+      this.pageSignal.set(Math.max(0, this.pageSignal.get() - 1))
+      this.changeWindow()
+    })
+  }
+
+  /**
+   * The address Next asks by: the rows after the last place the server named for the
+   * window. The place outlives its row, so a window whose last row left the screen is
+   * still paged from where that row stood.
+   *
+   * An empty window was named no place and is paged from the address it was asked by: the
+   * anchor of that address read forward, or the page after the number it was jumped to. An
+   * empty window at the start of the set has neither, and so no address: asking for the
+   * same window again is not paging.
+   *
+   * @return The address, or null where the window has nothing to be paged on from.
+   */
+  private nextAddress(): TablePagingAddress | null {
+    const last = this.lastAnchorSignal.get()
+    if (last !== null) {
+      return { anchor: last, anchorDirection: 'after', pageIndex: null }
+    }
+    const { anchor, pageIndex } = this.addressSignal.get()
+    if (anchor !== null) {
+      return { anchor, anchorDirection: 'after', pageIndex: null }
+    }
+
+    return pageIndex === null
+      ? null
+      : { anchor: null, anchorDirection: 'after', pageIndex: pageIndex + 1 }
+  }
+
+  /**
+   * The address Back asks by: the rows before the first place the server named for the
+   * window, which outlives its row the way the last place does.
    *
    * Two cases are not simply "the rows before the first one". With less than a page to the
    * left, the START of the set is asked for instead: a window standing at rows 12–21 of a
    * page of ten would otherwise step back to 2–11, and then hand back a first page of one
-   * row — while the row the reader came back for is the one at the top. And on an empty
-   * window there is no first row at all, so the way back is read off the address the window
-   * was asked by: the same place, the other way round, leads where the reader stood.
+   * row — while the row the reader came back for is the one at the top. And an empty
+   * window was named no place, so the way back is read off the address it was asked by:
+   * the anchor of that address read the other way round, or the page before the number it
+   * was jumped to.
+   *
+   * @return The address, or null where the window has nothing to be paged back from.
    */
-  prevPage(): void {
-    if (!this.windowControlsAvailable.get()) return
-    if (!this.hasPreviousPage.get()) {
-      return
+  private previousAddress(): TablePagingAddress | null {
+    const rowsBefore = this.rowsBeforeSignal.get()
+    if (rowsBefore !== null && rowsBefore < this.pageSizeSignal.get()) {
+      return SET_START
     }
-    this.withPresentationUpdate({ kind: 'reset' }, () => {
-      const rowsBefore = this.rowsBeforeSignal.get()
-      if (rowsBefore !== null && rowsBefore < this.pageSizeSignal.get()) {
-        this.anchor = null
-        this.anchorDirection = 'after'
-        this.pageIndex = null
-      } else if (this.firstAnchor !== null) {
-        this.anchor = this.firstAnchor
-        this.anchorDirection = 'before'
-        this.pageIndex = null
-      } else if (this.anchor !== null) {
-        this.anchorDirection =
-          this.anchorDirection === 'after' ? 'before' : 'after'
-        this.pageIndex = null
-      } else if (this.pageIndex !== null) {
-        this.pageIndex = Math.max(0, this.pageIndex - 1)
-      } else {
-        return
+    const first = this.firstAnchorSignal.get()
+    if (first !== null) {
+      return { anchor: first, anchorDirection: 'before', pageIndex: null }
+    }
+    const { anchor, anchorDirection, pageIndex } = this.addressSignal.get()
+    if (anchor !== null) {
+      return {
+        anchor,
+        anchorDirection: anchorDirection === 'after' ? 'before' : 'after',
+        pageIndex: null,
       }
-      this.pageSignal.set(Math.max(0, this.pageSignal.get() - 1))
-      this.changeWindow()
-    })
+    }
+
+    return pageIndex === null
+      ? null
+      : {
+          anchor: null,
+          anchorDirection: 'after',
+          pageIndex: Math.max(0, pageIndex - 1),
+        }
   }
 
   /**
@@ -2312,11 +2430,11 @@ export class TableViewportController<R> implements TableWindowSink {
       this.publishWindow([])
       this.totalCountSignal.set(0)
       this.totalExactSignal.set(true)
-      this.firstAnchor = null
-      this.lastAnchor = null
+      this.firstAnchorSignal.set(null)
+      this.lastAnchorSignal.set(null)
       this.rowsBeforeSignal.set(null)
-      this.hasRowsAfterSignal.set(null)
-      this.pushedAboveSignal.set(false)
+      this.hasRowsBeforeSignal.set(false)
+      this.hasRowsAfterSignal.set(false)
       this.loadedSignal.set(true)
       this.clearHighlights()
       this.clearAnnounced()
@@ -2365,6 +2483,16 @@ export class TableViewportController<R> implements TableWindowSink {
    * moment the set is read, so a window that stopped at the ceiling last time may well come
    * back with a number this time, and the other way round.
    *
+   * The window names its own edges, and they replace the ones held: whether there is a
+   * page on either side is the server's word, never something worked out here.
+   *
+   * It also names the order it ran in, and the table takes that order as its own — the
+   * header arrow and the "Order" menu show what the server gave, so a viewer whose sort
+   * the server took off is shown none. One window leaves the order alone: an unsolicited
+   * one arriving while a tracked ask is still unanswered. That ask carries the order the
+   * reader has just chosen, and the next ask must carry it too; the answer to it is what
+   * names the order that ran.
+   *
    * @param rows The window's rows, in display order.
    * @param totalCount Total rows matching the filter.
    * @param totalExact Whether that total is the size of the set rather than the ceiling it stopped at.
@@ -2373,6 +2501,8 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param limit How many rows the window carries — the size the backend served it at.
    * @param rowsBefore Rows of the set standing before the window, or null when it reports none.
    * @param requestId Request this window answers, absent for an unsolicited snapshot.
+   * @param edges The server's word on the two edges; left out, no rows stand on either side.
+   * @param order The order the frame says the window ran in; left out, the table's order stays.
    * @param subscriptionSorted Whether a page subscription snapshot ran a sort.
    */
   ingestWindow(
@@ -2384,6 +2514,8 @@ export class TableViewportController<R> implements TableWindowSink {
     limit: number,
     rowsBefore: number | null = null,
     requestId?: string,
+    edges: TableWindowEdges = NO_ROWS_BEYOND,
+    order?: TableWindowOrder,
     subscriptionSorted?: boolean,
   ): void {
     if (!this.acceptsWindowResponse(requestId)) {
@@ -2393,19 +2525,22 @@ export class TableViewportController<R> implements TableWindowSink {
     const isCurrent = () => application?.isCurrent() !== false
     const requestSort = this.receiveRequestSort(requestId)
     let sorted = subscriptionSorted ?? requestSort
-    const catchingUp =
+    if (order !== undefined) {
+      sorted = (order.sort?.length ?? 0) > 0
+    } else if (
       subscriptionSorted === undefined &&
       requestId === undefined &&
       (this.frozenSinceSignal.get() !== null ||
         this.refusalSignal.get() !== null)
-    if (catchingUp) {
+    ) {
       sorted =
         this.catchUpSorted === undefined
           ? this.deliveredSorted
           : this.catchUpSorted
     }
-    // A standalone window without an id can answer any untracked descriptor.
-    const orderedEdge = subscriptionSorted ?? requestSort === 'requested'
+    // The reader's latest choice of order rides the ask still outstanding.
+    const namedOrder =
+      requestId !== undefined || !this.windowRequestPending ? order : undefined
     this.withPresentationUpdate({ kind: 'window' }, () => {
       this.deliveredSorted = sorted
       this.catchUpSorted = undefined
@@ -2414,8 +2549,9 @@ export class TableViewportController<R> implements TableWindowSink {
       this.clearHighlights()
       this.clearPending()
       this.recordedMembershipKnown = true
+      const asked = this.addressSignal.get()
       this.windowEvictsTop =
-        this.pageIndex === null && this.anchorDirection === 'before'
+        asked.pageIndex === null && asked.anchorDirection === 'before'
       for (const [index, row] of rows.entries()) {
         this.recordedPositions.set(row.rowKey, index)
       }
@@ -2427,25 +2563,23 @@ export class TableViewportController<R> implements TableWindowSink {
         this.heldFooterSignal.set(this.frame.footer.get())
       try {
         if (!isCurrent()) return
+        if (
+          namedOrder !== undefined &&
+          !isSameOrder(namedOrder.sort, this.orderSignal.get())
+        ) {
+          this.orderSignal.set(namedOrder.sort)
+        }
         this.publishWindow(rows.map((row) => this.liveEntry(row)))
         if (!isCurrent()) return
         this.totalCountSignal.set(Math.max(0, totalCount))
         this.totalExactSignal.set(totalExact)
-        this.firstAnchor = firstAnchor
-        this.lastAnchor = lastAnchor
+        this.firstAnchorSignal.set(firstAnchor)
+        this.lastAnchorSignal.set(lastAnchor)
         this.rowsBeforeSignal.set(
           rowsBefore === null ? null : Math.max(0, rowsBefore),
         )
-        this.hasRowsAfterSignal.set(
-          totalExact &&
-            rowsBefore !== null &&
-            rows.length > 0 &&
-            limit > 0 &&
-            orderedEdge
-            ? rowsBefore + rows.length < totalCount
-            : null,
-        )
-        this.pushedAboveSignal.set(false)
+        this.hasRowsBeforeSignal.set(edges.hasRowsBefore)
+        this.hasRowsAfterSignal.set(edges.hasRowsAfter)
         this.pageSizeSignal.set(Math.max(1, Math.trunc(limit)))
       } finally {
         if (heldFooter === null) this.heldFooterSignal.set(null)
@@ -2500,10 +2634,10 @@ export class TableViewportController<R> implements TableWindowSink {
   /**
    * Ingest the window that arrived with the page's own subscription answer (HIL-642).
    *
-   * The same window as any other, and one thing besides: it says which order it ran in. This
-   * is the frame that names the stored sort. A standalone reply has only a request id:
-   * a viewer's field scope may have narrowed the requested sort before it was stored.
-   * The first subscription window also settles where a reset of the order goes home to.
+   * The same window as any other, naming the order it ran in as a standalone reply does: a
+   * viewer's field scope may have narrowed the requested sort before it was stored, and
+   * either frame says what was left of it. What only this one settles is where a reset of
+   * the order goes home to, which the first subscription window teaches.
    *
    * The first such window of a table that held none is also where the table says what its
    * columns draw ({@link TableViewportControllerOptions.sendRendered}): the server built that
@@ -2526,6 +2660,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * @param filter The complete actual filter used to build this window.
    * @param progress The work running on the table, as the answer names it in full.
    * @param rowsBefore Rows of the set standing before the window, or null when it reports none.
+   * @param edges The server's word on the two edges; left out, no rows stand on either side.
    */
   ingestSubscriptionWindow(
     rows: readonly TableRow[],
@@ -2538,6 +2673,7 @@ export class TableViewportController<R> implements TableWindowSink {
     filter: Readonly<Record<string, unknown>>,
     progress: readonly HilosTableProgressFrame[],
     rowsBefore: number | null = null,
+    edges: TableWindowEdges = NO_ROWS_BEYOND,
   ): void {
     if (!this.acceptsWindowResponse()) {
       return
@@ -2556,6 +2692,8 @@ export class TableViewportController<R> implements TableWindowSink {
             lastAnchor,
             limit,
             rowsBefore,
+            undefined,
+            edges,
             undefined,
             sorted,
           )
@@ -2581,7 +2719,7 @@ export class TableViewportController<R> implements TableWindowSink {
         // Taken BEFORE the order itself is published: this is a plain field, not a signal, so
         // nothing recomputes when it lands, and the menu built off the order would otherwise
         // word its way home from the moment before the table knew where home was.
-        this.learnOpeningControls(sort, limit)
+        this.learnOpeningControls(sort, limit, !this.windowRequestPending)
       }
       if (application?.mode === 'controls') {
         this.openingOrderKnown.set(true)
@@ -2601,7 +2739,10 @@ export class TableViewportController<R> implements TableWindowSink {
         else if (application?.isCurrent() !== false) this.send()
         return
       }
-      this.orderSignal.set(sort)
+      // An unsolicited subscription window may land while the reader's newer, tracked
+      // order is still in flight. Its sort describes that snapshot, not the request now
+      // on screen; only the matching answer may replace the reader's choice.
+      if (!this.windowRequestPending) this.orderSignal.set(sort)
       this.ingestWindow(
         rows,
         totalCount,
@@ -2610,6 +2751,8 @@ export class TableViewportController<R> implements TableWindowSink {
         lastAnchor,
         limit,
         rowsBefore,
+        undefined,
+        edges,
         undefined,
         sorted,
       )
@@ -2640,9 +2783,10 @@ export class TableViewportController<R> implements TableWindowSink {
   private learnOpeningControls(
     sort: TableSortOrder | undefined,
     limit: number,
+    setCurrentOrder = true,
   ): void {
     this.openingOrder = sort
-    this.orderSignal.set(sort)
+    if (setCurrentOrder) this.orderSignal.set(sort)
     this.pageSizeSignal.set(Math.max(1, Math.trunc(limit)))
   }
 
@@ -2677,6 +2821,12 @@ export class TableViewportController<R> implements TableWindowSink {
    * so it is never gated as pending; the pager reflects the real total at once,
    * even while a removed row still shows as a placeholder.
    *
+   * The word on the rows after the window is replaced only by a frame that carries it: a
+   * frame without it leaves the word standing, whether the total is exact or not. One
+   * count needs no word. An exact zero is a set with no rows on either side of anything,
+   * so both edges go out at once — also while a row whose removal waits for Apply is still
+   * on the screen, or Next would lead off a set that is gone.
+   *
    * @param totalCount Total rows matching the filter.
    * @param totalExact Whether that total is the size of the set rather than the ceiling it stopped at.
    * @param hasRowsAfter Whether unheld rows follow the window, omitted when the server did not say.
@@ -2691,8 +2841,9 @@ export class TableViewportController<R> implements TableWindowSink {
     }
     this.totalCountSignal.set(Math.max(0, totalCount))
     this.totalExactSignal.set(totalExact)
-    if (!totalExact) {
-      this.hasRowsAfterSignal.set(null)
+    if (totalExact && totalCount <= 0) {
+      this.hasRowsBeforeSignal.set(false)
+      this.hasRowsAfterSignal.set(false)
     } else if (hasRowsAfter !== undefined) {
       this.hasRowsAfterSignal.set(hasRowsAfter)
     }
@@ -2874,6 +3025,7 @@ export class TableViewportController<R> implements TableWindowSink {
    * END of the window and set the total. Sent only when this window is the last
    * page with room, so the row fits without pushing any shown row out — there is
    * nothing to gate and it applies at once. The row is already normalized to refs.
+   * A row that fits pushes nothing past either edge, so the words on the edges stay.
    *
    * @param row The new row to append, in reference form.
    * @param totalCount Total rows matching the filter.
@@ -2923,11 +3075,8 @@ export class TableViewportController<R> implements TableWindowSink {
       )
       this.totalCountSignal.set(Math.max(0, totalCount))
       this.totalExactSignal.set(totalExact)
-      this.firstAnchor = firstAnchor
-      this.lastAnchor = lastAnchor
-      if (!totalExact) {
-        this.hasRowsAfterSignal.set(null)
-      }
+      this.firstAnchorSignal.set(firstAnchor)
+      this.lastAnchorSignal.set(lastAnchor)
       this.takeFocusBody(row)
     })
   }
@@ -2942,7 +3091,8 @@ export class TableViewportController<R> implements TableWindowSink {
    * The window keeps its size: an insert pushes a row past the edge its address
    * reads from, exactly as a reload would, and that row leaves with whatever was queued against it -
    * a pending change nobody can apply any more, or a placeholder standing where a
-   * row used to be. The row is already normalized to refs.
+   * row used to be. The row is already normalized to refs. The pushed row now stands
+   * beyond that edge, so the word of that edge is written true: the table saw it go there.
    *
    * The arriving key is cleared of whatever the window still holds under it, the
    * same way {@link applyOwnDelta} clears an own update. A create may reuse the key
@@ -3027,19 +3177,14 @@ export class TableViewportController<R> implements TableWindowSink {
       this.ownCreateRequestIdSignal.set(requestId ?? null)
       this.totalCountSignal.set(Math.max(0, totalCount))
       this.totalExactSignal.set(totalExact)
-      this.firstAnchor = firstAnchor
-      this.lastAnchor = lastAnchor
-      if (!totalExact) {
-        this.hasRowsAfterSignal.set(null)
-      } else if (
-        !fromTop &&
-        evicted.size > 0 &&
-        this.hasRowsAfterSignal.get() !== null
-      ) {
-        this.hasRowsAfterSignal.set(true)
-      }
-      if (fromTop && evicted.size > 0) {
-        this.pushedAboveSignal.set(true)
+      this.firstAnchorSignal.set(firstAnchor)
+      this.lastAnchorSignal.set(lastAnchor)
+      if (evicted.size > 0) {
+        if (fromTop) {
+          this.hasRowsBeforeSignal.set(true)
+        } else {
+          this.hasRowsAfterSignal.set(true)
+        }
       }
       this.takeFocusBody(row)
     })
@@ -3810,7 +3955,6 @@ export class TableViewportController<R> implements TableWindowSink {
   private departRows(
     removals: ReadonlyMap<string, { readonly reason: TableRemovalReason }>,
   ): readonly WindowEntry[] {
-    const live = this.liveRowKeys()
     const departed: Array<{ rowKey: string; reason: TableRemovalReason }> = []
     const rows = this.windowSignal.get().map((entry): WindowEntry => {
       const reason = removals.get(entry.rowKey)?.reason
@@ -3819,12 +3963,6 @@ export class TableViewportController<R> implements TableWindowSink {
       }
       this.geometryOwner.depart(entry.rowKey, reason)
       departed.push({ rowKey: entry.rowKey, reason })
-      if (entry.rowKey === live[0]) {
-        this.firstAnchor = null
-      }
-      if (entry.rowKey === live[live.length - 1]) {
-        this.lastAnchor = null
-      }
 
       return {
         kind: 'departed',
@@ -4669,13 +4807,13 @@ export class TableViewportController<R> implements TableWindowSink {
       return
     }
 
-    this.firstAnchor = null
-    this.lastAnchor = null
+    this.firstAnchorSignal.set(null)
+    this.lastAnchorSignal.set(null)
     if (this.rowsBeforeSignal.get() !== null) {
       this.rowsBeforeSignal.set(0)
     }
-    this.hasRowsAfterSignal.set(null)
-    this.pushedAboveSignal.set(false)
+    this.hasRowsBeforeSignal.set(false)
+    this.hasRowsAfterSignal.set(false)
     this.clearHighlights()
     this.clearPending()
     this.clearAnnounced()
@@ -4774,9 +4912,11 @@ export class TableViewportController<R> implements TableWindowSink {
     this.openingOrder = opening.sort ?? undefined
     this.orderSignal.set(current.sort ?? undefined)
     this.pageSizeSignal.set(current.limit)
-    this.anchor = current.anchor
-    this.anchorDirection = current.anchorDirection
-    this.pageIndex = current.pageIndex
+    this.addressSignal.set({
+      anchor: current.anchor,
+      anchorDirection: current.anchorDirection,
+      pageIndex: current.pageIndex,
+    })
     this.pageSignal.set(current.pageIndex ?? 0)
     this.openingOrderKnown.set(true)
   }
@@ -4795,9 +4935,7 @@ export class TableViewportController<R> implements TableWindowSink {
               direction: component.direction,
             })),
       limit: this.pageSizeSignal.get(),
-      anchor: this.anchor,
-      anchorDirection: this.anchorDirection,
-      pageIndex: this.pageIndex,
+      ...this.addressSignal.get(),
       rendered: this.renderedKeys.get(),
     }
   }
@@ -4807,16 +4945,16 @@ export class TableViewportController<R> implements TableWindowSink {
    * for: the anchors in hand belong to an ordering that no longer exists.
    */
   private resetAddress(): void {
-    this.anchor = null
-    this.anchorDirection = 'after'
-    this.pageIndex = null
+    this.addressSignal.set(SET_START)
     this.pageSignal.set(0)
     // The place goes with the address, not with the rows: what was asked for is the start of
     // the set, and the footer says so at once rather than naming the place of a window that
     // belongs to a set nobody is looking at any more. The answer replaces it a moment later.
+    // The words on the edges go the same way: they were said of that other set, so until
+    // the answer names its own the table has no side to go to.
     this.rowsBeforeSignal.set(0)
-    this.hasRowsAfterSignal.set(null)
-    this.pushedAboveSignal.set(false)
+    this.hasRowsBeforeSignal.set(false)
+    this.hasRowsAfterSignal.set(false)
   }
 
   private send(): void {

@@ -8,6 +8,8 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
+use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
@@ -17,6 +19,7 @@ use Hilos\Hilos;
 use Hilos\Pages\Status\AbstractHilosStatusHistoryPage;
 use Hilos\Pages\Status\AbstractHilosStatusPage;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Status\DTO\StatusHistoryData;
 use Hilos\Status\DTO\StatusOverviewData;
@@ -76,6 +79,53 @@ final class StatusHistoryPageIntegrationTest extends FrameworkIntegrationTestCas
         }
         self::assertContains(ProtectedModeRuntime::RT_ITEM,
             SourceInterestRegistry::collectionsOfConsumer(SourceConsumer::page('ak-status'), SourceChange::KIND_RT));
+    }
+
+    public function testRecoveryAndRequestUseTheSameDefaultOrderOnTheStatusHistoryPage(): void
+    {
+        $this->completedIncident('retired');
+        $this->env->asOwner(fn () => Database::transaction('primary', static fn () => Hilos::$db->statusMaintenancePeriods->actions->import(
+            str_repeat('a', 32), null, null, false, 'Saved maintenance', ['service'], 1000, 2000, null, 3000)));
+        $page = HilosPageConstants::HILOS_STATUS_HISTORY;
+        $key = HilosStatusHistoryTable::TABLE;
+        $acceptKey = 'ak-status';
+        $this->env->open($page);
+        $this->env->drain();
+        $request = new WebSocketPageSubscribeSignalDTO($acceptKey, $page, tableWindows: [
+            $key => new TableWindowDescriptorDTO(limit: 1),
+        ]);
+        $this->env->gatekeeper->dispatchPageSubscribe($request, 'websocket', $page);
+        [$reply] = $this->pages($this->env->drain());
+        $restored = $reply->data->data->payload->windows[$key];
+        $order = [['field' => 'startedAt', 'direction' => 'desc']];
+        self::assertSame($order, $restored[TableWindowSignalData::sort]);
+        self::assertSame('Saved maintenance', $restored[TableWindowSignalData::rows][0]['slots']['history']['title']);
+        self::assertFalse($restored[TableWindowSignalData::hasRowsBefore]);
+        self::assertTrue($restored[TableWindowSignalData::hasRowsAfter]);
+        $record = Hilos::$sr->getTableViewport($acceptKey, $key);
+        self::assertNotNull($record);
+        self::assertNull($record->sort);
+        self::assertSame($order, $record->appliedSort()?->toArray());
+
+        $this->env->gatekeeper->dispatchTableViewport(new WebSocketTableViewportSignalDTO(
+            $acceptKey, $page, $key, limit: 1, requestId: 'history-order',
+        ), 'websocket', $page);
+        $windows = array_values(array_filter($this->env->drain(), static fn (SignalDTO $signal): bool =>
+            $signal->signalName->getName() === SignalTypeConstants::TABLE_WINDOW));
+        self::assertCount(1, $windows);
+        $window = $windows[0]->data->data;
+        self::assertInstanceOf(TableWindowSignalData::class, $window);
+        self::assertSame('history-order', $window->requestId);
+        $frame = $window->toArray();
+        foreach ([TableWindowSignalData::sort, TableWindowSignalData::rows, TableWindowSignalData::firstAnchor,
+            TableWindowSignalData::lastAnchor, TableWindowSignalData::hasRowsBefore, TableWindowSignalData::hasRowsAfter] as $field) {
+            self::assertSame($restored[$field], $frame[$field]);
+        }
+
+        $record = Hilos::$sr->getTableViewport($acceptKey, $key);
+        self::assertNotNull($record);
+        self::assertSame($order, $record->appliedSort()?->toArray());
+        self::assertSame($window->lastAnchor?->values, $record->lastAnchor()?->values);
     }
 
     public function testHistoryFirstResponseWireContract(): void

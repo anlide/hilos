@@ -1,6 +1,6 @@
 import { act } from '@testing-library/react'
 import { createRoot, type Root } from 'react-dom/client'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   registerTableFooterCases,
   type TableFooterInput,
@@ -61,4 +61,4 @@ async function mountFooter(input: TableFooterInput): Promise<TableFooterView> {
   }
 }
 
-registerTableFooterCases('React', { describe, it, expect }, mountFooter)
+registerTableFooterCases('React', { describe, it, expect, vi }, mountFooter)

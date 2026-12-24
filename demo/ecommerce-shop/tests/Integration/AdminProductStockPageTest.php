@@ -38,6 +38,8 @@ use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\DTO\TableAnchorDTO;
+use Hilos\Core\Table\DTO\TableSortDTO;
+use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowRefusedSignalData;
@@ -181,6 +183,66 @@ final class AdminProductStockPageTest extends AdminProductsPageEnvironment
             self::stockRow($this->lviv, 'Lviv', 0),
         ], $reply->payload->windows[ProductStockTable::TABLE][TableWindowSignalData::rows]);
         self::assertStringNotContainsString(HiddenValue::KEY, json_encode($reply->toArray(), JSON_THROW_ON_ERROR));
+    }
+
+    public function testRecoveryAndRequestRecordTheOrderUsedForStock(): void
+    {
+        $key = ProductStockTable::TABLE;
+        $filter = [ProductStockTable::FILTER_PRODUCT => $this->bulbs];
+        foreach ([null, TableSortOrderDTO::of(new TableSortDTO('warehouseName', TableConstants::ORDER_DESC))] as $sort) {
+            $reply = $this->subscribe(AdminProductStockPage::PAGE, $this->bulbs, [
+                $key => new TableWindowDescriptorDTO(filter: $filter, sort: $sort, limit: 1),
+            ]);
+            self::assertInstanceOf(PageResponseSignalData::class, $reply);
+            $restored = $reply->payload->windows[$key];
+            $order = $sort ?? Hilos::$table->productStock->defaultSort();
+            $first = $sort === null ? $this->kyiv : $this->lviv;
+            $name = $sort === null ? 'Kyiv' : 'Lviv';
+            self::assertSame($order->toArray(), $restored[TableWindowDescriptorDTO::SORT]);
+            self::assertSame([$first], array_column($restored[TableWindowSignalData::rows], PagePayload::rowKey));
+            self::assertFalse($restored[TableWindowSignalData::hasRowsBefore]);
+            self::assertTrue($restored[TableWindowSignalData::hasRowsAfter]);
+
+            $request = new WebSocketTableViewportSignalDTO(
+                self::ADMIN_KEY, AdminProductStockPage::PAGE, $key, filter: $filter, sort: $sort, limit: 1, requestId: 'stock-order',
+            );
+            ExecutionContext::run(
+                new ExecutionFrame(acceptKey: self::ADMIN_KEY),
+                fn () => $this->pages->dispatchTableViewport($request, 'ws', AdminProductStockPage::PAGE),
+            );
+            [$frame] = self::stockFrames();
+            self::assertInstanceOf(TableWindowSignalData::class, $frame);
+            $window = $frame->toArray();
+            foreach ([TableWindowDescriptorDTO::SORT, TableWindowSignalData::rows, TableWindowSignalData::firstAnchor,
+                TableWindowSignalData::lastAnchor, TableWindowSignalData::hasRowsBefore, TableWindowSignalData::hasRowsAfter] as $field) {
+                self::assertSame($restored[$field], $window[$field]);
+            }
+
+            $record = Hilos::$sr->getTableViewport(self::ADMIN_KEY, $key);
+            self::assertNotNull($record);
+            self::assertEquals($sort, $record->sort);
+            self::assertSame($order->toArray(), $record->appliedSort()?->toArray());
+            self::assertSame($name, $record->rowAnchors()[$first]->values[ProductStockTableRow::warehouseName]);
+        }
+
+        $this->subscribe(AdminProductStockPage::PAGE, $this->bulbs, [
+            $key => new TableWindowDescriptorDTO(filter: $filter, limit: 2),
+        ]);
+        $rowKey = (string)$this->kyiv;
+        $this->asWarehousesLibrary(fn () => Hilos::$db->warehouses[$this->kyiv]->actions->update('Odesa', self::WAREHOUSE_ADDRESS));
+        Hilos::$browser->record(SourceChange::dbUpdated(
+            EcommerceShopDbContext::warehouses,
+            $rowKey,
+            [ObjectWarehouse::name => 'Odesa'],
+            previous: [ObjectWarehouse::name => 'Kyiv'],
+        ));
+        self::assertSame([], Hilos::$browser->flushToSignalRouter());
+        $deltas = array_values(array_filter(self::stockFrames(), static fn (SignalDataInterface $frame): bool =>
+            $frame instanceof TableViewportDeltaDTO));
+        self::assertCount(1, $deltas);
+        self::assertSame(TableViewportDeltaDTO::KIND_ROW_MOVED, $deltas[0]->kind);
+        self::assertSame(1, $deltas[0]->position);
+        self::assertSame(self::stockRow($this->kyiv, 'Odesa', 30), $deltas[0]->row);
     }
 
     /** Same-product restores keep their search. Moving the address discards a foreign report, viewport and focus. */

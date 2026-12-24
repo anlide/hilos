@@ -142,6 +142,8 @@ describe('createHilosChannelSummary', () => {
             limit: 10,
             totalCount: 0,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
           },

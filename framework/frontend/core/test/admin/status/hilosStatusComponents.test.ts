@@ -300,6 +300,8 @@ describe('Status Components', () => {
               ],
               totalCount: 2,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               limit: 25,

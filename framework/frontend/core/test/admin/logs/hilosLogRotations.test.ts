@@ -1014,6 +1014,9 @@ describe('createHilosLogRotationsTable and the address', () => {
       { batchAt: 1800000060000 },
       { batchAt: 1800000000000 },
       2,
+      undefined,
+      undefined,
+      { hasRowsBefore: false, hasRowsAfter: true },
     )
 
     expect(table.controller.frame.footer.get().hasNextPage).toBe(true)

@@ -110,6 +110,8 @@ describe('HilosStatusSubscribersPage with the real viewport', () => {
             rows: [subscriberRow()],
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             limit: 25,

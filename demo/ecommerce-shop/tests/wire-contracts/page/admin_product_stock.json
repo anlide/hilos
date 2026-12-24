@@ -51,6 +51,8 @@
                 "limit": 25,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "warehouseName": "Kyiv", "warehouseId": 41 },
                 "lastAnchor": { "warehouseName": "Lviv", "warehouseId": 42 },
                 "rowsBefore": 0

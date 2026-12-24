@@ -254,7 +254,9 @@ final class HilosStatusHistoryTable extends TableDefinition implements ViewportT
      */
     public function anchorForRow(AbstractTableRow $row, TableQueryDTO $query): ?TableAnchorDTO
     {
-        return $row instanceof HilosStatusHistoryTableRow ? self::rowAnchor($row) : null;
+        return $row instanceof HilosStatusHistoryTableRow
+            && ($query->shownFields === null || in_array(HilosStatusHistoryTableRow::startedAt, $query->shownFields, true))
+            ? self::rowAnchor($row) : null;
     }
 
     /**
@@ -265,11 +267,12 @@ final class HilosStatusHistoryTable extends TableDefinition implements ViewportT
      */
     public function placeRowAgainst(AbstractTableRow $row, TableAnchorDTO $anchor, TableQueryDTO $query): ?int
     {
-        if (!$row instanceof HilosStatusHistoryTableRow) {
+        $place = $this->anchorForRow($row, $query);
+        if ($place === null) {
             return null;
         }
         try {
-            $place = self::readAnchor(self::rowAnchor($row));
+            $place = self::readAnchor($place);
             $against = self::readAnchor($anchor);
         } catch (ValidationException) {
             return null;
@@ -317,7 +320,7 @@ final class HilosStatusHistoryTable extends TableDefinition implements ViewportT
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
         $limit = $query->limit <= TableConstants::NO_LIMIT ? $this->windowSize() : min($query->limit, $this->windowSize());
-        $served = $query->withLimit($limit);
+        $served = $query->withLimit($limit)->withVisibleSort($query->sort ?? $this->defaultSort());
         $set = self::historyQuery($served);
         $anchor = $query->anchor === null ? null : self::readAnchor($query->anchor);
         $count = self::countSet($set);
@@ -327,8 +330,13 @@ final class HilosStatusHistoryTable extends TableDefinition implements ViewportT
         if ($query->pageIndex !== null) {
             $plan = TableWindowPlan::numberedSlice($query->pageIndex, $limit, $count->count, $count->exact);
             if ($plan === null) {
-                return new TableSnapshotDTO(totalCount: $count->count, totalExact: $count->exact, limit: $limit,
-                    rowsBefore: $count->exact ? $count->count : null);
+                return new TableSnapshotDTO(
+                    totalCount: $count->count,
+                    totalExact: $count->exact,
+                    limit: $limit,
+                    rowsBefore: $count->exact ? $count->count : null,
+                    appliedQuery: $served,
+                );
             }
             $anchor = null;
             $direction = $plan['direction'];
@@ -361,9 +369,12 @@ final class HilosStatusHistoryTable extends TableDefinition implements ViewportT
         return new TableSnapshotDTO(
             rows: array_map(HilosStatusHistoryTableRow::fromEntry(...), $window),
             totalCount: $count->count, totalExact: $count->exact, limit: $limit,
-            firstAnchor: $first, lastAnchor: $last, rowsBefore: $rowsBefore,
-            frame: $window === [] ? null : ($direction === TableAnchorDirection::Before
+            firstAnchor: $served->sort === null ? null : $first,
+            lastAnchor: $served->sort === null ? null : $last,
+            rowsBefore: $rowsBefore,
+            frame: $window === [] || $served->sort === null ? null : ($direction === TableAnchorDirection::Before
                 ? new TableWindowFrameDTO($far, $near) : new TableWindowFrameDTO($near, $far)),
+            appliedQuery: $served,
         );
     }
 

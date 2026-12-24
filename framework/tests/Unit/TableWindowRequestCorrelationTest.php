@@ -31,6 +31,7 @@ final class TableWindowRequestCorrelationTest extends TestCase
         yield 'request' => [WebSocketTableViewportSignalDTO::class, ['acceptKey' => 'ak', 'page' => 'p', 'tableKey' => 't', 'limit' => 10]];
         yield 'window' => [TableWindowSignalData::class, [
             'page' => 'p', 'tableKey' => 't', 'rows' => [], 'totalCount' => 0, 'totalExact' => true, 'limit' => 10,
+            'hasRowsBefore' => false, 'hasRowsAfter' => false, 'sort' => [],
         ]];
         yield 'refusal' => [TableWindowRefusedSignalData::class, ['page' => 'p', 'tableKey' => 't', 'errorCode' => 'internal_error']];
     }

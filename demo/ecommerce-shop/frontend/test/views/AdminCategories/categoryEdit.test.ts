@@ -138,6 +138,8 @@ describe('category edit', () => {
               rows: [categoryFrame()],
               totalCount: 1,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: anchor,
               lastAnchor: anchor,
               limit: 25,

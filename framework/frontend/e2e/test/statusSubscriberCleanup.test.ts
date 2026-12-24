@@ -40,18 +40,20 @@ describe('reserved Status subscriber cleanup', () => {
             filter: { search },
           }
           send(request)
+          const matched = rows.filter((row) => row.email.includes(search))
           receive({
             type: 'table_window',
             data: {
               ...request,
-              rows: rows
-                .filter((row) => row.email.includes(search))
-                .map((subscriber) => ({
-                  rowKey: subscriber.id,
-                  slots: { subscriber },
-                })),
+              rows: matched.map((subscriber) => ({
+                rowKey: subscriber.id,
+                slots: { subscriber },
+              })),
               totalCount: rows.length,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: matched.length < rows.length,
+              sort: [],
             },
           })
         },

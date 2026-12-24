@@ -69,8 +69,8 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
     /**
      * Declares the one order the feed runs in, so that a window knows where a published row lands.
      *
-     * The feed serves no other: a window asking for another order is still cut newest first, and
-     * its rows are not placed against its boundaries.
+     * A window asking for another order is still cut newest first. Live placement uses the order
+     * reported by that window.
      *
      * @return TableSortOrderDTO Newest first
      */
@@ -245,11 +245,11 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
     {
         $limit = $query->limit === TableConstants::NO_LIMIT
             ? ChangeLogEntries::MAX_WINDOW_ROWS : min($query->limit, ChangeLogEntries::MAX_WINDOW_ROWS);
-        $served = $query->withLimit($limit);
+        $served = $query->withLimit($limit)->withVisibleSort($this->defaultSort());
         $filter = self::feedFilter($query);
         $anchor = $query->anchor === null ? null : self::readAnchor($query->anchor);
         if ($filter === null) {
-            return new TableSnapshotDTO(limit: $limit, rowsBefore: 0);
+            return new TableSnapshotDTO(limit: $limit, rowsBefore: 0, appliedQuery: $served);
         }
         return ChangeLogReadSnapshot::read(static function (array $months) use ($query, $filter, $anchor, $limit, $served): TableSnapshotDTO {
             $count = Hilos::$db->changeLogReceipts->feedCount($filter, openReceiptMonths: $months);
@@ -265,6 +265,7 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
                     return new TableSnapshotDTO(
                         totalCount: $total, totalExact: $exact, limit: $limit,
                         rowsBefore: $exact ? TableWindowPlan::knownRowsBefore($served, null, $total) : null,
+                        appliedQuery: $served,
                     );
                 }
                 $direction = $plan['direction'];
@@ -290,9 +291,10 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
                 totalCount: $total,
                 totalExact: $exact,
                 limit: $limit,
-                firstAnchor: $first,
-                lastAnchor: $last,
+                firstAnchor: $served->sort === null ? null : $first,
+                lastAnchor: $served->sort === null ? null : $last,
                 rowsBefore: $rowsBefore,
+                appliedQuery: $served,
             );
         });
     }

@@ -37,6 +37,9 @@ describe('parseSignal', () => {
               totalCount: 0,
               totalExact: true,
               limit: 10,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
+              sort: [],
               firstAnchor: null,
               lastAnchor: null,
             }
@@ -658,6 +661,9 @@ describe('parseSignal', () => {
       totalCount: 2,
       totalExact: true,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
       firstAnchor: { key: 'a' },
       lastAnchor: { key: 'b' },
       rowsBefore: 0,
@@ -699,6 +705,33 @@ describe('parseSignal', () => {
       })
     }
   })
+
+  it.each(['hasRowsBefore', 'hasRowsAfter', 'sort'] as const)(
+    'requires %s on a table_window frame',
+    (missingField) => {
+      const data: Record<string, unknown> = {
+        page: 'p',
+        tableKey: 'settings',
+        rows: [],
+        totalCount: 12,
+        totalExact: true,
+        limit: 10,
+        hasRowsBefore: false,
+        hasRowsAfter: true,
+        sort: [],
+        firstAnchor: null,
+        lastAnchor: null,
+      }
+      delete data[missingField]
+
+      const result = parseSignal(JSON.stringify({ type: 'table_window', data }))
+
+      expect(result).toMatchObject({
+        ok: false,
+        failure: { kind: 'invalid-signal-data', type: 'table_window' },
+      })
+    },
+  )
 
   it('reads the table_window_refused wire contract frame', async () => {
     await readWireContract('frame/table_window_refused.json').prove({
@@ -841,6 +874,7 @@ describe('parseSignal', () => {
               totalCount: 41,
               totalExact: true,
               pageCount: 5,
+              hasRowsAfter: true,
             },
             envelope: contractCase.frame,
           },
@@ -1234,7 +1268,7 @@ describe('parseSignal', () => {
 
   it('rejects a table_window frame with no word on its count', () => {
     const result = parseSignal(
-      '{"type":"table_window","data":{"page":"p","tableKey":"t","rows":[],"totalCount":12,"limit":10,"firstAnchor":null,"lastAnchor":null}}',
+      '{"type":"table_window","data":{"page":"p","tableKey":"t","rows":[],"totalCount":12,"limit":10,"hasRowsBefore":true,"hasRowsAfter":false,"sort":[],"firstAnchor":null,"lastAnchor":null}}',
     )
     expect(result.ok).toBe(false)
     if (!result.ok) {

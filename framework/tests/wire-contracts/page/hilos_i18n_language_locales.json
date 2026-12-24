@@ -154,6 +154,8 @@
                 "limit": 100,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "rowKey": "20:null"
                 },

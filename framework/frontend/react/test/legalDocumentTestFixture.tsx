@@ -166,6 +166,8 @@ function windowOf(page: HilosPageKey, rows: TableRow[], document: string) {
     rows,
     totalCount: rows.length,
     totalExact: true,
+    hasRowsBefore: false,
+    hasRowsAfter: false,
     firstAnchor: null,
     lastAnchor: null,
     limit: 25,

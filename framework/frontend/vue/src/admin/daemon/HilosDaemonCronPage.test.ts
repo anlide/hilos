@@ -94,7 +94,7 @@ function harness(
     },
   )
   const unregister = vi.fn()
-  const sendViewport = vi.fn(() => true)
+  const sendViewport = vi.fn<HilosConnection['sendTableViewport']>(() => true)
   const send = vi.fn(() => true)
   const connection = {
     get projectTimeZone() {
@@ -155,6 +155,9 @@ function harness(
             slots: { rule },
           })),
           totalCount: rows.length,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
+          sort: sendViewport.mock.calls.at(-1)?.[2].sort ?? [],
         },
       })
     },

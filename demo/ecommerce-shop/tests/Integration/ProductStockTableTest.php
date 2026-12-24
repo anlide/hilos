@@ -79,6 +79,7 @@ final class ProductStockTableTest extends ProductStockTableEnvironment
             $window = $table->getPage(self::window($product));
             self::assertSame([], $window->rows, (string)$product);
             self::assertSame(0, $window->totalCount, (string)$product);
+            self::assertEquals($table->defaultSort(), $window->appliedQuery?->sort);
         }
     }
 
@@ -105,10 +106,15 @@ final class ProductStockTableTest extends ProductStockTableEnvironment
             self::assertSame($keys, self::keys($table, self::window($bulbs, $tag, self::sort(ProductStockTableRow::warehouseName, $order))), $order);
         }
 
-        self::assertSame(
-            [$amber, $cedar, $birch],
-            self::keys($table, self::window($bulbs, $tag, self::sort(ProductStockTableRow::units, TableConstants::ORDER_ASC))),
-        );
+        $window = $table->getPage(self::window($bulbs, $tag, self::sort(ProductStockTableRow::units, TableConstants::ORDER_ASC)));
+        self::assertSame([$amber, $cedar, $birch], array_column($window->rows, ProductStockTableRow::warehouseId));
+        self::assertEquals($table->defaultSort(), $window->appliedQuery?->sort);
+
+        $hidden = $table->getPage(new TableQueryDTO(
+            filter: [ProductStockTable::FILTER_PRODUCT => $bulbs], limit: 1, shownFields: [ProductStockTableRow::units],
+        ));
+        self::assertNull($hidden->appliedQuery?->sort);
+        self::assertArrayNotHasKey(ProductStockTableRow::warehouseName, $hidden->firstAnchor?->values);
     }
 
     /** Units put in and changed for the window's product redraw the row of their warehouse; another product's window is untouched. */

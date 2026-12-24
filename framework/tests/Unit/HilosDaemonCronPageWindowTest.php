@@ -11,22 +11,30 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosPageRouteParams;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosDaemonAgent;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
-use Hilos\Core\Browser\Config\BrowserPageBindings;
 use Hilos\Core\Browser\Config\BrowserPageConfig;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\TableViewportSubscription;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
+use Hilos\Core\Table\Definition\ViewportTable;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableRowMutationDTO;
 use Hilos\Core\Table\DTO\TableSortDTO;
 use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableViewportCountDTO;
 use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
+use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Table\TableConstants;
 use Hilos\DaemonSection\ClusterDaemonNodeSlot;
 use Hilos\DaemonSection\ClusterDaemonNodeView;
@@ -47,6 +55,7 @@ use Hilos\Runtime\State\Item\HilosConnection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\Daemon\HilosDaemonCronTable;
+use Hilos\Tables\Daemon\HilosDaemonCronTableRow;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
 
@@ -298,6 +307,95 @@ final class HilosDaemonCronPageWindowTest extends TestCase
         }
     }
 
+    public function testRecoveredAndRequestedWindowsNameTheOrderCronActuallyServes(): void
+    {
+        Hilos::$table = new DaemonCronWindowTableContext();
+        Hilos::$table->configure();
+        ClusterDaemonPictureMirror::applyPortion($this->portion($this->searchedCron(200000)));
+        $this->subscribe(self::VIEWER, 'n1');
+        $page = HilosPageConstants::HILOS_DAEMON_CRON;
+        $tableKey = HilosDaemonCronTable::TABLE;
+        $filter = [HilosDaemonCronTable::FILTER_NODE => 'n1'];
+        $single = TableSortOrderDTO::of(new TableSortDTO(HilosDaemonCronTableRow::name));
+        $unoffered = TableSortOrderDTO::of($single->last(), new TableSortDTO(HilosDaemonCronTableRow::nextRunAt));
+        $held = new TableViewportSubscription($tableKey, filter: $filter, sort: $unoffered, limit: 1, pageIndex: 1);
+        Hilos::$sr->setTableViewport(self::VIEWER, $held);
+
+        Hilos::$sr->withPageAnswerContext(self::VIEWER, function () use ($page): void {
+            $payload = $this->browser()->buildSubscribeSnapshot(
+                $page, self::VIEWER, new PageRouteParams([HilosPageRouteParams::HILOS_DAEMON_NODE_ID => 'n1']),
+            );
+            Hilos::$sr->queueSignal(
+                signalSource: new SignalSource(SignalSource::WORKER),
+                signalType: new SignalType(SignalTypeConstants::WS_USER),
+                signalName: new SignalName(SignalTypeConstants::PAGE_RESPONSE),
+                signalData: new WebSocketSignalData(data: new PageResponseSignalData($page, $payload), targetAcceptKey: self::VIEWER),
+            );
+        });
+        self::assertSame([], $held->rowIds());
+        self::assertNull($held->hasRowsAfterByCount(4, true));
+
+        $response = Hilos::$sr->getNextQueuedSignal()?->data;
+        self::assertInstanceOf(WebSocketSignalData::class, $response);
+        self::assertInstanceOf(PageResponseSignalData::class, $response->data);
+        $section = $response->data->payload->windows[$tableKey];
+        self::assertSame($held, Hilos::$sr->getTableViewport(self::VIEWER, $tableKey));
+        self::assertSame($unoffered, $held->sort);
+        $record = [$held->rowIds(), $held->lastAnchor(), $held->hasRowsAfterByCount(4, true), $held->hasRowsAfterByCount(2, true)];
+
+        self::assertTrue($this->browser()->sendTableWindow($page, self::VIEWER, $held, 'restored-order'));
+        $response = Hilos::$sr->getNextQueuedSignal()?->data;
+        self::assertInstanceOf(WebSocketSignalData::class, $response);
+        self::assertInstanceOf(TableWindowSignalData::class, $response->data);
+        self::assertSame('restored-order', $response->data->requestId);
+        $window = $response->data->toArray();
+        foreach ([
+            TableWindowSignalData::rows, TableWindowSignalData::sort, TableWindowSignalData::firstAnchor,
+            TableWindowSignalData::lastAnchor, TableWindowSignalData::rowsBefore,
+            TableWindowSignalData::hasRowsBefore, TableWindowSignalData::hasRowsAfter,
+        ] as $field) {
+            self::assertSame($section[$field], $window[$field], $field);
+        }
+        self::assertSame(['b/job%20beta'], array_column($section[TableWindowSignalData::rows], PagePayload::rowKey));
+        self::assertSame(['rowKey' => 'b/job%20beta'], $section[TableWindowSignalData::firstAnchor]);
+        self::assertSame($section[TableWindowSignalData::firstAnchor], $section[TableWindowSignalData::lastAnchor]);
+        self::assertSame(1, $section[TableWindowSignalData::rowsBefore]);
+        self::assertTrue($section[TableWindowSignalData::hasRowsBefore]);
+        self::assertTrue($section[TableWindowSignalData::hasRowsAfter]);
+        self::assertSame([], $section[TableWindowSignalData::sort]);
+        self::assertSame([['b/job%20beta'], null, true, false], $record);
+        self::assertTrue($held->withRendered([HilosDaemonCronTableRow::name], [])->hasRowsAfterByCount(4, true));
+
+        Hilos::$sr->oweTableWindow(self::VIEWER, $tableKey);
+        $this->browser()->classifyMutations = true;
+        $liveSort = $unoffered;
+        $this->browser()->publishTableMutations($page, self::VIEWER, $tableKey, static function (
+            ViewportTable $table, TableQueryDTO $query,
+        ) use (&$liveSort): array {
+            $liveSort = $query->sort;
+            return [];
+        });
+        self::assertNull($liveSort);
+        $this->browser()->flushToSignalRouter();
+        $response = Hilos::$sr->getNextQueuedSignal()?->data;
+        self::assertInstanceOf(WebSocketSignalData::class, $response);
+        self::assertInstanceOf(TableWindowSignalData::class, $response->data);
+        unset($window[TableWindowSignalData::requestId]);
+        self::assertSame($window, $response->data->toArray());
+        self::assertFalse(Hilos::$sr->isTableWindowOwed(self::VIEWER, $tableKey));
+
+        $ordered = new TableViewportSubscription($tableKey, filter: $filter, sort: $single, limit: 1, pageIndex: 1);
+        Hilos::$sr->setTableViewport(self::VIEWER, $ordered);
+        self::assertTrue($this->browser()->sendTableWindow($page, self::VIEWER, $ordered));
+        $response = Hilos::$sr->getNextQueuedSignal()?->data;
+        self::assertInstanceOf(WebSocketSignalData::class, $response);
+        self::assertInstanceOf(TableWindowSignalData::class, $response->data);
+        self::assertSame($single->toArray(), $response->data->toArray()[TableWindowSignalData::sort]);
+        self::assertSame(['a/job%20alpha'], $ordered->rowIds());
+        self::assertSame(['name' => 'job alpha', 'rowKey' => 'a/job%20alpha'], $ordered->lastAnchor()?->values);
+        self::assertNull($ordered->hasRowsAfterByCount(4, true));
+    }
+
     /**
      * @param ?int $nextRunAt Next run of the changing rule
      * @return DaemonCronPicture Search matches by name and agent id, beside an excluded changing row
@@ -404,6 +502,7 @@ final class DaemonCronWindowTestBrowser extends IdentityTestBrowser
     public function __construct()
     {
         parent::__construct(userId: 1, admin: true);
+        $this->bindHilosFacade(DaemonCronWindowTestHilos::class);
     }
 
     /** Records data-only publications and asserts the page never re-sends a window in them. */
@@ -449,17 +548,14 @@ final class DaemonCronWindowTestBrowser extends IdentityTestBrowser
             ? BrowserPageConfig::fromArray([BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_DAEMON_CRON])
             : null;
     }
+}
 
-    /**
-     * @param string $page Page being published
-     * @return BrowserPageBindings Cron table binding
-     */
-    protected function resolveBrowserPageBindings(string $page): BrowserPageBindings
-    {
-        return $page === HilosPageConstants::HILOS_DAEMON_CRON
-            ? BrowserPageBindings::fromArray([HilosDaemonCronTable::TABLE => []])
-            : BrowserPageBindings::empty();
-    }
+/** Mounts the same Cron table for page answers and separate window requests. */
+abstract class DaemonCronWindowTestHilos extends Hilos
+{
+    public const array PAGE_TABLES = [
+        HilosPageConstants::HILOS_DAEMON_CRON => [HilosDaemonCronTable::TABLE => []],
+    ];
 }
 
 final class DaemonCronWindowTableContext extends TableContext

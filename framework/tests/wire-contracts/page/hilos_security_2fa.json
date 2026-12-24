@@ -123,6 +123,8 @@
                 "limit": 8,
                 "totalCount": 8,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "rowKey": "auth.second_factor.enabled"
                 },

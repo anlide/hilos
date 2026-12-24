@@ -276,6 +276,9 @@ describe('Status subscriber window correlation', () => {
         tableKey: mismatch === 'table' ? 'other' : request.tableKey,
         requestId: mismatch === 'request' ? 'viewport-1' : request.requestId,
         rows: [{ rowKey: 7 }],
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       }
       socket.emit('framereceived', {
         payload: JSON.stringify({

@@ -128,6 +128,8 @@
                 "limit": 100,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "code": "en", "rowKey": "19" },
                 "lastAnchor": { "code": "qx", "rowKey": "20" },
                 "rowsBefore": 0

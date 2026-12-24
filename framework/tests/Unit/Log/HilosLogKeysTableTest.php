@@ -75,6 +75,7 @@ final class HilosLogKeysTableTest extends TestCase
         $sort = TableSortOrderDTO::of(new TableSortDTO(HilosLogKeysTableRow::node, TableConstants::ORDER_ASC));
         $first = $table->getPage(new TableQueryDTO(sort: $sort, limit: 2));
         $this->assertSame(['node-z', 'node-10'], array_map(static fn ($row): string => $row->node, $first->rows));
+        $this->assertSame($sort->toArray(), $first->appliedQuery?->sort?->toArray());
         $next = $table->getPage(new TableQueryDTO(sort: $sort, limit: 2, anchor: $first->lastAnchor));
         $this->assertSame(['node-2', 'node-a'], array_map(static fn ($row): string => $row->node, $next->rows));
         $this->assertSame(2, $next->rowsBefore);

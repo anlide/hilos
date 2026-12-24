@@ -270,6 +270,9 @@ export function harness(
         lastAnchor: null,
         offset: 0,
         limit: 100,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       },
     })
   }

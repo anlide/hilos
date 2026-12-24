@@ -152,6 +152,8 @@ async function mountPage(
               })),
               totalCount: rows.length,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: rows[0]
                 ? { name: rows[0].name, id: rows[0].id }
                 : null,
@@ -632,6 +634,8 @@ it('refuses to open delete confirmation on a warehouse with remaining stock', as
               })),
               totalCount: 2,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: {
                 name: stockedWarehouse.name,
                 id: stockedWarehouse.id,

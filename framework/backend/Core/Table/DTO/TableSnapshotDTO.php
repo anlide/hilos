@@ -20,10 +20,9 @@ use Hilos\Core\Table\TableConstants;
  * rows standing before this one are where it sits: a page number is read out of that place
  * rather than counted up by the presses that led to it.
  *
- * The frame - the places standing right outside the window - is the one part of the snapshot
- * that never leaves the server: the subscription judges edits against it, the client has no use
- * for it. So neither the wire form nor the payload reader carries it, and a snapshot read out
- * of a payload does not know its frame.
+ * The frame and the applied query stay on the server. The subscription judges edits against
+ * the frame and uses the applied order to interpret the rows and their places. A snapshot read
+ * out of a payload has neither.
  */
 class TableSnapshotDTO extends BaseDTO
 {
@@ -39,6 +38,8 @@ class TableSnapshotDTO extends BaseDTO
      * @param ?int $rowsBefore Rows of the set standing before the window, or null when the total is not exact
      * @param ?TableWindowFrameDTO $frame Places standing right outside the window, or null when the source did not
      *     report them
+     * @param ?TableQueryDTO $appliedQuery Query used to build the window, including a null sort when served in source order,
+     *     or null when the snapshot has not reported its query
      */
     public function __construct(
         public readonly array $rows = [],
@@ -49,7 +50,28 @@ class TableSnapshotDTO extends BaseDTO
         public readonly ?TableAnchorDTO $lastAnchor = null,
         public readonly ?int $rowsBefore = null,
         public readonly ?TableWindowFrameDTO $frame = null,
+        public readonly ?TableQueryDTO $appliedQuery = null,
     ) {
+    }
+
+    /**
+     * Attaches the public query used to build this snapshot.
+     * @param TableQueryDTO $query Query naming the order of the delivered rows
+     * @return self Same snapshot with the source's applied query
+     */
+    public function withAppliedQuery(TableQueryDTO $query): self
+    {
+        return new self(
+            rows: $this->rows,
+            totalCount: $this->totalCount,
+            totalExact: $this->totalExact,
+            limit: $this->limit,
+            firstAnchor: $this->firstAnchor,
+            lastAnchor: $this->lastAnchor,
+            rowsBefore: $this->rowsBefore,
+            frame: $this->frame,
+            appliedQuery: $query,
+        );
     }
 
     /**

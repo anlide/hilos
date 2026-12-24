@@ -103,6 +103,31 @@ readonly class TableQueryDTO
     }
 
     /**
+     * Returns the same window with an order over the fields the reader may see.
+     *
+     * @param ?TableSortOrderDTO $sort Public order supplied by the table or admitted from the request
+     * @return self Same window with the visible part of the order
+     */
+    public function withVisibleSort(?TableSortOrderDTO $sort): self
+    {
+        if ($this->shownFields !== null) {
+            $sort = $sort?->within($this->shownFields);
+        }
+
+        return new self(
+            $this->search,
+            $sort,
+            $this->limit,
+            $this->filter,
+            $this->anchor,
+            $this->anchorDirection,
+            $this->pageIndex,
+            $this->searchableFields,
+            $this->shownFields,
+        );
+    }
+
+    /**
      * Returns the same window at the page size a table will actually serve.
      *
      * A table with a cap of its own answers an unbounded ask with a bounded window, and every

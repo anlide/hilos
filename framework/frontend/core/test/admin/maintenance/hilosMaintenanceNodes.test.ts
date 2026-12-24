@@ -58,6 +58,8 @@ function windowData(rows: TableRow[], totalCount = rows.length) {
     rows: rows.map((row) => ({ rowKey: row.rowKey, slots: row.slots })),
     totalCount,
     totalExact: true,
+    hasRowsBefore: false,
+    hasRowsAfter: rows.length < totalCount,
     sort: [{ field: 'nodeId', direction: 'asc' as const }],
     limit: 25,
     rowsBefore: 0,

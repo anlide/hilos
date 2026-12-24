@@ -177,6 +177,9 @@ function harness(section: unknown = BOT, page: string = PAGE) {
         lastAnchor: null,
         offset: 0,
         limit: 25,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
         requestId,
       },
     })
@@ -193,6 +196,8 @@ function harness(section: unknown = BOT, page: string = PAGE) {
               rows: ROWS,
               totalCount: ROWS.length,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               offset: 0,

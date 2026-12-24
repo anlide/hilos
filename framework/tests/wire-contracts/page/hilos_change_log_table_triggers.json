@@ -221,6 +221,8 @@
                 "limit": 25,
                 "totalCount": 3,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "name": "hilos_cl_hilos_user_after_insert"
                 },

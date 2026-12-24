@@ -59,6 +59,8 @@ function harness() {
                   rows: [],
                   totalCount: 0,
                   totalExact: true,
+                  hasRowsBefore: false,
+                  hasRowsAfter: false,
                   limit: 25,
                   sort: [{ field: 'bytes', direction: 'desc' }],
                   firstAnchor: null,
@@ -112,6 +114,9 @@ function harness() {
             firstAnchor: rows.length > 0 ? { key: rows[0]?.key } : null,
             lastAnchor: rows.length > 0 ? { key: rows.at(-1)?.key } : null,
             limit: 20,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
             rowsBefore: 0,
           },
         })

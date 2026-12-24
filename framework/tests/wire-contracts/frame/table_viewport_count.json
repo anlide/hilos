@@ -9,7 +9,8 @@
           "tableKey": "countingTable",
           "totalCount": 41,
           "totalExact": true,
-          "pageCount": 5
+          "pageCount": 5,
+          "hasRowsAfter": true
         }
       }
     },

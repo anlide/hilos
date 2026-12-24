@@ -167,6 +167,8 @@ function makeConnection(): {
     })),
     totalCount,
     totalExact: true,
+    hasRowsBefore: false,
+    hasRowsAfter: rows.length < totalCount,
     sort: [{ field: 'nodeId', direction: 'asc' as const }],
     limit: 25,
     rowsBefore: 0,

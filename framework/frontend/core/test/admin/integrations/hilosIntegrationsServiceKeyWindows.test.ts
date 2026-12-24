@@ -824,6 +824,7 @@ describe('Service key windows', () => {
         lastAnchor: boundary,
         totalCount: section.limit + 1,
         rowsBefore: 0,
+        hasRowsAfter: true,
       })
       const openingSort = first.controller.descriptor()?.sort
       if (changed === 'sort') first.controller.setSort(SERVICE_KEY_LABEL_FIELD)
@@ -861,6 +862,7 @@ describe('Service key windows', () => {
           },
         ],
         rowsBefore: changed === 'anchor' ? section.limit : 0,
+        hasRowsBefore: changed === 'anchor',
       })
       if (mount === 'after') next.table.start()
 

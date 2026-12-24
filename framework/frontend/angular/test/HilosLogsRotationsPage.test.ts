@@ -141,6 +141,8 @@ function makeConnection(): {
                   rows: [],
                   totalCount: 0,
                   totalExact: true,
+                  hasRowsBefore: false,
+                  hasRowsAfter: false,
                   limit: 25,
                   sort: [{ field: 'batchAt', direction: 'desc' }],
                   firstAnchor: null,
@@ -238,6 +240,8 @@ function makeConnection(): {
                   limit: 25,
                   totalCount: rows.length,
                   totalExact: true,
+                  hasRowsBefore: false,
+                  hasRowsAfter: false,
                   firstAnchor: null,
                   lastAnchor: null,
                 },
@@ -277,6 +281,9 @@ function makeConnection(): {
             })),
             totalCount: rows.length,
             limit: 25,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         })
       }

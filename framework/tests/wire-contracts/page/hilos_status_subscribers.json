@@ -46,6 +46,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "subscribed_at": 1735689600000, "id": 1 },
                 "lastAnchor": { "subscribed_at": 1735689600000, "id": 1 },
                 "rowsBefore": 0

@@ -350,6 +350,9 @@ describe('combined mismatch binding', () => {
         totalCount: rows.length,
         totalExact: true,
         limit: 25,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       })
     for (const listener of listeners.get('projectSignal') ?? [])
       listener({
@@ -363,6 +366,8 @@ describe('combined mismatch binding', () => {
                 rows: [a, b],
                 totalCount: 2,
                 totalExact: true,
+                hasRowsBefore: false,
+                hasRowsAfter: false,
                 limit: 25,
                 sort: [{ field: 'position', direction: 'asc' }],
                 firstAnchor: null,

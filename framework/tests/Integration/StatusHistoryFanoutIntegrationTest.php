@@ -193,6 +193,37 @@ final class StatusHistoryFanoutIntegrationTest extends FrameworkIntegrationTestC
         self::assertSame(3, $viewport->totalCount());
     }
 
+    public function testCountRechecksTheTailByItsNumericAnchorWhenTheSourceAddsTheOrder(): void
+    {
+        [$incident, $older] = Database::transaction('primary', static function (): array {
+            $incident = Hilos::$db->statusIncidents->actions->candidate('old', 'Saved', StatusSeverity::PARTIAL_OUTAGE, 1000, 2000);
+            $incident->actions->resolve(3000);
+            Hilos::$db->statusMaintenancePeriods->actions->import(
+                str_repeat('a', 32), null, null, false, 'At the same moment', ['old'], 1000, 2000, null, 3000);
+            $older = Hilos::$db->statusMaintenancePeriods->actions->import(
+                str_repeat('b', 32), null, null, false, 'Older work', ['old'], 500, 5000, null, 6000);
+            return [$incident, $older];
+        });
+        $this->browser->flushToSignalRouter();
+        $this->frames();
+
+        $viewport = $this->open(new TableViewportSubscription(tableKey: HilosStatusHistoryTable::TABLE, limit: 1, pageIndex: 1));
+        self::assertSame(['incident:' . $incident->id], $viewport->rowIds());
+        self::assertSame(1000, $viewport->lastAnchor()?->values['startedAt']);
+        self::assertTrue($viewport->windowHasRowsAfter());
+
+        Database::sql('UPDATE `hilos_status_maintenance_period` SET `started_at` = ? WHERE `id` = ?', [4000, $older->id]);
+        DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData(HilosDbContext::statusMaintenancePeriods,
+            (string)$older->id, ['started_at' => 4000]), originNodeId: 'history-peer');
+        self::assertSame([], $this->browser->flushToSignalRouter());
+        $counts = array_values(array_filter($this->frames(), static fn (array $frame): bool =>
+            $frame['name'] === SignalTypeConstants::TABLE_VIEWPORT_COUNT));
+        self::assertCount(1, $counts);
+        self::assertSame(3, $counts[0]['data']['totalCount']);
+        self::assertTrue($counts[0]['data']['totalExact']);
+        self::assertFalse($counts[0]['data']['hasRowsAfter']);
+    }
+
     /** ADMIN table metadata and every normalized field remain visible through the viewer serialization bridge. */
     public function testTopologyAndNonpersonalWireVerdictsCoverBothSources(): void
     {
@@ -286,12 +317,15 @@ final class StatusHistoryFanoutIntegrationTest extends FrameworkIntegrationTestC
         self::assertSame([SignalTypeConstants::TABLE_WINDOW_REFUSED], array_column($this->frames(), 'name'));
     }
 
-    /** @return TableViewportSubscription Delivered first window with ordinary row digests and anchors */
-    private function open(): TableViewportSubscription
+    /**
+     * @param ?TableViewportSubscription $viewport Descriptor to read, or null for the opening window
+     * @return TableViewportSubscription Delivered window with ordinary row digests and anchors
+     */
+    private function open(?TableViewportSubscription $viewport = null): TableViewportSubscription
     {
         Hilos::$sr->subscribeToPage(StatusHistoryFanoutPage::PAGE,
             new WebSocketPageSubscribeSignalDTO('history-reader', StatusHistoryFanoutPage::PAGE));
-        $viewport = new TableViewportSubscription(tableKey: HilosStatusHistoryTable::TABLE,
+        $viewport ??= new TableViewportSubscription(tableKey: HilosStatusHistoryTable::TABLE,
             sort: new HilosStatusHistoryTable()->defaultSort(), limit: 32);
         Hilos::$sr->setTableViewport('history-reader', $viewport);
         self::assertTrue($this->browser->sendTableWindow(StatusHistoryFanoutPage::PAGE, 'history-reader', $viewport));

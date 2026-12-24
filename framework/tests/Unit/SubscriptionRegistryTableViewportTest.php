@@ -99,12 +99,13 @@ final class SubscriptionRegistryTableViewportTest extends TestCase
         $this->assertNull($viewport->hasRowsAfter());
     }
 
-    public function testRecordWindowForgetsTheWordWhenTheWindowHasNoOrder(): void
+    public function testRecordWindowReadsTheWordOfAWindowWithNoOrderOffTheCount(): void
     {
+        // No row stands before the window, and its page of two falls short of five: the count holds another page.
         $viewport = new TableViewportSubscription(tableKey: 'settings', limit: 2);
         $viewport->recordWindow(self::windowOf(['a', 'b']), 5, true, [], null, 0);
 
-        $this->assertNull($viewport->hasRowsAfter());
+        $this->assertTrue($viewport->hasRowsAfter());
     }
 
     public function testRecordWindowForgetsTheWordWhenTheWindowHasNoLimit(): void

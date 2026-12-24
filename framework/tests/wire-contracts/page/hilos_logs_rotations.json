@@ -44,6 +44,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "batchAt": 1700000000000, "rowKey": "node-1:1700000000" },
                 "lastAnchor": { "batchAt": 1700000000000, "rowKey": "node-1:1700000000" },
                 "rowsBefore": 0

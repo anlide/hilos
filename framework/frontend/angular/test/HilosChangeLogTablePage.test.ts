@@ -205,6 +205,9 @@ function harness(section: unknown = BOT) {
         lastAnchor: null,
         offset: 0,
         limit: 25,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       },
     })
   }
@@ -220,6 +223,8 @@ function harness(section: unknown = BOT) {
               rows: [],
               totalCount: 0,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               offset: 0,

@@ -62,6 +62,8 @@
                 "limit": 32,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "startedAt": 1000, "kindRank": 0, "sourceId": 1 },
                 "lastAnchor": { "startedAt": 1000, "kindRank": 0, "sourceId": 1 },
                 "rowsBefore": 0

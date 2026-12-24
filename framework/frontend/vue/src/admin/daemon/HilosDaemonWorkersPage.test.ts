@@ -94,6 +94,9 @@ function harness(diagramBuilt = false) {
             slots: { worker },
           })),
           totalCount: rows.length,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
+          sort: [],
         },
       })
     },

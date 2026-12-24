@@ -39,7 +39,17 @@ const declaration = props.controller.frame.declaration
 const controlsAvailable = useSignal(props.controller.windowControlsAvailable)
 const search = useSignal(props.controller.search)
 const filters = useSignal(props.controller.frame.filters)
+const footer = useSignal(props.controller.frame.footer)
 const readerDisplay = useSignal(hilosReaderDisplay)
+
+const emptyPageIcon = computed(() => {
+  const { hasPreviousPage, hasNextPage } = footer.value
+  if (hasPreviousPage === hasNextPage) {
+    return 'bi-arrow-left-right'
+  }
+
+  return hasPreviousPage ? 'bi-arrow-left-circle' : 'bi-arrow-right-circle'
+})
 
 // How one active filter reads in the sentence — the forms the control in the bar
 // already reads in (HilosTableFilterControl.vue): a dropdown names its option, a
@@ -142,21 +152,34 @@ function pressMainAction(): void {
     data-id="hilos-table-empty-page"
   >
     <i
-      class="bi bi-arrow-left-circle fs-1 text-body-secondary mb-2 d-block"
+      class="bi fs-1 text-body-secondary mb-2 d-block"
+      :class="emptyPageIcon"
       aria-hidden="true"
     ></i>
     <div class="fw-semibold small mb-1">Nothing on this page</div>
     <p class="small text-body-secondary mb-3">
       These rows moved while the page was open.
     </p>
-    <button
-      type="button"
-      class="btn btn-sm btn-outline-secondary"
-      data-id="hilos-table-empty-page-back"
-      @click="controller.prevPage()"
-    >
-      Back to the rows
-    </button>
+    <div class="d-flex flex-wrap justify-content-center gap-2">
+      <button
+        v-if="footer.hasPreviousPage"
+        type="button"
+        class="btn btn-sm btn-outline-secondary"
+        data-id="hilos-table-empty-page-back"
+        @click="controller.prevPage()"
+      >
+        Back to the rows
+      </button>
+      <button
+        v-if="footer.hasNextPage"
+        type="button"
+        class="btn btn-sm btn-outline-secondary"
+        data-id="hilos-table-empty-page-forward"
+        @click="controller.nextPage()"
+      >
+        Forward to the rows
+      </button>
+    </div>
   </div>
 
   <div

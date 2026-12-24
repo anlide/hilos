@@ -47,6 +47,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "price": 100, "id": 2 },
                 "lastAnchor": { "price": 100, "id": 2 },
                 "rowsBefore": 0

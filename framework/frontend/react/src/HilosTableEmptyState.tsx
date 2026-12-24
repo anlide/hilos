@@ -86,6 +86,13 @@ export function HilosTableEmptyState<R>({
   const controlsAvailable = useSignal(controller.windowControlsAvailable)
   const search = useSignal(controller.search)
   const filters = useSignal(controller.frame.filters)
+  const footer = useSignal(controller.frame.footer)
+  const emptyPageIcon =
+    footer.hasPreviousPage === footer.hasNextPage
+      ? 'bi-arrow-left-right'
+      : footer.hasPreviousPage
+        ? 'bi-arrow-left-circle'
+        : 'bi-arrow-right-circle'
 
   if (kind === 'empty') {
     const empty = declaration.empty
@@ -148,21 +155,35 @@ export function HilosTableEmptyState<R>({
         data-id="hilos-table-empty-page"
       >
         <i
-          className="bi bi-arrow-left-circle fs-1 text-body-secondary mb-2 d-block"
+          className={`bi ${emptyPageIcon} fs-1 text-body-secondary mb-2 d-block`}
           aria-hidden="true"
         />
         <div className="fw-semibold small mb-1">Nothing on this page</div>
         <p className="small text-body-secondary mb-3">
           These rows moved while the page was open.
         </p>
-        <button
-          type="button"
-          className="btn btn-sm btn-outline-secondary"
-          data-id="hilos-table-empty-page-back"
-          onClick={() => controller.prevPage()}
-        >
-          Back to the rows
-        </button>
+        <div className="d-flex flex-wrap justify-content-center gap-2">
+          {footer.hasPreviousPage ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary"
+              data-id="hilos-table-empty-page-back"
+              onClick={() => controller.prevPage()}
+            >
+              Back to the rows
+            </button>
+          ) : null}
+          {footer.hasNextPage ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary"
+              data-id="hilos-table-empty-page-forward"
+              onClick={() => controller.nextPage()}
+            >
+              Forward to the rows
+            </button>
+          ) : null}
+        </div>
       </div>
     )
   }

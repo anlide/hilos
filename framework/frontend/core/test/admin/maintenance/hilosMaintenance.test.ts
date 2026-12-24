@@ -185,6 +185,8 @@ class MaintenanceCircleConnection {
               limit: 10,
               totalCount: 1,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
             },

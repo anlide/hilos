@@ -30,6 +30,7 @@
                   "slots": { "orphan": { "rowKey": "REGIN", "key": "REGIN", "value": { "kind": "secret", "length": 4 }, "similarTo": "REGION" } }
                 }],
                 "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "hasRowsBefore": false, "hasRowsAfter": false,
                 "firstAnchor": { "rowKey": "REGIN" }, "lastAnchor": { "rowKey": "REGIN" }, "rowsBefore": 0
               }
             }

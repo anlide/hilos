@@ -84,6 +84,8 @@ const WINDOW_ANSWER = JSON.stringify({
           limit: 10,
           totalCount: 1,
           totalExact: true,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
           firstAnchor: { key: 'a' },
           lastAnchor: { key: 'a' },
         },

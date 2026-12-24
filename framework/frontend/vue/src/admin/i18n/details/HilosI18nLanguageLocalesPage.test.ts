@@ -183,6 +183,9 @@ function makeConnection(): {
               slots: { locale: slot },
             })),
             totalCount: rows.length,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         })
       }

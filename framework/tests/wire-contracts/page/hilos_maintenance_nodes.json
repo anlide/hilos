@@ -62,6 +62,8 @@
                 "limit": 25,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "nodeName": null, "nodeId": "node-a" },
                 "lastAnchor": { "nodeName": null, "nodeId": "node-b" },
                 "rowsBefore": 0

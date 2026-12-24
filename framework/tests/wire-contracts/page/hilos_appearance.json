@@ -45,6 +45,8 @@
                 "limit": 2,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "rowKey": "theme.switching_enabled" },
                 "lastAnchor": { "rowKey": "theme.default" },
                 "rowsBefore": 0

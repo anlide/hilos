@@ -259,6 +259,8 @@ function productAnswer(slug: string, withWindow = true) {
                 limit: 20,
                 totalCount: 0,
                 totalExact: true,
+                hasRowsBefore: false,
+                hasRowsAfter: false,
                 firstAnchor: null,
                 lastAnchor: null,
               },
@@ -2628,6 +2630,8 @@ describe('bootHilos', () => {
         rows: [],
         totalCount: 0,
         totalExact: true,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
         firstAnchor: null,
         lastAnchor: null,
         limit: 12,
@@ -2698,6 +2702,7 @@ describe('bootHilos', () => {
             {},
             [],
             0,
+            { hasRowsBefore: false, hasRowsAfter: false },
           ]
           expect(ingestWindow).toHaveBeenCalledExactlyOnceWith(
             ...expectedWindow,

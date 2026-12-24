@@ -942,6 +942,8 @@ describe('HilosViewportTable with a declared frame', () => {
       null,
       10,
       1,
+      undefined,
+      { hasRowsBefore: true, hasRowsAfter: true },
     )
     const wrapper = mountTable(controller)
 
@@ -5273,16 +5275,21 @@ describe('HilosViewportTable Tiles mount', () => {
         {},
         [],
       )
+      let emptyPageRequestId: string | undefined
       if (state === 'empty_page') {
         f.controller.ingestWindow(
           [{ rowKey: 'a', slots: { name: 'Earlier row' } }],
           30,
           true,
-          null,
-          null,
+          { id: 1 },
+          { id: 1 },
           10,
+          0,
+          undefined,
+          { hasRowsBefore: false, hasRowsAfter: true },
         )
         f.controller.setPage(2)
+        emptyPageRequestId = f.sent.mock.calls.at(-1)?.[0].requestId
         f.sent.mockClear()
       }
       if (state === 'empty_filtered' || state === 'page_filtered')
@@ -5309,6 +5316,11 @@ describe('HilosViewportTable Tiles mount', () => {
           null,
           null,
           10,
+          state === 'empty_page' ? 20 : null,
+          emptyPageRequestId,
+          state === 'empty_page'
+            ? { hasRowsBefore: true, hasRowsAfter: false }
+            : { hasRowsBefore: false, hasRowsAfter: false },
         )
       await nextTick()
       const tileRoot = wrapper.get('[data-id="hilos-table-tiles"]')

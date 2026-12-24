@@ -131,6 +131,8 @@ function seededContext(initial: WordsStub[] = []): {
             rows: nextRows.map(wireRow),
             totalCount: nextRows.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             offset: 0,

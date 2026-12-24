@@ -43,6 +43,8 @@ function page() {
                   rows: nextRows,
                   totalCount: nextRows.length,
                   totalExact: true,
+                  hasRowsBefore: false,
+                  hasRowsAfter: false,
                   firstAnchor: null,
                   lastAnchor: null,
                   limit: 25,

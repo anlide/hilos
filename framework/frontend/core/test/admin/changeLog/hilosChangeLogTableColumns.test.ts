@@ -73,6 +73,9 @@ function harness(tableName = 'bot') {
         firstAnchor: null,
         lastAnchor: null,
         limit: 25,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
         rowsBefore: 0,
       },
     })
@@ -89,6 +92,8 @@ function harness(tableName = 'bot') {
               rows: [rawRow()],
               totalCount: 1,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               limit: 25,

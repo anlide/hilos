@@ -587,6 +587,7 @@ export function TableGeometryFixture() {
         {},
         [],
         0,
+        { hasRowsBefore: false, hasRowsAfter: snapshot === 'capacity' },
       )
     else {
       const requestId = requests.at(-1)?.requestId
@@ -599,6 +600,10 @@ export function TableGeometryFixture() {
         limit,
         snapshot === 'capacity' ? 6 : 0,
         controller.acceptsWindowResponse(requestId) ? requestId : undefined,
+        {
+          hasRowsBefore: snapshot === 'capacity',
+          hasRowsAfter: snapshot === 'capacity',
+        },
       )
     }
   }

@@ -209,6 +209,32 @@ final class HilosDaemonCronTableTest extends TestCase
         self::assertNull($table->defaultSort());
     }
 
+    public function testTheSnapshotReportsTheOrderAfterTableAndViewerChecks(): void
+    {
+        $this->picture($this->node('n1', new DaemonCronPicture(null, [
+            $this->rule('a', 'zeta'),
+            $this->rule('b', 'alpha'),
+        ])));
+        $table = new HilosDaemonCronTable();
+        foreach ([
+            new TableQueryDTO(
+                sort: TableSortOrderDTO::of(new TableSortDTO('formerField')),
+                filter: [HilosDaemonCronTable::FILTER_NODE => 'n1'],
+            ),
+            new TableQueryDTO(
+                sort: TableSortOrderDTO::of(new TableSortDTO(HilosDaemonCronTableRow::name)),
+                filter: [HilosDaemonCronTable::FILTER_NODE => 'n1'],
+                shownFields: [HilosDaemonCronTableRow::rowKey],
+            ),
+        ] as $query) {
+            $snapshot = $table->getPage($query);
+            self::assertNotNull($snapshot->appliedQuery);
+            self::assertNull($snapshot->appliedQuery->sort);
+            self::assertSame(['a/zeta', 'b/alpha'], array_map(static fn($row): string => $row->rowKey, $snapshot->rows));
+            self::assertSame(['rowKey' => 'a/zeta'], $snapshot->firstAnchor?->values);
+        }
+    }
+
     public function testEncodedOwnerAndNamePairsDoNotCollide(): void
     {
         $this->picture($this->node('n1', new DaemonCronPicture(null, [

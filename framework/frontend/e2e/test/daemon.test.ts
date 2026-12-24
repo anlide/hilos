@@ -123,6 +123,9 @@ describe('Cron query evidence and ordering', () => {
           tableKey: 'hilosDaemonCron',
           requestId: 'current',
           rows: rowsFor(keys, source),
+          hasRowsBefore: false,
+          hasRowsAfter: false,
+          sort: [],
         },
       },
     }
@@ -475,6 +478,9 @@ describe('real Cron moment evidence', () => {
         totalCount: 1,
         totalExact: true,
         limit: 25,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
         firstAnchor: null,
         lastAnchor: null,
         rows: [ruleRow(1_800_000_060_000)],
@@ -493,7 +499,7 @@ describe('real Cron moment evidence', () => {
       ...read(
         JSON.stringify({
           ...replacement,
-          data: { ...replacement.data, rows: [] },
+          data: { ...replacement.data, rows: [], hasRowsBefore: true },
         }),
       ),
     )

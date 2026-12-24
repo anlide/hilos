@@ -89,6 +89,8 @@ function firstWindow(categoryId: number, product: CategoryProductRow): void {
             rows: [{ rowKey: product.id, slots: { product } }],
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             limit: 25,

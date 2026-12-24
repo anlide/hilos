@@ -55,6 +55,8 @@
                 "limit": 0,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "name": "Kyiv", "id": 21 },
                 "lastAnchor": { "name": "Lviv", "id": 22 },
                 "rowsBefore": 0

@@ -256,9 +256,10 @@ final class ProductStockTable extends TableDefinition implements WindowScopedVie
      */
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
+        $query = $query->sort === null ? $query->withVisibleSort($this->defaultSort()) : $query;
         $productId = $this->subjectIdOf($query);
         if ($productId === null) {
-            return $this->filterInMemory([], $query);
+            return $this->filterInMemory([], $query)->withAppliedQuery($query);
         }
 
         $units = $this->unitsByWarehouse($productId);
@@ -269,8 +270,8 @@ final class ProductStockTable extends TableDefinition implements WindowScopedVie
                 fn (Warehouse $warehouse): array => $this->rowFor($warehouse, $units)->toArray(),
                 $result[TableConstants::RESULT_KEY_ROWS],
             ),
-            $query->sort === null ? $this->inDefaultOrder($query) : $query,
-        );
+            $query,
+        )->withAppliedQuery($query);
     }
 
     /**
@@ -299,27 +300,6 @@ final class ProductStockTable extends TableDefinition implements WindowScopedVie
     protected function init(): void
     {
         $this->setRowClass(ProductStockTableRow::class);
-    }
-
-    /**
-     * The same window in the table's own order, for a window that came without one or whose order was refused.
-     *
-     * @param TableQueryDTO $query Window query with no order
-     * @return TableQueryDTO The window ordered by warehouse name ascending
-     */
-    private function inDefaultOrder(TableQueryDTO $query): TableQueryDTO
-    {
-        return new TableQueryDTO(
-            search: $query->search,
-            sort: $this->defaultSort(),
-            limit: $query->limit,
-            filter: $query->filter,
-            anchor: $query->anchor,
-            anchorDirection: $query->anchorDirection,
-            pageIndex: $query->pageIndex,
-            searchableFields: $query->searchableFields,
-            shownFields: $query->shownFields,
-        );
     }
 
     /**

@@ -38,6 +38,7 @@ use Hilos\Core\Table\DTO\TableViewportAnnounceDTO;
 use Hilos\Core\Table\DTO\TableViewportAppendDTO;
 use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
+use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\Table\TableRowPlacement;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
@@ -50,6 +51,7 @@ use Hilos\Database\Migration;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTableRow;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
@@ -175,6 +177,54 @@ final class ChangeLogLiveWindowsIntegrationTest extends IntegrationTestCase
         $this->assertAnnounced($frames[self::ADMIN] ?? [], ['receipt:' . $receiptId]);
         $this->assertAnnounced($frames[self::SECOND_ADMIN] ?? [], $this->entryKeys($receiptId, Bot::_table));
         self::assertSame([], $this->tick([]), 'a tick without a write publishes nothing');
+    }
+
+    public function testFeedRecoveryAndRequestedWindowUseNewestFirstForLivePlacement(): void
+    {
+        $this->underReceipt(fn () => $this->botIds[] = (int)Hilos::$db->bots->actions->create('Earlier feed bot')->id);
+        $this->underReceipt(fn () => $this->botIds[] = (int)Hilos::$db->bots->actions->create('Recent feed bot')->id);
+        $this->tick($this->journalFrames());
+
+        $page = ChangeLogFeedPage::PAGE;
+        $key = ChatTableContext::hilosChangeLogFeed;
+        $filter = [HilosChangeLogFeedTable::FILTER_TABLE => Bot::_table];
+        $oldestFirst = TableSortOrderDTO::of(new TableSortDTO(HilosChangeLogFeedTableRow::createdAt, TableConstants::ORDER_ASC));
+        foreach ([$oldestFirst, null] as $asked) {
+            $reply = $this->subscribe(self::ADMIN, $page, [], [
+                $key => new TableWindowDescriptorDTO(filter: $filter, sort: $asked, limit: 1),
+            ]);
+            $restored = $reply->payload->windows[$key];
+            $order = [['field' => 'createdAt', 'direction' => 'desc']];
+            self::assertSame($order, $restored[TableWindowSignalData::sort]);
+            self::assertFalse($restored[TableWindowSignalData::hasRowsBefore]);
+            self::assertTrue($restored[TableWindowSignalData::hasRowsAfter]);
+            $record = Hilos::$sr->getTableViewport(self::ADMIN, $key);
+            self::assertNotNull($record);
+            self::assertSame($order, $record->appliedSort()?->toArray());
+
+            $request = new WebSocketTableViewportSignalDTO(self::ADMIN, $page, $key,
+                filter: $filter, sort: $asked, limit: 1, requestId: 'feed-order');
+            ExecutionContext::run(new ExecutionFrame(acceptKey: self::ADMIN),
+                fn () => $this->router->dispatchTableViewport($request, 'ws', $page));
+            $frame = Hilos::$sr->getNextQueuedSignal()?->data->data;
+            self::assertInstanceOf(TableWindowSignalData::class, $frame);
+            self::assertSame('feed-order', $frame->requestId);
+            $window = $frame->toArray();
+            foreach ([TableWindowSignalData::sort, TableWindowSignalData::rows, TableWindowSignalData::firstAnchor,
+                TableWindowSignalData::lastAnchor, TableWindowSignalData::hasRowsBefore, TableWindowSignalData::hasRowsAfter] as $field) {
+                self::assertSame($restored[$field], $window[$field]);
+            }
+
+            $record = Hilos::$sr->getTableViewport(self::ADMIN, $key);
+            self::assertNotNull($record);
+            self::assertEquals($asked, $record->sort);
+            self::assertSame($order, $record->appliedSort()?->toArray());
+            self::assertSame($frame->lastAnchor?->values, $record->lastAnchor()?->values);
+        }
+
+        $receiptId = $this->underReceipt(fn () => $this->botIds[] = (int)Hilos::$db->bots->actions->create('New feed bot')->id);
+        $frames = $this->tick($this->journalFrames());
+        $this->assertAnnounced($frames[self::ADMIN] ?? [], ['receipt:' . $receiptId]);
     }
 
     /** A custom trigger's write into another table reaches that table's History through the trigger frame alone. */

@@ -123,6 +123,9 @@ final class BrowserContextAdminViewModeWireTest extends TestCase
         $this->assertSame([self::hiddenRow('alpha'), self::hiddenRow('beta')], $window[TableWindowSignalData::rows]);
         // The table orders its first window by the person's name; a viewer is not ordered by it.
         $this->assertSame([], $window[TableWindowDescriptorDTO::SORT]);
+        // Two rows of three from the start of the set: the third stands after the window, in whatever order it came.
+        $this->assertFalse($window[TableWindowSignalData::hasRowsBefore]);
+        $this->assertTrue($window[TableWindowSignalData::hasRowsAfter]);
         $this->assertSame([], (array) $window[TableWindowDescriptorDTO::FILTER]);
         $this->assertSame(
             Hilos::$sr?->getTableViewport(self::ACCEPT_KEY, WireTestTable::TABLE)?->filter,
@@ -147,6 +150,11 @@ final class BrowserContextAdminViewModeWireTest extends TestCase
         );
         $window = $this->nextSignal(SignalTypeConstants::TABLE_WINDOW, TableWindowSignalData::class);
         $this->assertSame([self::hiddenRow('gamma'), self::hiddenRow('beta')], $window->rows);
+        // The frame names the order the window was served in, which is not the one the tab asked for.
+        $this->assertSame(
+            [[TableSortDTO::FIELD => 'seen', TableSortDTO::DIRECTION => TableConstants::ORDER_DESC]],
+            $window->toArray()[TableWindowSignalData::sort],
+        );
         $this->assertSame(['seen' => '2026-09-03', 'key' => 'gamma'], $window->firstAnchor?->values);
         $this->assertSame(['seen' => '2026-09-02', 'key' => 'beta'], $window->lastAnchor?->values);
 
@@ -155,6 +163,7 @@ final class BrowserContextAdminViewModeWireTest extends TestCase
         $this->assertNull($viewport->sort);
         $window = $this->nextSignal(SignalTypeConstants::TABLE_WINDOW, TableWindowSignalData::class);
         $this->assertSame([self::hiddenRow('alpha'), self::hiddenRow('beta')], $window->rows);
+        $this->assertSame([], $window->toArray()[TableWindowSignalData::sort]);
         $this->assertArrayNotHasKey('name', $window->firstAnchor?->values ?? []);
         $this->assertArrayNotHasKey('name', $window->lastAnchor?->values ?? []);
     }
@@ -166,6 +175,9 @@ final class BrowserContextAdminViewModeWireTest extends TestCase
         $this->sendWindow($browser, TableSortOrderDTO::of(new TableSortDTO('name')), null, 1);
         $first = $this->nextSignal(SignalTypeConstants::TABLE_WINDOW, TableWindowSignalData::class);
         $this->assertSame([self::hiddenRow('alpha')], $first->rows);
+        // Served in no order, the window is still told that rows follow it, so the way forward is open.
+        $this->assertFalse($first->hasRowsBefore);
+        $this->assertTrue($first->hasRowsAfter);
 
         // It asks for the next page the same way, from the place that window reported.
         $viewport = $browser->viewportForViewer(
@@ -181,10 +193,10 @@ final class BrowserContextAdminViewModeWireTest extends TestCase
         Hilos::$sr?->setTableViewport(self::ACCEPT_KEY, $viewport);
         $browser->sendTableWindow(WireTestBrowser::PAGE, self::ACCEPT_KEY, $viewport);
 
-        $this->assertSame(
-            [self::hiddenRow('beta')],
-            $this->nextSignal(SignalTypeConstants::TABLE_WINDOW, TableWindowSignalData::class)->rows,
-        );
+        $second = $this->nextSignal(SignalTypeConstants::TABLE_WINDOW, TableWindowSignalData::class);
+        $this->assertSame([self::hiddenRow('beta')], $second->rows);
+        $this->assertTrue($second->hasRowsBefore);
+        $this->assertTrue($second->hasRowsAfter);
     }
 
     public function testWhatIsLeftOfALongerOrderIsNotAssembledIntoANewOne(): void

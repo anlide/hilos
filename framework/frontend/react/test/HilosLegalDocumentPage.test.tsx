@@ -108,10 +108,12 @@ function harness(strictMode = false) {
     ],
     totalCount: 1,
     totalExact: true,
+    hasRowsBefore: false,
+    hasRowsAfter: false,
     firstAnchor: null,
     lastAnchor: null,
     limit: 25,
-    sort: null,
+    sort: [],
   })
   const answer = {
     type: 'page_response',

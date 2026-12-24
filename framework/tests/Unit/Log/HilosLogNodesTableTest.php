@@ -50,6 +50,7 @@ final class HilosLogNodesTableTest extends TestCase
         $this->assertSame(['node-z', 'node-b'], array_map(static fn ($row): string => $row->nodeId, $first->rows));
         $this->assertSame(['Alpha', 'Same'], array_map(static fn ($row): ?string => $row->nodeName, $first->rows));
         $this->assertSame(['nodeId' => 'node-b'], $first->lastAnchor?->toArray());
+        $this->assertSame($table->defaultSort()->toArray(), $first->appliedQuery?->sort?->toArray());
         $next = $table->getPage(new TableQueryDTO(sort: $table->defaultSort(), limit: 2, anchor: $first->lastAnchor));
         $this->assertSame(['node-m', 'node-a'], array_map(static fn ($row): string => $row->nodeId, $next->rows));
         $this->assertSame(2, $next->rowsBefore);

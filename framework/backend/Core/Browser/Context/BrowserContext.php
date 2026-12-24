@@ -898,6 +898,9 @@ abstract class BrowserContext
                 totalCount: $snapshot->totalCount,
                 totalExact: $snapshot->totalExact,
                 limit: $snapshot->limit,
+                hasRowsBefore: $window->hasRowsBefore,
+                hasRowsAfter: $window->hasRowsAfter,
+                sort: $window->sort,
                 firstAnchor: $snapshot->firstAnchor,
                 lastAnchor: $snapshot->lastAnchor,
                 rowsBefore: $snapshot->rowsBefore,
@@ -1347,6 +1350,14 @@ abstract class BrowserContext
      * what this connection was given so a later delta can be judged against it. Two copies of
      * this would drift apart at the first change to the row shape.
      *
+     * The words on the edges of the window - whether rows of the set stand before it and after it -
+     * are read here too, off the window as this build leaves it, and handed to both frames with the
+     * rows ({@see TableViewportSubscription::windowHasRowsBefore()},
+     * {@see TableViewportSubscription::windowHasRowsAfter()}). A page answer writes nothing into the
+     * window until its main frame leaves the worker, so there the build is recorded on a copy, the
+     * words are read off the copy, and the window takes the copy's record over when the answer is
+     * on its way.
+     *
      * A table that cannot build its window answers null rather than throwing: a window that
      * does not arrive is a normal outcome on both roads — the page ships the table in
      * `refusedWindows`, and the viewport reply is a table_window_refused frame — and the
@@ -1374,8 +1385,9 @@ abstract class BrowserContext
         $router = Hilos::$sr;
         try {
             $this->refuseUnderTestLever($viewport->tableKey);
-            $query = $this->viewportQuery($viewport);
+            $query = $this->viewportQuery($viewport, useRequestedSort: true);
             $snapshot = $table->getPage($query);
+            $query = $snapshot->appliedQuery ?? $query;
             $viewerTable = $this->viewerTableOf($page, $acceptKey, $table);
 
             $rows = [];
@@ -1401,21 +1413,28 @@ abstract class BrowserContext
                 return null;
             }
 
-            $record = static fn () => $viewport->recordWindow(
+            $deferred = $forPageAnswer && $router !== null;
+            $built = $deferred ? clone $viewport : $viewport;
+            $built->recordWindow(
                 $wireRows,
                 $snapshot->totalCount,
                 $snapshot->totalExact,
                 $rowAnchors,
                 $snapshot->frame,
                 $snapshot->rowsBefore,
+                $query,
             );
-            if ($forPageAnswer && $router !== null) {
-                $router->stagePageAnswerEffect($acceptKey, $record);
-            } else {
-                $record();
+            if ($deferred) {
+                $router->stagePageAnswerEffect($acceptKey, static fn () => $viewport->adoptRecord($built));
             }
 
-            return new BrowserTableWindow($rows, $snapshot);
+            return new BrowserTableWindow(
+                $rows,
+                $snapshot,
+                $built->windowHasRowsBefore(),
+                $built->windowHasRowsAfter(),
+                $built->appliedSort(),
+            );
         } catch (Throwable $e) {
             // The window simply does not arrive, and without this line nothing
             // anywhere says so: a row that refuses its own payload would trade
@@ -1539,11 +1558,13 @@ abstract class BrowserContext
 
         $section = [
             TableWindowSignalData::rows => $window->rows,
-            TableWindowDescriptorDTO::SORT => $viewport->sort?->toArray() ?? [],
+            TableWindowDescriptorDTO::SORT => $window->sort?->toArray() ?? [],
             TableWindowDescriptorDTO::FILTER => (object) $viewport->filter,
             TableWindowSignalData::limit => $window->snapshot->limit,
             TableWindowSignalData::totalCount => $window->snapshot->totalCount,
             TableWindowSignalData::totalExact => $window->snapshot->totalExact,
+            TableWindowSignalData::hasRowsBefore => $window->hasRowsBefore,
+            TableWindowSignalData::hasRowsAfter => $window->hasRowsAfter,
             TableWindowSignalData::firstAnchor => $window->snapshot->firstAnchor?->toArray(),
             TableWindowSignalData::lastAnchor => $window->snapshot->lastAnchor?->toArray(),
         ];
@@ -1637,16 +1658,17 @@ abstract class BrowserContext
      * table with custom filters (the delivery-logs channel/status/period filters,
      * HIL-201) resolves them into its own WHERE inside {@see TableDefinition::getPage()}.
      *
-     * @param TableViewportSubscription $viewport Window descriptor
-     * @return TableQueryDTO Table query for the window
+     * @param TableViewportSubscription $viewport Window descriptor and delivered record
+     * @param bool $useRequestedSort Whether a new window is being built from the descriptor
+     * @return TableQueryDTO Table query for the build or the delivered rows
      */
-    private function viewportQuery(TableViewportSubscription $viewport): TableQueryDTO
+    private function viewportQuery(TableViewportSubscription $viewport, bool $useRequestedSort = false): TableQueryDTO
     {
         $search = $viewport->filter[TableConstants::FILTER_KEY_SEARCH] ?? null;
 
         return new TableQueryDTO(
             search: is_string($search) ? $search : null,
-            sort: $viewport->sort,
+            sort: $useRequestedSort ? $viewport->sort : $viewport->appliedSort(),
             limit: $viewport->limit,
             filter: $viewport->filter,
             anchor: $viewport->anchor,
@@ -6186,6 +6208,7 @@ abstract class BrowserContext
             return false;
         }
 
+        $query = $snapshot->appliedQuery ?? $query;
         $rowKey = (string) $mutation->rowKey;
         $wireRows = [];
         $rowAnchors = [];
@@ -6218,6 +6241,7 @@ abstract class BrowserContext
             $rowAnchors,
             $snapshot->frame,
             $snapshot->rowsBefore,
+            $query,
         );
 
         $this->queueAddressedTableSignal(
@@ -6893,7 +6917,7 @@ abstract class BrowserContext
      */
     private function viewportHasEdge(TableViewportSubscription $viewport): bool
     {
-        return $viewport->sort !== null
+        return $viewport->appliedSort() !== null
             && $viewport->limit !== TableConstants::NO_LIMIT
             && ($viewport->lastAnchor() !== null || $viewport->emptiedFrame() !== null);
     }
@@ -7091,6 +7115,12 @@ abstract class BrowserContext
      * a word different from the one last given to this window. An exact total above zero that says
      * nothing about that word leaves the word as it stands.
      *
+     * A total that arrives without the word takes one here when the window asked for no order: such
+     * a window has no edge a table could be asked about, so the word is read off the count
+     * ({@see TableViewportSubscription::hasRowsAfterByCount()}). It is recorded and compared the
+     * same way as the word of an edge, so the count of such a window is not sent again while neither
+     * its number nor its word moved.
+     *
      * @param TableViewportSubscription $viewport Connection's window
      * @param array{totalCount: int, totalExact: bool, hasRowsAfter?: bool} $total Resolved total count and exactness
      * @param string $acceptKey Target accept key
@@ -7110,7 +7140,8 @@ abstract class BrowserContext
         }
         $totalCount = $total[TableConstants::RESULT_KEY_TOTAL_COUNT];
         $totalExact = $total[TableConstants::RESULT_KEY_TOTAL_EXACT];
-        $hasRowsAfter = $total[TableConstants::RESULT_KEY_HAS_ROWS_AFTER] ?? null;
+        $hasRowsAfter = $total[TableConstants::RESULT_KEY_HAS_ROWS_AFTER]
+            ?? $viewport->hasRowsAfterByCount($totalCount, $totalExact);
         if ($totalCount === $viewport->totalCount()
             && $totalExact === $viewport->totalExact()
             && ($hasRowsAfter === null || $hasRowsAfter === $viewport->hasRowsAfter())
@@ -7128,7 +7159,7 @@ abstract class BrowserContext
                 $totalCount,
                 $totalExact,
                 $this->pageCount($totalCount, $viewport->limit, $totalExact),
-                hasRowsAfter: $total[TableConstants::RESULT_KEY_HAS_ROWS_AFTER] ?? null,
+                hasRowsAfter: $hasRowsAfter,
             ),
             $acceptKey,
             window: $viewport,

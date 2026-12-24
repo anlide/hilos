@@ -92,12 +92,23 @@ export const tableProgressSectionSchema = z.looseObject({
 export type TableProgressWire = z.infer<typeof tableProgressSectionSchema>
 
 /**
+ * The order a window ran in, as the window itself names it — in a page answer's section and
+ * in a `table_window` reply alike. An empty list is a window that ran in no order: the table
+ * declares none, or the server took the requested one off for this viewer.
+ */
+export const tableWindowSortSchema = z.array(
+  z.looseObject({
+    field: z.string(),
+    direction: z.enum(['asc', 'desc']),
+  }),
+)
+
+/**
  * One table's first window on the wire, as a page subscription answers with it.
  *
- * The same rows and the same coordinates a `table_window` reply carries — it is one window
- * either way — plus the order it ran in, which the reply leaves out because the client asked
- * for it there and here nobody did. The required `filter` map names the filter actually used
- * to build this window, after the route preset, reported or held descriptor and viewer scope
+ * The same rows, the same coordinates and the same order a `table_window` reply carries — it
+ * is one window either way. The required `filter` map names the filter actually used to
+ * build this window, after the route preset, reported or held descriptor and viewer scope
  * were resolved. An empty filter is an object, never an array.
  *
  * The work running on the table rides along under `progress`, without an address: the section
@@ -105,20 +116,19 @@ export type TableProgressWire = z.infer<typeof tableProgressSectionSchema>
  * running, for the reason every other empty section is absent.
  *
  * `rowsBefore` is where the window sits in the set, and travels here exactly as it does in a
- * `table_window` reply: only under an exact total, absent otherwise.
+ * `table_window` reply: only under an exact total, absent otherwise. `hasRowsBefore` and
+ * `hasRowsAfter` are the server's word on the two edges of the window — whether rows of the
+ * set stand on that side of it — and travel on every window, as they do in the reply.
  */
 export const tableWindowSectionSchema = z.looseObject({
   rows: z.array(tableRowSchema),
-  sort: z.array(
-    z.looseObject({
-      field: z.string(),
-      direction: z.enum(['asc', 'desc']),
-    }),
-  ),
+  sort: tableWindowSortSchema,
   filter: z.record(z.string(), z.unknown()),
   limit: z.number().int(),
   totalCount: z.number().int(),
   totalExact: z.boolean(),
+  hasRowsBefore: z.boolean(),
+  hasRowsAfter: z.boolean(),
   firstAnchor: z.record(z.string(), z.unknown()).nullable(),
   lastAnchor: z.record(z.string(), z.unknown()).nullable(),
   rowsBefore: z.number().int().optional(),

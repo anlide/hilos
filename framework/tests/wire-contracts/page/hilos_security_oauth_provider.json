@@ -65,6 +65,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "providerKey": "oauth:github"
                 },
@@ -141,6 +143,8 @@
                 "limit": 25,
                 "totalCount": 3,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "rowKey": "oauth:github/client_id"
                 },

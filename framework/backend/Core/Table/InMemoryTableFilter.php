@@ -59,6 +59,7 @@ final class InMemoryTableFilter
      * @param string $keyField Payload field the row key travels under, used to settle the sort
      * @param bool $nullsLast Keep null sort values last in either direction
      * @param ?Closure(array, array, TableSortDTO): ?int $compareComponent Table-specific comparison, null for the standard comparison
+     * @param bool $checkSortFields Whether the table leaves its sort vocabulary open to the projected row fields
      * @return TableSnapshotDTO Filtered, sorted and windowed snapshot
      */
     public static function apply(
@@ -67,10 +68,19 @@ final class InMemoryTableFilter
         string $keyField,
         bool $nullsLast = false,
         ?Closure $compareComponent = null,
+        bool $checkSortFields = false,
     ): TableSnapshotDTO
     {
         $rows = self::searched($rows, $query);
 
+        // A missing component would otherwise sort the projection by the tie-breaker alone.
+        $appliedQuery = null;
+        if ($checkSortFields && $query->sort !== null && $rows !== []
+            && array_any($query->sort->components, static fn(TableSortDTO $component): bool =>
+                !array_any($rows, static fn(array $row): bool => array_key_exists($component->field, $row)))) {
+            $query = $query->withVisibleSort(null);
+            $appliedQuery = $query;
+        }
         $order = $query->sort;
         if ($order !== null) {
             usort($rows, static fn(array $a, array $b): int => self::compare($a, $b, $order, $keyField, $nullsLast, $compareComponent));
@@ -89,6 +99,7 @@ final class InMemoryTableFilter
             lastAnchor: $window === [] ? null : TableAnchorDTO::fromRow($window[count($window) - 1], $anchorFields),
             rowsBefore: $rowsBefore,
             frame: $frame,
+            appliedQuery: $appliedQuery,
         );
     }
 

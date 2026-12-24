@@ -148,7 +148,10 @@ function world(
     onPage = page,
     rows = [...text.revisions].reverse(),
     target = sockets.at(-1)!,
+    pageIndex = 0,
   ): void => {
+    const rowsBefore = pageIndex * 25
+    const totalCount = published ? 40 : 0
     target.message('page_response', {
       page: onPage,
       payload: {
@@ -167,12 +170,15 @@ function world(
                   },
                 }))
               : [],
-            totalCount: published ? 40 : 0,
+            totalCount,
             totalExact: true,
+            hasRowsBefore: rowsBefore > 0,
+            hasRowsAfter: rowsBefore + rows.length < totalCount,
             firstAnchor: published ? { rowKey: rows[0]!.revisionId } : null,
             lastAnchor: published ? { rowKey: rows.at(-1)!.revisionId } : null,
             limit: 25,
             sort: [],
+            rowsBefore,
           },
         },
       },
@@ -474,7 +480,7 @@ describe.each(['terms', 'privacy'] as const)(
       })
       const reports = subscribe?.tableWindows as Record<string, unknown>
       expect(reports[w.tableKey]).not.toHaveProperty('pageIndex')
-      w.answer(w.agreement, true, w.page, [w.text.revisions[0]!], socket)
+      w.answer(w.agreement, true, w.page, [w.text.revisions[0]!], socket, 1)
       expect(w.history.controller.rows.get()).toHaveLength(1)
       expect(w.history.document.get()).toEqual(w.text)
       expect(w.history.controller.frame.body.get()).toBe('rows')

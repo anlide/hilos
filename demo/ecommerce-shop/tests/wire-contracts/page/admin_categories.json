@@ -63,6 +63,8 @@
                 "limit": 0,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "id": 11 },
                 "lastAnchor": { "id": 12 },
                 "rowsBefore": 0

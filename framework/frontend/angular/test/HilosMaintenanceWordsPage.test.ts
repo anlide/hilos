@@ -134,6 +134,8 @@ function seededContext(initial: Stub[]): {
             rows: initial.map(wireRow),
             totalCount: initial.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             offset: 0,

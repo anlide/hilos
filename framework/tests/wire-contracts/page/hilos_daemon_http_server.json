@@ -39,6 +39,7 @@
                   } } }
                 ],
                 "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 2, "totalExact": true,
+                "hasRowsBefore": false, "hasRowsAfter": false,
                 "firstAnchor": { "rowKey": "GET/%2Fstatus" }, "lastAnchor": { "rowKey": "unrouted" }, "rowsBefore": 0
               }
             }

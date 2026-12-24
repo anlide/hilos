@@ -60,6 +60,8 @@
                 "limit": 50,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "channel": "email"
                 },

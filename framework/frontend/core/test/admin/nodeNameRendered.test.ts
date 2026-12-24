@@ -220,6 +220,8 @@ describe('rendered node names', () => {
           ],
           totalCount: 2,
           totalExact: true,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
           limit: 25,
           rowsBefore: 0,
           sort: [{ field: test.sort, direction: 'desc' }],

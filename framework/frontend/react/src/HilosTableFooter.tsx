@@ -33,14 +33,15 @@ const PAGER_SLOTS = 7
  * The pager's slots: the first page, the last one, and the current page with its
  * two neighbors — the places a reader can reach in one step. Two held numbers
  * with a single page between them keep that page rather than an ellipsis
- * standing in for it, which would take the same room and offer less.
+ * standing in for it, which would take the same room and offer less. An empty
+ * page stands on no page of the set, so only the first and the last are held.
  *
- * @param page The zero-based page the window stands on.
+ * @param page The zero-based page the window stands on, or null on an empty page.
  * @param pageCount How many pages the set holds, or null while the count is not
  *   exact.
  */
 function pagerSlots(
-  page: number,
+  page: number | null,
   pageCount: number | null,
 ): readonly PagerSlot[] {
   if (pageCount === null) {
@@ -53,8 +54,8 @@ function pagerSlots(
     }))
   }
 
-  const current = page + 1
-  const held = [...new Set([1, current - 1, current, current + 1, pageCount])]
+  const around = page === null ? [] : [page, page + 1, page + 2]
+  const held = [...new Set([1, ...around, pageCount])]
     .filter((number) => number >= 1 && number <= pageCount)
     .sort((one, other) => one - other)
 
@@ -88,7 +89,7 @@ export function HilosTableFooter<R>({ controller }: HilosTableFooterProps<R>) {
   const footer = useSignal(controller.frame.footer)
   const body = useSignal(controller.frame.body)
 
-  if (footer.firstRow === 0 && body !== 'rows') {
+  if (body !== 'rows' && body !== 'empty_page') {
     return null
   }
 
@@ -99,6 +100,8 @@ export function HilosTableFooter<R>({ controller }: HilosTableFooterProps<R>) {
   }`
 
   const pages = pagerSlots(footer.page, footer.pageCount)
+  // No number is the current one on an empty page: every one of them is pressed.
+  const currentNumber = footer.page === null ? null : footer.page + 1
 
   return (
     <div className="d-flex flex-wrap align-items-center gap-2 mt-3">
@@ -134,7 +137,7 @@ export function HilosTableFooter<R>({ controller }: HilosTableFooterProps<R>) {
               >
                 …
               </span>
-            ) : slot.number !== footer.page + 1 ? (
+            ) : slot.number !== currentNumber ? (
               <button
                 key={`page-${slot.number}`}
                 type="button"

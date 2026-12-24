@@ -281,7 +281,17 @@ describe('daemon cron viewport', () => {
     })
 
     table.controller.setSort('name')
-    table.controller.ingestWindow(rows, 50, true, anchor, anchor, 25, 0)
+    table.controller.ingestWindow(
+      rows,
+      50,
+      true,
+      anchor,
+      anchor,
+      25,
+      0,
+      undefined,
+      { hasRowsBefore: false, hasRowsAfter: true },
+    )
     table.controller.nextPage()
     expect(sent.at(-1)?.descriptor).toMatchObject({
       filter: { node: 'node-7', search: 'cleanup' },

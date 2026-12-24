@@ -1372,9 +1372,15 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         $previous = $table->getPage(new TableQueryDTO(
             search: '#950001', limit: 2, filter: $filter, anchor: $next->firstAnchor, anchorDirection: TableAnchorDirection::Before,
         ));
-        $this->assertEquals($first, $previous);
+        $this->assertSame($first->toArray(), $previous->toArray());
+        $this->assertNotNull($first->appliedQuery);
+        $this->assertNotNull($previous->appliedQuery);
+        $this->assertEquals($first->appliedQuery->sort, $previous->appliedQuery->sort);
         $numbered = $table->getPage(new TableQueryDTO(search: '#950001', limit: 2, filter: $filter, pageIndex: 1));
-        $this->assertEquals($next, $numbered);
+        $this->assertSame($next->toArray(), $numbered->toArray());
+        $this->assertNotNull($next->appliedQuery);
+        $this->assertNotNull($numbered->appliedQuery);
+        $this->assertEquals($next->appliedQuery->sort, $numbered->appliedQuery->sort);
         $outside = $table->getPage(new TableQueryDTO(search: '#950001', limit: 2, filter: $filter, pageIndex: 2));
         $this->assertSame([], $outside->rows);
         $this->assertSame(3, $outside->totalCount);

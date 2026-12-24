@@ -248,15 +248,26 @@ export interface HilosTableFooter {
   readonly totalCount: number
   /** Whether that total is the size of the set rather than the ceiling it stopped at. */
   readonly totalExact: boolean
-  /** Current zero-based page index. */
-  readonly page: number
+  /**
+   * Zero-based index of the page the window stands on, or null on an empty page: a window
+   * that came back with no rows over a set that still has them stands on none of its pages,
+   * so no page number is the current one and every one of them can be pressed.
+   */
+  readonly page: number | null
   /** Number of pages, or null while the total is not exact and there is no last page. */
   readonly pageCount: number | null
-  /** Whether there is a page before this one to go back to. */
+  /**
+   * Whether there is a page before this one to go back to. Read off the table's one paging
+   * state, as the two fields below are: the server said rows stand on that side and the
+   * table has an address to ask for them by. The empty page reads the same two fields.
+   */
   readonly hasPreviousPage: boolean
   /** Whether there is a page after this one to go to. */
   readonly hasNextPage: boolean
-  /** Whether the pager has anywhere to lead: false when the whole set fits on one page. */
+  /**
+   * Whether the pager has anywhere to lead: back, on, or to a page by its number. False
+   * when there is neither a side to go to nor a second page to jump to.
+   */
   readonly paginated: boolean
 }
 

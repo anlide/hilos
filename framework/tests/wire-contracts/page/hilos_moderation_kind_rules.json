@@ -51,6 +51,8 @@
                 "limit": 1,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "kind": "test_note" },
                 "lastAnchor": { "kind": "test_note" },
                 "rowsBefore": 0
@@ -67,6 +69,8 @@
                 "limit": 25,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "id": 1 },
                 "lastAnchor": { "id": 1 },
                 "rowsBefore": 0

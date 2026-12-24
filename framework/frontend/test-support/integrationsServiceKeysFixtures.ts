@@ -25,6 +25,7 @@ import {
   SIGNAL_TYPE_PAGE_SUBSCRIBE,
   SIGNAL_TYPE_SIGNAL_BATCH,
   type ActionResult,
+  type TableViewportDescriptor,
   type WebSocketLike,
 } from '@hilos/core/base'
 
@@ -106,16 +107,23 @@ interface SentFrame {
   requestId?: string
   rowKey?: string
   tableWindows?: Readonly<Record<string, unknown>>
+  sort?: TableViewportDescriptor['sort']
 }
 
 function wireRow(row: HilosServiceKeyRow) {
   return { rowKey: row.code, slots: { [INTEGRATIONS_SERVICE_KEY_SLOT]: row } }
 }
 
-function windowOf(rows: readonly HilosServiceKeyRow[]) {
+function windowOf(
+  rows: readonly HilosServiceKeyRow[],
+  sort: TableViewportDescriptor['sort'] = [],
+) {
   return {
     rows: rows.map(wireRow),
     limit: 25,
+    hasRowsBefore: false,
+    hasRowsAfter: false,
+    sort: sort ?? [],
     totalCount: rows.length,
     totalExact: true,
     firstAnchor: null,
@@ -223,15 +231,23 @@ export function serviceKeysBackend(viewer = false) {
   const windowFrame = (
     rows: readonly HilosServiceKeyRow[],
     request: SentFrame | null | undefined = lastViewport(),
-  ) => ({
-    type: 'table_window',
-    data: {
-      page,
-      tableKey,
-      requestId: request?.requestId,
-      ...windowOf(rows),
-    },
-  })
+  ) => {
+    const sortSource = request ?? lastViewport()
+    const sort =
+      sortSource === undefined
+        ? [{ field: SERVICE_KEY_LABEL_FIELD, direction: 'asc' as const }]
+        : (sortSource.sort ?? [])
+
+    return {
+      type: 'table_window',
+      data: {
+        page,
+        tableKey,
+        requestId: request?.requestId,
+        ...windowOf(rows, sort),
+      },
+    }
+  }
   connect()
   router.start()
 

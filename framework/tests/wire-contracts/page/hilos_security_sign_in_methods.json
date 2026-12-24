@@ -59,6 +59,8 @@
                 "limit": 25,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "methodKey": "password"
                 },

@@ -124,6 +124,9 @@ function harness(initialSummary?: HilosDaemonEnvMismatchSummary | null) {
           slots: { key },
         })),
         totalCount: rows.length,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       })
     },
   }

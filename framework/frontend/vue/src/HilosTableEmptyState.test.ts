@@ -131,37 +131,144 @@ describe('HilosTableEmptyState', () => {
     ).toContain('Period: from 2026-08-01')
   })
 
-  it('offers the way back to the rows when the window is empty over a set that is not', async () => {
-    const { controller, sent } = makeController(FILTERED_FRAME)
-    controller.ingestWindow(
-      [{ rowKey: 'a', slots: {} }],
-      21,
-      true,
-      null,
-      null,
-      10,
-      0,
-    )
-    controller.setPage(2)
-    // The third page came back holding nothing while the set holds twenty-one rows: the
-    // rows under that address moved while the page was open.
-    controller.ingestWindow([], 21, true, null, null, 10, 20)
-    const wrapper = mount(HilosTableEmptyState, {
-      props: { controller, kind: 'empty_page' },
-    })
+  it.each([
+    {
+      direction: 'back only',
+      totalCount: 21,
+      pageIndex: 1,
+      rowsBefore: 10,
+      hasRowsBefore: true,
+      hasRowsAfter: false,
+      icon: 'bi-arrow-left-circle',
+      buttonIds: ['hilos-table-empty-page-back'],
+      actions: [
+        {
+          id: 'hilos-table-empty-page-back',
+          label: 'Back to the rows',
+          pageIndex: 0,
+        },
+      ],
+    },
+    {
+      direction: 'forward only',
+      totalCount: 21,
+      pageIndex: 0,
+      rowsBefore: 0,
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+      icon: 'bi-arrow-right-circle',
+      buttonIds: ['hilos-table-empty-page-forward'],
+      actions: [
+        {
+          id: 'hilos-table-empty-page-forward',
+          label: 'Forward to the rows',
+          pageIndex: 1,
+        },
+      ],
+    },
+    {
+      direction: 'both ways',
+      totalCount: 21,
+      pageIndex: 1,
+      rowsBefore: 10,
+      hasRowsBefore: true,
+      hasRowsAfter: true,
+      icon: 'bi-arrow-left-right',
+      buttonIds: [
+        'hilos-table-empty-page-back',
+        'hilos-table-empty-page-forward',
+      ],
+      actions: [
+        {
+          id: 'hilos-table-empty-page-back',
+          label: 'Back to the rows',
+          pageIndex: 0,
+        },
+        {
+          id: 'hilos-table-empty-page-forward',
+          label: 'Forward to the rows',
+          pageIndex: 2,
+        },
+      ],
+    },
+    {
+      direction: 'nowhere',
+      totalCount: 10,
+      pageIndex: 0,
+      rowsBefore: 0,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      icon: 'bi-arrow-left-right',
+      buttonIds: [],
+      actions: [],
+    },
+  ] as const)(
+    'shows the empty-page exits for $direction',
+    async ({
+      totalCount,
+      pageIndex,
+      rowsBefore,
+      hasRowsBefore,
+      hasRowsAfter,
+      icon,
+      buttonIds,
+      actions,
+    }) => {
+      const { controller, sent } = makeController(FILTERED_FRAME)
+      controller.ingestWindow(
+        [{ rowKey: 'row-start', slots: {} }],
+        totalCount,
+        true,
+        { id: 1 },
+        { id: 1 },
+        10,
+        0,
+        undefined,
+        { hasRowsBefore: false, hasRowsAfter },
+      )
+      controller.setPage(pageIndex)
+      const requestId = sent.at(-1)?.requestId
+      controller.ingestWindow(
+        [],
+        totalCount,
+        true,
+        null,
+        null,
+        10,
+        rowsBefore,
+        requestId,
+        { hasRowsBefore, hasRowsAfter },
+      )
+      const wrapper = mount(HilosTableEmptyState, {
+        props: { controller, kind: 'empty_page' },
+      })
 
-    const state = wrapper.find('[data-id="hilos-table-empty-page"]')
-    expect(state.attributes('role')).toBe('status')
-    expect(state.text()).toContain('Nothing on this page')
-    expect(state.text()).toContain('These rows moved while the page was open.')
+      const state = wrapper.find('[data-id="hilos-table-empty-page"]')
+      expect(state.attributes('role')).toBe('status')
+      expect(state.text()).toContain('Nothing on this page')
+      expect(state.text()).toContain(
+        'These rows moved while the page was open.',
+      )
+      const stateIcon = state.find('i')
+      expect(stateIcon.classes()).toContain(icon)
+      expect(stateIcon.attributes('aria-hidden')).toBe('true')
+      expect(
+        state.findAll('button').map((button) => button.attributes('data-id')),
+      ).toEqual(buttonIds)
 
-    await wrapper
-      .find('[data-id="hilos-table-empty-page-back"]')
-      .trigger('click')
-
-    // The same thing Back in the footer does, and it asks for a place rather than a filter.
-    expect(sent.at(-1)?.pageIndex).toBe(1)
-  })
+      for (const action of actions) {
+        if (actions.length > 1) controller.setPage(pageIndex)
+        const button = state.find(`[data-id="${action.id}"]`)
+        expect((button.element as HTMLButtonElement).disabled).toBe(false)
+        expect(button.text()).toBe(action.label)
+        await button.trigger('click')
+        expect(sent.at(-1)).toMatchObject({
+          pageIndex: action.pageIndex,
+          anchor: null,
+        })
+      }
+    },
+  )
 
   it('says the list is unavailable when the server refused the window', () => {
     const { controller } = makeController()

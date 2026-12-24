@@ -246,6 +246,7 @@ final class StatusHistoryTableIntegrationTest extends StatusHistoryStorageTestCa
         $previous = null;
         for ($page = 0; $page < 5; ++$page) {
             $window = $table->getPage(new TableQueryDTO(sort: $sort, anchor: $anchor));
+            self::assertSame($sort->toArray(), $window->appliedQuery?->sort?->toArray());
             $keys = array_map(static fn(HilosStatusHistoryTableRow $row): string => $row->id, $window->rows);
             self::assertSame(array_slice($expected, $page * 32, 32), $keys);
             self::assertSame(140, $window->totalCount);
@@ -374,5 +375,10 @@ final class StatusHistoryTableIntegrationTest extends StatusHistoryStorageTestCa
         $window = $table->getPage(new TableQueryDTO(sort: TableSortOrderDTO::of(
             new TableSortDTO('startedAt', 'asc'), new TableSortDTO('sourceId', 'desc'))));
         self::assertSame(['maintenance:2', 'incident:2'], array_column($window->rows, 'id'));
+        self::assertSame([['field' => 'startedAt', 'direction' => 'desc']], $window->appliedQuery?->sort?->toArray());
+
+        $empty = $table->getPage(new TableQueryDTO(limit: 1, pageIndex: 2));
+        self::assertSame([], $empty->rows);
+        self::assertSame([['field' => 'startedAt', 'direction' => 'desc']], $empty->appliedQuery?->sort?->toArray());
     }
 }

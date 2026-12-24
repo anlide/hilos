@@ -38,6 +38,7 @@
                   }
                 }],
                 "sort": [], "filter": { "node": "node-a" }, "limit": 7, "totalCount": 1, "totalExact": true,
+                "hasRowsBefore": false, "hasRowsAfter": false,
                 "firstAnchor": { "rowKey": "regular:2" }, "lastAnchor": { "rowKey": "regular:2" }, "rowsBefore": 0
               }
             }

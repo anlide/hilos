@@ -311,6 +311,8 @@
                 "limit": 25,
                 "totalCount": 11,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "name": "id"
                 },

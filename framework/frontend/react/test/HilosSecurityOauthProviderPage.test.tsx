@@ -121,6 +121,9 @@ function makeConnection(): {
                 slots: { [slotKey]: row.slot },
               })),
               totalCount: rows.length,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
+              sort: [],
             },
           })
         }
@@ -549,6 +552,9 @@ function seededContext(
       lastAnchor: null,
       offset: 0,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort: [],
     }
     for (const listener of windowListeners) {
       listener({ data })

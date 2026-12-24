@@ -245,7 +245,10 @@ final class DaemonManagerDeliveryTest extends TestCase
         return new SignalDTO(
             new SignalSource(SignalSource::WORKER), new SignalType(SignalTypeConstants::WS_USER),
             new SignalName(SignalTypeConstants::TABLE_WINDOW),
-            new WebSocketSignalData(new TableWindowSignalData($request->page, 't', [], 0, true, $limit), targetAcceptKey: $request->acceptKey),
+            new WebSocketSignalData(
+                new TableWindowSignalData($request->page, 't', [], 0, true, $limit, false, false, null),
+                targetAcceptKey: $request->acceptKey,
+            ),
             [WebSocketPageSubscribeSignalDTO::PAGE => $request->page, WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $request->deliveryId],
         );
     }

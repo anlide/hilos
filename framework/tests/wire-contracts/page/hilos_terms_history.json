@@ -139,6 +139,8 @@
                 "limit": 25,
                 "totalCount": 2,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": {
                   "rowKey": "2020-02-01"
                 },

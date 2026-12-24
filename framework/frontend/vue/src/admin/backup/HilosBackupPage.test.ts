@@ -30,6 +30,7 @@ import type {
   HilosBackupRow,
   HilosBackupsContext,
 } from '@hilos/core/admin/backup'
+import { BACKUP_CREATED_AT_FIELD } from '@hilos/core/admin/backup'
 
 import { registerBackupDeleteCases } from '../../../../test-support/backupDeleteCases.js'
 import HilosBackupPage from './HilosBackupPage.vue'
@@ -38,6 +39,9 @@ import { hilosRouterKey } from '../../hilosRouterKey.js'
 
 const BACKUPS_TABLE = 'hilosBackups'
 const ARCHIVE_ID = '2026-09-10_03-00-00'
+const BACKUP_INITIAL_SORT = [
+  { field: BACKUP_CREATED_AT_FIELD, direction: 'desc' },
+] as const
 
 const BACKUP_IDENTITY: HilosPageIdentity = {
   label: 'Backups',
@@ -208,6 +212,12 @@ function seededContext(
       lastAnchor: null,
       offset: 0,
       limit: 10,
+      hasRowsBefore: false,
+      hasRowsAfter: false,
+      sort:
+        descriptor === undefined
+          ? BACKUP_INITIAL_SORT
+          : (descriptor.sort ?? []),
     }
     for (const listener of windowListeners) {
       listener({ data })
@@ -232,9 +242,11 @@ function seededContext(
             rows: rows.map(wireRow),
             totalCount: rows.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
-            sort: [{ field: 'createdAt', direction: 'desc' }],
+            sort: BACKUP_INITIAL_SORT,
             limit: 10,
             progress: options.progress ?? [],
           },
@@ -560,10 +572,12 @@ describe('HilosBackupPage run caption', () => {
               rows: [wireRow(ARCHIVE_FIXTURE)],
               totalCount: 1,
               totalExact: true,
+              hasRowsBefore: false,
+              hasRowsAfter: false,
               firstAnchor: null,
               lastAnchor: null,
               limit: 10,
-              sort: [],
+              sort: BACKUP_INITIAL_SORT,
               progress: [],
             },
           },

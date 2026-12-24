@@ -131,6 +131,7 @@ function checkWindow<R>(
     {},
     [],
     0,
+    { hasRowsBefore: false, hasRowsAfter: false },
   )
 }
 

@@ -114,6 +114,8 @@ function openEdit(): VoucherEdit {
             ],
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: { code: openingRow.code, id: openingRow.id },
             lastAnchor: { code: openingRow.code, id: openingRow.id },
             limit: 25,

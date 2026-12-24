@@ -113,6 +113,8 @@ function backend() {
             limit: 50,
             totalCount: rows.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
           },

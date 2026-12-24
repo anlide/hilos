@@ -197,6 +197,9 @@ function harness() {
           firstAnchor: null,
           lastAnchor: null,
           limit: 2,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
+          sort: [],
         },
       }
       for (const listener of windowListeners) listener(frame)

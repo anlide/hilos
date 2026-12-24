@@ -115,6 +115,8 @@ function harness(noisy: unknown = NOISY) {
                 rows,
                 totalCount: rows.length,
                 totalExact: true,
+                hasRowsBefore: false,
+                hasRowsAfter: false,
                 firstAnchor: null,
                 lastAnchor: null,
                 offset: 0,

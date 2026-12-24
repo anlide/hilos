@@ -123,6 +123,8 @@ function world(document: HilosLegalDocumentKey, signedIn = false) {
             })),
             totalCount: rows.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: rows.length ? { rowKey: rows[0]!.revisionId } : null,
             lastAnchor: rows.length
               ? { rowKey: rows.at(-1)!.revisionId }

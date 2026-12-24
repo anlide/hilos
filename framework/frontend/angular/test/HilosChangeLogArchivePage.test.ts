@@ -198,6 +198,8 @@ async function mountPage({
             rows,
             totalCount: rows.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             offset: 0,
@@ -790,6 +792,9 @@ describe('HilosChangeLogArchivePage', () => {
         firstAnchor: null,
         lastAnchor: null,
         limit: 25,
+        hasRowsBefore: false,
+        hasRowsAfter: false,
+        sort: [],
       },
     })
     await render()

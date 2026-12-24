@@ -103,6 +103,8 @@
                 "limit": 25,
                 "totalCount": 4,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "kind": "hilos_profile_name" },
                 "lastAnchor": { "kind": "test_picture" },
                 "rowsBefore": 0

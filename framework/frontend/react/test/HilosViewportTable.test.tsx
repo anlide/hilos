@@ -3893,18 +3893,23 @@ describe('HilosViewportTable Tiles mount', () => {
         {},
         [],
       )
+      let emptyPageRequestId: string | undefined
       if (state === 'empty_page') {
         act(() => {
           f.controller.ingestWindow(
             [{ rowKey: 'a', slots: { name: 'Earlier row' } }],
             30,
             true,
-            null,
-            null,
+            { id: 1 },
+            { id: 1 },
             10,
+            0,
+            undefined,
+            { hasRowsBefore: false, hasRowsAfter: true },
           )
           f.controller.setPage(2)
         })
+        emptyPageRequestId = f.sent.at(-1)?.requestId
         f.sent.splice(0)
       }
       if (state === 'empty_filtered' || state === 'page_filtered')
@@ -3930,6 +3935,11 @@ describe('HilosViewportTable Tiles mount', () => {
             null,
             null,
             10,
+            state === 'empty_page' ? 20 : null,
+            emptyPageRequestId,
+            state === 'empty_page'
+              ? { hasRowsBefore: true, hasRowsAfter: false }
+              : { hasRowsBefore: false, hasRowsAfter: false },
           ),
         )
       const root = tiles(container)
@@ -5265,6 +5275,9 @@ describe('HilosViewportTable connected geometry', () => {
           totalCount: 1,
           totalExact: true,
           limit: 10,
+          hasRowsBefore: false,
+          hasRowsAfter: false,
+          sort: [],
           firstAnchor: null,
           lastAnchor: null,
         },

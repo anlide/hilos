@@ -1318,6 +1318,7 @@ export class TableGeometryFixture {
           {},
           [],
           0,
+          { hasRowsBefore: false, hasRowsAfter: this.snapshot === 'capacity' },
         )
       else {
         const requestId = this.requests().at(-1)?.requestId
@@ -1330,6 +1331,10 @@ export class TableGeometryFixture {
           limit,
           this.snapshot === 'capacity' ? 6 : 0,
           owner.acceptsWindowResponse(requestId) ? requestId : undefined,
+          {
+            hasRowsBefore: this.snapshot === 'capacity',
+            hasRowsAfter: this.snapshot === 'capacity',
+          },
         )
       }
     })

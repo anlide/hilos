@@ -61,7 +61,7 @@ function rawRow(slot: unknown = PERSON, rowKey = '9'): TableRow {
 function windowSection(
   changes: Partial<TableWindowSectionWire> = {},
 ): TableWindowSectionWire {
-  return {
+  const section = {
     filter: {},
     rows: [],
     totalCount: 0,
@@ -70,8 +70,14 @@ function windowSection(
     firstAnchor: null,
     lastAnchor: null,
     rowsBefore: 0,
-    sort: [{ field: 'lastSeenTs', direction: 'desc' }],
+    sort: [{ field: 'lastSeenTs', direction: 'desc' as const }],
     ...changes,
+  }
+  const rowsBefore = section.rowsBefore ?? 0
+  return {
+    hasRowsBefore: rowsBefore > 0,
+    hasRowsAfter: rowsBefore + section.rows.length < section.totalCount,
+    ...section,
   }
 }
 
@@ -585,7 +591,7 @@ describe('Analytics People table lifecycle', () => {
     )
     expect(table.controller.descriptor()).toMatchObject({
       filter: { ...CONTEXT, period: 'today' },
-      sort: null,
+      sort: [{ field: 'lastSeenTs', direction: 'desc' }],
       facets: { period: ['this-hour', 'today', 'this-week'] },
     })
     table.controller.setFilter('period', 'this-week')

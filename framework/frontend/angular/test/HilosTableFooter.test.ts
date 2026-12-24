@@ -66,7 +66,11 @@ async function mountNativeFooter(
   }
 }
 
-registerTableFooterCases('Angular', { describe, it, expect }, mountNativeFooter)
+registerTableFooterCases(
+  'Angular',
+  { describe, it, expect, vi },
+  mountNativeFooter,
+)
 
 // The footer says nothing about the declaration, but a table only draws one
 // when it has a frame — so the tests give it the smallest one there is.

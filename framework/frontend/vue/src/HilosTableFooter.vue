@@ -46,10 +46,16 @@ const countLabel = computed(() => {
   return `${firstRow} – ${lastRow} of ${totalCount}${totalExact ? '' : '+'}`
 })
 
+// No number is the current one on an empty page: every one of them is pressed.
+const currentNumber = computed(() =>
+  footer.value.page === null ? null : footer.value.page + 1,
+)
+
 // The pager's slots: the first page, the last one, and the current page with its
 // two neighbors — the places a reader can reach in one step. Two held numbers
 // with a single page between them keep that page rather than an ellipsis
-// standing in for it, which would take the same room and offer less.
+// standing in for it, which would take the same room and offer less. An empty
+// page stands on no page of the set, so only the first and the last are held.
 const pages = computed<readonly PagerSlot[]>(() => {
   const { page, pageCount } = footer.value
   if (pageCount === null) {
@@ -62,8 +68,8 @@ const pages = computed<readonly PagerSlot[]>(() => {
     }))
   }
 
-  const current = page + 1
-  const held = [...new Set([1, current - 1, current, current + 1, pageCount])]
+  const around = page === null ? [] : [page, page + 1, page + 2]
+  const held = [...new Set([1, ...around, pageCount])]
     .filter((number) => number >= 1 && number <= pageCount)
     .sort((one, other) => one - other)
 
@@ -85,7 +91,7 @@ const pages = computed<readonly PagerSlot[]>(() => {
 
 <template>
   <div
-    v-if="footer.firstRow > 0 || body === 'rows'"
+    v-if="body === 'rows' || body === 'empty_page'"
     class="d-flex flex-wrap align-items-center gap-2 mt-3"
   >
     <span class="small text-body-secondary" data-id="hilos-table-count">
@@ -117,7 +123,7 @@ const pages = computed<readonly PagerSlot[]>(() => {
         :key="slot.kind === 'page' ? `page-${slot.number}` : `gap-${index}`"
       >
         <button
-          v-if="slot.kind === 'page' && slot.number !== footer.page + 1"
+          v-if="slot.kind === 'page' && slot.number !== currentNumber"
           type="button"
           class="btn btn-outline-secondary"
           :aria-label="`Page ${slot.number}`"

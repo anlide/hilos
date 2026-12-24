@@ -12,9 +12,13 @@ use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
@@ -110,12 +114,53 @@ final class BrowserContextSubscribeWindowTest extends TestCase
                 TableWindowSignalData::limit => 2,
                 TableWindowSignalData::totalCount => 3,
                 TableWindowSignalData::totalExact => true,
+                TableWindowSignalData::hasRowsBefore => false,
+                TableWindowSignalData::hasRowsAfter => true,
                 TableWindowSignalData::firstAnchor => ['key' => 'a'],
                 TableWindowSignalData::lastAnchor => ['key' => 'b'],
                 TableWindowSignalData::rowsBefore => 0,
             ],
             $window,
         );
+    }
+
+    public function testAColdAnswerSaysTheEdgesOfAWindowItRecordsOnlyOnceItLeaves(): void
+    {
+        Hilos::$sr = new SignalRouter();
+        Hilos::$table = new SubscribeWindowUnitTableContext(self::threeRows());
+        Hilos::$table->configure();
+        $page = SubscribeWindowUnitBrowserContext::PAGE;
+        $request = new WebSocketPageSubscribeSignalDTO('ak-1', $page);
+        $heldWhileAnswering = null;
+
+        // Answered inside the page's attempt, as the worker answers a socket subscribe: what the
+        // answer writes into its window waits there until the page_response leaves the worker.
+        $snapshot = Hilos::$sr->withPageAnswerAuthority($request, static function () use ($page, &$heldWhileAnswering): PagePayload {
+            $snapshot = new SubscribeWindowUnitBrowserContext()->buildSubscribeSnapshot($page, 'ak-1', new PageRouteParams([]));
+            $heldWhileAnswering = Hilos::$sr->getTableViewport('ak-1', SubscribeWindowUnitTable::TABLE)?->rowIds();
+            Hilos::$sr->queueSignal(
+                signalSource: new SignalSource(SignalSource::WORKER),
+                signalType: new SignalType(SignalTypeConstants::WS_USER),
+                signalName: new SignalName(SignalTypeConstants::PAGE_RESPONSE),
+                signalData: new WebSocketSignalData(data: new PageResponseSignalData($page, $snapshot), targetAcceptKey: 'ak-1'),
+            );
+
+            return $snapshot;
+        });
+        Hilos::$sr->subscribeToPage($page, $request);
+
+        // The window had recorded nothing when its section was put together, and the section says
+        // what the window says once it has: rows a and b of three, so one more stands after them.
+        $window = self::windowOf($snapshot, SubscribeWindowUnitTable::TABLE);
+        $this->assertSame([], $heldWhileAnswering);
+        $this->assertFalse($window[TableWindowSignalData::hasRowsBefore]);
+        $this->assertTrue($window[TableWindowSignalData::hasRowsAfter]);
+
+        $this->assertSame(SignalTypeConstants::PAGE_RESPONSE, Hilos::$sr->getNextQueuedSignal()?->signalName->getName());
+        $recorded = Hilos::$sr->getTableViewport('ak-1', SubscribeWindowUnitTable::TABLE);
+        $this->assertSame(['a', 'b'], $recorded?->rowIds());
+        $this->assertFalse($recorded->windowHasRowsBefore());
+        $this->assertTrue($recorded->windowHasRowsAfter());
     }
 
     public function testASubscriptionThatReportsNoWindowTakesTheSizeAndOrderTheTableDeclares(): void
@@ -292,6 +337,41 @@ final class BrowserContextSubscribeWindowTest extends TestCase
         $window = self::windowOf($snapshot, SubscribeWindowUnitTable::TABLE);
         $this->assertSame(1, $window[TableWindowSignalData::limit]);
         $this->assertSame(['c'], array_column($window[TableWindowSignalData::rows], PagePayload::rowKey));
+    }
+
+    public function testBothAnswersAndRecordKeepSourceOrderWhenTheRequestedFieldIsAbsent(): void
+    {
+        Hilos::$sr = new SignalRouter();
+        Hilos::$table = new SubscribeWindowUnitTableContext(array_reverse(self::threeRows()));
+        Hilos::$table->configure();
+        $browser = new SubscribeWindowUnitBrowserContext();
+        $browser->bindHilosFacade(SubscribeWindowUnitHilos::class);
+        $key = SubscribeWindowUnitTable::TABLE;
+        $page = SubscribeWindowUnitBrowserContext::PAGE;
+        $order = TableSortOrderDTO::of(new TableSortDTO('oldLabel'));
+        $request = new WebSocketPageSubscribeSignalDTO('ak-1', $page);
+        Hilos::$sr->subscribeToPage($page, $request);
+        Hilos::$sr->reportTableWindows('ak-1', [$key => new TableWindowDescriptorDTO(sort: $order, limit: 2)]);
+
+        $payload = $browser->buildSubscribeSnapshot($page, 'ak-1', new PageRouteParams([]));
+        $window = self::windowOf($payload, $key);
+        $record = Hilos::$sr->getTableViewport('ak-1', $key);
+        self::assertNotNull($record);
+        self::assertTrue($browser->sendTableWindow($page, 'ak-1', $record, 'source-order'));
+        $reply = Hilos::$sr->getNextQueuedSignal()?->data->data;
+        self::assertInstanceOf(TableWindowSignalData::class, $reply);
+        $frame = $reply->toArray();
+        foreach ([TableWindowDescriptorDTO::SORT, TableWindowSignalData::rows, TableWindowSignalData::lastAnchor,
+            TableWindowSignalData::hasRowsBefore, TableWindowSignalData::hasRowsAfter] as $field) {
+            self::assertSame($window[$field], $frame[$field]);
+        }
+
+        self::assertSame([], $window[TableWindowDescriptorDTO::SORT]);
+        self::assertSame(['c', 'b'], $record->rowIds());
+        self::assertSame(['key' => 'b'], $window[TableWindowSignalData::lastAnchor]);
+        self::assertSame($order, $record->sort);
+        self::assertNull($record->appliedSort());
+        self::assertSame(['c' => null, 'b' => null], $record->rowAnchors());
     }
 
     public function testTheWindowIsOnTheRegistryBeforeTheAnswerLeaves(): void
@@ -684,6 +764,12 @@ final class SubscribeWindowUnitBrowserContext extends BrowserContext
             default => BrowserPageBindings::empty(),
         };
     }
+}
+
+/** Mounts the same fixture page binding for standalone window requests. */
+abstract class SubscribeWindowUnitHilos extends Hilos
+{
+    public const array PAGE_TABLES = [SubscribeWindowUnitBrowserContext::PAGE => [SubscribeWindowUnitTable::TABLE => []]];
 }
 
 final class SubscribeWindowUnitTableContext extends TableContext

@@ -92,6 +92,8 @@ function harness(
             rows: documents,
             totalCount: documents.length,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             limit: 25,
@@ -107,6 +109,8 @@ function harness(
             ],
             totalCount: 1,
             totalExact: true,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
             firstAnchor: null,
             lastAnchor: null,
             limit: 25,
@@ -374,6 +378,9 @@ describe('React Legal Documents with the real table frame', () => {
               slots: { document: { declared: true, revision, ...counts } },
             })),
             totalCount: 2,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         })
       }
@@ -452,6 +459,9 @@ describe('React Legal Documents with the real table frame', () => {
               },
             ],
             totalCount: 1,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         })
       }
@@ -476,6 +486,9 @@ describe('React Legal Documents with the real table frame', () => {
               },
             ],
             totalCount: 1,
+            hasRowsBefore: false,
+            hasRowsAfter: false,
+            sort: [],
           },
         })
       }

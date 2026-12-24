@@ -60,6 +60,8 @@
                 "limit": 10,
                 "totalCount": 1,
                 "totalExact": true,
+                "hasRowsBefore": false,
+                "hasRowsAfter": false,
                 "firstAnchor": { "createdAt": "2026-08-24T11:00:00.000000Z", "rowKey": "2026-08-24_11-00-00" },
                 "lastAnchor": { "createdAt": "2026-08-24T11:00:00.000000Z", "rowKey": "2026-08-24_11-00-00" },
                 "rowsBefore": 0
