@@ -759,30 +759,44 @@ requester. The rules below concern the visit calculation and admin reads only.
 
 ### Presence in one browser session
 
-1. After [token rotations](#loading) have been resolved, calculate visits
-   within one logical browser session at a time (not in the code yet — HIL-2746).
-2. Use the source server's Unix milliseconds and start at the first proven
-   WebSocket opening attributed to that session, never at attachment or load time
-   (not in the code yet — HIL-2746).
-3. Combine overlapping or touching connections from all nodes, keeping the
-   latest end even when one tab opens and closes inside another's interval
-   (not in the code yet — HIL-2746).
-4. While any tab stays connected, presence continues through idle time and
-   midnight (not in the code yet — HIL-2746).
-5. For an unchanged participant, continue the visit if the next opening comes
-   within **60 000 ms inclusive** of the **last** server-observed disconnect
-   and start another at that opening if the gap is longer
-   (not in the code yet — HIL-2746).
-6. Keep the end provisional while a return can still qualify and, if none does,
-   end at the disconnect itself without adding the minute to the duration
-   (not in the code yet — HIL-2746).
+`AnalyticsPresenceCalculator::calculate()` derives from the connections of one
+browser session an ordered `AnalyticsPresenceTimeline` of presence spans. Hand it
+the evidence of the whole session at once, every page of the reader below together:
+the pages follow connection ids, not time, so a page calculated alone can give a wrong
+answer. With it goes the inclusive moment through which every event is settled, or
+null when that is unknown. The calculation reads no database, runtime state or clock
+and stores nothing, and nothing in production calls it yet.
 
-- One session can contain many visits, but visits in independent sessions
-  stay separate even for the same person (not in the code yet — HIL-2746).
-- Neither a network change nor token rotation alone splits a visit
-  (not in the code yet — HIL-2746).
+A span is not a visit. It knows no participant, keeps the separate parts between its
+returns and gets no number. Visits are cut from spans at the participant's boundaries
+(not in the code yet — HIL-2747), then stored, numbered and published
+(not in the code yet — HIL-2748).
+
+1. After [token rotations](#loading) have been resolved, calculate presence
+   within one logical browser session at a time.
+2. Use the source server's Unix milliseconds and start at the first proven
+   WebSocket opening attributed to that session, never at attachment or load time.
+   A connection without a proven opening gives no span and marks the whole timeline
+   incomplete.
+3. Combine overlapping or touching connections from all nodes, keeping the
+   latest end even when one tab opens and closes inside another's interval.
+4. While any tab stays connected, presence continues through idle time and
+   midnight.
+5. Continue the span if the next opening comes within **60 000 ms inclusive** of
+   the **last** server-observed disconnect and start another at that opening if the
+   gap is longer. Apply the same to the visit of an unchanged participant
+   (not in the code yet — HIL-2747).
+6. Keep the end provisional while a return can still qualify and, if none does,
+   end at the disconnect itself without adding the minute to the duration. Only a
+   settled moment that reaches the end of that minute, or a later span, rules the
+   return out.
+
+- One session can contain many spans, but independent sessions are calculated
+  apart and stay separate even for the same person.
+- Neither a network change nor token rotation alone splits a span: the evidence
+  carries no address, node or token.
 - Apply the fixed gap to source facts without a setting, a per-person timer,
-  a cron job or an nginx change (not in the code yet — HIL-2746).
+  a cron job or an nginx change.
 
 **Missing close.** A connection can [lack its close record](#stopping-a-node).
 `AnalyticsWsConnectionReader::forSession()` reads what is proven about the
@@ -809,10 +823,12 @@ node or address.
 - Read again instead of keeping an answer: a fact loaded later refines it. The
   moment of a reading is never recorded as presence.
 - Include any other live tabs before testing the gap and use a result marked
-  incomplete if every possible end gives the same answer
-  (not in the code yet — HIL-2746).
-- If the choice of end changes the answer, leave the join or split undecided
-  (not in the code yet — HIL-2746).
+  incomplete if every possible end gives the same answer. The span with the lost
+  close and the whole timeline carry `incomplete`.
+- If the choice of end changes the answer, leave the join or split undecided: the
+  boundary before the later span is `AnalyticsPresenceBoundary::UNDECIDED`. Weigh
+  the same possible end at the following gaps too, even past a later span that
+  ended exactly, until a separation is proven.
 
 ### Who acted and what counts
 
@@ -831,7 +847,7 @@ changes at source and announces them after commit.
 - Give each takeover visit the administrator as its actor and record the
   target account separately (not in the code yet — HIL-2747).
 - Within one unchanged takeover, apply the last-disconnect rule; a gap over
-  60,000 ms starts another visit at the return opening (not in the code yet — HIL-2746).
+  60,000 ms starts another visit at the return opening (not in the code yet — HIL-2747).
 - Create no empty visit between takeover stop and immediate sign-out or from
   an identity change outside presence (not in the code yet — HIL-2747).
 
@@ -988,26 +1004,27 @@ milliseconds. Letters apply to each visit in the row unless stated otherwise.
 
 **Two tabs and the last disconnect**
 
-| Guest connections | Visits and links |
+| Guest connections | Presence, visits and links |
 |---|---|
-| Node A 09:00–09:58, node B 09:55–10:00 | 1 guest visit 09:00–10:00 **VS**, still present at A's close (not in the code yet — HIL-2746) |
-| Outer tab 09:00–10:00, inner tab 09:15–09:20, next tab 10:01–10:10 | 1 guest visit 09:00–10:10 **VS**, measuring from the outer tab's close (not in the code yet — HIL-2746) |
+| Node A 09:00–09:58, node B 09:55–10:00 | 1 span 09:00–10:00, still present at A's close. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
+| Outer tab 09:00–10:00, inner tab 09:15–09:20, next tab 10:01–10:10 | 1 span 09:00–10:10, measuring from the outer tab's close. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
 
 In the first case the last tab closes at 10:00:00.000. Each return below
 ends at 10:10.
 
-| Return after that close | Visits and links |
+| Return after that close | Presence, visits and links |
 |---|---|
-| F5 or reconnect after 0, 20 000, 59 999 or 60 000 ms | 1 guest visit 09:00–10:10 **VS** in each case (not in the code yet — HIL-2746) |
-| 60 001 ms | 2 guest visits **VS**, 09:00–10:00 and 10:01:00.001–10:10 (not in the code yet — HIL-2746) |
-| No return | 1 guest visit 09:00–10:00 **VS**, end provisional until the minute is settled, duration one hour (not in the code yet — HIL-2746) |
+| F5 or reconnect after 0, 20 000, 59 999 or 60 000 ms | 1 span 09:00–10:10 in each case. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
+| 60 001 ms | 2 spans, 09:00–10:00 and 10:01:00.001–10:10. They are 2 guest visits **VS** (not in the code yet — HIL-2747) |
+| No return | 1 span 09:00–10:00, end provisional until the minute is settled, duration one hour. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
 
 **Midnight and token rotation.** Ivan keeps a tab connected without actions
 from 23:50 to 00:10. Rotation at 00:00 merges two rows of the same browser
 session. The [vanished session number](#numbers-order-delay-and-volume)
 already gives 404 on a new subscription.
 
-- Ivan has 1 visit 23:50–00:10 **VSP** (not in the code yet — HIL-2746).
+- The session has 1 span 23:50–00:10. It is 1 visit by Ivan **VSP**
+  (not in the code yet — HIL-2747).
 - The visit keeps its number across this session row merge (not in the code yet — HIL-2748).
 - Each day includes that same visit once (not in the code yet — HIL-2749).
 - **S** on the Vue visit page opens the surviving session (not in the code yet — HIL-2759).
@@ -1052,11 +1069,11 @@ already gives 404 on a new subscription.
 at 09:59. Its server process has ended by 10:00. No close survives. Ivan
 reconnects until 10:10, with no other tab unless specified.
 
-| Return | Visits and links |
+| Return | Presence, visits and links |
 |---|---|
-| 10:01:00.001 | Every possible close at or before 10:00 leaves a gap over 60,000 ms: 2 visits by Ivan **VSP** — 09:00–unknown (incomplete, end between 09:59 and 10:00) and 10:01:00.001–10:10; **VSP** applies to this confirmed result (not in the code yet — HIL-2746) |
-| 10:00:30 | With possible ends from 09:59 to 10:00, a close before 09:59:30.000 would give Ivan 2 visits, 09:00 to that close and 10:00:30–10:10. A close at or after 09:59:30.000 would give Ivan 1 visit, 09:00–10:10. The result is undecided while both outcomes fit the evidence. If later evidence moves the lower bound to 09:59:40, the possible gap is 30–50 seconds. That confirms 1 visit by Ivan, 09:00–10:10 **VSP**, marked incomplete because the first connection's exact end is unknown (not in the code yet — HIL-2746) |
-| 10:01:00.001 with a second tab live on another node 09:58–10:02 | 1 visit by Ivan 09:00–10:10 **VSP** despite the incomplete first connection (not in the code yet — HIL-2746) |
+| 10:01:00.001 | Every possible close at or before 10:00 leaves a gap over 60,000 ms: 2 spans — 09:00–unknown (incomplete, end between 09:59 and 10:00) and 10:01:00.001–10:10. They are 2 visits by Ivan **VSP**; **VSP** applies to this confirmed result (not in the code yet — HIL-2747) |
+| 10:00:30 | With possible ends from 09:59 to 10:00, a close before 09:59:30.000 would separate the return: 09:00 to that close and 10:00:30–10:10. A close at or after 09:59:30.000 would continue the presence, 09:00–10:10. While both outcomes fit the evidence, the boundary between 09:00–unknown and 10:00:30–10:10 is undecided. So is whether Ivan made 1 visit or 2 (not in the code yet — HIL-2747). If later evidence moves the lower bound to 09:59:40, the possible gap is 30–50 seconds. That confirms 1 span 09:00–10:10, marked incomplete because the first connection's exact end is unknown. It is 1 visit by Ivan **VSP** (not in the code yet — HIL-2747) |
+| 10:01:00.001 with a second tab live on another node 09:58–10:02 | 1 span 09:00–10:10 despite the incomplete first connection, marked incomplete. It is 1 visit by Ivan **VSP** (not in the code yet — HIL-2747) |
 
 - While the 10:00:30 split is undecided, keep the browser-session number **S**
   as the known address, but do not link either hypothetical visit branch
